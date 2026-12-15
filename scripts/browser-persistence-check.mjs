@@ -1,4 +1,5 @@
 // Two real Electron processes share one isolated userData directory and web origin.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

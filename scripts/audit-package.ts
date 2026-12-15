@@ -25,12 +25,17 @@ const resourcesRoot = macApp ? join(unpackedRoot, 'Contents', 'Resources') : joi
 const asarPath = join(resourcesRoot, 'app.asar')
 const unpackedAsarRoot = join(resourcesRoot, 'app.asar.unpacked')
 
-for (const file of ['pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'skills/fix-pr/SKILL.md', 'skills/review-pr/SKILL.md', 'skills/review-and-fix-pr/SKILL.md', 'skills/review-meeting/SKILL.md', 'skills/deliver-pr/SKILL.md']) {
-  if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged PR workflow missing: ' + file)
+const prTools = ['pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-approve.mjs']
+const skills = ['fix-pr', 'review-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue']
+for (const file of [...prTools, ...skills.map(name => `skills/${name}/SKILL.md`)]) {
+  if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged workflow resource missing: ' + file)
 }
 
 if (!existsSync(asarPath)) throw new Error(`Packaged application archive is missing: ${asarPath}`)
 if (!existsSync(unpackedAsarRoot)) throw new Error(`Native-module unpack directory is missing: ${unpackedAsarRoot}`)
+if (!existsSync(join(unpackedAsarRoot, 'build', 'icon.png'))) {
+  throw new Error('Packaged application is missing unpacked build/icon.png for native About dialogs')
+}
 
 function findFiles(root: string, predicate: (path: string) => boolean): string[] {
   const found: string[] = []
@@ -70,7 +75,10 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
-const forbiddenEntries = archiveEntries.filter((entry) => /(?:\.test\.js|\.map)$|[\\/]fixtures[\\/]|^[\\/]dist[\\/]scripts[\\/]/i.test(entry))
+if (!archiveEntries.some(entry => entry.replaceAll('\\', '/').endsWith('/@xterm/headless/lib-headless/xterm-headless.js'))) {
+  throw new Error('Packaged application is missing the main process terminal parser')
+}
+const forbiddenEntries = archiveEntries.filter((entry) => /(?:\.test\.js|\.suite\.(?:js|d\.ts)|\.map)$|[\\/]fixtures[\\/]|^[\\/]dist[\\/]scripts[\\/]/i.test(entry))
 if (forbiddenEntries.length > 0) throw new Error(`Packaged archive contains development-only files: ${forbiddenEntries.join(', ')}`)
 
 const applicationExecutable = executables[0]!

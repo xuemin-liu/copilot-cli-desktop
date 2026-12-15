@@ -21,14 +21,19 @@ export interface DesktopNativeLayer {
 const TIMEOUT_MS = 5_000
 
 /** Runs the Win32 calls in a worker; a call that hangs (a frozen app, UI Automation) is abandoned and the worker replaced. */
+/** What this class uses of a worker thread; tests pass their own. */
+export type DesktopNativeWorker = Pick<Worker, 'postMessage' | 'unref' | 'terminate' | 'on'>
+
 export class WindowsDesktopNative implements DesktopNativeLayer {
-  private worker: Worker | null = null
+  private worker: DesktopNativeWorker | null = null
   private sequence = 0
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
 
-  private spawn(): Worker {
+  constructor(private readonly createWorker: () => DesktopNativeWorker = () => new Worker(new URL('./desktop-native-worker.js', import.meta.url))) {}
+
+  private spawn(): DesktopNativeWorker {
     if (this.worker) return this.worker
-    const worker = new Worker(new URL('./desktop-native-worker.js', import.meta.url))
+    const worker = this.createWorker()
     worker.unref()
     worker.on('message', (message: { id: number; ok: boolean; value?: unknown; error?: string }) => {
       const entry = this.pending.get(message.id)
@@ -60,7 +65,14 @@ export class WindowsDesktopNative implements DesktopNativeLayer {
         reject(new Error('Windows did not answer in time; the action was not confirmed.'))
       }, timeoutMs)
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer })
-      worker.postMessage({ id, request })
+      try {
+        worker.postMessage({ id, request })
+      } catch (error) {
+        // Nothing reached the worker (a request it cannot be sent, say): it is still healthy, so it is kept.
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 

@@ -34,6 +34,7 @@ import {
   resolveOtherCliReviewerArgs,
   reviewerHelperDirAccess,
   shutdownActiveReviewerSeats,
+  snapshotReviewerSeats,
   submitSeatReceipt,
   TempReviewerRegistry,
   type TempReviewerSeat,
@@ -457,21 +458,42 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   // Cannot finish while seats are still starting:
   assert.throws(() => registry.finishByHost(group.id, 'approved'), /still starting/)
 
-  // Concurrent group in the same workspace profile is rejected while active:
-  assert.throws(() => registry.createGroup({
+  // Concurrent group in the same workspace profile for a DIFFERENT PR (different host) is allowed:
+  const concurrent = registry.createGroup({
     hostTabId: null,
     hostSessionId: null,
     profileId: 'prof-1',
-    projectPath: '/tmp/daq-service',
+    projectPath: '/tmp/daq-service-wt2',
     repository: 'omaha:3001/daq/daq-service',
     prLabel: 'PR #13',
     prNumber: 13,
     prUrl: 'http://omaha:3001/daq/daq-service/pulls/13',
     head: HEAD,
     base: BASE,
-    reviewers: resolvedReviewers(['copilot']),    allowAll: true,
+    reviewers: resolvedReviewers(['copilot']),
+    allowAll: true,
     origin: 'http://omaha:3001/daq/daq-service.git',
-  }), /already running temporary reviewers/)
+  })
+  assert.equal(registry.activeCount(), 2)
+  // Duplicate group for the SAME PR is still rejected:
+  assert.throws(() => registry.createGroup({
+    hostTabId: null,
+    hostSessionId: null,
+    profileId: 'prof-1',
+    projectPath: '/tmp/daq-service-wt3',
+    repository: 'omaha:3001/daq/daq-service',
+    prLabel: 'PR #12',
+    prNumber: 12,
+    prUrl: 'http://omaha:3001/daq/daq-service/pulls/12',
+    head: HEAD,
+    base: BASE,
+    reviewers: resolvedReviewers(['copilot']),
+    allowAll: true,
+    origin: 'http://omaha:3001/daq/daq-service.git',
+  }), /already has temporary reviewers running/)
+  // Clean up the second concurrent group so the rest of this test checks group #12 alone:
+  registry.endGroup(concurrent.group.id, 'stopped')
+  registry.forgetEnded(concurrent.group.id)
 
   group.stage = 'active'
   const copilotSeat = group.requiredSeats.get('copilot')!
@@ -560,6 +582,51 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   assert.equal(finished.view.stage, 'ended')
   assert.equal(finished.view.outcome, 'approved')
   assert.equal(finished.seats.length, 2)
+})
+
+test('a capped reviewer run refuses another round but retains its confirmed handoff', () => {
+  const registry = new TempReviewerRegistry()
+  const start = (prNumber: number, maxRounds: number | null) => registry.createGroup({
+    hostTabId: null,
+    hostSessionId: null,
+    profileId: 'profile',
+    projectPath: '/tmp/repo',
+    repository: 'owner/repo',
+    prLabel: `PR #${prNumber}`,
+    prNumber,
+    prUrl: `https://github.com/owner/repo/pull/${prNumber}`,
+    head: HEAD,
+    base: BASE,
+    maxRounds,
+    reviewers: resolvedReviewers(['copilot', 'codex']),
+    allowAll: true,
+    origin: 'https://github.com/owner/repo.git',
+  }).group
+
+  const capped = start(51, 1)
+  assert.equal(JSON.parse(registry.statusPayload(capped)).roundLimit.atLimit, true)
+  assert.throws(() => registry.finishByHost(capped.id, 'round-limit', '41'), /settled final round/)
+  capped.stage = 'active'
+  capped.consentGranted = true
+  registry.dismissSeat(capped.id, 'codex')
+  const reviewer = capped.requiredSeats.get('copilot')!
+  reviewer.lifecycle = 'findings'
+  assert.throws(() => registry.advanceRound(capped.id, HEAD, HEAD2, 'Base moved', { force: true }), /1-round PR review limit/)
+  assert.equal(capped.base, BASE)
+  assert.throws(() => registry.finishByHost(capped.id, 'round-limit'), /confirmed PR note/)
+  assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 1)
+  assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 0)
+  const finished = JSON.parse(registry.statusPayload(capped))
+  assert.equal(finished.outcome, 'round-limit')
+  assert.equal(finished.allApprovedCurrentHead, false)
+  assert.equal(finished.roundLimit.recordId, '41')
+  assert.deepEqual(finished.dismissedReviewerTags, ['[Codex CLI]'])
+
+  const uncapped = start(52, null)
+  assert.equal(JSON.parse(registry.statusPayload(uncapped)).roundLimit, null)
+  uncapped.stage = 'active'
+  uncapped.round = 30
+  assert.equal(registry.advanceRound(uncapped.id, HEAD2, BASE, 'Fix', { force: true }).round, 31)
 })
 
 test('reconcileSeatWithEvidenceLoader records nothing for a launch that was cancelled while its evidence was read', async () => {
@@ -924,7 +991,7 @@ test('prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, and inspectR
       origin: upstream,
     })
     group.requiredSeats.get('copilot')!.area = area
-    await shutdownActiveReviewerSeats(registry.list(), reservations, async () => { stoppedSeat = true })
+    await shutdownActiveReviewerSeats(snapshotReviewerSeats(registry.list()), reservations, async () => { stoppedSeat = true })
     assert.equal(stoppedSeat, true)
     assert.equal(existsSync(area.helper), false)
 
@@ -936,6 +1003,70 @@ test('prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, and inspectR
     writeFileSync(join(sweptArea.helper, 'reviewer-brief.md'), 'brief')
     assert.equal(await recoverSweptReviewerCredentials({ launchId: 'l1', root: sweptArea.root }, reservations), 'clean')
     assert.equal(existsSync(sweptArea.helper), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shutdown credential cleanup touches only the seat generation it captured, in the seat area queue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seat-shutdown-'))
+  try {
+    const registry = new TempReviewerRegistry()
+    const { group } = registry.createGroup({
+      hostTabId: 'tab-1',
+      hostSessionId: 'sess-1',
+      profileId: 'prof-1',
+      projectPath: dir,
+      repository: 'owner/repo',
+      prLabel: 'PR #12',
+      prNumber: 12,
+      prUrl: 'https://github.com/owner/repo/pull/12',
+      head: HEAD,
+      base: HEAD2,
+      reviewers: resolvedReviewers(['copilot']),
+      allowAll: true,
+      origin: 'https://github.com/owner/repo.git',
+    })
+    const seat = group.requiredSeats.get('copilot')!
+    const area = await makeReviewerArea(planReviewerArea(join(dir, 'areas')))
+    seat.area = area
+    seat.launchId = 'launch-1'
+    writeFileSync(join(area.helper, 'seat-receipt.json'), '{}')
+    const synced: string[] = []
+    const reservations = { setCodexAuthSync: async (launchId: string) => { synced.push(launchId) } } as unknown as Pick<ReviewReservations, 'setCodexAuthSync'>
+
+    // Captured when an install began; the app outlived it and the seat was retried in the same area (keepArea).
+    const captured = snapshotReviewerSeats(registry.list())
+    registry.resetSeatGeneration(group.id, 'copilot', { keepArea: true })
+    assert.equal(seat.area, area)
+    assert.equal(seat.launchId, 'launch-1')
+    await shutdownActiveReviewerSeats(captured, reservations)
+    assert.equal(existsSync(join(area.helper, 'seat-receipt.json')), true, 'the newer generation keeps its credentials')
+    assert.deepEqual(synced, [])
+
+    // Cleanup for the current generation waits for area work already queued, and later work waits for it.
+    const order: string[] = []
+    const queue = new Map<TempReviewerSeat, Promise<unknown>>()
+    const serialize = <T>(target: TempReviewerSeat, work: () => Promise<T>): Promise<T> => {
+      const next = (queue.get(target) ?? Promise.resolve()).catch(() => {}).then(work)
+      queue.set(target, next.catch(() => {}))
+      return next
+    }
+    let releaseEarlier!: () => void
+    const earlier = serialize(seat, () => new Promise<void>((resolve) => {
+      order.push('earlier')
+      releaseEarlier = () => { order.push('earlier done'); resolve() }
+    }))
+    const recording = { setCodexAuthSync: async (launchId: string) => { order.push(`cleaned ${launchId}`) } } as unknown as Pick<ReviewReservations, 'setCodexAuthSync'>
+    const cleaning = shutdownActiveReviewerSeats(snapshotReviewerSeats(registry.list()), recording, undefined, serialize)
+    const later = serialize(seat, async () => { order.push('later') })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(order, ['earlier'], 'the cleanup has not started while earlier area work runs')
+    assert.equal(existsSync(area.helper), true)
+    releaseEarlier()
+    await Promise.all([earlier, cleaning, later])
+    assert.deepEqual(order, ['earlier', 'earlier done', 'cleaned launch-1', 'later'])
+    assert.equal(existsSync(area.helper), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -981,4 +1112,206 @@ test('a seat receipt that fails its check, or whose check throws, is released fo
   assert.equal(ran, true)
   assert.equal(retried.ok, true)
   assert.deepEqual(seat.submittedReceipt, receipt)
+})
+
+test('ended-group eviction stays scoped to the same hostTabId and URL-only PRs deduplicate across normalized URLs', () => {
+  const registry = new TempReviewerRegistry()
+  const baseInit = {
+    profileId: 'prof-1',
+    projectPath: '/tmp/repo',
+    repository: 'host/org/repo',
+    head: HEAD,
+    base: BASE,
+    reviewers: resolvedReviewers(['claude']),
+    allowAll: true,
+    origin: 'https://host/org/repo.git',
+  }
+
+  // Tab A finishes PR #10; Tab B starts PR #11 in the same workspace -> Tab A's ended group stays intact.
+  const tabA = registry.createGroup({
+    ...baseInit, hostTabId: 'tab-a', hostSessionId: 's-a', prLabel: 'PR #10', prNumber: 10, prUrl: 'https://host/org/repo/pull/10',
+  })
+  registry.endGroup(tabA.group.id, 'approved')
+  const tabB = registry.createGroup({
+    ...baseInit, hostTabId: 'tab-b', hostSessionId: 's-b', prLabel: 'PR #11', prNumber: 11, prUrl: 'https://host/org/repo/pull/11',
+  })
+  assert.equal(registry.latestForHost('tab-a')?.id, tabA.group.id, 'Tab B must not evict Tab A ended group')
+  assert.equal(registry.authorizeHostKey(tabA.hostKey)?.id, tabA.group.id, 'Tab A hostKey still resolves ended group')
+  assert.equal(registry.activeForHost('tab-b')?.id, tabB.group.id)
+
+  // Starting a new group on Tab A evicts Tab A's own ended group (not Tab B's).
+  const tabA2 = registry.createGroup({
+    ...baseInit, hostTabId: 'tab-a', hostSessionId: 's-a', prLabel: 'PR #12', prNumber: 12, prUrl: 'https://host/org/repo/pull/12',
+  })
+  assert.equal(registry.group(tabA.group.id), null)
+  assert.equal(registry.activeForHost('tab-a')?.id, tabA2.group.id)
+  assert.equal(registry.activeForHost('tab-b')?.id, tabB.group.id)
+
+  // URL-only PR (prNumber === null) deduplicates against normalized URLs (sub-pages, query, trailing slash, case).
+  const urlOnly = registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR URL', prNumber: null, prUrl: 'https://Host/org/repo/pull/99/files?w=1#diff',
+  })
+  assert.throws(() => registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR URL dup', prNumber: null, prUrl: 'https://host/org/repo/pull/99/',
+  }), /already has temporary reviewers running/)
+
+  // Ended untagged groups are retained until the same PR restarts (or cap of 8 is reached).
+  registry.endGroup(urlOnly.group.id, 'stopped')
+  const otherUntagged = registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR #100', prNumber: 100, prUrl: 'https://host/org/repo/pull/100',
+  })
+  assert.equal(registry.authorizeHostKey(urlOnly.hostKey)?.id, urlOnly.group.id, 'unrelated untagged run does not evict ended untagged group')
+  assert.equal(registry.activeForPull('host/org/repo', 100)?.id, otherUntagged.group.id)
+  // Restarting the same URL-only PR evicts its earlier ended group.
+  const restarted = registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR URL 2', prNumber: null, prUrl: 'https://host/org/repo/pull/99',
+  })
+  assert.equal(registry.group(urlOnly.group.id), null)
+  assert.equal(registry.activeForPull('host/org/repo', null, 'https://host/org/repo/pull/99/commits')?.id, restarted.group.id)
+})
+
+test('ended runs keep the moment they first ended, and a closed host keeps its finished runs, bounded per workspace', () => {
+  let now = 1_000
+  const registry = new TempReviewerRegistry(() => now)
+  const baseInit = {
+    profileId: 'prof-1',
+    projectPath: '/tmp/repo',
+    repository: 'host/org/repo',
+    head: HEAD,
+    base: BASE,
+    reviewers: resolvedReviewers(['claude']),
+    allowAll: true,
+    origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+
+  // endGroup stamps endedAt once; ending again keeps it, so the strip's expiry does not restart.
+  const ended = start('tab-a', 1)
+  assert.equal(ended.group.endedAt, null)
+  registry.endGroup(ended.group.id, 'approved')
+  assert.equal(ended.group.endedAt, 1_000)
+  now = 5_000
+  registry.endGroup(ended.group.id, 'merged')
+  assert.equal(ended.group.endedAt, 1_000)
+  assert.equal(registry.view(ended.group).endedAt, 1_000)
+
+  // Dismissing the last seat ends the run too, and stamps it.
+  const dismissed = start('tab-b', 2)
+  registry.dismissSeat(dismissed.group.id, [...dismissed.group.requiredSeats.keys()][0]!)
+  assert.equal(dismissed.group.stage, 'ended')
+  assert.equal(dismissed.group.endedAt, 5_000)
+
+  // The host tab closes after its run finished: the record stays whole for its host key, marked as orphaned.
+  now = 6_000
+  registry.hostTabClosed('tab-a')
+  assert.equal(ended.group.hostTabClosedAt, 6_000)
+  assert.equal(ended.group.hostTabId, 'tab-a', 'the host tab id is kept for lookups')
+  assert.equal(registry.authorizeHostKey(ended.hostKey)?.id, ended.group.id, 'a late host-key wait still reads the final result')
+  assert.equal(registry.latestForHost('tab-a')?.id, ended.group.id)
+  assert.equal(registry.view(ended.group).hostTabClosedAt, 6_000)
+
+  // A run still active when its host closes is not stamped: the caller ends and forgets it as before.
+  const active = start('tab-c', 3)
+  registry.hostTabClosed('tab-c')
+  assert.equal(active.group.hostTabClosedAt, null)
+  assert.equal(registry.view(active.group).hostTabClosedAt, undefined)
+
+  // Orphaned and untagged finished runs share the per-workspace cap; the oldest goes first.
+  const orphans = [ended]
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-x${index}`, 10 + index)
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-x${index}`)
+    orphans.push(run)
+  }
+  assert.equal(registry.group(ended.group.id), null, 'the oldest orphan is dropped once nine are kept')
+  assert.equal(registry.authorizeHostKey(orphans[1]!.hostKey)?.id, orphans[1]!.group.id)
+  assert.equal(registry.list().filter((group) => group.hostTabClosedAt !== null).length, 8)
+  // An unrelated workspace's orphans do not count against this one.
+  const otherWorkspace = registry.createGroup({ ...baseInit, profileId: 'prof-2', hostTabId: 'tab-o', hostSessionId: 's-o', prLabel: 'PR #90', prNumber: 90, prUrl: 'https://host/org/repo/pull/90' })
+  registry.endGroup(otherWorkspace.group.id, 'approved')
+  registry.hostTabClosed('tab-o')
+  assert.equal(registry.list().filter((group) => group.profileId === 'prof-1' && group.hostTabClosedAt !== null).length, 8)
+  assert.ok(registry.group(otherWorkspace.group.id))
+  // A new untagged run makes room for itself among the retained ones.
+  start(null, 200)
+  assert.equal(registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && group.hostTabClosedAt !== null).length, 7)})
+
+test('a retained run that ends after the workspace filled its places takes one, and keeps its own record', () => {
+  let now = 1_000
+  const registry = new TempReviewerRegistry(() => now)
+  const baseInit = {
+    profileId: 'prof-1', projectPath: '/tmp/repo', repository: 'host/org/repo', head: HEAD, base: BASE,
+    reviewers: resolvedReviewers(['claude']), allowAll: true, origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+  const retained = (): number => registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && (group.hostTabId === null || group.hostTabClosedAt !== null)).length
+  // An untagged run reserves a place when it starts, then eight tab-hosted runs end and their hosts close meanwhile.
+  const untagged = start(null, 300)
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-y${index}`, 310 + index)
+    now += 10
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-y${index}`)
+  }
+  assert.equal(retained(), 8)
+  // The untagged run ends last: the place it takes is the longest-ended run's, not its own.
+  now += 10
+  registry.endGroup(untagged.group.id, 'approved')
+  assert.equal(retained(), 8, 'the cap holds when a retained run ends')
+  assert.ok(registry.group(untagged.group.id), 'the run that just ended keeps its record for the reads that follow')
+  // Dismissing the last seat ends a run the same way.
+  const dismissed = start(null, 400)
+  const seatId = [...dismissed.group.requiredSeats.keys()][0]!
+  now += 10
+  registry.dismissSeat(dismissed.group.id, seatId)
+  assert.equal(retained(), 8, 'and when its last seat is dismissed')
+  assert.ok(registry.group(dismissed.group.id))
+  // A clock that goes back does not change who goes first: the order the runs ended does.
+  const earlier = start(null, 600)
+  const earlierSeat = [...earlier.group.requiredSeats.keys()][0]!
+  now -= 1_000
+  registry.dismissSeat(earlier.group.id, earlierSeat)
+  assert.equal(retained(), 8)
+  assert.ok(registry.group(earlier.group.id), 'a run ending after the clock went back keeps its record')
+})
+
+test('runs that end at the same moment go in the order they ended, not the order they started', () => {
+  const registry = new TempReviewerRegistry(() => 7_000)
+  const baseInit = {
+    profileId: 'prof-1', projectPath: '/tmp/repo', repository: 'host/org/repo', head: HEAD, base: BASE,
+    reviewers: resolvedReviewers(['claude']), allowAll: true, origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+  const untagged = start(null, 700)
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-z${index}`, 710 + index)
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-z${index}`)
+  }
+  registry.endGroup(untagged.group.id, 'approved')
+  assert.ok(registry.group(untagged.group.id), 'the run started first but ended last keeps its record')
+  assert.equal(registry.authorizeHostKey(untagged.hostKey)?.id, untagged.group.id, 'its host key still reads its outcome')
+})
+
+test('legacy Codex reviewers keep root approval flags out of exec for PR and meeting seats', () => {
+  const help = 'exec --ask-for-approval --sandbox'
+  const { allowAllArgs } = resolveOtherCliReviewerArgs('codex', undefined, true, help, 'demo')
+  const model = ['--model', 'gpt-6.3-astra']
+  const meeting = ['-c', 'mcp_servers.meeting.url="http://localhost"']
+  const options = { help, generation: 'seat', addDirArgs: ['--add-dir', 'brief'], prompt: 'review', oneShot: true,
+    configArgs: [...model, ...allowAllArgs] }
+  const tail = ['--add-dir', 'brief', 'review']
+  const sandbox = ['--sandbox', 'danger-full-access']
+  assert.deepEqual(buildOtherCliReviewerCliArgs('codex', options),
+    ['--ask-for-approval', 'never', 'exec', ...model, ...sandbox, ...tail])
+  assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, help: help + ' --config', configArgs: [...options.configArgs, ...meeting] }),
+    ['exec', ...model, '--config', 'approval_policy="never"', ...sandbox, ...meeting, ...tail])
+  assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, oneShot: false }), [...options.configArgs, ...tail])
 })

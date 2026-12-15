@@ -11,16 +11,24 @@ test('a historical partial user record cannot become live merely because its new
   const path = join(directory, 'events.jsonl')
   const old = JSON.stringify({ type: 'user.message', data: { content: 'old request', interactionId: 'old' } }) + '\n'
   const reader = new MeetingTurnReader()
-  const monitor = new SessionPermissionMonitor(path, () => {}, 60_000, () => {}, () => {}, () => {}, () => {}, (record, live) => reader.consume(record, live))
+  const monitor = new SessionPermissionMonitor(path, () => {}, 60_000, () => {}, () => {}, () => {}, () => {}, (record, live, end) => reader.consume(record, live, end))
   try {
     await writeFile(path, old.slice(0, -3))
     await monitor.start()
     await appendFile(path, old.slice(-3))
     await monitor.poll()
     assert.equal(reader.answeringPerson, false)
-    await appendFile(path, JSON.stringify({ type: 'user.message', data: { content: 'new request', interactionId: 'new' } }) + '\n')
+    const next = JSON.stringify({ type: 'user.message', data: { content: '新 request', interactionId: 'new' } })
+    await appendFile(path, next)
+    const beforeNewline = monitor.captureRecordBoundary()
+    assert.ok(beforeNewline)
+    await appendFile(path, '\n')
     await monitor.poll()
     assert.equal(reader.diagnostic.currentInteractionId, 'new')
+    const end = reader.activePersonPromptEnd
+    assert.equal(end, Buffer.byteLength(old + next + '\n'))
+    assert.equal(beforeNewline(end!), false, 'the record was incomplete when the boundary was captured')
+    assert.equal(monitor.captureRecordBoundary()?.(end!), true)
   } finally { monitor.stop(); await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -37,10 +45,13 @@ test('replacing a log clears authorization and treats the replacement contents a
     await monitor.poll()
     assert.equal(reader.answeringPerson, true)
     const identity = monitor.checkpoint?.identity
+    const boundary = monitor.captureRecordBoundary()
+    assert.equal(boundary?.(1), true)
     await writeFile(join(directory, 'replacement.jsonl'), user('replacement-history'))
     await rename(join(directory, 'replacement.jsonl'), path)
     await monitor.poll()
     assert.notEqual(monitor.checkpoint?.identity, identity)
+    assert.equal(boundary?.(1), false, 'a boundary cannot authorize records from a replacement log')
     assert.equal(reader.answeringPerson, false)
     assert.equal(reader.diagnostic.lastClearedCurrent?.reason, 'event-log-replaced')
     await appendFile(path, user('new'))

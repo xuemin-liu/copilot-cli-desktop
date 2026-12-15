@@ -1,8 +1,9 @@
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -56,6 +57,54 @@ if (!process.versions.electron) {
       if (request.url === '/never-load') { navigationWaiting = true; return }
       if (request.url === '/redirect-target') { response.end('<h1>Changed document</h1><button id="redirect-target" onclick="fetch(\'/write\',{method:\'POST\'})">Unexpected target</button>'); return }
       if (request.url === '/write') { writes++; response.end('written'); return }
+      if (request.url === '/handoff-viewer') { response.end('<p id="viewer-ready">Synthetic viewer</p>'); return }
+      if (request.url?.startsWith('/replay-confirm?')) {
+        const modal = request.url.endsWith('modal')
+        response.end(`<button id="launch">Open series</button>
+          <section id="confirm" hidden><input type="checkbox" id="preference">
+            <button id="yes">Yes</button></section><script>
+          const openViewer = () => setTimeout(() => window.open('/handoff-viewer'), 800)
+          document.querySelector('#launch').onclick = () => {
+            if (${modal}) document.querySelector('#confirm').hidden = false
+            else openViewer()
+          }
+          document.querySelector('#yes').onclick = openViewer
+          window.confirmationPresses = 0
+          document.querySelector('#confirm').addEventListener('pointerdown', () => window.confirmationPresses++)
+          </script>`)
+        return
+      }
+      if (request.url === '/replay-frame') {
+        response.end('<h1>Embedded viewer</h1><iframe style="margin:35px 0 0 70px;width:500px;height:360px" src="/replay-viewer"></iframe>')
+        return
+      }
+      if (request.url === '/replay-viewer') {
+        response.end(`<!doctype html><style>
+          body{margin:0;min-height:200vh}
+          #shared-viewer{position:absolute;inset:0}
+          #viewer-toolbar{position:absolute;left:45%;top:45%;width:10%;height:10%}
+          #upper-pane,#pane-input,#pane-cover{position:absolute;left:60%;top:10%;width:30%;height:25%}
+          #upper-pane{pointer-events:none}
+          #detailed-mpr{position:absolute;left:60%;top:40%}
+          #offscreen-pane{position:absolute;left:60%;top:180vh;width:30%;height:5vh}
+        </style>
+        <div id="shared-viewer">
+          <button id="viewer-toolbar" onclick="this.dataset.clicked='true'">Toolbar</button>
+          <div id="upper-pane" data-active="false"></div>
+          <div id="pane-input"></div><div id="pane-cover" hidden></div>
+          <button id="detailed-mpr" hidden onclick="this.textContent='Opened'">Detailed MPR</button>
+        </div><div id="offscreen-pane">Offscreen</div>
+        <script>
+          const pane = document.querySelector('#upper-pane')
+          const input = document.querySelector('#pane-input')
+          const details = document.querySelector('#detailed-mpr')
+          window.presses = 0
+          document.addEventListener('pointerdown', () => window.presses++)
+          input.addEventListener('click', () => { pane.dataset.active = 'true'; details.hidden = false })
+          input.addEventListener('dblclick', () => { pane.dataset.active = 'double' })
+        </script>`)
+        return
+      }
       if (request.url === '/frame') { response.end(`<input id="field" aria-label="Frame input"><button id="button" onclick="result.textContent=event.isTrusted?'Frame passed':'Untrusted'">Run</button><p id="result"></p>`); return }
       if (request.url === '/frames') { response.end(`<h1>Frames</h1><iframe style="display:block;height:150px" src="/frame"></iframe><iframe style="display:block;height:150px" src="http://localhost:${foreign.address().port}/frame"></iframe>`); return }
       response.end(`<!doctype html><title>Generic test application</title><style>body{font:16px sans-serif}#detail{display:none}.cover{position:fixed;inset:0;z-index:100;background:#fff}#hover-result{display:none}#hover-target:hover + #hover-result{display:block}</style>
@@ -262,12 +311,124 @@ if (!process.versions.electron) {
       assert.ok(!JSON.stringify(result).includes('fixture-private-password')); assert.ok(!JSON.stringify(result).includes('imageBase64'))
       return result
     }
+    const checkRecordedClick = async () => {
+      const click = { selector: '#shared-viewer', viewportPoint: { x: 0.75, y: 0.192 } }
+      const active = (expected = 'true', frame) => step('assert', 'Upper-right pane active', {
+        selector: '#upper-pane', frame, condition: 'attribute', attribute: 'data-active', expected,
+      })
+      await browser.navigate(url + 'replay-viewer')
+      const centered = await execute([
+        step('click', 'Click the shared selector without a point', { selector: click.selector }),
+        step('assert', 'The toolbar received the click', { selector: '#viewer-toolbar', condition: 'attribute', attribute: 'data-clicked', expected: 'true' }),
+        { ...active(), timeoutMs: 300 },
+        step('click', 'Open Detailed MPR after activation', { selector: '#detailed-mpr' }),
+      ])
+      assert.equal(centered.status, 'failed', JSON.stringify(centered))
+      assert.deepEqual(centered.steps.map(item => item.status), ['passed', 'passed', 'failed', 'skipped'])
+      const replay = await execute([
+        step('click', 'Activate the recorded pane', click), active(), visible('#detailed-mpr'),
+        step('click', 'Open Detailed MPR', { selector: '#detailed-mpr' }),
+        step('assert', 'Detailed MPR opened', { selector: '#detailed-mpr', condition: 'text', expected: 'Opened' }),
+      ])
+      assert.equal(replay.status, 'passed', JSON.stringify(replay))
+      assert.equal(replay.steps[0].data.pointer.hit.id, 'pane-input')
+      const overlay = { ...click, selector: '#upper-pane', inputSelector: '#pane-input' }
+      const double = await execute([step('doubleClick', 'Double-click the input overlay', overlay), active('double')])
+      assert.equal(double.status, 'passed', JSON.stringify(double))
+
+      const contents = browser.view.webContents
+      const readPosition = () => contents.executeJavaScript('({ presses: window.presses, scrollY })')
+      await contents.executeJavaScript('document.querySelector("#pane-cover").hidden = false')
+      const beforeCover = await readPosition()
+      const covered = await execute([step('click', 'Reject the cover inside the shared viewer', overlay), active()])
+      assert.equal(covered.status, 'failed')
+      assert.match(covered.steps[0].reason, /covered.*pane-cover/)
+      assert.deepEqual(await readPosition(), beforeCover)
+      await contents.executeJavaScript('window.scrollTo(0, 80)')
+      const beforeMiss = await readPosition()
+      assert.ok(beforeMiss.scrollY > 0)
+      const missed = await execute([step('click', 'Reject a point outside the target', {
+        ...click, selector: '#offscreen-pane',
+      }), active()])
+      assert.equal(missed.status, 'failed')
+      assert.match(missed.steps[0].reason, /Viewport point is outside the target bounds/)
+      assert.deepEqual(await readPosition(), beforeMiss)
+
+      await browser.navigate(url + 'replay-frame')
+      let child
+      await until(async () => {
+        child = (await browserCommand(['frames'])).frames.find(frame => frame.url === url + 'replay-viewer')
+        return child
+      }, 'embedded replay viewer')
+      const framed = await execute([step('click', 'Activate the pane inside an offset frame', { ...click, frame: child.id }), active('true', child.id)])
+      assert.equal(framed.status, 'passed', JSON.stringify(framed))
+      const relativeFramed = await execute([step('doubleClick', 'Activate the input overlay by pane fractions inside an offset frame', {
+        selector: '#upper-pane', inputSelector: '#pane-input', relativePoint: { x: 0.5, y: 0.5 }, frame: child.id,
+      }), active('double', child.id)])
+      assert.equal(relativeFramed.status, 'passed', JSON.stringify(relativeFramed))
+      assert.equal(relativeFramed.steps[0].data.pointer.hit.id, 'pane-input')
+      await browser.navigate(url)
+    }
+    const checkOptionalConfirmation = async () => {
+      await browser.navigate(url + 'handoff-viewer')
+      const existing = browser.snapshot.activePageId
+      const preference = { action: 'click', selector: '#confirm #preference', onlyIf: 'unchecked' }
+      const yes = { action: 'click', selector: '#confirm #yes', onlyIf: 'visible' }
+      for (const mode of ['direct', 'modal']) {
+        await browser.action('new-page')
+        const opener = browser.snapshot.activePageId
+        await browser.navigate(url + 'replay-confirm?' + mode)
+        const before = new Set((await browserCommand(['tabs'])).tabs.map(tab => tab.id))
+        const report = await execute([{ action: 'click', selector: '#launch' }, preference, yes, visible('#launch')])
+        assert.equal(report.status, 'passed', JSON.stringify(report.steps))
+        const expected = mode === 'modal' ? 'passed' : 'skipped'
+        assert.deepEqual(report.steps.slice(1, 3).map(step => step.status), [expected, expected])
+        let viewer
+        await until(async () => {
+          const candidates = (await browserCommand(['tabs'])).tabs.filter(tab => !before.has(tab.id) && !tab.loading
+            && tab.openerId === opener && tab.url === url + 'handoff-viewer')
+          assert.ok(candidates.length <= 1, 'at most one viewer opens from the fixture opener')
+          viewer = candidates[0]
+          return viewer
+        }, 'the viewer opened by this click')
+        assert.equal(browser.snapshot.activePageId, viewer.id)
+        assert.equal((await execute([visible('#viewer-ready')])).status, 'passed')
+        const source = browser.pages.get(opener).contents
+        assert.equal(await source.executeJavaScript('window.confirmationPresses'), mode === 'modal' ? 2 : 0)
+        await browser.closePage(viewer.id)
+        if (mode === 'modal') {
+          await browser.action(`select-page:${opener}`)
+          const checked = await execute([preference, visible('#launch')])
+          assert.equal(checked.steps[0].status, 'skipped')
+          assert.match(checked.steps[0].reason, /already checked/)
+          await source.executeJavaScript('document.querySelector("#confirm").append(document.querySelector("#preference").cloneNode());')
+          const duplicate = await execute([preference, visible('#launch')])
+          assert.equal(duplicate.status, 'failed')
+          assert.match(duplicate.steps[0].reason, /ambiguous/)
+          const wrong = await execute([{ ...yes, onlyIf: 'unchecked' }, visible('#launch')])
+          assert.equal(wrong.status, 'failed')
+          assert.match(wrong.steps[0].reason, /public checkbox/)
+          await source.executeJavaScript(`document.querySelector('#yes').addEventListener('pointermove', event => {
+            event.currentTarget.replaceWith(event.currentTarget.cloneNode())
+          }, { once: true })`)
+          const moved = await execute([{ action: 'hover', selector: '#launch' }, yes, visible('#launch')])
+          assert.equal(moved.status, 'failed')
+          assert.match(moved.steps[1].reason, /Target was replaced/)
+          assert.equal(await source.executeJavaScript('window.confirmationPresses'), 2)
+        }
+        await browser.closePage(opener)
+      }
+      assert.equal(browser.snapshot.activePageId, existing)
+      await browser.navigate(url)
+    }
     try {
       browser.setBounds({ x: 0, y: 0, width: 1000, height: 700 }); window.showInactive()
       await browser.open(); await second.open(); await browser.navigate(url)
       assert.equal(browser.snapshot.testing.enabled, true, 'HTTP page is ready without opt-in')
       assert.ok((await browserCommand(['test-targets'])).targets.length > 0, 'test discovery needs no opt-in')
       assert.equal((await execute([visible('#login')])).status, 'passed', 'first test needs no enable action')
+      await checkRecordedClick()
+      await checkOptionalConfirmation()
       if (viewerOnly) {
         await checkViewerDrag()
         await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, viewerOverlayMeasurement: true, directSvgInputSurface: true,
@@ -276,6 +437,28 @@ if (!process.versions.electron) {
         console.log('Viewer drag acceptance check passed: native measurement, cropped viewport, obstruction diagnostics and pointer release.')
         return
       }
+      await browser.view.webContents.executeJavaScript(`const surface = document.createElement('canvas');
+        surface.id = 'summary-only-canvas'; surface.style.cssText='position:fixed;left:20px;top:380px';
+        surface.getContext('2d').fillRect(0,0,150,150); document.body.append(surface)`)
+      const canvasReport = await execute([
+        { action: 'captureCanvas', selector: '#summary-only-canvas' },
+        { action: 'compareCanvas', selector: '#summary-only-canvas', baselineStep: 1 },
+      ], process.platform === 'win32')
+      assert.equal(canvasReport.status, 'passed', JSON.stringify(canvasReport.steps))
+      assert.deepEqual(canvasReport.screenshots, [])
+      const reportName = basename(canvasReport.path, '.json')
+      assert.ok(!(await readdir(artifacts)).some(file => file.startsWith(reportName + '.image-')))
+      assert.doesNotMatch(await readFile(canvasReport.path, 'utf8'), /imageBase64|bitmap/)
+      const continuedCanvas = await execute([
+        { action: 'captureCanvas', selector: '#summary-only-canvas', relativeRegion: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 }, onUnavailable: 'continue' },
+        visible('#summary-only-canvas'),
+      ], process.platform === 'win32')
+      assert.equal(continuedCanvas.status, 'failed')
+      assert.equal(continuedCanvas.steps[0].data.canvas.code, 'uniform-baseline')
+      assert.equal(continuedCanvas.steps[0].continued, true)
+      assert.equal(continuedCanvas.steps[1].status, 'passed')
+      assert.deepEqual(continuedCanvas.screenshots, [])
+      await browser.view.webContents.executeJavaScript('document.querySelector("#summary-only-canvas").remove()')
       const controller = JSON.parse(await readFile(endpoint, 'utf8'))
       const request = (value, signal) => fetch(`http://127.0.0.1:${controller.port}/test`, { method: 'POST', headers: { authorization: `Bearer ${controller.token}`, 'content-type': 'application/json' }, body: JSON.stringify(value), ...(signal ? { signal } : {}) })
       const generatedWithoutLabels = await execute([
@@ -322,6 +505,22 @@ if (!process.versions.electron) {
       assert.equal(browser.snapshot.testing.report.status, 'passed')
       const savedPassword = await browser.view.webContents.executeJavaScript('document.querySelector("#password").value')
       assert.equal(savedPassword, 'fixture-private-password')
+      // canvasPainted reads a copy and never gives the page's canvas a context: one polled before the page draws still
+      // gets WebGL afterwards, and a blank 2D canvas fails with a reason.
+      await browser.view.webContents.executeJavaScript(`(() => { for (const id of ['probe-blank', 'probe-late', 'probe-gl']) document.getElementById(id)?.remove()
+        const make = id => { const canvas = document.createElement('canvas'); canvas.id = id; canvas.width = 20; canvas.height = 20; canvas.style.display = 'block'; document.body.append(canvas); return canvas }
+        make('probe-blank').getContext('2d'); make('probe-late')
+        const gl = make('probe-gl').getContext('webgl', { preserveDrawingBuffer: true }); gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); return true })()`)
+      const blank = await execute([step('assert', 'Blank canvas', { selector: '#probe-blank', condition: 'canvasPainted' })])
+      assert.equal(blank.status, 'failed', JSON.stringify(blank))
+      assert.match(JSON.stringify(blank), /Nothing is painted on the canvas yet/)
+      const early = await execute([step('assert', 'Canvas without a context', { selector: '#probe-late', condition: 'canvasPainted' })])
+      assert.equal(early.status, 'failed', JSON.stringify(early))
+      assert.equal(await browser.view.webContents.executeJavaScript(`!!document.getElementById('probe-late').getContext('webgl')`), true,
+        'a canvas the probe looked at can still be given a WebGL context')
+      await execute([step('assert', 'Initialised WebGL canvas', { selector: '#probe-gl', condition: 'canvasPainted' })])
+      assert.equal(await browser.view.webContents.executeJavaScript(`(() => { const canvas = document.getElementById('probe-gl'); return !!canvas.getContext('webgl') && canvas.getContext('2d') === null })()`), true,
+        'an initialised WebGL canvas keeps its context')
       const replacement = await execute([step('fill', 'Replace input', { selector: '#search', value: 'replacement 中文' }),
         step('assert', 'Input replaced', { selector: '#search', condition: 'value', expected: 'replacement 中文' }),
         step('fill', 'Clear input', { selector: '#search', value: '' }), step('assert', 'Input cleared', { selector: '#search', condition: 'value', expected: '' })])
@@ -963,10 +1162,10 @@ if (!process.versions.electron) {
       assert.deepEqual(browser.snapshot.testing.report, lastCompleted, 'starting a run preserves the completed report and viewport layout')
       browser.action('testing:off')
       assert.equal((await (await pending).json()).status, 'cancelled'); assert.equal(writes, 0)
-      pending = request(waiting)
+      pending = request(plan([...waiting.steps, { action: 'screenshot' }]))
       await until(() => browser.snapshot.testing.running, 'test started for hide'); browser.setBounds(null)
       assert.equal((await (await pending).json()).status, 'cancelled'); assert.equal(browser.snapshot.testing.enabled, false)
-      await assert.rejects(execute([visible('#title')]), /Show browser page \d+ before starting a test/)
+      await assert.rejects(execute([visible('#title'), { action: 'screenshot' }]), /Show browser page \d+ before starting a test/)
       browser.setBounds({ x: 0, y: 0, width: 1000, height: 700 })
       pending = request(waiting)
       await until(() => browser.snapshot.testing.running, 'test started for switch'); const oldPage = browser.snapshot.activePageId; browser.action('new-page')

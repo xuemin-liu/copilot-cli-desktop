@@ -227,3 +227,13 @@ test('timed console patterns keep counting and timing after their history fills'
     assert.deepEqual(watch.firstArrivalSince('frame *', undefined, now + 1), { complete: true }, 'nothing yet, and nothing lost')
   } finally { Date.now = realNow; watch.dispose() }
 })
+
+test('console patterns named only under any are watched like single and all conditions', () => {
+  const { source, log } = page()
+  const value = plan([{ action: 'assert', label: 'Ready or warned', any: [{ condition: 'consoleMessage', expected: 'viewer ready*' }, { selector: '#warning', condition: 'visible' }] }])
+  const watch = new TestConsoleWatch(value, 1, source)
+  assert.equal(watch.matched('viewer ready*'), false)
+  log('viewer ready r2')
+  assert.equal(watch.matched('viewer ready*'), true)
+  watch.dispose()
+})

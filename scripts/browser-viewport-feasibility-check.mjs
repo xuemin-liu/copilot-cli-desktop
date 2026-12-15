@@ -1,4 +1,5 @@
 // Feasibility probe only: uses the production native, masked capture path.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

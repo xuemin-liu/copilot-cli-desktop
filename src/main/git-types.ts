@@ -2,6 +2,10 @@ import type { GitStatusCode, GitEntryKind, GitLogEntry } from './git-parse.js'
 
 /** Serializable shapes shared by the main process and the renderer. */
 
+// Electron invoke preserves the error message, so keep a stable marker in the message shared with the renderer.
+export const GIT_SUBSCRIPTION_MISSING = '[git-subscription-missing] Open the Git panel before asking for repository data'
+export const GIT_OPEN_CANCELLED = '[git-open-cancelled] The Git panel stopped opening'
+
 /** `worktree`: a linked worktree of one of the project's repositories, in which a Copilot session runs. */
 export type GitRepoKind = 'project' | 'nested' | 'parent' | 'worktree'
 
@@ -16,6 +20,13 @@ export interface GitReviewItem {
   /** Config key, lowercased by git, for example `core.sshcommand`. */
   key: string
   value: string
+}
+
+export interface GitWorktreeGroup {
+  /** Stable opaque identifier derived from the main repository's canonical root. */
+  id: string
+  /** Folder name of the main repository. */
+  name: string
 }
 
 export interface GitRepoSummary {
@@ -33,7 +44,13 @@ export interface GitRepoSummary {
   kind: GitRepoKind
   /** For a worktree: the id of the repository it belongs to, when that repository is listed. */
   worktreeOf: string | null
+  /** True when the checkout is a linked worktree (discovered inside the workspace or reported by a session). */
+  linkedWorktree?: boolean
+  /** Repository identity for a linked worktree when its main checkout is known (even if unlisted). */
+  worktreeGroup?: GitWorktreeGroup | null
   state: GitRepoState
+  /** True once a status snapshot has been loaded for this repository; false while loading or unavailable. */
+  statusLoaded?: boolean
   branch: string | null
   detached: boolean
   upstream: string | null
@@ -41,6 +58,16 @@ export interface GitRepoSummary {
   behind: number | null
   /** Changed, staged, untracked and conflicted files (ignored files excluded). */
   changeCount: number
+  /** Staged file count from the parsed status list (an MM entry counts in both staged and unstaged). */
+  stagedCount?: number
+  /** Unstaged working-tree change count from the parsed status list. */
+  unstagedCount?: number
+  /** Untracked entry count from the parsed status list. */
+  untrackedCount?: number
+  /** Unmerged / conflicted entry count from the parsed status list. */
+  conflictCount?: number
+  /** True when the repository's status entry list exceeded the per-repo display cap. */
+  statusTruncated?: boolean
   /** Changes whenever the file list changes, so a view that shows the list knows to reload it. */
   generation: number
   /** Changes when a file with unstaged changes is edited again, which the list does not show: an open diff reloads. */
@@ -115,6 +142,8 @@ export interface GitProjectView {
   /** Discovery stopped at a limit; offer Rescan. */
   truncated: boolean
   notes: string[]
+  /** True when a refresh failed while retaining an earlier repository snapshot. */
+  stale?: boolean
 }
 
 /** Why a write did not happen. Expected failures come back as a result; programming errors and stale ids are thrown. */
@@ -144,6 +173,8 @@ export interface GitOperationResult {
   reason: GitOperationFailure | null
   /** One plain sentence for the person. */
   message: string
+  /** A commit was created but a later index update or refresh needs attention. */
+  warning?: string | undefined
   /** What git (and any hook) printed, redacted and trimmed. Empty when there is nothing useful. */
   output: string
   /** For `hooks-need-approval`: the hooks a commit would run, and the hash to send back to approve exactly these. */
@@ -172,6 +203,19 @@ export interface GitBranchView {
 }
 
 /** One entry of `git worktree list`, as the Branches tab shows it. Paths use the platform's separators. */
+export interface GitWorktreePull {
+  number: number
+  url: string
+  baseBranch: string
+  mergeOid: string
+}
+
+export type GitWorktreeEligibility =
+  | { kind: 'ancestry'; reason: string }
+  | { kind: 'github'; reason: string; pull: GitWorktreePull }
+  | { kind: 'blocked'; reason: string; pull?: GitWorktreePull }
+  | { kind: 'unverified'; reason: string; canCheckGithub?: true }
+
 export interface GitWorktreeView {
   path: string
   head: string | null
@@ -189,6 +233,7 @@ export interface GitWorktreeView {
   /** Its commit is reachable from the repository's default branch; null when there is no default branch to compare with, or
    * for the main worktree. */
   merged: boolean | null
+  eligibility?: GitWorktreeEligibility
 }
 
 /** What the person is asked before something that rewrites files; shown by the main process in a native window. */

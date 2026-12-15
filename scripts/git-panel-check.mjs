@@ -1,5 +1,6 @@
 // The Git panel in real Electron: the real React panel, the real preload bridge and IPC, a real GitService and real git.
 // Drives it with native mouse input against three throwaway repositories and saves a screenshot.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
@@ -10,7 +11,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const cursorOnly = process.argv.includes('--cursor-context')
 const activeSession = process.argv.includes('--active-session')
-const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context' : 'test-results/git-panel')
+const subscriptionOnly = process.argv.includes('--subscription-recovery')
+const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
+  : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
 
@@ -29,7 +32,7 @@ if (!process.versions.electron) {
     window.__inserted = [];
     window.__cursorContext = tabId => readGitCursorContext(tabId);
     window.__cursorRequest = tabId => requestGitCursorContext(tabId);
-    window.addEventListener('copilot-desktop:insert-prompt', event => window.__inserted.push(event.detail));
+    window.addEventListener('copilot-desktop:insert-prompt', event => { event.preventDefault(); window.__inserted.push(event.detail); });
     function Harness() {
       const [open, setOpen] = useState(true);
       const [target, setTarget] = useState('tab-1');
@@ -62,14 +65,16 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...(cursorOnly ? ['--cursor-context'] : []), ...(activeSession ? ['--active-session'] : [])], { env, stdio: 'inherit', windowsHide: true })
-  const timer = setTimeout(() => child.kill(), 300_000)
+  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery'].includes(flag))
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
+  const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
     console.log(activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
-      : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh and teardown all work in Electron.')
+      : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
+        : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {})
@@ -123,13 +128,14 @@ if (!process.versions.electron) {
       const message = `commit ${index}`
       stream += `commit refs/heads/main\ncommitter Check <check@example.com> ${1_700_000_000 + index} +0000\ndata ${message.length}\n${message}\n${index === 1 ? 'M 100644 inline base.txt\ndata 5\nbase\n' : ''}\n`
     }
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, env: process.env, input: stream })
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, env: process.env, input: stream, stdio: 'pipe' })
     git(delta, 'reset', '-q', '--hard', 'main')
     for (let index = 0; index < 31; index++) await writeFile(join(delta, `extra-${index}.txt`), `extra ${index}\n`)
     git(delta, 'add', '.')
 
     const { GitService } = await import('../dist/src/main/git-service.js')
     const { GitRunner, resolveGitExecutable } = await import('../dist/src/main/git-runner.js')
+    const { discoverRepos } = await import('../dist/src/main/git-discovery.js')
     const { GitTrustStore } = await import('../dist/src/main/git-trust.js')
     const { registerGitIpc } = await import('../dist/src/main/git-ipc.js')
     await app.whenReady()
@@ -147,7 +153,14 @@ if (!process.versions.electron) {
     const bin = join(directory, 'bin')
     await mkdir(copies, { recursive: true }); await mkdir(bin, { recursive: true })
     const { rename } = await import('node:fs/promises')
+    let beforeDiscovery
     const service = new GitService({
+      discover: (folder, options) => {
+        const before = beforeDiscovery
+        beforeDiscovery = undefined
+        before?.()
+        return discoverRepos(folder, options)
+      },
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
@@ -161,6 +174,12 @@ if (!process.versions.electron) {
       debounceMs: 20, fallbackMs: 120_000,
     })
     const terminalWrites = []
+    let resolveRequests = 0
+    ipcMain.handle('desktop:git-resolve', (event, profileId, repoId) => {
+      service.repoFolder(event.sender.id, profileId, repoId)
+      resolveRequests++
+      return { result: 'sent' }
+    })
     let releaseContext, contextWaiting = false, contextGate = null
     const holdContext = () => {
       contextWaiting = false
@@ -252,6 +271,13 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
+    if (subscriptionOnly) {
+      await checkSubscriptionRecovery()
+      await service.dispose()
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
+      app.quit()
+      return
+    }
     assert.match(await ui('document.querySelector(".git-repo-switch").getAttribute("aria-label")'), /4 repositories/)
     assert.equal(await ui('document.querySelector(".git-repos").getBoundingClientRect().height'), 0, 'repository list starts closed')
     assert.match(await text('.git-repo-selected'), /alpha/)
@@ -269,7 +295,7 @@ ${point.missing}`)
         while (!contextWaiting && Date.now() < deadline) await delay(20)
         assert.ok(contextWaiting, 'context request reached explicit test barrier')
       }
-      assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"],[aria-label="Browser session"],[aria-label="Connect browser to session"],.git-prompt-target,.tool-context').length`), 0, 'Git has no destination row')
+      assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"],[aria-label="Browser session"],[aria-label="Connect browser to session"],.git-prompt-target,.tool-browser-host:not([hidden]) .browser-toolbar').length`), 0, 'Git has no destination row or browser toolbar')
       await ui(`window.originalGit=document.querySelector('.git-panel');document.querySelector('[aria-label="Commit message"]').focus();true`)
       window.webContents.insertText('keep draft')
       await clickByText('button', 'Draft with Copilot')
@@ -310,17 +336,23 @@ ${point.missing}`)
       await ui('window.__setTarget("tab-2");window.__setTool("browser")')
       await until(`!!document.querySelector('.browser-panel') && !document.querySelector('[aria-label="Add console errors to the prompt"]').disabled`, 'browser context ready')
       assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"],[aria-label="Browser session"],[aria-label="Connect browser to session"]').length`), 0)
-      await click('[aria-label="Add console errors to the prompt"]')
+      const clickBrowserContext = async label => {
+        const more = '.tool-browser-host:not([hidden]) [aria-label="More browser controls"]'
+        await click(more)
+        await until(`document.querySelector('${more}').getAttribute('aria-expanded') === 'true'`, 'browser controls open')
+        await click(`.browser-controls:not([hidden]) [aria-label="${label}"]`)
+      }
+      await clickBrowserContext('Add console errors to the prompt')
       await until('window.__inserted.length===3', 'browser context uses current session')
       assert.equal(await ui('window.__inserted[2].tabId'), 'tab-2')
       await ui('window.__setTarget("tab-1")')
       await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-1'`, 'first session selected again')
-      await click('[aria-label="Add console errors to the prompt"]')
+      await clickBrowserContext('Add console errors to the prompt')
       await until('window.__inserted.length===4', 'browser target follows session switch')
       assert.equal(await ui('window.__inserted[3].tabId'), 'tab-1')
       for (const label of ['Attach screenshot to the prompt', 'Select element to add to the prompt']) {
         holdContext()
-        await click(`[aria-label="${label}"]`)
+        await clickBrowserContext(label)
         await waitForContext()
         await ui('window.__setTarget("tab-2")')
         await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-2'`, 'switch during Browser context request')
@@ -331,14 +363,14 @@ ${point.missing}`)
         await until(`document.querySelector('[data-active-session]').dataset.activeSession==='tab-1'`, 'restore first session')
       }
       holdContext()
-      await click('[aria-label="Attach screenshot to the prompt"]')
+      await clickBrowserContext('Attach screenshot to the prompt')
       await waitForContext()
       await ui('window.__setTarget(null)')
       await until(`document.querySelector('[data-active-session]').dataset.activeSession===''`, 'no current session')
       releaseContext()
       await until('document.body.innerText.includes("Open or resume a session")', 'delayed screenshot cannot use closed session')
       assert.equal(await ui('window.__inserted.length'), 4)
-      await click('[aria-label="Add console errors to the prompt"]')
+      await clickBrowserContext('Add console errors to the prompt')
       await until('document.body.innerText.includes("Open or resume a session")', 'no-session guidance')
       assert.equal(await ui('window.__inserted.length'), 4)
       await ui('window.__setTool("git")')
@@ -939,6 +971,7 @@ ${point.missing}`)
     assert.match(await text('.git-commit-button'), /Committing/)
     // While a write runs, no other repository can be selected, so Cancel and the output can only mean the repository running it.
     assert.equal(await ui('[...document.querySelectorAll(".git-repo")].find(element => element.innerText.includes("beta")).disabled'), true, 'other repositories are locked during a write')
+    assert.equal(await ui('document.querySelector(".git-overview-toggle")?.disabled'), true, 'overview toggle is disabled while a write runs')
     await chooseRepo('beta')
     await delay(150)
     assert.match(await text('.git-repo-selected'), /alpha/, 'a click on a locked repository does nothing')
@@ -1205,7 +1238,7 @@ ${point.missing}`)
       'commit refs/heads/side', 'committer Check <check@example.com> ' + (1_700_100_000 + i) + ' +0000',
       'data 4', 'side', ...(i === 0 ? ['from ' + rootCommit] : []), '',
     ].join('\n')).join('\n')
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, input: side + '\n' })
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, input: side + '\n', stdio: 'pipe' })
     const merge = git(delta, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-p', 'side', '-m', 'shallow merge').trim()
     git(delta, 'branch', 'shallow-merge', merge)
     const shallow = join(workspace, 'shallow')
@@ -1234,6 +1267,81 @@ ${point.missing}`)
     assert.deepEqual(await hashes(), deepHashes.slice(0, 100))
     results.shallowHistory = true
 
+    // Repositories overview: two repos + nested linked worktree + identical filename + unavailable repo + drafts/diffs + 320px header fit.
+    const alphaWt = join(workspace, 'alpha-wt')
+    const brokenRepo = join(workspace, 'broken-repo')
+    git(alpha, 'worktree', 'add', '-q', alphaWt, '-b', 'overview-wt')
+    await mkdir(brokenRepo, { recursive: true })
+    await writeFile(join(brokenRepo, '.git'), 'invalid pointer\n')
+    await writeFile(join(alpha, 'shared.txt'), 'from-alpha\n')
+    git(alpha, 'add', 'shared.txt')
+    await writeFile(join(alphaWt, 'shared.txt'), 'from-alpha-wt\n')
+    await writeFile(join(beta, 'shared.txt'), 'from-beta\n')
+    git(beta, 'add', 'shared.txt')
+    await click('button[aria-label="Rescan repositories"]')
+    await until('[...document.querySelectorAll(".git-repo-name")].some(row => row.textContent === "alpha-wt") && [...document.querySelectorAll(".git-repo-name")].some(row => row.textContent === "broken-repo")', 'overview fixture repos discovered')
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview") && !document.querySelector(".git-repo-view")', 'repositories overview opened')
+    assert.equal(await ui('document.querySelectorAll(".git-commit, .git-sync, .git-entry-action, .git-group-action").length'), 0, 'overview has no Git write controls')
+    assert.equal(await ui('!!document.querySelector(\'.git-overview-worktrees[aria-label="Linked worktrees of alpha"] .git-overview-row\')'), true, 'linked worktree grouped under alpha')
+    assert.match(await ui('[...document.querySelectorAll(".git-overview-row")].find(el => el.innerText.includes("broken-repo"))?.innerText || ""'), /Unavailable/)
+    assert.doesNotMatch(await ui('[...document.querySelectorAll(".git-overview-row")].find(el => el.innerText.includes("broken-repo"))?.innerText || ""'), /Clean|No commits yet/)
+    // Clicking alpha from overview opens alpha's own shared.txt diff and keeps its commit draft.
+    await clickByText('.git-overview-row', 'alpha\n')
+    await until('!document.querySelector(".git-overview") && /alpha/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'alpha opened from overview')
+    await until('[...document.querySelectorAll(".git-entry-name")].some(el => el.innerText === "shared.txt")', 'alpha shared.txt listed')
+    await clickByText('.git-entry', 'shared.txt')
+    await until('/\\+from-alpha\\b/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'alpha diff for shared.txt')
+    await ui('(() => { const ta = document.querySelector(".git-commit textarea"); ta.focus(); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ta, "draft: alpha overview"); ta.dispatchEvent(new Event("input", { bubbles: true })) })()')
+    // Clicking alpha-wt opens its own shared.txt diff without inheriting alpha's diff or draft.
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview")', 'overview reopened')
+    await clickByText('.git-overview-row', 'alpha-wt')
+    await until('!document.querySelector(".git-overview") && /alpha-wt/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'alpha-wt opened from overview')
+    await until('[...document.querySelectorAll(".git-entry-name")].some(el => el.innerText === "shared.txt")', 'alpha-wt shared.txt listed')
+    await clickByText('.git-entry', 'shared.txt')
+    await until('/\\+from-alpha-wt\\b/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'alpha-wt diff for shared.txt')
+    // Clicking beta opens beta's own shared.txt diff and keeps an independent draft.
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview")', 'overview reopened for beta')
+    await clickByText('.git-overview-row', 'beta')
+    await until('!document.querySelector(".git-overview") && /beta/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'beta opened from overview')
+    await until('[...document.querySelectorAll(".git-entry-name")].some(el => el.innerText === "shared.txt")', 'beta shared.txt listed')
+    await clickByText('.git-entry', 'shared.txt')
+    await until('/\\+from-beta\\b/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'beta diff for shared.txt')
+    await ui('(() => { const ta = document.querySelector(".git-commit textarea"); ta.focus(); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ta, "draft: beta overview"); ta.dispatchEvent(new Event("input", { bubbles: true })) })()')
+    // Returning to alpha preserves alpha's commit draft.
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview")', 'overview reopened to return to alpha')
+    // Live local refresh updates overview counts without leaving overview.
+    await writeFile(join(beta, 'live-overview.txt'), 'live\n')
+    service.requestRefresh(PROFILE)
+    await until('/2 changes/.test([...document.querySelectorAll(".git-overview-row")].find(el => el.innerText.includes("beta"))?.innerText || "")', 'overview updates on local status refresh')
+    // Verify 320px minimum-width header layout has no horizontal overflow.
+    window.setContentSize(320, 900)
+    await delay(100)
+    const headerFit = await ui(`(() => {
+      const header = document.querySelector('.git-panel-header').getBoundingClientRect()
+      const items = [...document.querySelectorAll('.git-panel-header > *')].map(el => el.getBoundingClientRect())
+      return { width: header.width, right: header.right, maxRight: Math.max(...items.map(r => r.right)), minLeft: Math.min(...items.map(r => r.left)) }
+    })()`)
+    assert.ok(headerFit.maxRight <= headerFit.right + 1 && headerFit.minLeft >= 0, `header fits at 320px: ${JSON.stringify(headerFit)}`)
+    window.setContentSize(460, 900)
+    await delay(100)
+    await clickByText('.git-overview-row', 'alpha\n')
+    await until('!document.querySelector(".git-overview") && document.querySelector(".git-commit textarea")?.value === "draft: alpha overview"', 'alpha draft preserved across overview navigation')
+    // Restore clean beta and remove temporary overview fixtures before subscription recovery check.
+    git(beta, 'reset', '-q', 'HEAD', '--', 'shared.txt')
+    await rm(join(beta, 'shared.txt'), { force: true })
+    await rm(join(beta, 'live-overview.txt'), { force: true })
+    git(alpha, 'worktree', 'remove', '--force', alphaWt)
+    await rm(brokenRepo, { recursive: true, force: true })
+    await click('button[aria-label="Rescan repositories"]')
+    await until('![...document.querySelectorAll(".git-repo-name")].some(row => row.textContent === "broken-repo")', 'temporary overview fixtures cleaned up')
+    results.overview = true
+
+    await checkSubscriptionRecovery()
+
     assert.equal(service.hasSubscribers(), true)
     await click('button[aria-label="Close Git panel"]')
     await until('!!document.querySelector("#closed")', 'panel closed')
@@ -1245,5 +1353,134 @@ ${point.missing}`)
     await service.dispose()
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
+
+    async function checkSubscriptionRecovery() {
+      // A sandboxed email-style preview and a vetoed main navigation leave this document in place.
+      const { once } = await import('node:events')
+      await chooseRepo('beta')
+      await clickByText('.git-tabs button', 'History')
+      await until('document.querySelector(".git-log")?.innerText.includes("init beta")', 'beta history shown')
+      const waitForNavigation = (event) => once(window.webContents, event, { signal: AbortSignal.timeout(10_000) })
+        .catch(cause => { throw new Error('Timed out waiting for ' + event, { cause }) })
+      const iframeStarted = waitForNavigation('did-start-loading')
+      await Promise.all([iframeStarted, ui(`(() => {
+        const iframe = document.createElement('iframe')
+        iframe.id = 'email-preview-fixture'
+        iframe.setAttribute('sandbox', '')
+        iframe.srcdoc = '<p>Email preview</p>'
+        document.body.append(iframe)
+      })()`)])
+      assert.equal(service.hasSubscribers(), true, 'subframe navigation did not release Git')
+      await ui("document.getElementById('email-preview-fixture').remove()")
+      await ui(`(() => {
+        const link = document.createElement('a')
+        link.id = 'navigation-veto-fixture'
+        link.href = './navigation-veto.html'
+        link.textContent = 'Test navigation'
+        link.style.cssText = 'position: fixed; top: 0; left: 0; z-index: 10000'
+        document.body.append(link)
+      })()`)
+      window.webContents.once('will-navigate', event => event.preventDefault())
+      await Promise.all([waitForNavigation('will-navigate'), click('#navigation-veto-fixture')])
+      assert.equal(service.hasSubscribers(), true, 'a blocked main navigation did not release Git')
+      await ui("document.getElementById('navigation-veto-fixture').remove()")
+      await ui("history.replaceState(null, '', '#preview'); undefined")
+      assert.equal(service.hasSubscribers(), true, 'a same-document navigation did not release Git')
+
+      // Turns and panel status can both find the same loss. Hold the open so the recovery message is observable.
+      const realSubscribe = service.subscribe.bind(service)
+      const reopening = Promise.withResolvers()
+      let opens = 0
+      service.subscribe = async (...args) => { opens++; await reopening.promise; return realSubscribe(...args) }
+      service.unsubscribeAll(window.webContents.id)
+      await clickByText('.git-tabs button', 'Turns')
+      await until('document.querySelector(".git-panel > [role=status]")?.textContent.includes("Reconnecting")', 'Turns reconnects while mounted')
+      assert.equal(await ui('document.querySelectorAll(".git-message").length'), 1, 'only the shared recovery status is shown')
+      await until('document.querySelector("button[aria-label=\\"Rescan repositories\\"]").disabled', 'Rescan is disabled during recovery')
+      reopening.resolve()
+      await until('document.querySelector(".git-turns")?.innerText.includes("Turn checkpoints are not available")', 'Turns reloaded after reconnect')
+      service.subscribe = realSubscribe
+      assert.equal(opens, 1, 'one reopen for simultaneous requests')
+      assert.match(await text('.git-repo-selected'), /^beta/)
+      assert.equal(await text('.git-tabs [aria-selected=true]'), 'Turns')
+
+      // A child request can discover the loss while the History tab is already mounted.
+      await clickByText('.git-tabs button', 'History')
+      await until('document.querySelector(".git-log")?.innerText.includes("init beta")', 'History reopened on beta')
+      service.unsubscribeAll(window.webContents.id)
+      git(beta, 'commit', '--allow-empty', '-qm', 'History after reconnect')
+      await clickByText('.git-log-subject', 'init beta')
+      await until('document.querySelector(".git-log-subject")?.textContent === "History after reconnect"', 'History loaded the current tip')
+      assert.equal(await text('.git-tabs [aria-selected=true]'), 'History')
+
+      service.unsubscribeAll(window.webContents.id)
+      git(beta, 'branch', 'branch-after-reconnect')
+      await clickByText('.git-tabs button', 'Branches')
+      await until('document.querySelector(".git-branches")?.innerText.includes("branch-after-reconnect")', 'Branches loaded a new branch after reconnect')
+      await clickByText('.git-tabs button', 'Changes')
+      await until('/clean/i.test(document.querySelector(".git-changes")?.innerText || "")', 'Changes shown before losing the subscription')
+      service.unsubscribeAll(window.webContents.id)
+      await writeFile(join(beta, 'recovered.txt'), 'fresh working tree\n')
+      await click('button[aria-label="Rescan repositories"]')
+      await until('document.querySelector(".git-changes")?.innerText.includes("recovered.txt")', 'Rescan restored Changes with the new file')
+      assert.match(await text('.git-repo-selected'), /^beta/)
+      service.unsubscribeAll(window.webContents.id)
+      await click('button[aria-label="Stage recovered.txt"]')
+      await until('document.querySelector(".git-panel > [role=alert]")?.textContent.includes("Try the action again")', 'a cancelled write is reported after reconnecting')
+      assert.equal(git(beta, 'diff', '--cached', '--name-only').trim(), '', 'the interrupted command was not replayed')
+      await until('!!document.querySelector(\'button[aria-label="Stage recovered.txt"]:enabled\')', 'staging is available again')
+      await click('button[aria-label="Stage recovered.txt"]')
+      await until('!!document.querySelector(\'button[aria-label="Unstage recovered.txt"]\')', 'the explicit retry succeeds')
+      assert.equal(git(beta, 'diff', '--cached', '--name-only').trim(), 'recovered.txt')
+      assert.equal(await ui('!!document.querySelector(".git-panel > [role=alert]")'), false, 'the retry clears the interrupted write message')
+      const draftsBefore = await ui('window.__inserted.length')
+      service.unsubscribeAll(window.webContents.id)
+      await clickByText('.git-commit-row button', 'Draft with Copilot')
+      await until('document.querySelector(".git-panel > [role=alert]")?.textContent.includes("Try the action again")', 'a lost draft request is reported')
+      assert.equal(await ui('window.__inserted.length'), draftsBefore, 'the draft was never sent to the prompt box')
+      await until('!!document.querySelector(".git-commit-row button:enabled")', 'the draft can be retried')
+      await clickByText('.git-commit-row button', 'Draft with Copilot')
+      await until('window.__inserted.length === ' + (draftsBefore + 1), 'retrying inserts the draft prompt')
+
+      // Create an actual stopped merge in the fixture. The task handler uses the real subscription lookup.
+      git(beta, 'commit', '-qm', 'Keep the staged test file')
+      git(beta, 'branch', 'recovery-conflict')
+      await writeFile(join(beta, 'a.txt'), 'ours\n')
+      git(beta, 'commit', '-qam', 'Our version')
+      git(beta, 'switch', '-q', 'recovery-conflict')
+      await writeFile(join(beta, 'a.txt'), 'theirs\n')
+      git(beta, 'commit', '-qam', 'Their version')
+      git(beta, 'switch', '-q', '-')
+      assert.throws(() => git(beta, 'merge', 'recovery-conflict'), { status: 1 })
+      service.requestRefresh(PROFILE)
+      await until('!!document.querySelector(".git-resolve button:enabled")', 'the stopped merge can be resolved')
+      service.unsubscribeAll(window.webContents.id)
+      await click('.git-resolve button')
+      await until('document.querySelector(".git-panel > [role=alert]")?.textContent.includes("Try the action again")', 'a lost resolve request is reported')
+      assert.equal(resolveRequests, 0, 'the task was never handed to the session')
+      await until('!!document.querySelector(".git-resolve button:enabled")', 'Resolve with Copilot can be retried')
+      await click('.git-resolve button')
+      await until('document.querySelector(".git-feedback[data-area=sync]")?.textContent.includes("Asked")', 'retrying hands the task to the session')
+      assert.equal(resolveRequests, 1)
+      git(beta, 'merge', '--abort')
+      results.subscriptionRecovery = true
+
+      // A reload releases the old runtime. Interrupt the next discovery, as minimizing does, so the panel has to reopen.
+      const beforeReload = (await service.rescan(window.webContents.id, PROFILE)).repos.find(repo => repo.relativePath === 'beta')
+      let reloadOpens = 0
+      service.subscribe = (...args) => { reloadOpens++; return realSubscribe(...args) }
+      beforeDiscovery = () => service.setPaused(true)
+      const reloaded = waitForNavigation('did-finish-load')
+      window.webContents.reload()
+      await reloaded
+      await until('/beta/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'Git panel reopened after reload')
+      service.setPaused(false)
+      service.subscribe = realSubscribe
+      assert.equal(reloadOpens, 2, 'the panel retries the interrupted initial scan')
+      const afterReload = (await service.rescan(window.webContents.id, PROFILE)).repos.find(repo => repo.relativePath === 'beta')
+      assert.ok(beforeReload && afterReload)
+      assert.notEqual(afterReload.id, beforeReload.id, 'a committed reload releases the prior subscription')
+      results.navigationLifecycle = true
+    }
   }
 }

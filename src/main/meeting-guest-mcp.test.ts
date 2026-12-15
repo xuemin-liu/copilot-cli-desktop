@@ -5,7 +5,7 @@ import test, { type TestContext } from 'node:test'
 import { MeetingHub, realMeetingTimers } from './meeting.js'
 import { meetingWaitingOn } from './meeting-contact.js'
 import { GuestMailbox, GUEST_PAGE_CHARS, GUEST_STAY_IN_TURN, guestDeliveryText, handleGuestRequest, SHARED_READ_MS, type GuestDeps } from './meeting-guests.js'
-import { agentName, GUEST_MCP_TOOLS, GuestMcpServer, GuestMcpSessions, handleMcpMessage, type McpAnswer } from './meeting-guest-mcp.js'
+import { agentName, GUEST_MCP_INSTRUCTIONS, GUEST_MCP_TOOLS, guestMcpInstructions, GuestMcpServer, GuestMcpSessions, handleMcpMessage, type McpAnswer } from './meeting-guest-mcp.js'
 import { loopbackPeerPid } from './loopback-peer.js'
 import { roundPaths } from './meeting-messages.js'
 
@@ -43,6 +43,7 @@ function meeting(ids: string[] = []): {
   const deps: GuestDeps = {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
+    isCoWork: (id) => hub.isCoWork(id),
     join: (seat) => { try { hub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role }); return null } catch (error) { return (error as Error).message } },
     leave: (seat) => hub.leave(seat.id),
     turnCompleted: (seat, item, reply) => hub.turnCompleted(seat.id, item, reply),
@@ -50,8 +51,8 @@ function meeting(ids: string[] = []): {
       const paths = roundPaths(hub.folderOf(id)!, round)
       return files.get(name === 'transcript' ? paths.transcript : paths[name]) ?? null
     },
-    start: (seat, topic, post, changes) => {
-      try { return { meetingId: hub.start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes }).id } }
+    start: (seat, topic, post, changes, coWork) => {
+      try { return { meetingId: hub.start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
       catch (error) { return { error: (error as Error).message } }
     },
     post: (seat, kind, text, changes) => {
@@ -81,6 +82,163 @@ function meeting(ids: string[] = []): {
   return { hub, mailbox, deps, sessions, files, toHost, rpc, tool }
 }
 
+test('MCP co-work hosts and attendees exchange work requests on the same meeting', async (t) => {
+  const { hub, mailbox, rpc, tool } = meeting(['K7QF', 'M2NB'])
+  t.after(() => hub.dispose())
+  const host = (await rpc(undefined, 'initialize')).sessionId!
+  const api = (await rpc(undefined, 'initialize')).sessionId!
+  const tests = (await rpc(undefined, 'initialize')).sessionId!
+  const request = { topic: 'API fixtures', post: 'API and tests each own their own workspace.', coWork: true }
+  assert.equal((await tool(host, 'meeting_start', { ...request, reviewers: true })).isError, true)
+  const previousHostInvitation = mailbox.invite('', 'Outside host', null, { kind: 'host' })
+  assert.equal((await tool(host, 'meeting_start', { ...request, invitation: previousHostInvitation.token })).isError, true)
+  assert.deepEqual(hub.views(), [])
+  assert.match((await tool(host, 'meeting_start', request)).text, /^Co-work meeting K7QF is open/)
+  assert.match((await tool(host, 'meeting_start', { ...request, coWork: false })).text, /different meeting mode/)
+
+  const { token } = mailbox.invite('K7QF', 'Tests', 'test fixtures')
+  const apiJoin = await tool(api, 'meeting_join', { meeting: 'K7QF', name: 'API' })
+  assert.match(apiJoin.text, /Joined co-work meeting K7QF/)
+  assert.match(apiJoin.text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  const testsJoin = await tool(tests, 'meeting_join', { invitation: token })
+  assert.match(testsJoin.text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.match(testsJoin.text, /scope your person authorized/)
+  assert.doesNotMatch((await tool(api, 'meeting_next')).text, /Review only/i)
+  assert.match((await tool(tests, 'meeting_next')).text, /API and tests each own their own workspace/)
+  await tool(api, 'meeting_reply', { text: 'Tests: please update the payload in the API fixture.' })
+  await tool(tests, 'meeting_reply', { text: 'Ready to update the fixture.' })
+  assert.match((await tool(tests, 'meeting_next')).text, /please update the payload/)
+  assert.match((await tool(api, 'meeting_next')).text, /valid requests addressed to you/)
+  await tool(tests, 'meeting_reply', { text: 'Updated and verified the fixture.' })
+  await tool(api, 'meeting_reply', { text: 'API checks complete.' })
+  const hostReply = await tool(host, 'meeting_next')
+  assert.match(hostReply.text, /Updated and verified the fixture/)
+  assert.match(hostReply.text, /meeting_round/)
+  assert.doesNotMatch(hostReply.text, /end your turn/)
+  assert.equal((await tool(host, 'meeting_end')).isError, false)
+  assert.match((await tool(host, 'meeting_start', { ...request, coWork: false })).text, /^Meeting M2NB is open/)
+})
+
+test('MCP co-work instructions, host rejoin, desktopTag timing, Antigravity guards, and onDesktopTag change firing', async (t) => {
+  for (const client of [null, 'codex-cli', 'claude-code']) {
+    assert.match(guestMcpInstructions(client), /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  }
+  assert.match(GUEST_MCP_INSTRUCTIONS, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+
+  const { hub, mailbox, deps, sessions } = meeting(['K7QF'])
+  t.after(() => hub.dispose())
+  const joinedTags: Array<string | null> = []
+  const tagEvents: Array<{ seatId: string; tag: string | null }> = []
+  const baseJoin = deps.join
+  deps.join = (seat) => { joinedTags.push(seat.desktopTag); return baseJoin(seat) }
+  deps.onDesktopTag = (seat) => { tagEvents.push({ seatId: seat.id, tag: seat.desktopTag }) }
+
+  const call = (sessionId: string | undefined, method: string, params: unknown = {}, desktopTag: string | null = null,
+    antigravityTabTag?: () => Promise<string | null>, signal?: AbortSignal) =>
+    handleMcpMessage(sessions, mailbox, deps, sessionId, { jsonrpc: '2.0', id: 1, method, params }, signal, desktopTag, antigravityTabTag)
+  const textOf = (answer: McpAnswer) => {
+    const result = (answer.body as { result: { content: Array<{ text: string }>; isError?: boolean } }).result
+    return { text: result.content[0]!.text, isError: result.isError === true }
+  }
+
+  const hostTag = 'a'.repeat(32)
+  const claudeTag = 'b'.repeat(32)
+  const agyTag = 'c'.repeat(32)
+  const invitedTag = 'd'.repeat(32)
+  const recoveredTag = 'e'.repeat(32)
+
+  // Start co-work host and verify host rejoin includes own-workspace rule.
+  const hostSession = (await call(undefined, 'initialize', { clientInfo: { name: 'claude-code' } }, hostTag)).sessionId!
+  const started = textOf(await call(hostSession, 'tools/call', { name: 'meeting_start', arguments: { topic: 'Shared', post: 'Work in own workspace.', coWork: true } }, hostTag))
+  assert.match(started.text, /^Co-work meeting K7QF is open/)
+  const hostKey = /invitation: "([a-f0-9]{64})"/.exec(started.text)![1]!
+  const hostRecovered = (await call(undefined, 'initialize', { clientInfo: { name: 'claude-code' } }, hostTag)).sessionId!
+  const rejoinedHost = textOf(await call(hostRecovered, 'tools/call', { name: 'meeting_join', arguments: { invitation: hostKey } }, hostTag))
+  assert.match(rejoinedHost.text, /Rejoined co-work meeting K7QF as host\. Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace\./)
+
+  // Tagged Desktop attendee (Claude Code) has desktopTag set BEFORE deps.join without redundant onDesktopTag.
+  const tagEventsBeforeClaude = tagEvents.length
+  const claudeSession = (await call(undefined, 'initialize', { clientInfo: { name: 'claude-code' } }, claudeTag)).sessionId!
+  const claudeJoin = textOf(await call(claudeSession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'Claude' } }, claudeTag))
+  assert.equal(claudeJoin.isError, false)
+  assert.equal(joinedTags.at(-1), claudeTag)
+  assert.equal(tagEvents.length, tagEventsBeforeClaude, 'joinById sets desktopTag before join without firing redundant onDesktopTag')
+  // Repeated tool calls with the same tag do not fire onDesktopTag.
+  await call(claudeSession, 'tools/call', { name: 'meeting_status', arguments: {} }, claudeTag)
+  assert.equal(tagEvents.length, tagEventsBeforeClaude)
+
+  // Antigravity Desktop attendee resolves antigravityTabTag BEFORE deps.join and only calls it once.
+  let agyLookups = 0
+  const agySession = (await call(undefined, 'initialize', { clientInfo: { name: 'antigravity-cli' } })).sessionId!
+  const agyJoin = textOf(await call(agySession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'Agy' } }, null, async () => { agyLookups++; return agyTag }))
+  assert.equal(agyJoin.isError, false)
+  assert.equal(agyLookups, 1)
+  assert.equal(joinedTags.at(-1), agyTag)
+  const agyKey = /invitation: "([a-f0-9]{64})"/.exec(agyJoin.text)![1]!
+
+  // Seat recovery in another tab fires onDesktopTag once with the new tag.
+  const agyRecovered = (await call(undefined, 'initialize', { clientInfo: { name: 'antigravity-cli' } })).sessionId!
+  const eventsBeforeRecovery = tagEvents.length
+  const recoveredJoin = textOf(await call(agyRecovered, 'tools/call', { name: 'meeting_join', arguments: { invitation: agyKey } }, null, async () => recoveredTag))
+  assert.equal(recoveredJoin.isError, false)
+  assert.equal(tagEvents.length, eventsBeforeRecovery + 1)
+  assert.equal(tagEvents.at(-1)?.tag, recoveredTag)
+
+  // Invitation-based join sets desktopTag before the lazy deps.join on meeting_next.
+  const { token: inviteToken } = mailbox.invite('K7QF', 'Invited', null)
+  const invitedSession = (await call(undefined, 'initialize', { clientInfo: { name: 'codex-cli' } }, invitedTag)).sessionId!
+  const invitedJoin = textOf(await call(invitedSession, 'tools/call', { name: 'meeting_join', arguments: { invitation: inviteToken } }, invitedTag))
+  assert.equal(invitedJoin.isError, false)
+  assert.equal(joinedTags.length, 2, 'invitation join is lazy until meeting_next')
+  await call(invitedSession, 'tools/call', { name: 'meeting_next', arguments: { wait_seconds: 1 } }, invitedTag)
+  assert.equal(joinedTags.length, 3)
+  assert.equal(joinedTags.at(-1), invitedTag)
+
+  // External agent without a Desktop tag joins with desktopTag === null.
+  const externalSession = (await call(undefined, 'initialize', { clientInfo: { name: 'external-agent' } })).sessionId!
+  const externalJoin = textOf(await call(externalSession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'External' } }))
+  assert.equal(externalJoin.isError, false)
+  assert.equal(joinedTags.at(-1), null)
+
+  // Antigravity async joinById aborts cleanly when signal aborts while lookup is pending.
+  const abortController = new AbortController()
+  let releaseAbortLookup!: () => void
+  const abortedSession = (await call(undefined, 'initialize', { clientInfo: { name: 'antigravity-cli' } })).sessionId!
+  const abortedCall = call(abortedSession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'Aborted' } }, null,
+    () => new Promise<string | null>((resolveTag) => { releaseAbortLookup = () => resolveTag(agyTag) }), abortController.signal)
+  abortController.abort()
+  releaseAbortLookup()
+  const abortedResult = textOf(await abortedCall)
+  assert.equal(abortedResult.isError, true)
+  assert.match(abortedResult.text, /cancelled/)
+  assert.equal(joinedTags.length, 4, 'aborted joinById does not call deps.join')
+
+  // Antigravity async joinById refuses cleanly when superseded by another join while lookup is pending.
+  let releaseRacedLookup!: () => void
+  const racedSession = (await call(undefined, 'initialize', { clientInfo: { name: 'antigravity-cli' } })).sessionId!
+  const firstJoin = call(racedSession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'First' } }, null,
+    () => new Promise<string | null>((resolveTag) => { releaseRacedLookup = () => resolveTag(agyTag) }))
+  const secondJoin = textOf(await call(racedSession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'Second' } }, null, async () => recoveredTag))
+  assert.equal(secondJoin.isError, false)
+  releaseRacedLookup()
+  const firstResult = textOf(await firstJoin)
+  assert.equal(firstResult.isError, true)
+  assert.match(firstResult.text, /started or joined another meeting while this call waited/)
+  assert.equal(joinedTags.length, 5, 'only the non-superseded join created a seat')
+
+  // Antigravity async joinById also refuses cleanly if a meeting_start begins while lookup is pending.
+  let releaseStartLookup!: () => void
+  const startingSession = (await call(undefined, 'initialize', { clientInfo: { name: 'antigravity-cli' } })).sessionId!
+  const pendingJoin = call(startingSession, 'tools/call', { name: 'meeting_join', arguments: { meeting: 'K7QF', name: 'WaitStart' } }, null,
+    () => new Promise<string | null>((resolveTag) => { releaseStartLookup = () => resolveTag(agyTag) }))
+  sessions.get(startingSession)!.starting = true
+  releaseStartLookup()
+  const startBlocked = textOf(await pendingJoin)
+  assert.equal(startBlocked.isError, true)
+  assert.match(startBlocked.text, /earlier meeting_start is still under way/)
+  assert.equal(joinedTags.length, 5, 'pending meeting_start prevents creating a seat')
+})
+
 test('initialize opens a session and agrees a protocol version; everything else needs that session', async () => {
   const { rpc } = meeting()
   const init = await rpc(undefined, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '2' } })
@@ -99,7 +257,7 @@ test('initialize opens a session and agrees a protocol version; everything else 
   const tools = ((await rpc(init.sessionId, 'tools/list')).body as { result: { tools: Array<{ name: string }> } }).result.tools
   assert.deepEqual(tools.map((entry) => entry.name), [
     'meeting_join', 'meeting_next', 'meeting_reply', 'meeting_show', 'meeting_leave',
-    'meeting_start', 'meeting_round', 'meeting_propose_close', 'meeting_end', 'meeting_status',
+    'meeting_start', 'meeting_round', 'meeting_propose_close', 'meeting_end', 'meeting_status', 'meeting_retry_reviewer',
     'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish',
   ])
   assert.deepEqual(((await rpc(init.sessionId, 'ping')).body as { result: unknown }).result, {})
@@ -579,6 +737,31 @@ test('a round sent too early tells an outside host to wait with meeting_next, no
   assert.deepEqual(await tool(host, 'meeting_propose_close', { items: 'Agreed.' }), { text: answer, isError: true })
 })
 
+test('reviewer retry uses the authenticated host seat and leaves the closing message for meeting_next', async () => {
+  const { rpc, tool, deps, mailbox } = meeting()
+  const host = (await rpc(undefined, 'initialize')).sessionId!
+  const reviewer = (await rpc(undefined, 'initialize')).sessionId!
+  const retry = (session: string, seat_id: unknown) => tool(session, 'meeting_retry_reviewer', { seat_id })
+  const { seat, token } = mailbox.invite('', 'Host', null, { kind: 'host' })
+  const attempts: string[] = []
+  deps.retryReviewer = (party, id) => {
+    assert.equal(party, seat)
+    attempts.push(id)
+    return { ok: true, message: 'Retry accepted' }
+  }
+  assert.equal((await retry(host, 'first')).isError, true)
+  await tool(host, 'meeting_start', { invitation: token, topic: 'Test', post: 'Review this.' })
+  await tool(reviewer, 'meeting_join', { meeting: 'K7QF' })
+  assert.match((await retry(reviewer, 'first')).text, /invitation is for reviewing/)
+  for (const id of [null, 1, '', 'bad id', 'a'.repeat(81)]) assert.equal((await retry(host, id)).isError, true)
+  assert.deepEqual(await retry(host, 'seat_2'), { text: 'Retry accepted', isError: false })
+  await tool(host, 'meeting_end')
+  seat.farewell = 'The final vote result'
+  assert.equal((await retry(host, 'first')).isError, true)
+  assert.equal((await tool(host, 'meeting_next')).text, 'The final vote result')
+  assert.deepEqual(attempts, ['seat_2'])
+})
+
 test('a reviewer can ask where the meeting stands, but still cannot act as the host', async () => {
   const { hub, rpc, tool } = meeting()
   hub.start({ tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }, { topic: 'login', post: 'Plan v1', changes: null })
@@ -840,8 +1023,12 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
     recorded.push(`round:${opts.head}:${opts.summary}`)
     return { ok: true, message: JSON.stringify({ done: false, round: 2 }) }
   }
-  deps.prReviewersFinish = async (key, _tag, outcome) => {
+  deps.prReviewersFinish = async (key, _tag, outcome, options) => {
     if (key !== hostKey) return { ok: false, message: 'Invalid host_key.' }
+    if (outcome === 'round-limit') {
+      assert.equal(options.recordId, 'note-41')
+      assert.equal(options.confirmedRemoteRecord, true)
+    }
     recorded.push(`finish:${outcome}`)
     return { ok: true, message: JSON.stringify({ done: true, outcome }) }
   }
@@ -877,12 +1064,17 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
   assert.equal(rounded.isError, false)
   const finished = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'approved' })
   assert.equal(finished.isError, false)
+  const missingRecord = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'round-limit' })
+  assert.equal(missingRecord.isError, true)
+  const handedOff = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'round-limit', record_id: 'note-41', confirmed_remote_record: true })
+  assert.equal(handedOff.isError, false)
 
   assert.deepEqual(recorded, [
     `start:D:\\daq-service:12:http://omaha:3001/daq/daq-service/pulls/12:${'a'.repeat(40)}:${'b'.repeat(40)}`,
     'wait:50',
     `round:${'c'.repeat(40)}:🤖 Fixed buffer wrap.`,
     'finish:approved',
+    'finish:round-limit',
   ])
 })
 

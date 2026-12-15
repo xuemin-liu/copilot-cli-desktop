@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import test from 'node:test'
+import { CodexSessionDiscovery } from './agent-cli.js'
 import { PtySession } from './pty-session.js'
 import { SessionPermissionMonitor } from './session-permission-monitor.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 import { SessionBindingReader } from './session-binding.js'
+import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import { spawnChildProcessPty } from './child-process-pty-backend.js'
 import { tmpdir } from 'node:os'
@@ -508,6 +511,30 @@ test('output history is bounded by bytes, not just line count', async () => {
   assert.ok(session.recentOutput.length <= 500)
 })
 
+test('live log tails include the unfinished prompt without changing completed output', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
+  await session.start()
+  assert.deepEqual(session.recentLogLines(1), [])
+  pty.emit('data', Array.from({ length: 300 }, (_, i) => `line ${i + 1}\n`).join('') + 'waiting')
+  assert.deepEqual(session.recentLogLines(1), ['waiting'])
+  const lines = session.recentLogLines(250)
+  assert.equal(lines.length, 250)
+  assert.equal(lines[0], 'line 52')
+  assert.deepEqual(lines.slice(-2), ['line 300', 'waiting'])
+  assert.equal(session.recentOutput.at(-1), 'line 300')
+  pty.emit('data', ' for input\r\n')
+  assert.deepEqual(session.recentLogLines(2), ['line 300', 'waiting for input'])
+  pty.emit('data', 'line\n'.repeat(600) + 'x'.repeat(20_000))
+  const replay = session.recentOutputText
+  assert.equal(session.recentLogLines(10_000).length, 500)
+  assert.match(session.recentLogLines(1)[0]!, /truncated/)
+  assert.equal(session.recentOutputText, replay)
+  assert.ok(replay.endsWith('x'.repeat(20_000)))
+  assert.equal(session.recentOutput.at(-1), 'line')
+  assert.deepEqual(session.recentLogLines(0), [])
+})
+
 test('recentOutputText reconstructs retained lines plus any unterminated fragment', async () => {
   const pty = new FakePty()
   const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
@@ -674,6 +701,51 @@ test('a session without an id adopts the new store directory, announces it, and 
   } finally { await rm(home, { recursive: true, force: true }) }
 })
 
+test('PTY stop captures a Codex or Copilot worktree ID written between polls', async t => {
+  for (const cli of ['codex', 'copilot'] as const) await t.test(cli, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pty-final-store-check-'))
+    const id = '12345678-1234-4321-8765-123456789abc'
+    const cwd = join(root, 'project')
+    const worktreeName = 'desktop-tests-abc123'
+    const now = new Date()
+    let polling!: () => void
+    let resume!: () => void
+    const polled = new Promise<void>(resolve => { polling = resolve })
+    const wait = new Promise<void>(resolve => { resume = resolve })
+    const sleep = () => { polling(); return wait }
+    const discovery = cli === 'codex'
+      ? new CodexSessionDiscovery({ root, cwd, now: () => now.getTime(), claim: () => true, sleep })
+      : new SessionStoreDiscovery({ root, since: now.getTime(), launchCwd: cwd, worktreeName, sleep })
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: cli, args: [], cwd, spawnPty: fakeSpawnPty(pty),
+      sessionIdDiscovery: discovery, forceKillTimeoutMs: 50 })
+    try {
+      await session.start()
+      await polled
+      if (cli === 'codex') {
+        const folder = join(root, String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'),
+          String(now.getDate()).padStart(2, '0'))
+        await mkdir(folder, { recursive: true })
+        await writeFile(join(folder, `rollout-2026-01-01T00-00-00-${id}.jsonl`),
+          JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n')
+      } else {
+        await mkdir(join(root, id))
+        await writeFile(join(root, id, 'events.jsonl'), JSON.stringify({
+          type: 'session.start', data: { sessionId: id, startTime: now.toISOString(), context: { cwd: join(root, worktreeName) } },
+        }) + '\n')
+      }
+      assert.equal(session.lastSessionId, null)
+      await session.stop()
+      assert.equal(session.lastSessionId, id)
+    } finally {
+      resume()
+      await session.stop()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
 test('store discovery is cancelled by stop and never overrides an id learned another way', async () => {
   const { mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
@@ -763,4 +835,98 @@ test('stop runs a final discovery check so a fast restart still captures a newly
   assert.equal(checked, 1)
   assert.equal(session.lastSessionId, id)
   assert.deepEqual(announced, [id])
+})
+
+test('stopping an ambiguous fresh tab discards in-flight and final folder-based discovery', async () => {
+  const pty = new FakePty()
+  pty.pid = 0
+  let resolveFind!: (id: string) => void
+  let checked = false
+  const session = new PtySession({
+    file: 'codex', args: [], cwd: tmpdir(), spawnPty: fakeSpawnPty(pty),
+    sessionIdDiscovery: {
+      ready: async () => {},
+      find: () => new Promise<string>(resolve => { resolveFind = resolve }),
+      check: async () => { checked = true; return 'unrelated' },
+      cancel: () => resolveFind('unrelated'),
+    },
+  })
+  const announced: string[] = []
+  session.on('session-id', (id: string) => announced.push(id))
+  await session.start()
+  await session.stop({ skipDiscovery: true })
+  assert.equal(checked, false)
+  assert.equal(session.lastSessionId, null)
+  assert.deepEqual(announced, [])
+})
+
+test('fresh Copilot prompt affects display only and cannot return after submission or loss of evidence', async () => {
+  const footer = '\x1b[?2004h← open sidebar · Interactive · Manual Approval · \x1b[1m/\x1b[m commands · ? help · tab next tab'
+  for (const reason of ['submit', 'activity', 'session-record-reset', 'session-id', 'dialog', 'exit']) {
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: ['--resume=example'], cwd: '.', monitorSessionPermissions: true, spawnPty: fakeSpawnPty(pty) })
+    let changes = 0
+    session.on('activity', () => changes++)
+    await session.start()
+    pty.emit('data', footer.slice(0, -4))
+    assert.equal(session.displayReady, false)
+    const suffix = reason === 'submit' ? '     ui-check-model' : reason === 'activity' ? '\r\nclaude-sonnet-4.5 (1x)' : ''
+    pty.emit('data', footer.slice(-4) + suffix)
+    session.write('typing')
+    session.write('\x1b[I')
+    assert.equal(session.displayReady, true)
+    assert.equal(session.activity, null)
+    assert.equal(session.status, 'running')
+    assert.equal(changes, 0)
+    if (reason === 'submit') session.write('\r')
+    else if (reason === 'dialog') pty.emit('data', ' Esc to cancel')
+    else if (reason === 'exit') pty.emit('exit', { exitCode: 0 })
+    else session.emit(reason, null)
+    pty.emit('data', footer)
+    assert.equal(session.displayReady, false, reason)
+    if (reason !== 'exit') pty.emit('exit', { exitCode: 0 })
+  }
+})
+
+test('no startup idle inference for other CLIs, picker, trust screens or partial evidence', async () => {
+  for (const mode of ['unmonitored', 'picker', 'trust', 'no-paste', 'early-submit']) {
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: mode === 'picker' ? ['--resume'] : [], cwd: '.',
+      monitorSessionPermissions: mode !== 'unmonitored', spawnPty: fakeSpawnPty(pty) })
+    await session.start()
+    if (mode === 'trust') pty.emit('data', 'Do you trust this folder?')
+    if (mode === 'early-submit') session.write('go\r')
+    if (mode !== 'no-paste') pty.emit('data', '\x1b[?2004h')
+    pty.emit('data', '← open sidebar · / commands · ? help · tab next tab')
+    assert.equal(session.displayReady, false, mode)
+    pty.emit('exit', { exitCode: 0 })
+  }
+})
+
+test('screen hints in a background PTY never produce native activity or approval events', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'claude', args: [], cwd: '.', screenCli: 'claude', detectApprovals: false,
+    spawnPty: fakeSpawnPty(pty) })
+  session.on('activity', () => assert.fail('native activity event'))
+  const notifications: string[] = []
+  session.on('desktop-event', event => notifications.push(event.type))
+  await session.start()
+  for (const [frame, expected] of [['────────\r\n❯ Try a task\r\n────────\r\n? for shortcuts', 'idle'],
+    ['Do you want to proceed?\r\n❯ 1. Yes\r\n2. No\r\nEsc to cancel', 'approval-needed']]) {
+    const changed = once(session, 'screen-activity', { signal: AbortSignal.timeout(3000) })
+    pty.emit('data', '\x1b[2J\x1b[H' + frame)
+    await changed
+    assert.equal(session.screenActivity, expected)
+    assert.equal(session.activity, null)
+    assert.equal(session.status, 'running')
+    assert.deepEqual(pty.written, [])
+  }
+  assert.deepEqual(notifications, [])
+  const exited = once(session, 'exit')
+  pty.emit('exit', { exitCode: 0 })
+  await exited
+  assert.deepEqual(notifications, ['session-completed'])
+  assert.equal(session.screenActivity, null)
 })

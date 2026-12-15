@@ -1,3 +1,4 @@
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -65,6 +66,124 @@ if (!process.versions.electron) {
       assert.equal(kills, 0)
       releaseSpawn({ pid: 0, onData() {}, onExit() {}, write() {}, resize() {}, kill() { kills++ }, dispose() {} })
       assert.equal((await creatingSlow).status, 'running'); await starting.dispose()
+      if (process.platform === 'linux') {
+        const previous = process.env.SHELL
+        const home = join(app.getPath('userData'), 'update')
+        await mkdir(home)
+        let installing = false
+        const update = new ProjectToolService({ ...options, userData: home, shuttingDown: () => installing })
+        update.terminalEnvironment = async () => ({ HOME: home, PATH: '/bin:/usr/bin', HISTFILE: '/dev/null' })
+        const action = request => update.terminalAction('p1', request)
+        const ready = () => until(() => {
+          try { return update.terminalsForUpdate().count === 2 } catch { return false }
+        }, 'two empty Bash prompts')
+        try {
+          process.env.SHELL = '/bin/bash'
+          update.showProject('p1')
+          const { id } = await action({ action: 'create', kind: 'local' })
+          const split = await action({ action: 'split', id })
+          await ready()
+          installing = true
+          for (const request of [{ action: 'create', kind: 'local' }, { action: 'restart', id }, { action: 'split', id }]) {
+            await assert.rejects(action(request), /closing/)
+          }
+          const batch = update.terminalsForUpdate()
+          await batch.verify()
+          const finalProbe = batch.verify()
+          await action({ action: 'write', id: split.id, text: 'unsaved' })
+          await finalProbe
+          assert.throws(() => batch.close(() => assert.fail('closed a stale batch')), /activity changed/)
+          assert.throws(() => update.terminalsForUpdate(), /could not verify/)
+          await action({ action: 'interrupt', id: split.id })
+          await ready()
+          const fresh = update.terminalsForUpdate()
+          await fresh.verify()
+          let closed = 0
+          await fresh.close(() => closed++)
+          assert.equal(closed, 2)
+          assert.equal(update.hasActiveTerminals(), false)
+          const remaining = await action({ action: 'list' })
+          assert.deepEqual(remaining.map(tab => [tab.id, tab.status]), [[id, 'disconnected']])
+          installing = false
+          assert.equal((await action({ action: 'start', id })).status, 'running')
+          assert.equal((await action({ action: 'read', id })).splitId, undefined)
+          const ended = await action({ action: 'split', id })
+          await ready()
+          await action({ action: 'write', id: ended.id, text: 'exit\r' })
+          await until(async () => (await action({ action: 'read', id: ended.id })).status === 'exited', 'split exited')
+          const parent = update.terminalsForUpdate()
+          assert.equal(parent.count, 1)
+          await parent.verify()
+          await parent.close(() => closed++)
+          assert.equal(closed, 3)
+          assert.equal(update.terminalBridges.size, 0)
+          assert.deepEqual((await action({ action: 'list' })).map(tab => tab.id), [id])
+        } finally {
+          if (previous === undefined) delete process.env.SHELL
+          else process.env.SHELL = previous
+          await update.dispose()
+        }
+      }
+      // A session's tab in its own window goes back to that session's panel, which only the main window shows: while the
+      // session is in its own window too, Return refuses and leaves the tab's window where it is.
+      {
+        const owner = '11111111-1111-4111-8111-111111111111', closed = [], activated = [], order = []
+        let ownerOut = true, gitBusy = false, busyDuringFlush = false
+        const windowed = new ProjectToolService({ ...options, userData: join(out, `windowed-${Date.now()}`),
+          windows: { open() {}, close(id) { closed.push(id); order.push(['close', id]) }, focus: () => true, window: () => null,
+            flush: async id => { await delay(50); order.push(['flush', id]); if (busyDuringFlush) gitBusy = true } },
+          gitBusy: () => gitBusy,
+          ownerPanelShown: (_profileId, id) => !(ownerOut && id === owner),
+          activateProject: async (profileId, ownerId) => { activated.push([profileId, ownerId]) } })
+        windowed.showProject('p1')
+        await windowed.action('p1', { type: 'add', kind: 'git' }, { ownerId: owner })
+        const git = windowed.state().projects[0].tabs.find(tab => tab.kind === 'git')
+        assert.equal(git.ownerId, owner)
+        await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true)
+        // A Git (or File) tab's window reaches no MyTerminal feature: those belong to terminal windows.
+        await assert.rejects(windowed.terminalFeature('p1', 'settings:getAll', [], git.id, null), /does not belong to this window/)
+        await assert.rejects(windowed.returnToolToPanel('p1', git.id), /session is open in its own window/)
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true, 'the tab stays in its window')
+        assert.deepEqual(closed, [])
+        assert.deepEqual(activated, [], 'nothing is brought forward for a refused return')
+        ownerOut = false
+        await windowed.returnToolToPanel('p1', git.id)
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, undefined)
+        assert.deepEqual(closed, [git.id])
+        assert.deepEqual(activated, [['p1', owner]])
+        // Unloading the session keeps its Git tab: its window sends what it holds (an edit not yet sent) before it closes.
+        await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        // Not while a Git write runs (its window clears a committed message when the write ends), checked again after the save.
+        order.length = 0; gitBusy = true
+        await assert.rejects(windowed.releaseSession('tab-1', true), /Wait for the Git operation to finish/)
+        assert.deepEqual(order, [], 'a running write: nothing is saved or closed')
+        order.length = 0; gitBusy = false; busyDuringFlush = true
+        await assert.rejects(windowed.releaseSession('tab-1', true), /Wait for the Git operation to finish/)
+        assert.deepEqual(order, [['flush', git.id]], 'a write started while saving: the window stays')
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true, 'and the tab stays in it')
+        gitBusy = false; busyDuringFlush = false
+        // The session's browser page asks whether to leave first; the Git window stays editable meanwhile, so it is saved
+        // after that answer (a stand-in browser group with one page of the session's).
+        let pages = [{ id: 7 }]
+        windowed.groups.set('p1', { generation: 'g', browser: { pageList: () => pages, openerOf: () => undefined, selectUiPage() {}, setBounds() {}, dispose: async () => {},
+          closePage: async id => { await delay(50); order.push(['page', id]); pages = pages.filter(page => page.id !== id); return true } } })
+        windowed.projects.get('p1').tabs.push({ id: 'page-tab', kind: 'browser', ownerId: owner, pageId: 7, title: 'page' })
+        order.length = 0
+        const finishUnload = await windowed.releaseSession('tab-1', true)
+        finishUnload?.()
+        windowed.groups.delete('p1')
+        assert.deepEqual(order, [['page', 7], ['flush', git.id], ['close', git.id]], 'the kept Git window is flushed after the page closes, then closed')
+        const kept = windowed.state().projects[0].tabs.find(tab => tab.id === git.id)
+        assert.ok(kept, 'unloading keeps the tab'); assert.equal(kept.detached, undefined, 'and docks it')
+        // Closing the session drops the tab and its drafts: nothing is flushed.
+        await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        order.length = 0
+        const finishClose = await windowed.releaseSession('tab-1', false)
+        finishClose?.()
+        assert.deepEqual(order, [['close', git.id]], 'a closed session does not wait for its Git window')
+        await windowed.dispose()
+      }
       const env = await prepareBrowserSessionEnvironment(join(out, `sessions-${Date.now()}`), 'tab-1', process.env)
       await tools.startBridge('tab-1', 'p1', env.COPILOT_DESKTOP_BROWSER_STATE)
       const endpoint = JSON.parse(await readFile(env.COPILOT_DESKTOP_BROWSER_STATE, 'utf8'))

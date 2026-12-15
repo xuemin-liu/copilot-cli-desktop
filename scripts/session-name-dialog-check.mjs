@@ -1,6 +1,7 @@
 // Naming a new session in the real app: the real main process, real Copilot CLI sessions, real clicks and typing. Every way
 // to start a fresh session opens one dialog with the project's name greyed out as the default; OK keeps it, typing
 // replaces it, and a project that starts sessions in a worktree previews the worktree name. Isolated data folders.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -62,12 +63,14 @@ if (!process.versions.electron) {
     }
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    // One project explicitly starts in its folder. The other inherits the Desktop worktree default.
+    const workspaceDefaults = structuredClone(DEFAULT_DESKTOP_CONFIG.workspaceDefaults)
+    workspaceDefaults.launch.worktree = true
     const project = createWorkspaceProfile(projects.project)
-    // A project whose fresh sessions start in a worktree. The check never starts one there, so no worktree is created in it.
-    const trees = createWorkspaceProfile(projects.trees)
-    trees.launch = { ...trees.launch, worktree: true }
-    trees.defaultResumeMode = 'new'
-    await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [project, trees], activeProfileId: project.id,
+    project.overriddenFields.push('launch.worktree')
+    const trees = createWorkspaceProfile(projects.trees, 'default', 'new')
+    trees.launch = { ...workspaceDefaults.launch }
+    await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, workspaceDefaults, profiles: [project, trees], activeProfileId: project.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')
     await app.whenReady()
@@ -133,7 +136,7 @@ if (!process.versions.electron) {
     assert.doesNotMatch(shown.hint, /worktree/, 'no worktree preview for a project without worktrees')
     assert.equal(shown.worktree, false, 'the start-in choice follows the project setting: the project folder')
     assert.deepEqual(shown.startIn, ['folder', 'new'], 'no existing worktrees to offer yet')
-    assert.equal(shown.sharedOverrides, true, 'the Local Overrides box follows the Settings default: shared')
+    assert.equal(shown.sharedOverrides, null, 'Local Overrides are set on the project browser, outside session launch settings')
     assert.equal(await ui(`getComputedStyle(document.querySelector('#input-dialog-value'), '::placeholder').color !== getComputedStyle(document.querySelector('#input-dialog-value')).color`), true, 'the default is shown greyed out')
     await writeFile(join(out, 'default-name.png'), (await main.webContents.capturePage()).toPNG())
     press('Return')
@@ -172,7 +175,7 @@ if (!process.versions.electron) {
     await until('!!document.querySelector(".input-dialog")', 'dialog for the worktree project')
     shown = await dialog()
     assert.equal(shown.placeholder, 'trees')
-    assert.equal(shown.worktree, true, 'the start-in choice follows the project setting: a new worktree')
+    assert.equal(shown.worktree, true, 'the start-in choice inherits the Desktop default: a new worktree')
     assert.match(shown.hint, /own Git worktree and branch, desktop-trees-…/)
     type('Fix login race')
     await until(`/desktop-fix-login-race-…/.test(document.querySelector('.input-dialog .fork-hint')?.innerText ?? '')`, 'preview follows the typed name')
@@ -193,20 +196,20 @@ if (!process.versions.electron) {
     type('In a worktree')
     await choose('new')
     await until(`/desktop-in-a-worktree-…/.test(document.querySelector('.input-dialog .fork-hint')?.innerText ?? '')`, 'preview for the chosen worktree')
-    await click('input[name="shared-overrides"]')
-    await until(`!document.querySelector('input[name="shared-overrides"]').checked`, 'own Local Overrides for this session')
     await delay(300)
     await writeFile(join(out, 'worktree-chosen.png'), (await main.webContents.capturePage()).toPNG())
     press('Return')
     await until(`(async () => (await window.copilotDesktop.getState()).tabs.find(tab => tab.title === 'In a worktree' && tab.worktree))()`, 'the session runs in its own worktree')
     const worktree = (await ui('window.copilotDesktop.getState()')).tabs.find(tab => tab.title === 'In a worktree').worktree
     assert.match(worktree.branch ?? '', /^desktop-in-a-worktree-[0-9a-f]{6}$/, JSON.stringify(worktree))
-    assert.equal(JSON.parse(await readFile(join(userData, 'desktop.json'), 'utf8')).profiles.find(entry => entry.id === project.id).launch.worktree, false, 'the project setting is unchanged')
+    const saved = JSON.parse(await readFile(join(userData, 'desktop.json'), 'utf8'))
+    assert.equal(saved.workspaceDefaults.launch.worktree, true, 'starting a session leaves the Desktop default intact')
+    const savedProject = saved.profiles.find(entry => entry.id === project.id)
+    assert.equal(savedProject.launch.worktree, false, 'the project setting is unchanged')
+    assert.ok(savedProject.overriddenFields.includes('launch.worktree'), 'the folder choice remains pinned')
+    assert.ok(!saved.profiles.find(entry => entry.id === trees.id).overriddenFields.includes('launch.worktree'), 'the other project still inherits')
     results.worktreeChosen = worktree.branch
-    const chosenTab = (await ui('window.copilotDesktop.getState()')).tabs.find(tab => tab.title === 'In a worktree')
-    assert.equal(chosenTab.privateOverrides, true, 'its browser keeps Local Overrides to itself')
-    assert.equal((await ui('window.copilotDesktop.getState()')).tabs.filter(tab => tab.privateOverrides).length, 1, 'only that session')
-    results.privateOverridesChosen = true
+    results.workspaceWorktreeDefaults = true
 
     // The worktree that session made is now offered to the next one: it starts there, with no new worktree, and says so.
     await click(`[aria-label="New session in ${project.name}"]`)

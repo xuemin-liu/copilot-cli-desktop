@@ -1,3 +1,4 @@
+import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hostPath } from './host-path.js'
 import { tmpdir } from 'node:os'
@@ -18,14 +19,23 @@ export async function prepareSessionWorktree(
   const name = flag.slice('--worktree='.length)
   // Only intercept worktrees named by the desktop, never arbitrary paths or CLI options.
   if (!DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name')
-  if (!runGit) {
-    const executable = await resolveGitExecutable({ env: options.env })
-    if (!executable) throw new Error('Git is required to create a session worktree')
-    const runner = new GitRunner({ gitPath: executable.path, baseEnvironment: options.env,
-      hooksDirectory: join(tmpdir(), 'copilot-desktop-no-hooks') })
-    runGit = request => runner.run(request)
+  if (runGit) return createSessionWorktree(args, options, flag, name, runGit)
+  const executable = await resolveGitExecutable({ env: options.env })
+  if (!executable) throw new Error('Git is required to create a session worktree')
+  // A folder of our own for this call: a fixed name in a shared temp folder could already exist, made by someone else
+  // with hooks in it, and `core.hooksPath` would run them. mkdtemp makes it new and readable only by this user.
+  const hooksDirectory = await mkdtemp(join(tmpdir(), 'copilot-desktop-no-hooks-'))
+  try {
+    const runner = new GitRunner({ gitPath: executable.path, baseEnvironment: options.env, hooksDirectory })
+    return await createSessionWorktree(args, options, flag, name, request => runner.run(request))
+  } finally {
+    await rm(hooksDirectory, { recursive: true, force: true }).catch(() => {})
   }
-  const execute = runGit
+}
+
+async function createSessionWorktree(
+  args: string[], options: SpawnOptions, flag: string, name: string, execute: RunGit,
+): Promise<{ args: string[]; options: SpawnOptions }> {
   const run = async (request: GitRunOptions): Promise<GitRunResult> => {
     const result = await execute({ ...request, signal: options.signal })
     if (!gitSucceeded(result)) {

@@ -61,7 +61,7 @@ export async function runBrowserCertificateCheck() {
     await screenshot(main, '02-advanced')
     await click(main, `${panel} .browser-certificate-proceed`)
     await until(() => requests.includes('/'), 'Proceed reaches the site')
-    await until(() => ui(main, `document.querySelector('${panel} .browser-certificate') === null && document.querySelector('${panel} .browser-not-secure') !== null`), 'page shown as not secure')
+    await until(() => ui(main, `document.querySelector('${panel} .browser-certificate') === null && document.querySelector('${panel} .browser-not-secure')?.checkVisibility()`), 'page shown as not secure')
     const view = await until(() => main.contentView.children.find(child => child.webContents?.getURL() === siteUrl && child.getVisible()), 'page visible in the panel')
     await until(() => view.webContents.getTitle() === 'Certificate page', 'page loaded')
     assert.equal((await ui(main, `window.copilotDesktop.browserState(${id})`)).error, null)

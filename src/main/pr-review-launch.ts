@@ -174,7 +174,7 @@ export async function removeReviewerAreaDetailed(
           if (delayMs > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
         }
         try {
-          await git(runner, area.project, ['worktree', 'remove', '--', checkout])
+          await withLocalGitWorktreeLock(runner, area.project, () => git(runner, area.project, ['worktree', 'remove', '--', checkout]))
           removedWorktree = true
           break
         } catch (error) {
@@ -211,7 +211,9 @@ export async function removeReviewerAreaDetailed(
       // Git removes a worktree only while it has no changes (never --force here), so what may be left is not the person's.
       detached = true
     }
-    if (REVIEW_REF.test(area.ref)) await git(runner, area.project, ['update-ref', '-d', area.ref]).catch(() => '')
+    if (REVIEW_REF.test(area.ref)) {
+      await withLocalGitWorktreeLock(runner, area.project, () => git(runner, area.project, ['update-ref', '-d', area.ref])).catch(() => '')
+    }
   }
   try {
     // `plainFs`: the checkout holds `.asar` files, which Electron's own `rm` cannot delete and then locks for good.
@@ -241,6 +243,82 @@ export async function writeReviewerPolicy(area: ReviewerArea, roots: Omit<Review
   return policy
 }
 export const verifyReviewerPolicy = (area: ReviewerArea, policy: ReviewerPolicy): Promise<void> => verifyReviewerHome(area.home, policy.denied, policy.readonly)
+
+const localRepoLocks = new Map<string, Promise<void>>()
+const originFetchLocks = new Map<string, Promise<void>>()
+
+async function repoLockKey(
+  runner: GitRunner,
+  cwd: string,
+  prefix: readonly string[] = [],
+  signal?: AbortSignal,
+): Promise<string> {
+  const raw = await git(runner, cwd, [...prefix, 'rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', signal).catch(() => '')
+  const resolved = raw ? await realPath(resolve(cwd, raw)) : await realPath(resolve(cwd))
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+async function withKeyLock<T>(
+  locks: Map<string, Promise<void>>,
+  key: string,
+  fn: () => Promise<T>,
+  options?: ReviewLaunchAbortOptions,
+): Promise<T> {
+  throwIfLaunchCancelled(options)
+  const previous = locks.get(key)
+  let release!: () => void
+  const next = new Promise<void>((resolveGate) => { release = resolveGate })
+  const tail = (previous ?? Promise.resolve()).catch(() => {}).then(() => next)
+  locks.set(key, tail)
+  void tail.finally(() => {
+    if (locks.get(key) === tail) locks.delete(key)
+  })
+  let released = false
+  const unlock = (): void => {
+    if (released) return
+    released = true
+    release()
+  }
+  try {
+    if (previous) {
+      const signal = options?.signal
+      if (signal) {
+        await new Promise<void>((resolveWait, rejectWait) => {
+          if (signal.aborted) { rejectWait(new Error('Reviewer launch cancelled')); return }
+          const onAbort = (): void => rejectWait(new Error('Reviewer launch cancelled'))
+          signal.addEventListener('abort', onAbort, { once: true })
+          void previous.catch(() => {}).then(() => {
+            signal.removeEventListener('abort', onAbort)
+            resolveWait()
+          })
+        })
+      } else {
+        await previous.catch(() => {})
+      }
+    }
+    throwIfLaunchCancelled(options)
+    return await fn()
+  } finally {
+    unlock()
+  }
+}
+
+/**
+ * Serializes fast local Git worktree/ref mutations per canonical `--git-common-dir` so concurrent reviewer runs
+ * (or session worktree cleanups) in the same repository do not contend on `packed-refs.lock` or worktree metadata.
+ * Slow network fetches stay outside this lock.
+ */
+export async function withLocalGitWorktreeLock<T>(
+  runner: GitRunner,
+  cwd: string,
+  fn: () => Promise<T>,
+  options?: ReviewLaunchAbortOptions,
+  prefix: readonly string[] = [],
+): Promise<T> {
+  throwIfLaunchCancelled(options)
+  const key = await repoLockKey(runner, cwd, prefix, options?.signal)
+  return withKeyLock(localRepoLocks, key, fn, options)
+}
 
 export interface ReviewLaunchAbortOptions {
   signal?: AbortSignal | undefined
@@ -328,7 +406,7 @@ export async function cloneForReview(runner: GitRunner, project: string, origin:
   const fetched = await git(runner, area.project, ['rev-parse', '--verify', area.ref], 'read')
   if (fetched !== snapshot.head) throw new Error('GitHub moved the pull request again while it was fetched; the next check tries again')
   if (snapshot.base) await ensureCommitIn(runner, area.project, [], origin, snapshot.base)
-  await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, snapshot.head])
+  await withLocalGitWorktreeLock(runner, area.project, () => git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, snapshot.head]))
   // Read once now, before any sandboxed command has run in the worktree; from then on the desktop names these itself.
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read')
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read')
@@ -417,13 +495,18 @@ async function ensureOriginBranchCommit(
   throwIfLaunchCancelled(options)
   const trimmedOrigin = origin.trim()
   if (trimmedOrigin) {
-    await git(
-      runner,
-      cwd,
-      [...prefix, 'fetch', '--quiet', '--no-tags', '--', trimmedOrigin, '+refs/heads/*:refs/remotes/origin/*'],
-      'network',
-      options?.signal,
-    ).catch(() => {})
+    const repoKey = await repoLockKey(runner, cwd, prefix, options?.signal)
+    await withKeyLock(originFetchLocks, `${repoKey}\0${trimmedOrigin}`, async () => {
+      if (await isOnOriginBranch(runner, cwd, prefix, sha, options?.signal)) return
+      throwIfLaunchCancelled(options)
+      await git(
+        runner,
+        cwd,
+        [...prefix, 'fetch', '--quiet', '--no-tags', '--', trimmedOrigin, '+refs/heads/*:refs/remotes/origin/*'],
+        'network',
+        options?.signal,
+      ).catch(() => {})
+    }, options)
   }
   throwIfLaunchCancelled(options)
   if (!await isOnOriginBranch(runner, cwd, prefix, sha, options?.signal)) {
@@ -511,9 +594,11 @@ export async function prepareAgnosticReviewWorktree(
   await ensureOriginBranchCommit(runner, area.project, [], origin, head, options)
   await ensureOriginBranchCommit(runner, area.project, [], origin, base, options)
   throwIfLaunchCancelled(options)
-  await git(runner, area.project, ['update-ref', area.ref, head], 'write', options?.signal)
-  throwIfLaunchCancelled(options)
-  await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, head], 'write', options?.signal)
+  await withLocalGitWorktreeLock(runner, area.project, async () => {
+    await git(runner, area.project, ['update-ref', area.ref, head], 'write', options?.signal)
+    throwIfLaunchCancelled(options)
+    await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, head], 'write', options?.signal)
+  }, options)
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read', options?.signal)
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)
 }
@@ -533,9 +618,11 @@ export async function prepareMeetingReviewWorktree(
   if (!SHA.test(commit)) throw new Error('Invalid commit')
   throwIfLaunchCancelled(options)
   area.project = resolve(project)
-  await git(runner, area.project, ['update-ref', area.ref, commit], 'write', options?.signal)
-  throwIfLaunchCancelled(options)
-  await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, commit], 'write', options?.signal)
+  await withLocalGitWorktreeLock(runner, area.project, async () => {
+    await git(runner, area.project, ['update-ref', area.ref, commit], 'write', options?.signal)
+    throwIfLaunchCancelled(options)
+    await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, commit], 'write', options?.signal)
+  }, options)
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read', options?.signal)
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)
 }
@@ -561,7 +648,7 @@ export async function refreshAgnosticReviewWorktree(
   await ensureOriginBranchCommit(runner, area.root, reviewGit(area, []), origin, base)
   await ensureOriginBranchCommit(runner, area.root, reviewGit(area, []), origin, head)
   if (REVIEW_REF.test(area.ref)) {
-    await git(runner, area.root, reviewGit(area, ['update-ref', area.ref, head]), 'write')
+    await withLocalGitWorktreeLock(runner, area.root, () => git(runner, area.root, reviewGit(area, ['update-ref', area.ref, head]), 'write'), undefined, reviewGit(area, []))
   }
   if (current === head) return head
   await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))

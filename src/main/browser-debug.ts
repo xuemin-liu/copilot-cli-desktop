@@ -36,9 +36,12 @@ import { CertificateExceptions, certificateCanProceed, certificateHost, type Cer
 import { BrowserZoom, nextZoomFactor, zoomSite } from './browser-zoom.js'
 import { contextMenuItems, type ContextMenuId, type ContextMenuInput } from './browser-context-menu.js'
 import { BrowserHistory } from './browser-history.js'
-import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar } from './browser-popout-toolbar.js'
+import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, toolbarHeight, type BrowserPopoutToolbar, type ToolbarCommand, type ToolbarRecording, type ToolbarReview } from './browser-popout-toolbar.js'
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
+import { BrowserRecorder } from './browser-recorder.js'
+import type { RecordedAction, RecordingLog, RecordingPage } from './browser-recording.js'
+import { recordingUrl } from './browser-record-privacy.js'
 import type { ConsoleMessage } from './browser-test-console.js'
 
 const MAX_ENTRIES = 300
@@ -70,6 +73,9 @@ interface BrowserPage {
   contents: WebContents
   view: WebContentsView
   tools: WebContentsView | null
+  /** Where the DevTools view is mounted: the browser's window (shown in the panel), the page's own window, or nowhere. */
+  toolsHost: 'owner' | 'window' | null
+  /** Whether the page belongs in the browser's window: its view (unless it has a window of its own) and its panel DevTools. */
   attached: boolean
   loading: boolean
   error: string | null
@@ -81,8 +87,10 @@ interface BrowserPage {
   panel: 'console' | 'network' | 'sources' | null
   /** Local Overrides as this page's running DevTools last reported it. */
   overrides: OverridesSetting | null
-  /** The page's own window, when it opened as a popup window instead of a tab; its DevTools still shows in the browser. */
+  /** The page's own window, when it opened as a popup window or was popped out of the panel. */
   window: BaseWindow | null
+  /** The controls of that window. */
+  chrome: WindowChrome | null
   /** The page that opened it, selected again when a popup window closes. */
   opener: number | null
   /** When someone last clicked, tapped or typed in the page (0 once a popup window used it). */
@@ -91,7 +99,75 @@ interface BrowserPage {
   certificateFailure: CertificateFailure | null
   /** The refused certificate the user is being asked about; the panel shows this warning in place of the page. */
   certificateWarning: CertificateFailure | null
+  /** The error of the last failed load, which the next navigation to another document replaces. */
+  loadFailure: string | null
 }
+
+/** A page window's toolbar and layout: the page fills it below the toolbar, with its DevTools docked below the page. */
+interface WindowChrome {
+  readonly window: BaseWindow
+  readonly toolbar: BrowserPopoutToolbar
+  controlsOpen: boolean
+  height: number
+  /** An address the toolbar refused, shown until the next accepted one. */
+  addressError: string | null
+  /** A Record or Stop from this window still under way: further ones are ignored until it settles. */
+  pending: 'starting' | 'stopping' | null
+  /** What the last Record, Stop or review action came to, until the next one, a navigation from the toolbar, or a change
+   * of the recording state or owner it was about (`noticeContext`). */
+  notice: string | null
+  noticeContext: string | null
+  /** The review of the recording this window's own Stop ended, while it waits for its owner; once it no longer applies
+   * (closed, shared or discarded anywhere, the page acting for another owner, a new run of the owner) it is gone. */
+  review: WindowReviewState | null
+  /** A Save JSON or Add to prompt from this window's review still under way. */
+  reviewBusy: boolean
+  /** The review a "stopped from another surface" notice is about: the notice goes once that review stops waiting. */
+  noticeReview: { owner: string; id: string } | null
+  fit(): void
+  /** Remove what the window added to its page, once. */
+  dispose(): void
+}
+
+/**
+ * Recording from a page window's toolbar, for browsers whose recordings have an owner to review them (project browsers).
+ * Each call names the window's page; the owner and the pages recorded are the same as for that page's panel.
+ */
+export interface WindowRecordControl {
+  state(pageId: number): ToolbarRecording
+  /** Whom the window records for: a notice about one no longer applies to another. */
+  context(pageId: number): string
+  start(pageId: number): Promise<void>
+  /** Stops the run the page records for: whose it was (its `context` then), the review it waits in, and whether this call
+   * made the stop or joined one another surface made. */
+  stop(pageId: number): Promise<{ owner: string; reviewId: string; initiated: boolean }>
+  /** That review while the page still records for `owner` and the review waits. */
+  review(pageId: number, owner: string, reviewId: string): WindowReview | null
+  rename(pageId: number, owner: string, reviewId: string, name: string): void
+  /** Close, Discard, Save JSON or Add to prompt; resolves with what the window says after it. `still` says whether the
+   * window still shows that review. */
+  act(pageId: number, owner: string, reviewId: string, action: WindowReviewAction, labels: boolean, window: BaseWindow, still: () => boolean): Promise<string | null>
+}
+export type WindowReviewAction = 'review-prompt' | 'review-save' | 'review-close' | 'review-discard'
+export interface WindowReview {
+  id: string
+  name: string
+  meta: string
+  labelsAvailable: boolean
+  canShare: boolean
+  lines(labels: boolean): readonly string[]
+}
+interface WindowReviewState {
+  readonly owner: string
+  readonly id: string
+  labels: boolean
+  /** The timeline for one labels choice, kept while it is shown. */
+  lines: { labels: boolean; value: readonly string[] } | null
+}
+const STOPPED_ELSEWHERE = 'Recording stopped from another surface; review it in the Browser panel.'
+
+/** DevTools takes this share of a page window below its toolbar, as Chrome docks it at the bottom. */
+const WINDOW_DEVTOOLS_SHARE = 0.45
 
 /** Input that lets a page open a popup window, and how long it lasts: Chromium's transient user activation. */
 const ACTIVATING_INPUT = new Set(['mouseDown', 'mouseUp', 'rawKeyDown', 'keyDown', 'char', 'touchEnd', 'gestureTap'])
@@ -99,9 +175,17 @@ const ACTIVATION_MS = 5000
 
 /** Own browser session, with native Chromium DevTools, scoped reading and CLI telemetry.
  * Capture uses Electron events, so opening DevTools cannot detach a CDP collector. */
+/** The workflow recording running in this browser: whose it is, which pages it may cover, and the page last selected. */
+interface ActiveRecording {
+  recorder: BrowserRecorder; owner: string; eligible: (pageId: number) => boolean; selected: number | null
+  /** The stop under way: a second Stop (from the panel or a page window) waits for it instead of stopping again. */
+  stopping?: Promise<RecordingLog> | undefined
+}
+
 export class BrowserDebug {
   private readonly pages = new Map<number, BrowserPage>()
   private activePageId = 0
+  private recording: ActiveRecording | null = null
   private preferencesWork: Promise<void> | null = null
   private preparingPreferences = false
   private storage!: Session
@@ -145,6 +229,7 @@ export class BrowserDebug {
    * popups stay tabs. */
   private readonly popupWindows: () => boolean
   private readonly onReturnToPanel: ((pageId: number) => void | Promise<void>) | undefined
+  private readonly recordControl: WindowRecordControl | undefined
   /** The user focused a page, in the panel or in its own window. */
   private readonly onPageFocus: ((pageId: number) => void) | undefined
   private readonly history: BrowserHistory
@@ -162,10 +247,17 @@ export class BrowserDebug {
   }
 
   constructor(private owner: BrowserWindow, private readonly settingsPath: string,
-    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void } = {}) {
+    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
     this.projectMode = options.projectMode === true
-    this.changed = () => { if (!this.disposed) queueMicrotask(() => options.changed?.()) }
+    this.changed = () => {
+      if (!this.disposed) queueMicrotask(() => {
+        // Page windows show their own page's state; the panel shows the rest.
+        for (const page of this.pages.values()) this.syncWindow(page)
+        options.changed?.()
+      })
+    }
     this.onReturnToPanel = options.onReturnToPanel
+    this.recordControl = options.recordControl
     this.onPageFocus = options.onPageFocus
     this.panelAllowsPage = options.panelAllowsPage ?? (() => true)
     this.onPopup = options.onPopup
@@ -204,8 +296,15 @@ export class BrowserDebug {
     }
     this.reader = new BrowserReader({ pages: () => [...this.pages.values()].map(page => page.contents),
       panelAllowsPage: this.panelAllowsPage,
+      opener: id => this.pages.get(id)?.opener ?? null,
       active: () => this.activePageId, select: id => { this.selectPage(id) }, owner: id => this.pages.get(id)?.window ?? this.owner,
-      recording: () => this.state.recordingNetwork, visible: id => { const page = this.pages.get(id); return Boolean(page && (page.window || page.attached && this.bounds) && page.view.getVisible()) },
+      recording: () => this.state.recordingNetwork, visible: id => this.pageVisible(id),
+      backgroundReady: id => {
+        const page = this.pages.get(id)
+        if (!page || page.certificateWarning || (!page.window && !page.attached)) return false
+        const { width, height } = page.view.getBounds()
+        return width > 0 && height > 0
+      },
       evidence: (pageId, startedAt, after) => {
         const slice = after === undefined ? null : this.consoleBuffer.slice(pageId, after)
         return { console: slice ? slice.entries : this.state.console.filter(entry => entry.pageId === pageId && entry.timestamp >= startedAt).slice(-100),
@@ -233,7 +332,9 @@ export class BrowserDebug {
     // Another browser changing a site's zoom changes it here too, as in one Chrome profile.
     this.unsubscribeZoom = this.zoom.subscribe((site, factor) => {
       for (const page of this.pages.values()) {
-        if (!page.contents.isDestroyed() && zoomSite(page.contents.getURL()) === site && page.contents.getZoomFactor() !== factor) page.contents.setZoomFactor(factor)
+        if (page.contents.isDestroyed() || zoomSite(page.contents.getURL()) !== site || page.contents.getZoomFactor() === factor) continue
+        page.contents.setZoomFactor(factor)
+        this.syncWindow(page)
       }
     })
   }
@@ -262,7 +363,8 @@ export class BrowserDebug {
       const closed = new AbortController()
       const abort = (): void => closed.abort()
       contents.once('destroyed', abort)
-      void browser.sitePermissions.request(target.origin, target.permission, closed.signal, browser.askPermission)
+      void browser.sitePermissions.request(target.origin, target.permission, closed.signal,
+        (...args) => browser.reader.testingHidden(contents.id) ? Promise.resolve(null) : browser.askPermission(...args))
         .finally(() => { contents.off('destroyed', abort) }).then(callback, () => callback(false))
     })
     session.on('will-download', event => event.preventDefault())
@@ -307,7 +409,7 @@ export class BrowserDebug {
   hasPage(id: number): boolean { return this.pages.has(id) && !this.pages.get(id)!.contents.isDestroyed() }
   /** Read UI selection without refreshing reader state or validating a command cursor. */
   get uiPageId(): number { return this.activePageId }
-  selectUiPage(id: number): void { if (this.activePageId !== id) { this.selectPage(id); this.changed() } }
+  selectUiPage(id: number): void { if (this.activePageId !== id) { this.selectPage(id); this.recordSelection(id); this.changed() } }
   createPage(): number {
     const limit = this.canCreatePage(); if (limit) throw new Error(limit)
     const page = this.addPage(new WebContentsView({ webPreferences: { session: this.storage, sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: true } }), false)
@@ -320,25 +422,50 @@ export class BrowserDebug {
     this.pendingClose.set(id, operation)
     try { return await operation } finally { this.pendingClose.delete(id) }
   }
+  private pageVisible(id: number): boolean {
+    const page = this.pages.get(id)
+    return Boolean(page && (page.window || page.attached && this.bounds) && page.view.getVisible())
+  }
+
+  windowState(id: number): { window: boolean; ready: boolean } {
+    const page = this.pages.get(id)
+    if (!page || page.contents.isDestroyed()) throw new Error('Browser page closed')
+    const host = page.window ?? this.owner
+    return { window: page.window !== null, ready: this.pageVisible(id) && host.isVisible() && !host.isMinimized() }
+  }
+
+  get windowMoveBusy(): boolean {
+    return this.recording !== null || this.pendingClose.size > 0 || this.reader.windowMoveBusy
+      || [...this.pages.values()].some(page => page.chrome?.reviewBusy)
+  }
+
   popOutPage(id: number): void {
     const page = this.pages.get(id); if (!page) throw new Error('Browser page closed')
     if (page.window) {
       if (page.window.isMinimized()) page.window.restore()
       page.window.show(); page.window.focus(); return
     }
+    // The panel's DevTools for this page closes with it, as Return leaves it: the window opens its own on request.
+    if (this.reader.testingPage(id)) this.reader.stopTest({ reason: 'page-hidden' })
+    this.leavePanelTools(page)
     this.detach(page)
     page.window = new BaseWindow({ width: 1000, height: 750, minWidth: 280, minHeight: 180, backgroundColor: '#171b22', title: page.contents.getTitle() || 'Browser' })
     page.window.setMenu(null)
-    this.showInWindow(page, page.window, true)
-    this.changed()
+    this.showInWindow(page, page.window)
+    this.recordPage(id, { type: 'window', change: 'popped-out' })
+    this.layout(); this.changed()
   }
   returnPage(id: number): void {
     const page = this.pages.get(id); if (!page?.window) return
+    if (this.reader.testingPage(id)) this.reader.stopTest({ reason: 'page-hidden' })
     const window = page.window
+    this.mountTools(page, null)
+    page.chrome?.dispose()
     window.contentView.removeChildView(page.view)
     this.detach(page)
     page.window = null
     window.destroy()
+    this.recordPage(id, { type: 'window', change: 'returned' })
     this.layout(); this.changed()
   }
   private controlState(pageId: number): BrowserDebugState {
@@ -361,17 +488,23 @@ export class BrowserDebug {
     return undefined
   }
 
-  private addPage(view: WebContentsView, activate: boolean, window: BaseWindow | null = null, opener: number | null = null): BrowserPage {
+  /** `popup`: the opener's page opened this one itself (window.open or a link with a target), not a person. */
+  private addPage(view: WebContentsView, activate: boolean, window: BaseWindow | null = null, opener: number | null = null, popup = false): BrowserPage {
     const contents = view.webContents
     const storage = contents.session
-    const page: BrowserPage = { contents, view, tools: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null }
+    const page: BrowserPage = { contents, view, tools: null, toolsHost: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, chrome: null, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null, loadFailure: null }
     this.pages.set(contents.id, page)
     if (opener !== null) this.onPopup?.(contents.id, opener)
-    this.reader.add(contents)
-    if (activate) { this.endFind(); this.reader.stopTest(); this.activePageId = contents.id; this.state.view = 'page' }
+    this.reader.add(contents, popup && opener !== null ? opener : undefined)
+    this.followRecording(contents.id)
+    if (activate) {
+      this.endFind()
+      this.reader.stopTest(popup && opener !== null ? { reason: 'popup-selected', pageId: contents.id, openerId: opener } : { reason: 'page-selected', pageId: contents.id })
+      this.activePageId = contents.id; this.state.view = 'page'
+    }
     if (window) this.showInWindow(page, window)
     contents.setWindowOpenHandler(details => {
-      if (this.disposed) return { action: 'deny' }
+      if (this.disposed || this.reader.testingHidden(page.contents.id)) return { action: 'deny' }
       try { if (details.url && details.url !== 'about:blank') parseSafeHttpUrl(details.url) }
       catch {
         page.error = 'This browser opens HTTP and HTTPS links only.'
@@ -406,7 +539,7 @@ export class BrowserDebug {
           const activated = Date.now() - page.activatedAt < ACTIVATION_MS
           const window = details.disposition === 'new-window' && activated && (this.projectMode ? page.window !== null : this.popupWindows()) ? this.popupWindow(options, page) : null
           if (window) page.activatedAt = 0
-          const childPage = this.addPage(child, !this.projectMode && details.disposition !== 'background-tab' && !window, window, page.contents.id)
+          const childPage = this.addPage(child, !this.projectMode && details.disposition !== 'background-tab' && !window, window, page.contents.id, true)
           this.startPopupOverrides(page, childPage)
           this.layout()
           // Electron supplies no guest for browser-initiated background links.
@@ -435,11 +568,7 @@ export class BrowserDebug {
       const handled = ((): boolean => {
         if (this.projectMode && command && !input.shift && key === 'w') { void this.closePage(contents.id).catch(error => this.reportError(String(error))); return true }
         if (this.projectMode && command && !input.shift && key === 't') { this.onNewTab?.(contents.id); return true }
-        if (command && !input.shift && key === 'w' && page.window) { page.window.close(); return true }
-        if ((key === 'f12' || (command && input.shift && key === 'i')) && page.window) {
-          void this.inspectPage(page).catch(error => this.reportError(String(error)))
-          return true
-        }
+        if (page.window && this.windowShortcut(page, input)) return true
         if (!selected) return false
         if (command && (key === '=' || key === '+')) { this.action('zoom-in'); return true }
         if (command && (key === '-' || key === '_')) { this.action('zoom-out'); return true }
@@ -470,6 +599,10 @@ export class BrowserDebug {
     contents.on('did-start-loading', () => { page.loading = true })
     contents.on('did-start-navigation', details => {
       if (!details.isMainFrame || details.isSameDocument) return
+      if (page.chrome) page.chrome.addressError = null
+      // A failed load's error belongs to that load: the new document reports its own failure, if any.
+      if (page.loadFailure !== null && page.error === page.loadFailure) page.error = null
+      page.loadFailure = null
       page.certificateFailure = null
       if (page.certificateWarning) { page.certificateWarning = null; this.layout() }
       if (this.findQuery && this.activePageId === contents.id) { this.stopFind(); this.notifyShortcut('find-close') }
@@ -483,9 +616,10 @@ export class BrowserDebug {
     contents.on('did-stop-loading', () => { page.loading = false })
     contents.on('did-fail-load', (_event, code, description, _url, main) => {
       if (!main || code === -3) return
-      page.error = sanitizedText(description)
+      page.error = page.loadFailure = sanitizedText(description)
       if (page.certificateFailure) {
         page.certificateWarning = page.certificateFailure
+        if (this.reader.testingPage(contents.id)) this.reader.stopTest({ reason: 'page-hidden' })
         page.certificateFailure = null
         this.layout()
       }
@@ -505,6 +639,8 @@ export class BrowserDebug {
       setImmediate(() => callback(allowed))
     })
     contents.on('did-navigate', (_event, url) => {
+      this.followRecording(contents.id)
+      if (url && url !== 'about:blank') this.recordPage(contents.id, { type: 'navigate', url })
       this.rememberUrl(page, url)
       this.history.record(url)
       const zoom = this.zoom.get(url)
@@ -513,8 +649,16 @@ export class BrowserDebug {
     contents.on('found-in-page', (_event, result) => {
       if (this.activePageId === contents.id && this.findQuery && result.finalUpdate) this.findResult = { matches: result.matches, active: result.activeMatchOrdinal }
     })
-    contents.on('context-menu', (_event, params) => { if ((this.activePageId === contents.id || page.window) && !this.disposed) this.showContextMenu(page, params) })
-    contents.on('focus', () => { if (!this.disposed && this.pages.has(contents.id)) this.onPageFocus?.(contents.id) })
+    contents.on('context-menu', (_event, params) => {
+      // Chromium asks for its menu only when the page did not cancel the event: the recorded right-click opened the browser's menu.
+      if (this.recording?.recorder.enrolled(contents.id)) this.recording.recorder.log.nativeMenuOpened(contents.id, Date.now())
+      if ((this.activePageId === contents.id || page.window) && !this.disposed) this.showContextMenu(page, params)
+    })
+    contents.on('focus', () => {
+      if (this.disposed || !this.pages.has(contents.id)) return
+      this.recordSelection(contents.id)
+      this.onPageFocus?.(contents.id)
+    })
     contents.on('console-message', details => {
       const message = { level: details.level, message: sanitizedText(details.message), source: sanitizedUrl(details.sourceId).slice(0, 2048), line: details.lineNumber }
       // A test run sees every message, even when recording is off or the entry is later evicted.
@@ -524,6 +668,7 @@ export class BrowserDebug {
     })
     const id = contents.id
     contents.on('devtools-closed', () => {
+      if (page.toolsHost === 'window') { this.mountTools(page, null); page.chrome?.fit(); this.syncWindow(page) }
       page.devtools = false
       page.overrides = null
       if (id === this.activePageId && ['console', 'network', 'devtools'].includes(this.state.view)) this.state.view = 'page'
@@ -534,6 +679,8 @@ export class BrowserDebug {
     contents.on('page-title-updated', this.changed)
     contents.on('did-navigate', this.changed)
     contents.on('did-navigate-in-page', this.changed)
+    contents.on('did-navigate-in-page', () => this.dropAddressError(page))
+    contents.on('did-navigate-in-page', (_event, url, isMainFrame) => { if (isMainFrame) this.recordPage(contents.id, { type: 'navigate', url }) })
     this.changed()
     contents.once('destroyed', () => this.removePage(id, storage))
     return page
@@ -542,10 +689,11 @@ export class BrowserDebug {
   /** The window for a page that asked for one: sized and placed as it asked, but kept on the screen its opener is on. */
   private popupWindow(options: BrowserWindowConstructorOptions, opener: BrowserPage): BaseWindow {
     const width = options.width ?? 800
-    const height = options.height ?? 600
+    // The page's viewport is the size it asked for, below the window's toolbar.
+    const height = (options.height ?? 600) + BROWSER_POPOUT_TOOLBAR_HEIGHT
     const window = new BaseWindow({ width, height, useContentSize: true, minWidth: 200, minHeight: 150, show: false, backgroundColor: '#ffffff' })
     window.setMenu(null)
-    // The page's viewport is the size it asked for; removing the menu bar can leave the frame a few pixels off.
+    // Removing the menu bar can leave the frame a few pixels off.
     window.setContentSize(width, height)
     // As Chrome does, the whole frame stays in the work area of the opener's display, wherever the page asked for it;
     // a window placed nowhere opens centred on its opener.
@@ -568,42 +716,72 @@ export class BrowserDebug {
     return window
   }
 
-  /** The page fills its window, which follows its title and closes with it. */
-  private showInWindow(page: BrowserPage, window: BaseWindow, returnToPanel = false): void {
+  /** The page fills its window below the window's toolbar, follows its title and closes with it. */
+  private showInWindow(page: BrowserPage, window: BaseWindow): void {
     const { contents, view } = page
-    const toolbar = returnToPanel ? createBrowserPopoutToolbar(() => {
-      if (page.window !== window || this.disposed) return
-      if (this.onReturnToPanel) void Promise.resolve(this.onReturnToPanel(contents.id)).catch(error => this.reportError(String(error)))
-      else {
-        this.selectPage(contents.id); this.returnPage(contents.id)
-        if (!this.owner.isDestroyed()) {
-          if (this.owner.isMinimized()) this.owner.restore()
-          this.owner.show(); this.owner.focus()
-        }
-      }
-    }, hard => {
-      // The same reloads as the panel's button, for the page in this window.
+    const toolbar = createBrowserPopoutToolbar(command => {
+      if (page.window === window && !this.disposed && !contents.isDestroyed()) this.windowCommand(page, command)
+    }, (event, input) => {
       if (page.window !== window || this.disposed || contents.isDestroyed()) return
-      page.error = null
-      if (hard) contents.reloadIgnoringCache(); else contents.reload()
-    }, this.reportError) : null
+      // Escape gives up the typed address, and with it the reason it was refused.
+      if (input.type === 'keyDown' && input.key === 'Escape') {
+        this.dropAddressError(page)
+        this.setWindowControls(page, false)
+      }
+      if (this.windowShortcut(page, input)) event.preventDefault()
+    }, this.reportError)
     const fit = (): void => {
       if (window.isDestroyed()) return
       const [width = 0, height = 0] = window.getContentSize()
-      const top = toolbar ? Math.min(BROWSER_POPOUT_TOOLBAR_HEIGHT, height) : 0
-      toolbar?.setBounds({ x: 0, y: 0, width, height: top })
-      view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) })
+      // Keep some page visible in a short window. The chrome can scroll if both extra rows don't fit.
+      const top = Math.min(chrome.height, Math.max(0, height - 32))
+      const rest = Math.max(0, height - top)
+      toolbar.view.setBounds({ x: 0, y: 0, width, height: top })
+      // Docked DevTools takes the bottom of the window, so the page's viewport shrinks while it is open, as in Chrome.
+      const tools = page.toolsHost === 'window' ? page.tools : null
+      const toolsHeight = tools ? Math.round(rest * WINDOW_DEVTOOLS_SHARE) : 0
+      view.setBounds({ x: 0, y: top, width, height: rest - toolsHeight })
+      if (tools) { tools.setBounds({ x: 0, y: top + rest - toolsHeight, width, height: toolsHeight }); tools.setVisible(true) }
     }
-    window.contentView.addChildView(view)
-    if (toolbar) window.contentView.addChildView(toolbar)
-    window.on('focus', () => { if (page.window === window && !this.disposed) this.onPageFocus?.(contents.id) })
-    view.setVisible(true)
-    fit()
-    window.on('resize', fit)
     // Closing the window asks the page first, so a beforeunload guard can keep unsaved edits; the window goes once the page
     // has closed (removePage). Closing the browser closes its pages without asking.
     let closing = false
     let asking = false
+    // Electron keeps a guarded page open without telling anyone, so ask, as Chrome does, and close it on Leave.
+    const preventedUnload = (): void => {
+      if (this.projectMode || !closing || asking) return
+      closing = false
+      asking = true
+      void this.confirmLeave(window).catch(() => false).then(leave => {
+        asking = false
+        if (leave && !contents.isDestroyed()) contents.close()
+      })
+    }
+    const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
+    let disposed = false
+    const chrome: WindowChrome = { window, toolbar, controlsOpen: false, height: BROWSER_POPOUT_TOOLBAR_HEIGHT,
+      addressError: null, pending: null, notice: null, noticeContext: null, review: null, reviewBusy: false, noticeReview: null, fit, dispose: () => {
+      if (disposed) return
+      disposed = true
+      // The page outlives a window it returns from, so it keeps none of this window's listeners.
+      if (!contents.isDestroyed()) { contents.off('will-prevent-unload', preventedUnload); contents.off('page-title-updated', titled) }
+      if (page.chrome === chrome) page.chrome = null
+      if (!toolbar.view.webContents.isDestroyed()) toolbar.view.webContents.close()
+    } }
+    page.chrome = chrome
+    // Leaving the toolbar gives up a typed address (the field shows the page's again), and with it why it was refused.
+    toolbar.view.webContents.on('blur', () => {
+      if (page.chrome !== chrome) return
+      this.dropAddressError(page)
+      this.setWindowControls(page, false)
+      toolbar.endEdit()
+    })
+    window.contentView.addChildView(view)
+    window.contentView.addChildView(toolbar.view)
+    window.on('focus', () => { if (page.window === window && !this.disposed) this.onPageFocus?.(contents.id) })
+    view.setVisible(true)
+    fit()
+    window.on('resize', fit)
     window.on('close', event => {
       if (contents.isDestroyed() || this.disposed) return
       event.preventDefault()
@@ -612,29 +790,319 @@ export class BrowserDebug {
       closing = true
       contents.close({ waitForBeforeUnload: true })
     })
-    // Electron keeps a guarded page open without telling anyone, so ask, as Chrome does, and close it on Leave.
-    contents.on('will-prevent-unload', () => {
-      if (this.projectMode || !closing || asking) return
-      closing = false
-      asking = true
-      void this.confirmLeave(window).catch(() => false).then(leave => {
-        asking = false
-        if (leave && !contents.isDestroyed()) contents.close()
-      })
-    })
+    contents.on('will-prevent-unload', preventedUnload)
     window.on('closed', () => {
-      if (toolbar && !toolbar.webContents.isDestroyed()) toolbar.webContents.close()
+      chrome.dispose()
       if (page.window === window && !contents.isDestroyed()) contents.close()
     })
-    contents.on('page-title-updated', (_event, title) => { if (!window.isDestroyed()) window.setTitle(title) })
+    contents.on('page-title-updated', titled)
+    this.syncWindow(page)
     window.show()
+  }
+
+  /** A command from a page window's toolbar, acting on that page only: the panel and its selection stay as they are. */
+  private windowCommand(page: BrowserPage, command: ToolbarCommand): void {
+    const { contents } = page
+    if (command.type !== 'navigate') this.dropAddressError(page)
+    const history = contents.navigationHistory
+    switch (command.type) {
+      case 'return':
+        // Save JSON or Add to prompt from this window's review asks in this window and pastes for it: it stays until they settle.
+        if (page.chrome?.reviewBusy) return
+        if (this.onReturnToPanel) void Promise.resolve(this.onReturnToPanel(contents.id)).catch(error => this.reportError(String(error)))
+        else {
+          this.selectPage(contents.id); this.returnPage(contents.id)
+          if (!this.owner.isDestroyed()) {
+            if (this.owner.isMinimized()) this.owner.restore()
+            this.owner.show(); this.owner.focus()
+          }
+        }
+        return
+      // The same reloads as the panel's button, for the page in this window.
+      case 'reload': page.error = null; if (command.hard) contents.reloadIgnoringCache(); else contents.reload(); return
+      case 'back': if (history.canGoBack()) history.goBack(); return
+      case 'forward': if (history.canGoForward()) history.goForward(); return
+      case 'devtools': this.setWindowControls(page, false); this.toggleWindowDevtools(page); return
+      case 'more': this.setWindowControls(page, !page.chrome?.controlsOpen); return
+      case 'zoom-reset': this.zoomPage(page, 'reset'); this.setWindowControls(page, false); return
+      case 'navigate': if (page.chrome) page.chrome.notice = null; this.navigateWindow(page, command.address); return
+      case 'record': case 'stop-recording': this.windowRecording(page, command.type === 'record'); return
+      default: this.windowReview(page, command); return
+    }
+  }
+
+  /** A command from a page window's review: only about the review that window shows, and only while it waits. */
+  private windowReview(page: BrowserPage, command: Extract<ToolbarCommand, { id: string }>): void {
+    const chrome = page.chrome
+    const control = this.recordControl
+    const review = chrome?.review
+    if (!chrome || !control || !review || review.id !== command.id) return
+    const pageId = page.contents.id
+    const shown = (): WindowReview | null => {
+      try { return control.review(pageId, review.owner, review.id) } catch { return null }
+    }
+    let current = shown()
+    if (!current) { this.syncWindow(page); return }
+    const fail = (error: unknown): void => {
+      chrome.notice = sanitizedText(error instanceof Error ? error.message : String(error))
+      chrome.noticeContext = this.windowNoticeContext(pageId)
+    }
+    const rename = (name: string): void => {
+      if (!name.trim() || name === current!.name) return
+      try { control.rename(pageId, review.owner, review.id, name) } catch (error) { fail(error) }
+    }
+    if (command.type === 'review-labels') {
+      review.labels = command.labels && current.labelsAvailable
+      this.syncWindow(page)
+      return
+    }
+    if (command.type === 'review-rename') {
+      if (command.name.trim() && command.name !== current.name) { chrome.notice = null; rename(command.name) }
+      this.syncWindow(page)
+      return
+    }
+    if (chrome.reviewBusy) return
+    chrome.notice = null
+    review.labels = command.labels && current.labelsAvailable
+    // The name as the person left it: an action can overtake the rename its own click made.
+    if (command.renamed) rename(command.name)
+    current = shown()
+    if (!current) { this.syncWindow(page); return }
+    const slow = command.type === 'review-prompt' || command.type === 'review-save'
+    chrome.reviewBusy = slow
+    this.syncWindow(page)
+    const still = (): boolean => page.chrome === chrome && !chrome.window.isDestroyed() && chrome.review === review
+    const settle = (notice: string | null, error?: unknown): void => {
+      if (page.chrome !== chrome) return
+      chrome.reviewBusy = false
+      if (error !== undefined) fail(error)
+      else { chrome.notice = notice; chrome.noticeContext = this.windowNoticeContext(pageId) }
+      this.syncWindow(page)
+    }
+    void Promise.resolve().then(() => control.act(pageId, review.owner, review.id, command.type, review.labels, chrome.window, still))
+      .then(notice => settle(notice), error => settle(null, error))
+  }
+
+  /** Record or Stop from a page window: one at a time per window, with what it came to shown in that window. */
+  private windowRecording(page: BrowserPage, start: boolean): void {
+    const chrome = page.chrome
+    const control = this.recordControl
+    if (!chrome || !control || chrome.pending) return
+    const pageId = page.contents.id
+    chrome.controlsOpen = false
+    chrome.pending = start ? 'starting' : 'stopping'
+    chrome.notice = null
+    // A review stays through a refused Record: the run that does start (startRecording) replaces it.
+    this.syncWindow(page)
+    const settle = (notice: string | null): void => {
+      chrome.pending = null
+      chrome.notice = notice
+      chrome.noticeContext = this.windowNoticeContext(pageId)
+      this.syncWindow(page)
+    }
+    void (start ? control.start(pageId).then(() => null) : control.stop(pageId)).then(stopped => {
+      if (page.chrome !== chrome) return
+      // The review this window's Stop created shows here, unless the window acts for another owner by now. A Stop that
+      // joined one made elsewhere leaves the review to where it was made.
+      // Either way, only while the window still acts for the owner it stopped and that review still waits.
+      let review: WindowReview | null = null
+      if (stopped) try { review = control.review(pageId, stopped.owner, stopped.reviewId) } catch {}
+      if (review && stopped?.initiated) chrome.review = { owner: stopped.owner, id: stopped.reviewId, labels: review.labelsAvailable, lines: null }
+      settle(review && !stopped?.initiated ? STOPPED_ELSEWHERE : null)
+      if (review && stopped && !stopped.initiated) chrome.noticeReview = { owner: stopped.owner, id: stopped.reviewId }
+      if (start && !page.contents.isDestroyed()) page.contents.focus()
+    }, error => { if (page.chrome === chrome) settle(sanitizedText(error instanceof Error ? error.message : String(error))) })
+  }
+
+  /** Show every page window's state again: what its recording control offers can change with no browser event. */
+  syncWindows(): void { for (const page of this.pages.values()) this.syncWindow(page) }
+
+  /** The address field: the panel's address rules and loading, with a refused address kept for correcting. */
+  private navigateWindow(page: BrowserPage, address: string): void {
+    const chrome = page.chrome
+    if (!chrome) return
+    try { parseBrowserAddress(address) } catch (error) {
+      chrome.addressError = sanitizedText(error instanceof Error ? error.message : String(error))
+      this.syncWindow(page, true)
+      return
+    }
+    this.dropAddressError(page)
+    chrome.toolbar.endEdit()
+    if (!page.contents.isDestroyed()) page.contents.focus()
+    void this.navigatePage(page.contents.id, address)
+      .catch(error => { if (!page.contents.isDestroyed()) page.error = page.loadFailure = sanitizedText(error instanceof Error ? error.message : String(error)) })
+      // Loading a never-loaded page drops its blank first entry only once the load settles, so Back is read again then.
+      .finally(() => { this.syncWindow(page); this.changed() })
+  }
+
+  /** Forget a refused address's reason once the typed address is given up or replaced. */
+  private dropAddressError(page: BrowserPage): void {
+    if (!page.chrome?.addressError) return
+    page.chrome.addressError = null
+    this.syncWindow(page)
+  }
+
+  private setWindowControls(page: BrowserPage, open: boolean): void {
+    const chrome = page.chrome
+    if (!chrome || chrome.controlsOpen === open) return
+    chrome.controlsOpen = open
+    this.syncWindow(page)
+  }
+
+  /**
+   * Keys a page window takes wherever its focus is: in the page, its toolbar or its docked DevTools. Ctrl+L stays with
+   * DevTools (its Clear console), as in Chrome.
+   */
+  private windowShortcut(page: BrowserPage, input: Electron.Input, fromDevtools = false): boolean {
+    if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !page.window) return false
+    const key = input.key.toLowerCase()
+    const command = input.control || input.meta
+    if (key === 'f12' || (command && input.shift && key === 'i')) { this.toggleWindowDevtools(page); return true }
+    if (command && !input.shift && key === 'l' && !fromDevtools) { page.chrome?.toolbar.focusAddress(); return true }
+    if (command && !fromDevtools) {
+      if (key === '=' || key === '+') { this.zoomPage(page, 'in'); return true }
+      if (key === '-' || key === '_') { this.zoomPage(page, 'out'); return true }
+      if (key === '0') { this.zoomPage(page, 'reset'); return true }
+    }
+    if (command && !input.shift && key === 'w') { page.window.close(); return true }
+    return false
+  }
+
+  /** Show a page window's state in its toolbar. */
+  private syncWindow(page: BrowserPage, force = false): void {
+    const chrome = page.chrome
+    if (!chrome || page.contents.isDestroyed() || chrome.window.isDestroyed()) return
+    const history = page.contents.navigationHistory
+    const warning = page.certificateWarning
+    const recording = chrome.pending ?? this.windowRecordingState(page.contents.id)
+    // A notice is about the state it settled in: once the run starts, ends or changes hands elsewhere, it no longer applies.
+    if (chrome.notice && !chrome.pending && !chrome.reviewBusy && this.windowNoticeContext(page.contents.id) !== chrome.noticeContext) chrome.notice = null
+    // Pointing at a review elsewhere is over once that review is.
+    if (chrome.notice !== STOPPED_ELSEWHERE) chrome.noticeReview = null
+    else if (chrome.noticeReview && !this.windowReviewPending(page.contents.id, chrome.noticeReview)) { chrome.notice = null; chrome.noticeReview = null }
+    const review = this.windowReviewShown(page, chrome)
+    const height = toolbarHeight(chrome.controlsOpen, recording, review !== null, chrome.notice !== null)
+    if (height !== chrome.height) { chrome.height = height; chrome.fit() }
+    chrome.toolbar.review(review)
+    const url = shownUrl(page)
+    chrome.toolbar.update({ url, canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
+      loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
+      controlsOpen: chrome.controlsOpen, certificateBypass: !warning && certificateExceptions(page.contents.session).coversHost(url),
+      zoomFactor: page.contents.getZoomFactor(), recording, notice: chrome.notice, moveBusy: chrome.reviewBusy,
+      error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
+  }
+
+  private windowReviewPending(pageId: number, review: { owner: string; id: string }): boolean {
+    try { return this.recordControl?.review(pageId, review.owner, review.id) != null } catch { return false }
+  }
+  /** Whether a page window's review is saving or adding to a prompt: the page does not leave that window meanwhile. */
+  windowReviewBusy(pageId: number): boolean {
+    return this.pages.get(pageId)?.chrome?.reviewBusy === true
+  }
+
+  /** The review a page window shows now, or null: a review that no longer applies is dropped for good. */
+  private windowReviewShown(page: BrowserPage, chrome: WindowChrome): ToolbarReview | null {
+    const state = chrome.review
+    if (!state || !this.recordControl) return null
+    let review: WindowReview | null = null
+    try { review = this.recordControl.review(page.contents.id, state.owner, state.id) } catch {}
+    if (!review) { chrome.review = null; return null }
+    const labels = state.labels && review.labelsAvailable
+    if (state.lines?.labels !== labels) {
+      let value: readonly string[] = []
+      try { value = review.lines(labels) } catch {}
+      state.lines = { labels, value }
+    }
+    return { id: review.id, name: review.name, meta: review.meta, labelsAvailable: review.labelsAvailable, labels,
+      canShare: review.canShare, busy: chrome.reviewBusy, lines: state.lines.value }
+  }
+
+  private windowRecordingState(pageId: number): ToolbarRecording {
+    if (!this.recordControl) return 'unavailable'
+    try { return this.recordControl.state(pageId) } catch { return 'unavailable' }
+  }
+  private windowNoticeContext(pageId: number): string {
+    let context = ''
+    try { context = this.recordControl?.context(pageId) ?? '' } catch {}
+    return `${this.windowRecordingState(pageId)}\u0000${context}`
+  }
+
+  private zoomPage(page: BrowserPage, direction: 'in' | 'out' | 'reset'): void {
+    const { contents } = page
+    const factor = nextZoomFactor(contents.getZoomFactor(), direction)
+    contents.setZoomFactor(factor)
+    this.zoom.set(contents.getURL(), factor)
+    this.syncWindow(page)
+  }
+
+  /**
+   * Mount a page's DevTools view in one place: the browser's window, the page's own window, or nowhere. It leaves its old
+   * parent first, so the one view never has two.
+   */
+  private mountTools(page: BrowserPage, host: 'owner' | 'window' | null): void {
+    const tools = page.tools
+    if (!tools) { page.toolsHost = null; return }
+    if (page.toolsHost === host) return
+    if (page.toolsHost === 'owner' && !this.owner.isDestroyed()) this.owner.contentView.removeChildView(tools)
+    else if (page.toolsHost === 'window' && page.window && !page.window.isDestroyed()) page.window.contentView.removeChildView(tools)
+    page.toolsHost = null
+    if (host === 'owner' && !this.owner.isDestroyed()) { this.owner.contentView.addChildView(tools); page.toolsHost = host }
+    else if (host === 'window' && page.window && !page.window.isDestroyed()) { page.window.contentView.addChildView(tools); page.toolsHost = host }
+    if (host !== 'window') tools.setVisible(false)
+  }
+
+  /** The panel stops showing this page's DevTools; the panel's selection stays. */
+  private leavePanelTools(page: BrowserPage): void {
+    page.viewMode = 'page'
+    page.devtools = false
+    if (this.activePageId === page.contents.id && ['console', 'network', 'devtools'].includes(this.state.view)) this.state.view = 'page'
+  }
+
+  /** Open or hide DevTools docked in a page's own window. Hiding keeps DevTools running, so Local Overrides stays on. */
+  private toggleWindowDevtools(page: BrowserPage): void {
+    if (page.toolsHost === 'window') this.hideWindowDevtools(page)
+    else this.openWindowDevtools(page)
+  }
+
+  private hideWindowDevtools(page: BrowserPage): void {
+    if (page.toolsHost !== 'window') return
+    this.mountTools(page, null)
+    page.chrome?.fit()
+    this.syncWindow(page)
+    // Back in the browser's window, hidden, as for any page whose DevTools the panel is not showing.
+    this.layout()
+    this.changed()
+  }
+
+  /** Open DevTools in the page's window, and inspect the element at a point when one is given. */
+  private openWindowDevtools(page: BrowserPage, point?: { x: number; y: number }): void {
+    const { contents } = page
+    if (this.disposed || contents.isDestroyed() || !page.window || page.window.isDestroyed()) return
+    const reused = page.tools !== null
+    if (page.toolsHost !== 'window') {
+      this.leavePanelTools(page)
+      // The panel's last panel choice would otherwise be applied again over what the person picks in this window.
+      page.panel = null
+      const tools = this.ensureDevtools(page)
+      if (!page.tools || tools.isDestroyed()) return
+      this.mountTools(page, 'window')
+      page.chrome?.fit()
+      this.syncWindow(page)
+      this.layout()
+      this.changed()
+    }
+    if (!point) return
+    const tools = page.tools?.webContents
+    const inspect = (): void => { if (!this.disposed && !contents.isDestroyed() && page.toolsHost === 'window') contents.inspectElement(point.x, point.y) }
+    if (reused && tools && !tools.isLoading()) inspect()
+    else tools?.once('did-finish-load', () => setTimeout(inspect, 300))
   }
 
   /** Select a page. Only someone choosing it brings its popup window forward; the assistant selecting it does not. */
   private selectPage(id: number, focus = false): void {
     const page = this.pages.get(id)
     if (!page) throw new Error('Unknown browser page')
-    if (id !== this.activePageId) { this.endFind(); this.reader.stopTest(); this.reader.cancelPick() }
+    if (id !== this.activePageId) { this.endFind(); this.reader.stopTest({ reason: 'page-selected', pageId: id }); this.reader.cancelPick() }
     this.activePageId = id
     this.showView(page.viewMode ?? 'page')
     if (focus && page.window && !page.window.isDestroyed()) {
@@ -643,12 +1111,10 @@ export class BrowserDebug {
     }
   }
 
-  /** Take a page's views out of the browser's window; a popup window keeps its page. */
+  /** Take a page's views out of the browser's window; a popup window keeps its page and the DevTools docked in it. */
   private detach(page: BrowserPage): void {
-    if (page.attached && !this.owner.isDestroyed()) {
-      if (!page.window) this.owner.contentView.removeChildView(page.view)
-      if (page.tools) this.owner.contentView.removeChildView(page.tools)
-    }
+    if (page.attached && !this.owner.isDestroyed() && !page.window) this.owner.contentView.removeChildView(page.view)
+    if (page.toolsHost === 'owner') this.mountTools(page, null)
     page.attached = false
   }
 
@@ -1050,6 +1516,128 @@ export class BrowserDebug {
     }
   }
 
+  // --- Workflow recording ---------------------------------------------------------------------------------------------
+
+  /** The running recording and whose it is, if any. */
+  get activeRecording(): { log: RecordingLog; owner: string; enrolled: (pageId: number) => boolean } | null {
+    const record = this.recording
+    return record ? { log: record.recorder.log, owner: record.owner, enrolled: pageId => record.recorder.enrolled(pageId) } : null
+  }
+
+  /** Starts recording the pages `eligible` allows (the owner's, as the session's browser control sees them). Popups and
+   * pages added later join when they become eligible. Refused when nothing can be recorded. */
+  async startRecording(options: { owner: string; eligible: (pageId: number) => boolean; includeText: boolean; labels: boolean }): Promise<RecordingLog> {
+    if (this.disposed) throw new Error('This browser has closed.')
+    if (this.recording) throw new Error(this.recording.owner === options.owner ? 'A recording is already running.' : "Another session is recording in this project's browser.")
+    if (this.reader.picking) throw new Error('Finish selecting elements before recording.')
+    if (this.reader.testState.running) throw new Error('Wait for the browser test to finish before recording.')
+    const recorder = new BrowserRecorder(this.reader.recorderTransport(), { includeText: options.includeText, labels: options.labels })
+    const record: ActiveRecording = { recorder, owner: options.owner, eligible: options.eligible, selected: this.activePageId || null }
+    this.recording = record
+    this.reader.setRecorder({
+      attached: (pageId, sessionId) => recorder.attached(pageId, sessionId),
+      detached: pageId => recorder.detached(pageId),
+      sessionDetached: (pageId, sessionId) => recorder.sessionDetached(pageId, sessionId),
+      frameLimit: pageId => recorder.frameLimit(pageId),
+      message: (pageId, method, params, sessionId) => recorder.message(pageId, method, params, sessionId),
+      recording: pageId => recorder.enrolled(pageId),
+    })
+    try {
+      await recorder.start([...this.pages.keys()].filter(id => this.hasPage(id) && options.eligible(id)).map(id => this.recordingPage(id, false)))
+    } catch (error) {
+      // Other page windows may have shown the run while it started: show them it did not.
+      if (this.recording === record) { this.recording = null; this.reader.setRecorder(null); this.changed() }
+      throw error
+    }
+    if (this.recording !== record) { await recorder.discard(); throw new Error('The browser closed while the recording started.') }
+    // What an earlier Record or Stop in any page window came to no longer applies once a run starts, wherever it started.
+    // A window's review of this owner's earlier run gives way to the new run.
+    for (const page of this.pages.values()) if (page.chrome) {
+      page.chrome.notice = null
+      if (page.chrome.review?.owner === options.owner) page.chrome.review = null
+    }
+    this.changed()
+    return recorder.log
+  }
+
+  private ownRecording(owner: string): ActiveRecording {
+    if (!this.recording || this.recording.owner !== owner) throw new Error('No recording is running for this session.')
+    return this.recording
+  }
+  async pauseRecording(owner: string): Promise<void> { await this.ownRecording(owner).recorder.pause(); this.changed() }
+  async resumeRecording(owner: string): Promise<void> { await this.ownRecording(owner).recorder.resume(); this.changed() }
+
+  /** Stops the owner's recording after the pages sent what they still buffered. */
+  async stopRecording(owner: string): Promise<RecordingLog> {
+    const record = this.ownRecording(owner)
+    record.stopping ??= (async () => {
+      try { await record.recorder.stop() } catch (error) { record.stopping = undefined; throw error }
+      if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
+      this.changed()
+      return record.recorder.log
+    })()
+    return record.stopping
+  }
+
+  /** Ends the running recording without waiting for what the pages buffer: its owner is leaving, or the browser closes. */
+  async discardRecording(owner?: string): Promise<RecordingLog | null> {
+    const record = this.recording
+    if (!record || (owner !== undefined && record.owner !== owner)) return null
+    this.recording = null
+    this.reader.setRecorder(null)
+    await record.recorder.discard()
+    this.changed()
+    return record.recorder.log
+  }
+
+  /** Takes pages that are no longer the owner's out of the recording for good (a workspace page after the foreground
+   * session changed). Called when ownership may have changed, before the page can send anything more. Returns the
+   * owner when the recording has no page left: it can record nothing more, and the caller ends it for that owner. */
+  sweepRecording(): string | null {
+    const record = this.recording
+    if (!record) return null
+    for (const id of this.pages.keys()) {
+      if (record.recorder.enrolled(id) && !record.eligible(id)) void record.recorder.leave(id, `Page ${id} left the recording: it is no longer this session's page.`).catch(() => {})
+    }
+    return record.recorder.recordingAny ? null : record.owner
+  }
+
+  /** A page as the recording first sees it, with its address when it has already loaded one. */
+  private recordingPage(id: number, opened: boolean): RecordingPage {
+    const page = this.pages.get(id)!
+    const url = opened || page.contents.isDestroyed() ? '' : page.contents.getURL()
+    return { id, opener: page.opener, kind: page.window ? 'window' : 'tab', ...(url ? { url: recordingUrl(url) } : {}) }
+  }
+
+  /** Enrolls a page that became the owner's after the recording started: a popup, or a tab the panel just added (the
+   * project panel calls this once the tab is its owner's, before the tab's first navigation). */
+  followRecording(id: number): void {
+    const record = this.recording
+    const page = this.pages.get(id)
+    if (!record || !page || record.recorder.includes(id) || !this.hasPage(id) || !record.eligible(id)) return
+    // A page that has not loaded anything is new to the user; one with an address was already there (it changed owner).
+    const fresh = !page.contents.getURL() || page.contents.getURL() === 'about:blank'
+    void record.recorder.enroll(id, this.recordingPage(id, fresh), true).catch(() => {})
+    this.syncWindow(page)
+  }
+
+  /** Adds an action the main process saw (navigation, windows, the browser's own menu) to a recorded page. */
+  private recordPage(id: number, action: Omit<RecordedAction, 'seq' | 'offsetMs' | 'pageId' | 'time'>): void {
+    const record = this.recording
+    if (!record?.recorder.enrolled(id)) return
+    record.recorder.log.add({ ...action, time: Date.now(), pageId: id })
+  }
+
+  /** The user moved to another recorded page: a tab chosen in the panel, or a page window clicked into. */
+  private recordSelection(id: number): void {
+    const record = this.recording
+    if (!record) return
+    this.followRecording(id)
+    if (record.selected === id || !record.recorder.enrolled(id)) return
+    record.selected = id
+    this.recordPage(id, { type: 'page-select' })
+  }
+
   /** User-initiated only (desktop IPC). Resolves to prompt text for the clicked element, or null if cancelled. */
   async pickElement(onElement?: (text: string) => void): Promise<string | null> {
     if (this.disposed) throw new Error('Browser has closed')
@@ -1137,7 +1725,7 @@ export class BrowserDebug {
     const contents = page.contents
     const items = contextMenuItems(params, { canGoBack: contents.navigationHistory.canGoBack(), canGoForward: contents.navigationHistory.canGoForward() })
     const menu = Menu.buildFromTemplate(items.map(item => 'separator' in item ? { type: 'separator' as const }
-      : { label: item.label, enabled: item.enabled, click: () => { this.runContextAction(page, item.id, params) } }))
+      : { label: item.label, enabled: item.enabled, click: () => { this.recordPage(page.contents.id, { type: 'native-menu', item: item.label }); this.runContextAction(page, item.id, params) } }))
     this.showMenu(menu, page.window ?? this.owner)
   }
 
@@ -1164,10 +1752,8 @@ export class BrowserDebug {
 
   private async inspectPage(page: BrowserPage, point?: { x: number; y: number }): Promise<void> {
     const { contents } = page
-    if (this.projectMode && page.window) {
-      await this.onReturnToPanel?.(contents.id)
-      if (page.window || contents.isDestroyed() || this.activePageId !== contents.id) return
-    }
+    // A page in its own window is inspected there, whatever the panel shows.
+    if (page.window) { this.openWindowDevtools(page, point); return }
     if (this.disposed || contents.isDestroyed() || !this.panelAllowsPage(contents.id)) return
     const reused = page.tools !== null
     if (this.activePageId !== contents.id) this.selectPage(contents.id)
@@ -1197,7 +1783,7 @@ export class BrowserDebug {
     if (action === 'testing:on' || action === 'testing:off') {
       if (this.disposed) throw new Error('Browser has closed')
       // Keep the old enable action harmless for older callers; tests now start automatically.
-      if (action === 'testing:off') this.reader.stopTest()
+      if (action === 'testing:off') this.reader.stopTest({ reason: 'user-stopped' })
       return this.snapshot
     }
     if (action === 'new-page') {
@@ -1240,7 +1826,8 @@ export class BrowserDebug {
       const id = Number(pageAction[2])
       const page = this.pages.get(id)
       if (!page) throw new Error('Unknown browser page')
-      if (pageAction[1] === 'select-page') this.selectPage(id, true)
+      // The panel's tab strip: the user's choice, unlike the assistant's select command.
+      if (pageAction[1] === 'select-page') { this.selectPage(id, true); this.recordSelection(id) }
       // A popup window can always close; the last tab stays.
       else if (this.projectMode) void this.closePage(id).catch(error => this.reportError(String(error)))
       else if (page.window || [...this.pages.values()].filter(entry => !entry.window).length > 1) page.view.webContents.close()
@@ -1253,12 +1840,7 @@ export class BrowserDebug {
       case 'reload': this.activePage.error = null; contents.reload(); break
       // Re-fetch every resource instead of trusting the HTTP cache, like Ctrl+Shift+R in Chrome.
       case 'hard-reload': this.activePage.error = null; contents.reloadIgnoringCache(); break
-      case 'zoom-in': case 'zoom-out': case 'zoom-reset': {
-        const factor = nextZoomFactor(contents.getZoomFactor(), action.slice(5) as 'in' | 'out' | 'reset')
-        contents.setZoomFactor(factor)
-        this.zoom.set(contents.getURL(), factor)
-        break
-      }
+      case 'zoom-in': case 'zoom-out': case 'zoom-reset': this.zoomPage(this.activePage, action.slice(5) as 'in' | 'out' | 'reset'); break
       case 'clear': this.consoleBuffer.clear(); this.state.console = this.consoleBuffer.entries; this.state.network = []; this.started.clear(); this.reader.clear(); break
       case 'clear-console': this.consoleBuffer.clear(); this.state.console = this.consoleBuffer.entries; break
       case 'clear-network': this.state.network = []; this.started.clear(); this.reader.clear(); break
@@ -1269,13 +1851,19 @@ export class BrowserDebug {
   }
 
   private showView(view: BrowserViewMode): void {
-    if (view !== 'page') { this.reader.stopTest(); this.reader.cancelPick() }
+    if (view !== 'page') { this.reader.pageHidden(); this.reader.cancelPick() }
     this.state.view = view
     const page = this.activePage
     page.viewMode = view
     page.devtools = ['console', 'network', 'devtools'].includes(view)
     if (!page.devtools) { this.layout(); return }
     page.panel = view === 'devtools' ? 'sources' : view as 'console' | 'network'
+    // The panel asking for a page's DevTools takes them from its window: the last request wins.
+    if (page.toolsHost === 'window') {
+      this.mountTools(page, null)
+      page.chrome?.fit()
+      this.syncWindow(page)
+    }
     this.ensureDevtools(page)
     this.layout()
   }
@@ -1289,8 +1877,12 @@ export class BrowserDebug {
       page.tools = new WebContentsView({ webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false,
         ...(this.devtoolsPartition ? { partition: this.devtoolsPartition } : {}) } })
       page.tools.setVisible(false)
-      if (page.attached) this.owner.contentView.addChildView(page.tools)
+      if (page.attached) this.mountTools(page, 'owner')
       page.tools.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      // Docked in the page's window, DevTools takes the window's keys too: F12 hides it there instead of closing it.
+      page.tools.webContents.on('before-input-event', (event, input) => {
+        if (page.toolsHost === 'window' && !this.disposed && !page.contents.isDestroyed() && this.windowShortcut(page, input, true)) event.preventDefault()
+      })
       page.tools.webContents.on('did-finish-load', () => this.selectDevtoolsPanel(page))
       page.contents.setDevToolsWebContents(page.tools.webContents)
       page.contents.openDevTools({ mode: 'detach', activate: false })
@@ -1315,7 +1907,7 @@ export class BrowserDebug {
   }
 
   setBounds(bounds: BrowserBounds | null): void {
-    if (!bounds) { this.reader.stopTest(); this.reader.cancelPick() }
+    if (!bounds) { this.reader.pageHidden(); this.reader.cancelPick() }
     this.bounds = bounds
     this.layout()
   }
@@ -1323,6 +1915,7 @@ export class BrowserDebug {
   /** Move the same page and DevTools when its terminal is popped out or docked. */
   setOwner(owner: BrowserWindow): void {
     if (this.owner === owner || this.disposed) return
+    this.reader.stopTest({ reason: 'page-hidden' })
     this.setBounds(null)
     for (const page of this.pages.values()) this.detach(page)
     this.owner = owner
@@ -1332,15 +1925,16 @@ export class BrowserDebug {
     if (this.disposed || this.owner.isDestroyed()) return
     const b = this.preparingPreferences ? null : this.bounds
     for (const [id, page] of this.pages) {
-      // A popup window shows its page itself; only its DevTools shows in the browser.
+      // A page window shows its page itself; its DevTools shows in the browser unless it is docked in that window.
       if (!page.attached && b) {
         if (!page.window) this.owner.contentView.addChildView(page.view)
-        if (page.tools) this.owner.contentView.addChildView(page.tools)
         page.attached = true
       }
+      if (page.attached && page.tools && page.toolsHost === null) this.mountTools(page, 'owner')
       // A page with a certificate warning is hidden: the panel draws the warning in its place.
       if (!page.window) page.view.setVisible(Boolean(b && id === this.activePageId && this.state.view === 'page' && !page.certificateWarning))
-      page.tools?.setVisible(Boolean(b && id === this.activePageId && page.devtools && ['console', 'network', 'devtools'].includes(this.state.view)))
+      // DevTools in a page's window is sized and shown by that window alone.
+      if (page.toolsHost !== 'window') page.tools?.setVisible(Boolean(b && id === this.activePageId && page.devtools && ['console', 'network', 'devtools'].includes(this.state.view)))
     }
     if (!b) return
     const zoom = this.owner.webContents.getZoomFactor()
@@ -1352,14 +1946,19 @@ export class BrowserDebug {
     // Inspection replaces the visible surface while preserving the page's full
     // viewport, so opening Console/Network/DevTools doesn't resize the web app.
     if (!this.activePage.window) this.view.setBounds({ x, y, width, height })
-    this.activePage.tools?.setBounds({ x, y, width, height })
+    if (this.activePage.toolsHost !== 'window') this.activePage.tools?.setBounds({ x, y, width, height })
   }
 
   private removePage(id: number, storage: Session): void {
     const page = this.pages.get(id)
     if (!page) return
+    // Before any page replaces or follows it, so a run on this page reports the close.
+    this.reader.pageClosed(id)
+    this.recording?.recorder.closed(id)
     const primary = page === this.firstTab
     this.detach(page)
+    this.mountTools(page, null)
+    page.chrome?.dispose()
     this.pages.delete(id)
     if (page.window && !page.window.isDestroyed()) page.window.destroy()
     const tools = page.tools?.webContents
@@ -1376,8 +1975,10 @@ export class BrowserDebug {
       this.addPage(new WebContentsView({ webPreferences: { session: storage,
         sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: true } }), this.activePageId === id)
     } else if (this.activePageId === id) {
-      this.endFind(); this.reader.stopTest()
-      this.activePageId = page.window && page.opener !== null && this.pages.has(page.opener) ? page.opener : firstTab.contents.id
+      // A run on the closed page already stopped as closed; any other run sees its page lose the selection.
+      const next = page.window && page.opener !== null && this.pages.has(page.opener) ? page.opener : firstTab.contents.id
+      this.endFind(); this.reader.stopTest({ reason: 'page-selected', pageId: next })
+      this.activePageId = next
       this.showView('page')
     }
     if (primary && this.firstTab) this.rememberUrl(this.firstTab, this.firstTab.view.webContents.getURL())
@@ -1502,7 +2103,7 @@ export class BrowserDebug {
       if (request.url === '/status') {
         this.refreshState()
         const scoped = cursor ? this.controlState(pageId) : this.snapshot
-        const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, ...state } = scoped
+        const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
         send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
           // Chromium can synthesize titles from URLs without a scheme. Omit titles
           // from CLI metadata rather than exposing credentials in those strings.
@@ -1535,12 +2136,18 @@ export class BrowserDebug {
   async dispose(): Promise<void> {
     if (this.disposed) return
     const storage = this.storage
+    // Before hiding the view below, which would otherwise be the reason a running test reports.
+    this.reader.stopTest({ reason: 'disposed' })
     if (this.pages.size) this.setBounds(null)
     for (const page of this.pages.values()) this.detach(page)
     this.disposed = true
     // Site permissions and zoom belong to every session's browser; closing this one only stops following them.
     browsersBySession.get(storage)?.delete(this)
     this.unsubscribeZoom()
+    const recording = this.recording
+    this.recording = null
+    this.reader.setRecorder(null)
+    await recording?.recorder.discard().catch(() => {})
     this.reader.dispose()
     await this.serverStart?.catch(() => {})
     if (this.server) { this.server.closeAllConnections(); this.server.close(); this.server = null }

@@ -1,4 +1,5 @@
 // Element picker: the user clicks an element in Chromium's inspect overlay and gets filtered prompt text.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

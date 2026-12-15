@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MAX_PROMPT_CHARS, listStoredSessions, promptText, promptsIn, type SessionCatalogCache } from './session-catalog.js'
+import { MAX_PROMPT_CHARS, listStoredSessions, promptText, promptsIn, readStoredSession, storedSessionCwd, type SessionCatalogCache } from './session-catalog.js'
 
 const ids = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444']
 const prompt = (content: string): string => JSON.stringify({ type: 'user.message', data: { content } })
@@ -74,6 +74,39 @@ test('the limit counts only sessions with a prompt, so newer empty sessions cann
   assert.deepEqual((await listStoredSessions(root, { limit: 1 })).map((entry) => entry.firstPrompt), ['a newer conversation'])
 }))
 
+test('opening one stored session uses current metadata and the same eligibility as History', async () => store(async root => {
+  const id = 'aaBBccdd-1111-4111-8111-111111111111'
+  await session(root, id, [start('/work/first'), prompt('a task')], 'cwd: /work/first\nname: First\n')
+  const [listed] = await listStoredSessions(root)
+  assert.deepEqual(await readStoredSession(root, id), listed)
+  assert.equal(await readStoredSession(root, id.toLowerCase()), null)
+  assert.equal(await readStoredSession(root, `./${id}`), null)
+  await writeFile(join(root, id, 'workspace.yaml'), 'cwd: /work/other\nname: Other\n')
+  assert.equal((await readStoredSession(root, id))?.cwd, '/work/other')
+  await writeFile(join(root, id, 'workspace.yaml'), 'cwd: /ignored\n' + ' '.repeat(65_536))
+  assert.equal((await readStoredSession(root, id))?.cwd, '/work/first')
+  await symlink(join(root, id), join(root, ids[1]!), process.platform === 'win32' ? 'junction' : 'dir')
+  assert.equal(await readStoredSession(root, ids[1]!), null)
+  await session(root, id, [start('/work/empty')])
+  assert.equal(await readStoredSession(root, id), null)
+  await rm(join(root, id, 'events.jsonl'))
+  assert.equal(await readStoredSession(root, id), null)
+  assert.equal(await readStoredSession(root, ids[2]!), null)
+  assert.equal(await readStoredSession(root, '../escape'), null)
+}))
+
+test('a selected session can still open after it drops off the most recent 200', async () => store(async root => {
+  const id = ids[0]!
+  await session(root, id, [prompt('older')], undefined, new Date('2020-01-01'))
+  for (let i = 0; i < 200; i++) {
+    await session(root, `aaaaaaaa-aaaa-4aaa-8aaa-${String(i).padStart(12, '0')}`, [prompt('later')])
+  }
+  const entries = await listStoredSessions(root)
+  assert.equal(entries.length, 200)
+  assert.ok(!entries.some(entry => entry.sessionId === id))
+  assert.equal((await readStoredSession(root, id))?.firstPrompt, 'older')
+}))
+
 test('a missing store lists nothing', async () => {
   assert.deepEqual(await listStoredSessions(join(tmpdir(), 'no-such-session-store-for-tests')), [])
 })
@@ -87,3 +120,15 @@ test('prompts are shown as one bounded line without control characters, and cut 
   assert.deepEqual(promptsIn(`${prompt('kept')}\n{"type":"user.message","data":{"content":"cut off`), ['kept'])
   assert.deepEqual(promptsIn(JSON.stringify({ type: 'assistant.message', data: { content: 'mentions "user.message"' } })), [])
 })
+
+test('the folder Copilot resumes a session in is the latest one it keeps, else where the session started', async () => store(async (root) => {
+  const moved = '11111111-1111-4111-8111-111111111111'
+  const started = '22222222-2222-4222-8222-222222222222'
+  const start = (cwd: string): string => JSON.stringify({ type: 'session.start', data: { startTime: '2026-12-01T00:00:00.000Z', context: { cwd } } })
+  await session(root, moved, [start('/work/old')], 'cwd: /work/new\nname: x\n')
+  await session(root, started, [start('/work/first')])
+  assert.equal(await storedSessionCwd(root, moved), '/work/new')
+  assert.equal(await storedSessionCwd(root, started), '/work/first')
+  assert.equal(await storedSessionCwd(root, '33333333-3333-4333-8333-333333333333'), null)
+  assert.equal(await storedSessionCwd(root, '../escape'), null)
+}))

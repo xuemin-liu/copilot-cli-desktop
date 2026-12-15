@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useState } from 'react'
 import type { JSX } from 'react'
 import type { TurnFiles, TurnSummary } from '../../main/checkpoint-store.js'
 import { errorMessage } from '../errors.js'
+import { GitRequestContext } from '../git-request.js'
 import { GitDiffView } from './GitDiffView.js'
 
 type ChangedFile = TurnFiles['files'][number]
@@ -11,6 +12,7 @@ interface TurnProps { profileId: string; repoId: string; turn: TurnSummary; relo
 const turnKey = (turn: TurnSummary): string => `${turn.sessionId}\n${turn.n}`
 
 function TurnPatch({ profileId, repoId, turn, file, reload }: TurnProps & { file: ChangedFile }): JSX.Element {
+  const { readSucceeded, reportError } = useContext(GitRequestContext)
   const [patch, setPatch] = useState<{ text: string; truncated: boolean } | null>(null)
   const [error, setError] = useState<string | null>(null)
   useEffect(() => {
@@ -18,10 +20,10 @@ function TurnPatch({ profileId, repoId, turn, file, reload }: TurnProps & { file
     // An error from an earlier try must not outlive the answer that follows it.
     setError(null)
     if (!file.binary && !file.leftOut) window.copilotDesktop.gitTurnDiff(profileId, repoId, turn.sessionId, turn.n, file.path)
-      .then(value => { if (!stale) { setPatch(value); setError(null) } })
-      .catch((cause: unknown) => { if (!stale) setError(errorMessage(cause)) })
+      .then(value => { if (!stale && readSucceeded()) { setPatch(value); setError(null) } })
+      .catch((cause: unknown) => { if (!stale && !reportError(cause)) setError(errorMessage(cause)) })
     return () => { stale = true }
-  }, [profileId, repoId, turn.sessionId, turn.n, file, reload])
+  }, [profileId, repoId, turn.sessionId, turn.n, file, reload, readSucceeded, reportError])
   if (file.leftOut) return <p role="status" className="git-turn-observed">This file was left out of the snapshot at the start or at the end of the turn (a link, or over 25 MB at that moment), so whether it changed is not known.</p>
   if (error) return <p role="alert" className="git-message git-message-error">{error}</p>
   if (!patch && !file.binary) return <p role="status">Loading diff…</p>
@@ -30,6 +32,7 @@ function TurnPatch({ profileId, repoId, turn, file, reload }: TurnProps & { file
 }
 
 function TurnDetails({ profileId, repoId, turn, reload }: TurnProps): JSX.Element {
+  const { readSucceeded, reportError } = useContext(GitRequestContext)
   const [details, setDetails] = useState<TurnFiles | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [path, setPath] = useState<string | null>(null)
@@ -37,10 +40,10 @@ function TurnDetails({ profileId, repoId, turn, reload }: TurnProps): JSX.Elemen
     let stale = false
     setError(null)
     if (turn.diffable && !turn.unchanged) window.copilotDesktop.gitTurnFiles(profileId, repoId, turn.sessionId, turn.n)
-      .then(value => { if (!stale) { setDetails(value); setError(null) } })
-      .catch((cause: unknown) => { if (!stale) setError(errorMessage(cause)) })
+      .then(value => { if (!stale && readSucceeded()) { setDetails(value); setError(null) } })
+      .catch((cause: unknown) => { if (!stale && !reportError(cause)) setError(errorMessage(cause)) })
     return () => { stale = true }
-  }, [profileId, repoId, turn.sessionId, turn.n, turn.diffable, turn.unchanged, reload])
+  }, [profileId, repoId, turn.sessionId, turn.n, turn.diffable, turn.unchanged, reload, readSucceeded, reportError])
   return <section className="git-commit-details" aria-label="Turn details">
     {turn.state === 'open' && <p role="status">This turn is still running. Its changes can be shown when it ends.</p>}
     {turn.state === 'incomplete' && <p role="status">No changes to show: {turn.note ?? 'this turn has no snapshot of its end'}.</p>}
@@ -69,6 +72,7 @@ const stateLabel = (turn: TurnSummary): string => turn.state === 'open' ? 'Runni
  * start and its end. The parent remounts it when the repository changes; `refreshKey` reloads the list.
  */
 export function GitTurns({ profileId, repoId, refreshKey }: { profileId: string; repoId: string; refreshKey: unknown }): JSX.Element {
+  const { reportError, readSucceeded } = useContext(GitRequestContext)
   const [selected, setSelected] = useState<string | null>(null)
   const [view, setView] = useState<{ available: boolean; turns: TurnSummary[] } | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -78,10 +82,10 @@ export function GitTurns({ profileId, repoId, refreshKey }: { profileId: string;
   useEffect(() => {
     let stale = false
     window.copilotDesktop.gitTurns(profileId, repoId)
-      .then(value => { if (!stale) { setView(value); setError(null) } })
-      .catch((cause: unknown) => { if (!stale) setError(errorMessage(cause)) })
+      .then(value => { if (!stale && readSucceeded()) { setView(value); setError(null) } })
+      .catch((cause: unknown) => { if (!stale && !reportError(cause)) setError(errorMessage(cause)) })
     return () => { stale = true }
-  }, [profileId, repoId, refreshKey, reload])
+  }, [profileId, repoId, refreshKey, reload, reportError, readSucceeded])
 
   return (
     <div className="git-turns">

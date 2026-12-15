@@ -1,10 +1,16 @@
+import type { DefaultsEdit, WorkspaceChanges, WorkspaceDefaults } from '../main/workspace-defaults.js'
+import type { SessionTransfer } from '../main/session-transfer-format.js'
+import type { AgentSwitchPreview, AgentSwitchResult } from '../main/session-agent-switch.js'
 import type { DesktopState, RevealPathResult, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo, SidebarView } from '../main/types.js'
 import type { BrowserBounds, BrowserCaptureSetting, BrowserDebugState, BrowserViewMode } from '../main/browser-debug-types.js'
 import type { PermissionPreset } from '../main/permission-presets.js'
 import type { ResumeMode } from '../main/resume-args.js'
 import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
+import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
+import type { DesktopSessionQuery, DesktopSessionsPage } from '../main/desktop-session-catalog.js'
+import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
 import type { CliModelOption } from '../main/cli-model-catalog.js'
 import type { CredentialName } from '../main/secure-credentials.js'
 import type { AccessStatus } from '../main/access-status.js'
@@ -37,10 +43,26 @@ export interface CopilotDesktopBridge {
   toolsState(initialWidth?: number): Promise<import('../main/tool-tabs.js').ToolsState>
   toolsAction(profileId: string, action: import('../main/tool-tabs.js').ToolsAction): Promise<import('../main/tool-tabs.js').ToolsState>
   onToolTerminalOutput(listener: (profileId: string, state: import('../main/tool-terminal.js').TerminalSnapshot) => void): () => void
+  onToolTunnelsChanged(listener: (profileId: string, channelId: string) => void): () => void
+  toolTerminalHandoff(profileId: string, tabId: string, frames: import('../main/tool-terminal.js').TerminalViewHandoff[]): Promise<void>
+  toolTerminalHandoffRead(profileId: string, tabId: string): Promise<import('../main/tool-terminal.js').TerminalViewHandoff[]>
   toolTerminal(profileId: string, request: Record<string, unknown>): Promise<unknown>
   myTerminal(profileId: string, method: string, args: unknown[]): Promise<unknown>
   myTerminalDrop(profileId: string): Promise<string[]>
   onToolsChanged(listener: (state: import('../main/tool-tabs.js').ToolsState) => void): () => void
+  /** In a window that shows one tool tab: that tab and what its panel needs; null in any other window. */
+  toolWindowState(): Promise<import('./tool-window-state.js').ToolWindowState | null>
+  insertToolPrompt(request: import('./tool-window-state.js').ToolPromptInsert): Promise<import('./tool-window-state.js').ToolPromptResult>
+  onToolPromptRequest(listener: (requestId: string, tabId: string) => void): () => void
+  acceptToolPrompt(requestId: string, tabId: string): Promise<boolean>
+  onToolWindowChanged(listener: (state: import('./tool-window-state.js').ToolWindowState) => void): () => void
+  onToolWindowNotice(listener: (message: string) => void): () => void
+  /** Main asks a Git tab's window for its drafts before the window closes; answer with toolWindowFlushed. */
+  onToolWindowFlush(listener: (requestId: string) => void): () => void
+  toolWindowFlushed(requestId: string): Promise<void>
+  /** Keep a Git tab's commit message drafts (by repository) in main, so a move between windows keeps them. */
+  gitDrafts(profileId: string, tabId: string, drafts: import('../main/tool-tabs.js').GitHandoff): Promise<void>
+  gitDraftsRead(profileId: string, tabId: string): Promise<import('../main/tool-tabs.js').GitHandoff | null>
   showBrowserInMain(tabId: string): Promise<void>
   browserOpen(tabId: string): Promise<BrowserDebugState>
   browserState(tabId: string): Promise<BrowserDebugState>
@@ -56,6 +78,15 @@ export interface CopilotDesktopBridge {
   browserFindStop(tabId: string): Promise<BrowserDebugState>
   onBrowserShortcut(listener: (tabId: string, name: 'find' | 'find-close') => void): () => void
   browserExport(tabId: string, kind: 'console' | 'network'): Promise<void>
+  browserRecordStart(tabId: string, options: { includeText: boolean; labels: boolean }): Promise<import('../main/browser-recording.js').RecordingSummary>
+  browserRecordPause(tabId: string, pause: boolean): Promise<void>
+  browserRecordStop(tabId: string): Promise<import('../main/browser-recording.js').RecordingSummary>
+  browserRecordReview(tabId: string, id: string, labels: boolean): Promise<{ recording: import('../main/browser-recording.js').RecordingExport; lines: string[] }>
+  browserRecordRename(tabId: string, id: string, name: string): Promise<void>
+  browserRecordPrompt(tabId: string, id: string, target: string, labels: boolean): Promise<string>
+  browserRecordShare(tabId: string, id: string, target: string, labels: boolean): Promise<void>
+  browserRecordSave(tabId: string, id: string, labels: boolean): Promise<boolean>
+  browserRecordClose(tabId: string, id: string, discard: boolean): Promise<void>
   browserBounds(tabId: string, bounds: BrowserBounds | null): Promise<void>
   gitOpen(profileId: string): Promise<GitProjectView>
   gitClose(profileId: string): Promise<void>
@@ -65,13 +96,14 @@ export interface CopilotDesktopBridge {
   gitStage(profileId: string, repoId: string, entryIds: string[], generation: number): Promise<GitOperationResult>
   gitUnstage(profileId: string, repoId: string, entryIds: string[], generation: number): Promise<GitOperationResult>
   gitCommit(profileId: string, repoId: string, message: string, generation: number, approvedHooksHash: string | null, expected?: GitCommitHead): Promise<GitOperationResult>
+  gitCommitSelected(profileId: string, repoId: string, entryIds: readonly string[], message: string, generation: number, approvedHooksHash: string | null, expected: GitCommitHead): Promise<GitOperationResult>
   gitSync(profileId: string, repoId: string, operation: 'fetch' | 'pull' | 'push', remote: string | null, expected: { branch: string; headOid: string } | null): Promise<GitOperationResult>
   gitHeadCommit(profileId: string, repoId: string): Promise<GitHeadCommitView>
   gitAmend(profileId: string, repoId: string, message: string, generation: number, approvedHooksHash: string | null, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitDiscard(profileId: string, repoId: string, entryIds: string[], generation: number): Promise<GitOperationResult>
   gitBranches(profileId: string, repoId: string): Promise<GitBranchView[]>
-  gitWorktrees(profileId: string, repoId: string): Promise<GitWorktreeView[]>
-  gitWorktreeRemove(profileId: string, repoId: string, path: string): Promise<GitOperationResult>
+  gitWorktrees(profileId: string, repoId: string, priorityPath?: string, request?: string): Promise<GitWorktreeView[]>
+  gitWorktreeRemove(profileId: string, repoId: string, path: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitBranch(profileId: string, repoId: string, action: 'create' | 'switch', name: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitCancel(profileId: string, repoId: string): Promise<void>
   onGitProgress(listener: (payload: { profileId: string; event: GitProgressEvent }) => void): () => void
@@ -102,8 +134,24 @@ export interface CopilotDesktopBridge {
   onNewSessionRequest(listener: (attachments: boolean) => void): () => void
   /** Ctrl/Cmd+W or Ctrl/Cmd+T arrived as a menu accelerator; the page decides what has focus. */
   onTabShortcutRequest(listener: (key: 'w' | 't') => void): () => void
+  /** Ctrl/Cmd+, arrived as a menu accelerator in the main window; the page opens Settings unless a dialog is open. */
+  onSettingsShortcutRequest(listener: () => void): () => void
   listSessionHistory(): Promise<SessionHistoryEntry[]>
   openSessionHistory(sessionId: string): Promise<DesktopState>
+  previewSessionTransfer(id: string): Promise<SessionTransfer>
+  previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview>
+  cancelAgentSwitch(token: string): Promise<void>
+  switchSessionAgent(token: string, cli: SessionCli, title: string, transfer: SessionTransfer | null): Promise<AgentSwitchResult>
+  retryAgentSwitchCopy(token: string, transfer: SessionTransfer): Promise<AgentSwitchResult>
+  saveSessionTransfer(data: SessionTransfer): Promise<boolean>
+  importSessionTransfer(): Promise<SessionTransfer | null>
+  startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>
+  pasteSessionTransfer(tabId: string, data: SessionTransfer, promptConfirmed: boolean): Promise<void>
+  dismissSessionTransfer(tabId: string): Promise<void>
+  listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
+  editSessionCollection(action: import('../main/session-collections.js').CollectionAction): Promise<void>
+  openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
+  saveSessionSummary(id: string, summary: string): Promise<void>
   onSessionHistoryRequest(listener: () => void): () => void
   /** The View menu picked a sidebar grouping or order. */
   onSidebarViewRequest(listener: (change: Partial<SidebarView>) => void): () => void
@@ -119,6 +167,7 @@ export interface CopilotDesktopBridge {
   navigateSession(direction: SessionNavigationDirection): Promise<DesktopState>
   popOutTab(tabId: string): Promise<DesktopState>
   dockTab(tabId: string): Promise<DesktopState>
+  setCodexTerminalAccess(id: string, enabled: boolean): Promise<void>
   /** Turn desktop control on or off for a session; only the person can, from this window. */
   desktopControlSet(tabId: string, enabled: boolean): Promise<DesktopState>
   desktopControlResume(tabId: string): Promise<DesktopState>
@@ -127,11 +176,18 @@ export interface CopilotDesktopBridge {
   /** From a session's browser window: paste into that session's prompt box in the window that shows its terminal. */
   /** Answer whether a terminal pane in this window took the insert. */
   renameTab(tabId: string, title: string): Promise<DesktopState>
-  closeTab(tabId: string): Promise<DesktopState>
+  closeTab(tabId: string, summaryToken?: string): Promise<DesktopState>
+  prepareCloseSummary(tabId: string, requestId: string): Promise<import('../main/session-close-summary.js').CloseSummaryPreview | null>
+  cancelCloseSummary(requestId: string): Promise<void>
   restartTab(tabId: string): Promise<DesktopState>
   useCliSettings(tabId: string, keys: string[]): Promise<DesktopState>
+  /** For a tab whose folder is missing: pick a replacement folder, confirm what it changes, and start the tab there. */
+  chooseTabFolder(tabId: string): Promise<DesktopState>
   unloadTab(tabId: string): Promise<DesktopState>
   writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
+  /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
+  /** `promptConfirmed`: the person saw the CLI's prompt showing, so a refusal that is `overridable` is set aside. */
+  insertSkill(tabId: string, skill: PrWorkflowSkillName, promptConfirmed?: boolean): Promise<SkillInsertDecision>
   /** Give the session the task of resolving a pull in the repository, and claim the repository for it until it has finished.
    * Typed and sent when that is safe; otherwise `busy`, and the caller pastes it. */
   gitResolve(profileId: string, repoId: string, tabId: string, text: string): Promise<SessionTaskSend>
@@ -143,7 +199,8 @@ export interface CopilotDesktopBridge {
   confirmFollowupApproval(id:string,shown:import('../main/pr-loop-rules.js').ApprovalEvidence):Promise<void>
   extendFollowup(id:string):Promise<void>
   dismissPrPost(id:string):Promise<void>
-  startPrReview(url:string,consent:boolean):Promise<void>
+  startPrReview(url: string, consent: boolean, profileId?: string, tier?: ReviewTier): Promise<void>
+  cancelTieredReview(id: string): Promise<void>
   saveFollowupDefault(projectId:string,url:string,reviewers:string[],checks:boolean,completeOnMerge:boolean):Promise<void>
   removeFollowupDefault(projectId:string):Promise<void>
   pauseFollowup(id:string):Promise<void>
@@ -156,7 +213,23 @@ export interface CopilotDesktopBridge {
   automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete'):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
   deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
+  /** Keep going for one Copilot tab (docs/keep-going.md). */
+  setKeepGoing(tabId: string, enabled: boolean, options?: { delaySeconds?: number; budget?: number; message?: string }): Promise<void>
+  keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>
+  createProjectSchedule(input: import('../main/project-schedules.js').ProjectScheduleInput): Promise<void>
+  projectScheduleAction(id: string, action: import('../main/project-schedules.js').ScheduleAction): Promise<void>
+  /** Scheduled prompts (docs/scheduled-prompts.md). `at`: epoch ms of the one shot or the first repeat. */
+  createSchedule(tabId: string, input: { text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
+  deleteSchedule(id: string): Promise<void>
+  /** `send-now-here`: the person confirmed sending it, and the later repeats, to the session they saw (`token`). */
+  scheduleOccurrenceAction(id: string, action: 'send-now' | 'send-now-here' | 'discard', token?: string): Promise<void>
+  /** How the session of a held prompt changed since it was scheduled (folder, CLI, permissions), with the token that
+   * confirms exactly that recipient; null when it did not change. */
+  scheduleRecipient(id: string): Promise<{ change: string; token: string } | null>
   meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
+  /** Remove finished items from the meeting strip: a closed meeting with all its runs, or finished runs. Display only. */
+  hideStripItems(request: { meetings: string[]; groups: string[] }): Promise<void>
+  sessionChatAction(tabId: string, action: import('../main/session-chat-types.js').SessionChatAction): Promise<void>
   /** Invite an outside agent to review: returns the invitation to paste into it, also put on the clipboard. `short`: the
    * agent has the meeting tools, so the invitation names only them (refused when the tools are not served). */
   meetingInvite(meetingId: string, name: string, role?: string, short?: boolean): Promise<string>
@@ -178,7 +251,10 @@ export interface CopilotDesktopBridge {
    * Markdown) or a Git repository folder. `reveal` shows it in the file manager instead, as a folder always is. */
   openFile(source: { tabId: string } | { profileId: string; fileTabId: string } | { profileId: string; folder: string }, path: string,
     location?: { line?: number; column?: number; reveal?: boolean } | null): Promise<import('../main/file-view.js').OpenFileResult>
+  fileQuote(profileId: string, tabId: string, quote: import('../main/source-selection.js').FileQuote): Promise<string>
   fileRead(profileId: string, tabId: string, known?: string | null): Promise<import('../main/file-view.js').FileViewResult>
+  listWorkspaceFolder(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
+  openWorkspaceFolderFile(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderOpenResult>
   fileOpenEmailAttachment(profileId: string, tabId: string, digest: string, index: number): Promise<void>
   /** A picture a Markdown file refers to, as a data URL; null when it is not a local picture under the same root. */
   fileAsset(profileId: string, tabId: string, href: string): Promise<string | null>
@@ -199,6 +275,11 @@ export interface CopilotDesktopBridge {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences {
+  workspaceDefaults: WorkspaceDefaults
+  workspaceRevision: string
+  settingsWarning?: string
+  settingsReadOnly: boolean
+  tieredReview?: TieredReviewSettings
   copilotModelCatalogRevision: number
   launchAtLogin: boolean
   launchAtLoginAvailable: boolean
@@ -209,16 +290,7 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
     storeError: boolean
     entries: Array<{ name: CredentialName; configured: boolean; source: 'environment' | 'protected-store' | 'none' }>
   } | null
-  update: {
-    status: string
-    currentVersion: string
-    availableVersion: string | null
-    downloadPercent: number | null
-    message: string
-    canCheck: boolean
-    canDownload: boolean
-    canInstall: boolean
-  }
+  update: import('../main/update-controller.js').DesktopUpdateState
   profiles: DesktopState['profiles']
   activeProfileId: string | null
   rollbackVersion: string | null
@@ -255,11 +327,14 @@ export interface CopilotDesktopSettingsBridge {
   refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
   onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   get(): Promise<DesktopSettingsSnapshot>
+  measureLocalStorage(): Promise<import('../main/local-storage.js').LocalStorageResult>
   getModelCatalog(cli: SessionCli, reload: boolean): Promise<CliModelOption[]>
   updatePreferences(preferences: Partial<DesktopPreferences>): Promise<DesktopSettingsSnapshot>
+  saveTieredReview(profileId: string | null, settings: TieredReviewSettings | null): Promise<DesktopSettingsSnapshot>
   setLaunchAtLogin(enabled: boolean): Promise<DesktopSettingsSnapshot>
   clearSharedBrowserData(): Promise<void>
   clearBrowserHistory(): Promise<void>
+  updateWorkspaceDefaults(edit: DefaultsEdit): Promise<DesktopSettingsSnapshot>
   updateWorkspaceProfile(
     profileId: string,
     name: string,
@@ -267,7 +342,12 @@ export interface CopilotDesktopSettingsBridge {
     defaultResumeMode: ResumeMode,
     launch: SessionLaunchConfig,
     otherCli: OtherCliConfig | undefined,
+    /** The workspace's own list (empty allowed with the switch); undefined keeps the saved one. */
     reviewerEntries?: ReviewerEntry[] | null,
+    /** Whether the workspace uses its own list instead of the global one. */
+    reviewerOverride?: boolean,
+    changes?: WorkspaceChanges,
+    useDesktopDefaults?: boolean,
   ): Promise<DesktopSettingsSnapshot>
   removeWorkspaceProfile(profileId: string): Promise<DesktopSettingsSnapshot>
   updateProvider(provider: CopilotProviderConfig): Promise<DesktopSettingsSnapshot>

@@ -1,27 +1,32 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { build } from 'esbuild'
-import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, type DesktopConfig } from './desktop-config.js'
+import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
-import type { DesktopState, SessionHistoryEntry, WorkspaceProfile } from './types.js'
+import type { DesktopState, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
 import { MigrationService } from './migration-service.js'
 import { readMigrationArchive, writeMigrationArchive } from './migration-archive.js'
 import { fileEntry } from './migration-inventory.js'
 import { MigrationImportFailure } from './migration-import.js'
 import { realPathNative } from './real-path.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
-import type { MeetingCommand, MeetingResponse } from './meeting-session.js'
+import type { MeetingCommand, MeetingRequest, MeetingResponse, MeetingStartReceipt } from './meeting-session.js'
 import type { SessionBindingReader } from './session-binding.js'
 import type { CliQuotasState } from './cli-quota-types.js'
 import type { AgentCliResolution } from './agent-cli.js'
 import type { CodexUpdateState } from './codex-npm-update.js'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
+import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-session-catalog.js'
+import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
+import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
+import type { SessionCli } from './session-cli.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -30,10 +35,14 @@ const FORK = '22222222-2222-4222-8222-222222222222'
 interface Harness {
   shellCalls: { action: string; target: string }[]
   createTestWindow(): void
+  startupWindow(hidden: boolean, platform: NodeJS.Platform): void
+  secondInstance(args: string[]): void
   startTestDesktopControl(): Promise<void>
   flushToolPersistence(): Promise<boolean>
   /** Answer every native message box with this button, and collect what each one asked. */
-  answerMessageBoxes(response: number, beforeAnswer?: () => void): { title: string; message: string; detail: string; buttons: string[] }[]
+  answerMessageBoxes(response: number, beforeAnswer?: () => void | Promise<void>): {
+    title: string; message: string; detail: string; buttons: string[]; defaultId?: number; cancelId?: number; signal?: AbortSignal
+  }[]
   /** Settles once every worktree cleanup started by a tab close has finished. */
   worktreeCleanups(): Promise<void>
   refreshAppMenu(): void
@@ -41,7 +50,8 @@ interface Harness {
   watchedFile(id: string): string | null
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
-  settingsWindow(): { destroyed: boolean } | null
+  openSettings(platform: NodeJS.Platform): Promise<void>
+  settingsWindow(): ReturnType<Harness['windowFor']> | null
   /** Which window the system reports as focused: the main one, or none. */
   focusMainWindow(focused: boolean): void
   quitCalls(): number
@@ -74,24 +84,35 @@ interface Harness {
   chooseFolder(path: string): void
   /** The projects whose tools were cleaned up, as they happen. */
   watchProjectRemovals(): string[]
+  refuseNextBrowserClose(): void
   /** How many times the browser state of a tool tab is copied from here on. */
   countBrowserSnapshots(resource: string): { count: number }
   /** What the next capability recheck finds, in place of asking a real CLI. Returns how many rechecks ran. */
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
+  mockSwitchClis(): { writes: string[]; failCopy: boolean }
+  /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
+   * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
+  mockOtherCliSideChat(inlineHelp?: 'supported' | 'missing' | 'unavailable'): {
+    folders: Map<string, string | null>
+    codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
+  }
   mockDormantCliQuotaResolution(): string[]
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
   /** Dormant tabs' reads of their saved session's folder wait for `work`. */
   blockDormantFolderReads(work: Promise<void>): void
-  /** Linked-worktree lookups finish, call `started`, then wait for `work` before returning. */
-  blockWorktreeLookups(work: Promise<void>, started: () => void): void
+  /** Hold the linked-worktree lookup or the first verification after the launcher has resolved it. */
+  blockWorktreeLookups(work: Promise<void>, started: () => void, holdRecheck?: boolean): void
   setNextSpawn(work: () => Promise<void>): void
+  failNextSessionToolPreparation(): void
   flushConfig(): Promise<void>
   checkMigrationIdle(): void
+  refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
+  scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean): void
@@ -108,9 +129,22 @@ interface Harness {
   setProjectOriginOverride(origin:string|null):void
   startPrReviewForTest(url:string,profileId?:string):Promise<{profileId:string}>
   sweepReviewerAreasForTest():Promise<void>
+  /** Holds the next save of the review reservations until the returned function is called. */
+  holdReservationSaveForTest(fail?:boolean):() => void
+  reviewReservationIdsForTest():string[]
+  reviewLaunchIdsForTest():{ live:string[]; run:string[] }
   openFollowupsForTest():Promise<import('./workflow-followups.js').WorkflowFollowups>
   seedHeldInputForTest(tabId:string,items:string[]):void
   readHeldInputForTest(tabId:string):string[]|undefined
+  /** One pass of the keep-going and schedule timer, which the app runs every second. */
+  desktopSendTick():void
+  refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
+  /** The tab's keep-going loop is due now instead of after its wait. */
+  keepGoingDue(tabId:string):void
+  /** The tab's desktop send waited its full confirmation time without being recorded. */
+  expireDesktopSend(tabId:string):void
+  /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
+  watchJournalAnswers():(string|null)[][]
   reviewerTaskHas(taskId:string):boolean
   reservationList():import('./pr-review-reservations.js').ReviewReservation[]
   setupHiddenMeetingReviewerForTest(options: { profileId: string; projectPath: string; commit: string | null; cli?: 'claude' | 'codex' }): Promise<{
@@ -135,6 +169,12 @@ interface Harness {
   meetingWrite(meetingId:string,path:string,text:string):Promise<boolean>
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
+  setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
+  ownedCloseSummarySessions(): Set<string>
+  blockCloseSummaryConfigWrites(): void
+  waitForCloseSummaryWrite(): Promise<void>
+  holdDesktopConfigWrite(predicate: (config: DesktopConfig) => boolean, work: () => Promise<void>, started?: () => void): void
+  waitForCloseArchiveEnqueue(tabId: string): Promise<void>
   queueLegacyMeeting(tabId:string):void
   queueRejectedMeeting(tabId:string):void
   deferTaskEnter():void
@@ -144,7 +184,37 @@ interface Harness {
   makeBindingUnreadable(tabId:string):void
   corruptHandoff(tabId:string,corrupt?:boolean):void
   followupReadyFor(tabId:string):boolean
-  meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string): Promise<MeetingResponse>
+  meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
+    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+  seedFailedReviewer(tabId: string, profileId: string, projectPath: string): void
+  guestMeetingForTest(): {
+    tagTab(tabId: string, tag: string): void
+    startHost(name: string, folder: string | null, coWork: boolean, topic: string, post: string): { seatId: string; meetingId: string }
+    joinGuest(meetingId: string, name: string, tag: string | null): { seatId: string; failure: string | null }
+    rebindTag(seatId: string, tag: string): void
+    nextGuestMessage(seatId: string): { id?: string; round: number; kind: string; text: string } | null
+    postGuestReply(seatId: string, delivery: { id?: string; round: number; kind: string; text: string }, text: string): void
+    postHostRound(seatId: string, text: string): MeetingResponse
+    endHost(seatId: string): MeetingResponse
+    meetingFolder(meetingId: string): string | null
+    applyTabCwd(tabId: string, cwd: string | null): Promise<void>
+    pendingNativeDelivery(tabId: string): string | null
+    answerNativeDelivery(tabId: string, text: string): void
+  }
+  concurrentReviewerHelpersForTest(): {
+    resolveMcp(desktopTag: string | null, folder?: string, purpose?: 'pr'): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string; profileId?: string }>
+    roundFromParent(groupId: string, tag: string, parent: string): Promise<MeetingResponse>
+    consentGranted(id: string): boolean
+    slotsInUse(): number
+    setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
+    makeTempSeatTablessFailed(groupId: string, seatId: string): void
+    fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
+    advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    queueBlockedConsentAndAsk(stillWanted: () => boolean): Promise<{ approved: boolean; dialogsShown: number }>
+    holdConsentDialog(): () => void
+    startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+  }
+  captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
   configureBindingWithoutInventory(tabId: string, rootPid: number, ownedPids: number[]): void
@@ -161,7 +231,17 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureUsageStop(stop: () => Promise<void>): void
-  configureUpdate(stop: () => Promise<void>, install: () => void): void
+  updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'
+    | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
+  updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
+  configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
+  mockSessionTerminals(profileId: string, tabId: string): string[]
+  mockToolTerminalPids(): void
+  updateTerminals(): {
+    probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
+    transition(mode: 'starting' | 'retry' | 'none'): void
+    holdCleanup(kind: 'exit' | 'bridge', waiting: Promise<void>, closing: () => void): void
+  }
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
   updateBusy(): boolean
@@ -186,24 +266,19 @@ interface Harness {
   spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(): void }[]
 }
 
-/** Exercise the unchanged main.ts lifecycle functions and registered IPC
- * handlers with real launch planning and PtySession. Only Electron's OS shell
- * and the native PTY boundary are replaced. Test-only exports are appended to
- * a disposable bundle, never exposed in the shipped application.
- */
-async function fixture(action: (harness: Harness, directory: string) => Promise<void>): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), 'desktop-lifecycle-unit-'))
-  const previousCopilotHome = process.env.COPILOT_HOME
-  process.env.COPILOT_HOME = directory
-  let harness: Harness | undefined
-  try {
+// Compile once per test process. Each fixture still imports its own copy from a
+// unique URL, so Electron mocks, module globals and registered handlers stay isolated.
+let lifecycleBundle: Uint8Array | undefined
+async function lifecycleBundleBytes(): Promise<Uint8Array> {
+  if (!lifecycleBundle) {
     const mainPath = fileURLToPath(new URL('./main.js', import.meta.url))
     const mocks: Record<string, string> = {
       './browser-debug.js': `
         export let lastBounds;
         export const browserConfigs = [];
-        let disposeWork, disposeStarted;
+        let disposeWork, disposeStarted, refuseClose = false;
         export function blockBrowserDispose(work, started) { disposeWork = work; disposeStarted = started; }
+        export function refuseNextBrowserClose() { refuseClose = true; }
         export class BrowserDebug {
           constructor(owner, settings, options) { this.options=options; browserConfigs.push({ settings, options }); }
           pages = [{id:12,title:"Browser",url:""}];
@@ -213,19 +288,27 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           hasPage(id){return this.pages.some(p=>p.id===id);}
           selectUiPage(id){this.snapshot.activePageId=id;}
           createPage(){const id=this.pages.length+12;this.pages.push({id,title:"Browser",url:""});return id;}
-          async closePage(id){this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
+          async closePage(id){if (refuseClose) { refuseClose = false; return false; } this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
           snapshot = { activePageId:12, url: '', console: [], network: [] };
           async open() { return this.snapshot; }
           async navigate(url) { this.snapshot.url = url; return this.snapshot; }
           action() { return this.snapshot; }
           setBounds(bounds) { lastBounds = bounds; }
           setOwner() {}
+          get activeRecording() { return null; }
+          sweepRecording() { return null; }
+          syncWindows() {}
+          followRecording() {}
+          async discardRecording() { return null; }
           async dispose() { const work = disposeWork; disposeWork = null; disposeStarted?.(); disposeStarted = null; await work; }
         }
       `,
       electron: `
         import { EventEmitter } from 'node:events';
-        export const app = Object.assign(new EventEmitter(), { quitCalls: 0, requestSingleInstanceLock: () => false, quit() { this.quitCalls++; }, getPath: () => ${JSON.stringify(directory)}, getAppPath: () => ${JSON.stringify(directory)}, getVersion: () => '0.1.44' });
+        import { dirname } from 'node:path';
+        import { fileURLToPath } from 'node:url';
+        const fixtureDirectory = dirname(fileURLToPath(import.meta.url));
+        export const app = Object.assign(new EventEmitter(), { quitCalls: 0, requestSingleInstanceLock: () => false, quit() { this.quitCalls++; }, getPath: () => fixtureDirectory, getAppPath: () => fixtureDirectory, getVersion: () => '0.1.44' });
         const handlers = new Map();
         export const ipcMain = { handle: (name, handler) => handlers.set(name, handler), invoke: (name, ...args) => handlers.get(name)(...args) };
         const allWindows = []; let applicationMenu = null;
@@ -241,6 +324,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
           webContents = Object.assign(new EventEmitter(), {
+            isDestroyed: () => this.destroyed,
             getURL: () => this.url || '',
             send: (channel, payload) => this.messages.push({ channel, payload }),
             setWindowOpenHandler() {},
@@ -301,10 +385,28 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import * as real from ${JSON.stringify(join(dirname(mainPath), 'agent-cli.js'))};
         export * from ${JSON.stringify(join(dirname(mainPath), 'agent-cli.js'))};
         import { codexUpdateFixture } from './codex-npm-update.js';
+        export const installedForSwitch = new Set();
         export function resolveAgentCli(cli, options) {
+          if (installedForSwitch.has(cli)) return Promise.resolve({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null });
           if (cli !== 'codex' || !codexUpdateFixture) return real.resolveAgentCli(cli, options);
           codexUpdateFixture.probes++;
           return Promise.resolve({ cli, command: 'fixture', prefixArgs: [], resolvedPath: null, version: codexUpdateFixture.version, error: null });
+        }
+        // Where a session ran, by 'claude:<id>' or 'codex:<id>': never read from this computer's real session stores.
+        export const sessionFolders = new Map();
+        export async function claudeSessionCwd(id) { return sessionFolders.has('claude:' + id) ? sessionFolders.get('claude:' + id) : undefined; }
+        export async function codexSessionCwd(id) { return sessionFolders.has('codex:' + id) ? sessionFolders.get('codex:' + id) : undefined; }
+      `,
+      // The probe and the fork run Codex; their own tests cover them. Here they record what they were given.
+      './codex-side-chat.js': `
+        export const codexSideChatFixture = { calls: [], fork: async () => '33333333-3333-4333-8333-333333333333' };
+        export async function codexSideChatRootArgs(resolution, configArgs, cwd, env) {
+          codexSideChatFixture.calls.push({ kind: 'probe', configArgs: [...configArgs], cwd, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
+          return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers.fixture.enabled=false'];
+        }
+        export async function forkCodexThread(resolution, rootArgs, cwd, env, source) {
+          codexSideChatFixture.calls.push({ kind: 'fork', rootArgs: [...rootArgs], cwd, source, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
+          return codexSideChatFixture.fork(source);
         }
       `,
       './pr-workflow-skills.js': 'export function cliHasExplicitEnvOverride() { return false; } export async function provisionPrWorkflowSkillsForCli() {} export async function provisionExistingCliPrWorkflowSkills() {}',
@@ -320,7 +422,8 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         export const spawns = [];
         let nextSpawn;
         export function setNextSpawn(work) { nextSpawn = work; }
-        export async function spawnNodePty(file, args, options) {
+        export async function spawnNodePty(file, args, options, initialArgs) {
+          if (initialArgs) args = [...args, ...initialArgs()];
           const work = nextSpawn; nextSpawn = null; if (work) await work();
           const exits = new Set();
           const dataListeners = new Set();
@@ -335,11 +438,16 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import * as real from ${JSON.stringify(join(dirname(mainPath), 'git-discovery.js'))};
         export * from ${JSON.stringify(join(dirname(mainPath), 'git-discovery.js'))};
         let gate = null;
-        export function blockWorktreeLookups(work, started) { gate = { work, started }; }
+        export function blockWorktreeLookups(work, started, holdRecheck = false) { gate = { work, started, holdRecheck }; }
         export async function resolveLinkedWorktree(...args) {
           const result = await real.resolveLinkedWorktree(...args);
-          if (gate) { gate.started(); await gate.work; }
+          if (gate?.holdRecheck) gate.resolved = true;
+          else if (gate) { gate.started(); await gate.work; }
           return result;
+        }
+        export async function resolveProjectWorktree(...args) {
+          if (gate?.resolved) { gate.started(); await gate.work; }
+          return real.resolveProjectWorktree(...args);
         }
       `,
       './meeting-session.js': `
@@ -355,6 +463,21 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             await current.work();
           }
           return real.writeMeetingFile(root, meetingId, path, text);
+        }
+      `,
+      './desktop-config.js': `
+        import * as real from ${JSON.stringify(join(dirname(mainPath), 'desktop-config.js'))};
+        export * from ${JSON.stringify(join(dirname(mainPath), 'desktop-config.js'))};
+        let gate = null;
+        export function holdDesktopConfigWrite(predicate, work, started) { gate = { predicate, work, started }; }
+        export async function writeDesktopConfig(filePath, config, upgradeSource) {
+          if (gate && gate.predicate(config)) {
+            const current = gate;
+            gate = null;
+            current.started?.();
+            await current.work();
+          }
+          return real.writeDesktopConfig(filePath, config, upgradeSource);
         }
       `,
       './workflow-github.js': `
@@ -380,6 +503,15 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           if (originOverride !== null) return originOverride;
           return real.projectOrigin(runner, project, repository);
         }
+      `,
+      './session-close-summary-owner.js': `
+        export const closeSummaryOwners = new Set();
+        export function ownsDiscoveredCloseSummary(_cli, id) { return Promise.resolve(closeSummaryOwners.has(id)); }
+      `,
+      './session-close-summary.js': `
+        let generate = async () => null;
+        export function setCloseSummaryGenerator(fn) { generate = fn; }
+        export function generateCloseSummary(_cli, _id, _launch, signal) { return generate(signal, _cli, _id); }
       `,
       './resolve-copilot.js': `
         export async function resolveCopilotBinary() {
@@ -408,11 +540,16 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import { spawns, setNextSpawn } from './node-pty-backend.js';
         import { maintenanceCalls, holdCopilotCommand } from './copilot-maintenance.js';
         import { holdCodexUpdate } from './codex-npm-update.js';
-        import { lastBounds, blockBrowserDispose, browserConfigs } from './browser-debug.js';
+        import { sessionFolders, installedForSwitch } from './agent-cli.js';
+        import { codexSideChatFixture } from './codex-side-chat.js';
+        import { lastBounds, blockBrowserDispose, browserConfigs, refuseNextBrowserClose } from './browser-debug.js';
         import { blockWorktreeLookups } from './git-discovery.js';
         import { holdMeetingWrite } from './meeting-session.js';
+        import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
+        import { setCloseSummaryGenerator } from './session-close-summary.js';
+        import { closeSummaryOwners } from './session-close-summary-owner.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
         const diagnosticWrites = [];
@@ -420,9 +557,37 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         const originalWriteAppLog = writeAppLog;
         writeAppLog = (...args) => { const work = originalWriteAppLog(...args); diagnosticWrites.push(work); return work; };
         export const lifecycleTest = {
+          setCloseSummaryGenerator,
+          ownedCloseSummarySessions: () => closeSummaryOwners,
+          blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
+          waitForCloseSummaryWrite() {
+            return new Promise(resolve => {
+              const save = saveClosedSessionPreview;
+              saveClosedSessionPreview = (...args) => { saveClosedSessionPreview = save; resolve(); return save(...args); };
+            });
+          },
+          holdDesktopConfigWrite,
+          waitForCloseArchiveEnqueue(tabId) {
+            return new Promise(resolve => {
+              const original = persistConfig;
+              persistConfig = (...args) => {
+                const result = original(...args);
+                if (typeof args[0] === 'function' || !tabsState.tabs.some(tab => tab.id === tabId)) {
+                  persistConfig = original;
+                  resolve();
+                }
+                return result;
+              };
+            });
+          },
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
+          startupWindow(hidden, platform) {
+            mainWindow = createWindow(false);
+            if (consumeStartupVisibility(hidden)) revealOnStartup(mainWindow, platform);
+          },
+          secondInstance(args) { handleSecondInstance(args, 'linux'); },
           async flushAppLog() { await Promise.allSettled(diagnosticWrites); await appLogWriteQueue; },
           async startTestDesktopControl() {
             await startDesktopControl();
@@ -432,6 +597,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           async flushToolPersistence() { await projectToolService?.writing; return projectToolService?.profileRecoveryRequired; },
           refreshAppMenu: installApplicationMenu,
           failSettingsLoad(fail) { BrowserWindow.failLoad = fail ? path => path.endsWith('settings.html') : null; },
+          openSettings: showSettingsWindow,
           settingsWindow: () => settingsWindow,
           focusMainWindow(focused) { BrowserWindow.focusedWindow = focused ? mainWindow : null; },
           quitCalls: () => app.quitCalls,
@@ -450,6 +616,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             try { await saveSettingsAtStartup(true); await Promise.resolve(); } finally { persistConfig = save; writeAppLog = log; } return logged; },
           chooseFolder(path) { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
           watchProjectRemovals() { const service = projectTools(), original = service.removeProject.bind(service), seen = []; service.removeProject = async (id) => { seen.push(id); return original(id); }; return seen; },
+          refuseNextBrowserClose,
           countBrowserSnapshots(resource) { const browser = projectTools().resource(resource).browser, state = browser.snapshot, calls = { count: 0 }; Object.defineProperty(browser, 'snapshot', { configurable: true, get() { calls.count++; return state; } }); return calls; },
           recheckFinds(capabilities) { const calls = { count: 0 }; recheckCopilotCapabilities = async () => { calls.count++; copilotCapabilities = capabilities; }; return calls; },
           activityChanged(tabId) { managedTabs.get(tabId).session.emit('activity-detail', null); },
@@ -481,6 +648,26 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               stop: async () => {},
             };
           },
+          mockSwitchClis() {
+            for (const cli of OTHER_CLIS) installedForSwitch.add(cli)
+            const capture = { writes: [], failCopy: false }
+            clipboard.writeText = text => {
+              if (capture.failCopy) throw new Error('Clipboard busy')
+              capture.writes.push(text)
+            }
+            return capture
+          },
+          mockOtherCliSideChat(inlineHelp = 'supported') {
+            otherCliLaunchResolution = async (cli) => ({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null, pathAdditions: [] });
+            otherCliHelp = async (resolution) => {
+              const help = 'Commands:\\n  mcp\\n  resume\\n  app-server\\nOptions:\\n  --model --effort --config --permission-mode --dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --settings --mcp-config\\n  --tools --strict-mcp-config --resume --fork-session --session-id\\n  --no-daemon --sandbox --ask-for-approval --disable';
+              if (resolution.cli !== 'codex') return help;
+              if (inlineHelp === 'unavailable') return null;
+              return inlineHelp === 'supported' ? help + '\\n  --no-alt-screen' : help;
+            };
+            cliQuotaService = null;
+            return { folders: sessionFolders, codex: codexSideChatFixture };
+          },
           mockDormantCliQuotaResolution() {
             const lookedUp = [];
             cliQuotaService = new CliQuotaService({
@@ -504,13 +691,27 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           spawns,
           setNextSpawn,
           flushConfig: () => configWriteQueue,
+          failNextSessionToolPreparation() {
+            const tools = projectTools(), prepare = tools.prepareBridge.bind(tools);
+            tools.prepareBridge = async () => { tools.prepareBridge = prepare; throw new Error('Session tool endpoint unavailable'); };
+          },
           maintenanceCalls,
+          refreshCodexCatalog() {
+            return modelCatalogs.get('codex', '', true, async () => [{ id: 'small', label: 'Small', efforts: ['low'] }])
+          },
           configure(config, capabilities) { desktopConfig = config; copilotCapabilities = capabilities;
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
+          async scheduleBeforeRestore(projectId, cli, cancel) {
+            if (cli !== 'copilot') state.resolution.version = null;
+            const { snapshot } = projectTarget(projectId, cli);
+            let checks = 0;
+            await launchProjectSchedule({ id: 'timer', projectId, cli, text: 'inspect CI', snapshot, history: [{ at: Date.now() }] },
+              'run', () => !cancel || ++checks < 3);
+          },
           async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
-            const session = new PtySession({ file: 'inert-pty', args: [], cwd: ${JSON.stringify(directory)}, env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
+            const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             managedTabs.set(id, { session });
             tabsState = createBackgroundTab(tabsState, {
               id, title: 'Review · Claude Code', cli: 'claude', workspaceProfileId: profileId,
@@ -559,6 +760,16 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             return startPrReview(url, profileId);
           },
           sweepReviewerAreasForTest: () => { app.isReady = () => true; return sweepReviewerAreas(); },
+          holdReservationSaveForTest: (fail = false) => {
+            const store = reviewReservations();
+            const original = store.save;
+            let release;
+            const held = new Promise((resolve) => { release = resolve; });
+            store.save = async function () { store.save = original; await held; if (fail) throw new Error('The disk is full'); return original.call(store); };
+            return () => release();
+          },
+          reviewReservationIdsForTest: () => (reviewReservations()?.list() ?? []).map((record) => record.launchId),
+          reviewLaunchIdsForTest: () => ({ live: [...reviewLaunches], run: [...currentRunReviewLaunchIds] }),
           openFollowupsForTest: () => {
             app.isReady = () => true;
             workflows();
@@ -567,6 +778,14 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           },
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
+          desktopSendTick: () => desktopSendTick(),
+          refuseNextDesktopJournalBegin: (beforeRefusal) => {
+            const journal = deliveryJournal, begin = journal.begin;
+            journal.begin = () => { journal.begin = begin; beforeRefusal(); return null; };
+          },
+          keepGoingDue: (tabId) => { const loop = keepGoingLoops.get(tabId); if (loop) loop.dueAt = Date.now(); },
+          expireDesktopSend: (tabId) => { const run = desktopSendTurns.get(tabId); if (run) desktopSendConfirmExpired(tabId, run.deliveryId); },
+          watchJournalAnswers: () => { const seen = []; const journal = deliveryJournal, answered = journal.answered.bind(journal); journal.answered = (id) => { seen.push(scheduleStore?.list().map(s => s.endReason) ?? []); return answered(id); }; return seen; },
           reviewerTaskHas: (taskId) => reviewerTasks.has(taskId),
           reservationList: () => { app.isReady = () => true; return reviewReservations()?.list() ?? []; },
           meetingIsGathering: (meetingId) => meetingHub.isGathering(meetingId),
@@ -718,6 +937,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             tabsState = { tabs: [], activeTabId: null };
             profilesWithSessionTabs.clear();
             unrestoredProfileTabs.clear();
+            lastFocusedWorkspaceTab.clear();
             knownReviewerSessionIds.clear();
             knownUnboundReviewerReservations.clear();
             unverifiedProvenanceLaunchIds.clear();
@@ -822,8 +1042,188 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             if(corrupt)deliveryJournal.db.prepare('UPDATE deliveries SET body=? WHERE id=?').run('token=fixture-secret',d.id);
           },
           followupReadyFor: tabId=>{app.isReady=()=>true;const tab=tabsState.tabs.find(t=>t.id===tabId),task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'Readiness fixture');return followupReady({taskId:task.id,sessionId:task.sessionId,projectId:task.projectId})},
-          meetingCommand: (tabId, command, sessionId, text = 'Test proposal body') => handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null,
-            ...(sessionId === undefined ? {} : { sessionId }) }),
+          seedFailedReviewer: (tabId, profileId, projectPath) => {
+            const group = meetingReviewers.create({
+              meetingId: meetingHub.meetingOf(tabId).id, hostTabId: tabId, profileId, projectPath,
+              reviewers: [{ id: 'seat-a', name: 'Claude', label: 'Claude Code', cli: 'claude', config: {} }], allowAll: false,
+            });
+            group.stage = 'active';
+            const seat = group.seats.get('seat-a');
+            meetingReviewers.failSeat(seat, seat.generation, 'Did not join.');
+          },
+          meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
+            const { signal, startReceipt, ...details } = options;
+            return handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null, ...details,
+              ...(sessionId === undefined ? {} : { sessionId }) }, signal, startReceipt);
+          },
+          guestMeetingForTest: () => ({
+            tagTab(tabId, tag) { meetingTabTags.set(tag, tabId); },
+            startHost(name, folder, coWork, topic, post) {
+              guestsReady = true;
+              const { seat } = guestMailbox.invite('', name, null, { kind: 'host', folder });
+              const started = guestDeps.start(seat, topic, post, null, coWork);
+              if ('error' in started) throw new Error(started.error);
+              guestMailbox.started(seat, started.meetingId);
+              return { seatId: seat.id, meetingId: started.meetingId };
+            },
+            joinGuest(meetingId, name, tag) {
+              guestsReady = true;
+              const { seat } = guestMailbox.invite(meetingId, name, null);
+              if (tag !== null) guestMailbox.setDesktopTag(seat, tag);
+              const failure = guestDeps.join(seat);
+              if (!failure) guestMailbox.joined(seat);
+              return { seatId: seat.id, failure };
+            },
+            rebindTag(seatId, tag) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              if (guestMailbox.setDesktopTag(seat, tag)) guestDeps.onDesktopTag?.(seat);
+            },
+            nextGuestMessage(seatId) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) return null;
+              const item = guestMailbox.take(seat.id);
+              return item ? { ...item, text: guestDeliveryText(seat, item, meetingHub.folderOf(item.meetingId), guestRoot()) } : null;
+            },
+            postGuestReply(seatId, delivery, text) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              guestMailbox.answer(seat.id);
+              guestDeps.turnCompleted(seat, delivery, text);
+            },
+            postHostRound(seatId, text) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              return guestDeps.post(seat, 'round', text, null);
+            },
+            endHost(seatId) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              return guestDeps.end(seat);
+            },
+            meetingFolder(meetingId) {
+              return meetingHub.folderOf(meetingId);
+            },
+            async applyTabCwd(tabId, cwd) {
+              const entry = managedTabs.get(tabId);
+              if (!entry) throw new Error('Unknown tab');
+              const generation = (sessionCwdGenerations.get(tabId) ?? 0) + 1;
+              sessionCwdGenerations.set(tabId, generation);
+              await applySessionCwd(tabId, entry.session, cwd, generation);
+            },
+            pendingNativeDelivery(tabId) {
+              const items = meetingOutbox['queues']?.get(tabId)?.items ?? [];
+              return items.filter((item) => item.kind !== 'add-dir').at(-1)?.text ?? null;
+            },
+            answerNativeDelivery(tabId, text) {
+              const items = meetingOutbox['queues']?.get(tabId)?.items ?? [];
+              const item = items.filter((entry) => entry.kind !== 'add-dir').at(-1);
+              if (!item) throw new Error('No pending delivery');
+              meetingOutbox.cancel(item.meetingId, tabId);
+              meetingHub.turnCompleted(tabId, item, text);
+            },
+          }),
+          concurrentReviewerHelpersForTest: () => ({
+            async resolveMcp(desktopTag, folder, purpose) {
+              const result = await resolveMcpWorkspaceAndTab(desktopTag, folder, purpose);
+              return result.ok
+                ? { ok: true, hostTabId: result.hostTab?.id ?? null, checkoutFolder: result.checkoutFolder, profileId: result.profile.id }
+                : { ok: false, hostTabId: null };
+            },
+            roundFromParent(groupId, tag, parent) {
+              const hostId = meetingTabTags.get(tag);
+              tempReviewers.group(groupId).hostTabId = hostId;
+              managedTabs.get(hostId).session.sessionCwdValue = parent;
+              return roundMcpTempReviewers(null, tag, { head: 'HEAD', base: 'missing-base', summary: 'Round 2' });
+            },
+            consentGranted(id) { return tempReviewers.group(id)?.consentGranted; },
+            slotsInUse() {
+              return hiddenReviewerSlotsInUse();
+            },
+            setMeetingGroupHostTab(groupId, hostTabId) {
+              const group = meetingReviewers.group(groupId);
+              if (group) group.hostTabId = hostTabId;
+            },
+            makeTempSeatTablessFailed(groupId, seatId) {
+              const group = tempReviewers.group(groupId);
+              const seat = group?.requiredSeats.get(seatId);
+              if (!group || !seat) throw new Error('Unknown seat');
+              if (seat.tabId && tabsState.tabs.some((t) => t.id === seat.tabId)) {
+                tabsState = closeTab(tabsState, seat.tabId);
+              }
+              seat.tabId = null;
+              tempReviewers.revokeSeat(seat, 'failed', 'failed before launch');
+              group.stage = 'active';
+              group.consentGranted = true;
+            },
+            fillHiddenSlots(profileId, projectPath, count) {
+              const ids = [];
+              for (let i = 0; i < count; i += 1) {
+                const meetingId = 'Z' + String(200 + i);
+                const group = meetingReviewers.create({
+                  meetingId,
+                  hostTabId: null,
+                  profileId,
+                  projectPath,
+                  reviewers: [{ id: 'claude', name: 'Claude Code', label: 'Claude Code', cli: 'claude', config: {} }],
+                  allowAll: false,
+                  ask: false,
+                });
+                ids.push(group.id);
+              }
+              return ids;
+            },
+            advanceTempRound(groupId, head, base) {
+              const group = tempReviewers.group(groupId);
+              if (!group) throw new Error('Unknown group');
+              return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2');
+            },
+            async queueBlockedConsentAndAsk(stillWanted) {
+              const prevDialog = dialog.showMessageBox;
+              let dialogsShown = 0;
+              dialog.showMessageBox = async () => { dialogsShown += 1; return { response: 1 }; };
+              let releaseGate;
+              const gate = new Promise((r) => { releaseGate = r; });
+              const prevChain = tempReviewerConsentChain;
+              tempReviewerConsentChain = prevChain.catch(() => {}).then(() => gate);
+              const pending = askTempReviewerConsent(
+                'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, ['Unverified pull request'], [], stillWanted,
+              );
+              releaseGate();
+              try {
+                const approved = await pending;
+                return { approved, dialogsShown };
+              } finally {
+                dialog.showMessageBox = prevDialog;
+              }
+            },
+            holdConsentDialog() {
+              const prevDialog = dialog.showMessageBox;
+              let release;
+              const held = new Promise((resolve) => { release = resolve; });
+              dialog.showMessageBox = async () => { await held; return { response: 0 }; };
+              return () => {
+                dialog.showMessageBox = prevDialog;
+                release();
+              };
+            },
+            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base) {
+              const profile = desktopConfig.profiles.find((p) => p.id === profileId);
+              if (!profile) throw new Error('Unknown profile');
+              return startTempReviewersFlow({
+                hostTabId,
+                hostSessionId: null,
+                profile,
+                checkoutFolder: projectPath,
+                prInput: prUrl,
+                prUrl,
+                headInput: head,
+                baseInput: base,
+                requireConsent: hostTabId === null,
+              });
+            },
+          }),
+          captureMeetingStart,
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
           meetingBlockReason: (tabId) => meetingBlockReason(tabId),
@@ -845,7 +1245,91 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           waitForQuit: async () => { await quitCleanupForTest; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
-          configureUpdate(flush, install) { usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {} }; updateController = { snapshot: { canInstall: true }, install, installationDidNotQuit() {} }; },
+          updateSessionId(id, sessionId, atStop = false) {
+            const { session } = managedTabs.get(id)
+            if (atStop) {
+              session.storeDiscovery?.cancel()
+              session.storeDiscovery = { cancel() {}, check: async () => sessionId }
+            } else {
+              session.lastKnownSessionId = sessionId
+              session.emit('session-id', sessionId)
+            }
+          },
+          updateSession(id, mode) {
+            const { session } = managedTabs.get(id)
+            if (mode === 'retained') session.bindingState = { kind: 'bound', sessionId: session.lastSessionId, deliveryReady: false, retained: true }
+            if (mode === 'pending') session.pendingSessionId = session.lastSessionId
+            if (mode === 'picker') promptDrafts.set(id, new PromptDraft({ awaitingFirstEnter: true }))
+            if (mode === 'approval') session.setStatus('approval-needed')
+            if (mode === 'omit') {
+              const save = writeProfileTabsIntoConfig
+              writeProfileTabsIntoConfig = () => {
+                save()
+                const tab = tabsState.tabs.find(t => t.id === id)
+                const profile = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)
+                profile.tabs = profile.tabs.filter(t => t.browserProfileId !== tab.browserProfileId)
+              }
+            }
+            if (mode === 'blocked') configWritesBlocked = true
+            if (mode === 'write') persistConfig = async () => { throw new Error('ENOSPC') }
+            if (mode === 'refuse') projectTools().releaseSession = async () => null
+            if (mode === 'fail') session.stop = async () => { throw new Error('stop failed') }
+            if (mode === 'stuck') {
+              session.stop = async () => {}
+              Object.defineProperty(session, 'processId', { get: () => 42 })
+            }
+            if (mode === 'idle' || mode === 'busy') {
+              session.activityValue = mode === 'idle' ? 'idle' : 'working'
+              sessionLastOutputAt.delete(id)
+            }
+          },
+          mockSessionTerminals(profileId, tabId) {
+            const tools = projectTools(), ownerId = tools.ownerFor(tabId, profileId), writes = []
+            tools.project(profileId).tabs.push(
+              { id: 'own', kind: 'local', ownerId }, { id: 'shared', kind: 'local' },
+              { id: 'foreign', kind: 'local', ownerId: 'other' }, { id: 'remote', kind: 'ssh', ownerId })
+            tools.splits.set('pane', { profileId, parentId: 'own', tab: { id: 'pane', kind: 'local', ownerId } })
+            tools.terminals.read = (_, id) => ({ id, output: 'ready', status: 'running' })
+            tools.terminals.write = (_, id, text) => writes.push(id + ':' + text)
+            return writes
+          },
+          mockToolTerminalPids() {
+            // Only ToolTerminals needs a PID for the consent snapshot. CLI
+            // sessions must remain PID-less to avoid real OS process cleanup.
+            projectTools().terminals.spawn = async (...args) => ({ ...await spawnNodePty(...args), pid: 10000 + spawns.length })
+          },
+          updateTerminals() {
+            const tools = projectTools(), profileId = desktopConfig.activeProfileId
+            let exited = Promise.resolve(), onClose = () => {}
+            const state = { probes: 0, blockProbe: 0, changed: false, closed: [], splitOpen: () => tools.splits.has('split'),
+              holdCleanup(kind, waiting, closing) {
+                if (kind === 'exit') exited = waiting
+                else {
+                  tools.terminalBridges.set('root', {})
+                  tools.stopTerminalBridge = () => { tools.terminalBridges.delete('root'); return waiting }
+                }
+                onClose = closing
+              },
+              transition(mode) {
+                tools.terminalStarts.delete('pending')
+                tools.terminalLifecycles.delete('retry')
+                if (mode === 'starting') tools.terminalStarts.set('pending', Promise.resolve())
+                if (mode === 'retry') tools.terminalLifecycles.set('retry', { retry: { remaining: 3 } })
+              },
+            }
+            tools.splits.set('split', { profileId, parentId: 'root', tab: { id: 'split', kind: 'local' } })
+            tools.terminals.hasActive = () => state.closed.length < 2
+            tools.terminals.updateTargets = () => ({
+              mode: 'bash', targets: ['root', 'split'].map(id => ({ profileId, id, exited })),
+              check() { if (state.changed) throw new Error('Terminal activity changed') },
+              async verify() { if (++state.probes === state.blockProbe) throw new Error('Terminal job running') },
+            })
+            tools.terminals.close = (_, id) => { state.closed.push(id); onClose() }
+            return state
+          },
+          configureUpdate(flush, install, deb = null, openError = '', duringStage) {
+            shell.openPath = async target => { shell.calls.push({ action: 'installer', target }); return openError; };
+            usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, prepareInstall: async () => { duringStage?.(); return deb; }, install, installationDidNotQuit() {} }; },
           configureUsageUnavailable(phase) {
             const error = new UsageServiceUnavailableError('Usage worker repeatedly failed');
             if (phase === 'pause') usageService.pauseCollection = () => { throw error; };
@@ -854,7 +1338,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           configureClosePrompt() { closePromptWindow = { isDestroyed: () => false }; closePromptAbort = new AbortController(); },
           closePromptDismissed: () => closePromptWindow === null,
           promptClose(window, result) { dialog.showMessageBox = () => result; return promptForWindowClose(window); },
-          answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (_window, options) => { asked.push(options); beforeAnswer?.(); return { response }; }; return asked; },
+          answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (owner, options) => { asked.push(options ?? owner); await beforeAnswer?.(); return { response }; }; return asked; },
           worktreeCleanups: () => worktreeCleanupQueue,
           dismissClosePrompt: dismissClosePromptForUpdate,
           quitPendingOnPrompt: () => quitAfterClosePrompt,
@@ -874,7 +1358,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           browserStorageClears,
           blockBrowserDispose,
           request: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: mainWindow?.webContents }, ...args),
-          async cleanup() { workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
+          async cleanup() { workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; scheduleError='test cleanup';scheduleStore?.close();scheduleStore=null;keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
         };
       `, resolveDir: dirname(mainPath), loader: 'js' },
       bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false,
@@ -882,12 +1366,32 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       // working when the lifecycle fixture bundles it into a temporary ESM entry.
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        // The temporary ESM entry is outside node_modules' search path.
+        builder.onResolve({ filter: /^@xterm\/headless$/ }, () => ({ path: import.meta.resolve('@xterm/headless'), external: true }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
+    lifecycleBundle = bundle.outputFiles[0]!.contents
+  }
+  return lifecycleBundle
+}
+
+/** Exercise the unchanged main.ts lifecycle functions and registered IPC
+ * handlers with real launch planning and PtySession. Only Electron's OS shell
+ * and the native PTY boundary are replaced. Test-only exports are appended to
+ * a disposable bundle, never exposed in the shipped application.
+ */
+async function fixture(action: (harness: Harness, directory: string) => Promise<void>): Promise<void> {
+  // import() resolves symlinks (including /var on macOS). Use the same path
+  // for fixture writes, COPILOT_HOME and the Electron mock's import.meta.url.
+  const directory = await mkdtemp(join(realpathSync.native(tmpdir()), 'desktop-lifecycle-unit-'))
+  const previousCopilotHome = process.env.COPILOT_HOME
+  process.env.COPILOT_HOME = directory
+  let harness: Harness | undefined
+  try {
     const bundlePath = join(directory, 'main-harness.mjs')
-    await writeFile(bundlePath, bundle.outputFiles[0]!.contents)
+    await writeFile(bundlePath, await lifecycleBundleBytes())
     harness = (await import(pathToFileURL(bundlePath).href)).lifecycleTest as Harness
     await action(harness, directory)
   } finally {
@@ -898,6 +1402,68 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
+
+function trackStartup(window: ReturnType<Harness['windowFor']>) {
+  const calls: string[] = []
+  Object.assign(window, {
+    isMinimized: () => true,
+    restore: () => calls.push('restore'),
+    show: () => { calls.push('show'); window.emit('show') },
+    focus: () => calls.push('focus'),
+  })
+  return calls
+}
+
+test('Linux startup reveals once on first paint or load and respects an earlier show or close', async () => fixture(async harness => {
+  for (const mode of ['paint', 'load', 'explicit', 'close']) {
+    harness.startupWindow(false, 'linux')
+    const window = harness.windowFor()
+    const calls = trackStartup(window)
+    if (mode === 'explicit') harness.secondInstance([])
+    if (mode === 'close') window.close()
+    if (mode === 'paint') window.emit('ready-to-show')
+    else window.webContents.emit('did-finish-load')
+    const expected = mode === 'close' ? [] : ['restore', 'show', 'focus']
+    assert.deepEqual(calls, expected)
+    window.webContents.emit('did-finish-load')
+    window.emit('ready-to-show')
+    assert.deepEqual(calls, expected)
+  }
+}))
+
+test('Linux login stays hidden unless a manual launch arrives before or after creation', async () => fixture(async harness => {
+  harness.secondInstance(['--background'])
+  harness.startupWindow(true, 'linux')
+  const window = harness.windowFor()
+  const calls = trackStartup(window)
+  harness.secondInstance(['--background'])
+  window.webContents.emit('did-finish-load')
+  window.emit('ready-to-show')
+  assert.deepEqual(calls, [])
+  harness.secondInstance([])
+  assert.deepEqual(calls, ['restore', 'show', 'focus'])
+}))
+
+test('Linux consumes an early manual launch once', async () => fixture(async harness => {
+  harness.secondInstance([])
+  for (const expected of [['restore', 'show', 'focus'], []]) {
+    harness.startupWindow(true, 'linux')
+    const window = harness.windowFor()
+    const calls = trackStartup(window)
+    window.webContents.emit('did-finish-load')
+    assert.deepEqual(calls, expected)
+  }
+}))
+
+test('other platforms still wait for first paint without forcing focus', async () => fixture(async harness => {
+  harness.startupWindow(false, 'win32')
+  const window = harness.windowFor()
+  const calls = trackStartup(window)
+  window.webContents.emit('did-finish-load')
+  assert.deepEqual(calls, [])
+  window.emit('ready-to-show')
+  assert.deepEqual(calls, ['show'])
+}))
 
 test('a newly launched CLI can request desktop approval before manual activation', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
@@ -1028,6 +1594,213 @@ test('meeting start reads pending explicit requests after resume and repeated re
   assert.equal(desktop.ok, false)
   assert.match(desktop.message, /Desktop-generated turn/)
   assert.doesNotMatch(desktop.message, /PRIVATE/)
+}))
+
+test('only the bound native host can retry a hidden seat and see a background launch failure', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const host = await h.createMain()
+  const tabId = host.activeTabId!
+  const sessionId = host.tabs.find(tab => tab.id === tabId)!.lastSessionId!
+  const path = join(directory, 'session-state', sessionId, 'events.jsonl')
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, line('session.start', { sessionId, startTime: new Date().toISOString() })
+    + line('user.message', { content: 'Start a review meeting', interactionId: 'host' }))
+  await writeFile(join(dirname(path), 'inuse.11.lock'), '')
+  h.configureBinding(tabId, 10, [10, 11])
+  const start = await h.meetingCommand(tabId, 'start', sessionId)
+  assert.equal(start.ok, true, start.message)
+  h.seedFailedReviewer(tabId, profile.id, directory)
+  const retry = (id: string) => h.meetingCommand(tabId, 'retry-reviewer', id, '', { seatId: 'seat-a' })
+  assert.equal((await retry(FORK)).ok, false, 'a different conversation cannot borrow the host seat')
+  assert.match((await h.meetingCommand(tabId, 'status', sessionId)).message, /failed \(Did not join\.\) \[seat_id: seat-a\]/)
+  const [accepted, duplicate] = await Promise.all([retry(sessionId), retry(sessionId)])
+  assert.equal(accepted.ok, true, accepted.message)
+  assert.equal(duplicate.ok, false, 'a concurrent helper retry cannot replace even a fast-failing launch')
+  // The harness has no MCP server listening, so launching the replacement fails before any CLI is started.
+  await waitFor(() => h.meetingCommand(tabId, 'status', sessionId),
+    answer => /failed \(The meeting tools are not served/.test(answer.message), 'the retry failure to reach host status')
+  await h.meetingCommand(tabId, 'end', sessionId)
+  assert.equal((await retry(sessionId)).ok, false)
+}))
+
+test('native co-work start requires the person’s request and uses manual invitations', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const path = join(directory, 'session-state', SOURCE, 'events.jsonl')
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, line('session.start', {}))
+  profile.tabs = [{ title: 'Host', lastSessionId: SOURCE }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  await harness.restoreSaved()
+  const tabId = (await harness.request('desktop:get-state')).activeTabId!
+  const ask = (content: string, id: string) => appendFile(path, line('user.message', { content, interactionId: id })
+    + line('assistant.turn_start', { turnId: id }) + line('assistant.message', { interactionId: id, content: '', toolRequests: [{ id: 'helper' }] }))
+
+  await ask('Start a meeting to review my plan.', 'review')
+  const unauthorized = await harness.meetingCommand(tabId, 'start', undefined, 'Plan', { coWork: true })
+  assert.equal(unauthorized.ok, false)
+  assert.match(unauthorized.message, /new request from the person/)
+  await ask('/co-work Coordinate the tests', 'cowork')
+  const hidden = await harness.meetingCommand(tabId, 'start', undefined, 'Goal', { coWork: true, reviewers: true })
+  assert.equal(hidden.ok, false)
+  assert.match(hidden.message, /manual invitations/)
+  const started = await harness.meetingCommand(tabId, 'start', undefined, 'Work in each assigned workspace.', { coWork: true })
+  assert.equal(started.ok, true, started.message)
+  assert.match(started.message, /^Co-work meeting/)
+  assert.match(started.message, /each session that should work on it/)
+  assert.match((await harness.meetingCommand(tabId, 'status')).message, /Co-work meeting/)
+  assert.equal((await harness.meetingCommand(tabId, 'retry-reviewer', undefined, '', { seatId: 'seat-a' })).ok, false)
+}))
+
+test('co-work native join, Add session, and Desktop-tab MCP folder resolution follow own-workspace rules without changing review meetings', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const secondDir = join(directory, 'second-workspace')
+  const worktreeDir = join(directory, 'worktree-workspace')
+  const explicitHostDir = join(directory, 'explicit-host-workspace')
+  await mkdir(secondDir, { recursive: true })
+  await mkdir(worktreeDir, { recursive: true })
+  await mkdir(explicitHostDir, { recursive: true })
+  const secondProfile: WorkspaceProfile = { ...profile, id: 'second-profile', name: 'Second', path: secondDir, tabs: [{ title: 'Native Attendee', lastSessionId: FORK }] }
+  const generalProfile: WorkspaceProfile = { ...profile, id: 'general-profile', name: 'General', path: directory, general: true, tabs: [] }
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  for (const id of [SOURCE, FORK]) {
+    await mkdir(join(directory, 'session-state', id), { recursive: true })
+    await writeFile(join(directory, 'session-state', id, 'events.jsonl'), line('session.start', {}))
+  }
+  profile.tabs = [
+    { title: 'Claude Attendee', cli: 'claude', lastSessionId: null, launchWorktreePath: worktreeDir },
+    { title: 'Host', lastSessionId: SOURCE },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, secondProfile, generalProfile], activeProfileId: profile.id }, capabilities)
+  harness.mockOtherCliSideChat()
+  await harness.restoreSaved()
+
+  const state = await harness.request('desktop:get-state')
+  const hostTab = state.tabs.find(t => t.title === 'Host')!
+  const claudeTab = state.tabs.find(t => t.title === 'Claude Attendee')!
+  const nativeAttendeeTab = state.tabs.find(t => t.title === 'Native Attendee')!
+  const addedNativeTab = (await harness.request('desktop:create-tab', 'new', secondProfile.id)).tabs.find(t => t.workspaceProfileId === secondProfile.id && t.id !== nativeAttendeeTab.id)!
+  const generalClaudeTab = (await harness.request('desktop:create-tab', 'new', generalProfile.id, undefined, { cli: 'claude' })).tabs.find(t => t.workspaceProfileId === generalProfile.id)!
+  assert.equal(claudeTab.sessionCwd ?? null, null, 'other-CLI Desktop tab has null sessionCwd')
+  if (hostTab.status !== 'running') {
+    await harness.request('desktop:activate-tab', hostTab.id)
+    await harness.request('desktop:restart-tab', hostTab.id)
+  }
+
+  const hostEvents = join(directory, 'session-state', SOURCE, 'events.jsonl')
+  await appendFile(hostEvents, line('user.message', { content: '/co-work Coordinate workspaces', interactionId: 'cw' })
+    + line('assistant.turn_start', { turnId: 'cw' }) + line('assistant.message', { interactionId: 'cw', content: '', toolRequests: [{ id: 'helper' }] }))
+  const started = await harness.meetingCommand(hostTab.id, 'start', undefined, 'Implement changes in your own workspace.', { coWork: true })
+  assert.equal(started.ok, true, started.message)
+  const meetingId = /^Co-work meeting ([0-9A-Z]{4}) is open/.exec(started.message)![1]!
+
+  // Native co-work join confirmation includes the own-workspace default rule.
+  await harness.request('desktop:activate-tab', nativeAttendeeTab.id)
+  await harness.request('desktop:restart-tab', nativeAttendeeTab.id)
+  const nativeJoinEvents = join(directory, 'session-state', FORK, 'events.jsonl')
+  await appendFile(nativeJoinEvents, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'join-cw' })
+    + line('assistant.turn_start', { turnId: 'join-cw' }) + line('assistant.message', { interactionId: 'join-cw', content: '', toolRequests: [{ id: 'helper' }] }))
+  const joined = await harness.meetingCommand(nativeAttendeeTab.id, 'join')
+  assert.equal(joined.ok, true, joined.message)
+  assert.match(joined.message, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+
+  // Desktop-hosted other-CLI tab with sessionCwd === null gets its launchWorktreePath in Your workspace:.
+  const guest = harness.guestMeetingForTest()
+  const claudeTag = '1'.repeat(32)
+  const secondTag = '2'.repeat(32)
+  const generalTag = '3'.repeat(32)
+  guest.tagTab(claudeTab.id, claudeTag)
+  guest.tagTab(addedNativeTab.id, secondTag)
+  guest.tagTab(generalClaudeTab.id, generalTag)
+
+  const claudeJoin = guest.joinGuest(meetingId, 'Claude Code', claudeTag)
+  assert.equal(claudeJoin.failure, null)
+  const round1 = guest.nextGuestMessage(claudeJoin.seatId)
+  assert.ok(round1)
+  assert.match(round1.text, new RegExp(`Your workspace: ${worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.match(round1.text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+
+  // "Add session…" fallback on a co-work meeting records the tab's profile path when sessionCwd is null.
+  assert.equal(addedNativeTab.sessionCwd ?? null, null)
+  await harness.request('desktop:meeting-action', meetingId, 'join', addedNativeTab.id)
+  await harness.flushMeetingWrites(meetingId)
+  const meetingFolder = guest.meetingFolder(meetingId)
+  assert.ok(meetingFolder)
+  const transcriptAfterAdd = await readFile(join(meetingFolder, 'transcript.md'), 'utf8')
+  assert.ok(transcriptAfterAdd.includes(secondDir), 'Add session records the profile workspace fallback in co-work')
+
+  await harness.meetingCommand(hostTab.id, 'end')
+
+  // MCP co-work host with explicit seat.folder is NOT overwritten by onDesktopTag (even from a general tab),
+  // while an attendee rebound to a different tab updates its workspace folder on the next round.
+  const mcpHost = guest.startHost('Host MCP', explicitHostDir, true, 'Explicit host folder', 'Round 1')
+  guest.rebindTag(mcpHost.seatId, generalTag)
+  const attendee = guest.joinGuest(mcpHost.meetingId, 'Attendee MCP', claudeTag)
+  assert.equal(attendee.failure, null)
+  const r1 = guest.nextGuestMessage(attendee.seatId)!
+  assert.match(r1.text, new RegExp(`Your workspace: ${worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  guest.postGuestReply(attendee.seatId, r1, 'Done round 1.')
+  const hostDigest = guest.nextGuestMessage(mcpHost.seatId)!
+  assert.match(hostDigest.text, new RegExp(`Your workspace: ${explicitHostDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), 'explicit host folder must not be overwritten by general tab tag')
+  guest.rebindTag(attendee.seatId, secondTag)
+  assert.equal(guest.postHostRound(mcpHost.seatId, 'Round 2').ok, true)
+  const r2 = guest.nextGuestMessage(attendee.seatId)!
+  assert.match(r2.text, new RegExp(`Your workspace: ${secondDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), 'attendee rebind updates workspace for subsequent rounds')
+  guest.endHost(mcpHost.seatId)
+
+  // Review (non-co-work) meeting guest join from a tagged Desktop tab keeps folder === null in partyLabel.
+  const reviewHost = guest.startHost('Review Host', explicitHostDir, false, 'Plan review', 'Check the plan.')
+  const reviewGuest = guest.joinGuest(reviewHost.meetingId, 'Reviewer MCP', claudeTag)
+  assert.equal(reviewGuest.failure, null)
+  const reviewR1 = guest.nextGuestMessage(reviewGuest.seatId)!
+  assert.doesNotMatch(reviewR1.text, /Your workspace:/)
+  guest.postGuestReply(reviewGuest.seatId, reviewR1, 'Looks solid.')
+  const reviewDigest = guest.nextGuestMessage(reviewHost.seatId)!
+  assert.match(reviewDigest.text, /## "Reviewer MCP \(guest\)"\n/)
+  assert.doesNotMatch(reviewDigest.text, new RegExp(worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  guest.endHost(reviewHost.seatId)
+}))
+
+test('co-work omits main profile path for worktree-launched native tabs until sessionCwd arrives and syncs updates via applySessionCwd', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const mainCheckout = join(directory, 'main-checkout')
+  const reportedWorktree = join(directory, 'real-worktree')
+  await mkdir(mainCheckout, { recursive: true })
+  await mkdir(reportedWorktree, { recursive: true })
+  const worktreeProfile: WorkspaceProfile = {
+    ...profile, id: 'wt-profile', name: 'Worktree Repo', path: mainCheckout,
+    launch: { ...profile.launch, worktree: true }, tabs: [],
+  }
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, worktreeProfile], activeProfileId: worktreeProfile.id }, capabilities)
+  await harness.restoreSaved()
+  const created = await harness.request('desktop:create-tab', 'new', worktreeProfile.id)
+  const wtTab = created.tabs.find(t => t.workspaceProfileId === worktreeProfile.id)!
+  assert.equal(wtTab.launchWorktree, true)
+  assert.equal(wtTab.sessionCwd ?? null, null)
+  assert.equal(wtTab.worktree ?? null, null)
+  assert.equal(wtTab.launchWorktreePath ?? null, null)
+
+  const guest = harness.guestMeetingForTest()
+  const host = guest.startHost('Host MCP', mainCheckout, true, 'Worktree isolation', 'Implement in your own workspace.')
+  await harness.request('desktop:meeting-action', host.meetingId, 'join', wtTab.id)
+  const round1Text = guest.pendingNativeDelivery(wtTab.id)
+  assert.ok(round1Text)
+  assert.match(round1Text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.doesNotMatch(round1Text, /Your workspace:/, 'must not point a --worktree tab at the main profile checkout before its worktree cwd is known')
+
+  // Once Copilot reports the real worktree cwd, applySessionCwd syncs it to MeetingHub for subsequent rounds.
+  await guest.applyTabCwd(wtTab.id, reportedWorktree)
+  guest.answerNativeDelivery(wtTab.id, 'Implemented in my worktree.')
+  const digest = guest.nextGuestMessage(host.seatId)
+  assert.ok(digest)
+  assert.match(digest.text, new RegExp(reportedWorktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.equal(guest.postHostRound(host.seatId, 'Round 2 follow-up.').ok, true)
+  const round2Text = guest.pendingNativeDelivery(wtTab.id)
+  assert.ok(round2Text)
+  assert.match(round2Text, new RegExp(`Your workspace: ${reportedWorktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  guest.endHost(host.seatId)
 }))
 
 test('meeting authorization stays with each session through tab switching and process replacement', async () => fixture(async (harness, directory) => {
@@ -1815,7 +2588,8 @@ test('promoted workspace browser survives session switches, restart and session 
   const second=(await harness.createMain()).activeTabId!;
   assert.notEqual(harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE,harness.spawns[1]!.env.COPILOT_DESKTOP_BROWSER_STATE);
   await harness.request('desktop:activate-tab',first);await harness.request('desktop:restart-tab',first);
-  assert.equal(harness.spawns[2]!.env.COPILOT_DESKTOP_BROWSER_STATE,harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE);
+  assert.notEqual(harness.spawns[2]!.env.COPILOT_DESKTOP_BROWSER_STATE,harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE);
+  await assert.rejects(access(harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE!))
   assert.deepEqual((await harness.request<any>('desktop:tools-state')).connections.map((connection:any)=>connection.sessionId).sort(),[first,second].sort(),'both live sessions retain their bridges');
   await harness.request('desktop:close-tab',first);await harness.request('desktop:close-tab',second);
   assert.equal((await harness.request<any>('desktop:browser-state',resource)).url,'https://first.example/');
@@ -1933,6 +2707,27 @@ test('idle pop-outs retain their title, stay menu-free, and focus on workspace a
   assert.equal(popout.menu, null)
   assert.equal(harness.spawns.length, 2)
   assert.ok(harness.spawns.every(spawn => !spawn.stopped))
+}))
+
+test('a scheduled tab preserves saved tabs before workspace restoration, including when Copilot is unavailable', async () => {
+  for (const cli of ['codex', 'copilot'] as const) await fixture(async (h, directory) => {
+    const { profile, capabilities } = configure(h, directory)
+    capabilities.supportedOptions.push('--interactive')
+    profile.tabs = [{ title: 'Saved session', lastSessionId: SOURCE }]
+    h.mockOtherCliSideChat()
+    await h.scheduleBeforeRestore(profile.id, cli)
+    assert.equal(h.spawns.length, 1)
+    assert.match(h.spawns[0]!.args.at(-1)!, /scheduled · run/)
+    assert.deepEqual(profile.tabs.map(tab => tab.title), [cli === 'codex' ? 'Scheduled · Codex CLI · timer' : 'Scheduled · Copilot CLI · timer', 'Saved session'])
+    assert.equal(profile.tabs[1]?.lastSessionId, SOURCE)
+  })
+})
+
+test('cancelling a scheduled launch during preparation reports the interruption without spawning', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockOtherCliSideChat()
+  await assert.rejects(h.scheduleBeforeRestore(profile.id, 'codex', true), /Automatic work stopped/)
+  assert.equal(h.spawns.length, 0)
 }))
 
 test('workspace session creation targets an inactive profile without restoring its saved tabs', async () => fixture(async (harness, directory) => {
@@ -2214,6 +3009,580 @@ test('a no-op installer releases the admission lock without stopping collection'
   assert.equal(flushes, 2)
 }))
 
+async function savedUpdateTab(h: Harness, directory: string, profileId?: string) {
+  const state = profileId ? await h.request('desktop:create-tab', 'new', profileId) : await h.createMain()
+  const tab = state.tabs.find(candidate => candidate.id === state.activeTabId)!
+  const folder = join(directory, 'session-state', tab.lastSessionId!)
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'events.jsonl'), '{"type":"session.start"}\n')
+  return tab
+}
+
+test('terminal-only update requires explicit consent, checks the batch again and cleans up splits', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const terminals = h.updateTerminals()
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const asked = h.answerMessageBoxes(0)
+  for (const mode of ['starting', 'retry'] as const) {
+    terminals.transition(mode)
+    await assert.rejects(install(), /could not verify|terminal connections/)
+    assert.equal(h.updateBusy(), false)
+  }
+  terminals.transition('none')
+  terminals.blockProbe = 1
+  await assert.rejects(install(), /job running/)
+  assert.equal(asked.length, 0)
+  await install()
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.message, /Close 2 idle terminals/)
+  assert.match(asked[0]!.detail, /split panes/)
+  assert.equal(asked[0]!.defaultId, 0)
+  assert.equal(asked[0]!.cancelId, 0)
+  assert.equal(h.updateBusy(), false)
+  h.answerMessageBoxes(1, () => { terminals.changed = true })
+  await assert.rejects(install(), /activity changed/)
+  terminals.changed = false
+  h.answerMessageBoxes(1)
+  terminals.blockProbe = terminals.probes + 2
+  await assert.rejects(install(), /job running/)
+  assert.equal(installed, false)
+  assert.deepEqual(terminals.closed, [])
+  assert.equal(terminals.splitOpen(), true)
+  await install()
+  assert.deepEqual(terminals.closed, ['root', 'split'])
+  assert.equal(terminals.splitOpen(), false)
+  assert.equal(installed, true)
+}))
+
+for (const kind of ['exit', 'bridge'] as const) test(`terminal update waits for pending ${kind} cleanup even on retry`, async t => fixture(async (h, directory) => {
+  configure(h, directory)
+  const terminals = h.updateTerminals()
+  let release!: () => void, closing!: () => void
+  const started = new Promise<void>(resolve => { closing = resolve })
+  terminals.holdCleanup(kind, new Promise<void>(resolve => { release = resolve }), closing)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  h.answerMessageBoxes(1)
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const attempt = assert.rejects(install(), /waiting for terminals.*Closed terminals: 2/)
+  await started
+  t.mock.timers.tick(30_001)
+  await attempt
+  await assert.rejects(install(), /waiting for terminals/)
+  assert.equal(installed, false)
+  release()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await install()
+  assert.equal(installed, true)
+}))
+
+test('Windows terminal update includes a hidden shell in quiet session consent', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockToolTerminalPids()
+  const tab = await savedUpdateTab(h, directory)
+  assert.equal(tab.processId, null)
+  h.updateSession(tab.id, 'idle')
+  const shell = await h.request<{ id: string; ownerId: string }>('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
+  assert.equal(shell.ownerId, tab.browserProfileId)
+  await h.request('desktop:tools-action', profile.id, { type: 'visible', visible: false })
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const cancelled = h.answerMessageBoxes(0)
+  await install()
+  assert.equal(cancelled.length, 1)
+  assert.equal(cancelled[0]!.defaultId, 0)
+  assert.match(cancelled[0]!.message, /Stop 1 PowerShell terminal/)
+  assert.match(cancelled[0]!.detail, /hidden tabs.*split panes.*all workspaces/)
+  assert.match(cancelled[0]!.detail, /sessions will go to sleep/)
+  assert.doesNotMatch(cancelled[0]!.detail, /idle/)
+  h.answerMessageBoxes(1, async () => {
+    await h.request('desktop:tool-terminal', profile.id, { action: 'write', id: shell.id, text: 'draft' })
+  })
+  await assert.rejects(install(), /activity changed/)
+  assert.equal(installed, false)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  const accepted = h.answerMessageBoxes(1, () => h.spawns[1]!.emitData('progress'))
+  await install()
+  assert.equal(accepted.length, 1)
+  assert.equal(installed, true)
+  assert.ok(h.spawns.every(spawn => spawn.stopped))
+  const result = await h.request<{ status: string }>('desktop:tool-terminal', profile.id, { action: 'read', id: shell.id })
+  assert.equal(result.status, 'disconnected')
+}))
+
+test('an exited terminal does not interrupt a silent Desktop update during session sleep', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  await h.request('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
+  h.spawns[1]!.emitExit()
+  const asked = h.answerMessageBoxes(0)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 0)
+  assert.equal(installed, true)
+}))
+
+for (const exited of ['root', 'split'] as const) test(`Windows terminal-only update leaves the saved tab disconnected after the ${exited} exited`, { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockToolTerminalPids()
+  const { id } = await h.request<{ id: string }>('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
+  await h.request('desktop:tool-terminal', profile.id, { action: 'split', id })
+  h.spawns[exited === 'root' ? 0 : 1]!.emitExit()
+  const asked = h.answerMessageBoxes(1)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.equal(asked[0]!.buttons[1], 'Stop terminals and update')
+  assert.match(asked[0]!.message, /Stop 1 PowerShell terminal/)
+  assert.equal(installed, true)
+  const result = await h.request<{ status: string; splitId?: string }>('desktop:tool-terminal', profile.id, { action: 'read', id })
+  assert.equal(result.status, 'disconnected')
+  assert.equal(result.splitId, undefined)
+}))
+
+test('idle terminals require one combined prompt even with quiet sessions and close before session sleep', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  const terminals = h.updateTerminals()
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  const asked = h.answerMessageBoxes(0)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.detail, /sessions will go to sleep/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.deepEqual(terminals.closed, [])
+  h.updateSession(tab.id, 'busy')
+  h.updateSession(tab.id, 'fail')
+  const combined = h.answerMessageBoxes(1)
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /stop failed.*Closed terminals: 2/)
+  assert.equal(combined.length, 1)
+  assert.deepEqual(terminals.closed, ['root', 'split'])
+  assert.equal(h.updateBusy(), false)
+}))
+
+test('failed session persistence preserves all consented shells', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'write')
+  const terminals = h.updateTerminals()
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  h.answerMessageBoxes(1)
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /ENOSPC/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.deepEqual(terminals.closed, [])
+}))
+
+test('Desktop update sleeps a quiet session without prompting and persists its resume ID', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  await h.request('desktop:rename-tab', tab.id, 'Pending title')
+  h.updateSession(tab.id, 'idle')
+  const asked = h.answerMessageBoxes(0)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 0)
+  assert.equal(installed, true)
+  assert.equal(h.spawns[0]!.stopped, true)
+  assert.equal((await h.request('desktop:get-state')).tabs[0]!.status, 'dormant')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
+  assert.equal(saved.profiles[0]!.tabs[0]!.renamePending, true)
+  assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+test('Desktop update asks once, cancels without stopping, and rechecks activity before sleep', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const first = await savedUpdateTab(h, directory)
+  await savedUpdateTab(h, directory, profile.id)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const cancelled = h.answerMessageBoxes(0, async () => {
+    await assert.rejects(install(), /already in progress/)
+    await assert.rejects(h.createMain())
+  })
+  await install()
+  assert.equal(cancelled.length, 1)
+  assert.equal(h.updateBusy(), false)
+  h.updateSession(first.id, 'idle')
+  h.answerMessageBoxes(1, () => h.updateSession(first.id, 'busy'))
+  await assert.rejects(install(), /activity changed/)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  assert.equal(installed, false)
+  const asked = h.answerMessageBoxes(1)
+  await install()
+  assert.equal(asked.length, 1)
+  assert.ok(h.spawns.every(spawn => spawn.stopped))
+  assert.equal(installed, true)
+}))
+
+test('Desktop update aborts on blocked persistence, tool refusal or unconfirmed process exit', async () => {
+  for (const mode of ['blocked', 'write', 'refuse', 'stuck'] as const) await fixture(async (h, directory) => {
+    configure(h, directory)
+    const tab = await savedUpdateTab(h, directory)
+    h.updateSession(tab.id, mode)
+    h.answerMessageBoxes(1)
+    h.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+    await assert.rejects(h.requestSettings('desktop-settings:install-update'), /cannot be saved|tool prevented|has not exited|ENOSPC/)
+    assert.equal(h.updateBusy(), false)
+    assert.equal(h.spawns[0]!.stopped, false)
+  })
+})
+
+test('Desktop update stops at a failed unload and leaves earlier tabs asleep', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  await savedUpdateTab(h, directory)
+  const second = await savedUpdateTab(h, directory, profile.id)
+  h.updateSession(second.id, 'fail')
+  h.answerMessageBoxes(1)
+  h.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /stop failed.*Sleeping tabs/)
+  assert.equal(h.updateBusy(), false)
+  assert.deepEqual(h.spawns.map(spawn => spawn.stopped), [true, false])
+}))
+
+test('Desktop update rechecks the saved conversation just before a silent stop', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  await h.flushConfig()
+  h.holdDesktopConfigWrite(() => true, () => rm(join(directory, 'session-state', tab.lastSessionId!, 'events.jsonl')))
+  const asked = h.answerMessageBoxes(1)
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /saved conversation changed/)
+  assert.equal(asked.length, 0)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(h.updateBusy(), false)
+}))
+
+test('Desktop update offers one cancellation-safe sleep for a new unsaved Copilot tab', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = (await h.createMain()).tabs[0]!
+  assert.ok(tab.lastSessionId)
+  h.updateSession(tab.id, 'idle')
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const cancel = h.answerMessageBoxes(0)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(cancel.length, 1)
+  assert.equal(cancel[0]!.defaultId, 0)
+  assert.equal(cancel[0]!.cancelId, 0)
+  assert.match(cancel[0]!.detail, /start fresh/)
+  assert.equal(h.updateBusy(), false)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(installed, false)
+  const accept = h.answerMessageBoxes(1)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(accept.length, 1)
+  assert.equal(installed, true)
+  assert.equal(h.spawns[0]!.stopped, true)
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
+  h.updateError()
+  const resumed = await h.request('desktop:restart-tab', tab.id)
+  assert.equal(resumed.tabs[0]!.status, 'running')
+  assert.ok(h.spawns.at(-1)!.args.includes(`--session-id=${tab.lastSessionId}`))
+  assert.ok(!h.spawns.at(-1)!.args.some(arg => arg.startsWith('--resume=')))
+}))
+
+test('Desktop update asks about retained bindings, pickers and approvals even with an idle activity signal', async () => {
+  for (const mode of ['retained', 'picker', 'approval'] as const) await fixture(async (h, directory) => {
+    configure(h, directory)
+    const tab = await savedUpdateTab(h, directory)
+    h.updateSession(tab.id, 'idle')
+    h.updateSession(tab.id, mode)
+    const asked = h.answerMessageBoxes(1)
+    let installed = false
+    h.configureUpdate(async () => {}, () => { installed = true })
+    await h.requestSettings('desktop-settings:install-update')
+    assert.equal(asked.length, 1, mode)
+    assert.equal(installed, true)
+    assert.equal(h.spawns[0]!.stopped, true)
+    assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
+  })
+})
+
+test('Desktop update waits for pending bindings, changed conversations and reviewers', async () => {
+  for (const mode of ['pending', 'switch', 'reviewer'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    const tab = await savedUpdateTab(h, directory)
+    if (mode === 'pending') h.updateSession(tab.id, 'pending')
+    if (mode === 'reviewer') await h.addBackgroundReviewer(profile.id, null)
+    h.answerMessageBoxes(1, () => h.updateSessionId(tab.id, SOURCE))
+    h.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+    await assert.rejects(h.requestSettings('desktop-settings:install-update'),
+      mode === 'pending' ? /switching conversations/ : mode === 'switch' ? /conversation changed/ : /reviewer sessions/)
+    assert.equal(h.updateBusy(), false)
+    assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  })
+})
+
+test('Desktop update sleeps mixed CLIs and side chats in multiple workspaces, including many fresh tabs', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const second = createWorkspaceProfile(join(directory, 'second'))
+  await mkdir(second.path)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  h.mockOtherCliSideChat()
+  const parent = await savedUpdateTab(h, directory)
+  await h.createSide(profile, parent.id)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    await h.request('desktop:create-tab', 'new', second.id, undefined, { cli })
+  }
+  for (let i = 0; i < 8; i++) await h.request('desktop:create-tab', 'new', profile.id)
+  const before = (await h.request('desktop:get-state')).tabs
+  assert.equal(before.length, 13)
+  const asked = h.answerMessageBoxes(1)
+  let installed = false
+  h.configureUpdate(async () => {}, () => {
+    assert.ok(h.spawns.every(spawn => spawn.stopped))
+    installed = true
+  })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.detail, /unsent input/)
+  assert.equal(installed, true)
+  assert.ok((await h.request('desktop:get-state')).tabs.every(tab => tab.status === 'dormant'))
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.deepEqual(saved.profiles.map(p => p.tabs.length), [10, 3])
+  for (const tab of before) {
+    const entry = saved.profiles.find(p => p.id === tab.workspaceProfileId)!.tabs.find(t => t.browserProfileId === tab.browserProfileId)!
+    assert.equal(entry.cli, tab.cli)
+    assert.equal(entry.lastSessionId, tab.lastSessionId)
+    assert.equal(entry.sideChat, tab.sideChat)
+  }
+  assert.equal(saved.profiles[0]!.tabs.find(tab => tab.sideChat)?.sideParentSessionId, parent.lastSessionId)
+}))
+
+test('Desktop update persists first conversation IDs found in the warning or during stop', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockOtherCliSideChat()
+  const codex = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).tabs[0]!
+  const agy = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'antigravity' })).tabs[1]!
+  assert.equal(codex.lastSessionId, null)
+  assert.equal(agy.lastSessionId, null)
+  h.updateSessionId(agy.id, FORK, true)
+  const asked = h.answerMessageBoxes(1, () => h.updateSessionId(codex.id, SOURCE))
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.equal(installed, true)
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [SOURCE, FORK])
+}))
+
+test('Desktop update keeps IDs assigned to overlapping tabs during consent and skips ambiguous stop-time discovery', async () => {
+  for (const cli of ['codex', 'antigravity'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat()
+    const create = () => h.request('desktop:create-tab', 'new', profile.id, undefined, { cli })
+    await create()
+    const [first, second] = (await create()).tabs
+    assert.ok(first && second)
+    h.updateSessionId(second.id, FORK, true)
+    const asked = h.answerMessageBoxes(1, () => h.updateSessionId(first.id, SOURCE))
+    let installed = false
+    h.configureUpdate(async () => {}, () => { installed = true })
+    await h.requestSettings('desktop-settings:install-update')
+    assert.equal(asked.length, 1)
+    assert.equal(installed, true)
+    const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [SOURCE, null])
+    assert.deepEqual((await h.request('desktop:get-state')).tabs.map(tab => tab.lastSessionId), [SOURCE, null])
+  })
+})
+
+test('Desktop update never pairs an overlapping fresh CLI with another tab’s late discovery or saved entry', async () => {
+  for (const omit of [false, true]) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat()
+    const create = () => h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })
+    await create()
+    const [first, second] = (await create()).tabs
+    assert.ok(first && second)
+    if (omit) h.updateSession(second.id, 'omit')
+    else h.updateSessionId(first.id, SOURCE, true)
+    h.answerMessageBoxes(1)
+    let installed = false
+    h.configureUpdate(async () => {}, () => { installed = true })
+    const installation = h.requestSettings('desktop-settings:install-update')
+    if (omit) {
+      await assert.rejects(installation, /Could not save sleeping sessions/)
+      assert.ok(h.spawns.every(spawn => !spawn.stopped))
+      assert.equal(installed, false)
+    } else {
+      await installation
+      const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+      assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [null, null])
+      assert.equal(installed, true)
+    }
+  })
+})
+
+test('Desktop update keeps restricted Codex side chats paired with unbound parents through cold restore', async () => {
+  let tabs: RestoredTab[] = []
+  await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    const { folders } = h.mockOtherCliSideChat()
+    const parent = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).tabs[0]!
+    assert.equal(parent.lastSessionId, null)
+    folders.set(`codex:${SOURCE}`, directory)
+    const state = await h.request('desktop:fork-side-chat', parent.id, SOURCE, 'Side')
+    const side = state.tabs.find(tab => tab.sideChat)!
+    folders.set(`codex:${side.lastSessionId}`, directory)
+    h.answerMessageBoxes(1)
+    h.configureUpdate(async () => {}, () => {})
+    await h.requestSettings('desktop-settings:install-update')
+    tabs = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs
+    assert.equal(tabs[1]!.sideParentBrowserProfileId, parent.browserProfileId)
+    assert.equal(tabs[1]!.lastSessionId, side.lastSessionId)
+    assert.equal(tabs[1]!.withholdAutoStart, undefined)
+  })
+  await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat()
+    profile.tabs = tabs.reverse()
+    await h.restore()
+    const state = await h.request('desktop:get-state')
+    const parent = state.tabs.find(tab => !tab.sideChat)!
+    const side = state.tabs.find(tab => tab.sideChat)!
+    assert.equal(side.sideParentTabId, parent.id)
+    assert.match(side.permissionWarning ?? '', /Read-only sandbox/)
+    assert.ok(h.spawns.some(spawn => spawn.args.includes('read-only') && spawn.args.includes(side.lastSessionId!)))
+  })
+})
+
+test('Desktop update keeps side chats with missing sources or IDs dormant and restricted', async () => {
+  for (const cli of ['claude', 'codex'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    const { folders } = h.mockOtherCliSideChat()
+    const main = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli })).tabs[0]!
+    const source = main.lastSessionId ?? SOURCE
+    folders.set(`${cli}:${source}`, directory)
+    const side = (await h.request('desktop:fork-side-chat', main.id, source, 'Side')).tabs.find(tab => tab.sideChat)!
+    if (cli === 'codex') h.updateSessionId(side.id, null)
+    else folders.delete(`claude:${source}`)
+    const asked = h.answerMessageBoxes(1)
+    h.configureUpdate(async () => {}, () => {})
+    await h.requestSettings('desktop-settings:install-update')
+    assert.match(asked[0]!.detail, /fork them again/)
+    const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs.find(tab => tab.sideChat)!
+    assert.equal(saved.withholdAutoStart, true)
+    assert.equal(saved.lastSessionId, cli === 'claude' ? side.lastSessionId : null)
+    if (cli === 'claude') assert.equal(saved.sideForkSourceId, source)
+    assert.equal((await h.request('desktop:get-state')).tabs.find(tab => tab.sideChat)!.status, 'dormant')
+  })
+})
+
+test('Desktop update with only a remote tab offers to disconnect and verifies that the local client exits', async () => fixture(async (h, directory) => {
+  const { capabilities } = configure(h, directory)
+  capabilities.remoteSessions = true
+  const tab = (await h.request('desktop:connect-remote-session', 'remote-session-1')).tabs[0]!
+  await assert.rejects(h.request('desktop:unload-tab', tab.id), /remote session cannot be unloaded/i)
+  h.updateSession(tab.id, 'stuck')
+  const asked = h.answerMessageBoxes(1)
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /has not exited/)
+  assert.deepEqual(asked[0]!.buttons, ['Cancel', 'Disconnect and update'])
+  assert.doesNotMatch(asked[0]!.detail, /start fresh/)
+  assert.equal(h.updateBusy(), false)
+}))
+
+test('Desktop update disconnects remote clients last, with consent, and never saves them as local sessions', async () => {
+  for (const failure of ['none', 'local', 'installer'] as const) await fixture(async (h, directory) => {
+    const { capabilities } = configure(h, directory)
+    capabilities.remoteSessions = true
+    const remote = (await h.request('desktop:connect-remote-session', 'remote-session-1')).tabs[0]!
+    const local = await savedUpdateTab(h, directory)
+    h.configureUpdate(async () => { if (failure === 'installer') throw new Error('flush failed') },
+      () => assert.equal(failure, 'none'))
+    const cancelled = h.answerMessageBoxes(0)
+    await h.requestSettings('desktop-settings:install-update')
+    assert.match(cancelled[0]!.detail, /Remote tabs will disconnect and will not reopen/)
+    assert.ok(h.spawns.every(spawn => !spawn.stopped))
+    if (failure === 'local') h.updateSession(local.id, 'fail')
+    const accepted = h.answerMessageBoxes(1)
+    const install = h.requestSettings('desktop-settings:install-update')
+    if (failure === 'local') {
+      await assert.rejects(install, /stop failed/)
+      assert.equal(h.spawns[0]!.stopped, false)
+      return
+    }
+    if (failure === 'installer') await assert.rejects(install, /flush failed.*Sleeping tabs:.*Disconnected tabs: Remote/)
+    else await install
+    assert.equal(accepted.length, 1)
+    assert.ok(h.spawns.every(spawn => spawn.stopped))
+    const state = await h.request('desktop:get-state')
+    assert.equal(state.tabs.find(tab => tab.id === remote.id)?.status, 'completed')
+    assert.equal(state.tabs.find(tab => tab.id === local.id)?.status, 'dormant')
+    const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [local.lastSessionId])
+  })
+})
+
+test('an update refuses to interrupt a guest meeting', async () => {
+  await fixture(async (harness, directory) => {
+    const guest = harness.guestMeetingForTest()
+    const host = guest.startHost('Guest', directory, false, 'Update test', 'Review')
+    harness.configureUpdate(async () => {}, () => assert.fail('must not install'), 'test.deb')
+    await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /Finish meetings/)
+    assert.equal(harness.updateBusy(), false)
+    assert.deepEqual(harness.shellCalls, [])
+    guest.endHost(host.seatId)
+  })
+})
+
+test('a close prompt appearing during verification discards only the unopened deb and allows retry', async () => fixture(async (harness, directory) => {
+  const folder = await mkdtemp(join(directory, 'Copilot-CLI-Desktop-'))
+  const deb = join(folder, 'installer.deb')
+  await writeFile(deb, 'fixture')
+  await writeFile(join(folder, 'keep'), 'unrelated')
+  harness.configureUpdate(async () => {}, () => assert.fail('must not install'), deb, '', () => harness.configureClosePrompt())
+  await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /close prompts/)
+  assert.deepEqual(harness.shellCalls, [])
+  assert.deepEqual(await readdir(folder), ['keep'])
+  assert.equal(harness.updateBusy(), false)
+}))
+
+test('deb handler errors allow retry, launch requests normal quit without the installer timeout', async t => fixture(async harness => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const install = () => assert.fail('never call quitAndInstall for deb')
+  const calls = harness.quitCalls()
+  harness.configureUpdate(async () => {}, install, 'test.deb', 'No handler')
+  await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /No handler/)
+  assert.equal(harness.updateBusy(), false)
+  assert.equal(harness.quitCalls(), calls)
+  harness.configureUpdate(async () => {}, install, 'test.deb')
+  await harness.requestSettings('desktop-settings:install-update')
+  assert.equal(harness.quitCalls(), calls + 1)
+  assert.deepEqual(harness.shellCalls.at(-1), { action: 'installer', target: 'test.deb' })
+  t.mock.timers.tick(10_001)
+  assert.equal(harness.updateBusy(), true)
+}))
+
+test('a quit leaves the sessions it stopped as they stood', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  const tabId = (await harness.createMain()).activeTabId!
+  assert.equal(harness.beginQuit(), true)
+  await harness.waitForQuit()
+  assert.equal(harness.spawns.at(-1)!.stopped, true)
+  // Nothing settles them: a meeting they are in is saved as it stands, and goes on after the next start.
+  assert.notEqual((await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === tabId)!.status, 'dormant')
+}))
+
 test('a stuck pre-install flush returns an error without launching an unprotected installer', async (t) => fixture(async (harness) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let installed = false
@@ -2350,6 +3719,225 @@ test('a settings save that fails at startup is logged and does not stop the app 
   const logged = await harness.startupSaveWithFailingDisk()
   assert.equal(logged.length, 1)
   assert.match(logged[0]!, /Could not save the settings at startup.*ENOSPC/)
+}))
+
+test('adding and reselecting workspaces does not create sessions', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  harness.chooseFolder(profile.path)
+  const legacy = await harness.request('desktop:select-workspace')
+  assert.equal(legacy.activeProfileId, profile.id)
+  assert.equal(legacy.activeTabId, null)
+  assert.equal(harness.spawns.length, 0, 'reselecting an empty legacy profile does not create a tab')
+
+  const first = (await harness.createMain()).activeTabId!
+  const second = (await harness.createMain()).activeTabId!
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  const project = await harness.request('desktop:select-workspace')
+  const projectId = project.activeProfileId!
+  assert.notEqual(projectId, profile.id)
+  assert.equal(project.profiles.find((candidate) => candidate.id === projectId)?.path, folder)
+  assert.equal(project.activeTabId, null)
+  assert.deepEqual(project.tabs.map((tab) => tab.id), [first, second])
+  assert.equal(harness.spawns.length, 2)
+
+  const afterBackgroundClose = await harness.request('desktop:close-tab', first)
+  assert.equal(afterBackgroundClose.activeProfileId, projectId)
+  assert.equal(afterBackgroundClose.activeTabId, null)
+  assert.equal(afterBackgroundClose.tabs[0]?.status, 'running')
+
+  const general = await harness.request('desktop:create-general-workspace', 'Notes')
+  const generalId = general.activeProfileId!
+  assert.ok(general.profiles.find((candidate) => candidate.id === generalId)?.general)
+  assert.equal(general.activeTabId, null)
+  assert.deepEqual(general.tabs.map((tab) => tab.id), [second])
+  assert.equal(harness.spawns.length, 2)
+
+  harness.chooseFolder(profile.path)
+  const reselected = await harness.request('desktop:select-workspace')
+  assert.equal(reselected.activeTabId, second)
+  assert.equal(reselected.activeProfileId, profile.id)
+  const switched = await harness.request('desktop:activate-profile', projectId)
+  assert.equal(switched.activeTabId, null)
+  assert.equal(harness.spawns.length, 2)
+
+  const opened = await harness.request('desktop:create-tab', 'new', projectId)
+  assert.equal(opened.tabs.find((tab) => tab.id === opened.activeTabId)?.workspaceProfileId, projectId)
+  assert.equal(harness.spawns.length, 3)
+  await harness.request('desktop:close-tab', opened.activeTabId)
+  for (const id of [projectId, generalId]) {
+    const state = await harness.request('desktop:activate-profile', id)
+    assert.equal(state.activeProfileId, id)
+    assert.equal(state.activeTabId, null)
+    assert.equal(harness.spawns.length, 3)
+  }
+
+  harness.chooseFolder(profile.path)
+  await harness.request('desktop:select-workspace')
+  const scratch = await harness.request('desktop:create-general-workspace', 'Scratch')
+  const removed = await harness.request('desktop:remove-profile', scratch.activeProfileId)
+  assert.equal(removed.activeProfileId, profile.id)
+  assert.equal(removed.activeTabId, second, 'removing the empty workspace reveals the existing session')
+  assert.equal(harness.spawns.length, 3)
+}))
+
+test('startup and CLI resolution recovery keep a newly added empty workspace selected', async () => {
+  for (const unresolved of [false, true]) await fixture(async (harness, directory) => {
+    const { profile, capabilities } = configure(harness, directory)
+    harness.createTestWindow()
+    profile.tabs = [{ title: 'Saved elsewhere', lastSessionId: SOURCE }]
+    const folder = join(directory, 'project'); await mkdir(folder)
+    harness.chooseFolder(folder)
+    const added = await harness.request('desktop:select-workspace')
+    const projectId = added.activeProfileId!
+    await harness.flushConfig()
+
+    const reloadedConfig = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.equal(reloadedConfig.activeProfileId, projectId)
+    harness.configure(reloadedConfig, capabilities)
+    if (unresolved) {
+      harness.setUnresolvedCopilot()
+      await harness.restoreSaved()
+      assert.deepEqual((await harness.request('desktop:get-state')).tabs, [])
+      await harness.request('desktop:retry-resolution')
+    } else {
+      await harness.restoreSaved()
+    }
+    const restored = await harness.request('desktop:get-state')
+    assert.equal(restored.activeProfileId, projectId)
+    assert.equal(restored.activeTabId, null)
+    assert.deepEqual(restored.tabs.map((tab) => [tab.workspaceProfileId, tab.lastSessionId, tab.status]), [
+      [profile.id, SOURCE, 'dormant'],
+    ])
+    assert.equal(harness.spawns.length, 0)
+
+    const selected = await harness.request('desktop:activate-profile', profile.id)
+    assert.equal(selected.activeTabId, restored.tabs[0]!.id)
+    assert.equal(harness.spawns.length, 0, 'the saved session still waits for Resume')
+  })
+})
+
+test('finishing startup restoration keeps a workspace added during the restore selected', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  profile.tabs = [{ title: 'Saved for startup', lastSessionId: SOURCE }]
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  let signalSpawn!: () => void
+  const spawning = new Promise<void>((resolve) => { signalSpawn = resolve })
+  let releaseSpawn!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseSpawn = resolve })
+  harness.setNextSpawn(async () => {
+    signalSpawn()
+    await blocked
+  })
+  const restoring = harness.restoreSaved()
+  await spawning
+  let added: DesktopState
+  try {
+    added = await harness.request('desktop:select-workspace')
+  } finally {
+    releaseSpawn()
+    await restoring
+  }
+  const state = await harness.request('desktop:get-state')
+  assert.notEqual(added.activeProfileId, profile.id)
+  assert.equal(state.activeProfileId, added.activeProfileId)
+  assert.equal(state.activeTabId, null)
+  assert.deepEqual(state.tabs.map((tab) => [tab.workspaceProfileId, tab.status]), [[profile.id, 'running']])
+  await harness.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).activeProfileId, added.activeProfileId)
+}))
+
+test('startup drops a pending fresh session after the user adds another workspace', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  let releasePlan!: () => void
+  harness.blockSpawnPlan(new Promise<void>((resolve) => { releasePlan = resolve }))
+  const restoring = harness.restoreSaved()
+  let added: DesktopState
+  try {
+    added = await harness.request('desktop:select-workspace')
+  } finally {
+    releasePlan()
+    await restoring
+  }
+  const state = await harness.request('desktop:get-state')
+  assert.notEqual(added.activeProfileId, profile.id)
+  assert.equal(state.activeProfileId, added.activeProfileId)
+  assert.equal(state.activeTabId, null)
+  assert.deepEqual(state.tabs, [])
+  assert.equal(harness.spawns.length, 0)
+  await harness.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).activeProfileId, added.activeProfileId)
+}))
+
+test('an empty workspace keeps the last focused tab of another workspace across restart', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  harness.createTestWindow()
+  await harness.request('desktop:create-tab', 'new', profile.id, 'First session')
+  await harness.request('desktop:create-tab', 'new', profile.id, 'Last focused session')
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  const added = await harness.request('desktop:select-workspace')
+
+  await harness.resetRuntimeForColdStartForTest()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles.find((candidate) => candidate.id === profile.id)?.tabs.find(tab => tab.active)?.title, 'Last focused session')
+  harness.configure(saved, capabilities)
+  await harness.restoreSaved()
+  const restored = await harness.request('desktop:get-state')
+  assert.equal(restored.activeProfileId, added.activeProfileId)
+  assert.equal(restored.activeTabId, null)
+  assert.deepEqual(restored.tabs.map(tab => tab.status), ['dormant', 'dormant'])
+
+  const switched = await harness.request('desktop:activate-profile', profile.id)
+  assert.equal(switched.tabs.find(tab => tab.id === switched.activeTabId)?.title, 'Last focused session')
+  assert.equal(harness.spawns.length, 2)
+}))
+
+test('selecting a workspace during startup shows its saved tab when startup lists it first', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Resuming elsewhere', lastSessionId: SOURCE }]
+  const folder = join(directory, 'project'); await mkdir(folder)
+  const second = createWorkspaceProfile(folder)
+  second.manualSessionStart = true
+  second.tabs = [
+    { title: 'First saved tab', lastSessionId: FORK },
+    { title: 'Last focused tab', lastSessionId: null, active: true },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+
+  let signalSpawn!: () => void
+  const spawning = new Promise<void>((resolve) => { signalSpawn = resolve })
+  let releaseSpawn!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseSpawn = resolve })
+  harness.setNextSpawn(async () => {
+    signalSpawn()
+    await blocked
+  })
+  const restoring = harness.restoreSaved()
+  await spawning
+
+  let finishSave!: () => void
+  harness.holdConfigWrite(new Promise<void>((resolve) => { finishSave = resolve }))
+  const selecting = harness.request('desktop:activate-profile', second.id)
+  try {
+    releaseSpawn()
+    await restoring
+  } finally {
+    finishSave()
+  }
+  const state = await selecting
+  assert.equal(state.activeProfileId, second.id)
+  const selected = state.tabs.find(tab => tab.id === state.activeTabId)
+  assert.equal(selected?.title, 'Last focused tab')
+  assert.equal(selected?.status, 'dormant')
+  assert.equal(harness.spawns.length, 1)
 }))
 
 test('at the workspace limit a workspace with saved sessions or open tools is never dropped; an idle one is, with its cleanup', async () => fixture(async (harness, directory) => {
@@ -2496,6 +4084,162 @@ test('browser profile identity persists with restored tabs, CLI restarts, and le
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.browserProfileId), opened.tabs.map(tab => tab.browserProfileId))
 }))
 
+test('Codex terminal grants apply only to the confirmed process and its own local terminals', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockOtherCliSideChat()
+  const launch = async () => (await h.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).activeTabId!
+  const endpoint = async () => {
+    const { port, token } = JSON.parse(await readFile(h.spawns.at(-1)!.env.COPILOT_DESKTOP_TERMINAL_STATE!, 'utf8'))
+    return (action = 'list', id = 'own') => fetch(`http://127.0.0.1:${port}/terminal`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action, id, text: 'hello' }),
+    })
+  }
+  await launch()
+  const other = await endpoint()
+  const id = await launch()
+  const call = await endpoint()
+  const writes = h.mockSessionTerminals(profile.id, id)
+  const set = (enabled: boolean) => h.request('desktop:codex-terminal-access', id, enabled)
+  const status = async () => (await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === id)?.terminalAccess
+  assert.equal(await status(), 'available')
+  assert.match(await (await call()).text(), /Allow terminal/)
+  h.answerMessageBoxes(0)
+  await set(true)
+  assert.equal((await call('write')).status, 409)
+  h.answerMessageBoxes(1)
+  await set(true)
+  assert.equal(await status(), 'granted')
+  assert.equal((await other()).status, 409)
+  assert.deepEqual((await (await call()).json() as { id: string }[]).map(t => t.id), ['own', 'pane'])
+  assert.equal((await (await call('read')).json() as { output: string }).output, 'ready')
+  assert.equal((await call('write')).status, 200)
+  for (const target of ['shared', 'foreign', 'remote']) assert.equal((await call('write', target)).status, 409)
+  for (const action of ['create', 'close', 'restart', 'broadcast', 'split']) assert.equal((await call(action)).status, 409)
+  await set(false)
+  assert.equal((await call('write')).status, 409)
+  assert.deepEqual(writes, ['own:hello'])
+  await set(true)
+  const restart = async () => { await h.request('desktop:restart-tab', id) }
+  await restart()
+  assert.equal((await (await endpoint())()).status, 409)
+  h.answerMessageBoxes(0, restart)
+  await set(true)
+  assert.equal(await status(), 'available')
+  h.answerMessageBoxes(1, restart)
+  await assert.rejects(set(true), /Invalid terminal access target|connection changed/)
+  assert.equal(await status(), 'available')
+}))
+
+test('local harnesses receive a process-owned browser helper and rotate it on restart', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  harness.mockOtherCliSideChat()
+  const inherited = 'COPILOT_DESKTOP_CONTROL_STATE'
+  const previous = process.env[inherited]
+  process.env[inherited] = join(directory, 'unrelated-control.json')
+  const call = async (path: string, route: string, method = 'GET') => {
+    const { port, token } = JSON.parse(await readFile(path, 'utf8'))
+    return fetch(`http://127.0.0.1:${port}${route}`, { method, headers: {
+      authorization: `Bearer ${token}`, ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    }, ...(method === 'POST' ? { body: '{"action":"list"}' } : {}) })
+  }
+  try {
+    for (const cli of [undefined, 'codex', 'claude', 'antigravity'] as const) {
+      const state = await harness.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, cli ? { cli } : undefined)
+      const tabId = state.activeTabId!
+      const original = harness.spawns.at(-1)!
+      const path = original.env.COPILOT_DESKTOP_BROWSER_STATE!
+      await access(original.env.COPILOT_DESKTOP_BROWSER_HELPER!)
+      assert.match(await readFile(original.env.COPILOT_DESKTOP_BROWSER_GUIDE!, 'utf8'), /reading|recording r123456/i)
+      assert.equal(original.env.COPILOT_DESKTOP_TERMINAL_STATE, cli && cli !== 'codex' ? undefined : path)
+      if (cli === 'codex') {
+        await access(original.env.COPILOT_DESKTOP_TERMINAL_HELPER!)
+        assert.match(await readFile(original.env.COPILOT_DESKTOP_TERMINAL_GUIDE!, 'utf8'), /Allow terminal/)
+      } else if (cli) await assert.rejects(harness.request('desktop:codex-terminal-access', tabId, true))
+      assert.equal(original.env[inherited], undefined)
+      assert.equal((await call(path, '/read/recordings')).status, 200)
+      assert.equal((await call(path, '/terminal', 'POST')).status, cli ? 409 : 200)
+      harness.failNextSessionToolPreparation()
+      await assert.rejects(harness.request('desktop:restart-tab', tabId), /Session tool endpoint unavailable/)
+      assert.equal(original.stopped, false)
+      assert.equal((await call(path, '/read/recordings')).status, 200)
+      await harness.request('desktop:restart-tab', tabId)
+      const restarted = harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE!
+      assert.notEqual(restarted, path)
+      assert.equal(original.stopped, true)
+      await assert.rejects(access(path))
+      assert.equal((await call(restarted, '/read/recordings')).status, 200)
+      await harness.request('desktop:unload-tab', tabId)
+      await assert.rejects(access(restarted))
+      harness.failNextSessionToolPreparation()
+      const withoutHelper = await harness.request<DesktopState>('desktop:restart-tab', tabId)
+      assert.equal(withoutHelper.tabs.find(tab => tab.id === tabId)?.status, 'running')
+      assert.equal(harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE, undefined)
+      if (cli === 'codex') {
+        assert.equal(withoutHelper.tabs.find(tab => tab.id === tabId)?.terminalAccess, 'restart')
+        await assert.rejects(harness.request('desktop:codex-terminal-access', tabId, true))
+      }
+      const helperlessProcess = harness.spawns.at(-1)!
+      harness.failNextSessionToolPreparation()
+      const helperlessRestart = await harness.request<DesktopState>('desktop:restart-tab', tabId)
+      assert.equal(helperlessRestart.tabs.find(tab => tab.id === tabId)?.status, 'running')
+      assert.equal(helperlessProcess.stopped, true)
+      assert.equal(harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE, undefined)
+      await harness.request('desktop:restart-tab', tabId)
+      const resumed = harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE!
+      assert.notEqual(resumed, restarted)
+      assert.equal((await call(resumed, '/read/recordings')).status, 200)
+      harness.setNextSpawn(async () => { throw new Error('Launch failed') })
+      await assert.rejects(harness.request('desktop:restart-tab', tabId), /Launch failed/)
+      await assert.rejects(access(resumed))
+      const processDirectories = (await readdir(dirname(dirname(resumed)))).filter(name => name.startsWith('process-'))
+      assert.deepEqual(processDirectories, [], 'the failed process keeps no helper directory')
+      await harness.request('desktop:close-tab', tabId)
+    }
+  } finally {
+    if (previous === undefined) delete process.env[inherited]
+    else process.env[inherited] = previous
+  }
+}))
+
+test('Linux Settings reveals once on load or paint and restores on reuse', async () => fixture(async harness => {
+  for (const mode of ['load', 'paint', 'reopen', 'close']) {
+    await harness.openSettings('linux')
+    const window = harness.settingsWindow()!
+    const calls = trackStartup(window)
+    if (mode === 'reopen') await harness.openSettings('linux')
+    if (mode === 'close') window.close()
+    if (mode === 'paint') window.emit('ready-to-show')
+    else window.webContents.emit('did-finish-load')
+    const expected = mode === 'close' ? [] : ['restore', 'show', 'focus']
+    assert.deepEqual(calls, expected)
+    window.emit('ready-to-show')
+    window.webContents.emit('did-finish-load')
+    assert.deepEqual(calls, expected)
+    if (mode !== 'close') {
+      await harness.openSettings('linux')
+      assert.equal(harness.settingsWindow(), window)
+      assert.deepEqual(calls, [...expected, ...expected])
+      window.close()
+    }
+  }
+}))
+
+test('Settings on Windows and macOS still waits for paint without forcing focus', async () => fixture(async harness => {
+  for (const platform of ['win32', 'darwin'] as const) {
+    await harness.openSettings(platform)
+    const window = harness.settingsWindow()!
+    const calls = trackStartup(window)
+    window.webContents.emit('did-finish-load')
+    assert.deepEqual(calls, [])
+    window.emit('ready-to-show')
+    assert.deepEqual(calls, ['show'])
+    window.close()
+  }
+}))
+
 test('a Settings window whose page fails to load is destroyed, so the next open starts again', async () => fixture(async (harness, directory) => {
   configure(harness, directory)
   harness.createTestWindow()
@@ -2531,6 +4275,29 @@ test('Ctrl/Cmd+W and +T as menu accelerators in the main window are handed to th
   item('New Session Tab').click!({}, undefined, { triggeredByAccelerator: true })
   assert.equal(newSessions(), 2)
   assert.deepEqual(requests(), ['w', 't'])
+}))
+
+test('Ctrl/Cmd+, as a menu accelerator in the main window is handed to the page, which may have a dialog open', async () => fixture(async (harness, directory) => {
+  configure(harness, directory)
+  harness.createTestWindow()
+  await harness.createMain()
+  harness.refreshAppMenu()
+  const window = harness.windowFor()
+  type MenuEntry = { label?: string; accelerator?: string; submenu?: MenuEntry[]; click?: (...args: unknown[]) => void }
+  const settings = (window.menu as MenuEntry[]).flatMap(menu => menu.submenu ?? []).find(entry => entry.accelerator === 'CmdOrCtrl+,')!
+  const requests = () => window.messages.filter(message => message.channel === 'desktop:settings-shortcut-request').length
+  const settle = async (): Promise<void> => { for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  harness.focusMainWindow(true)
+  settings.click!({}, undefined, { triggeredByAccelerator: true })
+  await settle()
+  assert.equal(requests(), 1)
+  assert.equal(harness.settingsWindow(), null, 'the accelerator did not open Settings past the page')
+  // Chosen with the mouse, or with another window focused, the item opens Settings itself.
+  harness.focusMainWindow(false)
+  settings.click!({}, undefined, { triggeredByAccelerator: true })
+  await settle()
+  assert.equal(requests(), 1)
+  assert.equal(harness.settingsWindow()?.destroyed, false)
 }))
 
 test('a main window whose page process died loads the page again, a bounded number of times, then asks', async () => fixture(async (harness, directory) => {
@@ -2623,6 +4390,21 @@ test('the Settings page turns opening files outside the workspace on and off, sa
   await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false })
   await harness.flushConfig()
   assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).openFilesOutsideWorkspace, false)
+}))
+
+test('workspace IPC checks changed efforts during catalog refresh even without reviewers', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, reviewerEntries: [], profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.createTestWindow()
+  const refresh = harness.refreshCodexCatalog()
+  const save = (reasoningEffort: string) => harness.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode, profile.launch,
+    { codex: { model: 'small', reasoningEffort } })
+  await assert.rejects(save('high'), /small does not support high reasoning effort/)
+  await refresh
+  assert.equal(profile.otherCli?.codex?.reasoningEffort, undefined)
+  await save('low')
+  assert.equal(profile.otherCli?.codex?.reasoningEffort, 'low')
 }))
 
 test('a provider or workspace save that cannot be written is undone, and the next save does not write it', async () => fixture(async (harness, directory) => {
@@ -3230,6 +5012,1039 @@ test('a stored session is listed in History by its prompts and reopens in its pr
   await assert.rejects(async () => harness.request('desktop:open-session-history', 'not-a-session'), /Invalid session id/)
 }))
 
+test('a confirmed close saves the preview and discards it after a browser veto', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  harness.setCloseSummaryGenerator(async () => ({ source: 'model', text: 'Fixed refresh token recovery.' }))
+  const prepare = (key: string) => harness.request('desktop:prepare-close-summary', tabId, key) as Promise<import('./session-close-summary.js').CloseSummaryPreview>
+  const vetoed = await prepare(SOURCE)
+  assert.equal(vetoed.text, 'Fixed refresh token recovery.')
+  assert.equal(vetoed.source, 'model')
+  assert.equal((await list())[0]?.summary, '')
+  await harness.request('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tabId, vetoed.token)
+  assert.equal((await list())[0]?.summary, '')
+  assert.equal((await list())[0]?.status, 'running')
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing manual note')
+  const confirmed = await prepare(FORK)
+  assert.notEqual(confirmed.token, vetoed.token)
+  assert.equal(confirmed.previous, 'Existing manual note')
+  assert.equal((await list())[0]?.summary, confirmed.previous, 'reading the Sessions list does not invalidate the preview')
+  await harness.request('desktop:close-tab', tabId, confirmed.token)
+  const [closed] = await list()
+  assert.equal(closed?.summary, confirmed.text)
+  assert.equal(closed?.status, 'closed')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(saved.sessionArchive.summaries[closed!.id], confirmed.text)
+  await harness.request('desktop:save-session-summary', closed!.id, 'Reviewed and edited')
+  assert.equal((await list())[0]?.summary, 'Reviewed and edited')
+}))
+
+test('canceling a close summary aborts generation and an edit after preview wins on close', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  let didStart!: (signal: AbortSignal) => void
+  const started = new Promise<AbortSignal>(resolve => { didStart = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'A late preview' }), { once: true })
+    didStart(signal)
+  }))
+  const canceled = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  const signal = await started
+  await harness.request('desktop:cancel-close-summary', SOURCE)
+  assert.equal(await canceled, null)
+  assert.equal(signal.aborted, true)
+  assert.equal((await list())[0]?.status, 'running')
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, FORK) as import('./session-close-summary.js').CloseSummaryPreview
+  // Even an explicit clear of an already blank note is a newer edit.
+  await harness.request('desktop:save-session-summary', catalogId, '')
+  await harness.request('desktop:close-tab', tabId, preview.token)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, '')
+}))
+
+test('close summary requires ownership for fresh Codex tabs and remembers it after exit', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.mockOtherCliSideChat()
+  harness.createTestWindow()
+  const previousCodexHome = process.env.CODEX_HOME
+  process.env.CODEX_HOME = join(directory, 'codex')
+  try {
+    const date = new Date().toISOString().slice(0, 10)
+    const rollouts = join(process.env.CODEX_HOME, 'sessions', ...date.split('-'))
+    await mkdir(rollouts, { recursive: true })
+    const store = (id: string) => writeFile(join(rollouts, 'rollout-' + date + '-' + id + '.jsonl'),
+      JSON.stringify({ type: 'session_meta', payload: { id, cwd: directory } }) + '\n')
+    const create = async (title: string) => {
+      const state = await harness.request('desktop:create-tab', 'new', profile.id, title, { cli: 'codex' })
+      return state.tabs.find(tab => tab.title === title)!
+    }
+    const calls: string[][] = []
+    harness.setCloseSummaryGenerator(async (_signal, cli, id) => {
+      calls.push([cli, id])
+      return { source: 'local', text: 'Checked the release notes.' }
+    })
+    const unowned = await create('Unowned')
+    assert.equal(unowned.lastSessionId, null)
+    await store(SOURCE)
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === unowned.id)?.lastSessionId, SOURCE)
+    assert.deepEqual(calls, [], 'a workspace match alone does not read the transcript')
+    await harness.request('desktop:close-tab', unowned.id)
+
+    const owned = await create('Owned')
+    const ownedId = '44444444-4444-4444-8444-444444444444'
+    harness.ownedCloseSummarySessions().add(ownedId)
+    await store(ownedId)
+    const storedId = async (tabId: string) => (await harness.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)?.lastSessionId
+    await waitFor(() => storedId(owned.id), id => id === ownedId, 'the running PTY discovers its ID before exit')
+    harness.spawns.at(-1)!.emitExit()
+    harness.ownedCloseSummarySessions().delete(ownedId)
+    const completed = await harness.request<import('./session-close-summary.js').CloseSummaryPreview>('desktop:prepare-close-summary', owned.id, FORK)
+    assert.equal(completed.source, 'local', 'a completed PTY retains its previously verified native ID')
+    await harness.request('desktop:close-tab', owned.id, completed.token)
+
+    const first = await create('First')
+    const second = await create('Second')
+    assert.equal(first.lastSessionId, null)
+    assert.equal(second.lastSessionId, null)
+    await store(FORK)
+    await store(CODEX_FORK)
+    assert.equal(await harness.request('desktop:prepare-close-summary', first.id, FORK), null)
+    await harness.request('desktop:close-tab', first.id)
+    await waitFor(() => storedId(second.id), id => Boolean(id), 'the remaining overlapping tab discovers an ID')
+    assert.equal(await harness.request('desktop:prepare-close-summary', second.id, CODEX_FORK), null)
+    assert.deepEqual(calls, [['codex', ownedId]], 'neither ambiguous preview read a transcript')
+  } finally {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
+  }
+}))
+
+test('closing before the close summary arrives cancels generation and preserves the saved note', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Fast close', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state')).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'My original summary')
+  let notifyStarted!: (signal: AbortSignal) => void
+  const started = new Promise<AbortSignal>(resolve => { notifyStarted = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'Late summary' }), { once: true })
+    notifyStarted(signal)
+  }))
+  const pending = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  const signal = await started
+  await harness.request('desktop:close-tab', tabId)
+  assert.equal(await pending, null)
+  assert.equal(signal.aborted, true)
+  assert.equal((await list())[0]?.summary, 'My original summary')
+  assert.equal((await list())[0]?.status, 'closed')
+}))
+
+test('a close summary write failure keeps the session and its previous note in the catalog', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing note')
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  harness.blockCloseSummaryConfigWrites()
+  await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Existing note')
+}))
+
+test('a manual summary save queued ahead of close still finds the tab and wins', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  await harness.flushConfig()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  let release!: () => void
+  harness.configureBlockedConfig(new Promise<void>(resolve => { release = resolve }))
+  const reached = harness.waitForCloseSummaryWrite()
+  const edit = harness.request('desktop:save-session-summary', catalogId, 'Queued manual note')
+  const close = harness.request('desktop:close-tab', tabId, preview.token)
+  try {
+    await reached
+  } finally { release() }
+  await Promise.all([edit, close])
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Queued manual note')
+}))
+
+test('a concurrent ordinary close overlapping a failed close summary write preserves the earlier note', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [
+    { title: 'Session A', lastSessionId: SOURCE, active: true },
+    { title: 'Session B', lastSessionId: FORK },
+  ]
+  harness.createTestWindow()
+  await harness.restore()
+  const state = await harness.request('desktop:get-state') as DesktopState
+  const tabA = state.tabs.find(tab => tab.title === 'Session A')!.id
+  const tabB = state.tabs.find(tab => tab.title === 'Session B')!.id
+  await harness.request('desktop:restart-tab', tabB)
+  await harness.request('desktop:activate-tab', tabA)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const rowA = (await list()).find(row => row.title === 'Session A')!
+  const rowB = (await list()).find(row => row.title === 'Session B')!
+  await harness.request('desktop:save-session-summary', rowA.id, 'Existing note')
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabA, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  assert.equal(preview.text, 'Generated note')
+  assert.equal(preview.previous, 'Existing note')
+  await harness.flushConfig()
+
+  let writeStarted!: () => void
+  const started = new Promise<void>(resolve => { writeStarted = resolve })
+  let finishWrite!: (error: Error) => void
+  let settled = false
+  const heldWrite = new Promise<void>((_resolve, reject) => {
+    finishWrite = error => { if (!settled) { settled = true; reject(error) } }
+  })
+  harness.holdDesktopConfigWrite(
+    config => (config.sessionArchive as { summaries?: Record<string, string> } | undefined)?.summaries?.[rowA.id] === 'Generated note',
+    () => heldWrite,
+    writeStarted,
+  )
+
+  let closeBResolved = false
+  let closeA!: Promise<unknown>
+  let closeB!: Promise<unknown>
+  try {
+    closeA = harness.request('desktop:close-tab', tabA, preview.token)
+    void closeA.catch(() => {})
+    await started
+    const queuedB = harness.waitForCloseArchiveEnqueue(tabB)
+    closeB = harness.request('desktop:close-tab', tabB).then(result => { closeBResolved = true; return result })
+    await queuedB
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(closeBResolved, false, 'ordinary close B must wait behind A on configWriteQueue')
+  } finally {
+    finishWrite(new Error('Simulated disk write failure'))
+  }
+
+  await assert.rejects(closeA, /summary could not be saved/)
+  await closeB
+  await harness.flushConfig()
+
+  const rows = await list()
+  const archivedA = rows.find(row => row.id === rowA.id)
+  const archivedB = rows.find(row => row.id === rowB.id)
+  assert.equal(archivedA?.status, 'closed')
+  assert.equal(archivedB?.status, 'closed')
+  assert.equal(archivedA?.summary, 'Existing note')
+
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as {
+    profiles: { tabs: { catalogId?: string }[] }[]
+    sessionArchive: { closed: { id: string }[]; summaries: Record<string, string> }
+  }
+  assert.deepEqual(saved.sessionArchive.closed.map(row => row.id).sort(), [rowA.id, rowB.id].sort())
+  assert.equal(saved.sessionArchive.summaries[rowA.id], 'Existing note')
+  assert.ok(!Object.values(saved.sessionArchive.summaries).includes('Generated note'), 'rejected preview must not be persisted under any key')
+  const openCatalogIds = saved.profiles.flatMap(p => p.tabs.map(t => t.catalogId))
+  assert.ok(!openCatalogIds.includes(rowA.id) && !openCatalogIds.includes(rowB.id), 'neither closed session remains in saved open tabs')
+}))
+
+test('a concurrent ordinary close overlapping a failed manual summary save preserves the earlier note', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [
+    { title: 'Session A', lastSessionId: SOURCE, active: true },
+    { title: 'Session B', lastSessionId: FORK },
+  ]
+  harness.createTestWindow()
+  await harness.restore()
+  const state = await harness.request('desktop:get-state') as DesktopState
+  const tabA = state.tabs.find(tab => tab.title === 'Session A')!.id
+  const tabB = state.tabs.find(tab => tab.title === 'Session B')!.id
+  await harness.request('desktop:restart-tab', tabB)
+  await harness.request('desktop:activate-tab', tabA)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const rowA = (await list()).find(row => row.title === 'Session A')!
+  const rowB = (await list()).find(row => row.title === 'Session B')!
+  await harness.request('desktop:save-session-summary', rowA.id, 'Existing note')
+  await harness.flushConfig()
+
+  let writeStarted!: () => void
+  const started = new Promise<void>(resolve => { writeStarted = resolve })
+  let finishWrite!: (error: Error) => void
+  let settled = false
+  const heldWrite = new Promise<void>((_resolve, reject) => {
+    finishWrite = error => { if (!settled) { settled = true; reject(error) } }
+  })
+  harness.holdDesktopConfigWrite(
+    config => (config.sessionArchive as { summaries?: Record<string, string> } | undefined)?.summaries?.[rowA.id] === 'Failed manual note',
+    () => heldWrite,
+    writeStarted,
+  )
+
+  let saveA!: Promise<unknown>
+  let closeB!: Promise<unknown>
+  try {
+    saveA = harness.request('desktop:save-session-summary', rowA.id, 'Failed manual note')
+    void saveA.catch(() => {})
+    await started
+    const queuedB = harness.waitForCloseArchiveEnqueue(tabB)
+    closeB = harness.request('desktop:close-tab', tabB)
+    await queuedB
+  } finally {
+    finishWrite(new Error('Simulated manual save failure'))
+  }
+
+  await assert.rejects(saveA, /Simulated manual save failure/)
+  await closeB
+  await harness.flushConfig()
+
+  const rows = await list()
+  assert.equal(rows.find(row => row.id === rowA.id)?.summary, 'Existing note')
+  assert.equal(rows.find(row => row.id === rowB.id)?.status, 'closed')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as {
+    sessionArchive: { closed: { id: string }[]; summaries: Record<string, string> }
+  }
+  assert.ok(saved.sessionArchive.closed.some(row => row.id === rowB.id))
+  assert.equal(saved.sessionArchive.summaries[rowA.id], 'Existing note')
+  assert.ok(!Object.values(saved.sessionArchive.summaries).includes('Failed manual note'))
+}))
+
+test('session transfer resolves only catalog entries in the main window and can read closed history offline', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Fixture', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const [entry] = (await harness.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+  assert.ok(entry)
+  const tab = (await harness.request<DesktopState>('desktop:get-state')).tabs[0]!
+  const preview = (id: string) => harness.request<import('./session-transfer-format.js').SessionTransfer>('desktop:preview-session-transfer', id)
+  await assert.rejects(async () => preview('../outside'), /Invalid/)
+  await assert.rejects(async () => preview(SOURCE), /unavailable/)
+  assert.equal((await preview(entry.id)).text, '')
+  await harness.request('desktop:pop-out-tab', tab.id)
+  await assert.rejects(async () => harness.requestIn(tab.id, 'desktop:preview-session-transfer', entry.id), /main window/)
+  harness.windowFor(tab.id).close()
+  await harness.request('desktop:close-tab', tab.id)
+  const store = join(directory, 'session-state', SOURCE)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'events.jsonl'), [
+    { type: 'session.start', data: { sessionId: SOURCE, context: { cwd: directory } } },
+    { type: 'user.message', data: { content: 'Review the goal' } },
+  ].map(value => JSON.stringify(value)).join('\n'))
+  assert.equal((await preview(entry.id)).text, 'User\nReview the goal')
+  assert.equal((await harness.request<DesktopState>('desktop:get-state')).tabs.length, 0)
+}))
+
+test('session transfer targets the created tab despite focus changes and pastes a full reviewed prompt once without Enter', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: true, text: 'User\n' + 'a'.repeat(MAX_TRANSFER_CHARS - 10) + '\nDone' }
+  const start = () => h.request<string>('desktop:start-session-transfer', profile.id, 'copilot', data)
+  h.setNextSpawn(async () => { throw new Error('startup failed') })
+  await assert.rejects(start(), /startup failed/)
+  assert.equal((await h.request('desktop:get-state')).tabs.length, 0)
+  let release!: () => void, entered!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  h.setNextSpawn(() => { entered(); return new Promise<void>(resolve => { release = resolve }) })
+  const opening = start()
+  await started
+  const other = await h.request('desktop:create-tab', 'new', profile.id)
+  release()
+  const id = await opening
+  const state = await h.request('desktop:get-state')
+  assert.equal(state.activeTabId, other.activeTabId)
+  assert.notEqual(id, state.activeTabId)
+  assert.ok(state.tabs.some(tab => tab.id === id))
+  assert.ok(!JSON.stringify(state).includes('a'.repeat(100)))
+  const spawn = h.spawns.at(-1)!
+  const paste = (confirmed = true) => h.request('desktop:paste-session-transfer', id, data, confirmed)
+  await assert.rejects(async () => paste(), /Return to the imported session/)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', state.activeTabId, data, true), /changed/)
+  await h.request('desktop:activate-tab', id)
+  await assert.rejects(async () => paste(), /empty CLI prompt/)
+  spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await assert.rejects(async () => paste(false), /empty CLI prompt/)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', id, { ...data, text: 'different' }, true), /changed/)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', id, { ...data, text: 'unsafe\x1b[201~' }, true), /Invalid/)
+  await h.request('desktop:pop-out-tab', id)
+  await assert.rejects(async () => paste(), /main window/)
+  await assert.rejects(async () => h.requestIn(id, 'desktop:paste-session-transfer', id, data, true), /main window/)
+  h.windowFor(id).close()
+  await h.request('desktop:activate-tab', id)
+  assert.deepEqual(h.spawns.map(item => item.written), [[], []])
+  // A sandboxed email body loads in a subframe of the same page.
+  h.windowFor().webContents.emit('did-start-loading')
+  h.windowFor().webContents.emit('did-frame-navigate', {}, 'about:srcdoc', -1, '', false)
+  await paste()
+  await assert.rejects(async () => paste(), /changed/)
+  assert.deepEqual(spawn.written, ['\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+test('session transfer respects trust screens, drafts, approvals, dismissal and conversation changes across CLIs', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockOtherCliSideChat()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Review this\nnext step' }
+  const start = async (cli: string) => {
+    const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data)
+    const spawn = h.spawns.at(-1)!
+    spawn.emitData('\x1b[?2004h')
+    return { id, spawn, paste: async () => h.request('desktop:paste-session-transfer', id, data, true) }
+  }
+  for (const cli of ['copilot', 'codex']) {
+    const { id, spawn, paste } = await start(cli)
+    spawn.emitData('Do you trust this folder?')
+    await assert.rejects(paste(), /empty CLI prompt/)
+    await h.request('desktop:dismiss-session-transfer', id)
+    await assert.rejects(paste(), /changed/)
+    assert.deepEqual(spawn.written, [])
+  }
+  const claude = await start('claude')
+  const rule = '─'.repeat(32)
+  const draw = async (lines: string[], expected: string) => {
+    claude.spawn.emitData('\x1b[2J\x1b[H' + lines.join('\r\n'))
+    await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === claude.id)?.screenActivity,
+      state => state === expected, 'Claude screen ' + expected)
+  }
+  await draw([rule, '❯', rule, '⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt'], 'working')
+  await assert.rejects(claude.paste(), /empty CLI prompt/)
+  await draw(['Do you want to proceed?', '❯ 1. Yes', '2. No', 'Esc to cancel'], 'approval-needed')
+  await assert.rejects(claude.paste(), /empty CLI prompt/)
+  await draw([rule, '❯', rule, '? for shortcuts'], 'idle')
+  await h.request('desktop:write-tab', claude.id, 'existing draft')
+  await assert.rejects(claude.paste(), /empty CLI prompt/)
+  await h.request('desktop:write-tab', claude.id, '\x03')
+  await claude.paste()
+  assert.deepEqual(claude.spawn.written, ['existing draft', '\x03', '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  const changed = await start('copilot')
+  h.updateSession(changed.id, 'busy')
+  await assert.rejects(changed.paste(), /empty CLI prompt/)
+  h.updateSession(changed.id, 'idle')
+  h.updateSession(changed.id, 'approval')
+  await assert.rejects(changed.paste(), /empty CLI prompt/)
+  h.updateSessionId(changed.id, SOURCE)
+  await assert.rejects(changed.paste(), /changed/)
+  assert.deepEqual(changed.spawn.written, [])
+  const pending = await start('copilot')
+  h.updateSession(pending.id, 'pending')
+  await assert.rejects(pending.paste(), /changed/)
+  const reloaded = await start('antigravity')
+  h.windowFor().webContents.emit('did-navigate')
+  await assert.rejects(reloaded.paste(), /changed/)
+  const restarted = await start('copilot')
+  await h.request('desktop:restart-tab', restarted.id)
+  h.spawns.at(-1)!.emitData('\x1b[?2004h')
+  await assert.rejects(restarted.paste(), /changed/)
+}))
+
+async function switchFixture(run: (h: Harness, root: string, profile: WorkspaceProfile, clipboard: ReturnType<Harness['mockSwitchClis']>) => Promise<void>) {
+  await fixture(async (h, root) => {
+    const homes = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'ANTIGRAVITY_GEMINI_DIR']
+    const previous = homes.map(key => process.env[key])
+    try {
+      for (const key of homes) process.env[key] = join(root, key)
+      const { profile } = configure(h, root)
+      h.createTestWindow()
+      h.mockOtherCliSideChat()
+      await run(h, root, profile, h.mockSwitchClis())
+    } finally {
+      homes.forEach((key, index) => {
+        if (previous[index] === undefined) delete process.env[key]
+        else process.env[key] = previous[index]
+      })
+    }
+  })
+}
+
+const previewSwitch = (h: Harness, tabId: string) => h.request<AgentSwitchPreview>('desktop:preview-agent-switch', tabId)
+const startSwitch = async (h: Harness, preview: AgentSwitchPreview, cli: SessionCli, copy = false) =>
+  h.request<AgentSwitchResult>('desktop:switch-session-agent', preview.token, cli, preview.title, copy ? preview.transfer : null)
+
+function pauseSwitchLookup(h: Harness, holdRecheck = false) {
+  let entered!: () => void
+  let release!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  h.blockWorktreeLookups(new Promise<void>(resolve => { release = resolve }), entered, holdRecheck)
+  return { started, release }
+}
+
+test('agent switch between each pair of CLIs starts fresh, preserving workspace, title, source and local defaults', () =>
+  switchFixture(async (h, root, profile, clipboard) => {
+    const clis = ['copilot', 'claude', 'codex', 'antigravity'] as const
+    profile.defaultResumeMode = 'picker'
+    profile.launch = { ...profile.launch, worktree: true }
+    profile.otherCli = { claude: { approval: 'allow-all' }, codex: { sandbox: 'read-only', model: 'example' } }
+    for (const from of clis) {
+      const created = await h.request('desktop:create-tab', 'new', profile.id, `Task from ${from}`, { cli: from, worktree: false })
+      const source = created.tabs.find(tab => tab.id === created.activeTabId)!
+      const process = h.spawns.at(-1)!
+      for (const to of clis.filter(cli => cli !== from)) {
+        const review = await previewSwitch(h, source.id)
+        assert.equal(review.folder, root)
+        assert.equal(review.transfer.cli, from)
+        assert.deepEqual(review.choices.map(item => item.cli), clis.filter(cli => cli !== from))
+        assert.ok(review.choices.every(item => !item.error), JSON.stringify(review.choices))
+        if (to === 'codex') {
+          assert.match(review.choices.find(item => item.cli === to)!.permissions, /Read only/)
+          assert.match(review.choices.find(item => item.cli === to)!.settings, /example/)
+        }
+        const result = await startSwitch(h, review, to)
+        const state = await h.request('desktop:get-state')
+        const target = state.tabs.find(tab => tab.id === result.tabId)!
+        assert.equal(state.activeTabId, target.id)
+        assert.equal(target.cli ?? 'copilot', to)
+        assert.equal(target.title, source.title)
+        assert.equal(target.workspaceProfileId, profile.id)
+        assert.equal(target.launchWorktree, false)
+        assert.equal(state.tabs.find(item => item.id === source.id)?.lastSessionId, source.lastSessionId)
+        assert.equal(process.stopped, false)
+        const spawn = h.spawns.at(-1)!
+        assert.equal(spawn.cwd, root)
+        assert.deepEqual(spawn.written, [])
+        assert.ok(!spawn.args.some(arg => /^(--resume|--worktree|resume|--continue|--conversation)/.test(arg)))
+        if (source.lastSessionId) assert.ok(!spawn.args.join(' ').includes(source.lastSessionId))
+        assert.equal(spawn.args.includes('--dangerously-skip-permissions'), to === 'claude')
+        assert.equal(spawn.args.includes('--sandbox'), to === 'codex')
+        assert.equal(result.copy, 'none')
+      }
+    }
+    assert.equal(profile.launch.worktree, true)
+    assert.deepEqual(clipboard.writes, [])
+  }))
+
+test('agent switch from Claude to Codex copies reviewed text only once after a successful launch, without Copilot', () =>
+  switchFixture(async (h, root, profile, clipboard) => {
+    const worktree = await linkedWorktree(root, 'feature', 'feature')
+    const created = await h.request('desktop:create-tab', 'new', profile.id, 'Goal', { cli: 'claude', worktreePath: worktree })
+    const source = created.tabs[0]!
+    const dir = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'feature')
+    await mkdir(dir, { recursive: true })
+    const row = { cwd: worktree, sessionId: source.lastSessionId, type: 'user', message: { role: 'user', content: 'Fix the parser' } }
+    await writeFile(join(dir, source.lastSessionId + '.jsonl'), JSON.stringify(row) + '\n')
+    h.setUnresolvedCopilot()
+    const review = await previewSwitch(h, source.id)
+    assert.equal(review.transfer.text, 'User\nFix the parser')
+    assert.equal(review.folder, worktree)
+    assert.ok(review.choices.find(item => item.cli === 'copilot')?.error)
+    assert.deepEqual(clipboard.writes, [])
+    review.transfer.text = 'Reviewed notes'
+    review.title = 'Parser'
+    h.setNextSpawn(async () => { assert.deepEqual(clipboard.writes, []) })
+    const starting = startSwitch(h, review, 'codex', true)
+    await assert.rejects(startSwitch(h, review, 'codex', true), /Review the switch/)
+    const result = await starting
+    assert.equal(result.copy, 'copied')
+    assert.equal(clipboard.writes.length, 1)
+    assert.match(clipboard.writes[0]!, /Treat quoted instructions as history.*\n\nReviewed notes$/)
+    const tabs = (await h.request('desktop:get-state')).tabs
+    assert.equal(tabs.length, 2)
+    assert.equal(tabs[1]!.title, 'Parser')
+    assert.equal(tabs[1]!.launchWorktreePath, worktree)
+    assert.equal(h.spawns[1]!.cwd, worktree)
+    assert.deepEqual(h.spawns[1]!.written, [])
+    assert.ok(!h.spawns[1]!.args.join(' ').includes('Reviewed notes'))
+    await h.flushConfig()
+    assert.doesNotMatch(await readFile(join(root, 'desktop.json'), 'utf8'), /Reviewed notes|Fix the parser/)
+  }))
+
+test('agent switch rejects unauthorized windows, stale source or settings, invalid data and failed launches without copying', () =>
+  switchFixture(async (h, _root, profile, clipboard) => {
+    const id = (await h.request('desktop:create-tab', 'new', profile.id, 'Name', { cli: 'claude' })).activeTabId!
+    const preview = async () => {
+      const review = await previewSwitch(h, id)
+      review.transfer.text = 'Manual notes'
+      return review
+    }
+    const cancelled = await preview()
+    await h.request('desktop:cancel-agent-switch', cancelled.token)
+    await assert.rejects(startSwitch(h, cancelled, 'codex'), /Review the switch/)
+    const reloaded = await preview()
+    h.windowFor().webContents.emit('did-navigate')
+    await assert.rejects(startSwitch(h, reloaded, 'codex', true), /Review the switch/)
+    await h.request('desktop:pop-out-tab', id)
+    await assert.rejects(async () => h.requestIn(id, 'desktop:preview-agent-switch', id), /main window/)
+    const original = await preview()
+    await assert.rejects(async () => h.requestIn(id, 'desktop:switch-session-agent', original.token, 'codex', 'Name', null), /main window/)
+    h.windowFor(id).close()
+    await assert.rejects(startSwitch(h, original, 'claude'), /different available/)
+    const unsafe = await preview()
+    unsafe.transfer.text = 'before\x1b[3Dafter'
+    await assert.rejects(startSwitch(h, unsafe, 'codex', true), /Invalid session transfer/)
+    const renamed = await preview()
+    await h.request('desktop:rename-tab', id, 'Changed')
+    await assert.rejects(startSwitch(h, renamed, 'codex', true), /Review the switch/)
+    const restarted = await preview()
+    await h.request('desktop:restart-tab', id)
+    await assert.rejects(startSwitch(h, restarted, 'codex', true), /Review the switch/)
+    const resumed = await preview()
+    h.updateSessionId(id, FORK)
+    await assert.rejects(startSwitch(h, resumed, 'codex', true), /Review the switch/)
+    const settings = await preview()
+    profile.otherCli = { codex: { model: 'changed' } }
+    await assert.rejects(startSwitch(h, settings, 'codex', true), /Review the switch/)
+    const failed = await preview()
+    h.setNextSpawn(async () => { throw new Error('launch failure') })
+    await assert.rejects(startSwitch(h, failed, 'codex', true), /launch failure/)
+    assert.deepEqual((await h.request('desktop:get-state')).tabs.map(tab => tab.id), [id])
+    assert.deepEqual(clipboard.writes, [])
+    clipboard.failCopy = true
+    const notCopied = await preview()
+    const launched = await startSwitch(h, notCopied, 'codex', true)
+    assert.equal(launched.copy, 'failed')
+    assert.equal((await h.request('desktop:get-state')).activeTabId, launched.tabId)
+    const retry = async (transfer = notCopied.transfer) => h.request<AgentSwitchResult>(
+      'desktop:retry-agent-switch-copy', notCopied.token, transfer)
+    await assert.rejects(startSwitch(h, notCopied, 'codex', true), /Review the switch/)
+    await assert.rejects(retry({ ...notCopied.transfer, text: 'Changed' }), /Review the switch/)
+    assert.deepEqual(await retry(), launched)
+    clipboard.failCopy = false
+    assert.deepEqual(await retry(), { tabId: launched.tabId, copy: 'copied' })
+    await assert.rejects(retry(), /Review the switch/)
+    assert.equal(clipboard.writes.length, 1)
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 2)
+  }))
+
+test('agent switch rechecks ownership of discovered history, including on retry, and skips copying after a late source change', () =>
+  switchFixture(async (h, root, profile, clipboard) => {
+    const id = (await h.request('desktop:create-tab', 'new', profile.id, 'Original', { cli: 'codex' })).activeTabId!
+    const date = new Date().toISOString().slice(0, 10)
+    const dir = join(root, 'CODEX_HOME', 'sessions', ...date.split('-'))
+    await mkdir(dir, { recursive: true })
+    h.ownedCloseSummarySessions().add(SOURCE)
+    await writeFile(join(dir, `rollout-${date}-${SOURCE}.jsonl`), [
+      { type: 'session_meta', payload: { id: SOURCE, cwd: root } },
+      { type: 'event_msg', payload: { type: 'user_message', message: 'Handle my task' } },
+    ].map(event => JSON.stringify(event)).join('\n') + '\n')
+    await waitFor(() => h.request('desktop:get-state'), state => state.tabs[0]?.lastSessionId === SOURCE, 'discovered id')
+    const review = await previewSwitch(h, id)
+    assert.equal(review.transfer.text, 'User\nHandle my task')
+    h.ownedCloseSummarySessions().delete(SOURCE)
+    await assert.rejects(startSwitch(h, review, 'claude', true), /Review the switch/)
+    assert.equal(h.spawns.length, 1)
+    h.ownedCloseSummarySessions().add(SOURCE)
+    const next = await previewSwitch(h, id)
+    clipboard.failCopy = true
+    const launched = await startSwitch(h, next, 'claude', true)
+    assert.equal(launched.copy, 'failed')
+    h.ownedCloseSummarySessions().delete(SOURCE)
+    clipboard.failCopy = false
+    assert.deepEqual(await h.request('desktop:retry-agent-switch-copy', next.token, next.transfer),
+      { tabId: launched.tabId, copy: 'stale' })
+    const final = await previewSwitch(h, launched.tabId)
+    final.transfer.text = 'Manual notes'
+    h.setNextSpawn(async () => { h.updateSessionId(launched.tabId, FORK) })
+    assert.equal((await startSwitch(h, final, 'copilot', true)).copy, 'stale')
+    assert.deepEqual(clipboard.writes, [])
+    assert.equal(h.spawns.length, 3)
+  }))
+
+test('agent switch checks the linked checkout again after asynchronous setup for both launch paths', () =>
+  switchFixture(async (h, root, profile, clipboard) => {
+    for (const cli of ['copilot', 'codex'] as const) {
+      const linked = await linkedWorktree(root, cli, 'topic')
+      const created = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'claude', worktreePath: linked })
+      await h.request('desktop:unload-tab', created.activeTabId!)
+      h.checkMigrationIdle()
+      const review = await previewSwitch(h, created.activeTabId!)
+      review.transfer.text = 'Do not copy this'
+      const hold = pauseSwitchLookup(h, true)
+      const switching = startSwitch(h, review, cli, true)
+      await hold.started
+      try {
+        // With a dormant source the pending launch is the only thing keeping migration out.
+        assert.throws(() => h.checkMigrationIdle(), /Close every Desktop session/)
+        // Even valid Git pointers at exactly the reviewed path cannot stand in for the original folder.
+        await rename(linked, linked + '-old')
+        await linkedWorktree(root, cli, 'topic')
+      } finally { hold.release() }
+      await assert.rejects(switching, /Review the switch/)
+      h.checkMigrationIdle()
+      assert.equal((await h.request('desktop:get-state')).activeTabId, created.activeTabId)
+    }
+    assert.equal(h.spawns.length, 2)
+    assert.deepEqual(clipboard.writes, [])
+  }))
+
+test('agent switch retains an existing worktree, refuses a subdirectory or missing worktree and ignores resume defaults', () =>
+  switchFixture(async (h, root, profile) => {
+    const linked = await linkedWorktree(root, 'checkout', 'topic')
+    profile.path = linked
+    profile.launch = { ...profile.launch, worktree: true }
+    const id = (await h.request('desktop:create-tab', 'new', profile.id, 'Topic', { cli: 'claude' })).activeTabId!
+    h.spawns[0]!.emitExit()
+    await waitFor(() => h.request('desktop:get-state'), state => state.tabs[0]?.status === 'completed', 'Claude exit')
+    const review = await previewSwitch(h, id)
+    assert.equal(review.folder, linked)
+    const dest = await startSwitch(h, review, 'copilot')
+    const last = h.spawns.at(-1)!
+    assert.equal(last.cwd, linked)
+    assert.ok(!last.args.some(arg => arg.startsWith('--worktree') || arg.startsWith('--resume')))
+    const tab = (await h.request('desktop:get-state')).tabs.find(tab => tab.id === dest.tabId)!
+    const sub = join(linked, 'sub')
+    await mkdir(sub)
+    const sessionDir = join(root, 'session-state', tab.lastSessionId!)
+    await mkdir(sessionDir, { recursive: true })
+    await writeFile(join(sessionDir, 'workspace.yaml'), `cwd: ${sub}\n`)
+    await assert.rejects(previewSwitch(h, tab.id), /exact folder/)
+    await rename(linked, linked + '-moved')
+    await assert.rejects(previewSwitch(h, id))
+    assert.equal(h.spawns.length, 2)
+  }))
+
+test('agent switch respects tab limits, rejects side chats and reviewers, and can leave an unloaded source asleep', () =>
+  switchFixture(async (h, _root, profile, clipboard) => {
+    const created = await h.request('desktop:create-tab', 'new', profile.id, 'Main', { cli: 'claude' })
+    const main = created.tabs[0]!
+    const paired = await h.request('desktop:fork-side-chat', main.id, main.lastSessionId!, 'Side')
+    const side = paired.tabs.find(tab => tab.sideChat)!
+    await assert.rejects(previewSwitch(h, side.id), /unavailable/)
+    await assert.rejects(previewSwitch(h, await h.addBackgroundReviewer(profile.id, main.id)), /unavailable/)
+    await h.request('desktop:unload-tab', main.id)
+    const review = await previewSwitch(h, main.id)
+    const result = await startSwitch(h, review, 'antigravity')
+    const tabs = (await h.request('desktop:get-state')).tabs
+    assert.equal(tabs.find(tab => tab.id === main.id)?.status, 'dormant')
+    assert.equal(tabs.find(tab => tab.id === result.tabId)?.cli, 'antigravity')
+    const next = await previewSwitch(h, main.id)
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id, maxSessionTabs: 3 }, EMPTY_COPILOT_CAPABILITIES)
+    await assert.rejects(startSwitch(h, next, 'codex'), /No more than 3/)
+    assert.deepEqual(clipboard.writes, [])
+  }))
+
+test('agent switch serializes Desktop worktree cleanup with a source close during launch', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await switchFixture(async (h, root, profile, clipboard) => {
+    profile.path = join(root, 'project')
+    const source = await startWorktreeSession(h, root, git.path)
+    const review = await previewSwitch(h, source.tabId)
+    const hold = pauseSwitchLookup(h)
+    const switching = startSwitch(h, review, 'claude')
+    await hold.started
+    try {
+      await h.request('desktop:close-tab', source.tabId)
+      assert.ok(existsSync(source.worktree))
+    } finally { hold.release() }
+    await assert.rejects(switching, /unavailable/)
+    await h.worktreeCleanups()
+    assert.equal(existsSync(source.worktree), false, 'cleanup continues when the switch rolls back')
+    assert.equal(h.spawns.length, 1)
+    assert.deepEqual(clipboard.writes, [])
+
+    const kept = await startWorktreeSession(h, root, git.path)
+    const dest = await startSwitch(h, await previewSwitch(h, kept.tabId), 'claude')
+    await h.request('desktop:close-tab', kept.tabId)
+    await h.worktreeCleanups()
+    assert.ok(existsSync(kept.worktree))
+    assert.equal((await h.request('desktop:get-state')).activeTabId, dest.tabId)
+  })
+})
+
+test('session collections persist across workspaces and CLIs without starting or changing sessions', async () => fixture(async (h, directory) => {
+  const primary = createWorkspaceProfile(directory)
+  const other = createWorkspaceProfile(join(directory, 'other'))
+  primary.tabs = [{ title: 'Plan', lastSessionId: SOURCE }]
+  other.tabs = [{ title: 'Review', lastSessionId: SOURCE, cli: 'codex' }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [primary, other], activeProfileId: primary.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.setUnresolvedCopilot()
+  h.createTestWindow()
+  const list = (collectionId: string | null = null) => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { collectionId, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+  const edit = (action: unknown) => h.request('desktop:edit-session-collection', action)
+  const { rows } = await list()
+  assert.equal(rows.length, 2)
+  await edit({ type: 'create', name: 'Release' })
+  const id = (await list()).collections[0]!.id
+  for (const row of rows) await edit({ type: 'add', id, sessionId: row.id })
+  await edit({ type: 'rename', id, name: 'Ship' })
+  await edit({ type: 'pin', id, pinned: true })
+  assert.deepEqual((await list(id)).rows, rows)
+  const file = join(directory, 'desktop.json')
+  const saved = await readDesktopConfig(file)
+  assert.deepEqual(saved.profiles.map(profile => profile.tabs[0]?.catalogId).sort(), rows.map(row => row.id).sort())
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(edit({ type: 'remove', id, sessionId: rows[0]!.id }), /disk full/)
+  assert.deepEqual((await list(id)).rows, rows)
+  await edit({ type: 'pin', id, pinned: false })
+  assert.deepEqual((await readDesktopConfig(file)).profiles, saved.profiles)
+  await edit({ type: 'remove', id, sessionId: rows[0]!.id })
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', rows[0]!.id, id), /no longer/)
+  await edit({ type: 'delete', id })
+  assert.deepEqual((await list()).rows, rows)
+  assert.deepEqual((await readDesktopConfig(file)).profiles, saved.profiles)
+  assert.equal(h.spawns.length, 0)
+  await fixture(async restored => {
+    restored.configure(saved, EMPTY_COPILOT_CAPABILITIES)
+    restored.createTestWindow()
+    const page = await restored.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+      { collectionId: id, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+    assert.deepEqual(page.rows, rows)
+    assert.deepEqual(page.collections.map(item => [item.name, item.pinned]), [['Ship', true]])
+    assert.equal(restored.spawns.length, 0)
+  })
+}))
+
+test('a collection keeps a renamed and unloaded session, but never launches an unavailable conversation', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Before', lastSessionId: SOURCE }]
+  h.createTestWindow()
+  await h.restore()
+  const list = (collectionId: string | null = null) => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { collectionId, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+  const row = (await list()).rows[0]!
+  await h.request('desktop:edit-session-collection', { type: 'create', name: 'Release' })
+  const id = (await list()).collections[0]!.id
+  await h.request('desktop:edit-session-collection', { type: 'add', id, sessionId: row.id })
+  await h.request('desktop:unload-tab', row.tabId!)
+  await h.request('desktop:rename-tab', row.tabId!, 'After')
+  const before = h.spawns.length
+  assert.deepEqual((await list(id)).rows.map(item => [item.title, item.status]), [['After', 'dormant']])
+  await h.request('desktop:open-desktop-session', row.id, id)
+  await h.request('desktop:close-tab', row.tabId!)
+  assert.deepEqual((await list(id)).rows.map(item => [item.id, item.status]), [[row.id, 'closed']])
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', row.id, id), /no readable copy/)
+  assert.equal(h.spawns.length, before)
+}))
+
+test('a collection never follows a tab into a different conversation', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Plan', lastSessionId: SOURCE }]
+  h.createTestWindow()
+  await h.restore()
+  const list = (collectionId: string | null = null) => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { collectionId, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+  const original = (await list()).rows[0]!
+  await h.request('desktop:edit-session-collection', { type: 'create', name: 'Release' })
+  const id = (await list()).collections[0]!.id
+  await h.request('desktop:edit-session-collection', { type: 'add', id, sessionId: original.id })
+  h.updateSessionId(original.tabId!, FORK)
+  assert.notEqual((await list()).rows[0]!.id, original.id)
+  assert.deepEqual((await list(id)).rows, [])
+  assert.deepEqual((await list(id)).unavailable, [original.id])
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', original.id, id), /no longer/)
+}))
+
+test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async (filter = {}) => await harness.request('desktop:list-desktop-sessions', { ...query, ...filter }) as DesktopSessionsPage
+  const [original] = (await list()).rows
+  assert.ok(original)
+  assert.equal(original.title, 'Login recovery')
+  assert.equal(original.status, 'running')
+  const tab = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!
+  await harness.request('desktop:save-session-summary', original.id, 'Follow up on refresh tokens')
+  await harness.request('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tab.id)
+  assert.equal((await list()).rows[0]?.status, 'running')
+  assert.deepEqual((await list({ status: 'closed' })).rows, [])
+  await harness.request('desktop:close-tab', tab.id)
+  await harness.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles[0]!.tabs.length, 0)
+  const search = { text: 'refresh login', cli: 'copilot', workspaceId: profile.id, status: 'closed' }
+  const [closed] = (await list(search)).rows
+  assert.equal(closed?.id, original.id)
+  assert.equal(closed?.summary, 'Follow up on refresh tokens')
+  assert.ok(closed?.closedAt)
+  assert.deepEqual((await list({ status: 'open' })).rows, [])
+
+  const before = harness.spawns.length
+  await assert.rejects(harness.request('desktop:open-desktop-session', original.id), /no readable copy/)
+  assert.equal(harness.spawns.length, before)
+  assert.equal((await list()).rows[0]?.status, 'closed')
+  const store = join(directory, 'session-state', SOURCE)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: directory } },
+  }) + '\n')
+  const reopen = () => harness.request('desktop:open-desktop-session', original.id) as Promise<DesktopState>
+  harness.setNextSpawn(async () => { throw new Error('temporary PTY failure') })
+  await assert.rejects(reopen(), /temporary PTY failure/)
+  assert.equal((await harness.request('desktop:get-state') as DesktopState).tabs.length, 0)
+  assert.deepEqual((await list()).rows, [closed])
+  const [first, second] = await Promise.all([reopen(), reopen()])
+  assert.equal(first.activeTabId, second.activeTabId)
+  assert.equal(harness.spawns.length, before + 1)
+  assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${SOURCE}`))
+  assert.deepEqual((await list()).rows.map(row => [row.id, row.status, row.summary]), [
+    [original.id, 'running', 'Follow up on refresh tokens'],
+  ])
+  await harness.flushConfig()
+  const reopened = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(reopened.profiles[0]!.tabs[0]?.catalogId, original.id)
+  const reopenedTab = first.activeTabId!
+  await harness.request('desktop:pop-out-tab', reopenedTab)
+  const window = harness.windowFor(reopenedTab)
+  const beforeFocus = window.focused
+  await reopen()
+  assert.equal(window.focused, beforeFocus + 1)
+  await assert.rejects(async () => harness.requestIn(reopenedTab, 'desktop:list-desktop-sessions', query), /main window/)
+  window.close()
+  assert.equal((await list()).rows[0]?.status, 'running', 'redocking does not archive the tab')
+}))
+
+test('Desktop lists and opens an individual cold session from another workspace without Copilot', async () => fixture(async (harness, directory) => {
+  const primary = createWorkspaceProfile(directory)
+  const folder = join(directory, 'another-workspace')
+  await mkdir(folder)
+  const secondary = createWorkspaceProfile(folder)
+  secondary.tabs = [
+    { title: 'Codex design', lastSessionId: SOURCE, cli: 'codex' },
+    { title: 'Claude tests', lastSessionId: FORK, cli: 'claude' },
+    { title: 'Antigravity docs', lastSessionId: null, cli: 'antigravity' },
+    { title: 'Private side chat', lastSessionId: null, cli: 'codex', sideChat: true },
+  ]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [primary, secondary], activeProfileId: primary.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.setUnresolvedCopilot()
+  harness.createTestWindow()
+  const query = { text: '', workspaceId: secondary.id, cli: null, status: 'open', offset: 0 }
+  const list = async () => await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage
+  const rows = (await list()).rows
+  assert.deepEqual(rows.map(row => row.cli).sort(), ['antigravity', 'claude', 'codex'])
+  const codex = rows.find(row => row.cli === 'codex')!
+  await harness.request('desktop:save-session-summary', codex.id, 'Compare the two APIs')
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles.find(profile => profile.id === secondary.id)?.tabs[0]?.catalogId, codex.id)
+  const state = await harness.request('desktop:open-desktop-session', codex.id) as DesktopState
+  assert.equal(state.activeProfileId, secondary.id)
+  assert.equal(state.tabs.find(tab => tab.id === state.activeTabId)?.lastSessionId, SOURCE)
+  assert.equal(state.tabs.length, 1, 'the other cold tabs stay unhydrated')
+  assert.deepEqual((await list()).rows.map(row => row.id).sort(), rows.map(row => row.id).sort())
+  assert.equal((await list()).rows.find(row => row.id === codex.id)?.summary, 'Compare the two APIs')
+}))
+
+test('Desktop keeps closed rows when their provider data or original worktree is unavailable', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const missingWorktree = join(directory, 'removed-worktree')
+  const providers = ['claude', 'codex', 'antigravity'] as const
+  const closed: ClosedDesktopSession[] = providers.map(cli => ({
+    id: randomUUID(), workspaceId: profile.id, workspaceName: profile.name, workspacePath: directory,
+    cwd: directory, tab: { title: cli, lastSessionId: randomUUID(), cli }, closedAt: Date.now(),
+  }))
+  const worktree: ClosedDesktopSession = {
+    ...closed[0]!, id: randomUUID(), cwd: missingWorktree,
+    tab: { title: 'Removed worktree', lastSessionId: SOURCE, launchWorktreePath: missingWorktree },
+  }
+  closed.push(worktree)
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+    sessionArchive: { version: 1, closed, summaries: {} } }, capabilities)
+  harness.mockOtherCliSideChat()
+  harness.createTestWindow()
+  const open = (id: string) => harness.request('desktop:open-desktop-session', id)
+  for (const row of closed) await assert.rejects(open(row.id), row === worktree ? /original Git worktree/ : /no readable copy/)
+  assert.equal(harness.spawns.length, 0)
+  const query = { text: '', workspaceId: null, cli: null, status: 'closed', offset: 0 }
+  const result = await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage
+  assert.deepEqual(result.rows.map(row => row.id).sort(), closed.map(row => row.id).sort())
+}))
+
+test('Desktop resumes a closed session in its recorded subfolder within a linked worktree', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  const worktree = await linkedWorktree(directory, 'linked', 'feature')
+  const cwd = join(worktree, 'package')
+  await mkdir(cwd)
+  harness.createTestWindow()
+  const state = await harness.request('desktop:create-tab', 'new', profile.id, 'Worktree package', { worktreePath: worktree }) as DesktopState
+  const active = state.tabs.find(tab => tab.id === state.activeTabId)!
+  const id = active.lastSessionId!
+  assert.ok(id)
+  const store = join(directory, 'session-state', id)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'workspace.yaml'), `cwd: ${cwd}\n`)
+  await writeFile(join(store, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: worktree } },
+  }) + '\n')
+  await waitFor(async () => (await harness.request('desktop:get-state') as DesktopState).tabs.find(tab => tab.id === active.id)?.sessionCwd,
+    value => value != null && sameFolderText(value, worktree), 'the tab reports the original worktree root')
+  await harness.request('desktop:close-tab', active.id)
+  const query = { text: '', workspaceId: null, cli: null, status: 'closed', offset: 0 }
+  const [row] = (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  assert.ok(row)
+  await harness.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  const [archived] = (saved.sessionArchive as { closed: ClosedDesktopSession[] }).closed
+  assert.ok(sameFolderText(archived?.cwd ?? '', cwd))
+  await harness.request('desktop:open-desktop-session', row.id)
+  assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${id}`))
+  assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, cwd))
+}))
+
+test('Desktop archives and resumes a Copilot worktree first discovered during close', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+    worktreeCleanup: 'keep' }, capabilities)
+  harness.createTestWindow()
+  const state = await harness.request('desktop:create-tab', 'new', profile.id, 'Late worktree', { worktree: true }) as DesktopState
+  const active = state.tabs.find(tab => tab.id === state.activeTabId)!
+  const name = harness.spawns.at(-1)!.args.find(argument => argument.startsWith('--worktree='))!.slice('--worktree='.length)
+  const worktree = await linkedWorktree(directory, name, name)
+  const cwd = join(worktree, 'package')
+  const sessionId = randomUUID()
+  const store = join(directory, 'session-state', sessionId)
+  await mkdir(cwd)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'workspace.yaml'), `cwd: ${cwd}\n`)
+  assert.equal(active.lastSessionId, null)
+  assert.ok(!active.sessionCwd)
+  let stopping!: () => void
+  let resume!: () => void
+  const stopStarted = new Promise<void>(resolve => { stopping = resolve })
+  const wait = new Promise<void>(resolve => { resume = resolve })
+  harness.blockSessionStop(active.id, wait, stopping)
+  const closed = harness.request('desktop:close-tab', active.id)
+  try {
+    await stopStarted
+    writeFileSync(join(store, 'events.jsonl'), JSON.stringify({
+      type: 'session.start', data: { sessionId, startTime: new Date().toISOString(), context: { cwd: worktree } },
+    }) + '\n')
+  } finally { resume() }
+  await closed
+  await harness.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  const [row] = (saved.sessionArchive as { closed: ClosedDesktopSession[] }).closed
+  assert.ok(row)
+  assert.equal(row.tab.lastSessionId, sessionId)
+  assert.ok(sameFolderText(row.cwd ?? '', cwd))
+  assert.ok(sameFolderText(row.tab.launchWorktreePath ?? '', worktree))
+  await harness.request('desktop:open-desktop-session', row.id)
+  assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${sessionId}`))
+  assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, cwd))
+}))
+
 test('opening a History session in a project startup has not listed yet keeps that project\'s saved tabs', async (t) => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   const secondPath = `${directory}-second`; await mkdir(secondPath)
@@ -3471,6 +6286,32 @@ test('file links reveal existing workspace files and report missing targets', as
     assert.equal(harness.shellCalls.length, 2, 'missing targets must not launch Explorer')
     await harness.request('desktop:open-external-url', 'https://example.com/')
     assert.deepEqual(harness.shellCalls[2], { action: 'open', target: 'https://example.com/' })
+  })
+})
+
+test('desktop:open-file opens a workspace file whose filename contains spaces', async () => {
+  await fixture(async (harness, directory) => {
+    const { profile } = configure(harness, directory)
+    harness.createTestWindow()
+    const state = await harness.createMain()
+    const docs = join(directory, 'docs')
+    const spacedFile = join(docs, 'my notes.md')
+    await mkdir(docs, { recursive: true })
+    await writeFile(spacedFile, '# My Notes\nline 2\n')
+
+    assert.deepEqual(await harness.request('desktop:open-file', { tabId: state.activeTabId }, 'docs/my notes.md', { line: 2 }), { ok: true })
+    assert.deepEqual(await harness.request('desktop:open-file', { tabId: state.activeTabId }, spacedFile, null), { ok: true })
+    const tools = await harness.request('desktop:tools-state', 800) as {
+      projects: { profileId: string; tabs: { id: string; kind: string; title: string; file?: { root: string; path: string; line?: number } }[] }[]
+    }
+    const fileTabs = tools.projects.find(project => project.profileId === profile.id)!.tabs.filter(tab => tab.kind === 'file')
+    assert.equal(fileTabs.length, 1, 'relative and absolute paths with spaces open the same file tab')
+    assert.equal(fileTabs[0]!.title, 'my notes.md')
+    assert.equal(fileTabs[0]!.file?.path, 'docs/my notes.md')
+    const read = await harness.request('desktop:file-read', profile.id, fileTabs[0]!.id, null) as { status: string; kind?: string; text?: string }
+    assert.equal(read.status, 'ok')
+    assert.equal(read.kind, 'markdown')
+    assert.equal(read.text, '# My Notes\nline 2\n')
   })
 })
 
@@ -4101,7 +6942,7 @@ test('a chosen worktree stays valid when more worktrees than the start-in list s
   })
 })
 
-test('a restored tab starts in its existing worktree, or in the project folder once that worktree is gone', async () => fixture(async (harness, directory) => {
+test('a restored tab whose worktree is gone is not started elsewhere, keeps its binding, and a replacement changes only that session', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   profile.defaultResumeMode = 'new'
   const feature = await linkedWorktree(directory, 'feature', 'feature')
@@ -4112,15 +6953,644 @@ test('a restored tab starts in its existing worktree, or in the project folder o
     { title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone },
   ]
   harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
   await harness.restoreSaved()
-  // The last saved tab is shown, so it starts first; the other starts when it is resumed.
-  assert.ok(sameFolderText(harness.spawns[0]!.cwd, directory), `a worktree that is gone falls back to the project: ${harness.spawns[0]!.cwd}`)
+  // The shown tab would have started first: it is not started in the project folder instead.
+  assert.equal(harness.spawns.length, 0)
+  let goneTab = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Gone')!
+  assert.equal(goneTab.status, 'dormant')
+  assert.ok(sameFolderText(goneTab.launchWorktreePath ?? '', gone), 'the saved binding is kept')
+  assert.equal(goneTab.folderMissing?.kind, 'worktree')
+  assert.equal(goneTab.folderMissing?.reason, 'unusable')
+  // Check again refuses the same way, and nothing starts.
+  await assert.rejects(async () => harness.request('desktop:restart-tab', goneTab.id), /cannot be used as a worktree of this project/)
+  assert.equal(harness.spawns.length, 0)
   const featureTab = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Feature')!
   await harness.request('desktop:restart-tab', featureTab.id)
+  assert.ok(sameFolderText(harness.spawns[0]!.cwd, feature), harness.spawns[0]!.cwd)
+
+  // A folder that is not a worktree of the project is refused; a cancelled confirmation changes nothing.
+  await mkdir(join(directory, 'plain'))
+  harness.chooseFolder(join(directory, 'plain'))
+  await assert.rejects(async () => harness.request('desktop:choose-tab-folder', goneTab.id), /cannot be used as a worktree of this project/)
+  harness.chooseFolder(feature)
+  const cancelled = harness.answerMessageBoxes(1)
+  await harness.request('desktop:choose-tab-folder', goneTab.id)
+  assert.equal(cancelled.length, 1)
+  assert.match(cancelled[0]!.detail, /for this session only/)
+  goneTab = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Gone')!
+  assert.ok(sameFolderText(goneTab.launchWorktreePath ?? '', gone), 'a cancelled choice keeps the binding')
+  assert.equal(harness.spawns.length, 1)
+
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', goneTab.id)
   assert.equal(harness.spawns.length, 2)
-  assert.ok(sameFolderText(harness.spawns[1]!.cwd, feature), harness.spawns[1]!.cwd)
+  assert.ok(sameFolderText(harness.spawns[1]!.cwd, feature), `it starts in the chosen worktree: ${harness.spawns[1]!.cwd}`)
   const tabs = (await harness.request('desktop:get-state')).tabs
-  assert.equal(tabs.find((tab) => tab.title === 'Gone')?.launchWorktreePath, undefined)
+  goneTab = tabs.find((tab) => tab.title === 'Gone')!
+  assert.ok(sameFolderText(goneTab.launchWorktreePath ?? '', feature))
+  assert.equal(goneTab.folderMissing, undefined)
+  assert.ok(sameFolderText(tabs.find((tab) => tab.title === 'Feature')!.launchWorktreePath ?? '', feature), 'the sibling is unchanged')
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(saved.profiles[0]!.path, directory), 'the project folder is unchanged')
+  assert.ok(sameFolderText(saved.profiles[0]!.tabs.find((entry) => entry.title === 'Gone')?.launchWorktreePath ?? '', feature))
+}))
+
+/** A workspace whose folder is `project` inside the fixture, which the test removes and restores. */
+function configureMovable(harness: Harness, directory: string, tabs: RestoredTab[], extra: Partial<typeof EMPTY_COPILOT_CAPABILITIES> = {}) {
+  const project = join(directory, 'project')
+  const profile = createWorkspaceProfile(project, 'default')
+  profile.defaultResumeMode = 'new'
+  profile.tabs = tabs
+  const capabilities = { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
+    supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'], ...extra }
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, capabilities)
+  return { project, profile }
+}
+
+test('a workspace whose folder is missing starts nothing, and Check again starts it once the folder is back without changing settings', async () => fixture(async (harness, directory) => {
+  const { project, profile } = configureMovable(harness, directory, [
+    { title: 'One', lastSessionId: null, launchWorktree: false },
+    { title: 'Two', lastSessionId: null, launchWorktree: false },
+  ])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.equal(harness.spawns.length, 0, 'nothing starts in another folder')
+  const state = await harness.request('desktop:get-state')
+  const shown = state.tabs.find((tab) => tab.title === 'Two')!
+  assert.equal(shown.status, 'dormant')
+  assert.deepEqual(shown.folderMissing, { kind: 'workspace', path: project, reason: 'missing', sessions: 2 })
+  // A new session in that workspace is refused too.
+  await assert.rejects(async () => harness.request('desktop:create-tab', null, profile.id, 'New', {}), /no longer exists/)
+  assert.equal(harness.spawns.length, 0)
+
+  await harness.flushConfig()
+  const before = await readFile(join(directory, 'desktop.json'), 'utf8').catch(() => null)
+  await mkdir(project)
+  await harness.request('desktop:restart-tab', shown.id)
+  assert.equal(harness.spawns.length, 1)
+  assert.ok(sameFolderText(harness.spawns[0]!.cwd, project))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === shown.id)?.folderMissing, undefined)
+  await harness.flushConfig()
+  const after = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(after.profiles[0]!.path, project))
+  assert.equal(after.profiles[0]!.id, profile.id)
+  if (before) assert.equal((JSON.parse(before) as DesktopConfig).profiles[0]!.path, after.profiles[0]!.path)
+}))
+
+test('a replacement workspace folder repairs every session of the workspace, keeps its id, and moves a Copilot session there with -C', async () => fixture(async (harness, directory) => {
+  const sessionId = '0f0f0f0f-1111-4222-8333-444444444444'
+  const { project, profile } = configureMovable(harness, directory, [
+    { title: 'Other', lastSessionId: null, launchWorktree: false },
+    { title: 'Stored', lastSessionId: sessionId, launchWorktree: false },
+  ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  // Copilot keeps the folder it last ran the session in.
+  await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
+  await writeFile(join(directory, 'session-state', sessionId, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: project } } })}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.equal(harness.spawns.length, 0)
+  const stored = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Stored')!
+  assert.equal(stored.folderMissing?.kind, 'workspace')
+
+  // A folder that does not exist is refused and changes nothing.
+  harness.chooseFolder(join(directory, 'nowhere'))
+  await assert.rejects(async () => harness.request('desktop:choose-tab-folder', stored.id), /not a folder that exists/)
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  const asked = harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', stored.id)
+  assert.match(asked[0]!.detail, /all 2 saved sessions of this workspace/)
+  assert.match(asked[0]!.detail, /git worktree repair/)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, renamed), started.cwd)
+  assert.ok(started.args.includes(`--resume=${sessionId}`), started.args.join(' '))
+  const moved = started.args.indexOf('-C')
+  assert.ok(moved >= 0 && sameFolderText(started.args[moved + 1]!, renamed), `the session is moved to the new folder: ${started.args.join(' ')}`)
+  // Copilot reports the resume in the new folder: the tab follows it, not the folder the session started in.
+  await appendFile(join(directory, 'session-state', sessionId, 'events.jsonl'), `${JSON.stringify({ type: 'session.resume', data: { resumeTime: new Date().toISOString(), context: { cwd: renamed } } })}\n`)
+  started.emitData('ready\r\n')
+  await waitFor(async () => (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Stored')?.sessionCwd ?? null,
+    (cwd) => cwd !== null && sameFolderText(cwd, renamed), 'the tab shows the folder the session runs in')
+
+  const state = await harness.request('desktop:get-state')
+  assert.equal(state.profiles[0]!.id, profile.id, 'the workspace keeps its id')
+  assert.ok(sameFolderText(state.profiles[0]!.path, renamed))
+  assert.equal(state.profiles[0]!.name, 'renamed')
+  assert.equal(state.tabs.find((tab) => tab.title === 'Other')?.folderMissing, undefined, 'its other session is repaired too')
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.id, profile.id)
+  assert.ok(sameFolderText(saved.profiles[0]!.path, renamed))
+  assert.deepEqual(saved.profiles[0]!.tabs.map((tab) => tab.lastSessionId), [null, sessionId], 'the sessions keep their identity')
+
+  // Until Copilot records the new folder (it may exit first), the move stays pending and the next resume moves it again.
+  await harness.request('desktop:restart-tab', stored.id)
+  assert.ok(harness.spawns.at(-1)!.args.includes('-C'), `still moved: ${harness.spawns.at(-1)!.args.join(' ')}`)
+  await harness.flushConfig()
+  const pending = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(pending.profiles[0]!.tabs.find((tab) => tab.title === 'Stored')?.moveOnResume, true)
+  // Once Copilot records the new folder, the move is done: the next restart resumes without -C.
+  await writeFile(join(directory, 'session-state', sessionId, 'workspace.yaml'), `cwd: ${renamed}\n`)
+  await harness.request('desktop:restart-tab', stored.id)
+  assert.ok(!harness.spawns.at(-1)!.args.includes('-C'), harness.spawns.at(-1)!.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Stored')?.moveOnResume, undefined)
+  await harness.flushConfig()
+  const done = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(done.profiles[0]!.tabs.find((tab) => tab.title === 'Stored')?.moveOnResume, undefined)
+}))
+
+test('a session in a worktree the desktop made is not resumed in the project folder once that worktree is gone', async () => fixture(async (harness, directory) => {
+  const sessionId = '1a1a1a1a-2222-4333-8444-555555555555'
+  const { profile, capabilities } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  profile.tabs = [{ title: 'Made', lastSessionId: sessionId, launchWorktree: true }]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id },
+    { ...capabilities, changeDirectory: true, supportedOptions: [...capabilities.supportedOptions, '--resume'] })
+  // Copilot last ran it in a worktree that has since been removed.
+  const removed = join(directory, '..', `${profile.name}.worktrees`, 'made')
+  await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
+  await writeFile(join(directory, 'session-state', sessionId, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: removed } } })}\n`)
+  await writeFile(join(directory, 'session-state', sessionId, 'workspace.yaml'), `cwd: ${removed}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.equal(harness.spawns.length, 0)
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.deepEqual(tab.folderMissing, { kind: 'folder', path: removed, reason: 'missing', sessions: 1 })
+  // Choosing the project folder runs it there on purpose, moved with -C, and it is no longer a desktop-made worktree session.
+  harness.chooseFolder(directory)
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', tab.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, directory), started.cwd)
+  assert.ok(started.args.includes(`--resume=${sessionId}`) && started.args.includes('-C'), started.args.join(' '))
+  const after = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(after.launchWorktree, false, "it runs in the folder chosen, never in a new worktree")
+  assert.equal(after.lastSessionId, sessionId)
+}))
+
+test('a workspace repair moves the sessions that run in the workspace folder, and never one in its own worktree', async () => fixture(async (harness, directory) => {
+  const root = '2b2b2b2b-1111-4222-8333-444444444444'
+  const sibling = '3c3c3c3c-1111-4222-8333-444444444444'
+  const made = '4d4d4d4d-1111-4222-8333-444444444444'
+  const { project, profile } = configureMovable(harness, directory, [
+    { title: 'Sibling', lastSessionId: sibling, launchWorktree: false },
+    { title: 'Made', lastSessionId: made, launchWorktree: true },
+    { title: 'Root', lastSessionId: root, launchWorktree: false, active: true },
+  ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  // The worktree the desktop made sits next to the project, so it survives the project's rename.
+  const worktree = join(directory, 'project.worktrees', 'desktop-made')
+  await mkdir(worktree, { recursive: true })
+  for (const [id, cwd] of [[root, project], [sibling, project], [made, worktree]] as const) {
+    await mkdir(join(directory, 'session-state', id), { recursive: true })
+    await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd } } })}\n`)
+    await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${cwd}\n`)
+  }
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tabs = (await harness.request('desktop:get-state')).tabs
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  harness.answerMessageBoxes(0)
+  // Repaired from the tab whose session runs in its own worktree: it stays there, without -C.
+  await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Made')!.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(started.args.includes(`--resume=${made}`), started.args.join(' '))
+  assert.ok(!started.args.includes('-C'), `a session in its own worktree is not moved: ${started.args.join(' ')}`)
+  // The sessions in the workspace folder are moved on their next resume, even after a restart of the app.
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.deepEqual(saved.profiles[0]!.tabs.map((tab) => [tab.title, tab.moveOnResume ?? false]), [['Sibling', true], ['Made', false], ['Root', true]])
+  await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id)
+  const sib = harness.spawns.at(-1)!
+  const moved = sib.args.indexOf('-C')
+  assert.ok(moved >= 0 && sameFolderText(sib.args[moved + 1]!, renamed), sib.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Sibling')?.moveOnResume, true, 'pending until Copilot records the folder')
+  await writeFile(join(directory, 'session-state', sibling, 'workspace.yaml'), `cwd: ${renamed}\n`)
+  await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id)
+  assert.ok(!harness.spawns.at(-1)!.args.includes('-C'), harness.spawns.at(-1)!.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Sibling')?.moveOnResume, undefined, 'moved')
+  assert.equal(profile.id, (await harness.request('desktop:get-state')).profiles[0]!.id)
+}))
+
+test('without -C, a moved session is not resumed while the folder Copilot recorded for it exists again', async () => fixture(async (harness, directory) => {
+  const sibling = '5e5e5e5e-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Sibling', lastSessionId: sibling, launchWorktree: false },
+    { title: 'Fresh', lastSessionId: null, launchWorktree: false, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(join(directory, 'session-state', sibling), { recursive: true })
+  await writeFile(join(directory, 'session-state', sibling, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: project } } })}\n`)
+  await writeFile(join(directory, 'session-state', sibling, 'workspace.yaml'), `cwd: ${project}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tabs = (await harness.request('desktop:get-state')).tabs
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  harness.answerMessageBoxes(0)
+  // Repaired from a session with nothing stored, so the picker had no recorded folder to refuse.
+  await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Fresh')!.id)
+  const spawned = harness.spawns.length
+  // The old folder is back: Copilot would resume the sibling there, so the restart is refused before anything starts.
+  await mkdir(project)
+  await assert.rejects(async () => harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id), /resumes the conversation in its recorded folder/)
+  assert.equal(harness.spawns.length, spawned)
+  // With the old folder gone again, Copilot falls back to the folder it is started in.
+  await rm(project, { recursive: true })
+  await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, renamed) && started.args.includes(`--resume=${sibling}`) && !started.args.includes('-C'), started.args.join(' '))
+}))
+
+test('a pending move is decided for the session that resumes, even when the running CLI switches sessions during the restart', async () => fixture(async (harness, directory) => {
+  const first = '6f6f6f6f-1111-4222-8333-444444444444'
+  const second = '7a7a7a7a-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Moved', lastSessionId: first, launchWorktree: false, moveOnResume: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  const old = join(directory, 'old-project')
+  const store = (id: string) => join(directory, 'session-state', id)
+  for (const id of [first, second]) {
+    await mkdir(store(id), { recursive: true })
+    await writeFile(join(store(id), 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: old } } })}\n`)
+    await writeFile(join(store(id), 'workspace.yaml'), `cwd: ${old}\n`)
+  }
+  harness.createTestWindow()
+  // The old folder is gone, so Copilot falls back to the folder it is started in, and the move stays pending.
+  await harness.restoreSaved()
+  const id = (await harness.request('desktop:get-state')).activeTabId!
+  assert.equal(harness.spawns.length, 1)
+  assert.ok(harness.spawns[0]!.args.includes(`--resume=${first}`), harness.spawns[0]!.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs[0]!.moveOnResume, true)
+  harness.configureBinding(id, 7700, [7700])
+  await writeFile(join(store(first), 'inuse.7700.lock'), '')
+  await harness.refreshRecords(id)
+  // Copilot has recorded the new folder for the first session; the second one still points at the old folder, which is back.
+  await writeFile(join(store(first), 'workspace.yaml'), `cwd: ${project}\n`)
+  await mkdir(old)
+  let release!: () => void
+  harness.blockSpawnPlan(new Promise<void>((done) => { release = done }))
+  const restarted = harness.request('desktop:restart-tab', id)
+  const refused = assert.rejects(async () => restarted, /resumes the conversation in its recorded folder/)
+  try {
+    // While the restart is planned, the running CLI switches to the second session (as a native /resume reports it).
+    await writeFile(join(store(second), 'inuse.7700.lock'), '')
+    await appendFile(join(store(second), 'events.jsonl'), `${JSON.stringify({ type: 'session.resume', data: { resumeTime: new Date().toISOString() } })}\n${JSON.stringify({ type: 'user.message', data: { content: 'next', interactionId: 'in-second' } })}\n`)
+    const switched = await harness.meetingCommand(id, 'start', second)
+    assert.equal(switched.ok, true, switched.message)
+    assert.equal((await harness.request('desktop:get-state')).tabs[0]!.lastSessionId, second)
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 1, 'the second session is not resumed in its old folder')
+  const after = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(after.moveOnResume, true, 'the move stays pending')
+  assert.notEqual(after.status, 'running')
+}))
+
+test('a pending move is decided again when the same session first gets a stored record during the restart', async () => fixture(async (harness, directory) => {
+  const id = '8b8b8b8b-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Moved', lastSessionId: id, launchWorktree: false, moveOnResume: true, withholdAutoStart: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.status, 'dormant')
+  assert.equal(tab.moveOnResume, true)
+  let release!: () => void
+  harness.blockSpawnPlan(new Promise<void>((done) => { release = done }))
+  const restarted = harness.request('desktop:restart-tab', tab.id)
+  const refused = assert.rejects(async () => restarted, /resumes the conversation in its recorded folder/)
+  try {
+    // Copilot's first record of the session appears only now, in the old folder, which exists again.
+    const old = join(directory, 'old-project')
+    await mkdir(old)
+    await mkdir(join(directory, 'session-state', id), { recursive: true })
+    await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: old } } })}\n`)
+    await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${old}\n`)
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 0, 'the session is not resumed in its old folder')
+}))
+
+test('a pending move is decided again when the old folder comes back while the running session stops', async () => fixture(async (harness, directory) => {
+  const id = '1e1e1e1e-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Moved', lastSessionId: id, launchWorktree: false, moveOnResume: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  const old = join(directory, 'old-project')
+  await mkdir(join(directory, 'session-state', id), { recursive: true })
+  await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: old } } })}\n`)
+  await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${old}\n`)
+  harness.createTestWindow()
+  // The old folder is gone: Copilot falls back to the folder it is started in, and the move stays pending.
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(harness.spawns.length, 1)
+  assert.equal(tab.moveOnResume, true)
+  let release!: () => void
+  let stopping!: () => void
+  const stopStarted = new Promise<void>((done) => { stopping = done })
+  harness.blockSessionStop(tab.id, new Promise<void>((done) => { release = done }), () => stopping())
+  const restarted = harness.request('desktop:restart-tab', tab.id)
+  const refused = assert.rejects(async () => restarted, /resumes the conversation in its recorded folder/)
+  try {
+    await stopStarted
+    await mkdir(old)
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 1, 'the session is not resumed in its old folder')
+}))
+
+test('a workspace repair never moves a conversation Copilot runs in a surviving linked worktree of the project', async (t) => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (harness, directory) => {
+    const { execFileSync } = await import('node:child_process')
+    const globalConfig = join(directory, 'gitconfig')
+    writeFileSync(globalConfig, '[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n')
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' }
+    const run = (cwd: string, ...args: string[]): void => { execFileSync(git.path, args, { cwd, env, stdio: 'ignore' }) }
+    const inWorktree = randomSessionId()
+    const below = randomSessionId()
+    const throughLink = randomSessionId()
+    const { project } = configureMovable(harness, directory, [
+      { title: 'Root', lastSessionId: null, launchWorktree: false, active: true },
+      // No worktree launch setting: Copilot's own record puts this conversation in a linked worktree.
+      { title: 'Feature', lastSessionId: inWorktree, launchWorktree: false },
+      // Recorded in a folder below that worktree's root.
+      { title: 'Deeper', lastSessionId: below, launchWorktree: false },
+      // Recorded through a link to that worktree.
+      { title: 'Linked', lastSessionId: throughLink, launchWorktree: false },
+    ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+    await mkdir(project)
+    run(project, 'init', '-q')
+    writeFileSync(join(project, 'a.txt'), 'one\n')
+    run(project, 'add', '.')
+    run(project, 'commit', '-q', '-m', 'init')
+    // More worktrees than the picker lists, all sorted before the one the conversations run in.
+    for (let index = 0; index < 50; index++) {
+      const name = `a${String(index).padStart(2, '0')}`
+      run(project, 'worktree', 'add', '-q', '-b', name, join(directory, 'project.worktrees', name), 'HEAD')
+    }
+    const worktree = join(directory, 'project.worktrees', 'feature')
+    run(project, 'worktree', 'add', '-q', '-b', 'feature', worktree, 'HEAD')
+    const subfolder = join(worktree, 'src')
+    await mkdir(subfolder)
+    const link = join(directory, 'link-to-feature')
+    await symlink(worktree, link, process.platform === 'win32' ? 'junction' : 'dir')
+    for (const [id, cwd] of [[inWorktree, worktree], [below, subfolder], [throughLink, link]] as const) {
+      await mkdir(join(directory, 'session-state', id), { recursive: true })
+      await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd } } })}\n`)
+      await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${cwd}\n`)
+    }
+    // The project is renamed and its worktree links repaired, as the recovery notice suggests.
+    const renamed = join(directory, 'renamed')
+    await rename(project, renamed)
+    run(renamed, 'worktree', 'repair')
+    harness.createTestWindow()
+    await harness.restoreSaved()
+    const tabs = (await harness.request('desktop:get-state')).tabs
+    harness.chooseFolder(renamed)
+    harness.answerMessageBoxes(0)
+    await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Root')!.id)
+    for (const [title, id] of [['Feature', inWorktree], ['Deeper', below], ['Linked', throughLink]] as const) {
+      await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === title)!.id)
+      const started = harness.spawns.at(-1)!
+      assert.ok(started.args.includes(`--resume=${id}`), started.args.join(' '))
+      assert.ok(!started.args.includes('-C'), `${title} stays in its worktree: ${started.args.join(' ')}`)
+      assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === title)?.moveOnResume, undefined, 'nothing left to move')
+    }
+  })
+})
+
+test('a worktree the desktop made that is removed while the running session stops is reported, not swapped for the project folder', async () => fixture(async (harness, directory) => {
+  const id = '2f2f2f2f-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Made', lastSessionId: id, launchWorktree: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  const worktree = join(directory, 'project.worktrees', 'made')
+  await mkdir(worktree, { recursive: true })
+  await mkdir(join(directory, 'session-state', id), { recursive: true })
+  await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: worktree } } })}\n`)
+  await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${worktree}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(harness.spawns.length, 1)
+  let release!: () => void
+  let stopping!: () => void
+  const stopStarted = new Promise<void>((done) => { stopping = done })
+  harness.blockSessionStop(tab.id, new Promise<void>((done) => { release = done }), () => stopping())
+  const restarted = harness.request('desktop:restart-tab', tab.id)
+  const refused = assert.rejects(async () => restarted)
+  try {
+    await stopStarted
+    await rm(worktree, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 1, 'nothing starts in the project folder instead')
+  const after = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.deepEqual(after.folderMissing, { kind: 'folder', path: worktree, reason: 'missing', sessions: 1 })
+  assert.equal(after.lastSessionId, id, 'the session binding is kept')
+}))
+
+test('a session repaired to the project folder keeps its worktree binding when the project folder is gone by the write', async () => fixture(async (harness, directory) => {
+  const gone = join(directory, 'gone-worktree')
+  const { project } = configureMovable(harness, directory, [{ title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone }])
+  await mkdir(project)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  await harness.flushConfig()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.folderMissing?.kind, 'worktree')
+  harness.chooseFolder(project)
+  const asked = harness.answerMessageBoxes(0)
+  let release!: () => void
+  harness.holdConfigWrite(new Promise<void>((done) => { release = done }))
+  const repaired = harness.request('desktop:choose-tab-folder', tab.id)
+  const refused = assert.rejects(async () => repaired, /no longer exists, so the folder was not changed/)
+  try {
+    await waitFor(async () => asked.length, (count) => count === 1, 'the repair is confirmed')
+    await pause(500)
+    await rm(project, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(saved.profiles[0]!.tabs[0]!.launchWorktreePath ?? '', gone), JSON.stringify(saved.profiles[0]!.tabs[0]))
+}))
+
+test('a failed repair does not undo a workspace name saved while it waited', async () => fixture(async (harness, directory) => {
+  const { profile } = configureMovable(harness, directory, [{ title: 'One', lastSessionId: null, launchWorktree: false }])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  await harness.flushConfig()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  const asked = harness.answerMessageBoxes(0)
+  let release!: () => void
+  harness.holdConfigWrite(new Promise<void>((done) => { release = done }))
+  const repaired = harness.request('desktop:choose-tab-folder', tab.id)
+  const refused = assert.rejects(async () => repaired, /no longer exists/)
+  let named: Promise<unknown> = Promise.resolve()
+  try {
+    await waitFor(async () => asked.length, (count) => count === 1, 'the repair is confirmed')
+    await pause(500)
+    // The person renames the workspace in Settings while the repair waits.
+    named = harness.requestSettings('desktop-settings:update-workspace-profile', profile.id, 'Kept name', profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined)
+    await pause(200)
+    await rm(renamed, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  await named
+  assert.equal((await harness.request('desktop:get-state')).profiles[0]!.name, 'Kept name')
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.name, 'Kept name')
+}))
+
+test('a repaired folder that is gone by the time the settings are written leaves the saved folder as it was', async () => fixture(async (harness, directory) => {
+  const { project } = configureMovable(harness, directory, [{ title: 'One', lastSessionId: null, launchWorktree: false }])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  await harness.flushConfig()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  const asked = harness.answerMessageBoxes(0)
+  let release!: () => void
+  harness.holdConfigWrite(new Promise<void>((done) => { release = done }))
+  const repaired = harness.request('desktop:choose-tab-folder', tab.id)
+  const refused = assert.rejects(async () => repaired, /no longer exists, so the folder was not changed/)
+  try {
+    await waitFor(async () => asked.length, (count) => count === 1, 'the repair is confirmed')
+    await pause(500)
+    await rm(renamed, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  const state = await harness.request('desktop:get-state')
+  assert.ok(sameFolderText(state.profiles[0]!.path, project), state.profiles[0]!.path)
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(saved.profiles[0]!.path, project), saved.profiles[0]!.path)
+  assert.equal(harness.spawns.length, 0)
+}))
+
+test('a workspace repair never moves a saved tab from an older release that runs in a worktree by the workspace setting', async () => fixture(async (harness, directory) => {
+  const project = join(directory, 'project')
+  const profile = createWorkspaceProfile(project, 'default')
+  profile.defaultResumeMode = 'new'
+  profile.launch = { ...profile.launch, worktree: true }
+  profile.tabs = [
+    { title: 'Root', lastSessionId: null, launchWorktree: false, active: true },
+    ...Array.from({ length: MAX_MAX_SESSION_TABS - 1 }, (_, index) => ({ title: `Filler ${index}`, lastSessionId: null, launchWorktree: false })),
+    // Held back by the tab limit; this one was saved before launchWorktree was recorded.
+    { title: 'Legacy', lastSessionId: '9c9c9c9c-1111-4222-8333-444444444444' },
+    { title: 'Plain', lastSessionId: '0d0d0d0d-1111-4222-8333-444444444444', launchWorktree: false },
+  ]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id },
+    { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true, changeDirectory: true,
+      supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.ok(!(await harness.request('desktop:get-state')).tabs.some((tab) => tab.title === 'Legacy' || tab.title === 'Plain'), 'both are held back')
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', (await harness.request('desktop:get-state')).tabs[0]!.id)
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.deepEqual(saved.profiles[0]!.tabs.filter((tab) => !tab.title.startsWith('Filler')).map((tab) => [tab.title, tab.moveOnResume ?? false]),
+    [['Root', false], ['Legacy', false], ['Plain', true]])
+}))
+
+test('a session repaired to the project folder never starts in a new worktree, even where the project makes one for each session', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  profile.launch = { ...profile.launch, worktree: true }
+  const gone = join(directory, 'gone-worktree')
+  profile.tabs = [{ title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone }]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.folderMissing?.reason, 'missing')
+  harness.chooseFolder(directory)
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', tab.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, directory), started.cwd)
+  assert.ok(!started.args.some((arg) => arg.startsWith('--worktree')), started.args.join(' '))
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.tabs[0]!.launchWorktree, false)
+  assert.equal(saved.profiles[0]!.tabs[0]!.launchWorktreePath, undefined)
+}))
+
+test('two workspaces repaired at once cannot both take one folder', async () => fixture(async (harness, directory) => {
+  const first = createWorkspaceProfile(join(directory, 'first-gone'), 'default')
+  const second = createWorkspaceProfile(join(directory, 'second-gone'), 'default')
+  first.tabs = [{ title: 'First', lastSessionId: null, launchWorktree: false }]
+  second.tabs = [{ title: 'Second', lastSessionId: null, launchWorktree: false }]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [first, second], activeProfileId: first.id },
+    { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] })
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tabs = (await harness.request('desktop:get-state')).tabs
+  const shared = join(directory, 'shared')
+  await mkdir(shared)
+  harness.chooseFolder(shared)
+  harness.answerMessageBoxes(0)
+  const results = await Promise.allSettled(['First', 'Second'].map((title) => harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === title)!.id)))
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => result.status === 'rejected' ? String(result.reason) : 'ok')))
+  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /already the folder of another workspace/)
+  const profiles = (await harness.request('desktop:get-state')).profiles
+  assert.equal(profiles.filter((profile) => sameFolderText(profile.path, shared)).length, 1)
+}))
+
+test('two replacement dialogs of one workspace cannot both change it', async () => fixture(async (harness, directory) => {
+  configureMovable(harness, directory, [
+    { title: 'One', lastSessionId: null, launchWorktree: false },
+    { title: 'Two', lastSessionId: null, launchWorktree: false },
+  ])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const [one, two] = (await harness.request('desktop:get-state')).tabs
+  const first = join(directory, 'first')
+  await mkdir(first)
+  harness.chooseFolder(first)
+  harness.answerMessageBoxes(0)
+  const results = await Promise.allSettled([harness.request('desktop:choose-tab-folder', one!.id), harness.request('desktop:choose-tab-folder', two!.id)])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => result.status === 'rejected' ? String(result.reason) : 'ok')))
+  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /changed while the dialog was open/)
+  assert.ok(sameFolderText((await harness.request('desktop:get-state')).profiles[0]!.path, first))
 }))
 
 test('saved tool tab metadata skips malformed entries while restoring valid tabs', async()=>fixture(async(harness,directory)=>{
@@ -4152,10 +7622,10 @@ test('project Local Overrides are separate from legacy CLI tab preferences', asy
 
 
 test('a fan-out starts sessions one after another in their own worktrees, each only after the previous one reported its folder', async () => {
-  await fixture(async (harness, directory) => {
-    const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-    process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
-    try {
+  const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
+  try {
+    await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
       profile.defaultResumeMode = 'new'
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
@@ -4199,18 +7669,18 @@ test('a fan-out starts sessions one after another in their own worktrees, each o
       assert.deepEqual(started.map((tab) => tab.fanOutLabel), ['fan-out · fix login', 'fan-out · fix login', 'fan-out · fix login'])
       assert.deepEqual(started.map((tab) => tab.title), ['desktop-lifecycle-unit 1/3', 'desktop-lifecycle-unit 2/3', 'desktop-lifecycle-unit 3/3'].map((title) => title.replace('desktop-lifecycle-unit', profile.name)))
       assert.ok(started.every((tab) => tab.sessionCwd), 'every session reported its folder')
-    } finally {
-      if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
-      else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
-    }
-  })
+    })
+  } finally {
+    if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
+    else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
+  }
 })
 
 test('a fan-out stops, and says so, when a session does not report its folder in time; bad requests start nothing', async () => {
-  await fixture(async (harness, directory) => {
-    const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-    process.env.DESKTOP_FAN_OUT_WAIT_MS = '700'
-    try {
+  const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = '700'
+  try {
+    await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
       profile.defaultResumeMode = 'new'
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
@@ -4225,21 +7695,21 @@ test('a fan-out stops, and says so, when a session does not report its folder in
       const result = await (harness.request('desktop:fan-out', profile.id, 'fan-out · slow', 2) as Promise<{ tabIds: string[]; stopped: string | null }>)
       assert.equal(harness.spawns.length, before + 1, 'the second was never started blind')
       assert.equal(result.tabIds.length, 1)
-      assert.match(result.stopped ?? '', /Session 1 of 2 did not report where it runs/)
+      assert.match(result.stopped ?? '', /Session 1 of 2 did not report where it runs within 1 seconds?/)
       const state = await harness.request('desktop:get-state')
       assert.equal(state.tabs.find((tab) => tab.id === result.tabIds[0])?.fanOutLabel, 'fan-out · slow')
-    } finally {
-      if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
-      else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
-    }
-  })
+    })
+  } finally {
+    if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
+    else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
+  }
 })
 
 test('a fan-out labels and waits on exactly the tabs it created, even when an ordinary tab is created at the same time', async () => {
-  await fixture(async (harness, directory) => {
-    const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-    process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
-    try {
+  const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
+  try {
+    await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
       profile.defaultResumeMode = 'new'
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
@@ -4280,11 +7750,11 @@ test('a fan-out labels and waits on exactly the tabs it created, even when an or
       const members = state.tabs.filter((tab) => result.tabIds.includes(tab.id))
       assert.deepEqual(members.map((tab) => [tab.title, tab.fanOutLabel]), [[`${profile.name} 1/2`, 'fan-out · exact'], [`${profile.name} 2/2`, 'fan-out · exact']])
       assert.ok(members.every((tab) => tab.sessionCwd), 'both members reported their folders')
-    } finally {
-      if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
-      else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
-    }
-  })
+    })
+  } finally {
+    if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
+    else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
+  }
 })
 
 /**
@@ -5039,6 +8509,246 @@ test('host manually proposing to close after an uncertain digest clears the bloc
   h.flushTaskEnter()
 }))
 
+for (const [label, request, outcome] of [
+  ['Desktop approval starts one follow-up from the original meeting\'s agreed close',
+    'Start a hidden-reviewer meeting to review the plan. After the meeting agrees, implement and test the change, then start a separate hidden-reviewer meeting for the uncommitted patch.', 'approved'],
+  ['a meeting agenda request supplies no authority to start a follow-up',
+    'Start a plan review meeting. Then open a separate meeting agenda for the patch.', 'declined'],
+  ['an old follow-up request cannot borrow authority from a new person turn',
+    'Start a plan review meeting. I already have a design review meeting scheduled for Friday. Once that meeting agrees, start a separate review meeting for the patch.', 'superseded'],
+  ['a disconnected helper cannot start a follow-up even if the dialog returns approval',
+    "Start a plan review meeting. After the first meeting agrees, start a separate review meeting for the patch during tomorrow's release window.", 'disconnected'],
+  ['a verified conversation switch can start a meeting after declining a follow-up',
+    'Start a plan review meeting, then ask me to confirm the patch review after the plan agrees.', 'switched'],
+] as const) {
+  test(label, async () => fixture(async (h, directory) => {
+    const checkout = join(directory, 'Workspace  for follow-up')
+    await mkdir(checkout)
+    const { profile } = configure(h, checkout)
+    h.createTestWindow()
+    profile.defaultResumeMode = 'new'
+    const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+    const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+    const writeSession = async (id: string, events = ''): Promise<void> => {
+      await mkdir(dirname(sessionPath(id)), { recursive: true })
+      await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }) + events)
+    }
+
+    const host = await h.createMain()
+    const hostId = host.activeTabId!
+    const hostSessionId = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
+    const hostSpawn = h.spawns[0]!
+    await writeSession(hostSessionId, line('user.message', { content: request, interactionId: 'host-start' }))
+    await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
+    h.configureBinding(hostId, 7700, [7700])
+    await h.refreshRecords(hostId)
+    assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
+    const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
+    await appendFile(sessionPath(hostSessionId),
+      line('assistant.turn_start', { turnId: 'host-1' }) +
+      line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
+      line('assistant.turn_end', { turnId: 'host-1' }))
+    await h.refreshRecords(hostId)
+    hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(1600)
+    await h.pumpMeetingDelivery()
+    await pause(2300)
+
+    const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
+    const reviewerId = reviewer.activeTabId!
+    const reviewerSessionId = reviewer.tabs.find(tab => tab.id === reviewerId)!.lastSessionId!
+    const reviewerSpawn = h.spawns[1]!
+    await writeSession(reviewerSessionId, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'rev-join' }))
+    await writeFile(join(dirname(sessionPath(reviewerSessionId)), 'inuse.7701.lock'), '')
+    h.configureBinding(reviewerId, 7701, [7701])
+    await h.refreshRecords(reviewerId)
+    assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
+    await appendFile(sessionPath(reviewerSessionId),
+      line('assistant.turn_start', { turnId: 'rev-join-1' }) +
+      line('assistant.message', { interactionId: 'rev-join', phase: 'final_answer', content: 'Joined.' }) +
+      line('assistant.turn_end', { turnId: 'rev-join-1' }))
+    await h.refreshRecords(reviewerId)
+    reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(1600)
+    await h.pumpMeetingDelivery()
+    await pause(2300)
+    await h.pumpMeetingDelivery()
+    await pause(350)
+    h.deferTaskEnter()
+    await appendFile(sessionPath(reviewerSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
+      line('assistant.turn_start', { turnId: 'rev-r1' }) +
+      line('assistant.message', { interactionId: 'rev-r1', phase: 'final_answer', content: 'Looks right.' }) +
+      line('assistant.turn_end', { turnId: 'rev-r1' }))
+    await h.refreshRecords(reviewerId)
+
+    // The round-1 digest reaches the host, which answers it by proposing to close. (A monitor reset on the way, as in the
+    // closing-vote test above, would rightly clear the grant.)
+    const beforeDigest = hostSpawn.written.length
+    hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(2100)
+    await h.pumpMeetingDelivery()
+    assert.ok(hostSpawn.written.slice(beforeDigest).some(chunk => chunk.includes('Looks right.')), 'the digest reaches the host')
+    h.flushTaskEnter()
+    await appendFile(sessionPath(hostSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · round 1 · replies · from the desktop]\nLooks right.`, interactionId: 'host-digest' }) +
+      line('assistant.turn_start', { turnId: 'host-digest' }))
+    await h.refreshRecords(hostId)
+    assert.equal((await h.meetingCommand(hostId, 'propose-close', hostSessionId, 'Agreed plan')).ok, true)
+    await appendFile(sessionPath(hostSessionId),
+      line('assistant.message', { interactionId: 'host-digest', phase: 'final_answer', content: 'Proposed to close.' }) +
+      line('assistant.turn_end', { turnId: 'host-digest' }))
+    await h.refreshRecords(hostId)
+
+    await pause(2100)
+    await h.pumpMeetingDelivery()
+    h.flushTaskEnter()
+    await appendFile(sessionPath(reviewerSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · round 2 · vote · from the desktop]\nVote`, interactionId: 'rev-r2' }) +
+      line('assistant.turn_start', { turnId: 'rev-r2' }) +
+      line('assistant.message', { interactionId: 'rev-r2', phase: 'final_answer', content: 'AGREE' }) +
+      line('assistant.turn_end', { turnId: 'rev-r2' }))
+    await h.refreshRecords(reviewerId)
+    const beforeClose = hostSpawn.written.length
+    hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(2100)
+    await h.pumpMeetingDelivery()
+    const deliveredCloseChunk = hostSpawn.written.slice(beforeClose).find(chunk => chunk.includes('All 1 reviewers agreed.'))
+    assert.ok(deliveredCloseChunk, 'the agreed close reaches the host')
+    const deliveredCloseText = deliveredCloseChunk.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '')
+    h.flushTaskEnter()
+    // The host's CLI records the exact agreed close text it was given, and is answering it.
+    await appendFile(sessionPath(hostSessionId),
+      line('user.message', { content: deliveredCloseText, interactionId: 'host-agreed' }) +
+      line('assistant.turn_start', { turnId: 'host-agreed' }))
+    await h.refreshRecords(hostId)
+
+    let dialogShown!: () => void
+    let answerDialog!: () => void
+    const shown = new Promise<void>(resolve => { dialogShown = resolve })
+    const answer = new Promise<void>(resolve => { answerDialog = resolve })
+    const declined = outcome === 'declined' || outcome === 'switched'
+    const boxes = h.answerMessageBoxes(declined ? 0 : 1, () => { dialogShown(); return answer })
+    const invalid = await h.meetingCommand(hostId, 'start', hostSessionId, ' ')
+    assert.match(invalid.message, /A meeting needs something to discuss/)
+    assert.equal(boxes.length, 0, 'an invalid request never opens the dialog or spends the attempt')
+
+    const connection = new AbortController()
+    const start = h.meetingCommand(hostId, 'start', hostSessionId, 'Review the tested patch', {
+      topic: 'Patch review\nfor the agreed plan', changes: 'Test patch', signal: connection.signal,
+      reviewers: outcome === 'disconnected',
+    })
+    await Promise.race([shown, start.then(result => assert.fail(result.message))])
+    assert.equal(boxes.length, 1)
+    assert.equal(boxes[0]!.defaultId, 0)
+    assert.equal(boxes[0]!.cancelId, 0)
+    assert.match(boxes[0]!.message, new RegExp(meetingId))
+    assert.ok(boxes[0]!.detail.split('\n\n').includes(`Workspace: ${checkout}`))
+    assert.match(boxes[0]!.detail, /Patch review for the agreed plan/)
+    assert.match(boxes[0]!.detail, /patch will be shared with meeting reviewers/)
+    assert.match(boxes[0]!.detail, outcome === 'disconnected' ? /configured hidden reviewers/ : /No hidden reviewers requested/)
+    assert.equal((await h.request('desktop:get-state')).meetings!.length, 1, 'the proposed meeting does not exist before approval')
+    const duplicate = await h.meetingCommand(hostId, 'start', hostSessionId, 'Concurrent request')
+    assert.match(duplicate.message, /already asking about a follow-up/)
+    assert.equal((await h.meetingCommand(hostId, 'status', hostSessionId)).ok, true, 'status can run while the dialog is open')
+
+    if (outcome === 'superseded') {
+      // Leave the new prompt on disk. The approval path must read it before deciding whether to start.
+      await appendFile(sessionPath(hostSessionId),
+        line('user.message', { content: 'Start a fresh meeting.', interactionId: 'host-fresh' }) +
+        line('assistant.turn_start', { turnId: 'host-fresh' }))
+    }
+    if (outcome === 'disconnected') {
+      connection.abort()
+      assert.equal(boxes[0]!.signal?.aborted, true, 'the dialog closes with the transport')
+      const disconnected = await start
+      assert.equal(disconnected.ok, false)
+      assert.match(disconnected.message, /no longer current/)
+    }
+    answerDialog()
+    const result = await start
+    assert.equal(result.ok, outcome === 'approved', result.message)
+    const meetings = (await h.request('desktop:get-state')).meetings!
+    const started = meetings.find(meeting => meeting.id !== meetingId)
+    if (outcome === 'approved') {
+      assert.equal(started?.hostTabId, hostId, 'the approved follow-up is open')
+      assert.match(result.message, /Meeting [A-Z0-9]+ is open/)
+    } else {
+      assert.equal(started, undefined, 'without current approval there is no follow-up or patch publication')
+      assert.match(result.message, declined ? /did not approve/ : /no longer current/)
+    }
+    assert.equal(boxes.length, 1)
+
+    const next = await h.meetingCommand(hostId, 'start', hostSessionId, 'Another review')
+    if (outcome === 'superseded') {
+      assert.equal(next.ok, true, 'a fresh request from the new person turn can still start')
+    } else {
+      assert.equal(next.ok, false, 'a spent attempt cannot start a meeting or prompt again')
+      assert.match(next.message, outcome === 'approved' ? /already in meeting/ : /Desktop-generated turn/)
+    }
+    if (outcome === 'declined') {
+      let statusReading!: () => void, finishReading!: () => void
+      const statusStarted = new Promise<void>(resolve => { statusReading = resolve })
+      const resumeStatus = new Promise<void>(resolve => { finishReading = resolve })
+      const binding = h.bindingReader(hostId)
+      const read = binding.read.bind(binding)
+      binding.read = async (...args) => {
+        if (args[1] === hostSessionId) {
+          statusReading()
+          await resumeStatus
+        }
+        return read(...args)
+      }
+      try {
+        const status = h.meetingCommand(hostId, 'status', hostSessionId)
+        await statusStarted
+        const stale = h.meetingCommand(hostId, 'start', hostSessionId, 'Old request before the user prompt')
+        const earlyReceipt = h.captureMeetingStart(hostId)
+        assert.equal(earlyReceipt.agreed?.wake.meetingId, meetingId)
+        await appendFile(sessionPath(hostSessionId),
+          line('user.message', { content: 'Start a new meeting after all.', interactionId: 'host-recovery' }) +
+          line('assistant.turn_start', { turnId: 'host-recovery' }))
+        const delayed = h.meetingCommand(hostId, 'start', hostSessionId, 'Earlier request with delayed body', { startReceipt: earlyReceipt })
+        const fresh = h.meetingCommand(hostId, 'start', hostSessionId, 'New request after decline')
+        finishReading()
+        assert.equal((await status).ok, true)
+        assert.match((await stale).message, /no longer current/, 'the earlier command cannot use the later prompt')
+        assert.match((await delayed).message, /no longer current/, 'a delayed body cannot use a prompt recorded after its headers')
+        const recovered = await fresh
+        assert.equal(recovered.ok, true, recovered.message)
+      } finally {
+        finishReading()
+        binding.read = read
+      }
+    }
+    if (outcome === 'switched') {
+      await mkdir(dirname(sessionPath(FORK)), { recursive: true })
+      await writeFile(sessionPath(FORK),
+        line('session.start', { sessionId: FORK, startTime: '2026-10-29T00:00:00Z' }) +
+        line('user.message', { content: 'Start an old meeting.', interactionId: 'resumed-history' }))
+      await writeFile(join(dirname(sessionPath(FORK)), 'inuse.7700.lock'), '')
+      const earlyReceipt = h.captureMeetingStart(hostId, FORK)
+      assert.equal(earlyReceipt.agreed?.sessionId, hostSessionId)
+      assert.equal(earlyReceipt.agreed?.wake.meetingId, meetingId)
+      assert.equal(earlyReceipt.agreed?.destinationSessionId, FORK)
+      await appendFile(sessionPath(FORK),
+        line('session.resume', { resumeTime: new Date().toISOString() }) +
+        line('user.message', { content: 'Start a meeting for this conversation.', interactionId: 'resumed-live' }))
+      // Both receipts were taken while the tab still monitored the original conversation.
+      const freshReceipt = h.captureMeetingStart(hostId, FORK)
+      const delayed = await h.meetingCommand(hostId, 'start', FORK, 'Earlier request in resumed conversation', { startReceipt: earlyReceipt })
+      assert.equal(delayed.ok, false)
+      assert.match(delayed.message, /no longer current/, 'the destination prompt arrived after the earlier request')
+      const resumed = await h.meetingCommand(hostId, 'start', FORK, 'New meeting in resumed conversation', { startReceipt: freshReceipt })
+      assert.equal(resumed.ok, true, resumed.message)
+      const state = await h.request('desktop:get-state')
+      assert.equal(state.tabs.find(tab => tab.id === hostId)?.lastSessionId, FORK)
+      assert.equal(state.meetings!.filter(meeting => meeting.stage !== 'closed').length, 1)
+    }
+    assert.equal(boxes.length, 1)
+  }))
+}
+
 test('a live conversation turn clears uncertain command state so dialog-like assistant text does not block meeting delivery', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.tabs = [{ title: 'Host', lastSessionId: SOURCE }]
@@ -5231,6 +8941,44 @@ test('manual host post waits for durable snapshot before cancelling prior digest
   } finally {
     restoredJournal.close()
   }
+}))
+
+test('discarding a restored co-work host handoff makes manual recovery available', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Host', lastSessionId: SOURCE, active: true }]
+  const sessionFolder = join(directory, 'session-state', SOURCE)
+  await mkdir(sessionFolder, { recursive: true })
+  await writeFile(join(sessionFolder, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: { sessionId: SOURCE } }) + '\n')
+  const meetingId = 'RZFW'
+  const meetingFolder = join(directory, 'meetings', meetingId)
+  await mkdir(meetingFolder, { recursive: true })
+  const digest = {
+    meetingId, round: 1, kind: 'digest' as const, text: 'Round replies',
+    id: '44444444-4444-4444-8444-444444444444',
+  }
+  const usage = { nanoAiu: 0, premiumRequests: 0 }
+  await writeFile(join(meetingFolder, 'meeting.json'), JSON.stringify({
+    version: 1, id: meetingId, coWork: true, topic: 'Fixture work',
+    host: { sessionId: SOURCE, title: 'Host', folder: directory, role: null, counted: usage },
+    participants: [], stage: 'host', round: 1, maxRounds: 6, post: 'Prepare the fixture.',
+    cost: usage, hostBlock: 'delivery', outstanding: [{ sessionId: SOURCE, delivery: digest }],
+  }))
+  const { WorkflowDeliveries } = await import('./workflow-deliveries.js')
+  const { journalMeetingDelivery } = await import('./workflow-meeting-journal.js')
+  const journal = new WorkflowDeliveries(join(directory, 'workflow-deliveries.sqlite'))
+  const handoff = journalMeetingDelivery(journal, SOURCE, digest)!
+  try {
+    journal.begin(handoff.id, () => true)
+    journal.uncertain(handoff.id)
+  } finally { journal.close() }
+
+  await h.restoreSaved()
+  assert.equal((await h.request('desktop:get-state')).meetings?.[0]?.hostBlock, 'delivery')
+  await h.request('desktop:delivery-action', handoff.id, 'discard')
+  const state = await h.request('desktop:get-state')
+  assert.equal(state.workflowDeliveries?.find(item => item.id === handoff.id)?.state, 'cancelled')
+  assert.equal(state.meetings?.[0]?.stage, 'host')
+  assert.equal(state.meetings?.[0]?.hostBlock, 'discarded')
 }))
 
 test('restoring a meeting whose new-round snapshot landed before journal settlement retires only the superseded host digest', async () => fixture(async (h, directory) => {
@@ -5466,9 +9214,9 @@ test('tempReviewer activation redirects to peek without changing activeTabId, to
   const showLogItem = findHelpMenuItem('Show Active Session Log')
   assert.equal(showLogItem.enabled, true, 'Show Active Session Log stays enabled while a temporary reviewer peek has focus')
   showLogItem.click?.()
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeLogShellCalls).some(call => call.action === 'reveal' && call.target.endsWith(`${revId}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeLogShellCalls).some(call => call.action === 'reveal' && call.target.endsWith(`${revId}.log`)),
+    Boolean,
     'Show Active Session Log opens the focused reviewer log, not the host log',
   )
   const beforeHostedClose = win.messages.length
@@ -5609,9 +9357,9 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   assert.equal(standaloneLogItem.enabled, true, 'Show Active Session Log enables for focused standalone peek')
   const beforeStandaloneLog = h.shellCalls.length
   standaloneLogItem.click?.({}, {})
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeStandaloneLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws2RevId}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeStandaloneLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws2RevId}.log`)),
+    Boolean,
     'Show Active Session Log opens the focused standalone reviewer log',
   )
   const win = h.windowFor()
@@ -5655,15 +9403,16 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   assert.equal(findMenuItem('File', 'Unload Active Session').enabled, true, 'switching back to ws1 re-enables Unload Active Session')
   assert.equal(findMenuItem('Help', 'Show Active Session Log').enabled, true, 'switching back to ws1 re-enables Show Active Session Log')
 
-  // Overlap case: with a side chat retained as ws1's activeTabId, switch to empty ws2, then select ws1 while its
+  // Overlap case: with a side chat focused in ws1, switch to a new empty ws2, then select ws1 while its
   // config write is still pending and immediately click ws1's reviewer. The clear-peek-focus-request must precede
   // desktop:peek-reviewer-request so the earlier workspace switch cannot cancel the later reviewer selection:
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [ws1, ws2, ws3], activeProfileId: ws1.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true, supportedOptions: ['--resume', '--add-dir', '--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] })
   const ws1SideState = await h.createSide(ws1, ws1TabId)
   const ws1SideTabId = ws1SideState.activeTabId!
   assert.notEqual(ws1SideTabId, ws1TabId)
+  ws2.manualSessionStart = true
   h.setUnresolvedCopilot()
-  await h.request('desktop:activate-profile', ws2.id)
+  assert.equal((await h.request('desktop:activate-profile', ws2.id)).activeTabId, null)
   let releaseConfigWrite!: () => void
   h.holdConfigWrite(new Promise<void>((resolve) => { releaseConfigWrite = resolve }))
   const beforeOverlap = win.messages.length
@@ -5700,8 +9449,11 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
     'selecting standalone reviewer while ws3 save is pending initially peeks under profile:<ws3>',
   )
   releaseWs3Save()
-  await pause(30)
-  const restoredHostTab = (await h.request('desktop:get-state')).tabs.find(tab => tab.workspaceProfileId === ws3.id && !tab.tempReviewer)
+  const restoredHostTab = await waitFor(
+    async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.workspaceProfileId === ws3.id && !tab.tempReviewer),
+    Boolean,
+    'the restored host tab is published',
+  )
   assert.equal(restoredHostTab?.title, 'Saved WS3', 'saved regular tab in ws3 is published before startup finishes')
   assert.ok(
     win.messages.slice(beforeWs3Restore).some(msg => msg.channel === 'desktop:peek-reviewer-request' && msg.payload?.tabId === ws3RevId && msg.payload?.peekKey === restoredHostTab!.id),
@@ -5722,9 +9474,9 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   assert.equal(findMenuItem('File', 'Restart Active Session').enabled, false, 'focused second reviewer stays focused after ws3 tab startup')
   const beforeSecondLog = h.shellCalls.length
   findMenuItem('Help', 'Show Active Session Log').click?.({}, {})
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeSecondLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws3Rev2Id}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeSecondLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws3Rev2Id}.log`)),
+    Boolean,
     'Show Active Session Log targets the second reviewer selected during startup',
   )
 }))
@@ -5838,6 +9590,76 @@ test('concurrent automation runs under one rule isolate single-run cancellation 
   runB.stopAuth()
 }))
 
+test('a sweep while a PR review is saving its reservation leaves that review alone, and a failed save forgets it', async () => fixture(async (h, directory) => {
+  const gitExe = await findGitForTests()
+  if (!gitExe) return
+  const bare = join(directory, 'origin.git')
+  const repo = join(directory, 'review-project')
+  await mkdir(bare, { recursive: true })
+  await mkdir(repo, { recursive: true })
+  execFileSync(gitExe.path, ['init', '--bare', '-q', bare])
+  const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })
+  plain('init', '-q', '-b', 'main')
+  await writeFile(join(repo, 'file.txt'), 'base\n')
+  plain('add', '.')
+  plain('commit', '-qm', 'base')
+  const baseSha = plain('rev-parse', 'HEAD').trim()
+  plain('checkout', '-qb', 'pr-42')
+  await writeFile(join(repo, 'file.txt'), 'pr change\n')
+  plain('add', '.')
+  plain('commit', '-qm', 'pr head')
+  const headSha = plain('rev-parse', 'HEAD').trim()
+  plain('push', '-q', bare, 'main:refs/heads/main', 'pr-42:refs/pull/42/head')
+  execFileSync(gitExe.path, ['config', 'uploadpack.allowAnySHA1InWant', 'true'], { cwd: bare })
+  plain('checkout', '-q', 'main')
+  plain('remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  h.setProjectOriginOverride(bare)
+  const { capabilities } = configure(h, directory)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  await h.createMain()
+  h.setGithubApi(async (path) => {
+    if (path === 'user') return { id: 77, login: 'me' }
+    if (path === 'repos/owner/repo/pulls/42') {
+      return { state: 'open', merged: false, user: { id: 77, login: 'me' },
+        head: { sha: headSha, ref: 'pr-42', repo: { full_name: 'owner/repo' } }, base: { sha: baseSha, ref: 'main', repo: { full_name: 'owner/repo' } } }
+    }
+    return [[]]
+  })
+  const waitFor = async (probe: () => boolean | Promise<boolean>, label: string): Promise<void> => {
+    const deadline = Date.now() + 30_000
+    while (!(await probe())) { if (Date.now() >= deadline) assert.fail(`Timed out waiting for ${label}`); await pause(20) }
+  }
+
+  // The reservation is recorded in memory, then saved: the sweep runs while that save is held.
+  const release = h.holdReservationSaveForTest()
+  const review = h.startPrReviewForTest('https://github.com/owner/repo/pull/42', profile.id)
+  void review.catch(() => {})
+  await waitFor(() => h.reviewReservationIdsForTest().length === 1, 'the reservation is recorded')
+  const [launchId] = h.reviewReservationIdsForTest()
+  await h.sweepReviewerAreasForTest()
+  assert.deepEqual(h.reviewReservationIdsForTest(), [launchId], 'the sweep left the starting review its reservation')
+  assert.ok(h.reviewLaunchIdsForTest().live.includes(launchId!))
+  release()
+  await waitFor(() => h.spawns.length === 2, 'the review session starts')
+  const reviewTab = (await h.request('desktop:get-state')).tabs.find((tab) => tab.reviewer)!
+  await h.request('desktop:close-tab', reviewTab.id)
+  await assert.rejects(review)
+  await waitFor(() => h.reviewReservationIdsForTest().length === 0, 'the closed review is swept')
+
+  // A save that fails leaves the launch in neither set, so nothing is held for a review that never started.
+  const before = h.reviewLaunchIdsForTest()
+  const fail = h.holdReservationSaveForTest(true)
+  const failing = h.startPrReviewForTest('https://github.com/owner/repo/pull/42', profile.id)
+  void failing.catch(() => {})
+  await waitFor(() => h.reviewReservationIdsForTest().length === 1, 'the second reservation is recorded')
+  fail()
+  await assert.rejects(failing, /The disk is full/)
+  assert.deepEqual(h.reviewReservationIdsForTest(), [])
+  assert.deepEqual(h.reviewLaunchIdsForTest(), before)
+}))
+
 test('sandboxed PR review tabs enforce full isolation, provenance checks, close cleanup, and legacy startup filtering', async () => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
   if (!gitExe) return
@@ -5942,9 +9764,9 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
     h.seedHeldInputForTest(revTab.id, [])
 
     await assert.rejects(() => h.request('desktop:restart-tab', revTab.id), /cannot be restarted/)
-    await assert.rejects(() => h.request('desktop:fork-side-chat', revTab.id, reviewSessionId, 'Fork'), /Select a local main Copilot session/)
+    await assert.rejects(() => h.request('desktop:fork-side-chat', revTab.id, reviewSessionId, 'Fork'), /Select a local main Copilot, Claude Code or Codex session/)
     const tempRevId = await h.addBackgroundReviewer(profile.id, hostTabId)
-    await assert.rejects(() => h.request('desktop:fork-side-chat', tempRevId, reviewSessionId, 'Fork'), /Select a local main Copilot session/)
+    await assert.rejects(() => h.request('desktop:fork-side-chat', tempRevId, reviewSessionId, 'Fork'), /Select a local main Copilot, Claude Code or Codex session/)
     await assert.rejects(async () => h.request('desktop:pop-out-tab', revTab.id), /cannot be opened in a separate window/)
     await assert.rejects(async () => h.request('desktop:browser-show-main', revTab.id), /do not have a tools panel or browser/)
     await assert.rejects(async () => h.request('desktop:desktop-control-set', revTab.id, true), /sandboxed|Allow desktop control/i)
@@ -6457,7 +10279,7 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(participantView.desktopTabId, liveRun.tabId, 'tabOfSeat falls back to meetingReviewers.seatByGuest(partyId)?.seat.tabId')
   assert.equal(existsSync(liveRun.checkoutPath!), true)
 
-  // Fire manual tab close AND ReviewerBar Stop concurrently:
+  // Fire manual tab close AND the strip's Stop reviewers concurrently:
   await Promise.all([
     h.request('desktop:close-tab', liveRun.tabId!),
     h.request('desktop:temp-reviewer-action', liveRun.groupId, 'stop'),
@@ -6509,6 +10331,270 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(h.reservationList().length, 0, 'all reviewer reservations released cleanly')
 }))
 
+test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace, without expanding meeting access', async () => fixture(async (h, directory) => {
+  const workspace = join(directory, 'project')
+  const repo = join(workspace, 'team', 'repo')
+  const linked = join(workspace, 'task')
+  const outside = join(directory, 'project-other')
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+  for (const root of [repo, outside]) {
+    await mkdir(root, { recursive: true })
+    git(root, 'init', '-q')
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+  }
+  git(repo, 'worktree', 'add', '-q', '--detach', linked)
+  const foreign = join(workspace, 'foreign')
+  git(outside, 'worktree', 'add', '-q', '--detach', foreign)
+  const subdir = join(repo, 'src')
+  await mkdir(subdir)
+  const escape = join(workspace, 'escape')
+  await symlink(outside, escape, process.platform === 'win32' ? 'junction' : 'dir')
+  const fake = join(workspace, 'copied')
+  await mkdir(fake)
+  await writeFile(join(fake, '.git'), await readFile(join(linked, '.git')))
+  const redirected = join(workspace, 'redirected')
+  await mkdir(join(redirected, '.git'), { recursive: true })
+  await writeFile(join(redirected, '.git', 'commondir'), join(outside, '.git'))
+  const separate = join(workspace, 'separate')
+  await mkdir(separate)
+  await writeFile(join(separate, '.git'), `gitdir: ${join(outside, '.git')}\n`)
+
+  const { profile, capabilities } = configure(h, workspace)
+  profile.tabs = [{ title: 'Parent', cli: 'antigravity', lastSessionId: null }]
+  h.mockOtherCliSideChat()
+  h.createTestWindow()
+  await h.restoreSaved()
+  const tab = (await h.request('desktop:get-state')).tabs.find(t => t.title === 'Parent')!
+  const tag = '5'.repeat(32)
+  h.guestMeetingForTest().tagTab(tab.id, tag)
+  const helpers = h.concurrentReviewerHelpersForTest()
+  for (const caller of [tag, null]) {
+    for (const folder of [repo, linked]) {
+      const selected = await helpers.resolveMcp(caller, folder, 'pr')
+      assert.equal(selected.profileId, profile.id)
+      assert.equal(selected.checkoutFolder, await realPathNative(folder))
+      assert.equal(selected.hostTabId, caller ? tab.id : null)
+      assert.equal((await helpers.resolveMcp(caller, folder)).ok, false, 'meetings still require their workspace')
+    }
+    for (const folder of [undefined, workspace, 'team/repo', subdir, outside, escape, foreign, fake, redirected, separate]) {
+      assert.equal((await helpers.resolveMcp(caller, folder, 'pr')).ok, false, String(folder))
+    }
+  }
+
+  // A tagged tab stays in the parent. Round 2 must resolve HEAD in the linked checkout before checking the missing base.
+  const group = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: linked, commit: git(linked, 'rev-parse', 'HEAD') })
+  const round = await helpers.roundFromParent(group.groupId, tag, workspace)
+  assert.match(round.message, /Could not resolve base revision "missing-base"/)
+  await h.request('desktop:temp-reviewer-action', group.groupId, 'stop')
+
+  const team = createWorkspaceProfile(dirname(repo))
+  const direct = createWorkspaceProfile(repo)
+  const profiles = [profile, team]
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles, activeProfileId: profile.id }, capabilities)
+  assert.equal((await helpers.resolveMcp(null, repo, 'pr')).ok, false, 'ambiguous containing workspaces')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [...profiles, direct], activeProfileId: profile.id }, capabilities)
+  for (const folder of [repo, linked]) {
+    assert.equal((await helpers.resolveMcp(null, folder, 'pr')).profileId, direct.id, 'direct registration takes precedence')
+  }
+  const fixtureRepo = join(repo, 'fixture')
+  git(repo, 'init', '-q', fixtureRepo)
+  assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [direct], activeProfileId: direct.id }, capabilities)
+  assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false, 'Git workspace does not opt in to nested checkouts')
+}))
+
+test('fresh workspace skips eligible PR prompts and explains mandatory consent separately from elevated permissions', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'repo')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  git('commit', '--allow-empty', '-qm', 'base')
+  const base = git('rev-parse', 'HEAD')
+  git('update-ref', 'refs/remotes/origin/main', base)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const helpers = h.concurrentReviewerHelpersForTest()
+  let account: number | null = 77
+  let author: number | null = 77
+  let head = base
+  const feedback: string[] = []
+  h.setGithubApi(async path => {
+    if (path === 'user' && account !== null) return { id: account }
+    if (path === 'repos/owner/repo/pulls/42') {
+      const repo = { full_name: 'owner/repo' }
+      return { state: 'open', user: { id: author }, head: { sha: head, ref: 'feature', repo }, base: { sha: base, ref: 'main', repo } }
+    }
+    if (path !== 'user') feedback.push(path)
+    throw new Error('Unavailable')
+  })
+  const start = async (url = 'https://github.com/owner/repo/pull/42') => {
+    const asked = h.answerMessageBoxes(0)
+    const result = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, url, head, base)
+    assert.ok(result.ok, result.message)
+    const { group } = JSON.parse(result.message)
+    await waitFor(() => helpers.consentGranted(group.id) || asked.length > 0, Boolean, 'consent decision')
+    assert.equal(helpers.consentGranted(group.id), asked.length === 0)
+    await h.request('desktop:temp-reviewer-action', group.id, 'stop')
+    return asked
+  }
+  assert.equal((await h.requestSettings('desktop-settings:get') as { reviewerStartPrompt: boolean }).reviewerStartPrompt, false)
+  assert.deepEqual(await start(), [], 'the author can be verified even when feedback is unavailable')
+  assert.deepEqual(feedback, [])
+  await h.requestSettings('desktop-settings:update-preferences', { reviewerStartPrompt: true })
+  const checked = await start()
+  assert.equal(checked[0]?.title, 'Temporary PR reviewers')
+  assert.doesNotMatch(checked[0]!.detail, /is off/)
+  await h.requestSettings('desktop-settings:update-preferences', { reviewerStartPrompt: false })
+  account = null
+  assert.match((await start())[0]!.detail, /could not verify who opened/)
+  account = 77
+  author = null
+  assert.match((await start())[0]!.detail, /could not verify who opened/)
+  author = 78
+  assert.match((await start())[0]!.detail, /different GitHub account/)
+  author = 77
+  assert.match((await start('https://github.com/other/repo/pull/42'))[0]!.detail, /differs from/)
+  await writeFile(join(repo, '.mcp.json'), '{}')
+  git('add', '.mcp.json')
+  git('commit', '-qm', 'add config')
+  head = git('rev-parse', 'HEAD')
+  git('update-ref', 'refs/remotes/origin/feature', head)
+  assert.match((await start())[0]!.detail, /repo-local CLI.*[.]mcp[.]json/)
+  // No common ancestor means the changed paths cannot be scanned, even with an empty tree.
+  head = git('commit-tree', git('rev-parse', base + '^{tree}'), '-m', 'unrelated')
+  git('update-ref', 'refs/remotes/origin/feature', head)
+  assert.match((await start())[0]!.detail, /Could not read which files/)
+  head = base
+  git('remote', 'set-url', 'origin', directory)
+  const mandatory = (await start('https://custom.forge.local/reviews/alpha'))[0]!
+  assert.match(mandatory.detail, /Ask before starting hidden reviewers.*is off/)
+  assert.match(mandatory.detail, /only verify pull request ownership on GitHub/)
+  assert.match(mandatory.detail, /elevates Copilot reviewers/)
+}))
+
+test('concurrent hidden reviewer runs in one workspace work across meetings and PRs with slot, untagged-tab, and consent guards', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'repo')
+  const linkedWorktree = join(directory, 'linked-wt')
+  const upstream = join(directory, 'upstream.git')
+  await mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', '--bare', upstream], { stdio: 'ignore' })
+  execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' })
+  await writeFile(join(repo, 'README.md'), 'hello\n')
+  execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', upstream], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['push', '-u', 'origin', 'HEAD:main'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['fetch', 'origin'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['worktree', 'add', '-q', '--detach', linkedWorktree, 'HEAD'], { cwd: repo, stdio: 'ignore' })
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+
+  const { profile, capabilities } = configure(h, directory)
+  profile.path = repo
+  profile.tabs = [{ title: 'Agy Main', cli: 'antigravity', lastSessionId: null }]
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockOtherCliSideChat()
+  h.createTestWindow()
+  await h.restoreSaved()
+
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const agyTab = (await h.request('desktop:get-state')).tabs.find((t) => t.title === 'Agy Main')!
+
+  // 1. Untagged Antigravity attribution matches idle tab in same checkout, NOT a different worktree or busy tab.
+  const matchedMain = await helpers.resolveMcp(null, repo)
+  assert.equal(matchedMain.ok, true)
+  assert.equal(matchedMain.hostTabId, agyTab.id, 'idle Antigravity tab in main checkout matches main folder')
+  const mismatchedWt = await helpers.resolveMcp(null, linkedWorktree)
+  assert.equal(mismatchedWt.ok, true)
+  assert.equal(mismatchedWt.hostTabId, null, 'linked worktree call must not bind to Antigravity tab in main checkout')
+
+  // 2. Concurrent meeting+meeting AND meeting+PR runs in the SAME workspace profile succeed.
+  const m1 = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head })
+  const m2 = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head })
+  const pr1 = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head })
+  assert.equal(helpers.slotsInUse(), 3)
+
+  // Binding m1 to agyTab makes agyTab busy, so another untagged call in main checkout gets hostTabId === null.
+  helpers.setMeetingGroupHostTab(m1.groupId, agyTab.id)
+  const busyMain = await helpers.resolveMcp(null, repo)
+  assert.equal(busyMain.ok, true)
+  assert.equal(busyMain.hostTabId, null, 'busy Antigravity tab must not absorb another untagged run')
+
+  // 3. Temp-PR retry reserves its slot synchronously across delayed tab teardown (no slot drop mid-retry).
+  let releaseStop!: () => void
+  let stopEntered = false
+  const holdStop = new Promise<void>((r) => { releaseStop = r })
+  h.blockSessionStop(pr1.tabId, holdStop, () => { stopEntered = true })
+  const retryPromise = h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId)
+  void retryPromise.catch(() => {})
+  await waitFor(async () => stopEntered, Boolean, 'temp Retry entered session.stop')
+  assert.ok(helpers.slotsInUse() >= 3, 'retry keeps its slot reserved while awaiting tab teardown')
+  releaseStop()
+  await Promise.allSettled([retryPromise])
+
+  // 4. Stale consent dialog guard: queued askTempReviewerConsent skips modal when stillWanted() becomes false.
+  let wanted = true
+  const consentRun = helpers.queueBlockedConsentAndAsk(() => wanted)
+  wanted = false
+  const consentResult = await consentRun
+  assert.equal(consentResult.approved, false)
+  assert.equal(consentResult.dialogsShown, 0, 'cancelled queued consent must not pop a stale dialog')
+
+  // 5. advanceGroupTempReviewers checks global slot capacity before relaunching tabless failed seats.
+  helpers.makeTempSeatTablessFailed(pr1.groupId, pr1.seatId)
+  const fillerGroups = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 8)
+  const blockedAdvance = await helpers.advanceTempRound(pr1.groupId, head, head)
+  assert.equal(blockedAdvance.ok, false)
+  assert.match(blockedAdvance.message, /hidden reviewer slots are already in use/)
+
+  // Clean up all groups.
+  for (const fillerId of fillerGroups) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
+  await h.request('desktop:temp-reviewer-action', pr1.groupId, 'stop')
+
+  // 6. Retrying a seat on an ended temp-PR group is a clean no-op: does not mutate seat verdict/error or check slots.
+  const endedFillers = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 8)
+  const endedBefore = (await h.request('desktop:get-state')).tempReviewerGroups?.find((g) => g.id === pr1.groupId)
+  assert.equal(endedBefore?.stage, 'ended')
+  const seatBefore = endedBefore?.seats.find((s) => s.id === pr1.seatId)
+  assert.equal(seatBefore?.verdict, 'failed')
+  assert.equal(seatBefore?.error, 'failed before launch')
+  const afterEndedRetry = await h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId)
+  const seatAfter = afterEndedRetry.tempReviewerGroups?.find((g) => g.id === pr1.groupId)?.seats.find((s) => s.id === pr1.seatId)
+  assert.equal(seatAfter?.verdict, 'failed', 'retry on ended group must not overwrite seat verdict to starting')
+  assert.equal(seatAfter?.error, 'failed before launch', 'retry on ended group must preserve original seat error')
+  for (const fillerId of endedFillers) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
+
+  // 7. Same-host idempotency for URL-only PRs (prNumber === null) matches by normalized URL, not null === null.
+  await h.request('desktop:temp-reviewer-action', m2.groupId, 'stop')
+  await h.request('desktop:temp-reviewer-action', m1.groupId, 'stop')
+  await h.request('desktop:meeting-action', m2.meetingId, 'stop')
+  await h.request('desktop:meeting-action', m1.meetingId, 'stop')
+  const releaseConsent = helpers.holdConsentDialog()
+  try {
+    const urlPrA = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha', head, head)
+    assert.equal(urlPrA.ok, true, urlPrA.message)
+    const urlPrAGroupId = (JSON.parse(urlPrA.message) as { group: { id: string } }).group.id
+    const urlPrASame = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha/', head, head)
+    assert.equal(urlPrASame.ok, true, 'same normalized URL-only PR on same host returns idempotent status')
+    assert.equal(
+      (JSON.parse(urlPrASame.message) as { group: { id: string } }).group.id,
+      urlPrAGroupId,
+      'same normalized URL-only PR on same host returns the existing active group',
+    )
+    const urlPrBDiff = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/beta', head, head)
+    assert.equal(urlPrBDiff.ok, false, 'different URL-only PR on same busy host must not match null === null')
+    assert.match(urlPrBDiff.message, /already running temporary reviewers/)
+    await h.request('desktop:temp-reviewer-action', urlPrAGroupId, 'stop')
+  } finally {
+    releaseConsent()
+  }
+}))
+
 test('restarting another CLI tab preserves a resize that arrives while quota setup is pending', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), showCliUsage: true, profiles: [profile], activeProfileId: profile.id }, capabilities)
@@ -6541,4 +10627,778 @@ test('restarting another CLI tab preserves a resize that arrives while quota set
   } finally {
     releaseQuotaSetup()
   }
+}))
+
+const CODEX_FORK = '33333333-3333-4333-8333-333333333333'
+const CLAUDE_RESTRICTIONS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config']
+
+function assertSideChatEnvironment(env: NodeJS.ProcessEnv | undefined): void {
+  assert.ok(!env?.COPILOT_DESKTOP_PR_TOOLS, 'a side chat gets no PR workflow helpers')
+  assert.ok(!env?.COPILOT_DESKTOP_PR_STATE)
+}
+
+test('a Claude Code tab forks a side chat that keeps its restrictions, its fork and its folder on every restart', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders } = h.mockOtherCliSideChat()
+  profile.otherCli = { claude: { approval: 'allow-all', model: 'opus' } }
+  const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+  const mainId = created.activeTabId!
+  const main = created.tabs.find((tab) => tab.id === mainId)!
+  const source = main.lastSessionId!
+  assert.equal(main.canFork, true)
+  assert.ok(h.spawns[0]!.args.includes('--dangerously-skip-permissions'))
+
+  // An unstored id that is not the tab's own may be mistyped: it is refused, never opened empty.
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, CODEX_FORK, 'Side'), /has not stored session .* yet/)
+  folders.set(`claude:${source}`, join(directory, 'elsewhere'))
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Side'), /ran in .*elsewhere, not in/)
+  folders.set(`claude:${source}`, directory)
+  // The tab's own id in another case is looked up, and forked, as the desktop spelled it.
+  const opened = await h.request('desktop:fork-side-chat', mainId, source.toUpperCase(), 'Side')
+  const side = opened.tabs.find((tab) => tab.sideChat)!
+  const child = side.lastSessionId!
+  assert.notEqual(child, source)
+  assert.equal(side.cli, 'claude')
+  assert.equal(side.sideParentTabId, mainId)
+  assert.equal(side.sideForkSourceId, source)
+  assert.equal(side.canFork, false)
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only; no MCP servers/)
+  assert.deepEqual(side.otherCliConfig, { model: 'opus' }, 'only the model reaches the side chat, never the approval mode')
+  assert.equal(opened.tabs.find((tab) => tab.id === mainId)!.canFork, true)
+  const forkArgs = ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', source, '--fork-session', '--session-id', child]
+  assert.deepEqual(h.spawns.at(-1)!.args, forkArgs)
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Again'), /already has a side chat/)
+
+  // Never used: it forks again into the same id. Once stored, it resumes it.
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, forkArgs)
+  folders.set(`claude:${child}`, directory)
+  profile.otherCli = { claude: { approval: 'allow-all' } }
+  const restarted = await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', child])
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+  const after = restarted.tabs.find((tab) => tab.id === side.id)!
+  assert.equal(after.canFork, false)
+  assert.match(after.permissionWarning ?? '', /Read, Grep and Glob only/)
+  assert.equal(restarted.tabs.find((tab) => tab.id === mainId)!.canFork, true)
+
+  await h.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  const savedSide = saved.profiles[0]!.tabs.find((tab) => tab.sideChat)!
+  assert.equal(savedSide.cli, 'claude')
+  assert.equal(savedSide.sideForkSourceId, source)
+  assert.equal(savedSide.sideParentSessionId, source)
+  assert.deepEqual(savedSide.otherCliConfig, { model: 'opus' })
+
+  // A session filed under another folder is never resumed or forked into.
+  const spawned = h.spawns.length
+  folders.set(`claude:${child}`, join(directory, 'elsewhere'))
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /ran in .*elsewhere/)
+  assert.equal(h.spawns.length, spawned)
+  folders.set(`claude:${child}`, null)
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /Could not read which folder/)
+  assert.equal(h.spawns.length, spawned)
+
+  // Never used, and its source is gone: it is refused, never started empty.
+  folders.delete(`claude:${child}`)
+  folders.delete(`claude:${source}`)
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /never used and its source session is no longer stored/)
+  assert.equal(h.spawns.length, spawned)
+}))
+
+test('a Claude Code tab with no prompt yet forks an empty side chat that stays empty until used', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders } = h.mockOtherCliSideChat()
+  profile.otherCli = { claude: { approval: 'allow-all', model: 'opus' } }
+  const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+  const mainId = created.activeTabId!
+  const source = created.tabs.find((tab) => tab.id === mainId)!.lastSessionId!
+
+  const opened = await h.request('desktop:fork-side-chat', mainId, source, 'Side')
+  const side = opened.tabs.find((tab) => tab.sideChat)!
+  const child = side.lastSessionId!
+  assert.notEqual(child, source)
+  assert.equal(side.sideParentTabId, mainId)
+  assert.equal(side.sideForkSourceId, undefined, 'an empty side chat never forks the parent later')
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only; no MCP servers/)
+  const emptyArgs = ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--session-id', child]
+  assert.deepEqual(h.spawns.at(-1)!.args, emptyArgs)
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+
+  // Never used: it starts empty again under the same id, even once the parent has stored its session.
+  folders.set(`claude:${source}`, directory)
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, emptyArgs)
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+  // Once used, it resumes its own session, and only one stored in its folder.
+  folders.set(`claude:${child}`, directory)
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', child])
+  const spawned = h.spawns.length
+  folders.set(`claude:${child}`, join(directory, 'elsewhere'))
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /ran in .*elsewhere/)
+  assert.equal(h.spawns.length, spawned)
+
+  await h.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  const savedSide = saved.profiles[0]!.tabs.find((tab) => tab.sideChat)!
+  assert.equal(savedSide.sideParentSessionId, source)
+  assert.equal('sideForkSourceId' in savedSide, false)
+}))
+
+test('a restored Claude Code side chat that was opened empty starts empty again beside its parent', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockOtherCliSideChat()
+  profile.tabs = [
+    { title: 'Claude', lastSessionId: SOURCE, cli: 'claude' },
+    { title: 'Side', lastSessionId: FORK, cli: 'claude', sideChat: true, sideParentSessionId: SOURCE, otherCliConfig: { model: 'opus' } },
+  ]
+  await h.restore()
+  const state = await h.request('desktop:get-state')
+  const main = state.tabs.find((tab) => tab.lastSessionId === SOURCE)!
+  const side = state.tabs.find((tab) => tab.sideChat)!
+  assert.equal(side.sideParentTabId, main.id)
+  assert.equal(side.lastSessionId, FORK)
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only/)
+  const sideSpawn = h.spawns.find((spawn) => spawn.args.includes(FORK))!
+  assert.deepEqual(sideSpawn.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--session-id', FORK])
+  assertSideChatEnvironment(sideSpawn.env)
+}))
+
+for (const inlineHelp of ['supported', 'missing', 'unavailable'] as const) {
+  test(`a fresh or resumed Codex tab launches with ${inlineHelp} inline-mode help`, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat(inlineHelp)
+    profile.tabs = [{ title: 'Saved Codex', lastSessionId: SOURCE, cli: 'codex' }]
+    await h.restore()
+    const inlineArgs = inlineHelp === 'supported' ? ['--no-alt-screen'] : []
+    assert.deepEqual(h.spawns.at(-1)!.args, [...inlineArgs, 'resume', SOURCE])
+    await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })
+    assert.deepEqual(h.spawns.at(-1)!.args, inlineArgs)
+  }))
+}
+
+test('a Codex side chat forks without the TUI flag and always resumes the fork inline', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders, codex } = h.mockOtherCliSideChat()
+  profile.tabs = [{ title: 'Codex', lastSessionId: SOURCE, cli: 'codex', otherCliConfig: { approval: 'allow-all', model: 'gpt-x' } }]
+  await h.restore()
+  const main = (await h.request('desktop:get-state')).tabs[0]!
+  assert.equal(main.canFork, true)
+  assert.ok(h.spawns[0]!.args.includes('--dangerously-bypass-approvals-and-sandbox'))
+  folders.set(`codex:${SOURCE}`, directory)
+
+  codex.fork = async () => { throw new Error('Codex could not fork the session: thread not found') }
+  await assert.rejects(h.request('desktop:fork-side-chat', main.id, SOURCE, 'Side'), /thread not found/)
+  assert.equal((await h.request('desktop:get-state')).tabs.some((tab) => tab.sideChat), false)
+  assert.equal(h.spawns.length, 1)
+
+  codex.fork = async () => CODEX_FORK
+  codex.calls.length = 0
+  const opened = await h.request('desktop:fork-side-chat', main.id, SOURCE, 'Side')
+  const side = opened.tabs.find((tab) => tab.sideChat)!
+  assert.equal(side.lastSessionId, CODEX_FORK)
+  assert.equal(side.cli, 'codex')
+  assert.equal(side.sideForkSourceId, undefined)
+  assert.match(side.permissionWarning ?? '', /Read-only sandbox; approval requests refused/)
+  const [probe, forked] = codex.calls
+  assert.deepEqual(codex.calls.map((call) => call.kind), ['probe', 'fork'])
+  assert.deepEqual(probe!.configArgs, ['--model', 'gpt-x'], 'the parent\'s approval mode never reaches the side chat')
+  assert.equal(probe!.cwd, directory)
+  assert.equal(forked!.source, SOURCE)
+  assert.equal(forked!.cwd, directory)
+  assert.ok(!probe!.prTools)
+  assert.ok(!forked!.prTools)
+  assert.ok(!forked!.rootArgs!.includes('--no-alt-screen'))
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, '--no-alt-screen', 'resume', CODEX_FORK])
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+
+  codex.calls.length = 0
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(codex.calls.map((call) => call.kind), ['probe'], 'a restart checks the MCP servers again and never forks again')
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, '--no-alt-screen', 'resume', CODEX_FORK])
+}))
+
+test('a restored Claude Code side chat keeps its restrictions and pairing, and Antigravity cannot fork one', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders } = h.mockOtherCliSideChat()
+  profile.tabs = [
+    { title: 'Agy', lastSessionId: CODEX_FORK, cli: 'antigravity' },
+    { title: 'Claude', lastSessionId: SOURCE, cli: 'claude', otherCliConfig: { approval: 'allow-all' } },
+    { title: 'Side', lastSessionId: FORK, cli: 'claude', sideChat: true, sideParentSessionId: SOURCE, sideForkSourceId: SOURCE, otherCliConfig: { model: 'opus' } },
+  ]
+  folders.set(`claude:${SOURCE}`, directory)
+  await h.restore()
+  const state = await h.request('desktop:get-state')
+  const main = state.tabs.find((tab) => tab.lastSessionId === SOURCE)!
+  const side = state.tabs.find((tab) => tab.sideChat)!
+  const agy = state.tabs.find((tab) => tab.cli === 'antigravity')!
+  assert.equal(side.sideParentTabId, main.id)
+  assert.equal(side.canFork, false)
+  assert.equal(main.canFork, true)
+  assert.equal(agy.canFork, false)
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only/)
+  // On screen with its parent, it starts at once; never used, it forks again from its source.
+  const sideSpawn = h.spawns.find((spawn) => spawn.args.includes(FORK))!
+  assert.deepEqual(sideSpawn.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', SOURCE, '--fork-session', '--session-id', FORK])
+  assertSideChatEnvironment(sideSpawn.env)
+  await assert.rejects(h.request('desktop:fork-side-chat', agy.id, CODEX_FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+  await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+}))
+
+// Keep going and scheduled prompts (docs/keep-going.md, docs/scheduled-prompts.md).
+async function desktopSendSession(h:Harness,directory:string){
+  const {profile}=configure(h,directory);profile.tabs=[{title:'Worker',lastSessionId:SOURCE}]
+  const line=(type:string,data:object)=>JSON.stringify({type,data})+'\n'
+  const log=join(directory,'session-state',SOURCE,'events.jsonl');await mkdir(dirname(log),{recursive:true})
+  await writeFile(log,line('session.start',{sessionId:SOURCE,startTime:new Date().toISOString(),context:{cwd:directory}}))
+  await h.restoreSaved();const tab=(await h.request('desktop:get-state')).activeTabId!,spawn=h.spawns[0]!
+  h.configureBinding(tab,7700,[7700]);await writeFile(join(dirname(log),'inuse.7700.lock'),'');await h.refreshRecords(tab)
+  h.enableTasks(tab)
+  /** One recorded turn: the prompt as the CLI saw it, an optional tool, and the final answer. */
+  const turn=async(id:string,prompt:string,answer:string,tool=false)=>{
+    await appendFile(log,line('user.message',{content:prompt,interactionId:id})+line('assistant.turn_start',{turnId:id})
+      +(tool?line('tool.execution_start',{toolCallId:`${id}-tool`,toolName:'bash'}):'')
+      +line('assistant.message',{interactionId:id,phase:'final_answer',content:answer,toolRequests:[]})+line('assistant.turn_end',{turnId:id}))
+    await h.refreshRecords(tab)
+  }
+  const ready=async()=>{spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n');await pause(1600)}
+  /** The pasted desktop text whose first line names `kind`, as it went to the terminal. */
+  const typed=(kind:string):string[]=>spawn.written.filter(chunk=>chunk.startsWith(`\x1b[200~[Copilot CLI Desktop · ${kind} · `)).map(chunk=>chunk.slice(6,-6))
+  return {tab,spawn,turn,ready,typed,log,line}
+}
+const promptLine=(text:string)=>text.split('\n')[0]
+
+test('keep-going controls and handlers use the same session eligibility while scheduling remains available during a pause', async () => fixture(async (h, directory) => {
+  const { tab } = await desktopSendSession(h, directory)
+  const availability = async () => (await h.request('desktop:get-state')).desktopSendAvailability![tab]!
+  const schedule = { text: 'Check the build', kind: 'once', at: Date.now() + 60_000 }
+  assert.deepEqual(await availability(), { start: null, allowMore: null, schedule: null })
+
+  h.enableTasks(tab, false)
+  const blocked = await availability()
+  assert.match(blocked.start!, /CLI version is unknown.*1\.0\.105/)
+  assert.equal(blocked.schedule, blocked.start)
+  await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true), { message: blocked.start! })
+  await assert.rejects(async () => h.request('desktop:schedule-create', tab, schedule), { message: blocked.schedule! })
+
+  h.enableTasks(tab)
+  await h.request('desktop:automation-pause', true)
+  assert.deepEqual(await availability(), { start: 'Automatic work is paused.', allowMore: null, schedule: null })
+  await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true), { message: 'Automatic work is paused.' })
+  await h.request('desktop:schedule-create', tab, schedule)
+  assert.equal((await h.request('desktop:get-state')).schedules?.length, 1)
+}))
+
+test('keep going nudges a bound idle session with a nonce, continues after tool work, and stops on the done marker',async()=>fixture(async(h,directory)=>{
+  const {tab,spawn,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20,budget:10})
+  let loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.state,'waiting');assert.ok(loop.dueAt!>Date.now()+15_000,'the first nudge waits its delay')
+  h.desktopSendTick();assert.equal(typed('keep going').length,0,'nothing is typed before the delay')
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the first nudge is pasted')
+  await waitFor(()=>spawn.written,written=>written.at(-1)==='\r','and submitted')
+  const first=typed('keep going')[0]!
+  assert.match(first,/^\[Copilot CLI Desktop · keep going · [0-9a-f]{12}\]\n/);assert.match(first,/KEEP-GOING: DONE/)
+  let rows=(await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:'))
+  assert.deepEqual(rows.map(d=>d.state),['submitted'])
+  await turn('n1',first,'Item two is done.',true);await ready()
+  loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.state,'waiting');assert.equal(loop.used,1)
+  rows=(await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:'))
+  assert.deepEqual(rows.map(d=>d.state),['answered'])
+  // The app ticks every second; a nudge that finds the prompt still settling backs off and is tried again.
+  await waitFor(()=>{h.keepGoingDue(tab);h.desktopSendTick();return typed('keep going')},texts=>texts.length===2,'the second nudge is pasted')
+  await pause(400)
+  const second=typed('keep going')[1]!
+  assert.notEqual(promptLine(second),promptLine(first),'each nudge has its own nonce')
+  await turn('n2',second,'Everything on the list is finished.\nKEEP-GOING: DONE',true);await ready()
+  loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.state,'stopped');assert.equal(loop.stopReason,'marker');assert.equal(loop.needsAttention,true,'the person learns the list is finished')
+  h.keepGoingDue(tab);h.desktopSendTick();await pause(400)
+  assert.equal(typed('keep going').length,2,'a stopped loop never nudges again')
+  assert.equal((await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).length,0,'its answered scope is retired')
+}))
+
+test('keep going stops for the person: typing turns it off, and a person prompt during a nudge takes it over',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  await h.request('desktop:write-tab',tab,'x')
+  let loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.stopReason,'person-typed');assert.equal(loop.needsAttention,false)
+  h.keepGoingDue(tab);h.desktopSendTick();await pause(400);assert.equal(typed('keep going').length,0)
+  await h.request('desktop:write-tab',tab,'\x03');await pause(2100)
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted')
+  await pause(400)
+  // The person's own prompt is what the session records and answers: the nudge is theirs to have replaced.
+  await turn('p1','Actually, stop and summarise','Summary.')
+  loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.stopReason,'person-typed')
+  const rows=(await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:'))
+  assert.equal(rows.length,0,'the replaced nudge is discarded and its scope retired, not left uncertain')
+}))
+
+test('a keep-going nudge the session never records becomes uncertain and stops the loop for the person',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted');await pause(400)
+  h.expireDesktopSend(tab)
+  const state=await h.request('desktop:get-state')
+  const loop=state.keepGoing![0]!
+  assert.equal(loop.stopReason,'lost');assert.equal(loop.needsAttention,true)
+  assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).map(d=>d.state),['uncertain'])
+  await assert.rejects(async()=>h.request('desktop:delivery-action',state.workflowDeliveries!.find(d=>d.scope.startsWith('keep-going:'))!.id,'retry'),/Discard/)
+}))
+
+test('a scheduled prompt is sent once at its time into the idle session and ends as sent',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Check the build token=fixture-secret',kind:'once',at:Date.now()})
+  let schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'active');assert.doesNotMatch(JSON.stringify(schedule),/fixture-secret/)
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const sent=typed('scheduled')[0]!
+  assert.match(sent,/^\[Copilot CLI Desktop · scheduled · [0-9a-f]{12}\]\n/);assert.match(sent,/Check the build/)
+  await turn('s1',sent,'The build is green.',true);await ready()
+  schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'sent');assert.equal(schedule.sent,1)
+  h.desktopSendTick();await pause(400);assert.equal(typed('scheduled').length,1,'a one-shot is sent once')
+}))
+
+test('a scheduled prompt for a closed session waits for the person in Needs you, who can discard it',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  await h.request('desktop:close-tab',tab)
+  h.desktopSendTick();h.desktopSendTick();await pause(200)
+  const state=await h.request('desktop:get-state')
+  assert.equal(state.schedules![0]!.pending?.hold,'target')
+  const {workflowAttention}=await import('./workflow-attention.js')
+  const items=workflowAttention(state.tabs,state.meetings??[],state.workflowTasks??[],[],state.workflowDeliveries??[],[],Date.now(),{keepGoing:state.keepGoing??[],schedules:state.schedules??[]})
+  const item=items.find(candidate=>candidate.reasons.includes('Scheduled prompt not sent'))
+  assert.ok(item,'the held prompt is listed');assert.deepEqual(item.held!.map(held=>held.preview),['Nightly check'])
+  await h.request('desktop:schedule-occurrence',state.schedules![0]!.pending!.id,'discard')
+  const after=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(after.pending,null);assert.equal(after.state,'ended');assert.equal(typed('scheduled').length,0)
+}))
+
+test('a repeating prompt ends on the done marker, saved before the journal acknowledges the answer',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Pull and rerun the failing tests',kind:'every',at:Date.now(),everyMinutes:30,end:{kind:'marker'}})
+  const answers=h.watchJournalAnswers()
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const sent=typed('scheduled')[0]!
+  assert.match(sent,/KEEP-GOING: DONE/,'a marker-ended schedule asks for the marker')
+  await turn('s1',sent,'All tests pass.\nKEEP-GOING: DONE',true);await ready()
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'done')
+  assert.deepEqual(answers,[['done']],'a crash after the journal write could not lose the marker')
+}))
+
+test('restarting the session ends keep going, and an unanswered nudge of the old process becomes uncertain',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted');await pause(400)
+  await h.request('desktop:restart-tab',tab)
+  const state=await h.request('desktop:get-state')
+  assert.equal(state.keepGoing![0]!.stopReason,'closed')
+  assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).map(d=>d.state),['uncertain'])
+  h.keepGoingDue(tab);h.desktopSendTick();await pause(400)
+  assert.equal(typed('keep going').length,1,'nothing is sent to the new process')
+}))
+
+test('a scheduled prompt the person typed over before Enter is discarded when the process restarts before its paste settles',async()=>fixture(async(h,directory)=>{
+  const {tab,spawn,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.deferTaskEnter()
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted')
+  await h.request('desktop:write-tab',tab,'x')
+  await h.request('desktop:restart-tab',tab)
+  h.flushTaskEnter();await pause(200)
+  assert.ok(!spawn.written.includes('\r'),'Enter never went out')
+  const state=await h.request('desktop:get-state')
+  assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('schedule:')).map(d=>d.state),[],'no submitted row is left to block the conversation')
+  assert.equal(state.schedules![0]!.state,'ended');assert.equal(state.schedules![0]!.endReason,'skipped')
+}))
+
+test('a scheduled prompt the session recorded counts even when its process ends before the answer',async()=>fixture(async(h,directory)=>{
+  const {tab,ready,typed}=await desktopSendSession(h,directory)
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:'Start',interactionId:'w1'}})+'\n'+JSON.stringify({type:'assistant.turn_start',data:{turnId:'w1'}})+'\n'+JSON.stringify({type:'assistant.message',data:{interactionId:'w1',phase:'final_answer',content:'Started.',toolRequests:[]}})+'\n'+JSON.stringify({type:'assistant.turn_end',data:{turnId:'w1'}})+'\n')
+  await h.refreshRecords(tab);await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:{kind:'count',count:1}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  // The CLI records the prompt, then the process restarts before any answer.
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:typed('scheduled')[0]!,interactionId:'s1'}})+'\n'+JSON.stringify({type:'assistant.turn_start',data:{turnId:'s1'}})+'\n')
+  await h.refreshRecords(tab)
+  assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent,1,'counted when the session recorded it')
+  await h.request('desktop:restart-tab',tab)
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'uncertain')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))
+
+test('discarding a scheduled handoff counts a prompt the CLI recorded while Desktop was not reading its log',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:{kind:'count',count:1}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  // The CLI records the prompt, but the tab restarts before Desktop reads that record.
+  await h.request('desktop:restart-tab',tab)
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:typed('scheduled')[0]!,interactionId:'s1'}})+'\n')
+  assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent,0,'Desktop missed the live record')
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'uncertain')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))
+
+test('Send now refuses a confirmation for a session other than the one it would send to, even the scheduled one',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    const original=(db.prepare('SELECT snapshot FROM schedules').get() as {snapshot:string}).snapshot
+    // The session no longer matches the schedule: the prompt is held for the person.
+    db.prepare('UPDATE schedules SET snapshot=?').run('0'.repeat(64))
+    h.desktopSendTick();h.desktopSendTick();await pause(200)
+    const pending=(await h.request('desktop:get-state')).schedules![0]!.pending!
+    assert.equal(pending.hold,'target')
+    const shown=await h.request('desktop:schedule-recipient',pending.id) as {change:string;token:string}
+    assert.equal(shown.token,original,'the token names the session as it is now')
+    // The schedule's recipient returns to the scheduled session; a confirmation for another one is still refused.
+    db.prepare('UPDATE schedules SET snapshot=?').run(original)
+    await assert.rejects(async()=>h.request('desktop:schedule-occurrence',pending.id,'send-now-here','f'.repeat(64)),/changed again/)
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.hold,'target','the prompt stays held')
+    await h.request('desktop:schedule-occurrence',pending.id,'send-now-here',original)
+    h.desktopSendTick();h.desktopSendTick()
+    await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the confirmed prompt is pasted')
+  }finally{db.close()}
+}))
+
+test('a scheduled handoff whose schedule cannot be saved stays to be discarded again, and its recorded prompt still counts',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:{kind:'count',count:1}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  await h.request('desktop:restart-tab',tab)
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:typed('scheduled')[0]!,interactionId:'s1'}})+'\n')
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await assert.rejects(async()=>h.request('desktop:delivery-action',row.id,'discard'),/could not be updated/)
+    lock.exec('ROLLBACK')
+  }finally{lock.close()}
+  const kept=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.id===row.id)!
+  assert.equal(kept.state,'uncertain','the handoff is still there to discard')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))
+
+test('a failed schedule begin under a persistent write lock leaves no queued rows and retries without a duplicate paste',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:automation-pause',true)
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.desktopSendTick()
+  assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.state,'minted')
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  const journal=new DatabaseSync(join(directory,'workflow-deliveries.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await h.request('desktop:automation-pause',false)
+    h.desktopSendTick();await pause(2_150)
+    h.desktopSendTick();await pause(280)
+    assert.deepEqual(journal.prepare('SELECT state FROM deliveries').all(),[],'repeated attempts do not accumulate cancelled rows')
+    assert.deepEqual(typed('scheduled'),[])
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.state,'minted')
+    lock.exec('ROLLBACK')
+    await waitFor(()=>{h.desktopSendTick();return typed('scheduled')},texts=>texts.length===1,'the unlocked schedule retries its single occurrence')
+    await pause(400);h.desktopSendTick()
+    assert.equal(typed('scheduled').length,1)
+  }finally{journal.close();lock.close()}
+}))
+
+test('a refused journal begin with a locked schedule rollback stays visible and unblocks automatically',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    h.refuseNextDesktopJournalBegin(()=>lock.exec('BEGIN IMMEDIATE'))
+    h.desktopSendTick()
+    const state=await waitFor(()=>h.request('desktop:get-state'),value=>value.workflowDeliveries!.some(d=>d.state==='queued'),'the recoverable queued handoff')
+    assert.equal(state.schedules![0]!.pending?.state,'begun')
+    assert.deepEqual(typed('scheduled'),[])
+    lock.exec('ROLLBACK')
+    await waitFor(()=>{h.desktopSendTick();return typed('scheduled')},texts=>texts.length===1,'unbegin and journal cleanup allow a fresh attempt')
+    const recovered=await h.request('desktop:get-state')
+    assert.deepEqual(recovered.workflowDeliveries!.filter(d=>d.scope.startsWith('schedule:')).map(d=>d.state),['submitted'])
+  }finally{lock.close()}
+}))
+
+test('a locked target hold is retried without disabling scheduled prompts',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:automation-pause',true)
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.desktopSendTick()
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.prepare('UPDATE schedules SET snapshot=?').run('0'.repeat(64))
+    lock.exec('BEGIN IMMEDIATE')
+    await h.request('desktop:automation-pause',false)
+    h.desktopSendTick()
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.hold,null)
+    lock.exec('ROLLBACK')
+    await waitFor(()=>{h.desktopSendTick();return h.request('desktop:get-state')},state=>state.schedules![0]!.pending?.hold==='target','the target hold retries after unlocking')
+    assert.deepEqual(typed('scheduled'),[])
+  }finally{lock.close()}
+}))
+
+for (const lockTakeover of [false,true]) test(`a recorded prompt survives a locked early count write${lockTakeover?' and takeover settlement':''}`,async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed,log,line}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:lockTakeover?{kind:'marker'}:{kind:'count',count:1}})
+  h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await appendFile(log,line('user.message',{content:typed('scheduled')[0]!,interactionId:'s1'})+line('assistant.turn_start',{turnId:'s1'}))
+    await h.refreshRecords(tab)
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent,0)
+    if (!lockTakeover) lock.exec('ROLLBACK')
+    await turn('person','My own request','My answer.\nKEEP-GOING: DONE')
+    if (lockTakeover) {
+      const state=await h.request('desktop:get-state')
+      const row=state.workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+      assert.equal(row.state,'uncertain');assert.equal(state.schedules![0]!.sent,0)
+      lock.exec('ROLLBACK')
+      await h.request('desktop:delivery-action',row.id,'discard')
+    }
+    const state=await h.request('desktop:get-state')
+    const schedule=state.schedules![0]!
+    assert.equal(schedule.sent,1)
+    assert.equal(schedule.state,lockTakeover?'active':'ended')
+    assert.equal(schedule.endReason,lockTakeover?null:'count')
+    assert.equal(state.workflowDeliveries!.some(d=>d.scope.startsWith('schedule:')),false)
+  }finally{lock.close()}
+}))
+
+for (const outcome of ['legacy','subagent','abort','error'] as const) test(`a locked scheduled answer recovers the correct marker (${outcome})`,async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed,log,line}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Pull and rerun the failing tests',kind:'every',at:Date.now(),everyMinutes:30,end:{kind:'marker'}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    const answer={interactionId:'s1',content:'All tests pass.\nKEEP-GOING: DONE',toolRequests:[]}
+    const rootMessage=line('assistant.message',outcome==='subagent'?{...answer,content:'More work remains.'}:answer)
+    const subagent=JSON.stringify({type:'assistant.message',agentId:'child',data:{...answer,phase:'final_answer'}})+'\n'
+    const end=outcome==='abort'?line('abort',{}):line('assistant.turn_end',{turnId:'s1'})
+    const response=outcome==='error'
+      ? line('assistant.message',{...answer,phase:'final_answer'})+line('tool.execution_start',{toolCallId:'tool'})+end+line('session.error',{message:'Model failed'})
+      : rootMessage+(outcome==='subagent'?subagent:'')+end
+    await appendFile(log,line('user.message',{content:typed('scheduled')[0]!,interactionId:'s1'})+line('assistant.turn_start',{turnId:'s1'})+response)
+    await h.refreshRecords(tab)
+    lock.exec('ROLLBACK')
+  }finally{lock.close()}
+  let state=await h.request('desktop:get-state')
+  const row=state.workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'uncertain','the answer is not acknowledged before the schedule saved it')
+  assert.equal(state.schedules![0]!.state,'active')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  state=await h.request('desktop:get-state')
+  assert.equal(state.schedules![0]!.sent,1)
+  assert.equal(state.schedules![0]!.state,outcome==='legacy'?'ended':'active')
+  assert.equal(state.schedules![0]!.endReason,outcome==='legacy'?'done':null)
+}))
+
+test('discarding a scheduled handoff that is still being answered is refused and leaves its schedule alone',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'submitted')
+  await assert.rejects(async()=>h.request('desktop:delivery-action',row.id,'discard'),/not waiting for a decision/)
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'active');assert.equal(schedule.pending?.state,'begun')
+}))
+
+test('the meeting strip removes a closed meeting with its runs in one request, refuses anything still open, and keeps the records', async () => fixture(async (h, directory) => {
+  const gitExe = await findGitForTests()
+  if (!gitExe) return
+  const repo = join(directory, 'strip-repo')
+  await mkdir(repo, { recursive: true })
+  const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })
+  plain('init', '-q', '-b', 'main')
+  await writeFile(join(repo, 'doc.md'), 'v1\n')
+  plain('add', '.')
+  plain('commit', '-qm', 'init')
+
+  const { capabilities } = configure(h, directory)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+
+  const run = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: null })
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [run.meetingId], groups: [] }), /Only a closed meeting/)
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [], groups: [run.groupId] }), /Only a finished reviewer run/)
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [], groups: [] }), /Nothing to remove/)
+
+  await h.request('desktop:meeting-action', run.meetingId, 'stop')
+  const closed = await h.request('desktop:get-state')
+  assert.equal(closed.meetings?.find((m) => m.id === run.meetingId)?.stage, 'closed')
+  assert.equal(closed.tempReviewerGroups?.find((g) => g.id === run.groupId)?.stage, 'ended')
+  assert.equal(typeof closed.tempReviewerGroups?.find((g) => g.id === run.groupId)?.endedAt, 'number')
+
+  // All or nothing: an unknown member refuses the whole request, and the closed meeting stays shown.
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [run.meetingId], groups: ['00000000-0000-4000-8000-000000000000'] }), /no longer listed/)
+  assert.ok((await h.request('desktop:get-state')).meetings?.some((m) => m.id === run.meetingId))
+
+  await h.request('desktop:hide-strip-items', { meetings: [run.meetingId], groups: [run.groupId] })
+  const hidden = await h.request('desktop:get-state')
+  assert.equal(hidden.meetings?.some((m) => m.id === run.meetingId), false, 'the closed meeting leaves the strip')
+  assert.equal(hidden.tempReviewerGroups?.some((g) => g.id === run.groupId), false, 'and so does its run')
+  // Display only: the run's record is still there, so the existing delete action still finds it.
+  await h.request('desktop:temp-reviewer-action', run.groupId, 'dismiss-ended')
+}))
+
+test('Desktop defaults IPC updates only inherited launches, rejects stale edits, and rolls back on failure', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const get = async () => h.requestSettings('desktop-settings:get') as Promise<import('../renderer/global.js').DesktopSettingsSnapshot>
+  const initial = await get()
+  const edit = { revision: initial.workspaceRevision, changes: { 'launch.agent': { value: 'shared' }, permissionPreset: { value: 'read-only' } } }
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', edit), /disk full/)
+  assert.equal((await get()).workspaceRevision, initial.workspaceRevision)
+  assert.equal(profile.launch.agent, '')
+  await h.requestSettings('desktop-settings:update-workspace-defaults', edit)
+  assert.equal(profile.launch.agent, 'shared')
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', edit), /changed/)
+  const save = (changes: object) => h.requestSettings('desktop-settings:update-workspace-profile', profile.id,
+    'Name', 'default', 'auto-resume', initial.workspaceDefaults.launch, undefined, undefined, undefined, changes)
+  await save({})
+  assert.deepEqual(profile.overriddenFields, [])
+  assert.equal(profile.permissionPreset, 'read-only')
+  await save({ 'launch.agent': { value: '' } })
+  const changed = await get()
+  await h.requestSettings('desktop-settings:update-workspace-defaults', {
+    revision: changed.workspaceRevision, changes: { 'launch.agent': { value: 'new' } },
+  })
+  assert.equal(profile.launch.agent, '')
+  await save({ 'launch.agent': 'reset' })
+  assert.equal(profile.launch.agent, 'new')
+  assert.deepEqual(profile.overriddenFields, [])
+  await h.createMain()
+  assert.ok(h.spawns[0]!.args.includes('--available-tools=view,glob,grep,ask_user'))
+  assert.ok(h.spawns[0]!.args.includes('--agent=new') || h.spawns[0]!.args.includes('new'))
+  await h.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.launch.agent, 'new')
+}))
+
+test('installed upgrade respects late restores, retries failed publication and protects a newer file from all later saves', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const file = join(directory, 'desktop.json')
+  const legacy = (name: string) => JSON.stringify({ trayEnabled: false, profiles: [{ path: directory, name, launch: { agent: 'local' } }] })
+  await writeFile(file, legacy('first'))
+  await h.runStartupConfigAndSweepForTest({ betweenLoadAndStartupSave: () => writeFile(file, legacy('restored')) })
+  const restored = await readDesktopConfig(file)
+  assert.equal(restored.profiles[0]?.name, 'restored')
+  assert.deepEqual(restored.profiles[0]?.overriddenFields, ['launch.agent'])
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).workspaceDefaultsVersion, 1)
+  const backups = () => readdir(directory).then(files => files.filter(name => name.startsWith('desktop.json.pre-defaults-')))
+  const count = (await backups()).length
+  await h.runStartupConfigAndSweepForTest()
+  assert.equal((await backups()).length, count)
+  await writeFile(file, legacy('retry'))
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('ENOSPC') })
+  await h.runStartupConfigAndSweepForTest()
+  assert.equal(await readFile(file, 'utf8'), legacy('retry'))
+  const save = () => h.requestSettings('desktop-settings:update-preferences', { notifications: false })
+  await save()
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).workspaceDefaultsVersion, 1)
+  assert.equal((await backups()).length, count + 1)
+  const newer = JSON.stringify({ ...restored, workspaceDefaultsVersion: 42 })
+  await writeFile(file, newer)
+  assert.equal((await h.runStartupConfigAndSweepForTest()).writesBlocked, true)
+  const blocked = await h.requestSettings('desktop-settings:get') as import('../renderer/global.js').DesktopSettingsSnapshot
+  assert.equal(blocked.settingsReadOnly, true)
+  assert.equal(blocked.profiles[0]?.launch.agent, 'local')
+  await assert.rejects(save(), /newer version/)
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', {
+    revision: blocked.workspaceRevision, changes: { permissionPreset: { value: 'full-access' } },
+  }), /newer version/)
+  await h.flushConfig()
+  assert.equal(await readFile(file, 'utf8'), newer)
+}))
+
+test('workspace launch switch rolls back both directions and retains future selectors across a legacy rename', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.otherCli = { claude: { approval: 'future-level' } }
+  profile.launch.agent = 'mine'
+  profile.overriddenFields = ['launch.agent', 'otherCli.claude.approval']
+  const own = structuredClone(profile)
+  const save = (follow: boolean, changes = {}, shown = follow ? DEFAULT_DESKTOP_CONFIG.workspaceDefaults : own) =>
+    h.requestSettings('desktop-settings:update-workspace-profile',
+      profile.id, 'Project', shown.permissionPreset, shown.defaultResumeMode, shown.launch, shown.otherCli,
+      undefined, undefined, changes, follow)
+  await assert.rejects(save(true, {}, own), /Launch settings changed/)
+  const fail = () => h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  fail()
+  await assert.rejects(save(true), /disk full/)
+  assert.equal(profile.launch.agent, 'mine')
+  assert.equal(profile.useDesktopDefaults, undefined)
+  assert.equal(profile.inactiveLaunchPins, undefined)
+  await save(true)
+  assert.equal(profile.launch.agent, '')
+  assert.equal(profile.otherCli, undefined)
+  const hidden = structuredClone(profile)
+  await h.requestSettings('desktop-settings:update-workspace-profile', profile.id, 'Renamed',
+    profile.permissionPreset, profile.defaultResumeMode, profile.launch, profile.otherCli)
+  assert.deepEqual(profile.inactiveLaunchPins, hidden.inactiveLaunchPins)
+  fail()
+  await assert.rejects(save(false), /disk full/)
+  assert.deepEqual(profile, { ...hidden, name: 'Renamed' })
+  await assert.rejects(save(false, { 'otherCli.claude.approval': { value: 'unknown' } }), /does not support/)
+  await save(false)
+  const restored = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!
+  assert.equal(restored.otherCli?.claude?.approval, 'future-level')
+  assert.equal(restored.launch.agent, 'mine')
+  assert.equal(restored.inactiveLaunchPins, undefined)
 }))

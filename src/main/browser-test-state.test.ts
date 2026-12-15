@@ -42,3 +42,11 @@ test('checkpoint baselines need earlier captures and no file transport', () => {
   assert.equal(parseBrowserTest(text, {}).steps[1]?.baselineStep, 1)
   assert.throws(() => plan([screenshot, ...Array.from({ length: 5 }, () => compare)]), /five screenshots/)
 })
+
+test('less compares numerically, like greater, and takes no tolerance', () => {
+  assert.ok(plan([capture, { ...check, expected: { captured: 'initial', op: 'less' } }]))
+  assert.ok(plan([capture, { ...check, expected: { selector: '#linked', attribute: 'data-revision', op: 'less' } }]))
+  assert.throws(() => plan([capture, { ...check, expected: { captured: 'initial', op: 'less', numeric: false } }]), /numeric mode/)
+  assert.throws(() => plan([capture, { ...check, expected: { captured: 'initial', op: 'less' }, tolerance: 1 }]), /tolerance/)
+  assert.ok(plan([capture, { ...check, condition: 'numericValue', attribute: undefined, expected: { captured: 'initial', op: 'less' } }]))
+})

@@ -5,20 +5,30 @@ import { PERMISSION_PRESET_INFO, PERMISSION_PRESETS, type PermissionPreset } fro
 import type { ResumeMode } from '../../main/resume-args.js'
 import type { DesktopSettingsSnapshot } from '../global.js'
 import type { CopilotProviderConfig } from '../../main/provider-config.js'
+import {
+  ACCESS_FIELDS, WORKSPACE_FIELDS, WORKSPACE_FIELD_LABELS, changedWorkspaceFields, editDefaults,
+  usesDesktopDefaults, workspaceDraft, workspaceValue, type DefaultsEdit, type LaunchSettings, type WorkspaceChanges,
+  type WorkspaceDefaults, type WorkspaceField,
+} from '../../main/workspace-defaults.js'
 import type { WorkspaceProfile } from '../../main/types.js'
-import { REASONING_EFFORTS, type SessionLaunchConfig } from '../../main/session-launch.js'
-import { MAX_REVIEWER_ENTRIES, reviewerEfforts, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
+import { REASONING_EFFORTS } from '../../main/session-launch.js'
+import { MAX_REVIEWER_ENTRIES, reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
-import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts, type OtherCliConfig } from '../../main/agent-cli-settings.js'
+import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts } from '../../main/agent-cli-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, SUPPORTED_REVIEWER_CLIS, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli } from '../../main/session-cli.js'
 import type { CopilotResourceAction, CopilotResourceKind } from '../../main/copilot-resources.js'
 import type { CopilotUpdateChannel } from '../../main/copilot-auto-update.js'
 import type { CliUpdatePreferences } from '../../main/cli-update-preferences.js'
+import type { LocalStorageResult } from '../../main/local-storage.js'
 import { UsageSettings } from './UsageSettings.js'
 import { MigrationSettings } from './MigrationSettings.js'
+import { LocalStorageSettings } from './LocalStorageSettings.js'
 import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
+import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
+import { MAX_PR_REVIEW_ROUNDS, MIN_PR_REVIEW_ROUNDS } from '../../main/pr-review-limit.js'
+import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
 import { matchesSearch, searchHits, searchTerms } from '../settings-search.js'
@@ -69,6 +79,7 @@ const PERMISSION_OPTIONS: Array<{ value: PermissionPreset; label: string }> = PE
 const RESUME_OPTIONS: Array<{ value: ResumeMode; label: string }> = [
   { value: 'new', label: 'Always start a new session' },
   { value: 'auto-resume', label: 'Auto-resume the last known session' },
+  { value: 'picker', label: 'Choose a saved session' },
   { value: 'continue', label: 'Continue the most recent session (--continue)' },
 ]
 
@@ -84,29 +95,12 @@ type ModelCatalogs = Partial<Record<SessionCli, CliModelOption[]>>
 
 const effortLabels: Record<string, string> = {
   none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high',
-  max: 'Maximum', ultra: 'Ultra', ultracode: 'Ultracode',
+  max: 'Maximum', ultra: 'Ultra', persistent: 'Persistent', ultracode: 'Ultracode',
 }
 const COPILOT_EFFORTS = REASONING_EFFORTS.filter((effort) => effort !== 'default')
 const CUSTOM_MODEL = '--custom-model'
 
-type ModelEffort = { model?: string; reasoningEffort?: string }
-
-function sameModelEffort(left: ModelEffort | undefined, right: ModelEffort | undefined): boolean {
-  return left?.model === right?.model && left?.reasoningEffort === right?.reasoningEffort
-}
-
-function acceptsNewModelEffort(
-  catalog: CliModelOption[] | undefined,
-  choice: ModelEffort,
-  saved: ModelEffort | undefined,
-): boolean {
-  const effort = choice.reasoningEffort
-  if (!effort || effort === 'default' || sameModelEffort(choice, saved)) return true
-  const levels = catalog?.find((model) => model.id === choice.model?.trim())?.efforts
-  return levels === undefined || levels.includes(effort)
-}
-
-function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, onChange }: {
+function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, explicit = false, onChange, scope }: {
   label: string
   catalog: CliModelOption[] | undefined
   model: string
@@ -114,6 +108,8 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
   fallbackEfforts?: readonly string[]
   inheritedModel?: string | undefined
   workspaceDefaults?: boolean
+  explicit?: boolean
+  scope?: (key: 'model' | 'reasoningEffort') => JSX.Element | null
   onChange: (model: string, effort: string) => void
 }): JSX.Element {
   const [custom, setCustom] = useState(false)
@@ -124,20 +120,23 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
     onChange(next, effort && (effort === 'default' || levels.includes(effort)) ? effort : '')
   }
   return <>
-    <label>
-      {label}
-      <select value={custom ? CUSTOM_MODEL : model} onChange={(event) => {
-        const next = event.target.value
-        setCustom(next === CUSTOM_MODEL)
-        if (next !== CUSTOM_MODEL) chooseModel(next)
-      }}>
-        <option value="">{workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
-        {model && !selected && !custom && <option value={model}>{model} (saved)</option>}
-        {catalog?.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-        <option value={CUSTOM_MODEL}>Custom model…</option>
-      </select>
-      {!catalog?.length && <small role="status">{catalog ? 'Model list unavailable' : 'Loading models…'}</small>}
-    </label>
+    <div className="model-field">
+      <label>
+        {label}
+        <select value={custom ? CUSTOM_MODEL : model} onChange={(event) => {
+          const next = event.target.value
+          setCustom(next === CUSTOM_MODEL)
+          if (next !== CUSTOM_MODEL) chooseModel(next)
+        }}>
+          <option value="">{explicit ? 'Select a model' : workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
+          {model && !selected && !custom && <option value={model}>{model} (saved)</option>}
+          {catalog?.filter(entry => !explicit || entry.id !== 'auto').map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
+          {!explicit && <option value={CUSTOM_MODEL}>Custom model…</option>}
+        </select>
+        {!catalog?.length && <small role="status">{catalog ? 'Model list unavailable' : 'Loading models…'}</small>}
+      </label>
+      {scope?.('model')}
+    </div>
     {custom && (
       <label>
         Custom model ID
@@ -150,40 +149,55 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
       </label>
     )}
     {effort !== undefined && (
-      <label>
-        Reasoning effort
-        <select value={effort} disabled={!workspaceDefaults && !effort && selectedEfforts.length === 0} onChange={(event) => onChange(model, event.target.value)}>
-          <option value="">{workspaceDefaults ? 'Workspace default' : 'Model default'}</option>
-          {workspaceDefaults && <option value="default">Model default</option>}
-          {effort && effort !== 'default' && !selectedEfforts.includes(effort) && <option value={effort}>{effortLabels[effort] ?? effort} (saved)</option>}
-          {selectedEfforts.map((level) => <option key={level} value={level}>{effortLabels[level] ?? level}</option>)}
-        </select>
-      </label>
+      <div className="model-field">
+        <label>
+          Reasoning effort
+          <select value={effort} disabled={!workspaceDefaults && !effort && selectedEfforts.length === 0} onChange={(event) => onChange(model, event.target.value)}>
+            <option value="">{workspaceDefaults ? 'Workspace default' : 'Model default'}</option>
+            {workspaceDefaults && <option value="default">Model default</option>}
+            {effort && effort !== 'default' && !selectedEfforts.includes(effort) && <option value={effort}>{effortLabels[effort] ?? effort} (saved)</option>}
+            {selectedEfforts.map((level) => <option key={level} value={level}>{effortLabels[level] ?? level}</option>)}
+          </select>
+        </label>
+        {scope?.('reasoningEffort')}
+      </div>
     )}
   </>
 }
 
-function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, onChange }: {
+function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntries = 1, maxEntries = MAX_REVIEWER_ENTRIES, checker = false, explicit = false, onChange }: {
   entries: readonly ReviewerEntry[]
   catalogs: ModelCatalogs
   workspaceModels?: Readonly<Record<ReviewerCli, string>>
   disabled?: boolean
+  /** The global list keeps at least one reviewer; a workspace's own list may be emptied. */
+  minEntries?: number
+  maxEntries?: number
+  checker?: boolean
+  explicit?: boolean
   onChange: (entries: ReviewerEntry[]) => void
 }): JSX.Element {
   const update = (entry: ReviewerEntry): void => onChange(entries.map((other) => other.id === entry.id ? entry : other))
+  // Moving keeps each reviewer as it is (its id, model and effort); only the order changes.
+  const move = (index: number, by: -1 | 1): void => {
+    const next = [...entries]
+    const [entry] = next.splice(index, 1)
+    next.splice(index + by, 0, entry!)
+    onChange(next)
+  }
   return <>
-    <ul className="reviewer-settings-list" aria-label="Reviewers">
+    <ul className="reviewer-settings-list" aria-label={checker ? 'Checker' : 'Reviewers'}>
       {entries.map(({ id, cli, model, reasoningEffort }, index) => {
         const efforts = reviewerEfforts(cli)
         const effortError = reviewerModelEffortError(model ?? workspaceModels?.[cli], reasoningEffort, catalogs[cli])
         return (
           <li key={id}>
             <fieldset className="settings-form-grid" disabled={disabled}>
-              <legend>Reviewer {index + 1}</legend>
+              <legend>{checker ? 'Checker' : `Reviewer ${index + 1}`}</legend>
               <label>
                 CLI
                 <select value={cli} onChange={(event) => update({ id, cli: event.target.value as ReviewerCli })}>
-                  {SUPPORTED_REVIEWER_CLIS.map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
+                  {SUPPORTED_REVIEWER_CLIS.filter(option => !explicit || TIERED_REVIEW_CLIS.some(provider => provider === option) || option === cli).map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
                 </select>
               </label>
               <ModelFields
@@ -192,7 +206,8 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, onChange
                 catalog={catalogs[cli]}
                 model={model ?? ''}
                 inheritedModel={workspaceModels?.[cli]}
-                workspaceDefaults
+                workspaceDefaults={!explicit}
+                explicit={explicit}
                 {...(efforts.length ? { effort: reasoningEffort ?? '', fallbackEfforts: efforts } : {})}
                 onChange={(nextModel, effort) => update({
                   id, cli, ...(nextModel ? { model: nextModel } : {}), ...(effort ? { reasoningEffort: effort } : {}),
@@ -200,122 +215,156 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, onChange
               />
               {effortError && <p className="settings-grid-wide reviewer-settings-error" role="alert">{effortError}</p>}
               <div className="reviewer-settings-remove">
-                <button type="button" disabled={entries.length <= 1} onClick={() => onChange(entries.filter((entry) => entry.id !== id))}>Remove reviewer</button>
+                {!checker && <><button type="button" disabled={index === 0} aria-label={`Move reviewer ${index + 1} up`} onClick={() => move(index, -1)}>Move up</button>
+                  <button type="button" disabled={index === entries.length - 1} aria-label={`Move reviewer ${index + 1} down`} onClick={() => move(index, 1)}>Move down</button></>}
+                <button type="button" disabled={entries.length <= minEntries} onClick={() => onChange(entries.filter((entry) => entry.id !== id))}>{checker ? 'Remove checker' : 'Remove reviewer'}</button>
               </div>
             </fieldset>
           </li>
         )
       })}
     </ul>
-    <button type="button" disabled={disabled || entries.length >= MAX_REVIEWER_ENTRIES} onClick={() => onChange([
-      ...entries, { id: crypto.randomUUID(), cli: 'copilot' },
-    ])}>Add reviewer</button>
+    <button type="button" disabled={disabled || entries.length >= maxEntries} onClick={() => onChange([
+      ...entries, { id: crypto.randomUUID(), cli: explicit ? 'codex' : 'copilot' },
+    ])}>{checker ? 'Assign checker' : 'Add reviewer'}</button>
   </>
 }
 
-function WorkspaceProfileEditor({
-  profile,
-  active,
-  defaultReviewers,
-  modelCatalogs,
-  onSave,
-}: {
-  profile: WorkspaceProfile
-  active: boolean
-  defaultReviewers: readonly ReviewerEntry[]
-  modelCatalogs: ModelCatalogs
-  onSave: Save
-}): JSX.Element {
+function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSettingsSnapshot; catalogs: ModelCatalogs; save: Save }): JSX.Element {
+  const [scope, setScope] = useState('')
+  const [draft, setDraft] = useState<TieredReviewSettings | null>(null)
   const [saving, setSaving] = useState(false)
-  const [name, setName] = useState(profile.name)
-  const [permissionPreset, setPermissionPreset] = useState(profile.permissionPreset)
-  const [defaultResumeMode, setDefaultResumeMode] = useState(profile.defaultResumeMode)
-  const [launch, setLaunch] = useState<SessionLaunchConfig>(profile.launch)
-  const [otherCli, setOtherCli] = useState<OtherCliConfig>(profile.otherCli ?? {})
-  const [reviewerOverride, setReviewerOverride] = useState<ReviewerEntry[] | null>(profile.reviewerEntries ? [...profile.reviewerEntries] : null)
+  const global = snapshot.tieredReview ?? DEFAULT_TIERED_REVIEW
+  const profile = snapshot.profiles.find(profile => !profile.general && profile.id === scope)
+  const current = draft ?? profile?.tieredReview ?? global
+  const inherited = Boolean(profile && !profile.tieredReview && !draft)
+  const defaults = tierDefaults(current.tier)
+  const update = (fields: Partial<TieredReviewSettings>) => setDraft({ ...current, ...fields })
+  const persist = (value: TieredReviewSettings | null): void => {
+    setSaving(true)
+    const operation = window.copilotDesktopSettings.saveTieredReview(profile?.id ?? null, value)
+      .then(result => { setDraft(null); return result })
+    void save(operation, 'PR review settings saved')
+      .finally(() => setSaving(false))
+  }
+  const numberField = (label: string, key: 'concurrency' | 'quorum' | 'timeoutMinutes', max: number, fallback: number) => (
+    <label>{label}<input type="number" min={1} max={max} step={1} value={current[key] ?? ''} placeholder={String(fallback)}
+      onChange={event => update({ [key]: event.target.value === '' ? null : Number(event.target.value) })} /></label>
+  )
+  return <fieldset className="settings-form-grid" disabled={saving}>
+    <legend>Manual PR review</legend>
+    <label>Settings for<select value={profile?.id ?? ''} onChange={event => { setScope(event.target.value); setDraft(null) }}>
+      <option value="">Desktop default</option>
+      {snapshot.profiles.filter(profile => !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+    </select></label>
+    <label>Review tier<select value={current.tier} onChange={event => update({ tier: event.target.value as ReviewTier })}>
+      {REVIEW_TIERS.map(tier => <option key={tier} value={tier}>{REVIEW_TIER_LABEL[tier]}</option>)}
+    </select></label>
+    {inherited && <p className="settings-grid-wide">This workspace inherits the Desktop default. Save changes here to override it.</p>}
+    {current.tier === 'existing' ? <p className="settings-grid-wide">Run the existing review loop on GitHub.</p> : <>
+      <p className="settings-grid-wide">Suggested reviewer count is {defaults.seats}. Reviewers independently analyze the same diff. {usesChecker(current.tier) ? 'A checker verifies findings against the pinned source.' : 'Findings are grouped and counted against the quorum.'}</p>
+      {numberField('Concurrent reviewers', 'concurrency', MAX_REVIEWER_ENTRIES, defaults.seats)}
+      {current.tier === 'lite' && numberField('Votes required', 'quorum', MAX_REVIEWER_ENTRIES, defaults.quorum)}
+      {numberField('Total timeout (minutes)', 'timeoutMinutes', 60, defaults.timeoutMinutes)}
+      <div className="settings-grid-wide">
+        <ReviewerEditor explicit entries={current.reviewers} catalogs={catalogs} minEntries={0} onChange={reviewers => update({ reviewers })} />
+        {usesChecker(current.tier) && <ReviewerEditor explicit checker entries={current.checker ? [current.checker] : []}
+          catalogs={catalogs} minEntries={0} maxEntries={1} onChange={entries => update({ checker: entries[0] ?? null })} />}
+      </div>
+    </>}
+    <div className="settings-actions settings-grid-wide">
+      <button type="button" disabled={!draft} onClick={() => { if (draft) persist(draft) }}>Save PR review settings</button>
+      {draft && <button type="button" onClick={() => setDraft(null)}>Discard changes</button>}
+      {profile?.tieredReview && <button type="button" onClick={() => { setDraft(null); persist(null) }}>Use Desktop default</button>}
+    </div>
+  </fieldset>
+}
+
+function LaunchFields({ settings, modelCatalogs, update }: {
+  settings: LaunchSettings
+  modelCatalogs: ModelCatalogs
+  update: (changes: WorkspaceChanges) => void
+}): JSX.Element {
+  const { permissionPreset, defaultResumeMode, launch, otherCli = {}, overriddenFields } = settings
   const [activeCli, setActiveCli] = useState<OtherCli>(OTHER_CLIS[0])
-
   const nullableNumber = (value: string): number | null => value === '' ? null : Number(value)
-
-  const setOtherCliFields = (cli: OtherCli, fields: Record<string, string>): void => setOtherCli((current) => {
-    const next = { ...current }
-    const perCli = { ...(next[cli] ?? {}) }
-    for (const [key, value] of Object.entries(fields)) {
-      if (value) perCli[key] = value
-      else delete perCli[key]
-    }
-    if (Object.keys(perCli).length === 0) delete next[cli]
-    else next[cli] = perCli
-    return next
-  })
+  const pin = (field: WorkspaceField, value: ReturnType<typeof workspaceValue>): void => update({ [field]: { value } })
+  const scope = (field: WorkspaceField): JSX.Element | null => {
+    if (!overriddenFields) return null
+    const pinned = overriddenFields.includes(field)
+    return <div className="launch-source" data-field={field}>
+      <span>{pinned ? 'Workspace override' : 'Desktop default'}</span>
+      <button type="button" aria-label={`${pinned ? 'Use Desktop default for' : 'Pin'} ${WORKSPACE_FIELD_LABELS[field]}`}
+        onClick={() => pinned ? update({ [field]: 'reset' }) : pin(field, workspaceValue(settings, field))}>
+        {pinned ? 'Use Desktop default' : 'Pin here'}
+      </button>
+    </div>
+  }
   const activeDescriptor = AGENT_CLI_SETTINGS[activeCli]
   const activeConfig = otherCli[activeCli] ?? {}
-  const workspaceModels = reviewerWorkspaceModels(launch, otherCli)
-
-  return (
-    <div className="settings-card">
-      <div className="settings-card-heading">
-        <strong>{profile.name}</strong>
-        <span>{active ? 'Active' : 'Recent'}</span>
-      </div>
-      <div className="profile-path">{profile.path}</div>
-      <div className="settings-form-grid">
-        <label>
-          Profile name
-          <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />
-        </label>
+  return <>
+    <div className="settings-form-grid">
+      <div className="launch-field">
         <label>
           Startup permission
-          <select value={permissionPreset} onChange={(event) => setPermissionPreset(event.target.value as PermissionPreset)}>
+          <select value={permissionPreset} onChange={(event) => pin('permissionPreset', event.target.value)}>
             {PERMISSION_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
         </label>
+        {scope('permissionPreset')}
+      </div>
+      <div className="launch-field">
         <label>
           Session restoration
-          <select value={defaultResumeMode} onChange={(event) => setDefaultResumeMode(event.target.value as ResumeMode)}>
+          <select value={defaultResumeMode} onChange={(event) => pin('defaultResumeMode', event.target.value)}>
             {RESUME_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
         </label>
-        <ModelFields
-          label="Initial model"
-          catalog={modelCatalogs.copilot}
-          model={launch.model}
-          effort={launch.reasoningEffort === 'default' ? '' : launch.reasoningEffort}
-          fallbackEfforts={COPILOT_EFFORTS}
-          onChange={(model, effort) => setLaunch((current) => ({
-            ...current, model, reasoningEffort: (effort || 'default') as SessionLaunchConfig['reasoningEffort'],
-          }))}
-        />
+        {scope('defaultResumeMode')}
+      </div>
+      <ModelFields
+        label="Initial model"
+        scope={key => scope(`launch.${key}`)}
+        catalog={modelCatalogs.copilot}
+        model={launch.model}
+        effort={launch.reasoningEffort === 'default' ? '' : launch.reasoningEffort}
+        fallbackEfforts={COPILOT_EFFORTS}
+        onChange={(model, effort) => {
+          if (model !== launch.model) pin('launch.model', model)
+          if ((effort || 'default') !== launch.reasoningEffort) pin('launch.reasoningEffort', effort || 'default')
+        }}
+      />
+      <div className="launch-field">
         <label>
           Custom agent
           <input
             type="text"
             value={launch.agent}
             placeholder="Default agent"
-            onChange={(event) => setLaunch((current) => ({ ...current, agent: event.target.value }))}
+            onChange={(event) => pin('launch.agent', event.target.value)}
           />
         </label>
+        {scope('launch.agent')}
+      </div>
+      <div className="launch-field">
         <label>
           Context window
           <select
             value={launch.contextTier}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              contextTier: event.target.value as SessionLaunchConfig['contextTier'],
-            }))}
+            onChange={(event) => pin('launch.contextTier', event.target.value)}
           >
             <option value="default">Default</option>
             <option value="long_context">Long context</option>
           </select>
         </label>
+        {scope('launch.contextTier')}
+      </div>
+      <div className="launch-field">
         <label>
           Initial mode
           <select
             value={launch.mode}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              mode: event.target.value as SessionLaunchConfig['mode'],
-            }))}
+            onChange={(event) => pin('launch.mode', event.target.value)}
           >
             <option value="interactive">Interactive</option>
             <option value="plan">Plan</option>
@@ -323,6 +372,9 @@ function WorkspaceProfileEditor({
             <option value="plan-autopilot">Plan, then autopilot</option>
           </select>
         </label>
+        {scope('launch.mode')}
+      </div>
+      <div className="launch-field">
         <label>
           Autopilot continuation limit
           <input
@@ -331,12 +383,12 @@ function WorkspaceProfileEditor({
             max={10000}
             value={launch.maxAutopilotContinues ?? ''}
             placeholder="Unlimited"
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              maxAutopilotContinues: nullableNumber(event.target.value),
-            }))}
+            onChange={(event) => pin('launch.maxAutopilotContinues', nullableNumber(event.target.value))}
           />
         </label>
+        {scope('launch.maxAutopilotContinues')}
+      </div>
+      <div className="launch-field">
         <label>
           AI credit limit
           <input
@@ -345,90 +397,96 @@ function WorkspaceProfileEditor({
             max={100000}
             value={launch.maxAiCredits ?? ''}
             placeholder="Copilot default"
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              maxAiCredits: nullableNumber(event.target.value),
-            }))}
+            onChange={(event) => pin('launch.maxAiCredits', nullableNumber(event.target.value))}
           />
         </label>
+        {scope('launch.maxAiCredits')}
+      </div>
+      <div className="launch-field">
         <label>
           Remote control
           <select
             value={launch.remoteControl}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              remoteControl: event.target.value as SessionLaunchConfig['remoteControl'],
-            }))}
+            onChange={(event) => pin('launch.remoteControl', event.target.value)}
           >
             <option value="inherit">Use Copilot setting</option>
             <option value="enable">Enable</option>
             <option value="disable">Disable</option>
           </select>
         </label>
+        {scope('launch.remoteControl')}
+      </div>
+      <div className="launch-field">
         <label>
           Session export/sync
           <select
             value={launch.remoteExport}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              remoteExport: event.target.value as SessionLaunchConfig['remoteExport'],
-            }))}
+            onChange={(event) => pin('launch.remoteExport', event.target.value)}
           >
             <option value="inherit">Use Copilot setting</option>
             <option value="enable">Enable export</option>
             <option value="disable">Disable export</option>
           </select>
         </label>
+        {scope('launch.remoteExport')}
       </div>
+    </div>
+    <div className="launch-field">
       <label className="settings-row">
         <input
           type="checkbox"
           checked={launch.worktree}
-          onChange={(event) => setLaunch((current) => ({ ...current, worktree: event.target.checked }))}
+          onChange={(event) => pin('launch.worktree', event.target.checked)}
         />
         New sessions work in an isolated Git worktree by default (each new session can choose)
       </label>
+      {scope('launch.worktree')}
+    </div>
+    <div className="launch-field">
       <label className="settings-row">
         <input
           type="checkbox"
           checked={launch.screenReader}
-          onChange={(event) => setLaunch((current) => ({ ...current, screenReader: event.target.checked }))}
+          onChange={(event) => pin('launch.screenReader', event.target.checked)}
         />
         Enable Copilot screen-reader optimizations
       </label>
-      <div className="other-cli-settings">
-        <div className="other-cli-heading">
-          <strong>Other CLIs</strong>
-          <span>Permission and model for sessions this workspace starts with another CLI. Each setting defaults to the CLI&rsquo;s own; changes apply to new sessions.</span>
-        </div>
-        <div className="other-cli-tabs" role="tablist" aria-label="CLI">
-          {OTHER_CLIS.map((cli) => {
-            const configured = Object.keys(otherCli[cli] ?? {}).length > 0
-            return (
-              <button
-                key={cli}
-                type="button"
-                role="tab"
-                aria-selected={activeCli === cli}
-                className={`other-cli-tab${activeCli === cli ? ' other-cli-tab-active' : ''}`}
-                onClick={() => setActiveCli(cli)}
-              >
-                {sessionCliLabel(cli)}{configured ? ' •' : ''}
-              </button>
-            )
-          })}
-        </div>
-        <div className="settings-form-grid">
-          {activeDescriptor.selectors.map((selector) => {
-            const sandboxBypassed = activeCli === 'codex' && selector.key === 'sandbox' && activeConfig.approval === 'allow-all'
-            return (
-              <label key={selector.key}>
+      {scope('launch.screenReader')}
+    </div>
+    <div className="other-cli-settings">
+      <div className="other-cli-heading">
+        <strong>Other CLIs</strong>
+        <span>Choose how new sessions start. Use CLI settings to omit a launch flag.</span>
+      </div>
+      <div className="other-cli-tabs" role="tablist" aria-label="CLI">
+        {OTHER_CLIS.map((cli) => {
+          const configured = Object.keys(otherCli[cli] ?? {}).length > 0
+          return (
+            <button
+              key={cli}
+              type="button"
+              role="tab"
+              aria-selected={activeCli === cli}
+              className={`other-cli-tab${activeCli === cli ? ' other-cli-tab-active' : ''}`}
+              onClick={() => setActiveCli(cli)}
+            >
+              {sessionCliLabel(cli)}{configured ? ' •' : ''}
+            </button>
+          )
+        })}
+      </div>
+      <div className="settings-form-grid">
+        {activeDescriptor.selectors.map((selector) => {
+          const sandboxBypassed = activeCli === 'codex' && selector.key === 'sandbox' && activeConfig.approval === 'allow-all'
+          return (
+            <div className="launch-field" key={selector.key}>
+              <label>
                 {selector.label}
                 <select
                   value={activeConfig[selector.key] ?? ''}
                   disabled={sandboxBypassed}
                   title={sandboxBypassed ? 'Bypassed when Approval is set to Allow all' : undefined}
-                onChange={(event) => setOtherCliFields(activeCli, { [selector.key]: event.target.value })}
+                  onChange={(event) => pin(`otherCli.${activeCli}.${selector.key}` as WorkspaceField, event.target.value || null)}
                 >
                   <option value="">{selector.inheritLabel}</option>
                   {selector.levels.map((level) => (
@@ -439,63 +497,301 @@ function WorkspaceProfileEditor({
                   )}
                 </select>
               </label>
-            )
-          })}
-          <ModelFields
-            key={activeCli}
-            label={activeCli === 'antigravity' ? 'Model and thinking' : 'Model'}
-            catalog={modelCatalogs[activeCli]}
-            model={activeConfig.model ?? ''}
-            fallbackEfforts={otherCliReasoningEfforts(activeCli)}
-            {...(activeCli === 'antigravity' ? {} : { effort: activeConfig.reasoningEffort ?? '' })}
-            onChange={(model, effort) => setOtherCliFields(activeCli, { model, reasoningEffort: effort })}
-          />
-        </div>
-        {activeDescriptor.permissionNote && <p className="settings-disclaimer">{activeDescriptor.permissionNote}</p>}
+              {scope(`otherCli.${activeCli}.${selector.key}` as WorkspaceField)}
+            </div>
+          )
+        })}
+        <ModelFields
+          key={activeCli}
+          scope={key => scope(`otherCli.${activeCli}.${key}` as WorkspaceField)}
+          label={activeCli === 'antigravity' ? 'Model and thinking' : 'Model'}
+          catalog={modelCatalogs[activeCli]}
+          model={activeConfig.model ?? ''}
+          fallbackEfforts={otherCliReasoningEfforts(activeCli)}
+          {...(activeCli === 'antigravity' ? {} : { effort: activeConfig.reasoningEffort ?? '' })}
+          onChange={(model, effort) => {
+            if (model !== (activeConfig.model ?? '')) pin(`otherCli.${activeCli}.model`, model || null)
+            if (activeCli !== 'antigravity' && effort !== (activeConfig.reasoningEffort ?? '')) pin(`otherCli.${activeCli}.reasoningEffort`, effort || null)
+          }}
+        />
       </div>
+      {activeDescriptor.permissionNote && <p className="settings-disclaimer">{activeDescriptor.permissionNote}</p>}
+    </div>
+  </>
+}
+
+function displayValue(settings: WorkspaceDefaults, field: WorkspaceField): string {
+  const value = workspaceValue(settings, field)
+  if (field === 'permissionPreset') return PERMISSION_PRESET_INFO[settings.permissionPreset].label
+  if (field === 'defaultResumeMode') return RESUME_OPTIONS.find(option => option.value === value)?.label ?? String(value)
+  if (value === null && field.startsWith('launch.')) return 'No limit set'
+  if (value === null || value === '' || value === 'inherit') return 'Use CLI settings'
+  return typeof value === 'boolean' ? value ? 'On' : 'Off' : String(value)
+}
+
+function describeField(field: WorkspaceField, before: WorkspaceDefaults, after: WorkspaceDefaults): string {
+  return `${WORKSPACE_FIELD_LABELS[field]} · ${displayValue(before, field)} → ${displayValue(after, field)}`
+}
+
+function DefaultsPreview({ snapshot, changes, follow }: {
+  snapshot: DesktopSettingsSnapshot
+  changes: WorkspaceChanges
+  follow: DefaultsEdit['follow']
+}): JSX.Element {
+  const before = snapshot.workspaceDefaults
+  const after = editDefaults(before, changes)
+  const changed = changedWorkspaceFields(before, after)
+  const affected = snapshot.profiles.flatMap(profile => {
+    const fields = changed.filter(field => !profile.overriddenFields?.includes(field))
+    const following = follow?.id === profile.id ? follow.fields : []
+    if (!fields.length && !following.length) return []
+    const copilot = profile.tabs.filter(tab => !tab.cli && !tab.sideChat)
+    const usesFallback = copilot.filter(tab => (fields.includes('permissionPreset') && !tab.sessionPermissionPreset)
+      || (fields.includes('launch.worktree') && tab.launchWorktree === undefined))
+    return [<li key={profile.id}>
+      <strong>{profile.name}{profile.general ? ' (General)' : ''}</strong> · {profile.path}
+      {fields.length > 0 && <div>{fields.map(field => WORKSPACE_FIELD_LABELS[field]).join(', ')}</div>}
+      {following.length > 0 && <div>Remove overrides for {following.map(field => WORKSPACE_FIELD_LABELS[field]).join(', ')}</div>}
+      {profile.tabs.length > 0 && <div>{profile.tabs.length} saved tabs</div>}
+      {usesFallback.length > 0 && <div className="settings-warning">Saved tabs using workspace permissions or worktree settings on next start: {usesFallback.map(tab => tab.title).join(', ')}</div>}
+    </li>]
+  })
+  return <div className="defaults-preview" role="region" aria-label="Preview Desktop defaults">
+    <strong>Review Desktop defaults</strong>
+    <ul>{changed.map(field => <li key={field}>{describeField(field, before, after)}</li>)}</ul>
+    {changed.some(field => ACCESS_FIELDS.includes(field)) && <p className="settings-warning">
+      Check access before saving. These choices can grant broader permissions, allow unattended work or enable remote access.
+    </p>}
+    {((after.launch.worktree && changed.includes('launch.worktree')) || (after.launch.agent && changed.includes('launch.agent'))) &&
+      <p className="settings-warning">Worktrees require a Git repository. General workspaces may have none. Custom agents must be available in each workspace.</p>}
+    <p>Future workspaces inherit these defaults. Running processes stay unchanged. Saved Copilot tabs can pick up launch options such as mode, agent and remote access when restarted or resumed.</p>
+    <strong>{affected.length ? 'Affected workspaces' : 'No existing workspaces change'}</strong>
+    <ul>{affected}</ul>
+  </div>
+}
+
+function DesktopDefaultsEditor({ snapshot, modelCatalogs, onSave, refresh }: {
+  snapshot: DesktopSettingsSnapshot
+  modelCatalogs: ModelCatalogs
+  onSave: Save
+  refresh: (next: DesktopSettingsSnapshot) => void
+}): JSX.Element {
+  const [open, setOpen] = useState(!snapshot.profiles.length)
+  const [changes, setChanges] = useState<WorkspaceChanges>({})
+  const [sourceId, setSourceId] = useState('')
+  const [selected, setSelected] = useState<WorkspaceField[]>([])
+  const [follow, setFollow] = useState<DefaultsEdit['follow']>()
+  const [preview, setPreview] = useState<DesktopSettingsSnapshot | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const sources = snapshot.profiles.filter(profile => !usesDesktopDefaults(profile))
+  const source = sources.find(profile => profile.id === sourceId)
+  const defaults = editDefaults(snapshot.workspaceDefaults, changes)
+  const update = (patch: WorkspaceChanges): void => {
+    setChanges(current => ({ ...current, ...patch }))
+    setFollow(current => current && { ...current, fields: current.fields.filter(field => !patch[field]) })
+    setPreview(null)
+    setError('')
+  }
+  const reset = (): void => {
+    setChanges({})
+    setSourceId('')
+    setFollow(undefined)
+    setPreview(null)
+    setError('')
+  }
+  const review = async (): Promise<void> => {
+    setSaving(true)
+    try {
+      const latest = await window.copilotDesktopSettings.get()
+      refresh(latest)
+      setPreview(latest)
+      setError('')
+    } catch (e) { setError(errorMessage(e)) }
+    finally { setSaving(false) }
+  }
+  const save = (): void => {
+    if (!preview) return
+    setSaving(true)
+    void onSave(window.copilotDesktopSettings.updateWorkspaceDefaults({
+      changes, revision: preview.workspaceRevision, ...(follow?.fields.length ? { follow } : {}),
+    }).then(next => { reset(); return next }), 'Desktop defaults saved.', 'Could not save Desktop defaults')
+      .finally(() => { setSaving(false); setPreview(null) })
+  }
+  return <div className="settings-card desktop-defaults">
+    <div className="settings-card-heading">
+      <strong>Desktop defaults</strong>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Collapse' : 'Edit defaults'}</button>
+    </div>
+    <p className="settings-disclaimer">New workspaces use these settings. Existing workspaces follow each field unless you pin it there.</p>
+    {open && <fieldset disabled={saving}>
+      {sources.length > 0 && <details className="defaults-copy">
+        <summary>Copy from workspace</summary>
+        <label>Copy saved settings from <select value={sourceId} onChange={event => {
+          setSourceId(event.target.value)
+          setSelected(WORKSPACE_FIELDS.filter(field => field.endsWith('.model') || field.endsWith('.reasoningEffort')))
+        }}>
+          <option value="">Select workspace…</option>
+          {sources.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.path}</option>)}
+        </select></label>
+        {source && <>
+          <div className="settings-form-grid">
+            {WORKSPACE_FIELDS.map(field => <label key={field} className="settings-checkbox">
+              <input type="checkbox" checked={selected.includes(field)} onChange={event =>
+                setSelected(event.target.checked ? [...selected, field] : selected.filter(key => key !== field))} />
+              {WORKSPACE_FIELD_LABELS[field]} · {displayValue(source, field)}
+            </label>)}
+          </div>
+          <div className="settings-actions">
+            {[false, true].map(unpin => <button key={String(unpin)} type="button" disabled={!selected.length} onClick={() => {
+              update(Object.fromEntries(selected.map(field => [field, { value: workspaceValue(source, field) }])))
+              setFollow(unpin ? { id: source.id, fields: selected.filter(field => source.overriddenFields?.includes(field)) } : undefined)
+              setSourceId('')
+            }}>{unpin ? 'Copy and let this workspace follow' : 'Copy selected values'}</button>)}
+          </div>
+        </>}
+      </details>}
+      <LaunchFields settings={defaults} modelCatalogs={modelCatalogs} update={update} />
+      {error && <p role="alert" className="settings-warning">{error}</p>}
+      {preview && <DefaultsPreview snapshot={preview} changes={changes} follow={follow} />}
+      <div className="settings-actions">
+        {preview ? <button type="button" onClick={save}>Save Desktop defaults</button>
+          : <button type="button" disabled={!changedWorkspaceFields(defaults, snapshot.workspaceDefaults).length && !follow?.fields.length}
+            onClick={() => void review()}>Preview changes</button>}
+        <button type="button" onClick={reset}>Discard changes</button>
+      </div>
+    </fieldset>}
+  </div>
+}
+
+function WorkspaceProfileEditor({
+  profile,
+  active,
+  defaults,
+  defaultReviewers,
+  modelCatalogs,
+  onSave,
+}: {
+  profile: WorkspaceProfile
+  active: boolean
+  defaults: WorkspaceDefaults
+  defaultReviewers: readonly ReviewerEntry[]
+  modelCatalogs: ModelCatalogs
+  onSave: Save
+}): JSX.Element {
+  const [saving, setSaving] = useState(false)
+  const [name, setName] = useState(profile.name)
+  const [changes, setChanges] = useState<WorkspaceChanges>({})
+  const [modeDraft, setModeDraft] = useState<boolean>()
+  const follow = modeDraft ?? usesDesktopDefaults(profile)
+  const settings = workspaceDraft(defaults, profile, changes, follow)
+  const switching = follow !== usesDesktopDefaults(profile)
+  const changed = switching ? changedWorkspaceFields(profile, settings) : []
+  const firstUse = usesDesktopDefaults(profile) && !profile.inactiveLaunchPins
+  const { permissionPreset, defaultResumeMode, launch, otherCli = {}, overriddenFields } = settings
+  // The switch and the workspace's own list are separate: turning the override off keeps the list for later, and null
+  // means the workspace never had one. Then the override shows a copy of the global list, which becomes the workspace's
+  // own only once it is edited or saved with the override on, so trying the switch leaves nothing behind.
+  const [reviewerOverride, setReviewerOverride] = useState(profile.reviewerOverride === true)
+  const [ownReviewers, setOwnReviewers] = useState<ReviewerEntry[] | null>(() => {
+    const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
+    return own ? [...own] : null
+  })
+  const workspaceModels = reviewerWorkspaceModels(launch, otherCli)
+  const effortErrors = [
+    profileModelEffortError(sessionCliLabel('copilot'), modelCatalogs.copilot, launch, profile.launch),
+    ...OTHER_CLIS.map(cli => profileModelEffortError(sessionCliLabel(cli), modelCatalogs[cli], otherCli[cli], profile.otherCli?.[cli])),
+  ].filter(Boolean)
+
+  return (
+    <div className="settings-card">
+      <div className="settings-card-heading">
+        <strong>{profile.name}</strong>
+        <span>{active ? 'Active' : 'Recent'}</span>
+      </div>
+      <div className="profile-path">{profile.path}</div>
+      <div className="settings-form-grid">
+        <label>Profile name
+          <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />
+        </label>
+        <div className="workspace-default-toggle">
+          <label>
+            <input type="checkbox" checked={follow} disabled={saving}
+              aria-describedby={`launch-help-${profile.id}`}
+              onChange={event => setModeDraft(event.target.checked)} />
+            Override default — use Desktop defaults for this workspace
+          </label>
+          <p id={`launch-help-${profile.id}`}>
+            {firstUse
+              ? follow
+                ? 'Uncheck to customize a copy of the current defaults.'
+                : 'Saving pins all fields, including permissions, unless you choose “Use Desktop default” for a field.'
+              : follow
+                ? 'Your saved launch settings are kept. Uncheck to restore them.'
+                : 'Check to use Desktop defaults without replacing your saved launch settings.'}
+            {follow && Object.keys(changes).length > 0 && ' Unsaved launch edits will be discarded on save.'}
+          </p>
+        </div>
+      </div>
+      {changed.length > 0 && <div className="defaults-preview" role="status">
+        <strong>Launch changes on save</strong>
+        <ul>{changed.map(field => <li key={field}>{describeField(field, profile, settings)}</li>)}</ul>
+        {changed.some(field => ACCESS_FIELDS.includes(field)) && <p className="settings-warning">
+          Review access before saving. These changes can grant broader permissions or enable unattended or remote access.
+        </p>}
+      </div>}
+      {!follow && <LaunchFields settings={settings} modelCatalogs={modelCatalogs}
+        update={patch => setChanges(current => ({ ...current, ...patch }))} />}
       <div className="other-cli-settings">
         <div className="other-cli-heading">
           <strong>Reviewers</strong>
           <span>Hidden reviewers for <code>review-meeting</code> and <code>review-and-fix-pr</code> in this workspace.</span>
         </div>
+        {/* The General workspace has no project to review, so neither flow starts hidden reviewers from it. */}
+        {profile.general ? (
+          <p className="settings-disclaimer reviewer-settings-general">Hidden reviewers start from project workspaces, not from General.</p>
+        ) : <>
         <label className="settings-row">
           <input
             type="checkbox"
-            checked={reviewerOverride === null}
-            onChange={(event) => setReviewerOverride(event.target.checked ? null : [...defaultReviewers])}
+            checked={reviewerOverride}
+            onChange={(event) => setReviewerOverride(event.target.checked)}
           />
-          Use Desktop reviewer list
+          Override the global reviewer list
         </label>
-        {reviewerOverride === null ? !profile.general && defaultReviewers.map(({ id, cli, model, reasoningEffort }, index) => {
-          const error = reviewerModelEffortError(model ?? workspaceModels[cli], reasoningEffort, modelCatalogs[cli])
-          return error && <p key={id} className="reviewer-settings-error" role="alert">Desktop reviewer {index + 1} ({sessionCliLabel(cli)}). {error}</p>
-        }) : (
+        {!reviewerOverride ? <>
+          <p className="settings-disclaimer">
+            This workspace uses the global list in Settings → Reviewers.
+            {ownReviewers?.length ? ` Its own list (${ownReviewers.length}) is kept for when the override is on again.` : ''}
+          </p>
+          {defaultReviewers.map(({ id, cli, model, reasoningEffort }, index) => {
+            const error = reviewerModelEffortError(model ?? workspaceModels[cli], reasoningEffort, modelCatalogs[cli])
+            return error && <p key={id} className="reviewer-settings-error" role="alert">Desktop reviewer {index + 1} ({sessionCliLabel(cli)}). {error}</p>
+          })}
+        </> : <>
+          {!(ownReviewers ?? defaultReviewers).length && <p className="reviewer-settings-error reviewer-settings-empty" role="status">
+            No reviewers: hidden reviewers will not start for pull request reviews or review meetings from this workspace. The
+            global list is not used while the override is on.
+          </p>}
           <ReviewerEditor
-            entries={reviewerOverride}
+            entries={ownReviewers ?? defaultReviewers}
             catalogs={modelCatalogs}
             workspaceModels={workspaceModels}
             disabled={saving}
-            onChange={setReviewerOverride}
+            minEntries={0}
+            onChange={setOwnReviewers}
           />
-        )}
+        </>}
+        </>}
       </div>
+      {effortErrors.map(error => <p key={error} className="reviewer-settings-error" role="alert">{error}</p>)}
       <div className="settings-actions">
         <button
           type="button"
-          disabled={saving}
+          disabled={saving || effortErrors.length > 0}
           onClick={() => {
-            const nextLaunch: SessionLaunchConfig = acceptsNewModelEffort(modelCatalogs.copilot, launch, profile.launch)
-              ? launch : { ...launch, reasoningEffort: 'default' }
-            const nextOtherCli = { ...otherCli }
-            const clearedEfforts: OtherCli[] = []
-            for (const cli of OTHER_CLIS) {
-              const config = otherCli[cli]
-              if (config && !acceptsNewModelEffort(modelCatalogs[cli], config, profile.otherCli?.[cli])) {
-                const { reasoningEffort: _effort, ...remaining } = config
-                nextOtherCli[cli] = remaining
-                clearedEfforts.push(cli)
-              }
-            }
+            // Saving the override on makes the shown copy of the global list the workspace's own.
+            const savedOwnReviewers = ownReviewers ?? (reviewerOverride ? defaultReviewers.map((entry) => ({ ...entry })) : null)
             setSaving(true)
             void onSave(
               window.copilotDesktopSettings.updateWorkspaceProfile(
@@ -503,28 +799,27 @@ function WorkspaceProfileEditor({
                 name,
                 permissionPreset,
                 defaultResumeMode,
-                nextLaunch,
-                Object.keys(nextOtherCli).length > 0 ? nextOtherCli : undefined,
-                reviewerOverride,
+                launch,
+                Object.keys(otherCli).length > 0 ? otherCli : undefined,
+                // General has no reviewer controls, so its saved reviewer fields are left as they are.
+                profile.general ? undefined : savedOwnReviewers ?? undefined,
+                profile.general ? undefined : reviewerOverride,
+                follow ? {} : changes,
+                follow,
               ).then((next) => {
-                if (nextLaunch !== launch) {
-                  setLaunch((current) => sameModelEffort(current, launch)
-                    ? { ...current, reasoningEffort: nextLaunch.reasoningEffort }
-                    : current)
-                }
-                if (clearedEfforts.length > 0) {
-                  setOtherCli((current) => {
-                    const updated = { ...current }
-                    for (const cli of clearedEfforts) {
-                      const config = current[cli]
-                      if (config && sameModelEffort(config, otherCli[cli])) {
-                        const { reasoningEffort: _effort, ...remaining } = config
-                        updated[cli] = remaining
-                      }
-                    }
-                    return updated
-                  })
-                }
+                // Do not discard a draft edit made while the previous save was pending.
+                const saved = next.profiles.find(item => item.id === profile.id)
+                if (saved) setModeDraft(undefined)
+                if (saved) setChanges(current => {
+                  if (follow) return {}
+                  const remaining = { ...current }
+                  for (const field of WORKSPACE_FIELDS) {
+                    if (changes[field] && changes[field] === current[field] && workspaceValue(saved, field) === workspaceValue(settings, field)
+                      && saved.overriddenFields?.includes(field) === overriddenFields.includes(field)) delete remaining[field]
+                  }
+                  return remaining
+                })
+                if (savedOwnReviewers) setOwnReviewers((current) => current ?? savedOwnReviewers)
                 return next
               }),
               `Saved profile "${name.trim() || profile.name}".`,
@@ -780,6 +1075,8 @@ function CopilotResourcesSettings({
 
 export function SettingsApp(): JSX.Element | null {
   const [snapshot, setSnapshot] = useState<DesktopSettingsSnapshot | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [reviewerDraft, setReviewerDraft] = useState<ReviewerEntry[] | null>(null)
   const [savingReviewers, setSavingReviewers] = useState(false)
   const [modelCatalogs, setModelCatalogs] = useState<ModelCatalogs>({})
@@ -787,6 +1084,7 @@ export function SettingsApp(): JSX.Element | null {
   const lastCatalogRefresh = useRef(0)
   const providerKey = snapshot ? JSON.stringify([snapshot.provider, snapshot.copilotModelCatalogRevision]) : null
   const [credentialDrafts, setCredentialDrafts] = useState<Record<string, string>>({})
+  const [installPending, setInstallPending] = useState(false)
   const [cliMaintenancePending, setCliMaintenancePending] = useState(false)
   const [capabilityCheckPending, setCapabilityCheckPending] = useState(false)
   const [cliAutoUpdatePending, setCliAutoUpdatePending] = useState(false)
@@ -794,9 +1092,21 @@ export function SettingsApp(): JSX.Element | null {
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [query, setQuery] = useState('')
   const [visibleSections, setVisibleSections] = useState<Array<{ element: HTMLElement; title: string }>>([])
+  const [storageResult, setStorageResult] = useState<LocalStorageResult | 'unavailable' | null>(null)
+  const [measuringStorage, setMeasuringStorage] = useState(false)
+  const [savingCheckpoints, setSavingCheckpoints] = useState(false)
+  const checkpointSavePending = useRef(false)
+  const preferenceEdits = useRef(new Map<string, Partial<DesktopSettingsSnapshot>>())
+  const storagePending = useRef(false)
+  const storageGeneration = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const terms = searchTerms(query)
+
+  useLayoutEffect(() => {
+    setStorageResult(null)
+    return () => { storageGeneration.current++ }
+  }, [snapshot?.turnCheckpoints])
 
   // Filtering reads the rendered text instead of a hand-kept keyword list, so a new
   // setting is findable by its label, help text and option names without extra work.
@@ -814,7 +1124,23 @@ export function SettingsApp(): JSX.Element | null {
       element,
       title: element.querySelector('h2')?.textContent ?? '',
     })))
-  }, [query, snapshot, modelCatalogs])
+  }, [query, snapshot, modelCatalogs, storageResult, measuringStorage, savingCheckpoints])
+
+  async function measureStorage(): Promise<void> {
+    if (storagePending.current || checkpointSavePending.current) return
+    storagePending.current = true
+    setMeasuringStorage(true)
+    const generation = storageGeneration.current
+    try {
+      const result = await window.copilotDesktopSettings.measureLocalStorage()
+      if (generation === storageGeneration.current) setStorageResult(result)
+    } catch {
+      if (generation === storageGeneration.current) setStorageResult('unavailable')
+    } finally {
+      storagePending.current = false
+      if (scrollRef.current) setMeasuringStorage(false)
+    }
+  }
 
   useEffect(() => {
     if (providerKey === null) return
@@ -853,11 +1179,20 @@ export function SettingsApp(): JSX.Element | null {
   }, [])
 
   useEffect(() => {
-    void window.copilotDesktopSettings.get().then(setSnapshot)
+    let active = true
+    void window.copilotDesktopSettings.get().then(
+      initial => { if (active) setSnapshot(initial) },
+      error => { if (active) setLoadError(errorMessage(error)) },
+    )
+    return () => { active = false }
+  }, [loadAttempt])
+
+  useEffect(() => {
     const unsubscribeUpdate = window.copilotDesktopSettings.onUpdateStateChanged((update) => {
       setSnapshot((previous) => (previous ? { ...previous, update } : previous))
     })
     const unsubscribePreferences = window.copilotDesktopSettings.onPreferencesChanged((preferences) => {
+      for (const key of Object.keys(preferences)) preferenceEdits.current.delete(key)
       setSnapshot((previous) => (previous ? { ...previous, ...preferences } : previous))
     })
     const unsubscribeCopilotState = window.copilotDesktopSettings.onCopilotStateChanged((copilotState) => {
@@ -874,9 +1209,17 @@ export function SettingsApp(): JSX.Element | null {
     }
   }, [])
 
-  if (!snapshot) return <div className="loading-screen"><p>Loading settings…</p></div>
+  if (!snapshot) return <div className="loading-screen">
+    {loadError === null ? <p>Loading settings…</p> : <div>
+      <p role="alert">Could not load settings. {loadError}</p>
+      <button type="button" onClick={() => { setLoadError(null); setLoadAttempt(value => value + 1) }}>Retry</button>
+    </div>}
+  </div>
 
-  const refresh = (next: DesktopSettingsSnapshot): void => setSnapshot(next)
+  const refresh = (next: DesktopSettingsSnapshot): void => {
+    preferenceEdits.current.clear()
+    setSnapshot(next)
+  }
   // Errors stay up longer than confirmations so there is time to read them.
   const notify: Notify = (text, kind = 'success') => {
     clearTimeout(noticeTimer.current)
@@ -917,20 +1260,47 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
+    const changesCheckpoints = patch.turnCheckpoints !== undefined
+    if (changesCheckpoints) {
+      if (checkpointSavePending.current) return
+      checkpointSavePending.current = true
+      storageGeneration.current++
+      setStorageResult(null)
+      setSavingCheckpoints(true)
+    }
+    const fields = Object.keys(patch) as (keyof typeof patch)[]
+    for (const key of fields) preferenceEdits.current.set(key, patch)
     setSnapshot((previous) => (previous ? { ...previous, ...patch } : previous))
     void window.copilotDesktopSettings
       .updatePreferences(patch)
       .then((next) => {
+        if (!scrollRef.current) return
         refresh(next)
         notify('Setting saved.')
       })
       .catch((error: unknown) => {
+        if (!scrollRef.current) return
         notifyError(error, 'Setting not saved')
-        // Drop the optimistic value so the control shows what is really stored.
-        void window.copilotDesktopSettings.get().then(refresh)
+        // Independent changes can fail together. Restore only fields still
+        // owned by this edit, never a later edit or an incoming broadcast.
+        const restore = (saved: DesktopSettingsSnapshot, readError?: unknown): void => {
+          const owned = fields.filter(key => preferenceEdits.current.get(key) === patch)
+          if (!scrollRef.current || !owned.length) return
+          for (const key of owned) preferenceEdits.current.delete(key)
+          const values = Object.fromEntries(owned.map(key => [key, saved[key]]))
+          setSnapshot(current => current && { ...current, ...values })
+          if (readError !== undefined) notifyError(readError, 'Setting not saved. Could not reload settings')
+        }
+        void window.copilotDesktopSettings.get().then(restore, (readError: unknown) => restore(snapshot, readError))
+      })
+      .finally(() => {
+        if (changesCheckpoints) {
+          checkpointSavePending.current = false
+          if (scrollRef.current) setSavingCheckpoints(false)
+        }
       })
   }
 
@@ -1145,6 +1515,7 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Reviewers</h2>
+        <TieredReviewEditor snapshot={snapshot} catalogs={modelCatalogs} save={save} />
         <p className="settings-disclaimer">Default reviewer list for meetings and pull requests. A workspace can set its own list.</p>
         <ReviewerEditor
           entries={reviewerDraft ?? snapshot.reviewerEntries}
@@ -1187,12 +1558,85 @@ export function SettingsApp(): JSX.Element | null {
           Ask before starting hidden reviewers
         </label>
         <p className="settings-disclaimer">
-          Off by default: hidden reviewers start as soon as your agent asks for them. The meeting tools need no sign-in, so a
-          program on this computer could start reviewers too; turn this on to be asked before each review meeting and pull
-          request review starts its reviewers. Your own request in a Copilot session to review and fix your pull request
-          already counts as the answer when only Copilot reviewers run. You are always asked for a pull request not verified
-          as opened by your GitHub account, for a repository that has repo-local CLI or MCP configuration (hooks among it),
-          and when the desktop could not read what the pull request changes.
+          Off by default for all workspaces. The meeting tools need no sign-in, so a program on this computer can
+          start reviewers. Turn this on to confirm each start. An explicit Copilot request for your own PR can count
+          as confirmation when only Copilot reviewers run and there are no permission warnings.
+        </p>
+        <p className="settings-disclaimer">
+          Even when this is off, Desktop asks if it cannot verify the PR as yours on GitHub (including PRs on other
+          hosts), cannot verify a new GitHub revision, finds repo-local CLI or MCP configuration such as hooks, or
+          cannot scan the changes. Sharing uncommitted changes in a meeting requires separate permission.
+        </p>
+        <div className="settings-row settings-deferral-row">
+          <label className="settings-row-label">
+            <input
+              type="checkbox"
+              checked={snapshot.prReviewRoundLimit}
+              onChange={(event) => updatePreference({ prReviewRoundLimit: event.target.checked })}
+            />
+            Limit pull request reviews to
+          </label>
+          <input
+            key={snapshot.prReviewMaxRounds}
+            className="settings-inline-number"
+            type="number"
+            aria-label="Maximum pull request review rounds"
+            min={MIN_PR_REVIEW_ROUNDS}
+            max={MAX_PR_REVIEW_ROUNDS}
+            step={1}
+            required
+            disabled={!snapshot.prReviewRoundLimit}
+            defaultValue={snapshot.prReviewMaxRounds}
+            onBlur={(event) => {
+              const input = event.currentTarget
+              if (!input.reportValidity()) return
+              const rounds = input.valueAsNumber
+              if (rounds !== snapshot.prReviewMaxRounds) updatePreference({ prReviewMaxRounds: rounds })
+            }}
+          />
+          <span>rounds</span>
+        </div>
+        <p className="settings-disclaimer">
+          On by default with 9 rounds. When another review round would be needed, the author records the remaining findings
+          on the pull request and proceeds with the remaining workflow steps. Changes apply to new pull request reviews.
+        </p>
+        {/* Only the checkbox and its text are its label: a click by the round field must not toggle the setting. */}
+        <div className="settings-row settings-deferral-row">
+          <label className="settings-row-label">
+            <input
+              type="checkbox"
+              checked={snapshot.minorFindingDeferral}
+              onChange={(event) => updatePreference({ minorFindingDeferral: event.target.checked })}
+            />
+            Allow minor findings to be deferred after
+          </label>
+          <input
+            key={snapshot.minorFindingDeferralRounds}
+            className="settings-inline-number"
+            type="number"
+            aria-label="Rounds before minor findings may be deferred"
+            min={MIN_MINOR_DEFERRAL_ROUNDS}
+            max={MAX_MINOR_DEFERRAL_ROUNDS}
+            step={1}
+            required
+            disabled={!snapshot.minorFindingDeferral}
+            defaultValue={snapshot.minorFindingDeferralRounds}
+            onBlur={(event) => {
+              const input = event.currentTarget
+              if (!input.reportValidity()) return
+              const rounds = input.valueAsNumber
+              if (rounds !== snapshot.minorFindingDeferralRounds) updatePreference({ minorFindingDeferralRounds: rounds })
+            }}
+          />
+          <span>rounds</span>
+        </div>
+        <p className="settings-disclaimer">
+          Off by default. When on, from that review round of a pull request review or a review meeting, reviewers may record
+          minor points (cosmetic, naming, readability, small cleanups) as follow-ups instead of holding the review open for
+          them. Follow-ups stay visible in the approval or the meeting record. Anything with a correctness, security, data or
+          test impact, anything blocking, and anything of uncertain severity is still handled as usual, and reaching the round
+          never approves a pull request or closes a meeting by itself. The close vote right after a meeting's last allowed
+          round can still go out once deferral applies.
         </p>
       </section>
 
@@ -1240,6 +1684,7 @@ export function SettingsApp(): JSX.Element | null {
           <input
             type="checkbox"
             checked={snapshot.turnCheckpoints}
+            disabled={savingCheckpoints}
             onChange={(event) => updatePreference({ turnCheckpoints: event.target.checked })}
           />
           Snapshot the working folder at each turn
@@ -1251,6 +1696,8 @@ export function SettingsApp(): JSX.Element | null {
           are removed by themselves. Turning this off deletes every snapshot. On by default.
         </p>
       </section>
+
+      <LocalStorageSettings result={storageResult} measuring={measuringStorage} savingCheckpoints={savingCheckpoints} measure={() => void measureStorage()} />
 
       <section>
         <h2>Project browsers</h2>
@@ -1316,15 +1763,26 @@ export function SettingsApp(): JSX.Element | null {
       <section>
         <h2>Workspace profiles</h2>
         {snapshot.profiles.length === 0 && <p>No workspaces yet. Choose one from the main window.</p>}
-        {snapshot.profiles.length > 0 && (
-          <div className="settings-actions">
-            <button type="button" disabled={SESSION_CLIS.some((cli) => !modelCatalogs[cli])} onClick={() => setCatalogRefresh((current) => current + 1)}>Refresh models</button>
+        {snapshot.settingsWarning && <p className="settings-warning" role="alert">{snapshot.settingsWarning}</p>}
+        {!snapshot.settingsReadOnly && <DesktopDefaultsEditor snapshot={snapshot} modelCatalogs={modelCatalogs} onSave={save} refresh={refresh} />}
+        <div className="settings-actions">
+          <button type="button" disabled={SESSION_CLIS.some((cli) => !modelCatalogs[cli])} onClick={() => setCatalogRefresh((current) => current + 1)}>Refresh models</button>
+        </div>
+        {snapshot.profiles.map((profile) => snapshot.settingsReadOnly ? (
+          <div key={profile.id} className="settings-card">
+            <strong>{profile.name} · Saved launch settings</strong>
+            <div className="profile-path">{profile.path}</div>
+            <dl className="settings-definition-list">
+              {WORKSPACE_FIELDS.map(field => <div key={field}>
+                <dt>{WORKSPACE_FIELD_LABELS[field]}</dt><dd>{displayValue(profile, field)}</dd>
+              </div>)}
+            </dl>
           </div>
-        )}
-        {snapshot.profiles.map((profile) => (
+        ) : (
           <WorkspaceProfileEditor
             key={profile.id}
             profile={profile}
+            defaults={snapshot.workspaceDefaults}
             active={profile.id === snapshot.activeProfileId}
             defaultReviewers={snapshot.reviewerEntries}
             modelCatalogs={modelCatalogs}
@@ -1511,13 +1969,32 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Desktop updates</h2>
+        <label className="settings-row">
+          <input
+            type="checkbox"
+            checked={snapshot.automaticUpdateChecks}
+            disabled={snapshot.update.status === 'unavailable'}
+            onChange={(event) => updatePreference({ automaticUpdateChecks: event.target.checked })}
+          />
+          Automatically check for and download Desktop updates
+        </label>
         <p>Desktop {snapshot.update.currentVersion}{snapshot.update.availableVersion ? ` · Available ${snapshot.update.availableVersion}` : ''}</p>
-        <p>{snapshot.update.message}</p>
+        <p role="status">{snapshot.update.message}</p>
+        {snapshot.update.canInstall && <p className="settings-disclaimer">
+          Installing puts local CLI sessions and side chats to sleep across all workspaces.
+          Desktop asks before interrupting work or disconnecting remote tabs. Tabs without a saved
+          conversation may start fresh. Finish meetings, chats, reviews and automatic tasks first.
+          Desktop asks before stopping local Windows PowerShell or verified idle Linux Bash terminals.
+          Save input, finish jobs and close other terminals first.
+          {snapshot.update.deb && <> Desktop will save the .deb in a new Copilot-CLI-Desktop folder in Downloads.
+            Wait for Desktop to quit before approving the installation, then reopen Desktop.
+            If no installer opens, use your system package manager to install the saved file.</>}
+        </p>}
         {snapshot.update.downloadPercent !== null && <progress max={100} value={snapshot.update.downloadPercent} />}
         <div className="settings-actions">
           <button
             type="button"
-            disabled={!snapshot.update.canCheck}
+            disabled={installPending || !snapshot.update.canCheck}
             onClick={() => void window.copilotDesktopSettings.checkForUpdates()
               .then(refresh, (error: unknown) => notifyError(error, 'Could not check for updates'))}
           >
@@ -1533,10 +2010,15 @@ export function SettingsApp(): JSX.Element | null {
           </button>
           <button
             type="button"
-            disabled={!snapshot.update.canInstall}
-            onClick={() => void window.copilotDesktopSettings.installUpdate()}
+            disabled={installPending || !snapshot.update.canInstall}
+            onClick={() => {
+              setInstallPending(true)
+              void window.copilotDesktopSettings.installUpdate()
+                .catch((error: unknown) => notifyError(error, 'Could not install the update'))
+                .finally(() => setInstallPending(false))
+            }}
           >
-            Install and restart
+            {snapshot.update.deb ? 'Open installer and quit' : 'Restart to update'}
           </button>
           <button type="button" onClick={() => void window.copilotDesktopSettings.openReleases()}>
             View releases

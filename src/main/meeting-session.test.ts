@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest } from './meeting-session.js'
+import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingStartReceipt } from './meeting-session.js'
 import { shareablePatch } from './meeting-messages.js'
 import { supportsTaskReporting } from './workflow-capabilities.js'
 import { PR_WORKFLOW_SKILL_NAMES } from './pr-workflow-skills.js'
@@ -38,6 +38,7 @@ test('only supported local shell-capable sessions receive task reporting instruc
       const dir = join(root,String(index))
       const env = await prepareMeetingSessionEnvironment(dir,control,process.env,capability)
       const instructions = await readFile(join(dir,'.github','instructions','meeting.instructions.md'),'utf8')
+      assert.match(instructions,/make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
       assert.equal(instructions.includes('Reporting is optional'),supportsTaskReporting(capability))
       if (!supportsTaskReporting(capability)) continue
       assert.match(instructions,/ONE shell invocation/)
@@ -84,6 +85,52 @@ test('the meeting endpoint awaits the event-log refresh before answering a host 
   } finally { release(); await server.close() }
 })
 
+test('the meeting endpoint captures the start receipt with the authenticated headers', { timeout: 5_000 }, async () => {
+  let headersReceived!: () => void
+  const headersCaptured = new Promise<void>(resolve => { headersReceived = resolve })
+  let pendingAtCapture = true
+  let routedAtCapture: string | undefined
+  let received: MeetingStartReceipt | null | undefined
+  const sessionId = '11111111-1111-4111-8111-111111111111'
+  const server = new MeetingControlServer((_tabId, _command, _body, _signal, receipt) => {
+    received = receipt
+    return { ok: true, message: 'Captured' }
+  }, undefined, undefined, undefined, (_tabId, hint) => {
+    routedAtCapture = hint
+    headersReceived()
+    return { confirmationPending: pendingAtCapture, agreed: null }
+  })
+  const session = await server.register('tab-a')
+  let answer!: (status: number) => void, failed!: (error: Error) => void
+  const response = new Promise<number>((resolve, reject) => { answer = resolve; failed = reject })
+  const outgoing = request({ host: '127.0.0.1', port: session.port, path: '/start', method: 'POST',
+    headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json', 'x-copilot-session-id': sessionId } }, (incoming) => {
+    incoming.resume()
+    incoming.on('end', () => answer(incoming.statusCode ?? 0))
+  })
+  outgoing.on('error', failed)
+  void response.catch(() => {})
+  try {
+    outgoing.flushHeaders()
+    await headersCaptured
+    assert.equal(received, undefined, 'the command awaits its body')
+    assert.equal(routedAtCapture, sessionId, 'the routing hint arrives in the headers')
+    pendingAtCapture = false
+    outgoing.end(JSON.stringify({ text: 'Review the update', sessionId }))
+    assert.equal(await response, 200)
+    assert.deepEqual(received, { confirmationPending: true, agreed: null })
+    received = undefined
+    const conflicting = await post(session.port, '/start', {
+      authorization: `Bearer ${session.token}`, 'x-copilot-session-id': sessionId,
+    }, JSON.stringify({ text: 'Review the update', sessionId: 'different-session' }))
+    assert.equal(conflicting.status, 400)
+    assert.equal(received, undefined, 'conflicting hints never reach the command handler')
+  } finally {
+    outgoing.destroy()
+    await server.close()
+  }
+})
+
 test('meeting files stay inside their meeting folder and never under .github', async () => {
   const root = await mkdtemp(join(tmpdir(), 'meeting-files-'))
   try {
@@ -116,9 +163,13 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
   const directory = await mkdtemp(join(tmpdir(), 'meeting-helper-'))
   const repo = join(directory, 'repo')
   const calls: Array<{ tabId: string; command: MeetingCommand; request: MeetingRequest }> = []
+  const startSessionHints: Array<string | undefined> = []
   const server = new MeetingControlServer((tabId, command, request) => {
     calls.push({ tabId, command, request })
     return command === 'end' ? { ok: false, message: 'This session does not host an open meeting.' } : { ok: true, message: `Meeting K7QF is open (${command}).` }
+  }, undefined, undefined, undefined, (_tabId, hint) => {
+    startSessionHints.push(hint)
+    return { confirmationPending: false, agreed: null }
   })
   try {
     await mkdir(repo)
@@ -158,6 +209,7 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
     assert.equal(sent.topic, 'login plan')
     assert.equal(sent.text.replace(/\r\n/g, '\n'), '# Plan ✓\n\n1. lock\n')
     assert.equal(sent.sessionId, env.COPILOT_AGENT_SESSION_ID, 'the helper carries CLI-provided routing metadata')
+    assert.deepEqual(startSessionHints, [sent.sessionId], 'the desktop can route a start before it reads the body')
     assert.match(sent.changes!, /\+two ✓/, 'tracked changes, UTF-8 intact')
     assert.match(sent.changes!, /new file\.txt/)
     assert.match(sent.changes!, /\+brand new/, 'untracked files are included as new files')
@@ -194,6 +246,15 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
     assert.equal(misplaced.code, 1)
     assert.match(misplaced.stderr, /Use -Reviewers only with start/)
     assert.equal(calls.length, 4, 'a misplaced -Reviewers sends nothing')
+    const retry = await run('retry-reviewer', '-SeatId', 'cli_2-a')
+    assert.equal(retry.code, 0, retry.stderr)
+    assert.deepEqual(calls.at(-1), {
+      tabId: 'tab-host', command: 'retry-reviewer', request: { topic: '', text: '', changes: null, sessionId: env.COPILOT_AGENT_SESSION_ID, seatId: 'cli_2-a' },
+    })
+    assert.equal((await run('retry-reviewer')).code, 1)
+    assert.equal((await run('retry-reviewer', '-SeatId', 'bad id')).code, 1)
+    assert.equal((await run('status', '-SeatId', 'cli_2-a')).code, 1)
+    assert.equal(calls.length, 5, 'invalid retry arguments do not reach Desktop')
   } finally {
     await server.close()
     await rm(directory, { recursive: true, force: true })
@@ -252,10 +313,16 @@ test('the helper sends a PR review file and a PR read, and pr-review needs its f
     assert.notEqual((await run('pr-review')).code, 0, 'a review needs its file')
     assert.notEqual((await run('pr-read', '-File', join(directory, 'review.json'))).code, 0, 'a read takes no file')
     assert.equal(calls.length, 2)
+    const coWork = await run('start', '-CoWork', '-Topic', 'Coordinate the tests', '-File', join(directory, 'review.json'))
+    assert.equal(coWork.code, 0, coWork.stderr)
+    assert.equal(calls.at(-1)?.command, 'start')
+    assert.equal(calls.at(-1)?.request.coWork, true)
+    assert.notEqual((await run('start', '-CoWork', '-Reviewers', '-File', join(directory, 'review.json'))).code, 0)
+    assert.equal(calls.length, 3)
   } finally { await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
-test('ordinary local chats discover both packaged PR skills and preserve existing skill directories', async () => {
+test('ordinary local chats discover packaged skills and preserve existing skill directories', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pr-chat-'))
   try {
     const tools = join(process.cwd(), 'resources', 'pr-workflows')
@@ -265,6 +332,8 @@ test('ordinary local chats discover both packaged PR skills and preserve existin
     const env = await prepareMeetingSessionEnvironment(directory, control, {COPILOT_SKILLS_DIRS: 'existing'}, capability, {tools, state})
     assert.equal(env.COPILOT_SKILLS_DIRS, 'existing,' + join(tools, 'skills'))
     assert.equal(env.COPILOT_DESKTOP_PR_STATE, state)
+    const instructions = await readFile(join(directory, '.github', 'instructions', 'meeting.instructions.md'), 'utf8')
+    assert.match(instructions, /invokes \/report-desktop-issue .*--guide report-desktop-issue/)
     for (const name of PR_WORKFLOW_SKILL_NAMES) {
       const guide = await readFile(join(tools, 'skills', name, 'SKILL.md'), 'utf8')
       assert.match(guide, new RegExp('name: ' + name))
@@ -349,10 +418,20 @@ test('pr-reviewers and pr-wait pass actions, PR targets, wait timeouts, and JSON
       assert.equal(finished.code, 0, finished.stderr)
       assert.deepEqual(JSON.parse(finished.stdout.trim()), { done: false, command: 'pr-reviewers', action: 'finish', pr: null, head: null, base: null, text: null, wait: null })
 
+      const capped = await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', 'note-41', '-ConfirmedRemoteRecord')
+      assert.equal(capped.code, 0, capped.stderr)
+      assert.equal(calls.at(-1)?.request.action, 'round-limit')
+      assert.equal(calls.at(-1)?.request.recordId, 'note-41')
+      assert.equal(calls.at(-1)?.request.confirmedRemoteRecord, true)
+      assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit')).code, 0)
+      for (const invalid of ['note-41\nextra', 'note-41\n', 'n'.repeat(65)]) {
+        assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', invalid)).code, 0)
+      }
+      assert.notEqual((await run('pr-reviewers', '-Action', 'finish', '-RecordId', 'note-41')).code, 0)
       assert.notEqual((await run('pr-reviewers', '-Action', 'bogus')).code, 0)
       assert.notEqual((await run('pr-reviewers', '-Action', 'round', '-Head', 'c'.repeat(40))).code, 0, 'round requires -File')
       assert.notEqual((await run('pr-reviewers', '-Action', 'wait', '-Wait', '999')).code, 0)
-      assert.equal(calls.length, 4)
+      assert.equal(calls.length, 5)
   } finally {
     await server.close()
     await rm(directory, { recursive: true, force: true })

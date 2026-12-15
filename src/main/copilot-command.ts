@@ -63,6 +63,8 @@ export interface CopilotCapabilities {
   remoteSessions: boolean
   plugins: boolean
   acp: boolean
+  /** `-C <directory>`: the session works in that folder, and a resumed session moves there for good. */
+  changeDirectory?: boolean
   supportedOptions: string[]
   probeFailed: boolean
 }
@@ -74,6 +76,7 @@ export const EMPTY_COPILOT_CAPABILITIES: CopilotCapabilities = {
   remoteSessions: false,
   plugins: false,
   acp: false,
+  changeDirectory: false,
   supportedOptions: [],
   probeFailed: false,
 }
@@ -88,6 +91,7 @@ export function parseCopilotCapabilities(helpText: string): CopilotCapabilities 
     remoteSessions: hasOption('--remote') && hasOption('--connect'),
     plugins: /\bcopilot plugins?\b|--plugin-dir|\/plugins/.test(helpText),
     acp: hasOption('--acp'),
+    changeDirectory: /^\s*-C <directory>/m.test(helpText),
     supportedOptions,
     probeFailed: false,
   }

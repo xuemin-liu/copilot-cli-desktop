@@ -1,3 +1,4 @@
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -24,9 +25,9 @@ if (!process.versions.electron) {
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
-    execFileSync('git', ['init', '-q'], { cwd: workspace })
+    execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
     await writeFile(join(workspace, 'a.txt'), 'tab lifecycle fixture\n')
-    execFileSync('git', ['add', 'a.txt'], { cwd: workspace })
+    execFileSync('git', ['add', 'a.txt'], { cwd: workspace, stdio: 'pipe' })
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,

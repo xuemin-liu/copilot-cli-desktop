@@ -272,6 +272,28 @@ different: the pre-spawn snapshot, start time and unique worktree name prove it 
 request is live even if discovery happens after that request was written. Replacing a process or monitor, truncating the
 log, or skipping an oversized event clears the reader's authorization and pending Desktop-prompt expectation.
 
+### Follow-up meeting (issues #396 and #400)
+
+One message can ask for a plan review and a later review of the implemented patch. After the plan review closes with
+agreement and the person's prerequisites are met, the native Copilot host can request the second meeting from that
+agreed-close turn. Desktop asks the person to confirm the proposed topic, hidden reviewers, and any attached patch.
+Cancel is the default. The attachment is shared with reviewers in the meeting, including agents who join by ID.
+
+A user-started meeting in a bound native session enables one confirmation request. Desktop records the meeting, the
+session, and the workspace when the first meeting starts. It latches agreement at close and keeps the record for up to
+two hours. The follow-up must come from that meeting's positively identified agreed-close delivery in the same
+session, process, and workspace. `/deliver-pr` uses its own continuation. A follow-up cannot enable another one.
+
+Desktop validates and reserves the request under the tab's meeting command queue, then releases the queue while the
+person answers. Concurrent starts fail during the confirmation. For starts received during an agreed delivery,
+Desktop uses the authenticated headers to capture the proposed conversation's log boundary. After verifying
+session ownership, it can use a fresh user turn only if the complete prompt was already in that log when the
+headers arrived. On approval, Desktop refreshes the session log in the queue and checks the same delivery,
+reservation, session, and checkout before starting. The usual reviewer approval setting applies.
+
+The confirmation has up to two minutes for an answer. A decline, disconnect, expiry, session reset, turn end, or
+shutdown ends the attempt. To recover, the person can ask for another meeting in a new message.
+
 ### Switching sessions inside one tab
 
 CLI 1.0.105 can retain both sessions' `inuse.<pid>.lock` files after `/resume`, so a lock alone cannot identify which

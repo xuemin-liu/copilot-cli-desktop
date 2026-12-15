@@ -1,6 +1,7 @@
 // Real Electron/Chromium check: a session that keeps Local Overrides to itself. Its DevTools starts with defaults instead
 // of the shared settings, its folders and its Local Overrides switch stay its own, and none of it reaches the shared
 // sessions, while it is open or after an app restart.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

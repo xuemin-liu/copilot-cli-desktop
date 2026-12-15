@@ -5,7 +5,7 @@ import { recordHolderAlive } from './process-identity.js'
 import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isDaemonAlive, sendControl } from './control-client.js'
+import { isDaemonAlive, parseLogTail, sendControl } from './control-client.js'
 import { browserCommand } from './browser-control.js'
 import { terminalCommand } from './terminal-control.js'
 import {
@@ -194,7 +194,7 @@ async function restart(): Promise<void> {
 async function remoteLogs(tail: number): Promise<void> {
   const saved = await getLiveState()
   if (saved) {
-    const current = await sendControl(saved, '/logs')
+    const current = await sendControl(saved, `/logs?tail=${tail}`)
     for (const line of (current.logs ?? []).slice(-tail)) console.log(line)
     return
   }
@@ -261,7 +261,8 @@ Usage:
                       [--output-format text|json] [--silent]
                       [--autopilot] [--max-ai-credits N] [--share PATH]
   copilot-desktop restart
-  copilot-desktop logs [--tail N]
+  copilot-desktop logs [--tail N]  (default 80, range 1-10000)
+                      Up to 500 live lines including an unfinished prompt, or 10000 from the stopped log.
   copilot-desktop stop
   copilot-desktop terminal list|read <id> [cursor]|interrupt <id>|close <id>
   copilot-desktop terminal request <absolute-request.json>
@@ -274,6 +275,8 @@ Usage:
   copilot-desktop browser scroll <page-id> <frame-id> <pixels> [snapshot-id node-id]
   copilot-desktop browser activate <page-id> <frame-id> <snapshot-id> <node-id>
   copilot-desktop browser test-targets [frame-id]
+  copilot-desktop browser window <page-id> <pop-out|return>
+  copilot-desktop browser recordings|recording <recording-id>
   copilot-desktop browser test <absolute-plan.json> [new-absolute-report.json]
 
 The controller runs in the background and binds its private control API to
@@ -301,9 +304,9 @@ async function main(): Promise<void> {
     case 'stop': await stop(); break
     case 'restart': await restart(); break
     case 'logs': {
-      const tailIndex = args.indexOf('--tail')
-      const requested = tailIndex >= 0 ? Number(args[tailIndex + 1]) : 80
-      if (!Number.isInteger(requested) || requested < 1 || requested > 10_000) {
+      const requested = args.length === 1 ? 80
+        : args[1] === '--tail' && args.length === 3 ? parseLogTail(args[2]!) : null
+      if (requested === null) {
         throw new Error('--tail must be an integer between 1 and 10000')
       }
       await remoteLogs(requested)

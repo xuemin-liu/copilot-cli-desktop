@@ -12,10 +12,13 @@ import {
   ghPagedItems,
   ghConfigMayKnowHost,
   ghEnterpriseChildEnv,
+  gitCredentialHeaders,
+  hasPrReviewLimitRecord,
   hashSeatReceiptToken,
   isVerifiedGitea,
   isItemExplicitApproval,
   resolveTrustedForgeEndpoint,
+  reviewOriginMatchesPull,
   resolveVerifiedForgeKind,
   verifySeatOutcomeFromSnapshot,
   type ForgePullEvidenceSnapshot,
@@ -23,6 +26,8 @@ import {
 import type { GitRunner } from './git-runner.js'
 
 interface PrForgeModule {
+  gitCredentialFor: (forge: string, username: string, password: string) => Record<string, string> | null
+  buildAuthHeaders: (cred: Record<string, string> | null) => Record<string, string>
   evaluateRevisionApprovals: (opts: Record<string, unknown>) => { approvalForHead: boolean }
   forgePaginateArray: (
     endpoint: { forge: string; httpOrigin: string },
@@ -706,6 +711,9 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
   let nextNoteId = 700
   let redirectMode = false
   let targetBranchTipSha = BASE_1
+  let sourceBranchTipSha = HEAD_1
+  let mrTargetBranch = 'main'
+  let retargetOnBranchRead = false
 
   const gitlabServer = createServer(async (req, res) => {
     if (redirectMode) {
@@ -724,8 +732,17 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
       return
     }
     if (url.pathname === '/api/v4/projects/team%2Fsub%2Fapp/repository/branches/main') {
+      if (retargetOnBranchRead) {
+        mrTargetBranch = 'release'
+        retargetOnBranchRead = false
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ name: 'main', commit: { id: targetBranchTipSha } }))
+      return
+    }
+    if (url.pathname === '/api/v4/projects/55/repository/branches/feat%2Fgl') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ name: 'feat/gl', commit: { id: sourceBranchTipSha } }))
       return
     }
     if (url.pathname === '/api/v4/projects/team%2Fsub%2Fapp/merge_requests/7') {
@@ -737,7 +754,7 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
         target_project_id: 55,
         source_project_id: 55,
         source_branch: 'feat/gl',
-        target_branch: 'main',
+        target_branch: mrTargetBranch,
         // Merge-base (`diff_refs.base_sha`) stays at BASE_1 even when target branch `main` advances to BASE_2!
         diff_refs: { head_sha: HEAD_1, base_sha: BASE_1 },
       }))
@@ -851,6 +868,41 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
         claimedEvidenceKeys: new Set(),
       })
       assert.equal(staleVerify, null, 'Desktop GitLab verification rejects approval bound to BASE_1 after target branch tip moves to BASE_2')
+
+      const handoffOptions = {
+        endpoint: glEp! as Parameters<typeof fetchForgePullEvidence>[0]['endpoint'],
+        userDataDir: dir, projectCwd: dir, runner: null, liveBranchTips: true,
+      }
+      const heading = '🤖 Review round limit reached'
+      const noteId = ++nextNoteId
+      notes.push({
+        id: noteId,
+        author: { id: 21, username: 'bob' },
+        body: `${heading}\nLive head: ${HEAD_1}\nLive base: ${BASE_2}\nOne finding remains.\n`,
+      })
+      const beforePush = await fetchForgePullEvidence(handoffOptions)
+      assert.equal(hasPrReviewLimitRecord(beforePush, String(noteId), heading), true)
+
+      const advancedSourceSha = '2'.repeat(40)
+      sourceBranchTipSha = advancedSourceSha
+      const rechecked = await fetchForgePullEvidence({ ...handoffOptions, metadataOnly: true })
+      assert.equal(rechecked.head, advancedSourceSha, 'handoff uses the source branch tip while GitLab still reports the old diff')
+      assert.equal(rechecked.base, BASE_2)
+      assert.equal(rechecked.items.length, 0)
+      const refreshed = await fetchForgePullEvidence(handoffOptions)
+      assert.equal(hasPrReviewLimitRecord(refreshed, String(noteId), heading), false, 'the note for the previous tip is stale')
+      sourceBranchTipSha = ''
+      await assert.rejects(fetchForgePullEvidence(handoffOptions), /did not return both live branch tips/)
+      sourceBranchTipSha = HEAD_1
+
+      retargetOnBranchRead = true
+      await assert.rejects(
+        fetchForgePullEvidence({ ...handoffOptions, metadataOnly: true }),
+        /merge request state or branches changed while checking the branch tips/,
+      )
+      assert.equal(mrTargetBranch, 'release')
+      mrTargetBranch = 'main'
+      notes.pop()
     } finally {
       if (prevGlTok === undefined) delete process.env.GITLAB_TOKEN
       else process.env.GITLAB_TOKEN = prevGlTok
@@ -953,6 +1005,23 @@ test('pr-seat-receipt.mjs stops at its deadline when the desktop never answers, 
     await closeServer(receiptServer)
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('nested checkout review binds the PR URL to the remote repository, not just its host', () => {
+  const url = 'http://forge:3000/org/service/pulls/12'
+  const origin = 'http://forge:3000/org/service.git'
+  assert.ok(reviewOriginMatchesPull(origin, url, 12))
+  assert.ok(reviewOriginMatchesPull('ssh://git@forge:2222/org/service.git', url, 12))
+  assert.ok(reviewOriginMatchesPull('git@github.com:Org/Service.git', 'https://github.com/org/service/pull/12/files', 12))
+  assert.ok(reviewOriginMatchesPull('https://gitlab.com/org/team/service.git', 'https://gitlab.com/org/team/service/-/merge_requests/12', 12))
+  assert.ok(reviewOriginMatchesPull('https://bitbucket.org/org/service', 'https://bitbucket.org/org/service/pull-requests/12', 12))
+  assert.ok(reviewOriginMatchesPull('https://dev.azure.com/org/project/_git/service', 'https://dev.azure.com/org/project/_git/service/pullrequest/12', 12))
+  for (const changed of ['http://other:3000/org/service.git', 'http://forge:3001/org/service.git',
+    'http://forge:3000/org/other.git', 'http://forge:3000/another/service.git', '/local/origin.git']) {
+    assert.equal(reviewOriginMatchesPull(changed, url, 12), false, changed)
+  }
+  assert.equal(reviewOriginMatchesPull(origin, url, 13), false)
+  assert.equal(reviewOriginMatchesPull(origin, url.replace('/pulls/', '/issues/'), 12), false)
 })
 
 test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged chatter, round acknowledgements, SSH custom ports, and unknown-host probing', async () => {
@@ -2036,7 +2105,10 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     position: index + 1,
     user: { id: 7, login: 'alice' },
     body: `Non-blocking: ${tag} inline note ${index}`,
-    original_commit_id: HEAD_1,
+    // As Gitea sends them: `original_commit_id` is always "" for review comments, and `commit_id` can name the commit
+    // that last touched the line (BASE_2 here), not the revision the review was made on.
+    original_commit_id: '',
+    commit_id: index % 2 === 0 ? BASE_2 : '',
     created_at: '2026-11-26T00:00:30Z',
     updated_at: '2026-11-26T00:00:30Z',
   }))
@@ -2097,6 +2169,8 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     const snapJson = JSON.parse(snap.stdout)
     assert.equal(snapJson.newInline.length, manyInline.length, 'every inline comment of the review is read')
     assert.equal(snapJson.newInline.at(-1).id, manyInline.at(-1)!.id)
+    assert.deepEqual([...new Set(snapJson.newInline.map((item: { commitId: unknown }) => item.commitId))], [HEAD_1],
+      'each inline comment is dated to the revision its review was made on')
     assert.equal(reviewCommentRequests, 1, 'the per-review comments are read once, not page after page')
     assert.equal(snapJson.approvalForHead, false, 'a dismissed approval does not approve the head')
     assert.equal(snapJson.approvedReview, false)
@@ -2111,6 +2185,8 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     assert.equal(endpoint?.forge, 'gitea')
     const evidence = await fetchForgePullEvidence({ endpoint: endpoint!, userDataDir: dir, projectCwd: dir, runner: null })
     assert.equal(evidence.items.filter((item) => item.kind === 'inline').length, manyInline.length)
+    assert.deepEqual([...new Set(evidence.items.filter((item) => item.kind === 'inline').map((item) => item.commitId))], [HEAD_1],
+      'Desktop dates them to the review too, not to "" or the stale commit')
     assert.equal(reviewCommentRequests, 1, 'Desktop reads the per-review comments once too')
     const dismissed = evidence.items.find((item) => item.kind === 'review' && item.id === 12)!
     assert.equal(dismissed.state, 'DISMISSED')
@@ -2137,6 +2213,27 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     await closeServer(giteaServer)
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a GitLab access or OAuth token from Git is sent as Bearer, and a CI job token as JOB-TOKEN, in Desktop and the scripts', async () => {
+  const forge = await import(pathToFileURL(join(TOOLS_DIR, 'pr-forge.mjs')).href) as PrForgeModule
+  // GitLab's REST API takes no Basic auth, and PRIVATE-TOKEN refuses an OAuth token (username oauth2).
+  for (const username of ['alice', '', 'oauth2']) {
+    const expected = { authorization: 'Bearer glpat-secret' }
+    assert.deepEqual(gitCredentialHeaders('gitlab', username, 'glpat-secret'), expected, `Desktop, username "${username}"`)
+    assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitlab', username, 'glpat-secret')), expected, `scripts, username "${username}"`)
+  }
+  // A job token is not a Bearer token: GitLab documents its own header for it.
+  assert.deepEqual(gitCredentialHeaders('gitlab', 'gitlab-ci-token', 'job-secret'), { 'job-token': 'job-secret' })
+  assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitlab', 'gitlab-ci-token', 'job-secret')), { 'job-token': 'job-secret' })
+  // Other forges keep what they had.
+  const basic = `Basic ${Buffer.from('alice:pw').toString('base64')}`
+  assert.deepEqual(gitCredentialHeaders('gitea', 'alice', 'pw'), { authorization: basic })
+  assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitea', 'alice', 'pw')), { authorization: basic })
+  assert.deepEqual(gitCredentialHeaders('gitea', '', 'pw'), { authorization: 'token pw' })
+  assert.deepEqual(gitCredentialHeaders('gitee', 'alice', 'pw'), { authorization: 'Bearer pw' })
+  assert.deepEqual(gitCredentialHeaders('gitlab', 'alice', ''), {})
+  assert.equal(forge.gitCredentialFor('gitlab', 'alice', ''), null)
 })
 
 test('pr-forge.mjs: a GitHub review dismissed after its "Approved at" body approves nothing', async () => {

@@ -4,6 +4,7 @@
 // Covered: the seat is started interactively in its own checkout, given a first prompt, and joined by the desktop once
 // it can take messages; the first round waits for it; its review and its vote count; a message that cannot be typed
 // into it takes the seat out of the meeting with the reason, instead of holding the round; nothing is left behind.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
@@ -126,8 +127,7 @@ if (!process.versions.electron) {
     await writeFile(join(repo, 'service.ts'), 'export const version = 2 // not committed\n')
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo, 'read-only')
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'read-only', 'new')
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerAllowAll: true, reviewerStartPrompt: true,
       reviewerEntries: [{ id: 'copilot-high', cli: 'copilot', reasoningEffort: 'high' }],

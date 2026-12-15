@@ -1,3 +1,5 @@
+import { ProjectSchedules } from './ProjectSchedules.js'
+import { sessionStatus } from './SessionStatus.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { JSX, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react'
@@ -18,19 +20,10 @@ import { WorkflowAutomations } from './WorkflowAutomations.js'
 import { DeliveryQueue } from './WorkflowDeliveries.js'
 import type { WorkflowDelivery } from '../../main/workflow-deliveries.js'
 import type { WorkflowTask } from '../../main/workflow-types.js'
+import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 
 /** Statuses of a tab with a process, which keeps the version it started with until it is restarted. */
 const LIVE_STATUSES: ReadonlySet<SessionLifecycleStatus> = new Set(['starting', 'running', 'approval-needed', 'stopping'])
-
-const STATUS_LABEL: Record<SessionLifecycleStatus, string> = {
-  dormant: 'Not running',
-  starting: 'Starting',
-  running: 'Open',
-  'approval-needed': 'Needs approval',
-  stopping: 'Stopping',
-  completed: 'Completed',
-  crashed: 'Crashed',
-}
 
 function readSidebarPreference(key: string): string | null {
   try {
@@ -91,16 +84,23 @@ interface HeaderAction {
 export interface SidebarProps {
   workflowAutomation?: import('../../main/types.js').DesktopState['workflowAutomation']
   workflowAutomaticPaused?:boolean
+  projectSchedules?: import('../../main/types.js').DesktopState['projectSchedules']
+  projectScheduleError?: string | null
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null
   workflowFollowupDefaults?: readonly import('../../main/workflow-followups.js').FollowupDefault[]
   workflowFollowups?: readonly import('../../main/workflow-followups.js').FollowupGrant[]
   workflowPrPosts?: readonly import('../../main/types.js').PrPostView[]
   workflowPrPostsError?: string | null
+  /** Keep going loops and scheduled prompts that may need the person (Needs you). */
+  keepGoing?: readonly import('../../main/keep-going.js').KeepGoingView[]
+  schedules?: readonly import('../../main/workflow-schedules.js').ScheduleView[]
   workflowFollowupError?: string | null
   workflowDeliveries?: readonly WorkflowDelivery[]
   workflowDeliveryError?: string | null
   workflowTasks?: readonly WorkflowTask[]
+  tieredReviewDefault?: import('../../main/types.js').DesktopState['tieredReviewDefault']
+  tieredReviews?: import('../../main/types.js').DesktopState['tieredReviews']
   workflowError?: string | null
   profiles: WorkspaceProfile[]
   tabs: DesktopSessionTab[]
@@ -125,9 +125,10 @@ export interface SidebarProps {
   onActivateTab: (tabId: string) => void
   onPopOutTab: (tabId: string) => void
   onRenameTab: (tabId: string, currentTitle: string) => void
-  onCloseTab: (tabId: string) => void
+  onCloseTab: (tabId: string, options?: SessionCloseOptions) => void
   onRestartTab: (tabId: string) => void
   onUnloadTab: (tabId: string) => void
+  onSwitchAgent?: (tabId: string) => void
   onCreateTab: (profileId: string) => void
   onCreateTabWithAttachments: () => void
   onFanOut: () => void
@@ -138,10 +139,12 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
+  projectSchedules = [], projectScheduleError = null,
   workflowAutomation={rules:[],previews:[]},workflowAutomaticPaused=false,workflowPausedProjects=[],workflowAutomationError,
-  workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,
+  workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,keepGoing=[],schedules=[],
   workflowDeliveries = [], workflowDeliveryError,
   workflowTasks = [], workflowError,
+  tieredReviewDefault, tieredReviews = [],
   profiles,
   tabs,
   meetings = [],
@@ -166,6 +169,7 @@ export function Sidebar({
   onCloseTab,
   onRestartTab,
   onUnloadTab,
+  onSwitchAgent,
   onCreateTab,
   onCreateTabWithAttachments,
   onFanOut,
@@ -424,14 +428,8 @@ export function Sidebar({
     ? profiles.flatMap((profile) => orderTabs(regularTabs.filter((tab) => tab.workspaceProfileId === profile.id)))
     : orderTabs(regularTabs)
   const sessionButton = (tab: DesktopSessionTab, workspaceName?: string, compactIndex?: number): JSX.Element => {
-    // Live detail (which tools run now) only while the process is running and no approval is pending.
-    const detail = tab.status === 'running' && tab.activityDetail ? tab.activityDetail : null
-    const statusLabel = detail
-      ? formatActivityLabel(detail)
-      : tab.status === 'running' && tab.activity ? (tab.activity === 'working' ? 'Working' : 'Idle')
-        : STATUS_LABEL[tab.status]
-    const elapsed = detail ? formatElapsed(detail.since, now) : null
-    const statusClass = tab.status === 'running' && tab.activity ? tab.activity : tab.status
+    const { kind: statusClass, label: statusLabel, detail } = sessionStatus(tab)
+    const secondary = detail ? `${formatActivityLabel(detail)} · ${formatElapsed(detail.since, now)}` : ''
     const outdatedCli = !tab.cli && isCopilotVersionOutdated(tab.cliVersion, installedCliVersion)
     // Another CLI's tab that runs a different version than a launch would now: updated, or moved to another release
     // channel, since it started. Only a tab with a process; one not running starts the installed version anyway.
@@ -467,11 +465,17 @@ export function Sidebar({
     const quotaAlertSummary = quotaAlert.severity !== 'normal' && quotaAlert.window && quotaAlert.window.usedPercent !== null
       ? `${quotaAlert.window.label} limit ${Math.round(quotaAlert.window.usedPercent)}% used${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow) ? `, resets ${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow)}` : ''}`
       : null
-    const label = `${compactIndex !== undefined ? `${compactIndex + 1}: ` : ''}${tab.title}${cliLabel && cliLabel !== tab.title ? ` (${cliLabel})` : ''}${worktreeLabel ? ` (worktree ${worktreeLabel})` : ''}${fanOutLabel ? ` [${fanOutLabel}]` : ''}${meetingLabel ? ` [${meetingLabel}]` : ''} — ${statusLabel}${elapsed ? ` · ${elapsed}` : ''}${versionLabel ? ` — ${versionLabel}` : ''}${quotaAlertSummary ? ` — ${quotaAlertSummary}` : ''}${workspaceName ? ` — ${workspaceName}` : ''}`
+    const label = `${compactIndex !== undefined ? `${compactIndex + 1}: ` : ''}${tab.title}${cliLabel && cliLabel !== tab.title ? ` (${cliLabel})` : ''}${worktreeLabel ? ` (worktree ${worktreeLabel})` : ''}${fanOutLabel ? ` [${fanOutLabel}]` : ''}${meetingLabel ? ` [${meetingLabel}]` : ''} — ${statusLabel}${secondary ? ` · ${secondary}` : ''}${versionLabel ? ` — ${versionLabel}` : ''}${quotaAlertSummary ? ` — ${quotaAlertSummary}` : ''}${workspaceName ? ` — ${workspaceName}` : ''}`
     const busy = tab.status === 'starting' || tab.status === 'stopping'
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
+        {onSwitchAgent && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
+          <button type="button" className="session-switch-agent" aria-haspopup="dialog"
+            disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
+            title={`Switch AI agent for ${tab.title}`}
+            onClick={() => { setOpenActionsTabId(null); onSwitchAgent(tab.id) }}>Switch AI agent…</button>
+        )}
         {!tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
           onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}
         {!tab.remote && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-restart" disabled={busy}
@@ -480,8 +484,9 @@ export function Sidebar({
           aria-label={`Unload ${tab.title}`} title="Unload session: stop it to free its memory and keep the tab to resume later"
           onClick={() => { setOpenActionsTabId(null); onUnloadTab(tab.id) }}>☾</button>}
         <button type="button" className="icon-button session-close" aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
-          title={tab.sideChat ? 'Close side chat — keep the main session running' : 'Close session'}
-          onClick={() => { setOpenActionsTabId(null); onCloseTab(tab.id) }}>×</button>
+          title={sessionCloseButtonTitle(tab, tabs)}
+          onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
+          onClick={(event) => { setOpenActionsTabId(null); onCloseTab(tab.id, { skipConfirm: shouldSkipCloseConfirm(event), source: 'sidebar' }) }}>×</button>
       </div>
     )
     const tabQuotaSnapshot = quotaSnapshot
@@ -510,15 +515,14 @@ export function Sidebar({
     >
       <span className={`sidebar-status-dot tab-status-${statusClass}`} aria-hidden="true" />
       <span className={`sidebar-session-title${quotaColorClass}`}>{compactIndex !== undefined ? compactIndex + 1 : tab.title}</span>
-      {compactIndex === undefined && <span className={`sidebar-session-status${outdatedCli || changedCli ? ' cli-version-outdated' : ''}`}>
-        {outdatedCli ? 'Old CLI' : changedCli ? 'CLI changed' : detail ? elapsed : statusLabel}
-      </span>}
-      {compactIndex === undefined && (detail || worktreeLabel || fanOutLabel || meetingLabel || cliLabel) && <span className="sidebar-session-activity">
+      {compactIndex === undefined && <span className="sidebar-session-status">{statusLabel}</span>}
+      {compactIndex === undefined && (detail || outdatedCli || changedCli || worktreeLabel || fanOutLabel || meetingLabel || cliLabel) && <span className="sidebar-session-activity">
+        {(outdatedCli || changedCli) && <span className="cli-version-outdated">{outdatedCli ? 'Old CLI' : 'CLI changed'} </span>}
         {cliLabel && <span className="session-cli-chip" title={`This tab runs ${cliLabel}${tab.cliVersion ? ` ${tab.cliVersion}` : ''}`}>{cliLabel}</span>}
         {meetingLabel && <span className={`session-meeting-chip${meeting?.stage === 'paused' ? ' session-meeting-paused' : ''}`} title={meetingLabel}>⇄ {meeting!.id}{hosting ? ' host' : ''} · R{meeting!.round}</span>}
         {fanOutLabel && <span className="session-fanout-chip" title={`Started together: ${fanOutLabel}`}>{fanOutLabel}</span>}
         {worktreeLabel && <span className="session-worktree-chip" title={`Worktree ${tab.worktree?.path ?? ''}`}>⎇ {worktreeLabel}</span>}
-        {detail ? statusLabel : ''}
+        {secondary}
       </span>}
     </button>
     <button
@@ -528,6 +532,7 @@ export function Sidebar({
         else actionsToggleButtons.current.delete(tab.id)
       }}
       className="icon-button sidebar-session-actions-toggle"
+      data-session-actions-toggle-id={tab.id}
       aria-label={`Actions for ${tab.title}`}
       title={`Actions for ${tab.title}`}
       aria-expanded={openActionsTabId === tab.id}
@@ -660,8 +665,11 @@ export function Sidebar({
         ))}
       </div>, document.body)}
 
-      <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts)} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
-      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null} />}
+      <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
+      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
+        profiles={profiles} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
+      {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
+        paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
       {!collapsed && <WorkflowAutomations profiles={profiles} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
       {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
       {searchOpen && (

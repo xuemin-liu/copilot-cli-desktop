@@ -30,9 +30,11 @@ export interface NewTabInput {
   permissionWarning: string | null
   remote: boolean
   lastSessionId?: string | null
+  catalogId?: string
   lastActivityAt?: number
   sideChat?: true
   sideParentTabId?: string
+  sideForkSourceId?: string
   canFork?: boolean
   /** Nobody named the session: the title follows the name Copilot gives it. */
   autoTitle?: boolean
@@ -40,6 +42,8 @@ export interface NewTabInput {
   renamePending?: boolean
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. */
   withholdAutoStart?: boolean
+  /** A folder repair still has to move this Copilot session to its folder on its next resume. */
+  moveOnResume?: boolean
   launchWorktree?: boolean
   launchWorktreePath?: string
   privateOverrides?: boolean
@@ -74,9 +78,12 @@ export function createBackgroundTab(state: TabsState, input: NewTabInput, maxTem
   }
 }
 
-/** A saved tab listed without starting its process; it takes focus only when nothing else has it. */
-export function addDormantTab(state: TabsState, input: NewTabInput, maxTabs = MAX_SESSION_TABS): TabsState {
-  return { tabs: [...state.tabs, newTab(state, input, 'dormant', maxTabs)], activeTabId: state.activeTabId ?? input.id }
+/** A saved tab listed without starting its process. Background restores leave focus where it is. */
+export function addDormantTab(state: TabsState, input: NewTabInput, maxTabs = MAX_SESSION_TABS, takeFocusWhenEmpty = true): TabsState {
+  return {
+    tabs: [...state.tabs, newTab(state, input, 'dormant', maxTabs)],
+    activeTabId: state.activeTabId ?? (takeFocusWhenEmpty ? input.id : null),
+  }
 }
 
 function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleStatus, maxTabs: number): DesktopSessionTab {
@@ -94,6 +101,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),
     workspaceProfileId: input.workspaceProfileId,
     lastSessionId: input.lastSessionId ?? null,
+    ...(input.catalogId ? { catalogId: input.catalogId } : {}),
     status,
     processId: null,
     cliVersion: input.cliVersion,
@@ -104,6 +112,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     lastActivityAt: input.lastActivityAt ?? Date.now(),
     ...(input.sideChat ? { sideChat: true as const } : {}),
     ...(input.sideParentTabId ? { sideParentTabId: input.sideParentTabId } : {}),
+    ...(input.sideChat && input.sideForkSourceId ? { sideForkSourceId: input.sideForkSourceId } : {}),
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
     ...(input.launchWorktree !== undefined ? { launchWorktree: input.launchWorktree } : {}),
     ...(input.launchWorktreePath ? { launchWorktreePath: input.launchWorktreePath } : {}),
@@ -111,6 +120,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),
     ...(input.renamePending ? { renamePending: true as const } : {}),
     ...(input.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
+    ...(input.moveOnResume ? { moveOnResume: true as const } : {}),
     ...(input.tempReviewer ? { tempReviewer: input.tempReviewer } : {}),
     ...(input.reviewer ? { reviewer: true as const } : {}),
   }

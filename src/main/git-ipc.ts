@@ -7,7 +7,7 @@ import { isValidSessionId } from './session-id.js'
 /** The few `webContents` members the Git IPC needs, so the handlers can be tested without Electron. */
 export interface GitIpcSender {
   id: number
-  on(event: 'render-process-gone' | 'did-start-loading' | 'destroyed', listener: () => void): unknown
+  on(event: 'render-process-gone' | 'did-navigate' | 'destroyed', listener: () => void): unknown
 }
 
 export interface GitIpcEvent {
@@ -21,6 +21,8 @@ export interface GitIpcDeps {
   /** Throws unless the frame is the app shell and no exclusive operation (migration) is running. */
   assertTrustedSender(event: GitIpcEvent): void
   isMainWindowSender(event: GitIpcEvent): boolean
+  /** A window other than the main one that shows a Git tab of this workspace, and only of this one. */
+  isGitWindowSender?(event: GitIpcEvent, profileId: string): boolean
   /** The turn checkpoint store, or null when the feature is off or Git is unavailable. */
   checkpoints?(): Promise<CheckpointStore | null>
 }
@@ -93,9 +95,12 @@ function boundedInteger(value: unknown, label: string, min: number, max: number)
 
 export function registerGitIpc(deps: GitIpcDeps): void {
   const watched = new Set<number>()
-  const guard = (event: GitIpcEvent): GitService => {
+  const guard = (event: GitIpcEvent, profileId: unknown): GitService => {
     deps.assertTrustedSender(event)
-    if (!deps.isMainWindowSender(event)) throw new Error('The Git panel is only available in the main window')
+    // Every request names its workspace: a Git tab's own window reaches that workspace only.
+    if (!deps.isMainWindowSender(event) && !(typeof profileId === 'string' && PROFILE_ID.test(profileId) && deps.isGitWindowSender?.(event, profileId))) {
+      throw new Error('The Git panel is only available in the main window')
+    }
     const service = deps.service()
     if (!service) throw new Error('The Git panel is not available while the app is closing')
     return service
@@ -107,11 +112,12 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     watched.add(id)
     const release = (): void => { deps.service()?.unsubscribeAll(id) }
     event.sender.on('render-process-gone', release)
-    event.sender.on('did-start-loading', release)
+    // Child-frame loads and vetoed navigations also start the loading spinner. Only a committed main navigation replaces the shell.
+    event.sender.on('did-navigate', release)
     event.sender.on('destroyed', () => { release(); watched.delete(id) })
   }
   const handle = (channel: string, run: (service: GitService, event: GitIpcEvent, ...args: unknown[]) => unknown): void => {
-    deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => run(guard(event), event, ...args))
+    deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => run(guard(event, args[0]), event, ...args))
   }
 
   handle('desktop:git-open', (service, event, profileId: unknown) => {
@@ -152,6 +158,12 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     if (expected === undefined) return service.commit(...args)
     return service.commit(...args, null, expectedHeadArg(expected, true))
   })
+  handle('desktop:git-commit-selected', (service, event, profileId: unknown, repoId: unknown, entryIds: unknown, message: unknown, generation: unknown, approvedHooksHash: unknown, expected: unknown) => {
+    if (typeof message !== 'string' || message.trim() === '' || message.length > 100_000 || message.includes('\0')) throw new Error('Invalid commit message')
+    if (approvedHooksHash !== null && (typeof approvedHooksHash !== 'string' || !CONFIG_HASH.test(approvedHooksHash))) throw new Error('Invalid hooks approval')
+    return service.commitSelected(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), entryIdsArg(entryIds), message,
+      boundedInteger(generation, 'file list version', 0, 1_000_000_000), approvedHooksHash, expectedHeadArg(expected, true))
+  })
   handle('desktop:git-sync', (service, event, profileId: unknown, repoId: unknown, operation: unknown, remote: unknown, expected: unknown) => {
     if (operation !== 'fetch' && operation !== 'pull' && operation !== 'push') throw new Error('Invalid operation')
     const remoteName = remote === null ? null : remoteNameArg(remote)
@@ -179,10 +191,12 @@ export function registerGitIpc(deps: GitIpcDeps): void {
   })
   handle('desktop:git-branches', (service, event, profileId: unknown, repoId: unknown) =>
     service.getBranches(event.sender.id, profileIdArg(profileId), repoIdArg(repoId)))
-  handle('desktop:git-worktrees', (service, event, profileId: unknown, repoId: unknown) =>
-    service.getWorktrees(event.sender.id, profileIdArg(profileId), repoIdArg(repoId)))
-  handle('desktop:git-worktree-remove', (service, event, profileId: unknown, repoId: unknown, path: unknown) =>
-    service.removeWorktree(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), worktreePathArg(path)))
+  handle('desktop:git-worktrees', (service, event, profileId: unknown, repoId: unknown, priorityPath: unknown, request: unknown) => {
+    if (request !== undefined && (typeof request !== 'string' || !/^[0-9a-f-]{36}$/.test(request))) throw new Error('Invalid worktree check request')
+    return service.getWorktrees(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), priorityPath === undefined ? undefined : worktreePathArg(priorityPath), request)
+  })
+  handle('desktop:git-worktree-remove', (service, event, profileId: unknown, repoId: unknown, path: unknown, expected: unknown) =>
+    service.removeWorktree(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), worktreePathArg(path), expectedHeadArg(expected)))
   handle('desktop:git-branch', (service, event, profileId: unknown, repoId: unknown, action: unknown, name: unknown, expected: unknown) => {
     if (action !== 'create' && action !== 'switch') throw new Error('Invalid operation')
     const args = [event.sender.id, profileIdArg(profileId), repoIdArg(repoId), branchNameArg(name), expectedHeadArg(expected)] as const

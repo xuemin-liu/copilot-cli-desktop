@@ -5,16 +5,20 @@ import type { ToolTab } from '../../main/tool-tabs.js'
 import { createMyTerminalHost } from '../myterminal-host.js'
 import type { Snapshot } from '../myterminal-host.js'
 import { insertIntoPrompt } from '../prompt-insert.js'
+import { registerTerminalHandoff } from '../tool-terminal-handoff.js'
 import { SettingsDialog } from '../../../vendor/myterminal/desktop-renderer.mjs'
 
 /** Desktop lifecycle and current-session action; terminal behavior comes from MyTerminal. */
-export function ToolTerminalPanel({ profileId, tab, active, promptTargetId }: { profileId: string; tab: ToolTab; active: boolean; promptTargetId: string | null }): JSX.Element {
+export function ToolTerminalPanel({ profileId, tab, active, promptTargetId, promptUnavailable, insert = insertIntoPrompt }: { profileId: string; tab: ToolTab; active: boolean; promptTargetId: string | null
+  /** Why Add to prompt is off, when it is off for a reason other than there being no session (a tab in its own window). */
+  promptUnavailable?: string; insert?: (tabId: string, text: string) => boolean | Promise<boolean> }): JSX.Element {
   const [state, setState] = useState<Snapshot | null>(null), [error, setError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [attached, setAttached] = useState(false)
   const host = useMemo(() => createMyTerminalHost(profileId, tab.id, next => { setState(next); if (next.generation) setAttached(true) }, setError), [profileId, tab.id])
   host.setActive(active)
   useEffect(() => { host.start(); return () => host.stop() }, [host])
+  useEffect(() => registerTerminalHandoff(profileId, tab.id, host.capture), [host, profileId, tab.id])
   const descriptor = useMemo(() => ({ id: tab.id, channelId: tab.id, sessionId: tab.terminal?.connectionId, label: tab.label || tab.title, isLocal: tab.kind !== 'ssh',
     splitChannelId: state?.splitId, splitConfig: state?.splitId ? { ...tab.terminal } : null,
     wslDistro: tab.kind === 'wsl' ? tab.terminal?.distro || 'Default' : null, config: tab.terminal ?? {} }), [tab.id, tab.kind, tab.title, tab.label, tab.terminal, state?.splitId])
@@ -27,13 +31,15 @@ export function ToolTerminalPanel({ profileId, tab, active, promptTargetId }: { 
       text = lines.join('\n').trim()
     }
     if (!text) { setError('No terminal output to add'); return }
-    if (!insertIntoPrompt(promptTargetId, `Terminal ${tab.id}:\n${text.slice(-11000)}`)) setError('The current session is unavailable')
+    void Promise.resolve().then(() => insert(promptTargetId, `Terminal ${tab.id}:\n${text.slice(-11000)}`)).then(inserted => {
+      if (!inserted && insert === insertIntoPrompt) setError('The current session is unavailable')
+    }).catch(cause => setError(cause instanceof Error ? cause.message : String(cause)))
   }
   return <section className="tool-terminal-panel myterminal-embedded" aria-label="Terminal">
     {attached && <div className="tool-terminal-screen">
       <TerminalTab tab={descriptor} isActive={active} host={{ ...host, status: state?.status, generation: state?.generation, reconnectCountdown: state?.reconnectCountdown, remoteTools: tab.terminal?.transport === 'managed', toolbar: <>
         <button type="button" title="Terminal settings and backup" onClick={() => setSettingsOpen(true)}>⚙</button>
-        <button type="button" title="Add selected text, or recent output, to the current session" disabled={!promptTargetId} onClick={addToPrompt}>Add to prompt</button></> }} />
+        <button type="button" title={promptTargetId || !promptUnavailable ? 'Add selected text, or recent output, to the current session' : promptUnavailable} disabled={!promptTargetId} onClick={addToPrompt}>Add to prompt</button></> }} />
     </div>}
     {settingsOpen && active && <SettingsDialog host={host} onClose={() => setSettingsOpen(false)} />}
     {error && <div className="tool-terminal-error" role="alert">{error}<button type="button" aria-label="Dismiss terminal error" onClick={() => setError('')}>×</button></div>}

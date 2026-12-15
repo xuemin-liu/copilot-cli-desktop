@@ -10,7 +10,7 @@ Bare public domains use HTTPS; development, private and loopback hosts use HTTP.
 
 A page in its own window stays under the agent's control. The session's browser follows the page you last selected or clicked into, in the panel or in its own window, and moving the panel to another tab does not move it. A session window's **Show browser** brings that page forward. Screenshots and test interactions need its window shown, not minimized; text snapshots still work while it is minimized.
 
-The address toolbar shows the selected page's actual browser zoom percentage.
+The docked browser toolbar keeps navigation, DevTools, and **Open in window** on one line. **More browser controls** opens the view choices, prompt tools, zoom percentage, and Browser settings.
 Zoom is remembered per site (host name, as in Chrome) for every project's browser and
 kept across restarts; returning a site to 100% forgets it.
 Opening a child page preserves the source page, POST data and opener callbacks.
@@ -29,7 +29,7 @@ project that uses shared settings (the default): a browser opened later starts w
 settings the others saved (Chromium saves them a few seconds after a change), and they
 are kept after its pages close. Console history is shared too.
 
-Choose **Browser settings → Local Overrides for this project** for private or shared settings. New projects use the default in **Settings → Project browsers**. Private DevTools folders stay in the project's own partition. A changed choice applies after all its browser pages close and a new Browser opens. With shared cookies, the overrides switch is also shared; private folders remain separate.
+Choose **More browser controls → Browser settings → Local Overrides for this project** for private or shared settings. New projects use the default in **Settings → Project browsers**. Private DevTools folders stay in the project's own partition. A changed choice applies after all its browser pages close and a new Browser opens. With shared cookies, the overrides switch is also shared; private folders remain separate.
 
 The browser footer shows whether Local Overrides applies to the selected page: **on** with the overrides
 folder (green), **off**, or a warning when it is enabled but no folder is selected, or when the page's
@@ -63,12 +63,12 @@ inspection, stack traces, grouping, copy/save and live expressions. Network
 includes filters, request payloads, response previews/bodies, cookies, initiators,
 waterfalls/timing, recording and preserve-log controls, disable cache, network
 throttling/offline, replay XHR, copy as cURL and HAR exports. These panels and
-**DevTools / Overrides** fill the browser viewport. **Page** returns to the web app
+**DevTools / Overrides** fill the browser viewport. **Return to Page** in the toolbar returns to the web app
 without shrinking it; the same DevTools session and overrides remain alive when
 switching views. Native Network starts collecting when that page's DevTools opens;
 reload to capture requests that happened before inspection started.
 
-**Activity** shows the captured logs used by Copilot CLI, including all pages in
+**Activity** shows the captured logs available to the session, including all pages in
 the terminal. It has separate Console/Network logs, text and page filters,
 console-level and request-type filters, failed-request filtering, request sorting,
 repeat grouping, auto-scroll, individual/log copy, and JSON log export. Separate
@@ -97,9 +97,9 @@ With the page focused (or the address toolbar, for find):
 
 | Action | How |
 |---|---|
-| Zoom in, out, reset | **Ctrl+=**, **Ctrl+-**, **Ctrl+0**, or select the zoom percentage in the toolbar to reset. Steps follow Chrome (25% to 500%). |
+| Zoom in, out, reset | **Ctrl+=**, **Ctrl+-**, **Ctrl+0**, or select the zoom percentage in **More browser controls** to reset. Steps follow Chrome (25% to 500%). |
 | Find in page | **Ctrl+F** opens a find bar above the page with a match count; **Enter** / **Shift+Enter** (or **F3** / **Shift+F3**) step through matches; **Esc** closes it. Navigating to another page ends the search. |
-| DevTools | **F12** or **Ctrl+Shift+I** toggles DevTools, like the DevTools / Overrides tab. |
+| DevTools | **F12** or **Ctrl+Shift+I** toggles DevTools. The toolbar offers **DevTools / Overrides** and **Return to Page**. |
 | Address suggestions | The address field suggests pages you visited in this session, newest first (up to 200; nothing with a query string secret or a fragment, and not saved across restarts). |
 | Right-click menu | Back, Forward, Reload, Hard reload, Select all, and **Inspect element** (opens DevTools on that element). On a link: **Open link in new page** and **Copy link address**; on an image: **Copy image address**; on selected text: **Copy**; in a field: **Cut / Copy / Paste**. Only HTTP(S) addresses are offered. |
 
@@ -107,7 +107,7 @@ The assistant's browser status does not include the address suggestions or the f
 
 ## Adding a page element to the prompt
 
-Select the crosshair button in the address toolbar, then click an element in the page.
+Choose **More browser controls → Select element**, then click an element in the page.
 Chromium highlights what is under the pointer, and the click is consumed by the picker, so
 it never reaches the web app. **Esc**, the same button, switching pages or leaving the Page
 view cancels the selection, and it ends by itself after two minutes.
@@ -121,7 +121,7 @@ characters; text that is hidden, `aria-hidden`, `display:none`, `visibility:hidd
 parents. Without bracketed paste the block is joined onto one line with ` | `, so a line
 break cannot press Enter for you.
 
-**Several elements and a comment:** Shift+click the crosshair button. The picker stays on, each click
+**Several elements and a comment:** Shift+click **Select element**. The picker stays on, each click
 adds a chip above the page (up to ten; **×** removes one), and **Esc** ends the selecting. Type an
 optional comment, then **Add to prompt** pastes the comment and every element block, numbered
 "Element 1 of N", into the prompt box. Nothing is sent. Selecting several elements stops by itself after ten, or two
@@ -134,13 +134,13 @@ and recognizable credentials and URL secrets are filtered both in the page and a
 app. The page itself is never given a handle to the element or the selection. Elements
 inside cross-origin frames are not supported.
 
-## Copilot CLI access
+## Session CLI access
 
-Local Copilot processes launched by Desktop receive browser diagnostic
-instructions and a session-specific helper automatically. Ask **"Find any
-exceptions in the browser console"** or **"Inspect failed network requests"** in
-the terminal. Copilot can run the read-only helper through its existing shell tool;
-no third-party MCP, Node installation, or desktop CLI installation is required.
+Desktop provides a private browser helper to eligible local Copilot CLI, Codex CLI,
+Claude Code and Antigravity CLI sessions. Ask **"Find any exceptions in the browser
+console"** or **"Inspect failed network requests"** from the owning session.
+The shell can find the helper in `COPILOT_DESKTOP_BROWSER_HELPER` and its guide in
+`COPILOT_DESKTOP_BROWSER_GUIDE`. Copilot also loads the guide as session instructions.
 Open a Browser tab and load the web app. Browser control automatically uses the current running session in that project.
 
 To read the same data directly from a shell inheriting that session's environment:
@@ -149,6 +149,8 @@ To read the same data directly from a shell inheriting that session's environmen
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" console
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" network
 ```
+
+From Windows Git Bash use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$COPILOT_DESKTOP_BROWSER_HELPER" status`.
 
 On macOS and Linux the helper is a shell script that needs only `sh` and `curl`. Every helper
 command in this document works the same way: replace
@@ -196,16 +198,32 @@ from their terminal session. An external shell must explicitly set that variable
 to the desired session's endpoint; it does not select whichever browser is focused.
 
 Each session owns a private loopback API with a random bearer token saved in its
-private Desktop session directory. On Windows that folder stops inheriting profile
-access and grants the signed-in user, SYSTEM and Administrators only; the only
-documented caller of the helper and `control.json` is that session's own shell,
-running as the same user. It accepts no browser Origin requests and exposes
+private Desktop session directory. Each replacement process gets a new endpoint
+and bearer token. On Windows the folder grants access to the signed-in user,
+SYSTEM and Administrators. If Desktop cannot protect the folder on Windows, it
+withholds the browser helper, including for Copilot CLI. The browser bridge accepts no browser Origin requests and exposes
 no arbitrary JavaScript, CDP, storage, credential or file-write routes. Test plans
 bind navigation to the selected HTTP/HTTPS page’s origin for each run. No enable toggle is required.
 Constrained browser reading actions use the same authenticated transport. It is independent of the background CLI
 daemon; `copilot-desktop start` is not required. Desktop assigns the endpoint
 path to its session's `COPILOT_DESKTOP_BROWSER_STATE` environment variable;
 independent Desktop launches and their terminal tabs use different paths.
+
+The harness must allow reading the helper and its endpoint, inheriting the session
+environment, and reaching loopback. A Windows elevated Codex sandbox can keep its
+shell account from reading the Desktop-owned directory. When the harness allows
+it, use its usual user-approved host execution for the requested browser command.
+When approval or host access is unavailable, save the recording as JSON.
+Remote sessions, side chats, reviewer sessions, Desktop read-only Copilot and
+Codex launches, and Claude Code or Antigravity CLI launches in Desktop's Plan
+setting do not get the browser helper. Desktop evaluates its saved launch settings
+when the session starts. A native mode change inside another CLI does not update
+those settings.
+
+Desktop-wide input control continues to use its own opt-in, approval, and harness
+rules. Automatic sends, attachment launch arguments, native conversation history,
+side chats, and worktree creation continue to use their provider-specific
+integrations.
 
 The same button, now labelled **Hide browser**, hides the pane and keeps its page, DevTools state, and capture
 alive until the owning terminal session closes or the app quits. The **DevTools / Overrides** button toggles DevTools
@@ -234,16 +252,234 @@ outcomes of a `confirm`.
 
 ## Adding a screenshot or console errors to the prompt
 
-Two more buttons in the address toolbar put context into the session's prompt box. Nothing is
+**Attach screenshot** and **Add console errors** in **More browser controls** put context into the session's prompt box. Nothing is
 sent: review the prompt, then press Enter.
 
-- **Camera**: captures the selected page's viewport, masked exactly like an assistant screenshot
+- **Attach screenshot** captures the selected page's viewport, masked exactly like an assistant screenshot
   (form controls, credential-marked elements, frames and canvases are covered), puts the PNG on the
   system clipboard, and attaches it with Copilot's Alt+V shortcut. The clipboard is replaced by the
   image. The Page view must be showing and the window visible.
-- **Console**: adds the page's console errors and warnings (or its latest messages when there are
+- **Add console errors** adds the page's console errors and warnings (or its latest messages when there are
   none) and failed requests (HTTP 400 and above, or a network error) as text. Entries are the
   filtered ones the browser already captured, limited to 25 console lines and 10 requests.
+
+## Recording a workflow
+
+**Record** in **More browser controls** (privacy switches under **Options** beside it) records what you do in this session's browser pages, so you can show the assistant a
+workflow instead of describing it. A red **REC** bar shows the elapsed time and the number of actions, with **Pause**,
+**Resume** and **Stop**. Paused time and input are not recorded.
+
+A page in its own window has **Record** and **Stop** in its toolbar too, so you can record without returning it to the
+panel. They act for the same session as the page's panel, with the default options (element labels on, typed text off),
+and show **REC** or **Paused** while it runs; pausing stays in the panel. **Stop** in a page window opens the review
+right below that window's toolbar, with the same name, labels choice, timeline and actions (**Add to prompt**,
+**Save JSON…**, **Close**, **Discard**) as the panel's review. It is the same review: renaming, closing or adding it in
+either place shows in the other, and the review also waits in the session's Browser panel. The window's review closes
+when the review ends anywhere, when the window acts for another session, or when that session starts a new recording.
+**Add to prompt** from a window pastes into the session that owns the recording (the one in front when it has several)
+after you confirm in that window. A Stop clicked while the panel's own Stop is still finishing leaves the review to the
+panel, and the window says so.
+
+What is recorded, in order across pages, popups and frames (including cross-site frames):
+
+- clicks, double-clicks and right-clicks, and whether a right-click opened the app's own menu or the browser's;
+  the item chosen in either menu
+- drags and drawing (a path of up to 200 points), wheel scrolling, drag and drop, paste
+- typing (as a character count), keys and shortcuts, keyboard focus moves, select and other value changes, form submits
+- navigation, pages and popups opening and closing (with the page that opened them), tab switches and pop-out windows
+
+Each action names its **element** first: a CSS selector (marked `unique` when it matches one element), role, label,
+row and column in tables, grids and lists, and the position among siblings. The click point is secondary: a fraction of
+the element box (`rx`, `ry`), which locates a point on a canvas, and of the viewport (`vx`, `vy`).
+
+### Privacy
+
+- Only the session's own browser pages are recorded, never the rest of the desktop. Pages are recorded while they
+  belong to the session; a workspace page leaves the recording for good when another session takes it over.
+- Password, credential, one-time-code and payment fields record neither value, length nor label.
+- Without **Include page text and typed text** (off by default), typed text, page text and the text of rows, cells,
+  list items, tabs and tree items are not recorded. **Record element labels** (on by default) records the labels of
+  app controls such as buttons, menu items and checkboxes, which identify an action ("Open in MPR"). Labels can still
+  carry data in some apps: turn it off before recording (no element is then named, even with page text included), or
+  uncheck **Include element labels** in the review, which removes every label from the timeline, the prompt and the
+  saved or shared JSON.
+- In a protected field only Enter, Tab, Escape and Ctrl or Cmd shortcuts are recorded, and a protected select records
+  that it changed, not its value.
+- Addresses keep the origin and path only. Queries, fragments and credentials are dropped; record identifiers
+  (long numbers, UUIDs, DICOM UIDs and similar) become `[id]`, and a name after a collection word
+  (`/patients/jane-doe`) becomes `[slug]`. A name with no such word before it (`/worklist/doe-john`) and a
+  standalone attribute value that matches no identifier pattern are not detected; selectors inside tables, grids and
+  lists use structure only.
+
+### Review, save and add to the prompt
+
+After **Stop** the review shows the timeline, with a ⚠ on gaps (the browser's debugger disconnected) and actions that
+could not be recorded (file choosers, JavaScript dialogs). Rename it, then:
+
+- **Add to prompt** pastes a short timeline into its connected owner's prompt box and names the helper and guide.
+  The owner can read shared JSON with `recordings` and `recording <id>`, including after the browser page closes.
+- **Save JSON…** saves the recording (format `copilot-desktop-browser-recording`, version 1).
+- **Close** keeps a recording you added to the prompt readable; **Discard** deletes it. Each session keeps its ten most
+  recent recordings until it closes; unloading a session keeps them, and a running recording is kept for review.
+
+A recording started from a workspace Browser tab belongs to the session in front. When another session comes to the
+front, the workspace pages leave the recording; with none left it ends and waits in its session's review.
+
+While recording, the assistant cannot activate, scroll or test the recorded pages, and **Select element** is unavailable.
+Replay, screenshots of each step and script generation are not part of recording.
+
+When the user asks to reproduce recorded actions with a browser test, read the full JSON with `recording <id>`.
+Prefer a selector for the pane or input overlay that receives the click. Before replaying any click by position
+on a shared surface, inspect the live frame and verify that the point will hit the intended element. This also
+applies to older recordings and recordings without a `hitSelector`. When present, `hitSelector` is a clue
+about the surface under the recorded pointer. The browser delivers the replayed click to whatever is under
+the point even when the plan keeps the original shared selector. Stop replay at that step if the intended
+recipient cannot be verified.
+
+For a click or double-click, copy `point.rx` and `point.ry` into `relativePoint.x` and `relativePoint.y`.
+These fractions refer to the recorded target's CSS bounding box. Keep that selector as the coordinate anchor
+and use a verified `hitSelector` as `inputSelector` when the overlay accepts the input. Recompute the point
+if you change the anchor to the overlay. Use `viewportPoint` with `point.vx` and `point.vy` when the live frame
+viewport still matches. Use `frames` to match a recorded frame alias to a live frame. Inspect the target when
+fractions are missing, redacted, or outside [0, 1), including values rounded to 1.
+Older recordings rounded the element fractions to three decimal places. Verify points near a boundary
+inside a shared surface before reusing them.
+
+### Replaying a DICOM viewer workflow
+
+The recorder uses positional selectors for data rows. Verify the series before replaying a thumbnail drop.
+In a synthetic viewer, select a row with a list selector and public fixture text, or discover its live
+`targetRef`. A recording's drop point supplies the destination fraction only. Keep the recorded
+destination as the anchor for `dropRelativePoint`, or recalculate the fractions if you choose a different
+drop surface. The drop selector or reference also identifies the surface used for hit testing. Leave the
+source at its visible center unless you have a verified grab point.
+
+```json
+{
+  "description": "Load the phantom series and open multiplanar reformation",
+  "expected": "The phantom series is ready and all three MPR panes are shown",
+  "steps": [
+    {
+      "action": "dragTo",
+      "selector": "#series-list li",
+      "text": "Phantom axial series",
+      "dropSelector": "#viewer-input",
+      "dropRelativePoint": { "x": 0.525, "y": 0.418 }
+    },
+    {
+      "action": "waitFor",
+      "all": [
+        { "condition": "attribute", "selector": "#viewport", "attribute": "data-series", "expected": "phantom-axial" },
+        { "condition": "attribute", "selector": "#viewport", "attribute": "data-render", "expected": "ready" }
+      ]
+    },
+    {
+      "action": "click",
+      "selector": "#viewport",
+      "inputSelector": "#viewer-input",
+      "relativePoint": { "x": 0.51, "y": 0.398 }
+    },
+    { "action": "waitFor", "condition": "enabled", "selector": "#open-mpr" },
+    { "action": "click", "selector": "#open-mpr" },
+    {
+      "action": "assert",
+      "all": [
+        { "condition": "count", "selector": "#mpr canvas", "expected": 3 },
+        { "condition": "attribute", "selector": "#mpr", "attribute": "data-render", "expected": "ready" }
+      ]
+    }
+  ]
+}
+```
+
+Use the actual viewer's public selectors and state attributes. An instrumented viewer can use
+`frameCommitted` to verify that it rendered the requested frame. `canvasPainted` is a best-effort UI check
+that can read empty pixels from WebGL and refuses backing stores above 4,000,000 pixels. Verify the image
+aspect ratio, zoom, pan and orientation when the replay point must correspond to anatomy. Pointer drag
+paths and wheel input still take CSS pixels in test plans.
+
+Before clicking the worklist entry, record the current tab IDs and the opener ID. Observe the known
+confirmation on that page or a new tab with the expected origin, pathname and `openerId`. Use bounded
+observation so a delayed viewer is distinct from one that was already open. A popup that takes selection
+can stop the opener segment. Verify that the opener click was delivered and assert readiness independently
+on the new page. A failed or uncertain click needs investigation before proceeding.
+
+If the known confirmation appears, test its controls on the opener. Each of these optional clicks checks
+its own target in the current frame.
+
+```json
+[
+  { "action": "click", "selector": "#open-confirmation #remember", "onlyIf": "unchecked" },
+  { "action": "click", "selector": "#open-confirmation #yes", "onlyIf": "visible" }
+]
+```
+
+An absent or hidden control skips without sending input. The unchecked guard also skips a checkbox
+that is already checked. Duplicate matches, a stale reference or a wrong control type fail the step.
+Attach an independent assertion to every test segment. The viewer opens directly when the app suppresses
+the confirmation.
+
+Use `select PAGE` and `window PAGE pop-out` for the live viewer before starting its test segment.
+Use `window PAGE return` afterwards. Window changes require an exclusively owned page in the active session.
+The reply says `changed` and `ready`. After return, if `ready` is false, poll `status` boundedly until
+`testing.enabled` is true. Choose the page in the panel if it is hidden.
+
+Within a single viewer test segment, wait for the known series to render and capture its displayed canvas
+before entering MPR. Assert the MPR layout, leave MPR, assert the normal layout, then compare the viewport
+to the captured reference. This example starts after the series has been loaded by the preceding input steps.
+
+```json
+[
+  { "action": "waitFor", "condition": "attribute", "selector": "#viewer", "attribute": "data-render", "expected": "ready" },
+  { "action": "captureCanvas", "selector": "#viewport-canvas" },
+  { "action": "click", "selector": "#open-mpr" },
+  { "action": "assert", "condition": "count", "selector": "#mpr canvas", "expected": 3 },
+  { "action": "click", "selector": "#leave-mpr" },
+  { "action": "assert", "condition": "count", "selector": "#viewer .pane", "expected": 4 },
+  { "action": "waitFor", "condition": "attribute", "selector": "#viewer", "attribute": "data-render", "expected": "ready" },
+  { "action": "compareCanvas", "selector": "#viewport-canvas", "baselineStep": 2 }
+]
+```
+
+Count `baselineStep` from the start of the complete test plan if you add earlier steps.
+
+The comparison uses Chromium's composited presentation, including WebGL images displayed after the
+drawing buffer was discarded. It reports `match`, `mismatch` or `unavailable` without writing image
+files. A uniform baseline is unavailable. A uniform comparison image with a usable nonuniform reference
+is a mismatch. A crop is unavailable when the helper detects clipping, a covering layer, or an
+intersection with a privacy mask.
+Canvas identity and geometry must be stable during each capture. The same selector can resolve to a
+remounted canvas later in the run. The crop starts at the canvas content box, inside its border and
+padding, and excludes one display pixel along each edge to avoid compositor blending at fractional
+display scales. The canvas image must fill its content box. A letterboxed image is unavailable.
+
+For a canvas with annotations near its edges, set `relativeRegion` on `captureCanvas`. The four numbers
+are fractions of the canvas content box. The origin is the top-left corner, the width and height must
+be positive, and the rectangle must stay within the box. The corresponding `compareCanvas` inherits it
+from `baselineStep`. The whole canvas still needs to be visible and supported. The helper checks covers
+and privacy masks in the selected region and trims the crop to a stable count of interior display pixels.
+
+```json
+{ "action": "captureCanvas", "selector": "#viewport-canvas", "relativeRegion": { "x": 0.2, "y": 0.15, "width": 0.6, "height": 0.7 } }
+```
+
+For `covered-canvas`, `data.canvasCover` reports one source and its before or after phase. It may also
+include a standard element tag or generated-box kind, a hit sample point, and CSS-pixel bounds and
+overlap. The ratio estimates rectangular overlap with the checked area. Small coverings can fall between
+samples. Private covering elements report only the source, phase and protected status.
+
+Set `onUnavailable: "continue"` on a canvas step to let later actions run if that step reports
+`covered-canvas`, `privacy-mask`, `uniform-baseline`, `size-changed`, `insufficient-coverage`, or
+`missing-baseline`. Add the option separately to a comparison whose baseline may be unavailable. The
+step stays failed and reports `continued: true`. The run stays failed even when later assertions pass.
+A later cancellation takes precedence. A mismatch, document change during capture, exception, or other
+stopping condition still ends the run. Keep independent readiness and layout assertions in the plan.
+
+By default the crops need matching size. `normalizeSize: true` allows at most 5% width or height change and
+2% aspect ratio change. `imageTolerance` uses the usual per-channel and differing-pixel limits. Optional
+`ignore` rectangles are measured in the baseline crop's CSS pixels and must leave at least 80% available
+for comparison. Use them for known changing annotations. This checks what the viewport displays. Use
+public viewer state or frame-commit evidence to verify series or frame identity.
 
 ## Sharing between projects
 
@@ -269,7 +505,7 @@ Cookies, logins, local storage, IndexedDB and cache depend on Settings → **Pro
   on disk until the next app start deletes them, and stay longer while a settings recovery is
   pending.
 - **Shared by all projects, like Chrome**: every project uses one profile, so signing in once
-  signs in everywhere, including for the Copilot agent in each session. **Clear shared browser
+  signs in everywhere, including for the assistant in each eligible session. **Clear shared browser
   data** signs every project out and removes its cookies, site storage and cache.
 
 Changing the setting applies to browsers opened afterwards; an open browser keeps its profile
@@ -313,12 +549,12 @@ whether a site requires HTTPS through HSTS, so **Proceed** is offered on those s
 
 ## Reading authenticated Jira tickets and other pages
 
-Ask the session's Copilot **"Read this Jira ticket, including its comments and linked
+Ask the session's assistant **"Read this Jira ticket, including its comments and linked
 issues"** after loading it in that project's Browser tab and signing in normally.
 The browser's existing permissions and login apply; the assistant never exports
 cookies or tokens, makes extra authenticated requests, or replays captured requests.
-No third-party MCP is required. Instructions are installed for newly started local
-Copilot processes; existing processes can run the updated helper explicitly.
+The app provides a helper and guide when an eligible local process starts. Restart
+an existing session to receive the updated helper.
 
 The installed-app helper and optional desktop CLI support:
 
@@ -433,8 +669,21 @@ that a natural-language console question reports the live exception.
 ### Unattended testing contract
 
 Unattended means no manual application interaction after the user requests the
-described test; there is nothing to enable first. The desktop window and selected
-**Page** view must remain visible; minimized/background execution is unsupported. Origin restrictions
+described test. When `testing.backgroundReady` is true, a functional plan can start or continue
+with the pane hidden, another view open, or the window minimized. Show a new page once to give it
+a viewport. During an eligible run Chromium timers are unthrottled and JavaScript can see
+`document.visibilityState` as visible. Hidden pointer actions recheck the target and hit point
+after a short delay. Hidden runs suppress popups and new permission prompts.
+
+Functional plans support navigation, reload, discovery, scalar capture, simple left clicks and
+double-clicks, hover, fill, select, targeted key presses, scroll, DOM conditions, and console and
+network checks. For a plan with any other operation, including screenshots, canvas checks, timing,
+viewport changes, inspect, popupOpened, frameCommitted, discoverAfter, dialog expectations,
+coordinates, modifiers, page shortcuts, wheel or drags, keep the **Page** view shown and the window
+restored. Check `testing.enabled` for visible readiness. The runner checks the whole plan including
+nested conditions before starting. The running status and report evidence give `visibilityRequired`.
+Cancel the CLI request to stop a hidden test. Finish a run before moving its page between windows.
+Origin restrictions
 still apply. The runner never exposes arbitrary JavaScript, browser storage,
 credentials, request replay, request bodies or custom response scripts.
 
@@ -470,18 +719,45 @@ replaced elements fail as stale rather than being resolved to a replacement. Use
 the returned `frameId` as `frame` for child-frame actions. Targets are revalidated
 for identity, visibility, enablement and native hit-testing before input.
 
+The mutating actions (`navigate`, `click`, `doubleClick`, `hover`, `drag`, `dragTo`,
+`fill`, `select`, `press`, `scroll`, and `wheel`) also accept `discoverAfter: true`.
+After the input is delivered and any expected `dialog` is handled, the runner waits
+for two animation frames (capped at 500 ms) in the step's frame (or top frame) and
+attaches fresh discovery in `data.discovery`, saving a separate `discover` round-trip.
+(`reload` already returns `data.discovery`.) When a guarded click (`onlyIf`) is
+skipped, `discoverAfter` does not run. If a post-delivery inspection error already
+occurred during the action, `discoverAfter` is skipped and `data.inspection` records
+`discoverAfter: "not-run"`. If follow-up settling or discovery times out, fails, or
+observes a document or frame replacement, the delivered step still passes with
+`data.inspection` (`status`: `timed-out` | `stale` | `page-navigated` | `unavailable`,
+`phase`, `reason`, and `refsInvalidated`) while unexpected dialogs, origin stops, and
+cancellations still fail or stop the run.
+
 `click`, `doubleClick`, and `hover` accept `point: {x,y}` in the same CSS-pixel
 coordinate system as drag paths. All pointer actions support canvas and SVG.
 `inputSelector` or `inputRef` can explicitly identify a separate interaction
-overlay; click/hover overlays require `point`. Coordinates stay relative to the
-primary target, never the backing-store dimensions. Browser zoom and display
-scaling are reflected in discovery and pointer diagnostics; fractional native
+overlay. Using one with a click, double-click, hover, or wheel requires an explicit
+coordinate. Use `point` for coordinates relative to the primary target's CSS box.
+Browser zoom and display scaling are reflected in discovery and pointer diagnostics. Fractional native
 positions can differ by about one CSS pixel. Input never bypasses a covering
 element or accepts a broad ancestor as an overlay.
 
 ```json
 { "action": "doubleClick", "selector": "#image", "inputSelector": "#overlay", "point": { "x": 140, "y": 70 } }
 ```
+
+`click` and `doubleClick` also accept `viewportPoint: {x,y}` in place of `point`.
+Both fractions are in `[0, 1)` and refer to the current CSS viewport of the selected frame.
+The test keeps the current scroll position and requires the point to fall within the target
+and hit the target or the specified input surface.
+
+```json
+{ "action": "click", "selector": "#viewer", "viewportPoint": { "x": 0.75, "y": 0.192 } }
+```
+
+Choose `relativePoint: {x,y}` to use fractions of the selected element's current box instead.
+The runner recalculates the point after scrolling and checks that it still hits the intended surface.
+Each step accepts one of `point`, `relativePoint`, or `viewportPoint`.
 
 Pointer actions support `button` (`left`, `middle`, `right`, default `left`). Pointer
 actions and `press` support unique `modifiers` from `Alt`, `Control`, `Meta`, `Shift`.
@@ -511,6 +787,66 @@ canvas, not on an item that scrolls with it. `data.wheel` reports the events sen
 ```json
 { "action": "wheel", "selector": "#viewport-1", "deltaY": 120, "repeat": 3, "modifiers": ["Control"] }
 ```
+
+#### Semantic canvas regions
+
+A canvas application can publish named hit regions so tests target a rotate handle, move
+point or guide by name instead of by recorded coordinates. The page sets `data-test-regions`
+on its `<canvas>` to a JSON array (at most 8 KiB, 1–32 entries):
+
+```html
+<canvas id="editor" data-angle="30"
+  data-test-regions='[{"name":"rotate-handle","x":0.62,"y":0.08,"width":0.04,"height":0.05}]'></canvas>
+```
+
+- `name` is unique, 1–64 letters, digits, `_` or `-`; `x`, `y`, `width`, `height` are fractions
+  of the canvas CSS content box (inside border and padding). With the default `object-fit: fill`
+  they equal bitmap fractions such as `handleX / canvas.width`. `contain` or `cover` are accepted
+  only when they neither crop nor letterbox; anything else is `unsupported-canvas-fit`.
+- Exactly those five keys, finite values and a positive rectangle within 0–1. One malformed
+  entry makes the whole attribute `invalid-regions`; no part of it is used.
+- Only the attribute is read, in the isolated test world. No page script runs, no canvas pixels
+  are read, and canvases in private or masked content are refused.
+
+`inspect` with `canvasRegion` reports `data.canvasRegion` (`bounds` and `content` in top-viewport
+CSS pixels, `viewportWidth`, `viewportHeight`, `devicePixelRatio`, `hit`, `coveredBy`), or a `code`
+when the region is unavailable. Inspecting a canvas without `canvasRegion` lists its regions in
+`data.canvasRegions`. Regions are read only in the top frame of the origin the run is bound to.
+
+`click`, `doubleClick`, `hover`, `wheel` and `drag` accept `canvasRegion` with a `selector` or
+`targetRef` naming the canvas. `relativePoint` is a fraction of the region (default: its center).
+Drag `path` points are CSS pixels from the region's top-left corner: the first point lies inside
+the region, later points may be negative but stay inside the canvas content box.
+
+```json
+{ "action": "capture", "name": "angle0", "selector": "#editor", "attribute": "data-angle" },
+{ "action": "drag", "selector": "#editor", "canvasRegion": "rotate-handle", "path": [{ "x": 4, "y": 4 }, { "x": -60, "y": 40 }] },
+{ "action": "assert", "selector": "#editor", "condition": "attribute", "attribute": "data-angle", "expected": { "captured": "angle0", "op": "less" } }
+```
+
+A delivered gesture proves nothing about what it changed, so assert public state the application
+publishes (`greater`, `less`, `within`, or `changed` with `numeric: true`).
+
+The runner keeps real pointer input and never bypasses a cover:
+
+- Before any input, modifier keys included, the page must be shown and painting, the region must
+  resolve on exactly one public, untransformed canvas, and the first point is hit-tested.
+  `regionBounds: {x, y, width, height, tolerance}` (tolerance 0–50, default 0.5 CSS px), copied from
+  an earlier `inspect`, fails the step as `stale-geometry` when the live region differs. Region
+  steps never scroll, so any scroll or resize after that inspect invalidates it.
+- The canvas is pinned for the step: a replaced canvas fails as `canvas-replaced`.
+- The region must not change while the pointer settles before the press, between double-click
+  presses, or between wheel events (`stale-geometry`). To wheel-zoom a canvas whose regions rescale,
+  wheel the canvas without `canvasRegion`. Hover-resized or hover-revealed regions are not supported.
+- Once a drag is pressed it follows the canvas, not the region, so an app may move its handle with
+  the gesture; `data.canvasRegion.after` reports where the region ended (or `null`).
+- Each input point must hit the canvas itself. A toolbar or scrollbar that intercepts the pointer
+  fails as `covered-region`; a `pointer-events: none` overlay does not intercept and is allowed.
+
+Codes in `data.canvasRegion.code`: `page-not-painting`, `no-regions`, `invalid-regions`,
+`missing-region`, `region-too-small`, `clipped-region`, `covered-region`, `region-path-outside`,
+`unsupported-canvas`, `unsupported-canvas-fit`, `canvas-replaced`, `stale-geometry`. None is
+retried automatically: inspect the region again.
 
 Optional `intervalMs` (integer 0–1000) sets the requested minimum interval between
 wheel dispatches. Zero adds no deliberate delay. When specified, the runner skips
@@ -638,12 +974,12 @@ digits, underscores or hyphens. Capture steps are observations; include an asser
 
 For `attribute` and `numericValue`, `expected` can name an earlier capture or a live
 attribute (`selector` or `targetRef`, plus `attribute`). The live source is in the
-same document as the assertion target. `op` is `equal` (default), `changed`, `greater`
-or `within`. `greater` and `within` use numbers; `numeric: true` also selects numeric
+same document as the assertion target. `op` is `equal` (default), `changed`, `greater`,
+`less` or `within`. `greater`, `less` and `within` use numbers; `numeric: true` also selects numeric
 mode. A numeric literal on `attribute` enables numeric comparison; a string literal
 keeps exact string equality. `numericValue` always uses numbers. Numeric comparisons
 reject missing, blank and nonfinite values. `tolerance` is an absolute difference,
-defaults to zero, and is unavailable for strings or strict `greater`. Numeric
+defaults to zero, and is unavailable for strings or strict `greater` and `less`. Numeric
 `changed` means the difference exceeds that tolerance.
 
 Both operands must be visible and public. A captured source is rechecked when used;
@@ -1027,6 +1363,20 @@ and `uncertain`. A delivered drag can be followed by a failed assertion; deliver
 does not establish application change. A screenshot outcome means pixels were
 captured, not visually approved. Capture failures are failed checks with reasons.
 
+For `click` and `doubleClick`, `data.clickInput.phase` records the last target input
+phase. It starts at `before-press` even if preparatory pointer or modifier input
+has already been attempted, then advances through `press-pending`,
+`press-acknowledged`, `release-pending`, and `release-acknowledged`. The `press`
+ordinal is 1 or 2 once a press is sent. An off-target cleanup release is reported
+separately as `safetyRelease` (`acknowledged` or `unconfirmed`).
+
+A target press or release without a reply keeps delivery uncertain. The click is
+delivered when Chromium acknowledges its final on-target release. A timeout during
+the subsequent inspection appears in `data.inspection` while delivery stays
+`delivered`. If modifier release cannot be confirmed after the click, the step
+fails with `data.modifierCleanup.status: "uncertain"` and retains the acknowledged
+click delivery. The runner never retries a click automatically.
+
 `status` exposes `testing.runId`, `currentAction` (step ID/action/delivery),
 `lastCompletedAction`, and the incremental `journal`. `journal.completed` is false
 while it is in progress; `report` retains the last completed run so progress cannot
@@ -1066,12 +1416,12 @@ local CLI session starts; start a new CLI session after updating Desktop to load
 the new guidance. You provide the test description; the assistant prepares the
 structured plan. A user does not need to write selectors or JSON manually.
 
-Tests are ready automatically on the current visible HTTP(S) page. The user's
+Tests are ready automatically on the owning session's current HTTP(S) page. The user's
 request defines the test's scope; there is no enable toggle or confirmation per
 step. Progress and **Stop test** appear in the existing footer during a run.
 Stopping cancels that run; it never restarts automatically. Selecting, creating,
-or closing the active page, hiding the pane, or selecting another browser view
-also stops the run. A later requested test can start without enabling anything.
+or closing the active page also stops the run. Hiding the pane or changing browser views
+stops plans that require visibility. A later requested test can start without enabling anything.
 Each run binds navigation and input to its starting page and HTTP(S) origin;
 other destinations and cross-origin frame inputs fail. Main-page navigation and
 redirects outside that origin are blocked during a run; embedded third-party
@@ -1080,8 +1430,7 @@ open the intended site and start a separate test there.
 A popup that opens as a tab changes the selected page and stops the old run; a popup window
 leaves the selected page and the run alone.
 A run stops at its first failed step. Test actions may change the app's data; a
-failed or cancelled run does not undo completed steps. Keep the Page view visible
-for input and screenshots. A run acts only on its own session's pages.
+failed or cancelled run does not undo completed steps. A run acts only on its own session's pages.
 
 The runner supports navigation, click, double-click, hover, coordinate dragging, HTML5 drag-and-drop between elements, text entry and replacement,
 single-choice select elements, keyboard keys and page-level shortcuts, document/container scrolling, native wheel input, waits,
@@ -1157,7 +1506,8 @@ cancelled, so no operating-system drag follows the real cursor.
 To drop one element on another with HTML5 drag-and-drop, such as a thumbnail onto
 an empty viewer cell, use `dragTo`. It needs a source (`selector` or `targetRef`,
 optionally filtered by `text`) and a drop target (`dropSelector` or `dropRef`,
-optionally filtered by `dropText`) in the same frame. `point` and `dropPoint` are
+optionally filtered by `dropText`) in the same frame. `relativePoint` and `dropRelativePoint`
+take fractions in [0, 1) for the source and destination respectively. `point` and `dropPoint` are
 CSS pixels inside each element and default to its visible center. `durationMs`
 (100–5000, default 500) is how long the pointer takes to cross to the drop point.
 `modifiers` are held throughout, for drops that copy with Ctrl.
@@ -1196,7 +1546,8 @@ the app's state after the drop:
 
 Assertions check visibility, hidden state, visible element count, text containment,
 exact field value, checkbox/radio state, URL containment, decoded images, or a
-nonempty 2D canvas. Waits poll the same conditions. A plan must include an assertion
+nonempty canvas (a best-effort 2D check: the probe copies the canvas and never gives it a
+context of its own, and a WebGL canvas may read as empty). Waits poll the same conditions. A plan must include an assertion
 or a `compareScreenshot` step;
 the assistant must cover each user expectation or explain what remains unverified.
 Every step requires an `action`. `label` is optional and defaults to
@@ -1347,8 +1698,84 @@ A comparison checks pixels only. It cannot tell an intended change from a regres
 so a failed comparison needs a look at the capture and the diff image before the
 reference is replaced.
 
+`assertImage` runs 1–20 local colour and line geometry checks directly on a masked
+in-memory bitmap of the full viewport, a top-frame target (`selector` or `targetRef`,
+with optional `text`), or a CSS `region`, without saving PNG files or consuming the
+five-image screenshot budget (at most 8 `assertImage` steps per plan). Canvases are
+included; form controls, credential-marked elements, and embedded frames remain masked.
+
+```json
+{ "action": "assertImage", "label": "Crosshair lines and markers", "selector": "#viewer",
+  "checks": [
+    { "kind": "line", "label": "horizontal crosshair", "orientation": "horizontal",
+      "color": [0, 255, 0], "colorTolerance": 12, "position": 120, "positionTolerance": 1.5,
+      "span": [0.1, 0.9], "minCoverage": 0.7, "minThickness": 0.5, "maxThickness": 3 },
+    { "kind": "color", "label": "marker dot", "x": 120, "y": 120, "radius": 1,
+      "color": [255, 0, 0], "tolerance": 15 }
+  ] }
+```
+
+- **Units:** `x`, `y`, `position`, `positionTolerance`, `minThickness`, `maxThickness`,
+  and `searchRadius` are in CSS pixels relative to the asserted area's top-left corner;
+  `radius` is in device pixels (0–20, default 0); `span` is `[start, end]` fractions
+  (`0 <= start < end <= 1`, default `[0, 1]`). `data.image` reports `width`, `height`,
+  `cssWidth`, `cssHeight`, `scale: { x, y }`, `units`, `redacted`, and per-check `checks`.
+- **Bounds and identity:** targets and regions that extend outside the visible viewport
+  are rejected up front. Targeted `assertImage` steps verify element identity and
+  stability (`< 0.5` CSS px) across capture and fail if the target or document changes.
+- **Privacy masks:** a `color` check whose centre pixel is masked fails with
+  `point is masked` without reporting RGB values; for `radius > 0` with an unmasked
+  centre, masked neighbours are excluded from the rounded RGB mean and counted in
+  `maskedSamples`. In `line` checks, masked pixels never match and stay in the span
+  denominator.
+- **Line expansion and budgets:** qualifying scanline runs touching an interior
+  `searchRadius` edge expand outward within the crop so narrow search bands do not
+  truncate thickness (`touchesEdge: true` is reported if the run hits a crop edge).
+  Captures are capped at 8,000,000 pixels and aggregate pixel visits at 8,000,000 per
+  step. `assertImage` counts as an assertion (`assertion-passed` / `assertion-failed`)
+  with `delivery: "not-attempted"`.
+
+Use `lineAngle` for a single angled guide and `lineSpacing` for a pair of parallel
+guides. Each search rectangle uses CSS pixels relative to the asserted area's
+top-left corner. Leave room to see both sides of the stroke within its rectangle
+and choose a rectangle that isolates one guide of the specified color. The regions
+of a spacing check may overlap if each still isolates its own guide.
+
+```json
+{ "action": "assertImage", "selector": "#viewer", "checks": [
+    { "kind": "lineAngle", "region": { "x": 10, "y": 20, "width": 42, "height": 34 },
+      "color": [0, 255, 0], "colorTolerance": 32, "angle": 30, "angleTolerance": 1.5 },
+    { "kind": "lineSpacing", "regions": [
+        { "x": 10, "y": 20, "width": 42, "height": 34 },
+        { "x": 10, "y": 58, "width": 42, "height": 34 }
+      ], "color": [0, 255, 0], "colorTolerance": 32,
+      "spacing": 33, "spacingTolerance": 1, "parallelTolerance": 1.5 }
+  ] }
+```
+
+Angles are undirected in degrees, with x increasing right and y increasing down.
+An expected angle is in `[0, 180)`, and angle differences wrap at 180°. Supply
+`angleTolerance` for angle checks and both `spacingTolerance` and
+`parallelTolerance` for spacing checks. The angular tolerances accept 0–45°.
+Spacing and its tolerance are in CSS pixels. The measurement is perpendicular
+to the guides' common direction. It uses the midpoint of the shared observed
+span when the guides overlap, or the midpoint between fitted sample centers
+when their spans are separate.
+
+The matching color uses the same per-channel `colorTolerance` as `line`.
+`minCoverage` defaults to 0.6 over the full fitted span through the rectangle.
+Masked, missing, and clipped cross-sections reduce coverage. The pixels just
+outside both edges of a matching band must be visible to verify thickness.
+Each guide needs at least 8 CSS pixels of support, with optional `maxThickness`
+(default 4 CSS pixels). Weak, wide, or ambiguous matches fail. Spacing also fails
+when the fit cannot resolve two distinct parallel bands. With disjoint samples,
+the full extrapolated `spacingRange` must fit within the requested spacing tolerance.
+Successful fits provide `measuredAngle` or `measuredSpacing`
+and per-guide numeric results in `data.image.checks`.
+
 Plans are limited to 128 KiB, not counting reference images, and 50 steps. Screenshots
-and comparisons are limited to five together, and each image to 2 MiB.
+and comparisons are limited to five together, and each image to 2 MiB. `assertImage`
+is limited to eight steps per plan and saves no PNGs.
 The default run deadline is 120 seconds; `timeoutMs` can set up to 300 seconds.
 Waits default to 30 seconds and assertions to 5 seconds; each can set `timeoutMs`
 up to 60 seconds. Supported keys: Enter, Tab, Escape, Space, Backspace, Delete,

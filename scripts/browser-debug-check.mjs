@@ -1,4 +1,5 @@
 // Isolated real Electron/Chromium check; --copilot-console additionally makes one real model request.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -160,6 +161,12 @@ if (!process.versions.electron) {
     ipcMain.handle('desktop:browser-export', (event, tabId, kind) => { trusted(event); assert.ok(['console', 'network'].includes(kind)); return writeFile(join(artifacts, `export-${kind}.json`), JSON.stringify(forTab(tabId).snapshot[kind])) })
     ipcMain.handle('desktop:browser-bounds', (event, tabId, bounds) => { trusted(event); forTab(tabId).setBounds(bounds) })
     const ui = code => window.webContents.executeJavaScript(code).catch(error => { throw new Error(`${error}\nScript: ${code}`) })
+    const chooseView = async label => {
+      const more = '.browser-panel:not([style*="none"]) [aria-label="More browser controls"]'
+      await ui(`document.querySelector(${JSON.stringify(more)}).click()`)
+      await until(() => ui(`document.querySelector(${JSON.stringify(more)}).getAttribute('aria-expanded') === 'true'`), 'more browser controls')
+      await ui(`[...document.querySelectorAll('.browser-controls:not([hidden]) .browser-tabs button')].find(button => button.textContent === ${JSON.stringify(label)} || button.textContent.startsWith(${JSON.stringify(label + ' (')})).click()`)
+    }
     try {
       window.showInactive()
       await window.loadFile(join(artifacts, 'index.html'))
@@ -168,7 +175,7 @@ if (!process.versions.electron) {
       assert.equal(await ui('document.querySelectorAll(".browser-workspace-toolbar").length'), 0, 'no window-wide browser toolbar')
       await ui('document.querySelector(".session-pane-visible .session-browser-toggle").click()')
       await until(() => ui('Boolean(document.querySelector(".browser-panel"))'), 'browser pane')
-      // Exercise the address bar's native validation and Go submission, not just IPC.
+      // Exercise the address field and Go through the form.
       await ui(`(() => {
         const input = document.querySelector('[aria-label="Web app URL"]');
         // Typing happens in a focused field. Unfocused, the 1-second state poll may reset the value to the page URL first.
@@ -190,9 +197,9 @@ if (!process.versions.electron) {
       assert.equal(browser.snapshot.zoomFactor, 1)
       browser.view.webContents.setZoomFactor(1.25)
       assert.equal(browser.snapshot.zoomFactor, 1.25)
-      await until(() => ui('document.querySelector(".browser-zoom").textContent === "125%"'), 'actual page zoom in toolbar')
+      await until(() => ui('document.querySelector(".browser-zoom").textContent === "Zoom 125%"'), 'actual page zoom in browser controls')
       browser.view.webContents.setZoomFactor(1)
-      await until(() => ui('document.querySelector(".browser-zoom").textContent === "100%"'), 'reset page zoom in toolbar')
+      await until(() => ui('document.querySelector(".browser-zoom").textContent === "Zoom 100%"'), 'reset page zoom in browser controls')
       // A normal reload trusts the HTTP cache; hard reload (toolbar Shift+click, Ctrl+Shift+R, Ctrl+F5) must fetch fresh files.
       {
         const title = () => browser.view.webContents.executeJavaScript('document.title')
@@ -509,11 +516,12 @@ if (!process.versions.electron) {
       const settledFrom = polled.count
       await until(() => polled.count >= settledFrom + 2 && polled.activePageId === browser.snapshot.activePageId && polled.url === browser.snapshot.url, 'renderer caught up with the current page')
       await delay(150)
+      window.focus(); window.webContents.focus()
       await ui(`(() => {
         const input = document.querySelector('[aria-label="Web app URL"]'); input.focus();
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'http://localhost:3000/typing');
-        input.dispatchEvent(new Event('input', {bubbles:true}));
+        input.select();
       })()`)
+      await window.webContents.insertText('http://localhost:3000/typing')
       await browser.view.webContents.executeJavaScript('history.pushState({}, "", "/new-route")')
       await delay(1200)
       assert.equal(await ui('document.querySelector("[aria-label=\\"Web app URL\\"]").value'), 'http://localhost:3000/typing')
@@ -533,7 +541,7 @@ if (!process.versions.electron) {
       assert.deepEqual(toolsSurface.getBounds(), fullPageBounds, 'DevTools fills the viewport')
       assert.equal(browser.view.getVisible(), false, 'tools replace the visible page')
       assert.ok(fullPageBounds.height > 400, 'page is not reduced to a bottom-docked split')
-      await ui('Array.from(document.querySelectorAll(".browser-tabs [role=tab]")).find(button => button.textContent === "Console").click()')
+      await chooseView('Console')
       await until(async () => await selectedPanel() === 'console', 'native console selected')
       assert.deepEqual(browser.view.getBounds(), fullPageBounds, 'console keeps full page dimensions')
       await until(() => tools.executeJavaScript(`(async () => {
@@ -551,7 +559,7 @@ if (!process.versions.electron) {
       })()`)
       assert.deepEqual(nativeEvaluation, { meaning: 42, page: url, bridge: 'undefined' }, 'native console evaluates in the inspected page')
       await writeFile(join(artifacts, 'native-console.png'), (await capture(tools, 'native console')).toPNG())
-      await ui('Array.from(document.querySelectorAll(".browser-tabs [role=tab]")).find(button => button.textContent === "Network").click()')
+      await chooseView('Network')
       await until(async () => await selectedPanel() === 'network', 'native network selected')
       assert.deepEqual(browser.view.getBounds(), fullPageBounds, 'network keeps full page dimensions')
       assert.equal(browser.view.webContents.devToolsWebContents.id, tools.id, 'panel switches reuse the inspection session')
@@ -565,7 +573,7 @@ if (!process.versions.electron) {
       })()`), 'native network captures readable response body')
       await tools.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       await writeFile(join(artifacts, 'native-network.png'), (await capture(tools, 'native network')).toPNG())
-      await ui('document.querySelector(".browser-tools-toggle").click()')
+      await chooseView('DevTools / Overrides')
       await until(async () => await selectedPanel() === 'sources', 'native sources selected')
       // Register a disposable native filesystem, then mark the frontend event as
       // overrides. Production uses Chromium's Sources > Overrides folder picker.
@@ -627,7 +635,7 @@ if (!process.versions.electron) {
       await delay(300)
       assert.equal(browser.view.getVisible(), false)
       assert.equal(toolsView.getVisible(), true, 'unobscured native tools restored')
-      await ui('Array.from(document.querySelectorAll(".browser-tabs [role=tab]")).find(button => button.textContent.startsWith("Activity")).click()')
+      await chooseView('Activity')
       await delay(1100)
       assert.equal(browser.view.getVisible(), false)
       assert.ok(await ui('document.querySelector(".browser-activity").textContent.includes("capture with DevTools open")'))

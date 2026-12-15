@@ -24,7 +24,7 @@ function redPixelPng(): Buffer {
 
 let redIndex: 0 | 2 | null = null
 /** Where red sits in a NativeImage bitmap on this platform: 2 for BGRA, 0 for RGBA. */
-function bitmapRed(): 0 | 2 {
+export function bitmapRed(): 0 | 2 {
   if (redIndex === null) redIndex = nativeImage.createFromBuffer(redPixelPng()).toBitmap()[0] === 255 ? 0 : 2
   return redIndex
 }

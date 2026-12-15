@@ -36,7 +36,7 @@ export class TestConsoleWatch {
   private readonly bound: (text: string, max: number) => string
 
   constructor(plan: BrowserTestPlan, private readonly pageId: number, private readonly source: ConsoleSource) {
-    const commits = plan.steps.flatMap(step => [step, ...step.all ?? []]).filter(condition => condition.condition === 'frameCommitted').map(condition => condition.commit!)
+    const commits = plan.steps.flatMap(step => [step, ...step.all ?? [], ...step.any ?? []]).filter(condition => condition.condition === 'frameCommitted').map(condition => condition.commit!)
     this.frames = new FrameEvents([...plan.steps.filter(step => step.action === 'frameSequence').map(step => step.sequence!), ...commits])
     const add = (pattern: string, level: ConsoleLevel | undefined, timed: boolean): void => {
       const entry = this.patterns.get(key(pattern, level)) ?? { pattern, ...(level ? { level } : {}), matched: false }
@@ -44,7 +44,7 @@ export class TestConsoleWatch {
       this.patterns.set(key(pattern, level), entry)
     }
     for (const step of plan.steps) {
-      for (const condition of [step, ...step.all ?? []] as BrowserTestStep[]) if (condition.condition === 'consoleMessage') add(String(condition.expected), condition.level, false)
+      for (const condition of [step, ...step.all ?? [], ...step.any ?? []] as BrowserTestStep[]) if (condition.condition === 'consoleMessage') add(String(condition.expected), condition.level, false)
       // A measure times its console events by when each message arrived.
       if (step.action === 'measure') {
         if (step.from?.consoleMessage !== undefined) add(step.from.consoleMessage, step.from.level, true)

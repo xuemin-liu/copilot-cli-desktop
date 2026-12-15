@@ -1,5 +1,7 @@
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -14,7 +16,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, webContents } = await import('electron')
+  const { app, BrowserWindow, webContents, dialog, clipboard, Menu, ipcMain } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -24,23 +26,39 @@ if (!process.versions.electron) {
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
-    execFileSync('git', ['init', '-q'], { cwd: workspace })
+    execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
     await writeFile(join(workspace, 'a.txt'), 'tab lifecycle fixture\n')
-    execFileSync('git', ['-c', 'user.name=Panel fixture', '-c', 'user.email=panel@example.invalid', 'commit', '--allow-empty', '-qm', 'Fixture'], { cwd: workspace })
+    execFileSync('git', ['-c', 'user.name=Panel fixture', '-c', 'user.email=panel@example.invalid', 'commit', '--allow-empty', '-qm', 'Fixture'], { cwd: workspace, stdio: 'pipe' })
     const worktree = join(directory, 'linked-worktree')
-    execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace })
-    execFileSync('git', ['add', 'a.txt'], { cwd: workspace })
+    execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace, stdio: 'pipe' })
+    execFileSync('git', ['add', 'a.txt'], { cwd: workspace, stdio: 'pipe' })
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
+    const sessionsOnly = process.argv.includes('--sessions-only')
+    const sessionArchive = sessionsOnly ? { version: 1, summaries: {}, closed: [{
+      id: randomUUID(), workspaceId: p2.id, workspaceName: p2.name, workspacePath: p2.path,
+      cwd: p2.path, tab: { title: 'Claude workspace fixture', cli: 'claude', lastSessionId: null }, closedAt: Date.now(),
+    }] } : undefined
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
+      ...(sessionArchive ? { sessionArchive } : {}),
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     const server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
+    // Hold a background refresh long enough to observe the editing controls while the list is loading.
+    let refreshGate
+    const handle = ipcMain.handle.bind(ipcMain)
+    if (sessionsOnly) ipcMain.handle = (channel, listener) => handle(channel, channel !== 'desktop:list-desktop-sessions'
+      ? listener : async (...args) => { if (refreshGate) await refreshGate; return listener(...args) })
     await import('../dist/src/main/main.js')
+    if (sessionsOnly) ipcMain.handle = handle
     await app.whenReady()
     let win
-    for (let index = 0; index < 150 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
+    const startupDeadline = Date.now() + 45_000
+    while (!win && Date.now() < startupDeadline) {
+      win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html'))
+      if (!win) await delay(100)
+    }
     assert.ok(win)
     win.setContentSize(1500, 900)
     const ui = code => win.webContents.executeJavaScript(code).catch(error => { throw new Error(`${error}\n${code}`) })
@@ -56,6 +74,240 @@ if (!process.versions.electron) {
     await until('document.querySelector(".session-pane")', 'initial CLI tab')
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const current = async () => (await state()).projects.find(project => project.profileId === p1.id)
+    if (sessionsOnly) {
+      await click('.session-tools-toggle')
+      await until('document.querySelector(".tool-launcher")', 'Sessions launcher')
+      await ui('[...document.querySelectorAll(".tool-launcher-types button")].find(button => button.innerText.startsWith("Sessions")).click()')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 2', 'open and archived sessions from two workspaces')
+      const active = (await ui('window.copilotDesktop.getState()')).tabs[0]
+      assert.ok(active)
+      assert.equal((await current()).tabs.find(tab => tab.kind === 'sessions').ownerId, undefined)
+      const openRow = '.desktop-sessions-results li:first-child'
+      const collectionButton = async label => {
+        const button = `[...document.querySelectorAll('.session-collections button')].find(b => b.textContent === ${JSON.stringify(label)} && !b.matches(':disabled'))`
+        await until(button, label)
+        await ui(button + '.click()')
+      }
+      const choose = async selector => ui(`(() => {
+        const element = document.querySelector(${JSON.stringify(selector)})
+        element.selectedIndex = 1
+        element.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      const checkEditorFocus = async (selector, title) => {
+        await ui(`document.querySelector(${JSON.stringify(selector)}).focus()`)
+        let release
+        refreshGate = new Promise(resolve => { release = resolve })
+        try {
+          await ui(`window.copilotDesktop.renameTab(${JSON.stringify(active.id)}, ${JSON.stringify(title)})`)
+          await until('document.querySelector(".desktop-sessions-results").ariaBusy === "true"', 'refresh in progress')
+          assert.ok(await ui(`document.querySelector(${JSON.stringify(selector)}).matches(':focus:enabled')`), selector + ' editable during refresh')
+        } finally { refreshGate = undefined; release() }
+        await until(`document.querySelector('${openRow} strong')?.textContent === ${JSON.stringify(title)}`, 'session refresh during edit')
+        assert.ok(await ui(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`), selector + ' keeps focus on refresh')
+      }
+      await collectionButton('New collection')
+      await type('[aria-label="Collection name"]', 'Launch')
+      await checkEditorFocus('[aria-label="Collection name"]', 'Renamed during collection edit')
+      await collectionButton('Save')
+      for (const row of ['first-child', 'last-child']) {
+        const selector = '.desktop-sessions-results li:' + row + ' .session-membership'
+        await until(`document.querySelector('${selector}:enabled')`, 'membership picker')
+        await choose(selector)
+        await until(`document.querySelector('${selector}:enabled')?.textContent.includes('Remove from Launch')`, 'added member')
+      }
+      await choose('.session-collections select')
+      await collectionButton('Pin')
+      await collectionButton('Rename')
+      await type('[aria-label="Collection name"]', 'Release')
+      await collectionButton('Save')
+      await until(`document.querySelector('.pinned-collections button')?.textContent === 'Release'`, 'renamed pin')
+      await collectionButton('Unpin')
+      await until(`document.querySelectorAll('.desktop-sessions-results li').length === 2 && document.querySelector('.session-collections:enabled')`, 'two members across CLIs')
+      assert.ok(await ui(`document.querySelector('.desktop-sessions-results li:last-child .desktop-session-row-heading button').disabled`))
+      await click(`${openRow} .desktop-session-edit`)
+      await type(`${openRow} textarea`, 'Revisit desktop fixtures')
+      await checkEditorFocus(`${openRow} textarea`, 'Renamed during summary edit')
+      await click(`${openRow} button[type=submit]`)
+      await until(`document.querySelector('${openRow} .desktop-session-summary')?.textContent === 'Revisit desktop fixtures'`, 'saved summary')
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(active.id)})`)
+      await until('document.querySelector(".empty-state > .session-tools-toggle")', 'dock toggle works with no open sessions')
+      if (!await ui('Boolean(document.querySelector(".desktop-sessions-panel:not([hidden])"))')) await click('.empty-state > .session-tools-toggle')
+      await until(`document.querySelector('.desktop-sessions-results li .desktop-session-summary')?.textContent === 'Revisit desktop fixtures' && [...document.querySelectorAll('.desktop-session-details')].every(detail => !detail.innerText.includes('Open'))`, 'closed session keeps the summary')
+      await type('[aria-label="Search sessions"]', 'desktop fixtures')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'search by summary')
+      await until(`document.querySelector('.desktop-sessions-results [aria-label^="Remove "]:enabled')`, 'membership survives close')
+      await click('.desktop-sessions-results [aria-label^="Remove "]')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 0', 'remove while filtered')
+      await collectionButton('Delete')
+      await collectionButton('Delete collection')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'deletion keeps the session and search')
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs.length, 0)
+      const transferFile = join(directory, 'handoff.json')
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: transferFile })
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [transferFile] })
+      let copied = ''
+      clipboard.writeText = text => { copied = text }
+      await click('.desktop-sessions-results [aria-label^="Export session"]')
+      await until('document.querySelector(".session-transfer textarea")', 'editable export')
+      await type('.session-transfer textarea', 'Review the desktop\u200dfixtures.')
+      assert.ok(await ui('document.querySelector(".transfer-actions button").disabled'))
+      await click('.transfer-confirm input')
+      await click('.transfer-actions button')
+      await until('document.querySelector(".transfer-notice")', 'new transfer file')
+      assert.equal(JSON.parse(await readFile(transferFile, 'utf8')).text, 'Review the desktop fixtures.')
+      await click('.desktop-sessions-filters button')
+      await until('document.querySelector(".session-transfer textarea")?.value === "Review the desktop fixtures."', 'import preview')
+      assert.equal(copied, '')
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs.length, 0)
+      await click('.transfer-confirm input')
+      await type('.session-transfer textarea', 'Updated context.')
+      assert.ok(await ui('document.querySelector(".transfer-actions button").disabled'))
+      await click('.transfer-confirm input')
+      await until('document.querySelector(".transfer-actions button:not(:disabled).primary-button")', 'destination CLI available')
+      win.setContentSize(900, 750)
+      await until('document.querySelector(".project-dock-main").offsetWidth === 0', 'tools fill the narrow window')
+      await click('.transfer-actions button.primary-button')
+      const preview = '.session-pane-visible .imported-context'
+      await until(`document.querySelector('${preview} pre')?.textContent === 'Updated context.' && document.querySelector('${preview}').offsetHeight > 0`, 'fresh session shows reviewed text')
+      assert.match(copied, /Updated context\.$/)
+      const original = copied
+      const imported = await ui('window.copilotDesktop.getState()')
+      assert.equal(imported.tabs.length, 1)
+      assert.ok(!JSON.stringify(imported).includes('Updated context.'))
+      copied = 'replaced'
+      await click(`${preview} button:nth-of-type(2)`)
+      await until(`document.querySelector('${preview} [role=status]').textContent.includes('Copied')`, 'copy again')
+      assert.equal(copied, original)
+      await ui('window.confirm = () => { window.askedToPaste = true; return false }; void 0')
+      await until(`!document.querySelector('${preview} .primary-button').disabled`, 'running CLI')
+      await click(`${preview} .primary-button`)
+      assert.ok(await ui(`window.askedToPaste && document.querySelector('${preview} pre').textContent === 'Updated context.'`))
+      await ui('window.copilotDesktop.createTab("new")')
+      await until(`document.querySelectorAll('.session-pane').length === 2 && !document.querySelector('${preview}')`, 'no preview in unrelated session')
+      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(imported.activeTabId)})`)
+      await until(`document.querySelector('${preview} pre')?.textContent === 'Updated context.'`, 'preview stays with imported session')
+      await click(`${preview} button:last-child`)
+      await until('!document.querySelector(".imported-context")', 'dismiss preview')
+
+      // Import straight from New session with no open terminal, without using the dock.
+      const desktop = () => ui('window.copilotDesktop.getState()')
+      for (const tab of (await desktop()).tabs) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`)
+      await until('document.querySelector(".empty-state")', 'no open sessions')
+      const press = (keyCode, modifiers = []) => {
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
+      }
+      const attachments = Menu.getApplicationMenu().items.flatMap(item => item.submenu?.items ?? [])
+        .find(item => item.label === 'New Session with Attachments…')
+      attachments.click()
+      await until('document.querySelector("#input-dialog-value")', 'attachments dialog')
+      assert.equal(await ui('!!document.querySelector(".import-session-button")'), false)
+      press('Escape')
+      await until('!document.querySelector(".input-dialog")', 'close attachments dialog')
+      await ui('document.querySelector(".workspace-row").focus()')
+      press('T', [process.platform === 'darwin' ? 'meta' : 'control'])
+      await until('document.querySelector(".import-session-button")', 'import offered from keyboard shortcut')
+      const openImport = async () => {
+        await click('.import-session-button')
+        await until('document.querySelector(".session-import-dialog:modal textarea")', 'modal import review')
+        assert.equal(await ui('!!document.querySelector("form.input-dialog")'), false)
+      }
+      await openImport()
+      assert.equal(await ui('document.querySelector(".session-import-dialog select").value'), p1.id)
+      await click('.session-import-dialog .transfer-confirm input')
+      await click('.session-import-dialog .transfer-actions button:nth-child(2)')
+      await until(`document.querySelector('[aria-label="Dismiss import notice"]')`, 'copy confirmation')
+      assert.match(copied, /Review the desktop fixtures\.$/)
+      assert.equal((await desktop()).tabs.length, 0)
+      await click('[aria-label="Dismiss import notice"]')
+
+      // The + on a different workspace must win over the active workspace.
+      await click(`[aria-label="New session in ${p2.name}"]`)
+      await until('document.querySelector("#input-dialog-value")', 'new session for inactive workspace')
+      await type('#input-dialog-value', 'Keep draft')
+      await ui(`(() => {
+        const run = document.querySelector('#new-session-cli')
+        run.value = 'claude'
+        run.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      const draft = `document.querySelector("#input-dialog-value")?.value === "Keep draft"
+        && document.querySelector("#new-session-cli").value === "claude" && !document.querySelector(".import-session-button").disabled`
+      copied = ''
+      const chooseTransfer = dialog.showOpenDialog
+      const picker = Promise.withResolvers()
+      let picks = 0
+      dialog.showOpenDialog = () => { picks++; return picker.promise }
+      await ui(`(() => {
+        const pick = document.querySelector(".import-session-button")
+        pick.click()
+        pick.click()
+        document.querySelector("form.input-dialog").requestSubmit()
+      })()`)
+      await until('document.querySelector(".input-dialog button[type=submit]")?.disabled', 'picker blocks normal launch')
+      press('Escape')
+      assert.ok(await ui('document.querySelector(".import-session-button")?.disabled'))
+      picker.resolve({ canceled: true, filePaths: [] })
+      await until(draft, 'picker cancel keeps draft')
+      assert.equal(picks, 1)
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [join(workspace, 'a.txt')] })
+      await click('.import-session-button')
+      await until(`${draft} && document.querySelector(".input-dialog-error:last-of-type")?.textContent.includes("JSON")`, 'bad file keeps draft')
+      dialog.showOpenDialog = chooseTransfer
+      await openImport()
+      await click('.session-import-dialog .transfer-actions button:last-child')
+      await until(draft, 'review cancel restores draft')
+      await openImport()
+      press('Escape')
+      await until(draft, 'review Escape restores draft')
+      await openImport()
+      assert.equal((await desktop()).activeProfileId, p1.id)
+      assert.deepEqual(await ui('[...document.querySelectorAll(".session-import-dialog select")].map(select => select.value)'), [p2.id, 'copilot'])
+      await type('.session-import-dialog textarea', 'Imported from New session.')
+      assert.ok(await ui('document.querySelector(".session-import-dialog .primary-button").disabled'))
+      assert.equal(copied, '')
+      assert.equal((await desktop()).tabs.length, 0)
+      await click('.session-import-dialog .transfer-confirm input')
+      await until('document.querySelector(".session-import-dialog .primary-button:enabled")', 'can launch after review')
+      await writeFile(join(out, 'new-session-import.png'), (await win.webContents.capturePage()).toPNG())
+      await ui(`(() => {
+        const modal = document.querySelector(".session-import-dialog")
+        const start = modal.querySelector(".primary-button")
+        start.click()
+        start.click()
+        modal.requestClose()
+      })()`)
+      await until(`document.querySelector('${preview} pre')?.textContent === 'Imported from New session.' && document.querySelector('${preview}').offsetHeight > 0`, 'reviewed context above the only new terminal')
+      const launched = await desktop()
+      assert.equal(launched.tabs.length, 1)
+      assert.equal(launched.tabs[0].workspaceProfileId, p2.id)
+      assert.notEqual(launched.tabs[0].title, 'Keep draft')
+      assert.ok(!launched.tabs[0].worktree)
+      assert.match(copied, /Imported from New session\.$/)
+
+      // Hold the launch open across repeated Escape presses, then return a failure.
+      const { ipcMain } = await import('electron')
+      const launch = Promise.withResolvers()
+      ipcMain.removeHandler('desktop:start-session-transfer')
+      ipcMain.handle('desktop:start-session-transfer', () => launch.promise)
+      await click(`[aria-label="New session in ${p2.name}"]`)
+      await until('document.querySelector(".import-session-button")', 'another new session')
+      await openImport()
+      await click('.session-import-dialog .transfer-confirm input')
+      await until('document.querySelector(".session-import-dialog .primary-button:enabled")', 'ready for failed launch')
+      await click('.session-import-dialog .primary-button')
+      await until('document.querySelector(".session-import-dialog textarea:disabled")', 'launch in progress')
+      press('Escape')
+      press('Escape')
+      assert.ok(await ui('document.querySelector(".session-import-dialog:modal") !== null'), 'pending review stays open')
+      launch.resolve(null)
+      await until('document.querySelector(".session-import-dialog:modal [role=alert]")?.textContent.includes("no longer open")', 'failed launch stays visible')
+      press('Escape')
+      await until('document.querySelector(".import-session-button")', 'can return to draft after a failed launch')
+      assert.equal((await desktop()).tabs.length, 1)
+      console.log('Sessions dock and New session import real app checks passed.')
+      server.close(); app.quit()
+      return
+    }
     if (!process.argv.includes('--terminal-only')) {
     await until('document.querySelector(".session-tools-toggle")?.innerText.includes("New tab")', 'empty optional panel')
     assert.equal((await current()).tabs.length, 0)
@@ -273,7 +525,6 @@ if (!process.versions.electron) {
     assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"], [aria-label="Connect browser to session"]').length`), 0)
     const { fixture } = await import('./myterminal-ssh-fixture.mjs')
     const ssh = await fixture()
-    const { dialog } = await import('electron')
     const showMessageBox = dialog.showMessageBox, showSaveDialog = dialog.showSaveDialog
     const connectionExport = join(directory, 'exported-connections.json')
     dialog.showSaveDialog = (...args) => args.at(-1).title === 'Export Sessions' ? Promise.resolve({canceled:false,filePath:connectionExport}) : showSaveDialog(...args)

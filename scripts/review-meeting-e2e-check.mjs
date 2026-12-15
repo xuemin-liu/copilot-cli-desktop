@@ -5,15 +5,27 @@
 //
 // Covered: the consent and its default, the held first round, a seat that joins / never joins / exits before joining /
 // exits during a vote, Retry, a declined consent, a close while a seat is starting, and that nothing is left behind.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import fileSystem from 'node:fs/promises'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const artifacts = resolve('test-results/review-meeting-e2e')
+// A reviewer seat's buttons are in the details its strip chip opens. Polled: a first call opens the first chip.
+const clickStripButton = (text) => `(() => {
+  const button = [...document.querySelectorAll('.meeting-strip-details button')].find(candidate => candidate.textContent === ${JSON.stringify(text)})
+  if (button) { button.click(); return true }
+  if (!document.querySelector('.meeting-strip-details')) document.querySelector('.meeting-strip-chips .meeting-strip-chip')?.click()
+  return false
+})()`
+
+const chatOnly = process.argv.includes('--session-chat')
+const artifacts = resolve(chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
 const delay = (ms) => new Promise((accept) => setTimeout(accept, ms))
 
 function mcpPost(urlStr, body, sessionId) {
@@ -41,6 +53,7 @@ const STUB = String.raw`
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const args = process.argv.slice(2)
+if (args[0] === 'models') process.exit(0)
 if (args.includes('--version')) { console.log('agy 2.0.99-e2e'); process.exit(0) }
 if (args.includes('--help')) {
   console.log('Usage: agy [options]\n  --dangerously-skip-permissions\n  --add-dir <dir>\n  --prompt-interactive <prompt>\n  --print <prompt>\n  --conversation <id>\n  --mode <mode>\n  --model <model>')
@@ -85,7 +98,7 @@ else {
       if (/meeting is closed|closed ·|You were taken out|This reviewer|The person (removed|stopped)/i.test(message) && !/round \d+ · from the desktop/.test(message)) return
       const vote = /Start your reply with AGREE/.test(message)
       if (vote && behavior.mode === 'exit-on-vote') return
-      await tool('meeting_reply', { text: vote ? 'AGREE' : (behavior.reply ?? 'Stub review: looks fine.') })
+      await tool('meeting_reply', { text: vote ? ((behavior.votes ?? []).shift() ?? 'AGREE') : (behavior.reply ?? 'Stub review: looks fine.') })
       // An agent that leaves the meeting and goes on running: its seat is gone, its process is not.
       if (behavior.mode === 'leave-after-reply') { await tool('meeting_leave', {}); dump({ stage: 'left', ...info }); await new Promise((done) => setTimeout(done, 120_000)); return }
     }
@@ -148,24 +161,28 @@ class AgyStub {
       E2E_STUB_BEHAVIOR_FILE: join(directory, 'stub-behavior.json'),
       COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
       // A seat that has not joined after this long has failed: short, so the cases that wait for it stay quick.
-      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: '7000',
+      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: chatOnly ? '20000' : '7000',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'),
       [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter),
     }
     delete env.ELECTRON_RUN_AS_NODE
     delete env.SHELL
-    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
-    timer = setTimeout(() => child.kill(), 300_000)
-    const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
-    assert.equal(code, 0, 'review meeting Electron check failed')
-    assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
-    console.log('Hidden meeting reviewers verified end to end: consent, held first round, seat failures, vote roster, Retry, teardown.')
+    // The second phase is a new Desktop process on the same profile: what the first saved must come back after a restart.
+    for (const phase of chatOnly ? ['chat'] : ['main', 'restart']) {
+      const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env: { ...env, E2E_PHASE: phase }, stdio: 'inherit', windowsHide: true })
+      clearTimeout(timer)
+      timer = setTimeout(() => child.kill(), 300_000)
+      const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
+      assert.equal(code, 0, `review meeting Electron check failed (${phase} phase)`)
+      assert.equal(JSON.parse(await readFile(join(artifacts, phase === 'restart' ? 'result-restart.json' : 'result.json'), 'utf8')).passed, true)
+    }
+    console.log(chatOnly ? 'Session chat verified end to end.' : 'Hidden meeting reviewers verified end to end.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
   }
 } else {
-  const { app, BrowserWindow, dialog } = await import('electron')
+  const { app, BrowserWindow, dialog, Menu } = await import('electron')
   const directory = process.env.E2E_DIR
   const out = process.env.E2E_ARTIFACTS
   const dumpDir = process.env.E2E_STUB_DUMP_DIR
@@ -182,9 +199,11 @@ class AgyStub {
     return { response: consentAnswer, checkboxChecked: false }
   }
 
-  void run().catch(async (error) => {
+  const restartPhase = process.env.E2E_PHASE === 'restart'
+  const chatPhase = process.env.E2E_PHASE === 'chat'
+  void (restartPhase ? runAfterRestart() : run()).catch(async (error) => {
     console.error(error)
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
+    await writeFile(join(out, restartPhase ? 'result-restart.json' : 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
     app.exit(1)
   })
 
@@ -211,12 +230,15 @@ class AgyStub {
     await writeFile(join(repo, 'service.ts'), 'export const version = 2 // not committed\n')
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo)
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'default', 'new')
+    if (chatPhase) project.manualSessionStart = true
+    project.overriddenFields.push('otherCli.antigravity.model')
     project.otherCli = { antigravity: { model: 'workspace-model' } }
     const configPath = join(userData, 'desktop.json')
     await writeDesktopConfig(configPath, {
-      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerEntries: [{ id: 'antigravity', cli: 'antigravity' }], reviewerAllowAll: true, reviewerStartPrompt: true,
+      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
+      reviewerEntries: chatPhase ? [{ id: 'antigravity', cli: 'antigravity' }, { id: 'antigravity-chat-two', cli: 'antigravity' }] : [{ id: 'antigravity', cli: 'antigravity' }],
+      reviewerAllowAll: true, reviewerStartPrompt: true,
       meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
     })
 
@@ -261,6 +283,404 @@ class AgyStub {
     const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith('worktree ')).length
     const dumps = async () => Promise.all((await readdir(dumpDir)).map(async (name) => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
     const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
+
+    if (chatPhase) {
+      // A real session owns a docked Chat tab with two configured hidden sessions.
+      const guest = await client('codex-cli')
+      await until('Desktop meeting startup to finish', async () => {
+        const probe = await guest('meeting_join', { meeting: '9999' })
+        return /There is no open meeting/.test(probe.text)
+      }, 60_000)
+      const reply = Array.from({ length: 22 }, (_, index) => `Stub chat answer, paragraph ${index + 1}.\n`).join('\n')
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply }))
+      await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Chat host', { cli: 'antigravity' })`)
+      const chatHost = await until('the chat host to start', async () => (await getState()).tabs.find(tab => tab.title === 'Chat host' && tab.status === 'running'))
+      const chatTab = '[role="tab"][data-tab-id="session-chat"]'
+      const visibleChat = '.project-dock-panel .session-chat-panel:not([hidden])'
+      const composer = '#session-chat-message'
+      const openChat = async (evaluate) => {
+        await until('the Chat button', () => evaluate(`Boolean(document.querySelector('[aria-label="Open session chat"]'))`))
+        await evaluate(`document.querySelector('[aria-label="Open session chat"]').click()`)
+        await until('the visible Chat tab and focused composer', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length && document.activeElement?.matches(${JSON.stringify(composer)}))`)).catch(async error => {
+          const layout = await evaluate(`({ focus: document.activeElement?.className, panel: document.querySelector('.session-chat-panel')?.outerHTML.slice(0, 190) })`)
+          throw new Error(`${error.message}. Chat layout: ${JSON.stringify(layout)}`)
+        })
+      }
+      const chatLayout = (evaluate) => evaluate(`(() => {
+        const panel = document.querySelector('.session-chat-panel')
+        const history = panel.querySelector('.session-chat-history')
+        const message = panel.querySelector('textarea')
+        const box = element => element.getBoundingClientRect().toJSON()
+        return {
+          panel: box(panel), history: box(history), message: box(message), messageHeight: message.style.height,
+          viewport: { width: innerWidth, height: innerHeight },
+          terminalVisible: Boolean(document.querySelector('.project-dock-main').getClientRects().length),
+          historyScroll: history.scrollTop, historyEnd: history.scrollHeight - history.clientHeight,
+          panelScroll: panel.scrollTop,
+          buttons: [...panel.querySelectorAll('.input-dialog-actions button')].map(box),
+        }
+      })()`)
+      const press = (evaluate, selector, key, modifiers = {}) => evaluate(`(() => {
+        const element = document.querySelector(${JSON.stringify(selector)})
+        element.focus()
+        element.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: ${JSON.stringify(key)}, ...${JSON.stringify(modifiers)} }))
+      })()`)
+      const closeShortcut = evaluate => press(evaluate, composer, 'w', process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true })
+      const widenDock = evaluate => press(evaluate, '[role="separator"][aria-label="Resize tools panel"]', 'ArrowLeft')
+      const setComposerHeight = (evaluate, height) => evaluate(`document.querySelector(${JSON.stringify(composer)}).style.height = '${height}px'`)
+      const dragCorner = async (window, rect, dx, dy, steps = [0.2, 0.4, 0.6, 0.8, 1]) => {
+        window.focus()
+        const contents = window.webContents
+        const zoom = contents.getZoomFactor()
+        const point = (step) => ({
+          x: Math.round((rect.right - 6 + dx * step) * zoom),
+          y: Math.round((rect.bottom - 6 + dy * step) * zoom),
+        })
+        contents.sendInputEvent({ type: 'mouseMove', ...point(0) })
+        contents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point(0) })
+        for (const step of steps) {
+          contents.sendInputEvent({ type: 'mouseMove', button: 'left', modifiers: ['leftButtonDown'], ...point(step) })
+          await delay(20)
+        }
+        contents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point(1) })
+      }
+      const closeSize = (actual, expected, what) => assert.ok(Math.abs(actual - expected) <= 2, `${what}: ${actual} vs ${expected}`)
+      const roomFor = (outer, inner) => inner.left >= outer.left - 1 && inner.top >= outer.top - 1 &&
+        inner.right <= outer.right + 1 && inner.bottom <= outer.bottom + 1
+      const checkPanelBounds = ({ panel, viewport }) => {
+        assert.ok(roomFor({ left: 0, top: 0, right: viewport.width, bottom: viewport.height }, panel),
+          `chat panel fits the viewport: ${JSON.stringify({ panel, viewport })}`)
+      }
+      const writeDraft = (evaluate, text) => evaluate(`(() => {
+          const box = document.querySelector(${JSON.stringify(composer)})
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, ${JSON.stringify(text)})
+          box.dispatchEvent(new Event('input', { bubbles: true }))
+        })()`)
+      const sendChat = async (evaluate, text) => {
+        await writeDraft(evaluate, text)
+        const send = `document.querySelector('.session-chat-composer button[type="submit"]')`
+        await until('the chat Send button to become enabled', () => evaluate(`!${send}.disabled`))
+        await evaluate(`${send}.click()`)
+      }
+      main.setContentSize(1350, 760)
+      await openChat(ui)
+      assert.equal(await ui(`document.querySelector(${JSON.stringify(chatTab)}).getAttribute('aria-selected')`), 'true')
+      assert.ok(await ui(`Boolean(document.querySelector('.project-dock-main .session-pane-visible').getClientRects().length)`), 'terminal remains visible beside Chat')
+      const initial = await chatLayout(ui)
+      await widenDock(ui)
+      const larger = await until('the splitter to widen the Chat dock', async () => {
+        const layout = await chatLayout(ui)
+        return layout.panel.width > initial.panel.width ? layout : null
+      }, 3000)
+      closeSize(larger.panel.width - initial.panel.width, 16, 'the dock uses the existing splitter increment')
+      await ui(`document.querySelector('.workspace-tools [aria-label="Hide tabs"]').click()`)
+      await until('Chat-only dock to hide and restore terminal focus', () => ui(`document.querySelector('.session-tools-toggle').getAttribute('aria-expanded') === 'false' && document.activeElement?.matches('.xterm-helper-textarea')`))
+      await ui(`document.querySelector('.session-tools-toggle').click()`)
+      await until('the Chat-only dock to reopen', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)`))
+
+      const toolsAction = action => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(project.id)}, ${JSON.stringify(action)})`)
+      const folderId = await toolsAction({ type: 'add', kind: 'folder' }).then(state => state.projects.find(entry => entry.profileId === project.id).activeId)
+      await until('the workspace folder to list its files', () => ui(`Boolean(document.querySelector('.workspace-folder-panel:not([hidden]) [title="service.ts"]'))`))
+      const originalRealpath = fileSystem.realpath
+      let entered, resume
+      const started = new Promise(done => { entered = done })
+      const pause = new Promise(done => { resume = done })
+      fileSystem.realpath = async (path, ...args) => {
+        if (path === repo) {
+          fileSystem.realpath = originalRealpath
+          syncBuiltinESMExports()
+          entered()
+          await pause
+        }
+        return originalRealpath(path, ...args)
+      }
+      syncBuiltinESMExports()
+      const opening = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(project.id)}, ${JSON.stringify(folderId)}, 'service.ts')`)
+      try {
+        await Promise.race([started, opening.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
+        await openChat(ui)
+      } finally {
+        fileSystem.realpath = originalRealpath
+        syncBuiltinESMExports()
+        resume()
+      }
+      assert.deepEqual(await opening, { ok: false, reason: 'canceled' }, 'choosing Chat cancels an open from the selected folder')
+      assert.equal(await ui(`document.querySelector(${JSON.stringify(chatTab)}).getAttribute('aria-selected')`), 'true')
+      await toolsAction({ type: 'close', id: folderId })
+      const toolsProject = await toolsAction({ type: 'add', kind: 'browser' }).then(state => state.projects.find(entry => entry.profileId === project.id))
+      const browser = toolsProject.tabs.find(tab => tab.id === toolsProject.activeId)
+      const browserTab = `[role="tab"][data-tab-id="${browser.id}"]`
+      const browserVisible = () => main.contentView.children.some(view => view.webContents?.id === browser.pageId && view.getVisible() && view.getBounds().width > 0)
+      await until('the native browser to replace Chat', browserVisible)
+      await toolsAction({ type: 'visible', visible: false })
+      await until('the native browser to hide', () => !browserVisible())
+      await openChat(ui)
+      assert.ok(!browserVisible(), 'the native browser stays hidden with Chat selected')
+      await press(ui, chatTab, 'Home')
+      await until('the native browser to restore from a hidden dock', browserVisible)
+      assert.equal(await ui(`document.activeElement.matches(${JSON.stringify(browserTab)})`), true)
+      await press(ui, browserTab, 'End')
+      await until('the Chat tab to hide the native browser', () => !browserVisible())
+      assert.equal(await ui(`document.activeElement.matches(${JSON.stringify(chatTab)})`), true, 'keyboard navigation keeps focus on the tab')
+      const renamed = await toolsAction({ type: 'metadata', id: browser.id, label: 'Test browser' })
+      assert.equal(renamed.projects.find(entry => entry.profileId === project.id).selectionRevision, toolsProject.selectionRevision + 1)
+      await until('the browser metadata to update without stealing Chat selection', () => ui(`document.querySelector(${JSON.stringify(browserTab)})?.title === 'Test browser' && document.querySelector(${JSON.stringify(chatTab)})?.getAttribute('aria-selected') === 'true'`))
+      await toolsAction({ type: 'select', id: browser.id })
+      await until('reselecting the same browser to restore its view', browserVisible)
+      await openChat(ui)
+      const hideTools = () => ui(`document.querySelector('.workspace-tools [aria-label="Hide tabs"]').click()`)
+      const showTools = () => ui(`document.querySelector('.session-tools-toggle[aria-expanded="false"]').click()`)
+      const toolsHidden = () => ui(`document.querySelector('.session-tools-toggle').getAttribute('aria-expanded') === 'false'`)
+      await hideTools()
+      await until('the dock to hide with Chat selected', toolsHidden)
+      await showTools()
+      await until('the dock to reopen with Chat selected', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)`))
+      await closeShortcut(ui)
+      await until('closing Chat after Hide and Show to leave the browser docked', browserVisible)
+      await openChat(ui)
+      await sendChat(ui, 'What should we discuss?')
+      await press(ui, chatTab, 'Home')
+      await until('the browser to show while the chat runs', browserVisible)
+      const chat = await until('both background answers and their discussion', async () => {
+        const current = (await getState()).sessionChats.find(view => view.ownerTabId === chatHost.id)
+        return current?.stage === 'ready' ? current : null
+      }, 45_000).catch(async error => {
+        const state = await getState()
+        const group = state.tempReviewerGroups.find(candidate => candidate.sessionChat)
+        const seats = group?.seats.map(({ label, verdict, error }) => ({ label, verdict, error }))
+        const tabs = state.tabs.map(({ id, title, status }) => ({ id, title, status }))
+        throw new Error(`${error.message}. Chat state: ${JSON.stringify(state.sessionChats)}. Active tab: ${state.activeTabId}. Tabs: ${JSON.stringify(tabs)}. Seats: ${JSON.stringify(seats)}`)
+      })
+      assert.equal(chat.messages.filter(message => message.kind === 'answer').length, 2)
+      assert.equal(chat.messages.filter(message => message.kind === 'discussion').length, 2)
+      assert.equal(new Set(chat.messages.filter(message => message.kind === 'answer').map(message => message.author)).size, 2)
+      assert.equal((await getState()).meetings.some(meeting => meeting.id === chat.id), false, 'ordinary review surfaces exclude chat')
+      assert.match((await guest('meeting_join', { meeting: chat.id })).text, /Desktop participants only/)
+      assert.match(consents.at(-1).detail, /committed files/)
+      assert.ok(browserVisible(), 'the native browser stays visible while replies arrive')
+      await press(ui, browserTab, 'End')
+      await until('the chat replies to render', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})) && document.querySelectorAll('.session-chat-message-answer').length === 2`))
+      await writeDraft(ui, 'Keep this draft while I check the browser.')
+      await press(ui, chatTab, 'Home')
+      await until('the browser to show again', browserVisible)
+      await press(ui, browserTab, 'End')
+      assert.equal(await ui(`document.querySelector(${JSON.stringify(composer)}).value`), 'Keep this draft while I check the browser.')
+      await writeDraft(ui, '')
+      const beforeComposer = await until('the overflowing conversation to follow the latest reply', async () => {
+        const layout = await chatLayout(ui)
+        return layout.historyEnd > 80 && layout.historyEnd - layout.historyScroll <= 2 ? layout : null
+      }, 3000)
+      await setComposerHeight(ui, beforeComposer.message.height + 136)
+      const tallerComposer = await until('message box to grow and conversation to follow the latest reply', async () => {
+        const layout = await chatLayout(ui)
+        return layout.messageHeight && layout.message.height > beforeComposer.message.height && layout.historyEnd - layout.historyScroll <= 2 ? layout : null
+      }, 3000)
+      assert.ok(tallerComposer.message.height - beforeComposer.message.height > 100, 'the resize crosses the follow threshold')
+      closeSize(tallerComposer.panel.width, beforeComposer.panel.width, 'dock width after growing message box')
+      closeSize(tallerComposer.panel.height, beforeComposer.panel.height, 'dock height after growing message box')
+      closeSize(beforeComposer.history.height - tallerComposer.history.height, tallerComposer.message.height - beforeComposer.message.height, 'message box takes space from the conversation')
+      await ui(`document.querySelector('.session-chat-history').scrollTop = 0`)
+      await delay(40)
+      const readingEarlier = await chatLayout(ui)
+      assert.equal(readingEarlier.historyScroll, 0)
+      assert.equal(readingEarlier.panelScroll, tallerComposer.panelScroll, 'conversation scroll is independent')
+      await setComposerHeight(ui, tallerComposer.message.height - 30)
+      const shorterComposer = await chatLayout(ui)
+      closeSize(tallerComposer.message.height - shorterComposer.message.height, 30, 'message box shrank')
+      closeSize(shorterComposer.history.height - tallerComposer.history.height, 30, 'conversation got the space back')
+      closeSize(shorterComposer.panel.height, tallerComposer.panel.height, 'dock height after shrinking message box')
+      assert.equal(shorterComposer.historyScroll, 0, 'resizing preserves the reader’s place')
+      await closeShortcut(ui)
+      await until('closing Chat to restore the Browser tab and focus', async () => browserVisible() && await ui(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches(${JSON.stringify(browserTab)})`))
+      assert.equal((await getState()).sessionChats[0].stage, 'ready', 'closing the Chat tab keeps the chat open')
+      await openChat(ui)
+      await press(ui, chatTab, 'Home')
+      await until('the browser to show before closing it', browserVisible)
+      await hideTools()
+      await until('the dock to hide with Browser selected', toolsHidden)
+      await toolsAction({ type: 'close', id: browser.id })
+      await until('the browser tab to disappear', () => ui(`!document.querySelector(${JSON.stringify(browserTab)})`))
+      assert.equal(await toolsHidden(), true, 'closing a background tool keeps the dock hidden')
+      await showTools()
+      await until('the remaining Chat tab to take over the dock', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)`))
+      await until('Peek in the reviewer run\'s details', () => ui(clickStripButton('Peek')))
+      await until('the temporary reviewer alongside the host', () => ui(`Boolean(document.querySelector('.session-pane-visible[aria-label^="Temporary reviewer"]'))`))
+      assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(chatTab)}).length`), 1, 'the reviewer shares the host view without receiving its own Chat tab')
+      assert.equal(await ui(`document.querySelector('.session-chat-header h2').textContent`), 'Chat host')
+      assert.equal(await ui(`document.querySelectorAll('.session-pane[aria-label^="Temporary reviewer"] .session-chat-toggle').length`), 0)
+      // Peek closed the details: the seat's own Hide is reached by opening them again.
+      await until('Hide in the reviewer run\'s details', () => ui(clickStripButton('Hide')))
+
+      // Keep a competing tool in each session so a project-wide selection stamp would displace the other Chat.
+      const selectFolder = async () => {
+        await toolsAction({ type: 'add', kind: 'folder' })
+        await until('Folder to take over from Chat', () => ui(`document.querySelector(${JSON.stringify(chatTab)})?.getAttribute('aria-selected') === 'false'
+          && Boolean(document.querySelector('.workspace-folder-panel:not([hidden]) [title="service.ts"]'))`))
+      }
+      const returnToChat = async tab => {
+        await ui(`window.copilotDesktop.activateTab(${JSON.stringify(tab.id)})`)
+        await until(`Chat to return with ${tab.title}`, () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)
+          && document.querySelector('.session-chat-header h2')?.textContent === ${JSON.stringify(tab.title)}
+          && document.querySelector(${JSON.stringify(chatTab)})?.getAttribute('aria-selected') === 'true'`))
+        assert.equal(await ui(`document.activeElement?.matches(${JSON.stringify(composer)}) ?? false`), false, 'returning does not focus the composer')
+      }
+      await selectFolder()
+      await openChat(ui)
+      await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Another session', { cli: 'antigravity' })`)
+      const other = await until('another active session', async () => (await getState()).tabs.find(tab => tab.title === 'Another session' && tab.status === 'running'))
+      await until('the host Chat tab to leave the strip when switching sessions', () => ui(`!document.querySelector(${JSON.stringify(chatTab)})`))
+      await openChat(ui)
+      assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0, 'another session gets its own chat')
+      await selectFolder()
+      await openChat(ui)
+      await returnToChat(chatHost)
+      assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 2, 'the host shows its own conversation again')
+      await selectFolder()
+      await openChat(ui)
+      await returnToChat(other)
+      assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0)
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(other.id)})`)
+      await returnToChat(chatHost)
+      await openChat(ui)
+      await ui(`window.copilotDesktop.popOutTab(${JSON.stringify(chatHost.id)})`)
+      const detached = await until('the detached chat host', () => BrowserWindow.getAllWindows().find(window => window !== main && window.getTitle().startsWith('Chat host')))
+      const detachedUi = (code) => detached.webContents.executeJavaScript(code)
+      const dockedState = await getState()
+      assert.equal(dockedState.sessionChats.length, 0, 'the main window no longer receives the detached transcript')
+      assert.equal(dockedState.tempReviewerGroups.some(group => group.meetingId === chat.id), false, 'the main window has no detached chat controls')
+      assert.equal(dockedState.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id), false, 'the main window cannot peek at detached chat sessions')
+      await until('the main window to remove the detached Chat tab', () => ui(`!document.querySelector(${JSON.stringify(chatTab)})`))
+      assert.equal(await detachedUi(`window.copilotDesktop.getState().then(state => state.tempReviewerGroups.some(group => group.meetingId === ${JSON.stringify(chat.id)}))`), true)
+      assert.match(await ui(`window.copilotDesktop.sessionChatAction(${JSON.stringify(chatHost.id)}, { type: 'stop', chatId: ${JSON.stringify(chat.id)} })
+        .then(() => 'stopped', error => String(error))`), /Select the host session/)
+      detached.setContentSize(1000, 760)
+      await openChat(detachedUi)
+      await detachedUi(`window.chatTerminal = document.querySelector('.session-window .xterm')`)
+      await closeShortcut(detachedUi)
+      await until('the detached Chat tab to close and restore terminal focus', () => detachedUi(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches('.xterm-helper-textarea')`))
+      assert.equal(detached.isDestroyed(), false, 'closing Chat keeps the detached session window')
+      await openChat(detachedUi)
+      const closeDetachedViaMenu = async (target) => {
+        if (BrowserWindow.getFocusedWindow() !== detached) detached.focus()
+        await until('the detached session window to have native focus', () => BrowserWindow.getFocusedWindow() === detached)
+        await detachedUi(`document.querySelector(${JSON.stringify(target)}).focus()`)
+        const item = Menu.getApplicationMenu().items.flatMap(item => item.submenu?.items ?? []).find(item => item.label === 'Close Session Tab')
+        assert.ok(item)
+        assert.ok(item.enabled, 'the close menu item is enabled for a detached session')
+        item.click({ triggeredByAccelerator: true }, detached, detached.webContents)
+      }
+      await closeDetachedViaMenu(composer)
+      await until('the menu accelerator to close Chat and restore terminal focus', () => detachedUi(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches('.xterm-helper-textarea')`)).catch(async error => {
+        const layout = await detachedUi(`({ focus: document.activeElement?.className, chat: Boolean(document.querySelector(${JSON.stringify(chatTab)})) })`)
+        throw new Error(`${error.message}. Detached layout: ${JSON.stringify(layout)}`)
+      })
+      assert.equal(detached.isDestroyed(), false, 'the menu accelerator keeps the detached window when Chat has focus')
+      await openChat(detachedUi)
+      const detachedInitial = await chatLayout(detachedUi)
+      await widenDock(detachedUi)
+      const detachedLarger = await until('the detached splitter to widen the Chat dock', async () => {
+        const layout = await chatLayout(detachedUi)
+        return layout.panel.width > detachedInitial.panel.width ? layout : null
+      })
+      await dragCorner(detached, detachedLarger.message, 0, 80)
+      const detachedTall = await chatLayout(detachedUi)
+      assert.ok(detachedTall.message.height > detachedLarger.message.height, 'detached message box grows')
+      detached.setSize(500, 360)
+      const detachedSmall = await until('small detached viewport', async () => {
+        const layout = await chatLayout(detachedUi)
+        return layout.viewport.height < 380 && layout.viewport.width < 520 && !layout.terminalVisible ? layout : null
+      })
+      checkPanelBounds(detachedSmall)
+      assert.ok(detachedSmall.message.height < detachedTall.message.height, 'window shrink constrains the message box')
+      assert.ok(detachedSmall.buttons.every(button => roomFor(detachedSmall.panel, button)), 'minimum detached window keeps chat controls visible')
+      detached.webContents.setZoomFactor(1.5)
+      const zoomed = await until('zoomed chat viewport', async () => {
+        const layout = await chatLayout(detachedUi)
+        return layout.viewport.width < detachedSmall.viewport.width ? layout : null
+      })
+      checkPanelBounds(zoomed)
+      await detachedUi(`document.querySelector('.session-chat-composer button[type="submit"]').scrollIntoView({ block: 'nearest' })`)
+      const zoomedControls = await chatLayout(detachedUi)
+      assert.ok(roomFor(zoomedControls.panel, zoomedControls.buttons.at(-1)), 'the Send button remains reachable under zoom')
+      // Add the conditional banners together to exercise the crowded layout without changing the live chat.
+      const crowded = await detachedUi(`(() => {
+        const panel = document.querySelector('.session-chat-panel')
+        const status = panel.querySelector('.session-chat-status')
+        const seats = document.createElement('ul')
+        const row = document.createElement('li')
+        const retry = document.createElement('button')
+        const error = document.createElement('p')
+        seats.className = 'session-chat-seats'
+        error.className = 'input-dialog-error'
+        row.append('Background session failed to join.', retry)
+        retry.textContent = 'Retry'
+        error.textContent = 'A background session needs attention.'
+        seats.append(row)
+        status.before(seats)
+        panel.querySelector('form').before(error)
+        try {
+          retry.scrollIntoView({ block: 'nearest' })
+          return {
+            heights: [seats, status, error].map(banner => banner.clientHeight),
+            statusFits: status.scrollHeight <= status.clientHeight,
+            panel: panel.getBoundingClientRect().toJSON(),
+            retry: retry.getBoundingClientRect().toJSON(),
+          }
+        } finally {
+          seats.remove()
+          error.remove()
+        }
+      })()`)
+      assert.ok(crowded.heights.every(height => height > 0), 'crowded zoomed banners remain visible')
+      assert.ok(crowded.statusFits, 'the status line remains readable at the zoomed height')
+      assert.ok(roomFor(crowded.panel, crowded.retry), 'recovery controls remain reachable by scrolling')
+      detached.webContents.setZoomFactor(1)
+      detached.setContentSize(1000, 760)
+      await until('the original terminal to reappear beside the Chat tab', () => detachedUi(`window.chatTerminal === document.querySelector('.session-window .xterm') && Boolean(window.chatTerminal?.getClientRects().length)`))
+      await sendChat(detachedUi, 'A follow-up from the detached window.')
+      await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
+        state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
+      await detachedUi(`[...document.querySelectorAll('.session-chat-panel button')].find(button => button.textContent === 'Stop chat').click()`)
+      await until('the chat seats and checkouts to close', async () => {
+        const state = await detachedUi('window.copilotDesktop.getState()')
+        return !state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id) && worktrees() === 1 && await leftovers() === 0
+      }, 60_000)
+      assert.match(await readFile(join(userData, 'meetings', chat.id, 'transcript.md'), 'utf8'), /A follow-up from the detached window/)
+      await assert.rejects(stat(join(userData, 'meetings', chat.id, 'meeting.json')), { code: 'ENOENT' })
+      await closeDetachedViaMenu('.session-window .xterm-helper-textarea')
+      await until('the menu accelerator on the terminal to return the running session', async () => {
+        const state = await getState()
+        return detached.isDestroyed() && state.tabs.some(tab => tab.id === chatHost.id && tab.status === 'running')
+      })
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(chatHost.id)})`)
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, chat: chat.id }))
+      app.exit(0)
+      return
+    }
+
+    const coWorkHost = await client('claude-code')
+    const coWork = await until('a co-work start', async () => {
+      const answer = await coWorkHost('meeting_start', { topic: 'Shared API goal', post: 'Implement the API and update its fixtures.', folder: repo, coWork: true })
+      return /The desktop is starting/.test(answer.text) ? null : answer
+    }, 60_000)
+    assert.equal(coWork.isError, false, coWork.text)
+    const sharedMeeting = /^Co-work meeting ([0-9A-Z]{4}) is open/.exec(coWork.text)?.[1]
+    assert.ok(sharedMeeting)
+    assert.equal(await groupOf(sharedMeeting), null, 'co-work starts with manual attendees')
+    const api = await client('codex-cli')
+    const tests = await client('claude-code')
+    assert.match((await api('meeting_join', { meeting: sharedMeeting, name: 'API' })).text, /Joined co-work meeting/)
+    assert.match((await tests('meeting_join', { meeting: sharedMeeting, name: 'Tests' })).text, /Joined co-work meeting/)
+    assert.match(await nextMessage(api), /Implement the API and update its fixtures/)
+    assert.doesNotMatch(await nextMessage(tests), /Review only/)
+    await api('meeting_reply', { text: 'Tests: update the response fixture.' })
+    await tests('meeting_reply', { text: 'I own the fixtures workspace.' })
+    assert.match(await nextMessage(tests), /Tests: update the response fixture/)
+    await nextMessage(api)
+    await tests('meeting_reply', { text: 'Updated the fixture and ran the test.' })
+    await api('meeting_reply', { text: 'API changes pass their checks.' })
+    assert.match(await nextMessage(coWorkHost), /Updated the fixture and ran the test/)
+    assert.equal((await coWorkHost('meeting_end')).isError, false)
 
     // 1. Start with reviewers. The first round waits for the hidden seat, also for someone who joined by id meanwhile.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review', holdMs: 2500, reply: 'Stub review: the plan holds.' }))
@@ -309,6 +729,8 @@ class AgyStub {
     assert.match(digest, /Stub review: the plan holds\./)
     assert.match(digest, /Outside review: fine\./)
     assert.match((await host('meeting_status')).text, /- Antigravity CLI \(workspace-model\): in the meeting/)
+    assert.equal((await host('meeting_retry_reviewer', { seat_id: 'antigravity' })).isError, true, 'only Desktop can retry a live seat')
+    assert.equal((await outsider('meeting_retry_reviewer', { seat_id: 'antigravity' })).isError, true)
 
     // 2. A hidden voter whose session ends during the vote: the others cannot agree for it.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'exit-on-vote' }))
@@ -363,8 +785,21 @@ class AgyStub {
     const none = await until('the seat to fail', async () => { const group = await groupOf(meetingC); return group?.seats[0].verdict === 'failed' && group.stage === 'active' ? group : null }, 30_000)
     assert.match(none.seats[0].error, /before it joined the meeting/)
     assert.match(none.notice, new RegExp(`No hidden reviewer joined meeting ${meetingC}`))
-    assert.match((await hostC('meeting_status')).text, /No hidden reviewer joined/)
+    const failedStatus = (await hostC('meeting_status')).text
+    assert.match(failedStatus, /No hidden reviewer joined/)
+    const seat_id = /failed .*\[seat_id: ([\w-]+)\]/.exec(failedStatus)?.[1]
+    assert.equal(seat_id, 'antigravity')
+    assert.equal((await hostC('meeting_retry_reviewer', { seat_id: 'unknown' })).isError, true)
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
+    const retries = await Promise.all([hostC('meeting_retry_reviewer', { seat_id }), hostC('meeting_retry_reviewer', { seat_id })])
+    assert.equal(retries.filter(result => !result.isError).length, 1, JSON.stringify(retries))
+    await until('a single replacement to join the waiting meeting', async () => (await groupOf(meetingC))?.seats[0].verdict === 'reviewing')
+    const recovered = (await hostC('meeting_status')).text
+    assert.match(recovered, /in the meeting \[seat_id: antigravity\]/)
+    assert.doesNotMatch(recovered, /No hidden reviewer joined/)
+    assert.equal(worktrees(), 2)
     await hostC('meeting_end')
+    assert.equal((await hostC('meeting_retry_reviewer', { seat_id })).isError, true)
     await until('run C to end and leave nothing', async () => (await groupOf(meetingC))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
 
     // 6. The person declines: no session starts, and the meeting is open for manual joins at once.
@@ -391,7 +826,7 @@ class AgyStub {
     await hostE('meeting_end')
     await until('run E to end and leave nothing', async () => (await groupOf(meetingE))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
-    // 8. One run per workspace: a second meeting's reviewers are refused while a run is live, and the meeting still opens.
+    // 8. Concurrent hidden-reviewer runs in the same workspace: both meetings launch their own hidden reviewers and clean up independently.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
     const hostF = await client('claude-code')
     const meetingF = meetingIdOf((await hostF('meeting_start', { topic: 'first', post: 'Plan F.', folder: repo, reviewers: true })).text)
@@ -399,8 +834,9 @@ class AgyStub {
     const hostG = await client('claude-code')
     const second = await hostG('meeting_start', { topic: 'second', post: 'Plan G.', folder: repo, reviewers: true })
     assert.equal(second.isError, false)
-    assert.match(second.text, /Hidden reviewers were not started: This workspace is already running hidden reviewers for meeting/)
-    assert.match(second.text, /Meeting [0-9A-Z]{4} is open/)
+    assert.match(second.text, /Hidden reviewer sessions for meeting/)
+    const meetingG = meetingIdOf(second.text)
+    await until('both runs F and G to have reviewing seats', async () => (await groupOf(meetingF))?.seats[0]?.verdict === 'reviewing' && (await groupOf(meetingG))?.seats[0]?.verdict === 'reviewing', 30_000)
     await hostG('meeting_end')
     await hostF('meeting_end')
     await until('everything to be closed', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
@@ -415,8 +851,10 @@ class AgyStub {
     assert.match((await hostH('meeting_status')).text, /- Antigravity CLI \(workspace-model\): left/)
     assert.match(await nextMessage(hostH), /Stub review: looks fine\./, 'its one review reached the host')
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
-    await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(gone.id)}, 'retry', 'antigravity')`)
+    assert.equal((await hostH('meeting_retry_reviewer', { seat_id: gone.seats[0].id })).isError, false)
     await until('the retried seat to be in the meeting', async () => (await groupOf(meetingH))?.seats[0].verdict === 'reviewing')
+    assert.match((await hostH('meeting_round', { post: 'Plan H, revised.' })).text, /Sent round 2 to 1 reviewer/)
+    assert.match(await nextMessage(hostH), /Stub review:/)
     await hostH('meeting_end')
     await until('everything to be closed', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
@@ -454,14 +892,14 @@ class AgyStub {
     await until('reviewer settings to render', () => sui(`Boolean(document.querySelector('${list}'))`))
     await clickSetting('Add reviewer', `document.querySelector('${list}').parentElement`)
     await choose(`${list} li:nth-child(2) select`, 'antigravity')
-    await choose(`${list} li:nth-child(2) label:nth-of-type(2) select`, '--custom-model')
+    await choose(`${list} li:nth-child(2) .model-field select`, '--custom-model')
     await sui(`(() => {
       const input = document.querySelector('${list} li:nth-child(2) input')
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'custom-reviewer-model')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
     await clickSetting('Add reviewer', `document.querySelector('${list}').parentElement`)
-    await choose(`${list} li:nth-child(3) label:nth-of-type(3) select`, 'high')
+    await choose(`${list} li:nth-child(3) .model-field + .model-field select`, 'high')
     await clickSetting('Save reviewers')
     await until('the reasoning override to persist', async () => (await readDesktopConfig(configPath)).reviewerEntries[2]?.reasoningEffort === 'high')
     await until('reviewer save to finish', () => sui(`![...document.querySelectorAll('button')].some((button) => button.textContent === 'Save reviewers')`))
@@ -474,19 +912,73 @@ class AgyStub {
     assert.deepEqual(saved.map(({ cli, model }) => [cli, model]), [['antigravity', undefined], ['antigravity', 'custom-reviewer-model']])
     await until('the saved list to reach Settings', () => sui(`![...document.querySelectorAll('button')].some((button) => button.textContent === 'Save reviewers')`))
 
-    // Set a workspace override and return to the Desktop list through the same form.
-    const workspaceList = 'label.settings-row'
-    const toggleInheritance = () => sui(`[...document.querySelectorAll('${workspaceList}')].find(label => label.textContent.includes('Use Desktop reviewer list')).querySelector('input').click()`)
-    await toggleInheritance()
-    await until('the workspace to show two reviewer rows', () => sui(`document.querySelectorAll('.settings-card .reviewer-settings-list li').length === 2`))
+    // Give the workspace its own list, distinct from the global one: the first global row, then a new row with its own
+    // model moved to the front. Turned on for the first time, the override starts from a copy of the global list.
+    const toggleOverride = () => sui(`[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list')).querySelector('input').click()`)
+    const own = '.settings-card .reviewer-settings-list'
+    // Trying the switch and turning it back off leaves no list behind, even when the profile is then saved.
+    await toggleOverride()
+    await until('the override to show the global list', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    await toggleOverride()
+    await until('the editor to collapse with nothing kept', () => sui(`!document.querySelector('${own}') && !document.body.textContent.includes('is kept for when')`))
     await clickSetting('Save profile')
-    await until('the workspace override to persist', async () => (await readDesktopConfig(configPath)).profiles[0].reviewerEntries?.length === 2)
+    await until('the untouched override to save as off with no list', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === false && profile.inactiveReviewerEntries === undefined && profile.reviewerEntries === undefined
+    })
     await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
-    await toggleInheritance()
-    await until('the workspace to use the Desktop list', () => sui(`!document.querySelector('.settings-card .reviewer-settings-list')`))
+    await toggleOverride()
+    await until('the workspace to show its own two reviewer rows', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    await clickSetting('Remove reviewer', `document.querySelector('${own} li:nth-child(2)')`)
+    await clickSetting('Add reviewer', `document.querySelector('${own}').parentElement`)
+    await choose(`${own} li:nth-child(2) select`, 'antigravity')
+    await choose(`${own} li:nth-child(2) .model-field select`, '--custom-model')
+    await sui(`(() => {
+      const input = document.querySelector('${own} li:nth-child(2) input')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'workspace-own-model')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await clickSetting('Move up', `document.querySelector('${own} li:nth-child(2)')`)
     await clickSetting('Save profile')
-    await until('the workspace override to clear', async () => !(await readDesktopConfig(configPath)).profiles[0].reviewerEntries)
+    const ownList = await until('the workspace override to persist', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === true && profile.reviewerEntries?.length === 2 && profile.reviewerEntries[0].model === 'workspace-own-model' ? profile.reviewerEntries : null
+    })
+    assert.equal(ownList[1].id, saved[0].id)
+    assert.notEqual(ownList[0].id, saved[1].id)
+    await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
     settings.close()
+
+    // With the override on, a meeting starts only the workspace's own list, in its order.
+    const hostK = await client('claude-code')
+    const startK = await hostK('meeting_start', { topic: 'own list', post: 'Plan K.', folder: repo, reviewers: true })
+    const meetingK = meetingIdOf(startK.text)
+    assert.ok(meetingK, startK.text)
+    const ownSeats = await until('the workspace reviewers to join', async () => {
+      const group = await groupOf(meetingK)
+      return group?.seats.length === 2 && group.seats.every((seat) => seat.verdict === 'reviewing') ? group : null
+    }, 30_000)
+    assert.deepEqual(ownSeats.seats.map((seat) => seat.id), ownList.map((row) => row.id), 'only the workspace list, in its order')
+    const ownTabs = (await getState()).tabs.filter((tab) => tab.tempReviewer?.groupId === ownSeats.id)
+    const ownDumps = (await dumps()).filter((dump) => ownTabs.some((tab) => tab.processId === dump.pid))
+    assert.deepEqual(ownDumps.map(({ args }) => args[args.indexOf('--model') + 1]).sort(), ['workspace-model', 'workspace-own-model'])
+    await hostK('meeting_end')
+    await until('the workspace reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
+
+    // Turned off, the editor collapses and the list is kept apart, where an older build would not run it.
+    await ui('window.copilotDesktop.openSettings()')
+    const settingsOff = await until('Settings to open again', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
+    const soui = (code) => settingsOff.webContents.executeJavaScript(code)
+    await until('the workspace override to render', () => soui(`document.querySelectorAll('${own} li').length === 2`))
+    await soui(`[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list')).querySelector('input').click()`)
+    await until('the workspace editor to collapse', () => soui(`!document.querySelector('${own}') && document.body.textContent.includes('Its own list (2) is kept')`))
+    await soui(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Save profile').click()`)
+    await until('the override to turn off with its list kept', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === false && profile.reviewerEntries === undefined && JSON.stringify(profile.inactiveReviewerEntries) === JSON.stringify(ownList)
+    })
+    await until('profile save to finish', () => soui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
+    settingsOff.close()
 
     const hostJ = await client('claude-code')
     const startJ = await hostJ('meeting_start', { topic: 'same CLI', post: 'Plan J.', folder: repo, reviewers: true })
@@ -496,7 +988,7 @@ class AgyStub {
       const group = await groupOf(meetingJ)
       return group?.seats.length === 2 && group.seats.every((seat) => seat.verdict === 'reviewing') ? group : null
     }, 30_000)
-    assert.deepEqual(pair.seats.map((seat) => seat.id), saved.map((row) => row.id))
+    assert.deepEqual(pair.seats.map((seat) => seat.id), saved.map((row) => row.id), 'with the override off, only the global list')
     assert.equal(new Set(pair.seats.map((seat) => seat.label)).size, 2)
     const pairTabs = (await getState()).tabs.filter((tab) => tab.tempReviewer?.groupId === pair.id)
     const pairDumps = (await dumps()).filter((dump) => pairTabs.some((tab) => tab.processId === dump.pid))
@@ -514,7 +1006,159 @@ class AgyStub {
     await hostJ('meeting_end')
     await until('both reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
 
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingJ] }, null, 2))
+    // 12. Minor-finding deferral, set in Settings: with the round limit and the threshold both at 2, the close vote right
+    // after round 2 goes out instead of pausing. An objection still keeps the meeting open (follow-ups or not), and AGREE
+    // with follow-ups closes it with the follow-ups on the record.
+    await ui('window.copilotDesktop.openSettings()')
+    const deferralSettings = await until('Settings to open for deferral', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
+    const dui = (code) => deferralSettings.webContents.executeJavaScript(code)
+    const deferralBox = `[...document.querySelectorAll('.settings-row')].find(row => row.textContent.includes('Allow minor findings to be deferred after'))`
+    await until('the deferral setting to render', () => dui(`Boolean(${deferralBox})`))
+    assert.equal(await dui(`${deferralBox}.querySelector('input[type=checkbox]').checked`), false, 'off by default')
+    assert.equal(await dui(`${deferralBox}.querySelector('input[type=number]').disabled`), true, 'its round field waits for the box')
+    assert.equal(await dui(`Boolean(${deferralBox}.querySelector('input[type=number]').closest('label'))`), false, 'the round field is not part of the checkbox label')
+    await dui(`window.copilotDesktopSettings.updatePreferences({ meetingMaxRounds: 2, minorFindingDeferral: true, minorFindingDeferralRounds: 2 })`)
+    await until('the deferral setting to persist', async () => {
+      const config = await readDesktopConfig(configPath)
+      return config.minorFindingDeferral === true && config.minorFindingDeferralRounds === 2 && config.meetingMaxRounds === 2
+    })
+    await until('the deferral setting to show', () => dui(`${deferralBox}.querySelector('input[type=checkbox]').checked && ${deferralBox}.querySelector('input[type=number]').value === '2' && !${deferralBox}.querySelector('input[type=number]').disabled`))
+    deferralSettings.close()
+    const FOLLOW_UP = 'Follow-up: rename `version` — cosmetic, no behaviour change (deferred at round 3)'
+    const deferralMeeting = async (topic, votes) => {
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub review: only naming left.', votes }))
+      const deferralHost = await client('claude-code')
+      const opened = await deferralHost('meeting_start', { topic, post: 'Plan v1.', folder: repo, reviewers: true })
+      const id = meetingIdOf(opened.text)
+      assert.ok(id, opened.text)
+      assert.match(await nextMessage(deferralHost, 60_000), /round 1 · replies/)
+      await deferralHost('meeting_round', { post: 'Plan v2.' })
+      const second = await nextMessage(deferralHost, 60_000)
+      assert.match(second, /round 2 · replies/)
+      assert.match(second, /Deferring minor findings is on: when only deferred minor points/, 'the host is told from review round 2')
+      const proposed = await deferralHost('meeting_propose_close', { items: `- ship plan v2\n- ${FOLLOW_UP}` })
+      assert.match(proposed.text, /Sent round 3/, 'the close vote right after the last allowed round goes out')
+      return { id, host: deferralHost }
+    }
+    const objected = await deferralMeeting('deferral objection', [`OBJECT\n- Blocking: the logout race is still open\n${FOLLOW_UP}`])
+    const objection = await nextMessage(objected.host, 60_000)
+    assert.match(objection, /Not everyone agreed to close/, 'an objection keeps the meeting open, follow-ups or not')
+    assert.match((await objected.host('meeting_propose_close', { items: '- ship plan v2' })).text, /reached its limit of 2 rounds/, 'a second proposal past the limit pauses')
+    await objected.host('meeting_end')
+    await until('the objecting reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
+    const agreed = await deferralMeeting('deferral agreement', [`AGREE\n${FOLLOW_UP}`, `AGREE\n${FOLLOW_UP}`])
+    const closing = await nextMessage(agreed.host, 60_000)
+    assert.match(closing, /All 2 reviewers agreed/)
+    // An outside host is pointed at the meeting tool rather than the file.
+    assert.match(closing, /Follow-up lines the reviewers added to their votes are in (?:.*round-3.replies\.md|the result of meeting_show\(name: "replies", round: 3\))/)
+    const transcript = (await agreed.host('meeting_show', { name: 'transcript' })).text
+    assert.ok(transcript.includes(FOLLOW_UP), 'the follow-up is on the record')
+    await until('the agreeing reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
+
+    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingK, meetingJ, objected.id, agreed.id] }, null, 2))
+    app.exit(0)
+  }
+
+  // A new Desktop process on the profile the first phase left: the workspace override off, its own list kept.
+  async function runAfterRestart() {
+    process.env.GIT_CONFIG_NOSYSTEM = '1'
+    process.env.GIT_CONFIG_GLOBAL = join(directory, 'gitconfig')
+    process.env.COPILOT_HOME = join(directory, 'copilot-home')
+    process.env.COPILOT_DISABLE_KEYTAR = '1'
+    process.env.CLAUDE_CONFIG_DIR = join(directory, 'claude-home')
+    process.env.CODEX_HOME = join(directory, 'codex-home')
+    const repo = join(directory, 'project')
+    const { readDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    const configPath = join(userData, 'desktop.json')
+    const before = (await readDesktopConfig(configPath)).profiles[0]
+    assert.equal(before.reviewerOverride, false)
+    const ownList = before.inactiveReviewerEntries
+    assert.equal(ownList?.length, 2)
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub review after restart.' }))
+
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+    let main
+    for (let attempt = 0; attempt < 150 && !main; attempt++) {
+      main = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().endsWith('index.html'))
+      if (!main) await delay(100)
+    }
+    assert.ok(main, 'main window loaded after the restart')
+    const ui = (code) => main.webContents.executeJavaScript(code)
+    for (let i = 0; i < 150; i++) { if (await ui('typeof window.copilotDesktop?.getState === "function"').catch(() => false)) break; await delay(100) }
+    const getState = () => ui('window.copilotDesktop.getState()')
+    const until = async (what, probe, ms = 20_000) => {
+      const end = Date.now() + ms
+      for (;;) {
+        const value = await probe()
+        if (value) return value
+        if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`)
+        await delay(150)
+      }
+    }
+    const mcpUrl = await until('the meeting tools', async () => (await getState())?.meetingToolsUrl)
+    const client = async (name) => {
+      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+      let id = 2
+      return async (tool, args = {}) => {
+        const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
+        return { text: res.json.result.content.map((part) => part.text).join('\n'), isError: res.json.result.isError === true }
+      }
+    }
+    const groupOf = async (meetingId) => (await getState()).tempReviewerGroups?.find((group) => group.meetingId === meetingId) ?? null
+    const meetingIdOf = (text) => /Meeting ([0-9A-Z]{4}) is open/.exec(text)?.[1]
+    const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
+
+    // Settings after the restart: the override is off and collapsed, and turning it on brings back the same list.
+    await ui('window.copilotDesktop.openSettings()')
+    const settings = await until('Settings to open', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
+    const sui = (code) => settings.webContents.executeJavaScript(code)
+    const own = '.settings-card .reviewer-settings-list'
+    const overrideBox = `[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list'))?.querySelector('input')`
+    await until('the workspace settings to render', () => sui(`Boolean(${overrideBox})`))
+    assert.equal(await sui(`${overrideBox}.checked`), false, 'the override stays off after the restart')
+    assert.equal(await sui(`Boolean(document.querySelector('${own}'))`), false, 'its editor stays collapsed')
+    await sui(`${overrideBox}.click()`)
+    await until('the kept list to show', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    const shown = await sui(`[...document.querySelectorAll('${own} li')].map(li => [li.querySelectorAll('select')[0].value, li.querySelectorAll('select')[1].value])`)
+    assert.deepEqual(shown, ownList.map((row) => [row.cli, row.model ?? '']), 'the same entries, order and models come back')
+    const save = () => sui(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Save profile').click()`)
+    await save()
+    await until('the override to turn on with the same list', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === true && profile.inactiveReviewerEntries === undefined && JSON.stringify(profile.reviewerEntries) === JSON.stringify(ownList)
+    })
+    await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
+
+    // An empty override is shown as such, and a meeting from this workspace starts no reviewers rather than the global ones.
+    for (let index = 0; index < ownList.length; index++) await sui(`[...document.querySelector('${own} li').querySelectorAll('button')].find(button => button.textContent.trim() === 'Remove reviewer').click()`)
+    await until('the empty override notice', () => sui(`document.querySelectorAll('${own} li').length === 0 && Boolean(document.querySelector('.reviewer-settings-empty')?.textContent.includes('No reviewers'))`))
+    await save()
+    await until('the empty override to persist', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === true && Array.isArray(profile.reviewerEntries) && profile.reviewerEntries.length === 0
+    })
+    settings.close()
+    const host = await client('claude-code')
+    const started = await until('the desktop to answer a start', async () => {
+      const answer = await host('meeting_start', { topic: 'empty override', post: 'Plan E.', folder: repo, reviewers: true })
+      return /The desktop is starting/.test(answer.text) ? null : answer
+    }, 60_000)
+    const meeting = meetingIdOf(started.text)
+    assert.ok(meeting, started.text)
+    const refusal = await until('the reviewers to be refused', async () => {
+      const text = (await host('meeting_status')).text
+      return /overrides the global reviewer list with no reviewers/.test(started.text + text) ? started.text + text : null
+    })
+    assert.match(refusal, /not started/i)
+    assert.equal(await groupOf(meeting), null, 'no reviewer run, global or otherwise')
+    assert.equal((await getState()).tabs.some((tab) => tab.tempReviewer), false)
+    // The first round is not held: someone joining by id gets it.
+    const outsider = await client('codex-cli')
+    assert.equal((await outsider('meeting_join', { meeting })).isError, false)
+    assert.match(await nextMessage(outsider), /round 1/)
+    await host('meeting_end')
+    await writeFile(join(out, 'result-restart.json'), JSON.stringify({ passed: true, meeting }, null, 2))
     app.exit(0)
   }
 }

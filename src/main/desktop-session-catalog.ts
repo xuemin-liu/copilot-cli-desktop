@@ -1,0 +1,189 @@
+import { readCollections, resolveMembers, type SessionCollection } from './session-collections.js'
+import { isAbsolute } from 'node:path'
+import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { MAX_SESSION_SUMMARY } from './session-name.js'
+import type { DesktopSessionTab, RestoredTab, SessionLifecycleStatus } from './types.js'
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const PAGE_SIZE = 80
+
+export interface ClosedDesktopSession {
+  id: string
+  workspaceId: string
+  workspaceName: string
+  workspacePath: string
+  /** Null when Desktop could not establish the folder of an automatically created worktree. */
+  cwd: string | null
+  tab: RestoredTab
+  closedAt: number
+}
+
+export interface DesktopSessionArchive {
+  version: 1
+  closed: ClosedDesktopSession[]
+  summaries: Record<string, string>
+  collections: SessionCollection[]
+}
+
+export interface DesktopSessionRow {
+  tabId?: string
+  id: string
+  title: string
+  workspaceId: string
+  workspaceName: string
+  cli: SessionCli
+  status: SessionLifecycleStatus | 'closed'
+  lastActivityAt: number | null
+  closedAt: number | null
+  summary: string
+  openBlocked: string | null
+}
+
+export interface DesktopSessionQuery {
+  collectionId?: string | null
+  text: string
+  workspaceId: string | null
+  cli: SessionCli | null
+  status: 'open' | 'closed' | null
+  offset: number
+}
+
+export interface DesktopSessionsPage {
+  collections: SessionCollection[]
+  unavailable: string[]
+  collectionId: string | null
+  offset: number
+  rows: DesktopSessionRow[]
+  workspaces: { id: string; name: string }[]
+  previousOffset: number | null
+  nextOffset: number | null
+  archiveError: string | null
+}
+
+export function normalizeCatalogId(value: unknown): string | undefined {
+  return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : undefined
+}
+
+export function catalogNativeKey(tab: Pick<RestoredTab, 'cli' | 'lastSessionId'>): string | null {
+  const id = tab.lastSessionId
+  return id ? `${tab.cli ?? 'copilot'}:${UUID.test(id) ? id.toLowerCase() : id}` : null
+}
+
+type CatalogCandidate = Pick<DesktopSessionTab, 'sideChat' | 'lastSessionId'>
+  & Partial<Pick<DesktopSessionTab, 'remote' | 'reviewer' | 'tempReviewer'>>
+
+export function isCatalogTab(tab: CatalogCandidate, knownReviewerIds: ReadonlySet<string>): boolean {
+  return !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
+    && !(tab.lastSessionId && knownReviewerIds.has(tab.lastSessionId))
+}
+
+export function normalizeSessionSummary(value: unknown): string {
+  if (typeof value !== 'string' || value.length > MAX_SESSION_SUMMARY) throw new Error('Invalid session summary')
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
+}
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function validPath(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 4096 && isAbsolute(value)
+}
+
+/** Refuse to overwrite an archive we cannot interpret. Other Desktop settings can still be written. */
+export function readDesktopSessionArchive(value: unknown, readTabs: (input: unknown) => RestoredTab[]): DesktopSessionArchive {
+  if (value === undefined) return { version: 1, closed: [], summaries: {}, collections: [] }
+  const source = object(value)
+  const notes = object(source?.summaries)
+  const corrupt = (): never => { throw new Error('Desktop session archive could not be read. Its data has been kept.') }
+  if (!source || source.version !== 1 || !Array.isArray(source.closed) || !notes) return corrupt()
+  const summaries: Record<string, string> = {}
+  for (const [id, note] of Object.entries(notes)) {
+    if (normalizeCatalogId(id) !== id || typeof note !== 'string' || note.length > MAX_SESSION_SUMMARY) return corrupt()
+    summaries[id] = normalizeSessionSummary(note)
+  }
+  const closed: ClosedDesktopSession[] = []
+  const ids = new Set<string>()
+  for (const item of source.closed) {
+    const row = object(item)
+    const id = normalizeCatalogId(row?.id)
+    const input = object(row?.tab)
+    if (!row || !id || ids.has(id) || !input || input.sideChat || (input.cli !== undefined && !SESSION_CLIS.includes(input.cli as SessionCli))
+      || typeof row.workspaceId !== 'string' || !row.workspaceId || row.workspaceId.length > 128
+      || typeof row.workspaceName !== 'string' || row.workspaceName.length > 200
+      || !validPath(row.workspacePath) || (row.cwd !== null && !validPath(row.cwd))
+      || typeof row.closedAt !== 'number' || !Number.isFinite(new Date(row.closedAt).getTime()) || row.closedAt < 1) return corrupt()
+    const tab = readTabs([input])[0]
+    if (!tab) return corrupt()
+    delete tab.browserProfileId
+    ids.add(id)
+    closed.push({ id, workspaceId: row.workspaceId, workspaceName: row.workspaceName, workspacePath: row.workspacePath,
+      cwd: row.cwd, tab, closedAt: row.closedAt })
+  }
+  try { return { version: 1, closed, summaries, collections: readCollections(source.collections) } }
+  catch { return corrupt() }
+}
+
+export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: ClosedDesktopSession): void {
+  const native = catalogNativeKey(row.tab)
+  // A history resume may have assigned a new Desktop ID to the same native conversation.
+  const matches = native ? archive.closed.filter(previous => catalogNativeKey(previous.tab) === native) : []
+  const oldId = matches.length === 1 ? matches[0]!.id : null
+  if (oldId && oldId !== row.id) {
+    archive.collections = archive.collections.map(item => !item.sessionIds.includes(oldId) ? item
+      : { ...item, sessionIds: [...new Set(item.sessionIds.map(id => id === oldId ? row.id : id))] })
+  }
+  archive.closed = archive.closed.filter(previous => {
+    if (previous.id === row.id) return false
+    if (native === null || catalogNativeKey(previous.tab) !== native) return true
+    if (!Object.hasOwn(archive.summaries, row.id) && Object.hasOwn(archive.summaries, previous.id)) {
+      archive.summaries[row.id] = archive.summaries[previous.id]!
+    }
+    delete archive.summaries[previous.id]
+    return false
+  })
+  archive.closed.push(row)
+}
+
+export function readDesktopSessionQuery(value: unknown): DesktopSessionQuery {
+  const query = object(value)
+  if (!query || typeof query.text !== 'string' || query.text.length > 200
+    || (query.workspaceId !== null && (typeof query.workspaceId !== 'string' || query.workspaceId.length > 128))
+    || (query.cli !== null && !SESSION_CLIS.includes(query.cli as SessionCli))
+    || (query.status !== null && query.status !== 'open' && query.status !== 'closed')
+    || typeof query.offset !== 'number' || !Number.isSafeInteger(query.offset) || query.offset < 0) {
+    throw new Error('Invalid session list filter')
+  }
+  const collectionId = query.collectionId ?? null
+  if (collectionId !== null && (!normalizeCatalogId(collectionId) || typeof collectionId !== 'string')) throw new Error('Invalid collection filter')
+  return { collectionId: collectionId?.toLowerCase() ?? null, text: query.text, workspaceId: query.workspaceId, cli: query.cli as SessionCli | null, status: query.status, offset: query.offset }
+}
+
+export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSessionQuery, archiveError: string | null,
+  stored: SessionCollection[] = [], aliases = new Map<string, string>()): DesktopSessionsPage {
+  const collections = stored.map(item => ({ ...item, sessionIds: [...resolveMembers(item, aliases)] }))
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+  const collection = collections.find(item => item.id === query.collectionId)
+  const members = collection && new Set(collection.sessionIds)
+  const visible = new Set(rows.map(row => row.id))
+  const unavailable = collection?.sessionIds.filter(id => !visible.has(id)) ?? []
+  const workspaces = [...new Map(rows.map(row => [row.workspaceId, { id: row.workspaceId, name: row.workspaceName }])).values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const terms = query.text.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  const matching = rows.filter(row => {
+    if (members && !members.has(row.id)) return false
+    if (query.workspaceId !== null && row.workspaceId !== query.workspaceId) return false
+    if (query.cli !== null && row.cli !== query.cli) return false
+    if (query.status !== null && (row.status === 'closed' ? 'closed' : 'open') !== query.status) return false
+    const text = `${row.title}\n${row.summary}\n${row.workspaceName}`.toLowerCase()
+    return terms.every(term => text.includes(term))
+  }).sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed')
+    || (b.closedAt ?? b.lastActivityAt ?? 0) - (a.closedAt ?? a.lastActivityAt ?? 0)
+    || a.id.localeCompare(b.id))
+  const lastPage = Math.floor(Math.max(0, matching.length - 1) / PAGE_SIZE) * PAGE_SIZE
+  const offset = query.collectionId && !collection ? 0 : query.offset >= matching.length ? lastPage : query.offset
+  const end = offset + PAGE_SIZE
+  return { collections, collectionId: collection?.id ?? null, unavailable, offset,
+    rows: matching.slice(offset, end), workspaces, previousOffset: offset > 0 ? Math.max(0, offset - PAGE_SIZE) : null,
+    nextOffset: end < matching.length ? end : null, archiveError }
+}

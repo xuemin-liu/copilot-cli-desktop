@@ -19,9 +19,11 @@ export function meetingModelReply(request) {
   const shell = (command) => ({ role: 'assistant', content: null, tool_calls: [{ id: `call_meeting_${Date.now()}`, type: 'function', function: { name: 'powershell', arguments: JSON.stringify({ command, description: 'Meeting helper' }) } }] })
   const say = (content) => ({ role: 'assistant', content })
   const join = /join meeting ([A-Z0-9]{4})/.exec(prompt)
-  if (/Start a meeting to review the plan/.test(prompt)) {
+  if (/Host a meeting to review the plan/.test(prompt)) {
     if (offersShell && !toolAnswered) return shell(`${HELPER} start -Topic "login plan" -File plan.md -Changes`)
-    return say('The meeting is open; ask the reviewers to join it.')
+    const result = messages.slice(lastUser + 1).filter(message => message?.role === 'tool').map(message => text(message.content)).join('\n')
+    const id = /Meeting ([2-9A-HJ-NP-Z]{4}) is open/.exec(result)?.[1]
+    return say(id ? `The meeting is open. Type join meeting ${id} in each attendee's session.` : 'The meeting helper did not return an ID.')
   }
   if (/^\[meeting [A-Z0-9]{4} · round \d+ · replies/m.test(prompt)) {
     if (offersShell && !toolAnswered) return shell(`${HELPER} propose-close -File agreed.md`)

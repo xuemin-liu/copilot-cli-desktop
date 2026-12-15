@@ -5,11 +5,21 @@ import { workflowAttention, attentionTitle } from './workflow-attention.js'
 import type { DesktopSessionTab } from './types.js'
 import type { MeetingView } from './meeting.js'
 import { NeedsYou } from '../renderer/components/NeedsYou.js'
+import { ScheduleForm } from '../renderer/components/KeepGoingBar.js'
+import { DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
 import type {WorkflowTask} from './workflow-types.js'
 
 const tab: DesktopSessionTab = { id: 'a', title: 'Task', workspaceProfileId: 'other', lastSessionId: null,
   status: 'running', processId: 1, cliVersion: '1.0.105', sessionPermissionPreset: 'default', sessionPermissionMode: null,
   permissionWarning: null, remote: false, lastActivityAt: 1 }
+test('scheduled prompt controls describe missed times and the result of discarding a handoff', () => {
+  const form = renderToStaticMarkup(<ScheduleForm tabId={tab.id} now={0} onDone={() => {}} onError={() => {}} />)
+  assert.match(form, /A one-time prompt more than two minutes late waits in Needs you\. Repeating prompts skip missed times\./)
+  const handoffs = renderToStaticMarkup(<DeliveryQueue error={null} deliveries={[{
+    id: 'one', sessionId: 'session', source: 'schedule', revision: 'one', scope: 'schedule:one', text: '', state: 'uncertain',
+  }]} />)
+  assert.match(handoffs, /Discarding resolves this occurrence and may end its schedule\./)
+})
 test('closed tasks remain actionable and failures and questions sort ahead of review results',()=>{
   const task=(id:string,outcome:WorkflowTask['outcome']):WorkflowTask=>({id,sessionId:id,projectId:'other',title:`Task ${id}`,request:'',assignmentId:id,scopeRevision:1,outcome,summary:'',validation:[],updatedAt:1,createdAt:1})
   const tasks=[task('ready','ready'),task('question','needs-input'),task('failure','blocked')]
@@ -51,6 +61,14 @@ test('attention titles mask credentials and controls before presentation', () =>
   assert.doesNotMatch(markup, /fixture-secret/)
   assert.equal(renderToStaticMarkup(<NeedsYou items={[]} compact={false} onExpand={() => {}} onActivate={() => {}} />), '')
   assert.match(renderToStaticMarkup(<NeedsYou items={items} compact onExpand={() => {}} onActivate={() => {}} />), /aria-label="Needs you: 1"/)
+})
+
+test('a co-work blocker is attention for the active host, including a Desktop guest host', () => {
+  const active = { id: 'm', hostTabId: 'guest:0123456789abcdef', hostDesktopTabId: tab.id, stage: 'host', round: 2, coWork: true } as MeetingView
+  assert.deepEqual(workflowAttention([tab], [active]), [])
+  const blocked = workflowAttention([tab], [{ ...active, hostBlock: 'unanswered' }])
+  assert.deepEqual(blocked[0]?.reasons, ['Co-work waiting for the host'])
+  assert.notEqual(blocked[0]?.key, workflowAttention([tab], [{ ...active, hostBlock: 'model' }])[0]?.key)
 })
 test('an unsettled PR-loop post needs the person; an approved loop does not', () => {
   const grant = { id: 'g1', taskId: 't', sessionId: 's1', projectId: 'p', scopeRevision: 1, permissionKey: 'a'.repeat(64), repository: 'o/r', number: 1, reviewers: [], failedChecks: false,

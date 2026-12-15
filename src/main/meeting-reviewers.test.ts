@@ -19,23 +19,26 @@ const resolvedReviewers = (clis: readonly ReviewerCli[]): ResolvedReviewer[] => 
 const run = (registry: MeetingReviewerRegistry, meetingId = 'K7QF', profileId = 'p1', clis: readonly ('claude' | 'codex' | 'antigravity' | 'copilot')[] = ['claude', 'codex']) =>
   registry.create({ meetingId, hostTabId: 'tab-1', profileId, projectPath: 'D:\\api', reviewers: resolvedReviewers(clis), allowAll: false })
 
-test('a run is recorded before anything starts, one per workspace and one per meeting', () => {
+test('a run is recorded before anything starts, one per meeting, and multiple meetings can run in the same workspace', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)
   assert.equal(group.stage, 'consent', 'recorded while the person is still being asked')
   assert.equal(group.allowAll, false, 'the permission mode is recorded before consent')
   assert.deepEqual([...group.seats.keys()], ['claude', 'codex'])
-  assert.equal(registry.activeForProfile('p1'), group)
   assert.equal(registry.forMeeting('K7QF'), group)
   assert.throws(() => run(registry, 'K7QF', 'p2'), /already has hidden reviewers/)
-  assert.throws(() => run(registry, 'M2MM', 'p1'), /already running hidden reviewers for meeting K7QF/)
   assert.throws(() => run(registry, 'M2MM', 'p2', []), MeetingReviewerError)
+  // Another meeting in the same workspace runs concurrently and both count toward active seats.
+  const sameWorkspace = run(registry, 'M2MM', 'p1')
+  assert.equal(sameWorkspace.meetingId, 'M2MM')
+  assert.equal(registry.forMeeting('M2MM'), sameWorkspace)
+  assert.equal(registry.activeSeatCount(), 4)
   // Another workspace, another meeting: fine.
-  assert.equal(run(registry, 'M2MM', 'p2').meetingId, 'M2MM')
-  // Once a run is over its workspace is free again.
+  assert.equal(run(registry, 'N3NN', 'p2').meetingId, 'N3NN')
   registry.end(group.id, 'closed')
-  assert.equal(registry.activeForProfile('p1'), null)
-  assert.equal(run(registry, 'N3NN', 'p1').meetingId, 'N3NN')
+  assert.equal(registry.forMeeting('K7QF'), null)
+  assert.equal(registry.forMeeting('M2MM'), sameWorkspace)
+  assert.equal(run(registry, 'P4PP', 'p1').meetingId, 'P4PP')
 })
 
 test('a run made with the question turned off never says the person is being asked', () => {
@@ -98,6 +101,51 @@ test('events of an earlier launch of a seat do not touch the launch that replace
   assert.equal(next.lifecycle, 'failed')
 })
 
+test('a host retries only the selected failed or departed seat, once per launch, even with identical CLI labels', () => {
+  const registry = new MeetingReviewerRegistry()
+  const reviewers = resolvedReviewers(['claude', 'claude']).map((reviewer, i) => ({ ...reviewer, id: `entry-${i}` }))
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: null, profileId: 'p1', projectPath: '/repo', reviewers, allowAll: false })
+  const [other, initial] = [group.seats.get('entry-0')!, group.seats.get('entry-1')!]
+  assert.throws(() => registry.replace(group.id, initial.id, 'host'), /question/)
+  group.stage = 'active'
+  registry.failSeat(initial, initial.generation, 'CLI exited')
+  registry.failSeat(other, other.generation, 'No join')
+  group.notice = 'No hidden reviewer joined'
+  assert.match(registry.statusText('K7QF'), /Claude Code: failed \(CLI exited\) \[seat_id: entry-1\]/)
+  assert.throws(() => registry.replace(group.id, 'unknown', 'host'), /not in this run/)
+  const { next } = registry.replace(group.id, initial.id, 'host')
+  assert.equal(next.id, initial.id)
+  assert.equal(next.replacement, true)
+  assert.equal(group.seats.get(other.id), other)
+  assert.match(registry.statusText('K7QF'), /starting \[seat_id: entry-1\]/)
+  for (const caller of ['host', 'ui'] as const) assert.throws(() => registry.replace(group.id, next.id, caller), /already starting/)
+  assert.equal(group.seats.get(next.id), next)
+  registry.markJoined(next, next.generation)
+  assert.equal(group.notice, null)
+  assert.throws(() => registry.replace(group.id, next.id, 'host'), /failed or left/)
+  registry.seatExited(next, next.generation, 'Left')
+  const retry = registry.replace(group.id, next.id, 'host').next
+  registry.markJoined(retry, retry.generation)
+  assert.equal(registry.replace(group.id, retry.id, 'ui').previous, retry, 'manual retry still works on a joined seat')
+  registry.end(group.id, 'stopped')
+  assert.throws(() => registry.replace(group.id, other.id, 'host'), /over/)
+})
+
+test('a retried chat seat clears the empty roster message when it joins', () => {
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({
+    meetingId: 'K7QF', hostTabId: 'tab-1', profileId: 'p1', projectPath: 'D:\\api',
+    reviewers: resolvedReviewers(['copilot']), allowAll: false, chat: true,
+  })
+  group.stage = 'active'
+  const initial = group.seats.get('copilot')!
+  registry.failSeat(initial, initial.generation, 'Did not join.')
+  group.notice = 'No background session joined the chat.'
+  const { next } = registry.replace(group.id, 'copilot')
+  assert.equal(registry.markJoined(next, next.generation), true)
+  assert.equal(group.notice, null)
+})
+
 test('nothing can be started again before the person has answered, and a closed tab ends its seat', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)
@@ -146,7 +194,7 @@ test('dismissing a seat takes it out of the run; ending a run stops what is left
   assert.equal(registry.group(group.id), null)
 })
 
-test('dismissing the last remaining seat ends the meeting reviewer group immediately and frees the workspace', () => {
+test('dismissing the last remaining seat ends the meeting reviewer group immediately and frees its slots', () => {
   const registry = new MeetingReviewerRegistry()
   const single = run(registry, 'K7QF', 'p1', ['claude'])
   assert.equal(single.stage, 'consent')
@@ -155,7 +203,7 @@ test('dismissing the last remaining seat ends the meeting reviewer group immedia
   assert.equal(single.stage, 'ended')
   assert.equal(single.outcome, 'stopped')
   assert.match(single.notice ?? '', /All hidden reviewers were dismissed/)
-  assert.equal(registry.activeForProfile('p1'), null, 'workspace is no longer blocked by a 0-seat group')
+  assert.equal(registry.activeSeatCount(), 0, '0-seat ended group holds no slots')
   assert.equal(registry.forMeeting('K7QF'), null, 'meeting has no active hidden-reviewer group')
   assert.equal(registry.view(single).stage, 'ended')
 })
@@ -260,4 +308,32 @@ test('a message that was typed and never recorded stalls a seat like one that ca
   assert.equal(meetingSeatStallReason({ waiting: true, lost: false, blockReason: null }), 'It did not take the message.')
   assert.match(meetingSeatStallReason({ waiting: false, lost: true, blockReason: null })!, /typed into it, and its session never recorded it/)
   assert.equal(meetingSeatStallReason({ waiting: true, lost: true, blockReason: 'It is waiting for an approval.' }), 'It is waiting for an approval.')
+})
+
+test('a run stamps when it ended, and only ended runs of a forgotten meeting are dropped', () => {
+  let now = 100
+  const registry = new MeetingReviewerRegistry(() => now)
+  const ended = run(registry, 'AAAA')
+  assert.equal(registry.view(ended).endedAt, null)
+  registry.end(ended.id, 'closed')
+  assert.equal(ended.endedAt, 100)
+  now = 200
+  registry.end(ended.id, 'stopped')
+  assert.equal(ended.endedAt, 100, 'ending again keeps the first moment')
+  assert.equal(registry.view(ended).endedAt, 100)
+
+  const dismissed = run(registry, 'BBBB')
+  for (const seatId of [...dismissed.seats.keys()]) registry.dismiss(dismissed.id, seatId)
+  assert.equal(dismissed.stage, 'ended')
+  assert.equal(dismissed.endedAt, 200, 'dismissing the last seat ends the run and stamps it')
+
+  const live = run(registry, 'CCCC')
+  // None of the three meetings is held by the hub any more: only the ended runs go; the live one keeps its tabs.
+  const forgotten = registry.forgetEndedWithoutMeeting(() => false)
+  assert.deepEqual(forgotten.sort(), [ended.id, dismissed.id].sort())
+  assert.equal(registry.group(live.id), live)
+  // A run whose meeting the hub still holds is kept.
+  registry.end(live.id, 'closed')
+  assert.deepEqual(registry.forgetEndedWithoutMeeting((meetingId) => meetingId === 'CCCC'), [])
+  assert.equal(registry.group(live.id), live)
 })

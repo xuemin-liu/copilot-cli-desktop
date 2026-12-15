@@ -5,17 +5,25 @@ import { promisify } from 'node:util'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
-import { SessionPermissionMonitor } from './session-permission-monitor.js'
+import { SessionPermissionMonitor, readSessionLogBoundary } from './session-permission-monitor.js'
+import { isValidSessionId } from './session-id.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { StoreDiscoveryOptions } from './session-store-discovery.js'
 import type { SessionIdDiscovery } from './agent-cli.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import type { SessionLifecycleStatus } from './types.js'
+import type { SessionCli } from './session-cli.js'
+import { TerminalActivity } from './terminal-activity.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
-import { BracketedPasteTracker, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
+import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
+import { BracketedPasteTracker, dialogOnScreen, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
 import { SessionBindingReader, sessionResumeOffset, type SessionBinding } from './session-binding.js'
 import { stat } from 'node:fs/promises'
+import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
+
+// Copilot may include the current mode and approval policy between the navigation hints.
+const PROMPT_FOOTER = /(?:^|\s)open sidebar · (?:[\w -]{1,40} · ){0,2}\/ commands · \? help · tab next tab(?: [\w./:-]{1,80}(?: \(\d+(?:\.\d+)?x\))?)?$/i
 
 const execFileAsync = promisify(execFile)
 const MAX_OUTPUT_LINES = 500
@@ -26,11 +34,18 @@ const MAX_LINE_CHARS = 8_000
 const MAX_PENDING_CHARS = 64_000
 const MAX_HEURISTIC_CHARS = 16_000
 
+function boundedOutputLine(line: string): string {
+  return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…[truncated]` : line
+}
+
 export interface PtySessionOptions {
   file: string
   args: string[]
   cwd: string
   env?: NodeJS.ProcessEnv
+  closeSummaryLaunch?: import('./session-close-summary.js').CloseSummaryLaunch
+  /** Tool endpoints prepared for this process, supplied separately from the inherited shell environment. */
+  toolEnv?: NodeJS.ProcessEnv
   cols?: number
   rows?: number
   spawnPty: SpawnPtyFn
@@ -41,6 +56,8 @@ export interface PtySessionOptions {
   /** Watch the session store for the new session's directory (a worktree launch cannot be given an id). */
   discoverSessionIdFromStore?: StoreDiscoveryOptions
   monitorSessionPermissions?: boolean
+  /** Opt in only interactive other-CLI and remote Copilot tabs. */
+  screenCli?: SessionCli
   /** Another CLI's own way to find the id of the session it started; used instead of the Copilot store watch. */
   sessionIdDiscovery?: SessionIdDiscovery
   /** False for a CLI other than Copilot: the approval-prompt patterns are Copilot's, and would misfire on its output. */
@@ -85,6 +102,7 @@ export class PtySession extends EventEmitter {
   private bindingRefresh: Promise<void> | null = null
   private bindingTimer: NodeJS.Timeout | null = null
   private bindingStartedAt = 0
+  private freshSessionVersionValue: string | null = null
   private deliveryRevision = 0
   private initialDeliverySessionId: string | null
   private pendingSessionId: string | null = null
@@ -106,6 +124,37 @@ export class PtySession extends EventEmitter {
     // Only Desktop's explicit launch target can anchor first delivery; persisted ids or output hints alone cannot.
     this.initialDeliverySessionId = options.sessionId && options.args.some(arg => arg === `--resume=${options.sessionId}` || arg === `--session-id=${options.sessionId}`)
       ? options.sessionId : null
+  }
+
+  private screen?: TerminalActivity
+  get screenActivity() { return this.screen?.activity ?? null }
+
+  // Display hint for the first local Copilot prompt only. Once submitted, only
+  // structured activity can establish idle, even if the footer is redrawn.
+  private startupTail: string | null = null
+  private promptVisible = false
+  get displayReady(): boolean { return this.promptVisible }
+
+  private endStartupPrompt(): void {
+    this.startupTail = null
+    if (this.promptVisible) {
+      this.promptVisible = false
+      this.emit('display-ready')
+    }
+  }
+
+  private observeStartupPrompt(chunk: string): void {
+    if (this.startupTail === null) return
+    const tail = (this.startupTail + chunk).slice(-4096)
+    this.startupTail = tail
+    if (startupTrustPromptOnScreen(tail) || dialogOnScreen(tail) || (this.promptVisible && !this.bracketedPaste)) {
+      this.endStartupPrompt()
+      return
+    }
+    if (!this.promptVisible && this.bracketedPaste && PROMPT_FOOTER.test(visibleTerminalText(tail))) {
+      this.promptVisible = true
+      this.emit('display-ready')
+    }
   }
 
   get status(): SessionLifecycleStatus {
@@ -131,6 +180,18 @@ export class PtySession extends EventEmitter {
     return this.outputLines
   }
 
+  /** The CLI log includes an unfinished prompt. Readiness checks still see only completed lines. */
+  recentLogLines(limit: number): string[] {
+    if (!Number.isInteger(limit) || limit < 1) return []
+    const count = Math.min(limit, MAX_OUTPUT_LINES)
+    const lines = this.outputLines.slice(-count)
+    if (this.pendingLine) {
+      if (lines.length === count) lines.shift()
+      lines.push(boundedOutputLine(this.pendingLine))
+    }
+    return lines
+  }
+
   /**
    * Best-effort reconstruction of the retained output as one string, for a
    * renderer that subscribes to live output after the session has already
@@ -147,14 +208,42 @@ export class PtySession extends EventEmitter {
     return this.lastKnownSessionId
   }
 
+  get closeSummaryLaunch(): import('./session-close-summary.js').CloseSummaryLaunch | undefined {
+    return this.options.closeSummaryLaunch
+  }
+
+  /** Check for a conversation already written to disk without waiting for the background discovery poll. */
+  async refreshDiscoveredSessionId(signal: AbortSignal): Promise<void> {
+    const discovery = this.storeDiscovery
+    if (!discovery?.check || this.lastKnownSessionId !== null || !this.acceptsInput || signal.aborted) return
+    const sessionId = await discovery.check()
+    if (sessionId !== null && !signal.aborted && this.acceptsInput) this.acceptDiscoveredSessionId(discovery, sessionId)
+  }
+
+  private acceptDiscoveredSessionId(discovery: SessionIdDiscovery, sessionId: string): void {
+    if (this.storeDiscovery !== discovery || this.lastKnownSessionId !== null || this.exitHandled) return
+    this.lastKnownSessionId = sessionId
+    this.emit('session-id', sessionId)
+    void this.attachPermissionMonitor(sessionId, false)
+    void this.refreshSessionBinding()
+  }
+
+  get acceptsInput(): boolean { return this.pty !== null && !this.stopping && !this.exitHandled }
+
   get monitorDiagnostic(): { sessionId: string; logPath: string; replayHistory: boolean | number } | null {
     return this.monitoredSession
   }
 
   get bindingDiagnostic(): SessionBinding { return this.bindingState }
+  /** Version reported by a root start record written during this PTY's lifetime. Resumes do not report it. */
+  get freshSessionVersion(): string | null { return this.freshSessionVersionValue }
   get bindingOwnershipDiagnostic(): SessionBindingReader['diagnostic'] | null { return this.bindingReader?.diagnostic ?? null }
   get sessionBindingPending(): boolean { return this.pendingSessionId !== null }
   get sessionBindingReady(): boolean { return this.pendingSessionId === null && (this.bindingState.kind === 'unavailable' || (this.bindingState.kind === 'bound' && this.bindingState.deliveryReady)) }
+
+  private get deliveryBindingId(): string | null {
+    return this.bindingState.kind === 'bound' && this.sessionBindingReady ? this.bindingState.sessionId : null
+  }
 
   /** A cached monitoring inventory cannot prove the shared terminal's recipient. Verify immediately before each
    * outbox pump, then invalidate the result if any input, output or binding change happens while other tabs await I/O. */
@@ -170,7 +259,9 @@ export class PtySession extends EventEmitter {
     catch { verified = { kind: 'deferred' } }
     if (!unchanged()) return () => false
     // This check changes delivery readiness only. Monitoring and user-turn authorization keep their own lifecycle.
+    const previous = this.deliveryBindingId
     this.bindingState = verified
+    if (previous !== this.deliveryBindingId) this.emit('delivery-binding-changed')
     if (verified.kind === 'unavailable' && this.initialDeliverySessionId === sessionId && this.bindingReader.initialRecipientReady) {
       const initialReady = await this.bindingReader.initialRecipientReady(sessionId)
       return () => initialReady && unchanged() && this.initialDeliverySessionId === sessionId && this.bindingState.kind === 'unavailable'
@@ -201,6 +292,17 @@ export class PtySession extends EventEmitter {
     this.suspendSessionRecords('binding-kept-changing')
   }
 
+  captureSessionRecordBoundary(sessionId: string | null): ((recordEnd: number) => boolean) | null {
+    if (!sessionId || !isValidSessionId(sessionId)) return null
+    if (sessionId === this.monitoredSession?.sessionId) return this.permissionMonitor?.captureRecordBoundary() ?? null
+    // The routing hint selects a log only. The command must independently prove ownership before using the receipt.
+    const logPath = join(copilotSessionRoot({ ...process.env, ...this.options.env }), sessionId, 'events.jsonl')
+    const boundary = readSessionLogBoundary(logPath)
+    if (!boundary) return null
+    return (recordEnd) => this.monitoredSession?.sessionId === sessionId
+      && this.permissionMonitor?.matchesInitialBoundary(boundary) === true && recordEnd <= boundary.size
+  }
+
   private suspendSessionRecords(reason: string): void {
     this.deliveryRevision++
     this.initialDeliverySessionId = null
@@ -224,6 +326,7 @@ export class PtySession extends EventEmitter {
       await this.bindingRefresh
       if (requestSessionId === undefined) return
     }
+    const previousDeliveryBinding = this.deliveryBindingId
     const work = (async () => {
       let binding: SessionBinding
       try { binding = await this.bindingReader!.read(this.lastKnownSessionId, requestSessionId) }
@@ -266,7 +369,10 @@ export class PtySession extends EventEmitter {
       }
     })
     this.bindingRefresh = work
-    try { await work } finally { if (this.bindingRefresh === work) this.bindingRefresh = null }
+    try { await work } finally {
+      if (this.bindingRefresh === work) this.bindingRefresh = null
+      if (previousDeliveryBinding !== this.deliveryBindingId) this.emit('delivery-binding-changed')
+    }
   }
 
   private stopBindingWatch(): void {
@@ -285,14 +391,13 @@ export class PtySession extends EventEmitter {
 
   private setStatus(status: SessionLifecycleStatus): void {
     if (this.statusValue === status) return
+    if (status !== 'running') this.endStartupPrompt()
     this.statusValue = status
     this.emit('status', status)
   }
 
   private pushOutputLine(line: string): void {
-    this.outputLines.push(
-      line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…[truncated]` : line,
-    )
+    this.outputLines.push(boundedOutputLine(line))
     if (this.outputLines.length > MAX_OUTPUT_LINES) this.outputLines.shift()
   }
 
@@ -317,6 +422,19 @@ export class PtySession extends EventEmitter {
     this.emit('permission-monitor-error', String(error))
   }
 
+  private noteFreshSessionVersion(line: string, sessionId: string): void {
+    if (this.freshSessionVersionValue !== null || !line.includes('session.start')) return
+    try {
+      const record = JSON.parse(line)
+      const version: unknown = record.data?.copilotVersion
+      if (record.type !== 'session.start' || record.agentId || record.data?.parentToolCallId || record.data?.detachedFromSpawningParentSessionId
+        || record.data?.sessionId !== sessionId || !(Date.parse(record.data?.startTime) >= this.bindingStartedAt)
+        || typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) return
+      this.freshSessionVersionValue = version
+      this.emit('delivery-binding-changed')
+    } catch { /* A malformed record supplies no version evidence. */ }
+  }
+
   private async attachPermissionMonitor(sessionId: string, replayHistory: boolean | number = true): Promise<void> {
     if (this.options.monitorSessionPermissions !== true) return
     this.permissionMonitor?.stop()
@@ -335,6 +453,7 @@ export class PtySession extends EventEmitter {
           this.setStatus('running')
         }
         this.emit('activity', activity)
+        if (activity === 'idle' && this.bindingReader && this.deliveryBindingId === null) void this.refreshSessionBinding()
       },
       (detail) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
@@ -343,12 +462,20 @@ export class PtySession extends EventEmitter {
       },
       (cwd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
+        const firstFolder = this.sessionCwdValue === null && cwd !== null
         this.sessionCwdValue = cwd
         this.emit('session-cwd', cwd)
+        // A new conversation may have no CLI lock until its first prompt creates its log.
+        if (firstFolder && this.bindingReader && this.deliveryBindingId === null) {
+          setTimeout(() => {
+            if (this.deliveryBindingId === null) void this.refreshSessionBinding()
+          }, 750).unref()
+        }
       },
-      (line, live) => {
+      (line, live, recordEnd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
-        this.emit('session-record', line, live)
+        if (live) this.noteFreshSessionVersion(line, sessionId)
+        this.emit('session-record', line, live, recordEnd)
       },
       replayHistory,
       (reason) => {
@@ -377,7 +504,7 @@ export class PtySession extends EventEmitter {
       : Promise.resolve()
   }
 
-  async start(): Promise<void> {
+  async start(beforeSpawn?: (cwd: string) => Promise<void>): Promise<void> {
     if (this.pty) throw new Error('This session has already started')
     this.startupAbort.signal.throwIfAborted()
     this.setStatus('starting')
@@ -391,10 +518,12 @@ export class PtySession extends EventEmitter {
     const spawnRows = this.options.rows
     let pty: PtyLike
     try {
+      // Store discovery can outlive the folder or the source of a reviewed agent switch.
+      if (beforeSpawn) await beforeSpawn(this.options.cwd)
       this.bindingStartedAt = Date.now()
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,
-        env: { ...process.env, ...this.options.env },
+        env: sessionToolsSpawnEnvironment({ ...process.env, ...this.options.env }, this.options.toolEnv),
         cols: spawnCols,
         rows: spawnRows,
         signal: this.startupAbort.signal,
@@ -424,6 +553,15 @@ export class PtySession extends EventEmitter {
       throw error
     }
     this.pty = pty
+    if (this.options.screenCli && !this.options.monitorSessionPermissions) {
+      this.screen = new TerminalActivity(this.options.screenCli, this.dimensions, () => this.emit('screen-activity'))
+    }
+    if (this.options.monitorSessionPermissions && !this.options.args.includes('--resume') && this.activity === null) {
+      this.startupTail = ''
+      for (const event of ['activity', 'session-record-reset', 'session-id']) {
+        this.once(event, () => this.endStartupPrompt())
+      }
+    }
     if (this.options.monitorSessionPermissions === true) {
       this.bindingReader = this.options.sessionBindingReader ?? (pty.pid && pty.pid > 1
         ? new SessionBindingReader(copilotSessionRoot({ ...process.env, ...this.options.env }), pty.pid) : null)
@@ -435,12 +573,7 @@ export class PtySession extends EventEmitter {
     if (this.storeDiscovery) {
       const discovery = this.storeDiscovery
       void discovery.find().then((sessionId) => {
-        if (sessionId === null || this.storeDiscovery !== discovery || this.lastKnownSessionId !== null || this.exitHandled) return
-        this.lastKnownSessionId = sessionId
-        this.emit('session-id', sessionId)
-        // Store discovery proves this directory did not exist before spawn and belongs to this launch's unique worktree.
-        void this.attachPermissionMonitor(sessionId, false)
-        void this.refreshSessionBinding()
+        if (sessionId !== null) this.acceptDiscoveredSessionId(discovery, sessionId)
       }).catch((error) => this.emit('permission-monitor-error', `Session store discovery failed: ${String(error)}`))
     }
     // A resize() that arrives while spawnPty() is still resolving updates
@@ -454,8 +587,13 @@ export class PtySession extends EventEmitter {
     }
 
     pty.onData((data: string) => {
+      this.screen?.output(data)
       this.recordOutput(data)
+      const hadBracketedPaste = this.bracketedPaste
       this.bracketedPasteTracker.note(data)
+      if (!hadBracketedPaste && this.bracketedPaste && this.sessionCwdValue !== null && this.bindingReader && this.deliveryBindingId === null) {
+        void this.refreshSessionBinding()
+      }
       // PTY reads can split a prompt or session-id banner at any byte boundary.
       // Scan a bounded rolling stream so the heuristics see text spanning
       // adjacent reads rather than treating transport chunks as message lines.
@@ -480,10 +618,13 @@ export class PtySession extends EventEmitter {
         // or a split prompt) happened not to match the approval heuristic.
         this.setStatus('running')
       }
+      this.observeStartupPrompt(data)
     })
 
     pty.onExit(({ exitCode, signal }) => {
       if (this.exitHandled) return
+      this.screen?.dispose()
+      this.endStartupPrompt()
       this.exitHandled = true
       this.stopBindingWatch()
       this.pty = null
@@ -519,9 +660,11 @@ export class PtySession extends EventEmitter {
     if (source === undefined && !isTerminalReply(data)) this.initialDeliverySessionId = null
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
+      if (/[\r\n]/.test(data)) this.endStartupPrompt()
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
+    this.screen?.input(data)
     this.pty.write(data)
   }
 
@@ -531,14 +674,19 @@ export class PtySession extends EventEmitter {
     if (cols === this.options.cols && rows === this.options.rows) return
     this.options.cols = cols
     this.options.rows = rows
+    this.screen?.resize({ cols, rows })
     this.pty?.resize(cols, rows)
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: { skipDiscovery: boolean }): Promise<void> {
     this.stopping = true
+    this.screen?.dispose()
     this.stopBindingWatch()
     this.startupAbort.abort()
     this.storeDiscovery?.cancel()
+    // Overlapping fresh tabs in one folder cannot attribute a last-minute discovery to this PTY.
+    // Detach the poll too, so a result already in flight is ignored by acceptDiscoveredSessionId.
+    if (options?.skipDiscovery) this.storeDiscovery = null
     const pty = this.pty
     if (!pty) {
       await this.exitCompletion

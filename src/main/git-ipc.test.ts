@@ -6,7 +6,7 @@ import type { GitService } from './git-service.js'
 
 type Handler = (event: GitIpcEvent, ...args: unknown[]) => unknown
 
-function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: boolean } = {}) {
+function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: boolean; gitWindow?: { id: number; profileId: string } } = {}) {
   const handlers = new Map<string, Handler>()
   const calls: Array<[string, ...unknown[]]> = []
   const record = (name: string) => (...args: unknown[]): unknown => { calls.push([name, ...args]); return { name } }
@@ -14,7 +14,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     subscribe: record('subscribe'), unsubscribe: record('unsubscribe'), unsubscribeAll: record('unsubscribeAll'), rescan: record('rescan'),
     trust: record('trust'), getStatus: record('getStatus'), getDiff: record('getDiff'), getLog: record('getLog'), getLogPage: record('getLogPage'),
     getCommitDetails: record('getCommitDetails'), getCommitDiff: record('getCommitDiff'),
-    stage: record('stage'), unstage: record('unstage'), commit: record('commit'), cancel: record('cancel'),
+    stage: record('stage'), unstage: record('unstage'), commit: record('commit'), commitSelected: record('commitSelected'), cancel: record('cancel'),
     fetch: record('fetch'), pull: record('pull'), push: record('push'),
     getBranches: record('getBranches'), getWorktrees: record('getWorktrees'), removeWorktree: record('removeWorktree'), createBranch: record('createBranch'), switchBranch: record('switchBranch'), discard: record('discard'), amend: record('amend'), getHeadCommit: record('getHeadCommit'),
   }
@@ -24,6 +24,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     service: () => service,
     assertTrustedSender: () => { if (options.untrusted) throw new Error('untrusted') },
     isMainWindowSender: event => event.sender.id === (options.mainWindowId ?? 1),
+    ...(options.gitWindow ? { isGitWindowSender: (event: GitIpcEvent, profileId: string) => event.sender.id === options.gitWindow!.id && profileId === options.gitWindow!.profileId } : {}),
   })
   const listeners = new Map<string, Array<() => void>>()
   const sender = (id = 1): GitIpcEvent => ({ sender: { id, on: (name, listener) => { listeners.set(name, [...(listeners.get(name) ?? []), listener]) } } })
@@ -40,7 +41,7 @@ const PROFILE = '0123456789abcdef'
 test('every channel is registered', () => {
   const { handlers } = setup()
   assert.deepEqual([...handlers.keys()].sort(), [
-    'desktop:git-amend', 'desktop:git-branch', 'desktop:git-branches', 'desktop:git-cancel', 'desktop:git-close', 'desktop:git-commit', 'desktop:git-commit-details', 'desktop:git-commit-diff', 'desktop:git-diff', 'desktop:git-discard', 'desktop:git-head-commit', 'desktop:git-log', 'desktop:git-log-page', 'desktop:git-open', 'desktop:git-rescan',
+    'desktop:git-amend', 'desktop:git-branch', 'desktop:git-branches', 'desktop:git-cancel', 'desktop:git-close', 'desktop:git-commit', 'desktop:git-commit-details', 'desktop:git-commit-diff', 'desktop:git-commit-selected', 'desktop:git-diff', 'desktop:git-discard', 'desktop:git-head-commit', 'desktop:git-log', 'desktop:git-log-page', 'desktop:git-open', 'desktop:git-rescan',
     'desktop:git-stage', 'desktop:git-status', 'desktop:git-sync', 'desktop:git-trust', 'desktop:git-turn-diff', 'desktop:git-turn-files', 'desktop:git-turns', 'desktop:git-unstage', 'desktop:git-worktree-remove', 'desktop:git-worktrees',
   ])
 })
@@ -139,8 +140,11 @@ test('a reload, crash or close of the renderer releases its subscriptions, regis
   const event = sender(1)
   call('desktop:git-open', event, PROFILE)
   call('desktop:git-open', event, PROFILE)
-  assert.equal(listeners.get('did-start-loading')?.length, 1, 'listeners are attached once per renderer')
-  for (const name of ['did-start-loading', 'render-process-gone', 'destroyed'] as const) {
+  assert.equal(listeners.get('did-navigate')?.length, 1, 'listeners are attached once per renderer')
+  for (const name of ['did-start-loading', 'did-start-navigation', 'did-frame-navigate', 'did-navigate-in-page']) {
+    assert.equal(listeners.has(name), false, name + ' can fire without replacing the main document')
+  }
+  for (const name of ['did-navigate', 'render-process-gone', 'destroyed'] as const) {
     calls.length = 0
     listeners.get(name)?.[0]?.()
     assert.deepEqual(calls, [['unsubscribeAll', 1]], name)
@@ -185,6 +189,18 @@ test('commit validates the message, the version and the hooks approval before th
   assert.throws(() => call('desktop:git-commit', sender(), PROFILE, 'repo-1', 'ok', -2, null), /Invalid file list version/)
   assert.throws(() => call('desktop:git-commit', sender(), PROFILE, 'repo-1', 'ok', 3, 'a'.repeat(64), { branch: 'main', headOid: 'bogus' }), /Invalid commit/)
   assert.equal(calls.length, 0)
+})
+
+test('selected commit validates the exact file selection and expected head in its own Git window', () => {
+  const { call, sender, calls } = setup({ mainWindowId: 1, gitWindow: { id: 2, profileId: PROFILE } })
+  const channel = 'desktop:git-commit-selected'
+  const expected = { branch: 'main', headOid: null }
+  const ids = ['e5-1', 'e5-9']
+  assert.throws(() => call(channel, sender(2), PROFILE, 'repo-1', [], 'message', 5, null, expected), /Invalid file selection/)
+  assert.throws(() => call(channel, sender(2), PROFILE, 'repo-1', ids, 'message', 5, null), /Invalid branch/)
+  assert.throws(() => call(channel, sender(2), 'a'.repeat(16), 'repo-1', ids, 'message', 5, null, expected), /only available/)
+  call(channel, sender(2), PROFILE, 'repo-1', ids, 'message', 5, 'f'.repeat(64), expected)
+  assert.deepEqual(calls, [['commitSelected', 2, PROFILE, 'repo-1', ids, 'message', 5, 'f'.repeat(64), expected]])
 })
 
 test('cancel takes only a workspace and a repository, and the write channels are main-window only', () => {
@@ -233,11 +249,17 @@ test('branch changes carry the branch name and the head the person saw, and noth
   const seen = { branch: 'main', headOid: OID }
   call('desktop:git-branches', sender(), PROFILE, 'repo-1')
   call('desktop:git-worktrees', sender(), PROFILE, 'repo-1')
-  call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', 'D:\\one.worktrees\\done')
+  call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', 'D:\\one.worktrees\\done', seen)
   call('desktop:git-branch', sender(), PROFILE, 'repo-1', 'create', 'feature/x', seen)
   call('desktop:git-branch', sender(), PROFILE, 'repo-1', 'switch', 'other', { branch: null, headOid: 'b'.repeat(64) })
-  assert.deepEqual(calls, [['getBranches', 1, PROFILE, 'repo-1'], ['getWorktrees', 1, PROFILE, 'repo-1'], ['removeWorktree', 1, PROFILE, 'repo-1', 'D:\\one.worktrees\\done'], ['createBranch', 1, PROFILE, 'repo-1', 'feature/x', seen], ['switchBranch', 1, PROFILE, 'repo-1', 'other', { branch: null, headOid: 'b'.repeat(64) }]])
+  assert.deepEqual(calls, [['getBranches', 1, PROFILE, 'repo-1'], ['getWorktrees', 1, PROFILE, 'repo-1', undefined, undefined], ['removeWorktree', 1, PROFILE, 'repo-1', 'D:\\one.worktrees\\done', seen], ['createBranch', 1, PROFILE, 'repo-1', 'feature/x', seen], ['switchBranch', 1, PROFILE, 'repo-1', 'other', { branch: null, headOid: 'b'.repeat(64) }]])
   calls.length = 0
+  const request = '8cf60f1c-0788-4fa4-85b8-cdeced26aceb'
+  const priorityPath = 'D:\\one.worktrees\\later'
+  call('desktop:git-worktrees', sender(), PROFILE, 'repo-1', priorityPath, request)
+  assert.deepEqual(calls, [['getWorktrees', 1, PROFILE, 'repo-1', priorityPath, request]])
+  calls.length = 0
+  assert.throws(() => call('desktop:git-worktrees', sender(), PROFILE, 'repo-1', priorityPath, 'invalid'), /Invalid worktree check request/)
   for (const bad of ['delete', 'force', '', 5, null, undefined]) assert.throws(() => call('desktop:git-branch', sender(), PROFILE, 'repo-1', bad, 'x', seen), /Invalid operation/, String(bad))
   for (const bad of ['', '-f', '--force', 'a\0b', 'a\nb', 'x'.repeat(256), 5, null, undefined]) {
     assert.throws(() => call('desktop:git-branch', sender(), PROFILE, 'repo-1', 'switch', bad, seen), /Invalid branch name/, String(bad))
@@ -248,6 +270,7 @@ test('branch changes carry the branch name and the head the person saw, and noth
   assert.throws(() => call('desktop:git-branches', sender(), PROFILE, 'repo-0'), /Invalid repository/)
   assert.throws(() => call('desktop:git-worktrees', sender(), PROFILE, 'repo-0'), /Invalid repository/)
   for (const bad of ['', 'x'.repeat(5_000), 'D:\\a\u0000b', 'D:\\a\nb', 7, null]) assert.throws(() => call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', bad), /Invalid worktree/)
+  assert.throws(() => call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', 'D:\\one.worktrees\\done', { branch: 'task', headOid: 'bad' }), /Invalid commit/)
   assert.equal(calls.length, 0, 'nothing reached the service')
 })
 
@@ -332,4 +355,19 @@ test('the Turns channels read the checkpoint store for the repository the servic
   store = null
   assert.deepEqual(await call('desktop:git-turns', PROFILE, 'repo-1'), { available: false, turns: [] })
   await assert.rejects(() => call('desktop:git-turn-diff', PROFILE, 'repo-1', session, 1, 'a.txt'), /not available/)
+})
+
+test('a Git tab in its own window reaches its own workspace, on every request, and no other', async () => {
+  const other = 'fedcba9876543210'
+  const { call, sender, calls } = setup({ gitWindow: { id: 7, profileId: PROFILE } })
+  await call('desktop:git-open', sender(7), PROFILE)
+  await call('desktop:git-status', sender(7), PROFILE, 'repo-1')
+  assert.deepEqual(calls.map(([name]) => name), ['subscribe', 'getStatus'])
+  await assert.rejects(async () => call('desktop:git-open', sender(7), other), /only available in the main window/)
+  await assert.rejects(async () => call('desktop:git-status', sender(7), other, 'repo-1'), /only available in the main window/)
+  await assert.rejects(async () => call('desktop:git-commit', sender(7), other, 'repo-1', 'message', 1, null, null), /only available in the main window/)
+  await assert.rejects(async () => call('desktop:git-status', sender(8), PROFILE, 'repo-1'), /only available in the main window/, 'another window is refused')
+  await assert.rejects(async () => call('desktop:git-status', sender(7), 'not-a-profile', 'repo-1'), /only available in the main window/)
+  await call('desktop:git-status', sender(1), other, 'repo-1')
+  assert.equal(calls.length, 3, 'the main window still reaches every workspace')
 })

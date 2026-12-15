@@ -1,6 +1,20 @@
+/** Shared by the screenshot mask and the canvas cover check in the isolated world. */
+export function browserPrivateElements(credentialPatternSource: string) {
+  const credentials = new RegExp(credentialPatternSource, 'i')
+  const sensitive = (element: Element): boolean => /password|passwd|credential|secret|token|csrf|xsrf|api[-_]?key|cookie/i.test(
+    ['id', 'name', 'autocomplete', 'type', 'data-private'].map(key => element.getAttribute(key) ?? '').join(' ')) || element.hasAttribute('data-private')
+  const valueControl = (element: Element): boolean => ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.hasAttribute('contenteditable')
+  const masked = (element: Element): boolean => {
+    if (sensitive(element) || valueControl(element) || element.matches('iframe,object,embed')) return true
+    const directText = Array.from(element.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent ?? '').join(' ')
+    return credentials.test(directText) || /(?:password|token|secret|api[-_ ]?key|credential|cookie)\s*[:=]/i.test(directText)
+  }
+  return { sensitive, valueControl, masked }
+}
+
 /** Fixed code runs in a Chromium isolated world. Callers can only supply data;
  * no expression, selector, attribute dump, storage or credential API is exposed. */
-export function browserReadScript(operation: string, args: Record<string, unknown>, credentialPatternSource: string): unknown {
+export function browserReadScript(operation: string, args: Record<string, unknown>, privacy: ReturnType<typeof browserPrivateElements>): unknown {
   if (typeof args.deadline === 'number' && Date.now() > args.deadline) throw new Error('Browser operation expired; read the page again.')
   type Reader = { snapshotId: string; nodes: Map<string, Element>; masks: HTMLElement[]; pending: Map<string, string>; cancelPaint?: () => void }
   const scope = globalThis as typeof globalThis & { __desktopReader?: Reader }
@@ -9,10 +23,8 @@ export function browserReadScript(operation: string, args: Record<string, unknow
     const style = getComputedStyle(element)
     return style.display === 'none' || style.visibility === 'hidden' || element.hasAttribute('hidden') || element.getAttribute('aria-hidden') === 'true'
   }
-  const sensitive = (element: Element): boolean => /password|passwd|credential|secret|token|csrf|xsrf|api[-_]?key|cookie/i.test(
-    ['id', 'name', 'autocomplete', 'type', 'data-private'].map(key => element.getAttribute(key) ?? '').join(' ')) || element.hasAttribute('data-private')
+  const { sensitive, valueControl, masked } = privacy
   const excluded = (element: Element): boolean => ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK', 'HEAD'].includes(element.tagName)
-  const valueControl = (element: Element): boolean => ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.hasAttribute('contenteditable')
   const name = (element: Element): string => (element.getAttribute('aria-label') ?? element.getAttribute('title') ?? '').slice(0, 2000)
   const visible = (element: Element): boolean => {
     for (let parent: Element | null = element; parent; parent = parent.parentElement) if (hidden(parent)) return false
@@ -138,14 +150,11 @@ export function browserReadScript(operation: string, args: Record<string, unknow
     }
     let visited = 0
     let truncated = false
-    const credentials = new RegExp(credentialPatternSource, 'i')
     const walk = (root: Document | ShadowRoot): void => {
       for (const element of Array.from(root.querySelectorAll('*'))) {
         if (overlays.has(element)) continue
         if (++visited > 20000) { truncated = true; return }
-        const directText = Array.from(element.childNodes).filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent ?? '').join(' ')
-        const credentialText = credentials.test(directText) || /(?:password|token|secret|api[-_ ]?key|credential|cookie)\s*[:=]/i.test(directText)
-        if (sensitive(element) || valueControl(element) || credentialText || element.matches('iframe,object,embed') || (!args.includeCanvas && element.matches('canvas'))) cover(element)
+        if (masked(element) || (!args.includeCanvas && element.matches('canvas'))) cover(element)
         if (element.shadowRoot) walk(element.shadowRoot)
       }
     }

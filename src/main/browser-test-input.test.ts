@@ -64,6 +64,13 @@ test('dragTo takes a source, exactly one drop target, optional points inside eac
   const dragTo = { action: 'dragTo', label: 'Open series in cell', selector: 'li[data-container]', text: 'Ball Phantom', dropSelector: '#D_3' }
   assert.ok(plan([dragTo, assertion]))
   assert.ok(plan([{ ...dragTo, point: { x: 10, y: 10 }, dropPoint: { x: 200, y: 150 }, durationMs: 800, modifiers: ['Control'], dropText: 'Empty' }, assertion]))
+  const relativePoint = { x: 0.75, y: 0.25 }
+  const dropRelativePoint = { x: 0.2, y: 0.6 }
+  assert.deepEqual(plan([{ ...dragTo, relativePoint, dropRelativePoint }, assertion]).steps[0]?.dropRelativePoint, dropRelativePoint)
+  assert.ok(plan([{ ...dragTo, relativePoint, dropPoint: { x: 200, y: 150 } }, assertion]))
+  assert.ok(plan([{ ...dragTo, point: { x: 10, y: 10 }, dropRelativePoint }, assertion]))
+  assert.throws(() => plan([{ ...dragTo, dropRelativePoint, dropPoint: { x: 0, y: 0 } }, assertion]), /one dropPoint or dropRelativePoint/)
+  assert.throws(() => plan([{ ...dragTo, dropRelativePoint: { x: 1, y: 0 } }, assertion]), /dropRelativePoint needs finite x and y/)
   assert.ok(plan([{ action: 'dragTo', targetRef: `${'a'.repeat(32)}-t1`, dropRef: `${'a'.repeat(32)}-t2` }, assertion]))
   for (const extra of [{ dropSelector: undefined }, { dropRef: `${'a'.repeat(32)}-t2` }, { dropSelector: '' }, { dropSelector: 'x'.repeat(513) },
     { dropSelector: undefined, dropRef: 'not-a-ref' }, { dropPoint: { x: -1, y: 0 } }, { dropPoint: { x: 1, y: 1, z: 1 } }, { durationMs: 99 }, { durationMs: 5001 },

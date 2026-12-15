@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
-import type { BrowserCertificateWarning, BrowserDebugState } from '../../main/browser-debug-types.js'
+import { flushSync } from 'react-dom'
+import type { BrowserCertificateWarning, BrowserDebugState, BrowserViewMode } from '../../main/browser-debug-types.js'
 import { certificateCanProceed, certificateProblem } from '../../main/browser-certificates.js'
 import { errorMessage } from '../errors.js'
 import { BrowserActivity } from './BrowserActivity.js'
+import { BrowserRecordingPanel, RecordButton, type RecordingOptions } from './BrowserRecording.js'
+import { BrowserToolbar } from './BrowserToolbar.js'
 import { ConsoleErrorsIcon, PickElementIcon, ScreenshotIcon } from './Icons.js'
 import { attachClipboardImage, insertIntoPrompt } from '../prompt-insert.js'
 import { formatBrowserContext } from '../../main/browser-context-format.js'
@@ -17,6 +20,10 @@ const EMPTY_BROWSER: BrowserDebugState = {
   url: '', loading: false, canGoBack: false, canGoForward: false,
   devtools: false, error: null, console: [], network: [], sitePermissions: [], history: [],
 }
+const BROWSER_VIEWS = {
+  page: 'Page', console: 'Console', network: 'Network', devtools: 'DevTools / Overrides', activity: 'Activity',
+} satisfies Record<BrowserViewMode, string>
+const BROWSER_VIEW_NAMES = Object.keys(BROWSER_VIEWS) as BrowserViewMode[]
 
 /** A popup window's error, named after its page here: the main process keeps titles out of the error itself. */
 function shownError(state: BrowserDebugState): string | null {
@@ -40,7 +47,7 @@ function CertificateWarning({ warning, popup, banner, answer }: { warning: Brows
         <dt>Fingerprint</dt><dd>{warning.fingerprint}</dd>
       </dl>
       {certificateCanProceed(warning.error) ? <>
-        <p>Only continue if you trust this site and expect this certificate. The browser will accept this certificate for {warning.host} until the app quits, including when Copilot CLI uses the browser.</p>
+        <p>Only continue if you trust this site and expect this certificate. The browser will accept this certificate for {warning.host} until the app quits, including during session browser tests.</p>
         <button type="button" className="browser-certificate-proceed" onClick={() => answer('proceed')}>Proceed to {warning.host} (unsafe)</button>
       </> : <p>This error can't be bypassed, so the browser won't open this site.</p>}
     </details>
@@ -69,24 +76,37 @@ export function deliverBrowserPrompt(options: {
   return { ok: true, notice: options.done }
 }
 
-export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null }: { tabId: string; obscured: boolean; active: boolean; unloaded?: boolean; sessionTitle?: string; independent?: boolean; promptTargetId?: string | null }): JSX.Element {
+export function BrowserPanel({
+  tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null, dock,
+}: {
+  tabId: string; obscured: boolean; active: boolean; unloaded?: boolean; sessionTitle?: string; independent?: boolean
+  promptTargetId?: string | null; dock?: { openInWindow: () => void; settings: JSX.Element }
+}): JSX.Element {
   const [state, setState] = useState(EMPTY_BROWSER)
-  const [url, setUrl] = useState('')
+  const [addressDraft, setAddressDraft] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [selection, setSelection] = useState<string[]>([])
   const [note, setNote] = useState('')
   const [capturing, setCapturing] = useState(false)
+  const [recordingOptions, setRecordingOptions] = useState<RecordingOptions>({ labels: true, includeText: false })
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const findInput = useRef<HTMLInputElement>(null)
+  const [controlsOpen, setControlsOpen] = useState(false)
+  const controlsButton = useRef<HTMLButtonElement>(null)
+  const controls = useRef<HTMLDivElement>(null)
+  const controlsId = `browser-controls-${tabId}`
   const [notice, setNotice] = useState<string | null>(null)
   const [hiddenNotice, setHiddenNotice] = useState<string | null>(null)
   const initialized = useRef<Promise<BrowserDebugState> | null>(null)
   const [ready, setReady] = useState(false)
   const lastBounds = useRef<string>('null')
+  const fitViewport = useRef<(() => Promise<void>) | null>(null)
   const surfaceVisible = active && !obscured
+  // The recording bar and review panel sit above the page, so the page view is placed again when they change.
+  const recordingLayout = `${state.recording?.active?.status ?? ''}|${state.recording?.review?.id ?? ''}|${state.recording?.busy ?? ''}`
   const wasVisible = useRef(false)
   const latest = useRef({ state, picking, sessionTitle })
   latest.current = { state, picking, sessionTitle }
@@ -97,25 +117,58 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
   }, [promptTargetId])
   const viewport = useRef<HTMLDivElement>(null)
   const urlInput = useRef<HTMLInputElement>(null)
-  const lastUrl = useRef('')
-  const lastPageId = useRef(0)
-  const accept = (next: BrowserDebugState): void => {
+  const goButton = useRef<HTMLButtonElement>(null)
+  const addressRevision = useRef(0)
+  const pendingAddressRevision = useRef<number | null>(null)
+  const lastAddress = useRef({ pageId: 0, url: '' })
+  const discardAddressDraft = (): void => {
+    addressRevision.current++
+    pendingAddressRevision.current = null
+    setAddressDraft(null)
+  }
+  // Only desktop:browser-state reports this session's recording; other replies keep the last one it reported.
+  const recordingState = useRef<BrowserDebugState['recording']>(undefined)
+  const accept = (next: BrowserDebugState, withRecording = false): void => {
+    if (withRecording) recordingState.current = next.recording
+    else { const { recording: _recording, ...rest } = next; next = recordingState.current ? { ...rest, recording: recordingState.current } : rest }
     if (independent) next = { ...next, console: next.console.filter(entry => entry.pageId === next.activePageId), network: next.network.filter(entry => entry.pageId === next.activePageId) }
     setState(next)
-    const switchedPage = lastPageId.current !== next.activePageId
-    lastPageId.current = next.activePageId
-    if (switchedPage || lastUrl.current !== next.url) {
-      const previous = lastUrl.current
-      lastUrl.current = next.url
-      setUrl(value => switchedPage || document.activeElement !== urlInput.current || value === previous ? next.url : value)
+    const previous = lastAddress.current
+    lastAddress.current = { pageId: next.activePageId, url: next.url }
+    const focused = document.activeElement
+    const editing = document.hasFocus() && (focused === urlInput.current || focused === goButton.current)
+    // A new page or a later navigation replaces an abandoned draft. Focus changes alone keep it available.
+    if (previous.pageId !== next.activePageId || (previous.url !== next.url && !editing && pendingAddressRevision.current === null)) {
+      discardAddressDraft()
     }
   }
+  const refreshRecording = (): void => { void window.copilotDesktop.browserState(tabId).then(next => accept(next, true), error => setError(errorMessage(error))) }
   const run = (promise: Promise<BrowserDebugState>, focusAddress = false): void => {
     setError(null)
     void promise.then(next => {
       accept(next)
       if (focusAddress) urlInput.current?.focus()
     }).catch(error => setError(errorMessage(error)))
+  }
+  const submitAddress = (): void => {
+    closeControls()
+    const revision = ++addressRevision.current
+    pendingAddressRevision.current = revision
+    const address = urlInput.current?.value.trim() ?? ''
+    setError(null)
+    void window.copilotDesktop.browserNavigate(tabId, address).then(next => {
+      accept(next)
+      // A completed submission shows the committed address, unless the person edited or submitted it again.
+      if (addressRevision.current === revision) setAddressDraft(null)
+    }).catch(error => {
+      if (pendingAddressRevision.current === revision) setError(errorMessage(error))
+    }).finally(() => {
+      if (pendingAddressRevision.current === revision) pendingAddressRevision.current = null
+    })
+  }
+  const navigateCurrentPage = (action: 'back' | 'forward' | 'reload' | 'hard-reload'): void => {
+    discardAddressDraft()
+    run(window.copilotDesktop.browserAction(tabId, action))
   }
   useEffect(() => {
     // Unload frees the main-process BrowserDebug while retaining this panel's fields.
@@ -126,7 +179,7 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
     const poll = async (): Promise<void> => {
-      try { const next = await window.copilotDesktop.browserState(tabId); if (!disposed) accept(next) }
+      try { const next = await window.copilotDesktop.browserState(tabId); if (!disposed) accept(next, true) }
       catch (error) { if (!disposed) setError(errorMessage(error)) }
       if (!disposed) timer = setTimeout(() => { void poll() }, 1000)
     }
@@ -140,10 +193,11 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
       .catch(error => { if (!disposed) setError(errorMessage(error)) })
     return () => { disposed = true; clearTimeout(timer) }
   }, [tabId, active, unloaded])
+  useEffect(() => { if (!active) setControlsOpen(false) }, [active])
   useLayoutEffect(() => {
     if (wasVisible.current && !surfaceVisible) {
       const current = latest.current
-      const stopped = [current.state.testing?.running ? 'Testing stopped' : '', current.picking ? 'Element picking stopped' : ''].filter(Boolean)
+      const stopped = [current.state.testing?.running && current.state.testing.visibilityRequired !== false ? 'Testing stopped' : '', current.picking ? 'Element picking stopped' : ''].filter(Boolean)
       if (stopped.length) setHiddenNotice(`${current.sessionTitle}: ${stopped.join('; ')} because the browser was hidden.`)
     }
     wasVisible.current = surfaceVisible
@@ -152,23 +206,26 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
     const element = viewport.current
     if (!element) return
     let disposed = false
-    const resize = (): void => {
-      if (disposed) return
+    const updateBounds = async (force = false): Promise<void> => {
       const b = element.getBoundingClientRect()
       const bounds = ready && surfaceVisible && b.width > 0 && b.height > 0 ? { x: b.x, y: b.y, width: b.width, height: b.height } : null
       const signature = JSON.stringify(bounds)
-      if (signature === lastBounds.current) return
+      if (disposed || (!force && signature === lastBounds.current)) return
       lastBounds.current = signature
-      void window.copilotDesktop.browserBounds(tabId, bounds).catch(error => {
+      try { await window.copilotDesktop.browserBounds(tabId, bounds) }
+      catch (error) {
         if (!disposed && surfaceVisible) { lastBounds.current = ''; setError(errorMessage(error)) }
-      })
+        if (force) throw error
+      }
     }
+    fitViewport.current = () => updateBounds(true)
+    const resize = (): void => { void updateBounds() }
     const observer = new ResizeObserver(resize)
     observer.observe(element)
     window.addEventListener('resize', resize)
     resize()
-    return () => { disposed = true; observer.disconnect(); window.removeEventListener('resize', resize) }
-  }, [tabId, surfaceVisible, ready, error, state.error, state.certificateWarning?.id])
+    return () => { disposed = true; fitViewport.current = null; observer.disconnect(); window.removeEventListener('resize', resize) }
+  }, [tabId, surfaceVisible, ready, error, state.error, state.certificateWarning?.id, recordingLayout])
   useLayoutEffect(() => () => {
     if (lastBounds.current !== 'null') {
       lastBounds.current = 'null'
@@ -214,9 +271,25 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
       if (text) toPrompt({ text }, 'Element added to the prompt box. Review it and press Enter to send.')
     }).catch(error => setError(errorMessage(error))).finally(() => setPicking(false))
   }
+  const closeControls = (): void => {
+    if (controls.current?.contains(document.activeElement)) controlsButton.current?.focus()
+    setControlsOpen(false)
+  }
+  const showView = (view: BrowserViewMode): void => {
+    closeControls()
+    run(window.copilotDesktop.browserAction(tabId, `view:${view}`))
+  }
   const addScreenshot = (): void => {
     setError(null); setNotice(null); setCapturing(true)
-    void window.copilotDesktop.browserScreenshot(tabId).then(result => {
+    const capture = async (): Promise<{ redacted: boolean }> => {
+      if (controlsOpen) {
+        // The disclosure temporarily takes up page space. Capture the restored viewport.
+        flushSync(closeControls)
+        await fitViewport.current?.()
+      }
+      return window.copilotDesktop.browserScreenshot(tabId)
+    }
+    void capture().then(result => {
       toPrompt({ image: true }, `Screenshot placed on the clipboard and attached with Alt+V${result.redacted ? ' (form fields, credential-marked elements, frames and canvases are masked)' : ''}. Review the prompt, then press Enter.`)
     }).catch(error => setError(errorMessage(error))).finally(() => setCapturing(false))
   }
@@ -255,27 +328,54 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
     answer={kind => run(window.copilotDesktop.browserAction(tabId, `certificate-${kind}:${certificate.id}`))} />
   const pageError = certificate?.pageId === (state.errorPageId ?? state.activePageId) ? null : state.error && shownError(state)
   const testingMessage = state.testing?.running ? `Step ${state.testing.step}/${state.testing.total}: ${state.testing.label}` : ''
+  const showingPage = state.view === 'page'
   return <aside className="browser-panel" aria-label="Debug browser" style={{ display: active ? undefined : 'none' }}
-    onKeyDown={event => { if (isShortcutModifier(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f') { event.preventDefault(); openFind() } }}>
+    onKeyDown={event => {
+      if (isShortcutModifier(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f') { event.preventDefault(); openFind() }
+      if ((controlsOpen || picking) && event.key === 'Escape' && (controls.current?.contains(event.target as Node) || event.target === controlsButton.current)) {
+        event.preventDefault()
+        if (picking) void window.copilotDesktop.browserPickCancel(tabId).catch(error => setError(errorMessage(error)))
+        closeControls()
+      }
+    }}>
     {hiddenNotice && <p className="browser-notice" role="status">{hiddenNotice} <button type="button" aria-label="Dismiss browser interruption notice" onClick={() => setHiddenNotice(null)}>Dismiss</button></p>}
-    <form className="browser-toolbar" onSubmit={event => { event.preventDefault(); run(window.copilotDesktop.browserNavigate(tabId, url.trim())) }}>
-      <button type="button" title="Back" aria-label="Browser back" disabled={!state.canGoBack} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'back'))}>←</button>
-      <button type="button" title="Forward" aria-label="Browser forward" disabled={!state.canGoForward} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'forward'))}>→</button>
-      <button type="button" title="Reload (Shift+click or Ctrl+Shift+R: hard reload that bypasses the cache)" aria-label="Reload browser" aria-keyshortcuts="Control+Shift+R" disabled={!state.url}
-        onClick={event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload'))}>↻</button>
-      {state.certificateBypass && <span className="browser-not-secure" title="You proceeded past a certificate warning for this site. The warning comes back when the app restarts.">⚠ Not secure</span>}
-      <input ref={urlInput} aria-label="Web app URL" list={`browser-history-${tabId}`} type="text" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} required maxLength={8192} placeholder="localhost:3000 or example.com" value={url} onChange={event => setUrl(event.target.value)} />
-      <button type="submit">Go</button>
-      <datalist id={`browser-history-${tabId}`}>{state.history.slice(0, 50).map(address => <option key={address} value={address} />)}</datalist>
-      <button type="button" className="browser-pick" title="Select an element on the page and add it to the prompt (Esc cancels). Shift+click to select several elements and add a comment." aria-label="Select element to add to the prompt"
-        aria-pressed={picking} disabled={!state.url || (state.view !== 'page' && !picking)} onClick={event => pickElement(event.shiftKey)}><PickElementIcon /></button>
-      <button type="button" className="browser-pick" title="Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)" aria-label="Attach screenshot to the prompt"
-        disabled={!state.url || state.view !== 'page' || capturing} onClick={addScreenshot}><ScreenshotIcon /></button>
-      <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
-        disabled={!state.url} onClick={addConsole}><ConsoleErrorsIcon /></button>
-      <button type="button" className="browser-zoom" aria-label={`Browser zoom ${Math.round(state.zoomFactor * 100)}%, select to reset`} title="Page zoom: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 or this button resets"
-        onClick={() => run(window.copilotDesktop.browserAction(tabId, 'zoom-reset'))}>{Math.round(state.zoomFactor * 100)}%</button>
-    </form>
+    <BrowserToolbar onSubmit={event => { event.preventDefault(); submitAddress() }}
+      address={{ ref: urlInput, list: `browser-history-${tabId}`, value: addressDraft ?? state.url, onChange: event => {
+        addressRevision.current++
+        setAddressDraft(event.target.value)
+      } }} history={state.history}
+      canGoBack={state.canGoBack} canGoForward={state.canGoForward} canReload={Boolean(state.url)} loading={state.loading}
+      certificateBypass={state.certificateBypass} toolsOpen={!showingPage} returnToPageTitle={`Return to Page from ${BROWSER_VIEWS[state.view]}`}
+      placement={dock ? 'panel' : undefined} controlsId={controlsId} controlsOpen={controlsOpen} buttons={{
+        back: { onClick: () => navigateCurrentPage('back') },
+        forward: { onClick: () => navigateCurrentPage('forward') },
+        reload: { onClick: event => navigateCurrentPage(event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload') },
+        go: { ref: goButton },
+        devtools: { onClick: () => showView(showingPage ? 'devtools' : 'page') },
+        ...(dock && { move: { onClick: dock.openInWindow } }),
+        more: { ref: controlsButton, onClick: () => setControlsOpen(open => !open) },
+      }} />
+    <div id={controlsId} ref={controls} className="browser-controls" hidden={!controlsOpen}>
+      <div className="browser-tabs" role="group" aria-label="Browser views">
+        {BROWSER_VIEW_NAMES.map(name => <button type="button" key={name} aria-pressed={state.view === name} onClick={() => showView(name)}>
+          {BROWSER_VIEWS[name]}{name === 'activity' && ` (${state.console.length + state.network.length})`}
+        </button>)}
+      </div>
+      <div className="browser-context-actions" role="group" aria-label="Browser prompt context and zoom">
+        <button type="button" className="browser-pick" title="Select an element on the page and add it to the prompt (Esc cancels). Shift+click to select several elements and add a comment." aria-label="Select element to add to the prompt"
+          aria-pressed={picking} disabled={!state.url || (!showingPage && !picking) || Boolean(state.recording?.active)} onClick={event => { closeControls(); pickElement(event.shiftKey) }}><PickElementIcon /> Select element</button>
+        <RecordButton tabId={tabId} recording={state.recording} options={recordingOptions} setOptions={setRecordingOptions}
+          disabled={!state.url || !showingPage || picking || Boolean(state.testing?.running)} onError={setError}
+          onStarted={() => { closeControls(); setNotice(null); refreshRecording() }} />
+        <button type="button" className="browser-pick" title="Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)" aria-label="Attach screenshot to the prompt"
+          disabled={!state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
+        <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
+          disabled={!state.url} onClick={() => { closeControls(); addConsole() }}><ConsoleErrorsIcon /> Add console errors</button>
+        <button type="button" className="browser-zoom" aria-label={`Browser zoom ${Math.round(state.zoomFactor * 100)}%, select to reset`} title="Page zoom: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 or this button resets"
+          onClick={() => run(window.copilotDesktop.browserAction(tabId, 'zoom-reset'))}>Zoom {Math.round(state.zoomFactor * 100)}%</button>
+      </div>
+      {dock?.settings}
+    </div>
     {!independent && <div className="browser-pages" role="tablist" aria-label="Browser pages">
       {state.pages.map(page => <div className="browser-page" key={page.id}>
         <button type="button" role="tab" aria-selected={state.activePageId === page.id} title={[page.url, page.window && 'Open in its own window', page.error].filter(Boolean).join('\n')}
@@ -287,12 +387,6 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
         onClick={() => run(window.copilotDesktop.browserAction(tabId, 'new-page'), true)}>+</button>
     </div>}
     {independent && state.view !== 'page' && <p className="browser-capture-scope">Showing this page. Capture, preserve and clear controls affect all project browser pages.</p>}
-    <div className="browser-tabs" role="tablist" aria-label="Browser views">
-      {(['page', 'console', 'network', 'devtools', 'activity'] as const).map(name => <button type="button" key={name} className={name === 'devtools' ? 'browser-tools-toggle' : undefined} role="tab" aria-selected={state.view === name}
-        onClick={() => run(window.copilotDesktop.browserAction(tabId, `view:${name}`))}>
-        {name === 'page' ? 'Page' : name === 'console' ? 'Console' : name === 'network' ? 'Network' : name === 'devtools' ? 'DevTools / Overrides' : `Activity (${state.console.length + state.network.length})`}
-      </button>)}
-    </div>
     {state.dialog && <div className="browser-dialog" role="alertdialog" aria-label="Page dialog">
       <p><strong>{state.dialog.type === 'beforeunload' ? 'Leave this page?' : state.dialog.pageId === state.activePageId ? 'This page says'
         : `“${state.pages.find(page => page.id === state.dialog?.pageId)?.title ?? 'Another page'}” says`}</strong> {state.dialog.message || (state.dialog.type === 'beforeunload' ? 'Changes you made may not be saved.' : '')}</p>
@@ -325,6 +419,8 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
         <button type="button" onClick={() => { void window.copilotDesktop.browserPickCancel(tabId).catch(() => {}); setSelection([]); setNote('') }}>Clear</button>
       </div>
     </div>}
+    <BrowserRecordingPanel tabId={tabId} recording={state.recording} onError={setError} onNotice={setNotice} onChanged={refreshRecording}
+      promptTarget={() => promptDestination.current ?? null} />
     {!error && !state.error && (picking && !selecting ? <p className="browser-notice" role="status">Click an element in the page. Press Esc to cancel.</p>
       : notice && <p className="browser-notice" role="status">{notice}</p>)}
     <div className={`browser-viewport${state.view === 'page' && activePage?.window ? ' browser-viewport-detached' : ''}`} ref={viewport}>
@@ -339,7 +435,7 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
       <span role="status" title={testingMessage}>{testingMessage || (state.loading ? 'Loading…' : independent ? 'Browser control follows tab ownership.' : 'This session’s browser activity is available to Copilot CLI.')}</span>
       {state.testing?.running && <button type="button" onClick={() => run(window.copilotDesktop.browserAction(tabId, 'testing:off'))}>Stop test</button>}
     </div>
-      {state.testing?.report && <details className="browser-test-report"><summary>Last test: {state.testing.report.status}</summary>
+      {state.testing?.report && <details className="browser-test-report"><summary>{state.testing.report.pageId !== state.activePageId ? `Last test on page ${state.testing.report.pageId}` : 'Last test'}: {state.testing.report.status}</summary>
         <p>{state.testing.report.description}</p><p>Expected: {state.testing.report.expected}</p>
         <ol>{state.testing.report.steps.map((step, index) => <li key={index}>{step.outcome?.replaceAll('-', ' ') ?? step.status}: {step.label}{step.reason ? ` — ${step.reason}` : ''}</li>)}</ol>
       </details>}

@@ -1,9 +1,10 @@
 // End-to-end verification of multi-CLI PR workflow skill provisioning, environment wiring, one-shot reviewer execution,
 // remote Gitea forge evidence verification (incomplete -> retry findings -> pre-push barrier -> round 2 worktree reuse -> approved),
 // and clean worktree teardown inside the real Electron app.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
@@ -97,7 +98,10 @@ if (!process.versions.electron) {
         '  const runOneShot = async () => {',
         '    const prompt = args[args.indexOf("--print") + 1]',
         '    const briefPath = /"([^"]+reviewer-brief[.]md)"/.exec(prompt)?.[1]',
-        '    const tag = readFileSync(briefPath, "utf8").match(/\\[Antigravity CLI[^\\]]*\\]/)[0]',
+        '    const briefText = readFileSync(briefPath, "utf8")',
+        '    if (dumpDir) writeFileSync(join(dumpDir, `brief-${dumpPid}.md`), briefText)',
+        '    const tag = briefText.match(/\\[Antigravity CLI[^\\]]*\\]/)[0]',
+        '    const followUp = behavior.followUp ? `\\nFollow-up: ${behavior.followUp}` : ""',
         '    if (behavior.holdMs) await new Promise((r) => setTimeout(r, behavior.holdMs))',
         '    if (behavior.mode === "silent") {',
         '      return',
@@ -106,7 +110,7 @@ if (!process.versions.electron) {
         '      const res = await fetch(`${behavior.giteaOrigin}/api/v1/repos/daq/daq-service/issues/12/comments`, {',
         '        method: "POST",',
         '        headers: { "content-type": "application/json", authorization: "token e2e-tok", connection: "close" },',
-        '        body: JSON.stringify({ body: `Blocking: bump version to 3 before merging.\\n${tag}` }),',
+        '        body: JSON.stringify({ body: `Blocking: bump version to 3 before merging.\\n${tag}${followUp}` }),',
         '      })',
         '      const posted = await res.json()',
         '      if (process.env.COPILOT_DESKTOP_PR_TOOLS && process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {',
@@ -117,7 +121,7 @@ if (!process.versions.electron) {
         '    if (behavior.mode === "approve" && behavior.giteaOrigin && process.env.COPILOT_DESKTOP_PR_TOOLS && process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {',
         '      const cfg = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, "utf8"))',
         '      const notePath = join(dumpDir, `approve-note-${dumpPid}.md`)',
-        '      writeFileSync(notePath, `${tag}\\nVerified round 2 fix and checks pass.\\n`)',
+        '      writeFileSync(notePath, `${tag}\\nVerified round 2 fix and checks pass.${followUp}\\n`)',
         '      const out = execFileSync(process.execPath, [',
         '        join(process.env.COPILOT_DESKTOP_PR_TOOLS, "pr-approve.mjs"),',
         '        `${behavior.giteaOrigin}/daq/daq-service/pulls/12`,',
@@ -266,6 +270,7 @@ class AgyStub {
     // Start real local mock Gitea HTTP API server for PR #12!
     let giteaHead = ''
     let giteaBase = ''
+    let moveBaseOnReviewComments = ''
     let nextIssueCommentId = 900
     const giteaReviews = []
     const giteaIssueComments = []
@@ -334,6 +339,10 @@ class AgyStub {
       }
       const reviewComments = /^\/api\/v1\/repos\/daq\/daq-service\/pulls\/12\/reviews\/(\d+)\/comments$/.exec(url.pathname)
       if (reviewComments) {
+        if (moveBaseOnReviewComments) {
+          giteaBase = moveBaseOnReviewComments
+          moveBaseOnReviewComments = ''
+        }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify([]))
         return
@@ -372,10 +381,12 @@ class AgyStub {
 
     // Create bare remote origin + working repository with main (base) and feat/gitea-pr-12 (head1).
     const originBare = join(directory, 'origin.git')
-    const repo = join(directory, 'project')
+    const workspace = join(directory, 'project')
+    const repo = join(workspace, 'service')
+    const linked = join(workspace, 'feature')
     await mkdir(originBare, { recursive: true })
     await mkdir(repo, { recursive: true })
-    execFileSync('git', ['init', '--bare', '-q'], { cwd: originBare, env: process.env })
+    execFileSync('git', ['init', '--bare', '-q'], { cwd: originBare, env: process.env, stdio: 'pipe' })
     const git = (...args) =>
       execFileSync('git', args, { cwd: repo, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
     git('init', '-q')
@@ -405,24 +416,27 @@ class AgyStub {
     assert.notEqual(baseSha, mergeBaseSha, 'target branch tip advanced past merge-base')
     git('push', '-q', originBare, 'main:refs/heads/main')
     git('update-ref', 'refs/remotes/origin/main', baseSha)
-    git('checkout', '-q', 'feat/gitea-pr-12')
+    git('worktree', 'add', '-q', '--detach', linked, head1Sha)
 
     giteaBase = baseSha
     giteaHead = head1Sha
 
-    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo)
-    project.defaultResumeMode = 'new'
+    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    const project = createWorkspaceProfile(workspace, 'default', 'new')
+    // A second workspace with its own override, which nothing below may change.
+    const otherWorkspace = createWorkspaceProfile(join(directory, 'other-workspace'))
+    Object.assign(otherWorkspace, { reviewerOverride: true, reviewerEntries: [{ id: 'other-only', cli: 'antigravity', model: 'other-model' }] })
     project.reviewerEntries = [
       { id: 'pr-first', cli: 'antigravity', model: 'review-model-one' },
       { id: 'pr-second', cli: 'antigravity', model: 'review-model-two' },
     ]
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG,
-      profiles: [project],
+      profiles: [project, otherWorkspace],
       activeProfileId: project.id,
       reviewerAllowAll: true,
       reviewerStartPrompt: true,
+      prReviewMaxRounds: 3,
       closeBehavior: 'quit',
       trayEnabled: false,
       notifications: false,
@@ -460,7 +474,7 @@ class AgyStub {
       ['codex', join(process.env.CODEX_HOME, 'skills')],
       ['antigravity', join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'skills')],
     ]) {
-      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'deliver-pr']) {
+      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue']) {
         const skillMd = await readFile(join(skillsRoot, skillName, 'SKILL.md'), 'utf8')
         assert.match(skillMd, new RegExp(`^name: ${skillName}$`, 'm'), `${cliName} has ${skillName}`)
         assert.doesNotMatch(skillMd, /Legacy /, `${cliName} ${skillName} upgraded from legacy`)
@@ -533,29 +547,27 @@ class AgyStub {
 
     // 3a. Mode "silent": one-shot reviewer exits 0 WITHOUT posting to Gitea -> must settle as 'incomplete' and refuse finish('approved')!
     await writeFile(behaviorFile, JSON.stringify({ mode: 'silent', giteaOrigin }))
-    const startRes = await mcpPost(
-      mcpUrl,
-      {
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'pr_reviewers_start',
-          arguments: {
-            folder: repo,
-            pr: 12,
-            pr_url: prUrl,
-            head: head1Sha,
-            base: 'origin/main',
-          },
-        },
-      },
-      mcpSessionId,
-    )
-    assert.equal(startRes.json.result.isError, undefined, startRes.json.result.content?.[0]?.text)
-    const startPayload = JSON.parse(startRes.json.result.content[0].text)
+    const callReviewerTool = async (name, args) => {
+      const result = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } }, mcpSessionId)
+      return result.json.result
+    }
+    // Neither checkout is an open workspace. The parent has no origin, and only the linked checkout has HEAD at the PR.
+    const invalid = join(repo, 'not-a-repo')
+    await mkdir(join(invalid, '.git'), { recursive: true })
+    const climbed = await callReviewerTool('pr_reviewers_start', { folder: invalid, pr: 12, pr_url: prUrl })
+    assert.equal(climbed.isError, true)
+    assert.match(climbed.content[0].text, /exact Git checkout root/)
+    await rm(invalid, { recursive: true })
+    const wrongRepo = await callReviewerTool('pr_reviewers_start', { folder: repo, pr: 12, pr_url: prUrl.replace('daq-service', 'other') })
+    assert.equal(wrongRepo.isError, true)
+    assert.match(wrongRepo.content[0].text, /matching .*origin/)
+    const startRes = await callReviewerTool('pr_reviewers_start', { folder: linked, pr: 12, pr_url: prUrl, head: 'HEAD', base: 'origin/main' })
+    assert.equal(startRes.isError, undefined, startRes.content[0].text)
+    const startPayload = JSON.parse(startRes.content[0].text)
     const groupId = startPayload.group.id
     assert.equal(startPayload.group.prNumber, 12)
+    assert.equal(startPayload.roundLimit.maxRounds, 3)
+    assert.equal(startPayload.roundLimit.atLimit, false)
     assert.equal(startPayload.group.base, baseSha, 'divergent origin/main resolves to target branch tip SHA, not merge-base')
     assert.equal(startPayload.requireExactReviewerTags, true)
     assert.equal(startPayload.expectedReviewerTags.length, 2)
@@ -596,9 +608,14 @@ class AgyStub {
       if (!settings) await delay(100)
     }
     assert.ok(settings)
+    const offStatus = JSON.parse((await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'pr_reviewers_wait', arguments: { wait_seconds: 1 } } }, mcpSessionId)).json.result.content[0].text)
+    assert.equal(offStatus.minorDeferral, null, 'status says deferral is off')
+    const offBriefs = (await readdir(dumpDir)).filter((name) => name.startsWith('brief-'))
+    assert.ok(offBriefs.length > 0)
+    for (const name of offBriefs) assert.doesNotMatch(await readFile(join(dumpDir, name), 'utf8'), /Deferring minor findings/, 'no deferral section while it is off')
     await settings.webContents.executeJavaScript(`(async () => {
       const api = window.copilotDesktopSettings
-      const saved = await api.updatePreferences({ reviewerAllowAll: false })
+      const saved = await api.updatePreferences({ reviewerAllowAll: false, minorFindingDeferral: true, minorFindingDeferralRounds: 1 })
       const profile = saved.profiles.find((candidate) => candidate.id === ${JSON.stringify(project.id)})
       await api.updateWorkspaceProfile(profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode,
         profile.launch, profile.otherCli, [{ id: 'changed', cli: 'antigravity', model: 'changed-model' }])
@@ -606,7 +623,8 @@ class AgyStub {
     settings.close()
 
     // 3b. Mode "findings" + holdMs 1500: Retry seat from UI; while running, verify pr_reviewers_round refuses premature advance; then verify 'findings' settles!
-    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, holdMs: 1200 }))
+    const FOLLOW_UP = 'rename `version` to `serviceVersion` — cosmetic, no behaviour change (deferred at round 1)'
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, holdMs: 1200, followUp: FOLLOW_UP }))
     await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`)
 
     let retryRunningTab = null
@@ -628,7 +646,7 @@ class AgyStub {
     assert.ok(reviewerDump1.seatReceipt && reviewerDump1.seatReceipt.endsWith('seat-receipt.json'))
     assert.equal(reviewerDump1.allowHttpOrigin, giteaOrigin.toLowerCase())
     const worktreePath1 = reviewerDump1.cwd
-    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8' }).trim(), head1Sha)
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head1Sha)
 
     // Wait for Round 1 findings to settle on Gitea!
     let findingsPayload = null
@@ -647,6 +665,9 @@ class AgyStub {
     }
     assert.ok(findingsPayload, 'Gitea findings + seat receipt settled seat as findings')
     assert.equal(findingsPayload.allApprovedCurrentHead, false)
+    assert.deepEqual(findingsPayload.minorDeferral, { afterRounds: 1, active: true }, 'status says deferral applies')
+    assert.match(await readFile(join(dumpDir, `brief-${retryRunningTab.processId}.md`), 'utf8'), /## Deferring minor findings \(active from round 1; this is round 1\)/)
+    assert.match(giteaIssueComments.at(-1).body, /^Blocking: [\s\S]*\nFollow-up: rename/, 'the mixed verdict holds a blocker and a deferred point')
     assert.equal(findingsPayload.group.seats[1].verdict, 'incomplete', 'a sibling has its own verdict')
     assert.equal(giteaIssueComments.length, 1)
 
@@ -656,10 +677,11 @@ class AgyStub {
       { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'pr_reviewers_finish', arguments: { outcome: 'approved' } } },
       mcpSessionId,
     )
-    assert.equal(prematureFinish2.json.result.isError, true, 'finish("approved") refused when seat has open findings')
+    assert.equal(prematureFinish2.json.result.isError, true, 'finish("approved") refused when seat has open findings, a deferred point beside them or not')
 
     // 3c. Author fixes finding, pushes head2Sha, and calls pr_reviewers_round -> verifies worktree reuse + pr-approve.mjs approval!
-    await writeFile(behaviorFile, JSON.stringify({ mode: 'approve', giteaOrigin }))
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'approve', giteaOrigin, followUp: FOLLOW_UP }))
+    git('checkout', '-q', 'feat/gitea-pr-12')
     await writeFile(join(repo, 'service.ts'), 'export const version = 3\n')
     git('add', '.')
     git('commit', '-q', '-m', 'fix reviewer finding round 2')
@@ -703,11 +725,13 @@ class AgyStub {
       await delay(100)
     }
     assert.ok(approvedPayload, 'Round 2 Gitea approval via pr-approve.mjs settled allApprovedCurrentHead === true')
+    // The approval carries the deferred point: it counted, and the follow-up is on the PR.
+    assert.ok([...giteaReviews, ...giteaIssueComments].some((item) => /^Approved at /.test(item.body ?? '') && item.body.includes(`Follow-up: ${FOLLOW_UP}`)), 'the approval keeps the follow-up visible')
     assert.deepEqual(approvedPayload.expectedReviewerTags, startPayload.expectedReviewerTags, 'tags survive retry and round advance')
     assert.ok(approvedPayload.group.seats.every((seat) => seat.verdict === 'approved' && seat.checkedOut === head2Sha))
 
     // Verify worktree was reused cleanly on Round 2 (same checkout path, updated to head2Sha)!
-    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
 
     // A changed reviewer configuration needs fresh consent before any launch on the new head.
     await mkdir(join(repo, '.claude'), { recursive: true })
@@ -718,10 +742,6 @@ class AgyStub {
     git('push', '-q', originBare, 'feat/gitea-pr-12:refs/heads/feat/gitea-pr-12')
     git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', head3Sha)
     giteaHead = head3Sha
-    const callReviewerTool = async (name, args) => {
-      const result = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } }, mcpSessionId)
-      return result.json.result
-    }
     const advance = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'Update reviewer config.' })
     assert.equal(advance.isError, undefined, advance.content[0].text)
     for (let i = 0; i < 150 && !grantRoundConsent; i++) await delay(100)
@@ -754,6 +774,7 @@ class AgyStub {
     const finishPayload = JSON.parse(finishRes.json.result.content[0].text)
     assert.equal(finishPayload.done, true)
     assert.equal(finishPayload.group.outcome, 'approved')
+    assert.equal(finishPayload.roundLimit.atLimit, true, 'approval is still available in the final allowed round')
 
     const finalState = await getState()
     assert.equal(
@@ -762,6 +783,7 @@ class AgyStub {
       'all hidden temporary reviewer tabs closed after pr_reviewers_finish',
     )
     await assert.rejects(stat(worktreePath1), { code: 'ENOENT' }, `detached reviewer worktree ${worktreePath1} removed cleanly`)
+    git('worktree', 'remove', linked)
     const worktreeList = git('worktree', 'list', '--porcelain')
     assert.equal(
       worktreeList.split(/\r?\n/).filter((line) => line.startsWith('worktree ')).length,
@@ -769,7 +791,118 @@ class AgyStub {
       'zero leftover git worktrees in project repository',
     )
 
-    for (const tab of finalState.tabs) {
+    // 3e. The workspace reviewer override decides which list a PR review starts, with no fallback either way.
+    await ui('window.copilotDesktop.openSettings()')
+    let overrideSettings
+    for (let attempt = 0; attempt < 120 && !overrideSettings; attempt++) {
+      overrideSettings = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html'))
+      if (!overrideSettings) await delay(100)
+    }
+    assert.ok(overrideSettings)
+    const saveWorkspaceReviewers = (entries, override) => overrideSettings.webContents.executeJavaScript(`(async () => {
+      const api = window.copilotDesktopSettings
+      const profile = (await api.get()).profiles.find((candidate) => candidate.id === ${JSON.stringify(project.id)})
+      await api.updateWorkspaceProfile(profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode,
+        profile.launch, profile.otherCli, ${JSON.stringify(entries) ?? 'undefined'}, ${JSON.stringify(override)})
+    })()`)
+    const globalOnly = [{ id: 'global-only', cli: 'antigravity', model: 'global-model' }]
+    await overrideSettings.webContents.executeJavaScript(`window.copilotDesktopSettings.updatePreferences({ reviewerEntries: ${JSON.stringify(globalOnly)} })`)
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'silent', giteaOrigin }))
+    const startOverrideCase = () => callReviewerTool('pr_reviewers_start', { folder: repo, pr: 12, pr_url: prUrl, head: head3Sha, base: baseSha })
+    const stopOverrideCase = async () => {
+      const stopped = await callReviewerTool('pr_reviewers_finish', { outcome: 'stopped' })
+      assert.equal(stopped.isError, undefined, stopped.content[0].text)
+      for (let i = 0; i < 150 && (await getState()).tabs.some((t) => t.tempReviewer); i++) await delay(100)
+      assert.equal((await getState()).tabs.some((t) => t.tempReviewer), false)
+    }
+    // Off: only the global list starts; the workspace's own list is kept for later.
+    await saveWorkspaceReviewers(undefined, false)
+    const offStart = await startOverrideCase()
+    assert.equal(offStart.isError, undefined, offStart.content[0].text)
+    const offPayload = JSON.parse(offStart.content[0].text)
+    assert.deepEqual(offPayload.group.seats.map((seat) => seat.id), ['global-only'], 'override off: only the global reviewers')
+    assert.equal(offPayload.expectedReviewerTags.length, 1)
+    await stopOverrideCase()
+    let config = await readDesktopConfig(join(userData, 'desktop.json'))
+    const kept = config.profiles.find((profile) => profile.id === project.id)
+    assert.equal(kept.reviewerOverride, false)
+    assert.deepEqual(kept.inactiveReviewerEntries?.map((entry) => entry.id), ['changed'], 'the workspace list is kept while off')
+    // On: only the workspace's own list starts again.
+    await saveWorkspaceReviewers(undefined, true)
+    const onStart = await startOverrideCase()
+    assert.equal(onStart.isError, undefined, onStart.content[0].text)
+    assert.deepEqual(JSON.parse(onStart.content[0].text).group.seats.map((seat) => seat.id), ['changed'], 'override on: only the workspace reviewers')
+    await stopOverrideCase()
+    // On and empty: refused, and no reviewers start, global or otherwise.
+    await saveWorkspaceReviewers([], true)
+    const emptyStart = await startOverrideCase()
+    assert.equal(emptyStart.isError, true)
+    assert.match(emptyStart.content[0].text, /overrides the global reviewer list with no reviewers/)
+    assert.equal((await getState()).tabs.some((t) => t.tempReviewer), false, 'nothing started for an empty override')
+    // Neither the global list nor the other workspace changed.
+    config = await readDesktopConfig(join(userData, 'desktop.json'))
+    assert.deepEqual(config.reviewerEntries, globalOnly)
+    const other = config.profiles.find((profile) => profile.id === otherWorkspace.id)
+    assert.equal(other.reviewerOverride, true)
+    assert.deepEqual(other.reviewerEntries, otherWorkspace.reviewerEntries, 'another workspace is unaffected')
+
+    // 3f. The cap is visible before a push. A handoff needs a matching PR note even if the base moved.
+    await saveWorkspaceReviewers(undefined, false)
+    await overrideSettings.webContents.executeJavaScript('window.copilotDesktopSettings.updatePreferences({ prReviewMaxRounds: 1, reviewerAllowAll: true })')
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin }))
+    const cappedStart = await startOverrideCase()
+    assert.equal(cappedStart.isError, undefined, cappedStart.content[0].text)
+    const capped = JSON.parse(cappedStart.content[0].text)
+    assert.equal(capped.roundLimit.atLimit, true)
+    let settled
+    for (let i = 0; i < 10; i++) {
+      const waited = await callReviewerTool('pr_reviewers_wait', { wait_seconds: 3 })
+      settled = JSON.parse(waited.content[0].text)
+      if (settled.allSeatsSettledForRound) break
+    }
+    assert.equal(settled?.allSeatsSettledForRound, true, JSON.stringify(settled?.group))
+    assert.equal(settled?.group.seats[0].verdict, 'findings')
+    const finding = giteaIssueComments.at(-1)
+    const rejectedRound = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'New round', force: true })
+    assert.equal(rejectedRound.isError, true)
+    assert.match(rejectedRound.content[0].text, /1-round PR review limit/)
+    const id = ++nextIssueCommentId
+    const finishAtLimit = () => callReviewerTool('pr_reviewers_finish', { outcome: 'round-limit', record_id: String(id) })
+    const missing = await finishAtLimit()
+    assert.equal(missing.isError, true)
+    assert.match(missing.content[0].text, /did not confirm that note/)
+
+    const note = {
+      id,
+      user: { id: 7, login: 'e2e-user' },
+      body: `${capped.roundLimit.recordHeading}\nLive head: ${head3Sha}\nLive base: ${baseSha}\nRemaining finding: ${finding.body}\n${finding.html_url}\n`,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }
+    giteaIssueComments.push(note)
+    giteaBase = head1Sha
+    assert.equal((await finishAtLimit()).isError, true, 'the note must match the observed live base')
+    note.body = note.body.replace(`Live base: ${baseSha}`, `Live base: ${giteaBase}`)
+    note.user = { id: 8, login: 'other-user' }
+    assert.equal((await finishAtLimit()).isError, true, 'the note must come from the authenticated actor')
+    note.user = { id: 7, login: 'e2e-user' }
+    moveBaseOnReviewComments = baseSha
+    const raced = await finishAtLimit()
+    assert.equal(raced.isError, true)
+    assert.match(raced.content[0].text, /live PR state or revision changed/)
+    assert.equal(giteaBase, baseSha)
+    note.body = note.body.replace(`Live base: ${head1Sha}`, `Live base: ${giteaBase}`)
+    const handedOff = await finishAtLimit()
+    assert.equal(handedOff.isError, undefined, handedOff.content[0].text)
+    const handoff = JSON.parse(handedOff.content[0].text)
+    assert.equal(handoff.outcome, 'round-limit')
+    assert.equal(handoff.roundLimit.recordId, String(id))
+    assert.equal(handoff.allApprovedCurrentHead, false)
+    assert.equal(JSON.parse((await finishAtLimit()).content[0].text).roundLimit.recordId, String(id), 'retry returns the same handoff')
+    assert.equal((await getState()).tabs.some((t) => t.tempReviewer), false)
+    overrideSettings.close()
+
+    for (const tab of (await getState()).tabs) {
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
     }
     await new Promise((r) => giteaServer.close(() => r()))

@@ -8,13 +8,13 @@ user-invocable: true
 
 You host a review meeting. The desktop starts one hidden reviewer session for each entry in **Desktop Settings → Reviewers** (a workspace can override the list), each joins the meeting by itself, and all of them are closed when the meeting closes. You do not start, join or message those sessions yourself: you post rounds and read their replies.
 
-Use this skill only when the person asked for the meeting. To have other agents join a meeting without hidden reviewers, start it without the reviewers option and tell the person its id.
+Use this skill when the person asks Desktop to start the hidden reviewers. For a meeting with manually joining attendees, use `host-meeting`.
 
 ## Your channel to the desktop
 
 Use whichever of these this session has:
 
-- **Meeting tools** of the `copilot-meeting` MCP server (Claude Code, Codex CLI, Antigravity CLI, or any session with them): `meeting_start`, `meeting_next`, `meeting_round`, `meeting_propose_close`, `meeting_end`, `meeting_status`, `meeting_show`.
+- **Meeting tools** of the `copilot-meeting` MCP server (Claude Code, Codex CLI, Antigravity CLI, or any session with them): `meeting_start`, `meeting_next`, `meeting_round`, `meeting_propose_close`, `meeting_end`, `meeting_status`, `meeting_retry_reviewer`, `meeting_show`.
 - **Meeting helper** (Copilot CLI, or any session with `COPILOT_DESKTOP_MEETING_HELPER` set):
   - Windows (PowerShell): `& $env:COPILOT_DESKTOP_MEETING_HELPER <command> ...`
   - macOS / Linux: `sh "$COPILOT_DESKTOP_MEETING_HELPER" <command> ...`
@@ -40,11 +40,11 @@ The first round opens only when each hidden reviewer has joined or failed to, so
 
 ## 2. Follow the seats
 
-`meeting_status` (helper: `status`) lists the hidden reviewers: `starting`, `in the meeting`, `failed`, `left`, `stopped`, each with its reason.
+`meeting_status` (helper `status`) lists each hidden reviewer's `seat_id`, state and any failure reason. Use the ID to distinguish reviewers with the same name.
 
-- A seat that failed or left is the person's to deal with: tell them plainly which reviewer and why, and that the bar above the terminal has **Peek**, **Retry** and **Dismiss** for it. A seat that failed before its session started (its CLI is not installed, for one) has no terminal to Peek at: give the reason, and point to Retry or Dismiss. Do not wait for it; go on with the reviewers who are in.
-- If no reviewer joined (the person declined, or every seat failed), no replies will come: the meeting waits for a reviewer. When a wait for replies reports that nobody has joined, or no replies arrive for several minutes, look at the status. Seats still `starting`, or a question the person has not answered, mean wait; when every seat is settled and none is in the meeting, say so. If the run is still open (seats `failed` or `left`), ask the person whether to Retry a seat in the bar or have agents join by id. If the status says the hidden reviewers are closed (the person declined or stopped them), there is no Retry: agents can join by id, or you end the meeting and start a new one with reviewers. With the helper, run `status` when the person asks where the meeting stands, as nothing arrives by itself in that case.
-- A reviewer started again joins from your next round, not the one under way.
+- If a reviewer `failed` or `left`, tell the person which reviewer and why. As host of an open review meeting, you can retry that seat with `meeting_retry_reviewer({ seat_id: "<id from status>" })` or the helper's `retry-reviewer -SeatId <id>`. Desktop uses the original approval and settings. Check status again for the outcome. A replacement joins the next eligible round and cannot vote in a vote already under way.
+- Continue with reviewers who are in. If nobody joined, check status. Wait while seats are `starting` or consent is pending. If a failure persists, avoid repeated retries and tell the person how to open the meeting's chip for **Peek**, **Retry** and **Dismiss**. A session that never started has no terminal to inspect.
+- If the person declined or stopped hidden reviewers, the run is closed and cannot be retried. Agents can still join an open meeting by ID. With the helper, run `status` when the person asks where the meeting stands.
 
 ## 3. Run the rounds
 
@@ -60,6 +60,7 @@ For each round's replies:
 ## 4. Close
 
 - When the open points are settled, list the agreed items: `meeting_propose_close({ items: "<the agreed items>" })` (helper: `propose-close -File <items.md>`). Every reviewer the proposal was put to answers AGREE or OBJECT; all AGREE closes the meeting.
+- When the desktop's minor-finding deferral is on (the round messages say so), reviewers may record minor points as `Follow-up:` lines rather than open items. Once only such follow-ups remain, you may propose to close: list them in the agreed items so they stay on the record. Anything else a reviewer raised is handled as usual, and an OBJECT still keeps the meeting open. At the round limit, that one close vote can still go out without pausing.
 - A reviewer who leaves during the vote counts as not having agreed, and the proposal comes back to you: propose again once you know who is still in.
 - To stop without agreement: `meeting_end()` (helper: `end`).
 - If the meeting pauses at its round limit or because you did not answer, the person decides whether it goes on.

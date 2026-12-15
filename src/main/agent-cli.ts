@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs'
-import { access, open, readdir, readFile, realpath } from 'node:fs/promises'
+import { constants, existsSync } from 'node:fs'
+import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, delimiter, join, win32 } from 'node:path'
+import { basename, delimiter, isAbsolute, join, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
@@ -219,14 +219,24 @@ export async function codexAcceptsMcpOverride(
  * name their own sessions, so a new one gets no id (it is read from the CLI's session store later) and a stored one is
  * resumed by id.
  */
-export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; stored: boolean }): string[] {
+export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; stored: boolean; forkFrom?: string; inlineCodex?: boolean }): string[] {
   if (session.id !== null && !UUID.test(session.id)) throw new Error('Invalid session id')
+  if (session.forkFrom !== undefined) {
+    // Only Claude Code forks at launch, into the new id it is given. A Codex side chat is forked before it starts.
+    if (cli !== 'claude' || session.id === null || session.stored || !UUID.test(session.forkFrom)) throw new Error('Invalid session fork')
+    return ['--resume', session.forkFrom, '--fork-session', '--session-id', session.id]
+  }
   if (cli === 'claude') {
     if (session.id === null) return []
     return session.stored ? ['--resume', session.id] : ['--session-id', session.id]
   }
+  if (cli === 'codex') {
+    // Older Codex versions only carry the root option through to the resumed TUI.
+    const args = session.inlineCodex ? ['--no-alt-screen'] : []
+    if (session.id !== null && session.stored) args.push('resume', session.id)
+    return args
+  }
   if (session.id === null || !session.stored) return []
-  if (cli === 'codex') return ['resume', session.id]
   return ['--conversation', session.id]
 }
 
@@ -280,13 +290,111 @@ export async function claudeSessionStored(sessionId: string, env: NodeJS.Process
   return false
 }
 
+const SESSION_HEAD_BYTES = 1024 * 1024
+
+/**
+ * The folder a stored Claude Code session ran in: the `cwd` of the first record of `<id>.jsonl` that has one (records
+ * such as `summary` have none). Undefined when the session is not stored; null when it is, but no folder could be read
+ * from its first megabyte. A store, project or file that exists but cannot be read also gives null when no readable
+ * project has the session: only a missing one counts as not stored. Everything read is data Claude Code wrote.
+ */
+export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+  if (!UUID.test(sessionId)) return undefined
+  const projects = join(claudeConfigRoot(env), 'projects')
+  let folders: string[]
+  try { folders = await readdir(projects) } catch (error) { return isMissingPathError(error) ? undefined : null }
+  let unreadable = false
+  for (const folder of folders) {
+    let head: string
+    try {
+      head = await readHeadOrThrow(join(projects, folder, `${sessionId}.jsonl`), SESSION_HEAD_BYTES)
+    } catch (error) {
+      // An unreadable project may hide the session, but a readable one later may still have it.
+      if (!isMissingPathError(error)) unreadable = true
+      continue
+    }
+    for (const line of head.split('\n')) {
+      let record: unknown
+      try { record = JSON.parse(line) } catch { continue }
+      const cwd = (record as { cwd?: unknown } | null)?.cwd
+      if (typeof cwd === 'string' && cwd.length > 0) return cwd
+    }
+    return null
+  }
+  return unreadable ? null : undefined
+}
+
+/** Whether a file system error says the path, or a folder on it, does not exist. */
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+/** The first `bytes` of a file as text; throws the file system error when it cannot be read. */
+async function readHeadOrThrow(path: string, bytes: number): Promise<string> {
+  const handle = await open(path, 'r')
+  try {
+    const buffer = Buffer.alloc(bytes)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    return buffer.subarray(0, bytesRead).toString('utf8')
+  } finally {
+    await handle.close().catch(() => {})
+  }
+}
+
+/** The first `bytes` of a file as text; undefined when it cannot be opened. */
+async function readHead(path: string, bytes: number): Promise<string | undefined> {
+  try {
+    return await readHeadOrThrow(path, bytes)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The folder a stored Codex session ran in, from the `session_meta` record that heads its rollout, which Codex files as
+ * `<root>/YYYY/MM/DD/rollout-<time>-<id>.jsonl`. Undefined when no rollout has the id; null when one does, but its
+ * folder could not be read.
+ */
+export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+  for await (const path of codexSessionRollouts(sessionId, env)) {
+    const meta = await rolloutMeta(path)
+    return meta ? meta.cwd : null
+  }
+  return undefined
+}
+
+/** Matching rollout paths in newest calendar-folder order. Callers must validate the stored identity. */
+export async function* codexSessionRollouts(sessionId: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): AsyncGenerator<string> {
+  if (!UUID.test(sessionId)) return
+  const id = sessionId.toLowerCase()
+  const root = codexSessionsRoot(env)
+  const children = async (folder: string): Promise<string[]> => {
+    signal?.throwIfAborted()
+    try { return (await readdir(folder)).sort().reverse() } catch { return [] }
+  }
+  for (const year of await children(root)) {
+    if (!/^\d{4}$/.test(year)) continue
+    for (const month of await children(join(root, year))) {
+      if (!/^\d{2}$/.test(month)) continue
+      for (const day of await children(join(root, year, month))) {
+        if (!/^\d{2}$/.test(day)) continue
+        const folder = join(root, year, month, day)
+        for (const name of await children(folder)) {
+          if (ROLLOUT.exec(name)?.[1]?.toLowerCase() === id) yield join(folder, name)
+        }
+      }
+    }
+  }
+}
+
 interface AntigravitySummaryRow {
   id: string
   workspacePaths: string[]
   isSubagent: boolean
 }
 
-function parseAntigravityWorkspaceUris(raw: unknown): string[] {
+export function parseAntigravityWorkspaceUris(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return []
   let parsed: unknown
   try { parsed = JSON.parse(raw) } catch { return [] }
@@ -365,6 +473,32 @@ export async function antigravitySessionStored(sessionId: string, env: NodeJS.Pr
   return summaries?.some((row) => row.id === id) ?? false
 }
 
+/** A summary or history entry by itself does not make a deleted conversation resumable. */
+export async function antigravityConversationInFolder(sessionId: string, cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (!UUID.test(sessionId)) return false
+  const root = antigravityDataRoot(env)
+  const id = sessionId.toLowerCase()
+  const files = await Promise.all(['.db', '.pb'].map(async ext => {
+    const file = join(root, 'conversations', id + ext)
+    const info = await stat(file).catch(() => null)
+    if (!info?.isFile() || info.size === 0) return false
+    return access(file, constants.R_OK).then(() => true, () => false)
+  }))
+  if (!files.some(Boolean)) return false
+  const row = readAntigravitySummaries(root)?.find(entry => entry.id === id)
+  if (row?.isSubagent) return false
+  const paths = row?.workspacePaths.length ? row.workspacePaths
+    : (await readAntigravityHistory(root)).filter(entry => entry.id === id).map(entry => entry.workspace)
+  const realCwd = await realpath(cwd).catch(() => null)
+  for (const path of paths) {
+    if (!isAbsolute(path)) continue
+    if (samePath(path, cwd)) return true
+    const resolved = await realpath(path).catch(() => null)
+    if (resolved && realCwd && samePath(resolved, realCwd)) return true
+  }
+  return false
+}
+
 /** What a PtySession needs from something that finds its session id after the process has started. */
 export interface SessionIdDiscovery {
   /** Resolves once everything that existed before the spawn has been recorded. */
@@ -382,6 +516,8 @@ export interface CodexDiscoveryOptions {
   cwd: string
   /** Called with a matching session's id; false when another tab already has it, and the search goes on. */
   claim(sessionId: string): boolean
+  /** True for a fork of this (lower-case) session that the desktop is making for a side chat right now: never taken. */
+  skipFork?(forkedFromId: string): boolean
   now?(): number
   sleep?(ms: number): Promise<void>
   pollMs?: number
@@ -410,23 +546,25 @@ async function rolloutFiles(root: string, time: number): Promise<string[]> {
   return files
 }
 
-/** The cwd in the `session_meta` record that heads a rollout file; undefined while the record is not written yet. */
-async function rolloutCwd(path: string): Promise<string | null | undefined> {
-  let handle
+/**
+ * The cwd in the `session_meta` record that heads a rollout file, and whether that record names a session it was forked
+ * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
+ * so a later record copied from another session cannot count.
+ */
+async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null } | null | undefined> {
+  const head = await readHead(path, HEAD_BYTES)
+  if (head === undefined) return undefined
+  const newline = head.indexOf('\n')
+  const first = newline === -1 ? head : head.slice(0, newline)
+  if (!first.includes('"session_meta"')) return newline === -1 ? undefined : null
+  const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(first)
+  if (!match) return newline === -1 ? undefined : null
   try {
-    handle = await open(path, 'r')
-    const buffer = Buffer.alloc(HEAD_BYTES)
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
-    const head = buffer.subarray(0, bytesRead).toString('utf8')
-    if (!head.includes('"session_meta"')) return head.includes('\n') ? null : undefined
-    const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(head)
-    if (!match) return head.includes('\n') ? null : undefined
     const cwd: unknown = JSON.parse(match[1]!)
-    return typeof cwd === 'string' ? cwd : null
+    const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
+    return typeof cwd === 'string' ? { cwd, forkedFrom } : null
   } catch {
-    return undefined
-  } finally {
-    await handle?.close().catch(() => {})
+    return null
   }
 }
 
@@ -442,6 +580,8 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
   private readonly before = new Set<string>()
   private readonly rejected = new Set<string>()
   private cancelled = false
+  private foundId: string | null = null
+  private inFlight: Promise<string | null> | null = null
   private readonly started: number
   private readonly snapshot: Promise<void>
 
@@ -456,6 +596,30 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 
   cancel(): void { this.cancelled = true }
 
+  private async scanOnce(): Promise<string | null> {
+    await this.snapshot
+    for (const file of await rolloutFiles(this.options.root, this.now())) {
+      if (this.before.has(file) || this.rejected.has(file)) continue
+      const meta = await rolloutMeta(file)
+      if (meta === undefined) continue
+      const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
+      // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
+      if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
+      if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+      this.foundId = id
+      return id
+    }
+    return null
+  }
+
+  check(): Promise<string | null> {
+    if (this.foundId !== null) return Promise.resolve(this.foundId)
+    if (this.inFlight) return this.inFlight
+    const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
+    this.inFlight = scan
+    return scan
+  }
+
   async find(): Promise<string | null> {
     await this.snapshot
     const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref() }))
@@ -463,14 +627,8 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       const slow = this.now() - this.started > (this.options.slowAfterMs ?? 120_000)
       await sleep(slow ? this.options.slowPollMs ?? 10_000 : this.options.pollMs ?? 2_000)
       if (this.cancelled) break
-      for (const file of await rolloutFiles(this.options.root, this.now())) {
-        if (this.before.has(file) || this.rejected.has(file)) continue
-        const cwd = await rolloutCwd(file)
-        if (cwd === undefined) continue
-        const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
-        if (cwd === null || !id || !samePath(cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
-        return this.cancelled ? null : id
-      }
+      const id = await this.check()
+      if (id) return this.cancelled ? null : id
     }
     return null
   }

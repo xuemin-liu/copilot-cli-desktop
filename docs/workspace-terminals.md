@@ -34,6 +34,17 @@ can exist at once, including split panes. Managed SSH uses MyTerminal's bounded 
 its tab/panel is hidden or another project is active. This includes SSH split panes. The five-attempt policy resets after a successful connection;
 Cancel or closing the tab stops a pending retry. Native shells reconnect explicitly. Terminal bells use MyTerminal's five-second notification cooldown while the app is unfocused, including hidden tabs and other projects. Split panes close with their parent and are not restored on restart.
 
+During a [Desktop update](../README.md#desktop-updates), Desktop asks before closing terminals.
+On Windows, **Stop terminals and update** closes local PowerShell terminals across workspaces,
+including hidden tabs and split panes. Desktop cannot verify that PowerShell is idle. Save input
+and finish jobs first. Commands may be interrupted and programs started from a shell may keep
+running. New input cancels the attempt. Close WSL and SSH terminals manually when safe.
+
+On Linux, Desktop uses a temporary Bash prompt hook for `/bin/bash` or `/usr/bin/bash` if the environment
+doesn't already set `PROMPT_COMMAND`. It leaves startup files untouched. If a startup file replaces the hook,
+Readline has bracketed paste disabled, or Desktop cannot check the shell and its jobs, the terminal stays open
+and blocks installation. Finish any work and close that terminal manually when you're ready.
+
 The terminal toolbar includes **Snippets**, **Split pane**, **Start/stop logging**, **Export terminal output**,
 and **Settings & backup**. Settings and snippets are project-scoped. Logging runs in the main process, including
 while the panel is hidden, and stops when the process exits. The default log folder is inside that project's
@@ -98,7 +109,24 @@ Example request files:
 
 Other actions: `list`, `read` (optional `cursor` and `generation`), `interrupt`, `close`, `start`, `restart`,
 `split` and `unsplit` (parent terminal ID). `list` includes split channel IDs with their `parentId`.
-Terminal IDs are explicit: selecting another visible tab never redirects input. A live session can use its own terminals in the background and shared workspace terminals while active. Read-only, side-chat, and remote CLI sessions cannot use terminal control. A shell helper can access terminals belonging to its owner. Workspace shell helpers run while their project is active. An input request already accepted before switching may continue
+Terminal IDs are explicit: selecting another visible tab never redirects input. An eligible live Copilot CLI session can
+use its own terminals in the background and shared workspace terminals while active. Eligible Codex sessions receive
+`COPILOT_DESKTOP_TERMINAL_HELPER` and `COPILOT_DESKTOP_TERMINAL_GUIDE` at launch. Desktop **Allow all** enables
+full terminal access at launch for eligible Codex, Claude Code and Antigravity sessions. Claude Code and Antigravity
+receive the helper only in that mode.
+
+For other eligible Codex sessions, open a **Local terminal** in the session, choose **Allow terminal** in the session
+header and confirm. Codex can list, read, write to and interrupt its own local terminals and their splits. This excludes
+shared workspace terminals, other sessions, WSL and SSH tabs. Input can run commands outside Codex's sandbox and
+approval prompts. Choose **Revoke terminal** to stop further access. Commands already sent can keep running.
+The grant ends with the CLI process. Changing conversations in that process or using Codex `/permissions` does
+not change the grant. The helper also needs permission to reach 127.0.0.1.
+
+Restart an eligible session launched without the helper, including after updating Desktop. For a read-only launch,
+start a new local session with a writable sandbox. Remote sessions, side chats and reviewers are ineligible.
+
+The browser and terminal routes check their permissions independently. A shell helper can access terminals belonging to its
+owner. Workspace shell helpers run while their project is active. An input request already accepted before switching may continue
 executing; switching does not kill background work.
 
 Read responses contain raw terminal output, `cursor`, `start`, process `generation`, and shell status. Retained

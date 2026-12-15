@@ -678,7 +678,7 @@
    }
 --- a/electron/tunnel-manager.js
 +++ b/electron/tunnel-manager.js
-@@ -22,9 +22,12 @@
+@@ -22,9 +22,12 @@ class TunnelManager {
        const connections = new Set()
        const server = net.createServer((socket) => {
          connections.add(socket)
@@ -691,7 +691,15 @@
            socket.pipe(stream).pipe(socket)
            stream.on('close', () => socket.end())
            socket.on('close', () => stream.end())
-@@ -49,9 +52,12 @@
+@@ -35,6 +38,7 @@ class TunnelManager {
+ 
+       server.listen(config.localPort, '127.0.0.1', () => {
+         this.tunnels.set(tunnelId, { server, type: 'local', config, connections, channelId })
++        this._emit('tunnel:changed', channelId)
+         resolve({ tunnelId, localPort: config.localPort })
+       })
+     })
+@@ -49,9 +53,12 @@ class TunnelManager {
  
          const connections = new Set()
          const onTcpConnection = (details, accept) => {
@@ -704,7 +712,15 @@
            socket.on('close', () => connections.delete(socket))
            socket.pipe(stream).pipe(socket)
            stream.on('close', () => socket.end())
-@@ -78,13 +84,30 @@
+@@ -67,6 +74,7 @@ class TunnelManager {
+           onTcpConnection,
+           channelId,
+         })
++        this._emit('tunnel:changed', channelId)
+         resolve({ tunnelId, remotePort: config.remotePort })
+       })
+     })
+@@ -78,13 +86,30 @@ class TunnelManager {
        const connections = new Set()
        const server = net.createServer((socket) => {
          connections.add(socket)
@@ -738,7 +754,7 @@
              if (req[0] !== 0x05 || req[1] !== 0x01) { socket.end(); return }
              const atyp = req[3]
              let host, port
-@@ -104,14 +127,18 @@
+@@ -104,20 +129,25 @@ class TunnelManager {
                  socket.end()
                  return
                }
@@ -759,7 +775,14 @@
        })
  
        server.on('error', (err) => reject(err))
-@@ -128,8 +155,8 @@
+ 
+       server.listen(config.localPort, '127.0.0.1', () => {
+         this.tunnels.set(tunnelId, { server, type: 'dynamic', config, connections, channelId })
++        this._emit('tunnel:changed', channelId)
+         resolve({ tunnelId, localPort: config.localPort })
+       })
+     })
+@@ -128,13 +158,14 @@ class TunnelManager {
      if (!tunnel) return
      if (tunnel.server) {
        tunnel.server.close()
@@ -769,6 +792,12 @@
      if (tunnel.type === 'remote' && tunnel.sshClient && tunnel.onTcpConnection) {
        tunnel.sshClient.removeListener('tcp connection', tunnel.onTcpConnection)
        try { tunnel.sshClient.unforwardIn(tunnel.config.remoteBindAddress || '127.0.0.1', tunnel.config.remotePort) } catch (_) {}
+     }
+     this.tunnels.delete(tunnelId)
++    this._emit('tunnel:changed', tunnel.channelId)
+   }
+ 
+   // Stop all tunnels belonging to a specific SSH channel
 --- a/electron/ipc/sessions.js
 +++ b/electron/ipc/sessions.js
 @@ -1,4 +1,4 @@
@@ -894,7 +923,7 @@
  import React, { useEffect, useRef, useState } from 'react'
  import { Terminal } from '@xterm/xterm'
  import { FitAddon } from '@xterm/addon-fit'
-@@ -21,8 +22,14 @@
+@@ -21,8 +22,14 @@ import { appendOutputLines, updateCwdDetection } from '../utils/terminalSessionU
  import { resizeTerminalChannel, writeToBroadcastTargets, writeToTerminalChannel } from '../utils/terminalChannels'
  import { registerOsc52ClipboardHandler, updateOscSequenceState } from '../utils/terminalClipboardUtils'
  
@@ -911,7 +940,7 @@
  
    const termRef = useRef(null)
    const terminalInstanceRef = useRef(null)
-@@ -32,6 +39,16 @@
+@@ -32,6 +39,16 @@ export default function TerminalTab({ tab, isActive }) {
  
    // State
    const [connected, setConnected] = useState(false)
@@ -928,7 +957,7 @@
    const [error, setError] = useState(null)
    const [showSftp, setShowSftp] = useState(false)
    const [cwd, setCwd] = useState(null)
-@@ -54,6 +71,7 @@
+@@ -54,6 +71,7 @@ export default function TerminalTab({ tab, isActive }) {
    const [wholeWord, setWholeWord] = useState(false)
    const [fontSize, setFontSize] = useState(settings.defaultFontSize || 14)
    const [reconnectCountdown, setReconnectCountdown] = useState(null)
@@ -936,7 +965,7 @@
    const [showSnippets, setShowSnippets] = useState(false)
    const [stickyCmd, setStickyCmd] = useState(null) // { text, line } or null
    const [showStickyCmd, setShowStickyCmd] = useState(false)
-@@ -75,9 +93,9 @@
+@@ -75,9 +93,9 @@ export default function TerminalTab({ tab, isActive }) {
    const pendingLineRef = useRef('')
    const reconnectTimerRef = useRef(null)
    const isMountedRef = useRef(true)
@@ -948,7 +977,7 @@
    const stickyCmdRef = useRef(null)
    const loggingRef = useRef(false)
    const cwdRawBufferRef = useRef('')
-@@ -107,6 +125,22 @@
+@@ -107,6 +125,22 @@ export default function TerminalTab({ tab, isActive }) {
      }
    }, [fontSize])
  
@@ -971,7 +1000,7 @@
    // Auto-focus search input
    useEffect(() => {
      if (showSearch) setTimeout(() => searchInputRef.current?.focus(), 50)
-@@ -132,21 +166,21 @@
+@@ -132,21 +166,21 @@ export default function TerminalTab({ tab, isActive }) {
  
    // Latency polling for SSH connections
    useEffect(() => {
@@ -997,7 +1026,7 @@
    }, [])
  
    // Keyboard shortcuts — fallback for when xterm does NOT have focus (e.g. toolbar, search bar)
-@@ -157,7 +191,7 @@
+@@ -157,7 +191,7 @@ export default function TerminalTab({ tab, isActive }) {
        // Skip if xterm textarea has focus — attachCustomKeyEventHandler handles it there
        if (document.activeElement?.classList.contains('xterm-helper-textarea')) return
        if (e.ctrlKey && e.shiftKey && e.key === 'F') { e.preventDefault(); setShowSearch((v) => !v) }
@@ -1006,7 +1035,7 @@
        if (e.ctrlKey && !e.shiftKey && e.key === 'f') { e.preventDefault(); setShowFilter((v) => !v) }
        if (e.ctrlKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); setFontSize((s) => Math.min(32, s + 1)) }
        if (e.ctrlKey && e.key === '-') { e.preventDefault(); setFontSize((s) => Math.max(8, s - 1)) }
-@@ -169,12 +203,14 @@
+@@ -169,12 +203,14 @@ export default function TerminalTab({ tab, isActive }) {
    }, [isActive])
  
    // Context menu for copy/paste
@@ -1023,7 +1052,7 @@
    }
    // Menu/dialog clicks steal focus from xterm's hidden textarea, so the next
    // keystroke (e.g. Enter) wouldn't reach the terminal until refocused.
-@@ -183,16 +219,18 @@
+@@ -183,16 +219,18 @@ export default function TerminalTab({ tab, isActive }) {
    // so focus must land where the action's output goes — not the split pane.
    const focusTerminal = () => terminalInstanceRef.current?.focus()
    const handleCopy = () => {
@@ -1048,7 +1077,7 @@
    }
  
    useEffect(() => {
-@@ -204,7 +242,7 @@
+@@ -204,7 +242,7 @@ export default function TerminalTab({ tab, isActive }) {
  
    const handleCtrlCCopy = () => {
      const sel = terminalInstanceRef.current?.getSelection()
@@ -1057,7 +1086,7 @@
      setCtrlCDialog(null)
      focusTerminal()
    }
-@@ -216,14 +254,16 @@
+@@ -216,14 +254,16 @@ export default function TerminalTab({ tab, isActive }) {
  
    // Helper: write to the right channel type
    const writeToChannel = (data, channelId = tab.channelId) => {
@@ -1078,7 +1107,7 @@
      } else {
        writeToChannel(data)
      }
-@@ -234,6 +274,7 @@
+@@ -234,6 +274,7 @@ export default function TerminalTab({ tab, isActive }) {
      isMountedRef.current = true
      reconnectAttemptRef.current = 0
  
@@ -1086,7 +1115,7 @@
      const term = new Terminal({
        theme: {
          background: '#0d1117', foreground: '#c9d1d9', cursor: '#58a6ff',
-@@ -256,12 +297,15 @@
+@@ -256,12 +297,15 @@ export default function TerminalTab({ tab, isActive }) {
      const fitAddon = new FitAddon()
      const searchAddon = new SearchAddon()
      term.loadAddon(fitAddon)
@@ -1105,17 +1134,22 @@
      )
  
      terminalInstanceRef.current = term
-@@ -269,7 +313,8 @@
+@@ -269,7 +313,13 @@ export default function TerminalTab({ tab, isActive }) {
      searchAddonRef.current = searchAddon
  
      term.open(termRef.current)
 -    fitAddon.fit()
-+    host?.onTerminal?.(term)
++    host?.onTerminal?.(term, undefined, lines => {
++      outputLinesRef.current = lines
++      pendingLineRef.current = ''
++      const { includeRe, excludeRe } = parseFilter(filterTextRef.current, isRegexModeRef.current)
++      if (includeRe || excludeRe) setFilterLines(lines.filter(line => matchesFilter(line, includeRe, excludeRe)))
++    })
 +    if (termRef.current.clientWidth && termRef.current.clientHeight) fitAddon.fit()
  
      // Track pane focus so tab activation can restore it to the right terminal
      const handleTermFocus = () => { focusedPaneRef.current = 'main' }
-@@ -294,13 +339,13 @@
+@@ -294,13 +344,13 @@ export default function TerminalTab({ tab, isActive }) {
      term.attachCustomKeyEventHandler((e) => {
        if (e.type !== 'keydown') return true
        if (e.ctrlKey && !e.shiftKey && !e.altKey) {
@@ -1131,7 +1165,7 @@
            if (isLinux && !!term.getSelection()) {
              setCtrlCDialog({ hasSelection: true })
              return false
-@@ -315,59 +360,50 @@
+@@ -315,59 +365,50 @@ export default function TerminalTab({ tab, isActive }) {
        return true
      })
  
@@ -1165,10 +1199,9 @@
 -        if (remaining <= 0) { clearInterval(tick); connectSSH() }
 -      }, 1000)
 -      reconnectTimerRef.current = tick
--    }
 +      if (!isMountedRef.current || tab.isLocal || host?.backgroundLifecycle || (host && !host.remoteTools)) return
 +      reconnect.schedule()
-+    }
+     }
 +    const notifyBell = createBellNotifier({ focused: () => document.hasFocus(),
 +      notify: (title, body) => api.notify.send(title, body), label: () => tab.label })
  
@@ -1211,7 +1244,7 @@
            if (result?.error) {
              setError(result.error)
              term.write('\r\n\x1b[31mError: ' + result.error + '\x1b[0m\r\n')
-@@ -376,11 +412,11 @@
+@@ -376,11 +417,11 @@ export default function TerminalTab({ tab, isActive }) {
            }
            setConnected(true)
            reconnectAttemptRef.current = 0
@@ -1226,7 +1259,7 @@
          })
        }
      }
-@@ -418,16 +454,10 @@
+@@ -418,16 +459,10 @@ export default function TerminalTab({ tab, isActive }) {
  
      // SSH/local data → terminal
      let cwdTimer = null
@@ -1245,7 +1278,7 @@
  
        const wasInsideOsc = oscSequenceActiveRef.current
        oscSequenceActiveRef.current = updateOscSequenceState(wasInsideOsc, data)
-@@ -436,8 +466,8 @@
+@@ -436,8 +471,8 @@ export default function TerminalTab({ tab, isActive }) {
        term.write(shouldColorize ? colorizeOutput(data) : data)
  
        // Session logging — fire-and-forget
@@ -1256,7 +1289,7 @@
        }
  
        const plain = stripAnsi(data)
-@@ -460,18 +490,18 @@
+@@ -460,18 +495,18 @@ export default function TerminalTab({ tab, isActive }) {
        }
      })
  
@@ -1278,7 +1311,7 @@
        if (channelId === tab.channelId) {
          setError(message)
          term.write('\r\n\x1b[31mError: ' + message + '\x1b[0m\r\n')
-@@ -487,12 +517,13 @@
+@@ -487,12 +522,13 @@ export default function TerminalTab({ tab, isActive }) {
          if (width === 0 || height === 0) return
          fitAddon.fit()
          const { cols, rows } = term
@@ -1293,7 +1326,7 @@
        () => inputDisposer.dispose(),
        () => scrollDisposer.dispose(),
        () => term.textarea?.removeEventListener('focus', handleTermFocus),
-@@ -501,13 +532,14 @@
+@@ -501,13 +537,14 @@ export default function TerminalTab({ tab, isActive }) {
        removeData, removeClose, removeError,
        () => resizeObs.disconnect(),
        () => { if (termContainer) termContainer.removeEventListener('wheel', handleWheel) },
@@ -1313,7 +1346,7 @@
          term.dispose()
        },
      ]
-@@ -526,7 +558,7 @@
+@@ -526,7 +563,7 @@ export default function TerminalTab({ tab, isActive }) {
          const term = terminalInstanceRef.current
          if (term) {
            const { cols, rows } = term
@@ -1322,7 +1355,7 @@
          }
        } catch (_) {}
      })
-@@ -573,32 +605,34 @@
+@@ -573,32 +610,34 @@ export default function TerminalTab({ tab, isActive }) {
    const handleSavePreset = async () => {
      if (!filterText.trim() || customPresets.length >= 10) return
      const newPreset = { id: crypto.randomUUID(), label: filterText.trim().slice(0, 24), pattern: filterText.trim(), color: '#8b949e' }
@@ -1363,7 +1396,7 @@
      if (content?.error) {
        // Show error to user for binary/size rejections
        if (terminalInstanceRef.current) {
-@@ -611,7 +645,7 @@
+@@ -611,7 +650,7 @@ export default function TerminalTab({ tab, isActive }) {
  
    const handleSaveFile = async () => {
      if (!editingFile) return
@@ -1372,7 +1405,7 @@
      if (result?.error) return
      setEditingFile((prev) => prev ? { ...prev, original: prev.content } : null)
    }
-@@ -625,7 +659,7 @@
+@@ -625,7 +664,7 @@ export default function TerminalTab({ tab, isActive }) {
  
    const handleCopyMatches = () => {
      if (!filterLines.length) return
@@ -1381,7 +1414,7 @@
      setCopyFeedback(true)
      setTimeout(() => setCopyFeedback(false), 1500)
    }
-@@ -648,14 +682,15 @@
+@@ -648,14 +687,15 @@ export default function TerminalTab({ tab, isActive }) {
          {reconnectCountdown !== null && (
            <span className="reconnect-badge">
              Reconnecting in {reconnectCountdown}s…
@@ -1400,7 +1433,7 @@
            <button className={`icon-btn ${showSearch ? 'active' : ''}`} onClick={() => setShowSearch((v) => !v)} title="Search terminal (Ctrl+Shift+F)">
              <Search size={16} />
            </button>
-@@ -665,16 +700,25 @@
+@@ -665,16 +705,25 @@ export default function TerminalTab({ tab, isActive }) {
            <button className={`icon-btn ${colorize ? 'active' : ''}`} onClick={() => setColorize((v) => !v)} title="Toggle keyword colorization">
              <Highlighter size={16} />
            </button>
@@ -1433,21 +1466,21 @@
              <>
                <button
                  className={`icon-btn ${showTunnels ? 'active' : ''}`}
-@@ -682,13 +726,6 @@
-                 title="Port forwarding"
+@@ -683,13 +732,6 @@ export default function TerminalTab({ tab, isActive }) {
                >
                  <Network size={16} />
--              </button>
+               </button>
 -              <button
 -                className={`icon-btn ${tab.splitChannelId ? 'active' : ''}`}
 -                onClick={() => tab.splitChannelId ? removeSplitPane(tab.id) : addSplitPane(tab.id)}
 -                title="Split pane"
 -              >
 -                <SplitSquareHorizontal size={16} />
-               </button>
+-              </button>
                <button className={`icon-btn ${showSftp ? 'active' : ''}`} onClick={() => setShowSftp((v) => !v)} title="Toggle SFTP panel">
                  <PanelRight size={16} />
-@@ -709,7 +746,7 @@
+               </button>
+@@ -709,7 +751,7 @@ export default function TerminalTab({ tab, isActive }) {
            osHint={
              tab.wslDistro
                ? `Linux (WSL: ${tab.wslDistro})`
@@ -1456,7 +1489,7 @@
            }
          />
        )}
-@@ -739,7 +776,7 @@
+@@ -739,7 +781,7 @@ export default function TerminalTab({ tab, isActive }) {
  
        {/* Snippets panel */}
        {showSnippets && (
@@ -1465,7 +1498,7 @@
            onInsert={(cmd) => { writeToChannel(cmd + '\r'); focusTerminal() }}
            onClose={() => setShowSnippets(false)}
          />
-@@ -747,7 +784,7 @@
+@@ -747,7 +789,7 @@ export default function TerminalTab({ tab, isActive }) {
  
        {/* Tunnel panel */}
        {showTunnels && !tab.isLocal && connected && (
@@ -1474,7 +1507,7 @@
            channelId={tab.channelId}
            sessionId={tab.sessionId || tab.channelId}
            onClose={() => setShowTunnels(false)}
-@@ -893,12 +930,13 @@
+@@ -893,12 +935,13 @@ export default function TerminalTab({ tab, isActive }) {
                }}
              />
              <div className="terminal-wrapper" style={{ flex: 1 }}>
@@ -1489,7 +1522,7 @@
                  onClose={() => { removeSplitPane(tab.id); focusedPaneRef.current = 'main' }}
                />
              </div>
-@@ -924,7 +962,7 @@
+@@ -924,7 +967,7 @@ export default function TerminalTab({ tab, isActive }) {
                  window.addEventListener('mouseup', onUp)
                }}
              />
@@ -1498,7 +1531,7 @@
                channelId={tab.channelId}
                cwd={cwd}
                width={sftpWidth}
-@@ -937,7 +975,7 @@
+@@ -937,7 +980,7 @@ export default function TerminalTab({ tab, isActive }) {
  
        {/* Remote file editor overlay */}
        {editingFile && (
@@ -1762,7 +1795,7 @@
    const [adding, setAdding] = useState(false)
 --- a/src/components/SplitTerminalPane.jsx
 +++ b/src/components/SplitTerminalPane.jsx
-@@ -18,31 +18,33 @@
+@@ -18,34 +18,37 @@ const TERMINAL_THEME = {
  
  const MAX_RECONNECT = 5
  
@@ -1803,7 +1836,11 @@
  
      // Let the parent focus this pane and know when the user last focused it
      if (termInstanceRef) termInstanceRef.current = term
-@@ -56,7 +58,7 @@
++    host?.onTerminal?.(term, channelId)
+     const handleFocus = () => onFocused?.()
+     term.textarea?.addEventListener('focus', handleFocus)
+ 
+@@ -56,7 +59,7 @@ export default function SplitTerminalPane({ channelId, config, onClose, termInst
      const connect = () => {
        if (!isMounted) return
        term.write('\r\n\x1b[90mConnecting split pane to ' + config.host + '...\x1b[0m\r\n')
@@ -1812,7 +1849,7 @@
          if (!isMounted) return
          if (result?.error) {
            term.write('\r\n\x1b[31mError: ' + result.error + '\x1b[0m\r\n')
-@@ -65,12 +67,12 @@
+@@ -65,12 +68,12 @@ export default function SplitTerminalPane({ channelId, config, onClose, termInst
          }
          attempt = 0
          fitAddon.fit()
@@ -1827,7 +1864,7 @@
        clearInterval(reconnectTimer)
        reconnectTimer = null
        attempt++
-@@ -88,28 +90,33 @@
+@@ -88,28 +91,33 @@ export default function SplitTerminalPane({ channelId, config, onClose, termInst
      }
  
      const inputDisposer = term.onData((data) => {
@@ -1866,9 +1903,11 @@
      if (termRef.current) resizeObs.observe(termRef.current.parentElement)
  
      connect()
-@@ -120,10 +127,11 @@
+@@ -119,11 +127,13 @@ export default function SplitTerminalPane({ channelId, config, onClose, termInst
+       clearInterval(reconnectTimer)
        term.textarea?.removeEventListener('focus', handleFocus)
        if (termInstanceRef) termInstanceRef.current = null
++      host?.onTerminal?.(null, channelId)
        inputDisposer.dispose()
 +      gridDisposer.dispose()
        osc52ClipboardDisposer?.dispose()
@@ -1880,7 +1919,7 @@
        term.dispose()
      }
    }, [channelId, osc52ClipboardEnabled])
-@@ -138,7 +146,7 @@
+@@ -138,7 +148,7 @@ export default function SplitTerminalPane({ channelId, config, onClose, termInst
        >
          <X size={14} />
        </button>
@@ -1896,7 +1935,7 @@
  import React, { useState, useEffect } from 'react'
  import { Plus, X, Play, Square } from 'lucide-react'
  
-@@ -7,7 +8,9 @@
+@@ -7,26 +8,38 @@ const TYPES = [
    { value: 'dynamic', label: 'Dynamic (D)' },
  ]
  
@@ -1907,18 +1946,36 @@
    const [tunnels, setTunnels] = useState([]) // { id, type, config, running }
    const [form, setForm] = useState({ type: 'local', localPort: '', remoteHost: 'localhost', remotePort: '', localHost: '127.0.0.1' })
    const [error, setError] = useState(null)
-@@ -15,8 +18,8 @@
+ 
    useEffect(() => {
      if (!sessionId) return
-     Promise.all([
+-    Promise.all([
 -      window.electronAPI.tunnel.getConfigs(sessionId),
 -      window.electronAPI.tunnel.list(),
-+      api.tunnel.getConfigs(sessionId),
-+      api.tunnel.list(),
-     ]).then(([configs, activeTunnels]) => {
-       const activeIds = new Set(activeTunnels.map((t) => t.id))
-       setTunnels((configs || []).map((c) => ({ ...c, running: activeIds.has(c.id) })))
-@@ -26,7 +29,7 @@
+-    ]).then(([configs, activeTunnels]) => {
+-      const activeIds = new Set(activeTunnels.map((t) => t.id))
+-      setTunnels((configs || []).map((c) => ({ ...c, running: activeIds.has(c.id) })))
+-    })
+-  }, [sessionId])
++    let current = true, revision = 0
++    const report = cause => { if (current) setError(cause.message || String(cause)) }
++    const refresh = () => {
++      const request = ++revision
++      api.tunnel.list().then(active => {
++        if (!current || request !== revision) return
++        const activeIds = new Set(active.map(tunnel => tunnel.id))
++        setTunnels(previous => previous.map(tunnel => ({ ...tunnel, running: activeIds.has(tunnel.id) })))
++      }).catch(report)
++    }
++    const unsubscribe = api.tunnel.onChanged?.(refresh)
++    api.tunnel.getConfigs(sessionId).then(configs => {
++      if (!current) return
++      setTunnels((configs || []).map(config => ({ ...config, running: false })))
++      refresh()
++    }).catch(report)
++    return () => { current = false; unsubscribe?.() }
++  }, [sessionId, channelId])
+ 
    const saveConfigs = (list) => {
      if (sessionId) {
        const toSave = list.map(({ id, type, config }) => ({ id, type, config }))
@@ -1927,7 +1984,7 @@
      }
    }
  
-@@ -42,7 +45,7 @@
+@@ -42,7 +55,7 @@ export default function TunnelPanel({ channelId, sessionId, onClose }) {
  
    const removeTunnel = async (id) => {
      const t = tunnels.find((x) => x.id === id)
@@ -1936,7 +1993,7 @@
      const updated = tunnels.filter((x) => x.id !== id)
      setTunnels(updated)
      saveConfigs(updated)
-@@ -53,10 +56,10 @@
+@@ -53,10 +66,10 @@ export default function TunnelPanel({ channelId, sessionId, onClose }) {
      if (!t) return
      setError(null)
      if (t.running) {

@@ -1,6 +1,7 @@
 // Real Electron/Chromium check: the browser footer's Local Overrides status follows what the page's DevTools really uses.
 // Before DevTools runs it comes from the saved preferences and says the overrides are not applied yet; once DevTools runs,
 // shown or hidden, it comes from DevTools itself, and a change made in DevTools shows up without reopening anything.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

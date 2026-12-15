@@ -1,6 +1,7 @@
 // The notice over a terminal whose session has no process, in real Electron with the real SessionWorkspace, xterm
 // and styles. Only the desktop API is a stand-in. It covers what a static render cannot: who has the keyboard, Enter
 // on the button, the split view, and the bar that leaves old output in view.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'

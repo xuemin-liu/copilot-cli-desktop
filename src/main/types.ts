@@ -1,3 +1,4 @@
+import type { WorkspaceField, WorkspacePins } from './workspace-defaults.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { SessionPermissionMode } from './permission-modes.js'
 import type { ResumeMode } from './resume-args.js'
@@ -5,7 +6,10 @@ import type { SessionLaunchConfig } from './session-launch.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import type { MeetingView } from './meeting.js'
+import type { SessionChatView } from './session-chat-types.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
+import type { TieredReviewSettings } from './tiered-review-settings.js'
+import type { TieredReviewView } from './tiered-review.js'
 import type { OtherCli, ReviewerCli } from './session-cli.js'
 import type { IncompatibleField, OtherCliConfig, PerCliConfig } from './agent-cli-settings.js'
 
@@ -24,9 +28,13 @@ export type SessionLifecycleStatus =
   | 'completed'
   | 'crashed'
 
+export type ScreenActivity = SessionActivity | 'approval-needed'
+
 export interface RestoredTab {
   title: string
   lastSessionId: string | null
+  catalogId?: string
+  lastActivityAt?: number
   /** The CLI the tab runs when it is not Copilot; `lastSessionId` is then that CLI's own session id. */
   cli?: OtherCli
   /** For a non-Copilot tab: the permission/model settings snapshotted from the profile when the tab was created, so a
@@ -38,6 +46,10 @@ export interface RestoredTab {
   sessionPermissionMode?: SessionPermissionMode
   sideChat?: true
   sideParentSessionId?: string
+  /** Restores the pairing when the parent CLI has not assigned a conversation ID yet. */
+  sideParentBrowserProfileId?: string
+  /** A Claude Code side chat's source session: it forks from it again while its own session is not stored yet. */
+  sideForkSourceId?: string
   /** Whether the session was started in its own Git worktree. Absent in config files written by older releases. */
   launchWorktree?: boolean
   /** The existing linked worktree the session was started in, when it was. Checked again before every launch. */
@@ -50,11 +62,19 @@ export interface RestoredTab {
   renamePending?: true
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. */
   withholdAutoStart?: true
+  /** Its folder was repaired: the next Copilot resume moves the session there (`-C`), even after a restart. */
+  moveOnResume?: true
   /** The tab on screen when it was saved: a restart shows it again instead of the project's last tab. */
   active?: true
 }
 
 export interface WorkspaceProfile {
+  /** Concrete launch values remain readable by older clients. Only these fields override Desktop. */
+  overriddenFields?: WorkspaceField[]
+  /** Older profiles infer this from the absence of pins. An individual profile can also have zero pins. */
+  useDesktopDefaults?: boolean
+  /** Only saved pins, never read by launch consumers. An empty map differs from never having customized. */
+  inactiveLaunchPins?: WorkspacePins
   id: string
   name: string
   path: string
@@ -63,18 +83,35 @@ export interface WorkspaceProfile {
   launch: SessionLaunchConfig
   /** Per-CLI permission/model settings for non-Copilot sessions. Absent = each other CLI uses its own defaults. */
   otherCli?: OtherCliConfig
-  /** Optional per-workspace override of the hidden reviewer list; absent inherits the global setting. */
+  /**
+   * Whether this workspace uses its own hidden reviewer list instead of the global one. Absent (never set) inherits.
+   * Exactly one of the two lists below holds the workspace's own list, so an older build that knows only
+   * `reviewerEntries` never runs a list that is turned off.
+   */
+  reviewerOverride?: boolean
+  /** The workspace's own reviewer list while the override is on. May be empty: then no hidden reviewers start. */
   reviewerEntries?: ReviewerEntry[]
+  /** The workspace's own reviewer list kept while the override is off. Absent: it never had one. */
+  inactiveReviewerEntries?: ReviewerEntry[]
+  tieredReview?: TieredReviewSettings
   tabs: RestoredTab[]
+  /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
+  manualSessionStart?: true
   /** For work with no project behind it, in a folder the desktop made. Saved. */
   general?: true
 }
 
+export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'restart' | 'ineligible'
+
 export interface DesktopSessionTab {
+  /** Derived for renderer snapshots only. */
+  terminalAccess?: CodexTerminalAccess
   id: string
   title: string
+  catalogId?: string
   /** Set when the tab runs another CLI (Claude Code, Codex CLI) instead of Copilot: a terminal for it in the project
-   * folder, without the desktop's Copilot features (permission presets, meetings as a tab, side chats, tasks). Saved. */
+   * folder, without the desktop's Copilot features (permission presets, meetings as a tab, tasks). Claude Code and Codex
+   * tabs can fork a side chat. Saved. */
   cli?: OtherCli
   /** For a non-Copilot tab: the permission/model settings this session launches with, snapshotted from the profile
    * at creation and reused verbatim on restart/restore. Absent for Copilot tabs and pre-feature saved tabs. */
@@ -82,10 +119,17 @@ export interface DesktopSessionTab {
   /** The saved settings this tab's last start or restart could not apply, so it did not launch with them. The tab keeps
    * its old process, if any, until the user clears those fields. Runtime-only. */
   otherCliBlocked?: IncompatibleField[]
+  /** The folder this session would start in does not exist (or is no longer a usable worktree), so it was not started
+   * anywhere else. Set by the last start or restart that refused; cleared by a start that succeeds. Runtime-only. */
+  folderMissing?: SessionFolderMissing
   browserProfileId?: string
   workspaceProfileId: string
   lastSessionId: string | null
   status: SessionLifecycleStatus
+  /** Display only. Never use as permission to send input. */
+  displayReady?: boolean
+  /** Terminal UI hint only. Never evidence for automation, approvals or notifications. */
+  screenActivity?: ScreenActivity
   /** Observed task activity; absent when this process has no reliable evidence. */
   activity?: SessionActivity | null
   /** Running tools or thinking inside the current turn, for the sidebar's activity line. Runtime-only. */
@@ -109,6 +153,8 @@ export interface DesktopSessionTab {
   /** Restricted fork; preserved even when its parent tab is closed. */
   sideChat?: true
   sideParentTabId?: string
+  /** A Claude Code side chat's source session: it forks from it again while its own session is not stored yet. Saved. */
+  sideForkSourceId?: string
   canFork?: boolean
   /** Last local lifecycle, output, or user-activation activity for sidebar ordering. */
   lastActivityAt: number
@@ -129,10 +175,29 @@ export interface DesktopSessionTab {
   renamePending?: true
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. Saved. */
   withholdAutoStart?: true
+  /** Its folder was repaired: Copilot resumes in the folder it last ran the session in while that folder exists, so the
+   * next resume moves the session to the repaired folder (`-C`). Cleared once a start succeeds. Saved. */
+  moveOnResume?: true
   /** Ephemeral PR reviewer session owned by `hostTabId`; hidden from the main sidebar list and never persisted. */
   tempReviewer?: TempReviewerTabInfo
   /** Sandboxed PR review loop session (`startPrReview`); runtime-only and never persisted. */
   reviewer?: true
+}
+
+/**
+ * Why a saved session was not started: `workspace` is the workspace folder, which a repair changes for every saved
+ * session of the workspace; `worktree` is the existing worktree the session was started in; `folder` is the folder the
+ * session last ran in (a worktree the desktop made). The last two are repaired for this session only.
+ */
+export interface SessionFolderMissing {
+  kind: 'workspace' | 'worktree' | 'folder'
+  path: string
+  /** `unusable`: the folder exists but is not a worktree of the project's repository that can be opened. */
+  reason: 'missing' | 'unusable'
+  /** Why an existing worktree folder was refused, when that is known. */
+  issue?: string | null
+  /** The saved sessions a repair applies to. */
+  sessions: number
 }
 
 export interface TempReviewerTabInfo {
@@ -183,11 +248,17 @@ export interface TempReviewerGroupView {
   head: string
   base: string
   stage: 'starting' | 'active' | 'ended'
-  outcome: 'approved' | 'merged' | 'closed' | 'stopped' | null
+  outcome: 'approved' | 'merged' | 'closed' | 'stopped' | 'round-limit' | null
   seats: TempReviewerSeatView[]
   notice: string | null
   /** Set for the hidden reviewers of a review meeting: the bar words itself for a meeting, not a pull request. */
   meetingId?: string
+  sessionChat?: true
+  awaitingConsent?: boolean
+  /** When the run ended: the strip keeps the latest ended run of a meeting and hides runs ended over 30 minutes ago. */
+  endedAt?: number | null
+  /** The host tab closed after the run ended: shown only in the workspace's history, not on any tab. */
+  hostTabClosedAt?: number
 }
 
 /** A session Copilot stored, as the History list shows it. Everything but the last two fields is data the CLI wrote. */
@@ -257,7 +328,22 @@ export interface DesktopControlTabView {
   log: Array<{ at: string; command: string; app?: string; result: 'ok' | 'refused' | 'failed'; message: string }>
 }
 
+/** Reasons the selected session cannot accept each action. Null means it can. */
+export interface DesktopSendAvailability {
+  start: string | null
+  allowMore: string | null
+  schedule: string | null
+}
+
 export interface DesktopState {
+  /** Keep going loops of open tabs (keep-going.ts). Runtime-only. */
+  keepGoing?: import('./keep-going.js').KeepGoingView[]
+  desktopSendAvailability?: Record<string, DesktopSendAvailability>
+  /** Scheduled prompts and their pending occurrences (workflow-schedules.ts). */
+  projectSchedules?: (Omit<import('./project-schedules.js').ProjectSchedule, 'snapshot' | 'text'> & { preview: string })[]
+  projectScheduleError?: string | null
+  schedules?: import('./workflow-schedules.js').ScheduleView[]
+  scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
   workflowTasks?: import('./workflow-types.js').WorkflowTask[]
@@ -289,8 +375,11 @@ export interface DesktopState {
   newSessionPrivateOverrides?: boolean
   /** Review meetings between sessions, open ones and recently closed ones. Runtime-only. */
   meetings?: MeetingView[]
+  sessionChats?: SessionChatView[]
   /** Temporary PR reviewer groups attached to host fix-pr sessions. Runtime-only. */
   tempReviewerGroups?: TempReviewerGroupView[]
+  tieredReviews?: TieredReviewView[]
+  tieredReviewDefault?: TieredReviewSettings
   /** Where outside agents reach the meeting tools over MCP; null when the port was taken. Runtime-only. */
   meetingToolsUrl?: string | null
   /** The tools listen on a port the OS picked because the usual one was taken; it can change when the desktop restarts. */

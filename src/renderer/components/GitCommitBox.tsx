@@ -29,6 +29,13 @@ export interface GitCommitBoxProps {
   onDraft(): void
   onCommit(): void
   onCancel(): void
+  selected?: {
+    paths: readonly string[]
+    confirming: boolean
+    onRequest(): void
+    onConfirm(): void
+    onCancel(): void
+  } | undefined
   /** Set when a commit would run repository hooks the person has not approved yet. */
   hooks: readonly string[] | null
   onApproveHooks(): void
@@ -63,6 +70,7 @@ export function GitCommitBox(props: GitCommitBoxProps): JSX.Element {
   const blocker = props.lockedReason ?? commitBlocker(stagedCount, conflictCount, message, amend)
   const canCommit = blocker === null && busy === null && hooks === null
   const writing = busy === 'commit'
+  const selected = props.selected
   return (
     <section className="git-commit" aria-label="Commit">
       {amend && (
@@ -88,9 +96,20 @@ export function GitCommitBox(props: GitCommitBoxProps): JSX.Element {
         </div>
       )}
 
+      {selected?.confirming && (
+        <div className="git-selected-confirm" role="alertdialog" aria-label="Commit selected staged files">
+          <p>Commit the staged versions of these files using the message above?</p>
+          <ul>{selected.paths.map(path => <li key={path}>{formatReviewText(path)}</li>)}</ul>
+          <div className="git-hooks-actions">
+            <button type="button" className="primary-button" disabled={!canCommit || amending} onClick={selected.onConfirm}>Commit selected</button>
+            <button type="button" onClick={selected.onCancel}>Cancel</button>
+          </div>
+        </div>
+      )}
       <div className="git-commit-row">
         <button type="button" disabled={!props.canDraft || busy !== null} onClick={props.onDraft} title={props.draftTitle}>Draft with Copilot</button>
         {writing && <button type="button" onClick={props.onCancel} title="Stop what Git is doing now">Cancel</button>}
+        {selected && !selected.confirming && <button type="button" disabled={!canCommit || amending} onClick={selected.onRequest}>Commit selected staged files…</button>}
         <button type="button" className="primary-button git-commit-button" disabled={!canCommit} onClick={props.onCommit}>
           {busy === 'commit' ? (amending ? 'Amending…' : 'Committing…') : amending ? `Amend commit${stagedCount > 0 ? ` (+${stagedCount} file${stagedCount === 1 ? '' : 's'})` : ''}` : `Commit ${stagedCount} file${stagedCount === 1 ? '' : 's'}`}
         </button>

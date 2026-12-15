@@ -3,6 +3,7 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GitDiffView, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, canDiscard, draftOf, pickRepo } from '../renderer/components/GitPanel.js'
+import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
 import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
 import { markedEntries, nextMarks } from '../renderer/git-marks.js'
@@ -17,7 +18,8 @@ import { GitBranchList, upstreamLabel } from '../renderer/components/GitBranchLi
 import { GitWorktreeList, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
 import type { GitBranchListProps } from '../renderer/components/GitBranchList.js'
 import { GIT_PANEL_MIN_WIDTH, ProjectDock, SESSION_MIN_WIDTH, dockLayout } from '../renderer/components/ProjectDock.js'
-import type { GitBranchView, GitDiffView as GitDiff, GitRepoSummary, GitWorktreeView } from './git-types.js'
+import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSummary, GitWorktreeView } from './git-types.js'
+import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 
 const diff = (text: string, extra: Partial<GitDiff> = {}): GitDiff => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 1, ...extra })
 
@@ -155,6 +157,21 @@ test('the commit box offers Commit with the file count, and disables it with a r
   assert.match(empty, /Write a commit message\./)
   assert.match(commitBox({ stagedCount: 0 }), /Stage the files you want to commit\./)
   assert.match(commitBox({ conflictCount: 2 }), /Resolve the conflicts/)
+})
+
+test('selected staged commit has a separate action and confirms the exact paths', () => {
+  const selected = { paths: ['one.txt', 'old.txt → new.txt'], confirming: false,
+    onRequest: () => {}, onConfirm: () => {}, onCancel: () => {} }
+  assert.doesNotMatch(commitBox(), /Commit selected staged files/)
+  const ready = commitBox({ selected })
+  assert.match(ready, />Commit selected staged files…</)
+  assert.match(ready, />Commit 2 files</)
+  const confirmation = commitBox({ selected: { ...selected, confirming: true } })
+  assert.match(confirmation, /role="alertdialog" aria-label="Commit selected staged files"/)
+  assert.match(confirmation, /<li>one\.txt<\/li><li>old\.txt → new\.txt<\/li>/)
+  assert.match(confirmation, />Commit selected</)
+  assert.match(confirmation, />Cancel</)
+  assert.match(commitBox({ selected, amend: { on: true, loading: false, lastMessage: 'base', publishedTo: [], isMerge: false } }), /<button[^>]*disabled[^>]*>Commit selected staged files…/)
 })
 
 test('while Git works the box shows its output, offers Cancel and locks the message', () => {
@@ -497,6 +514,24 @@ test('Remove is offered only for a merged, unlocked, unused worktree that is not
   assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} />), /git-worktree-remove/, 'without a handler nothing is offered')
 })
 
+test('worktree rows show GitHub merge evidence and refuse unverified removal', () => {
+  const checkout: GitWorktreeView = {
+    path: 'D:\\one.worktrees\\topic', head: 'b'.repeat(40), branch: 'topic', detached: false, bare: false,
+    locked: null, prunable: null, main: false, current: false, merged: false,
+    eligibility: { kind: 'github', reason: 'Eligible. The exact checkout is verified by a merged PR.',
+      pull: { number: 21, url: 'https://github.com/fixture/worktrees/pull/21', baseBranch: 'main', mergeOid: 'c'.repeat(40) } },
+  }
+  const unknown: GitWorktreeView = { ...checkout, path: 'D:\\one.worktrees\\other', branch: 'other',
+    eligibility: { kind: 'unverified', reason: 'Could not verify the current default branch. Fetch origin, then check again.', canCheckGithub: true } }
+  assert.equal(removeBlocker(checkout, []), null)
+  assert.match(removeBlocker(unknown, []) ?? '', /Fetch origin/)
+  const html = renderToStaticMarkup(<GitWorktreeList worktrees={[checkout, unknown]} error={null} sessions={[]} onRemove={() => undefined} onCheckGithub={() => undefined} />)
+  assert.match(html, /verified by a merged PR/)
+  assert.match(html, /PR #21 into main/)
+  assert.match(html, /disabled="" aria-label="Remove worktree other"/)
+  assert.match(html, /Check GitHub/)
+})
+
 const resolveBar = (overrides: Partial<GitResolveBarProps> = {}): string => renderToStaticMarkup(
   <GitResolveBar situation="diverged" branch="main" upstream="origin/main" folder="D:\one" target={{ title: 'Fix login' }} outside={false} blocker={null} onResolve={() => undefined} {...overrides} />)
 
@@ -565,10 +600,12 @@ test('acquireGitProjectSubscription retries failed gitOpen via single-flight res
 
   let currentView: Parameters<typeof pickRepo>[0] | null = null
   let currentError: string | null = null
+  let generation = 0
   const store = new Map()
   const sub = acquireGitProjectSubscription('prof-1', ipc, update => {
-    if (update.error !== undefined) currentError = update.error
-    if (update.view !== undefined) currentView = update.view
+    currentError = update.error
+    currentView = update.view
+    generation = update.generation
   }, store)
 
   await new Promise(resolve => setTimeout(resolve, 10))
@@ -597,12 +634,212 @@ test('acquireGitProjectSubscription retries failed gitOpen via single-flight res
   assert.equal(currentView, pushedView)
 
   const replacedView = { ...okView, notes: ['replaced'] }
-  sub.replace(replacedView)
+  sub.replace(replacedView, generation)
   assert.equal(currentError, null)
   assert.equal(currentView, replacedView)
 
   sub.dispose()
   assert.equal(closeCalls, 1)
+})
+
+test('panels share recovery, discard old results, and allow Rescan after a failed open', async () => {
+  const originalView: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  const freshView = { ...originalView, notes: ['fresh'] }
+  const lateView = { ...originalView, notes: ['late'] }
+  let rejectReopen!: (cause: Error) => void
+  const reopen = new Promise<GitProjectView>((_resolve, reject) => { rejectReopen = reject })
+  let resolveRescan!: (view: GitProjectView) => void
+  const oldRescan = new Promise<GitProjectView>(resolve => { resolveRescan = resolve })
+  let openCalls = 0
+  let closeCalls = 0
+  let push: (payload: { profileId: string; view: typeof originalView }) => void = () => assert.fail('listener was not registered')
+  const ipc: GitPanelIpcClient = {
+    gitOpen: () => {
+      openCalls++
+      if (openCalls === 1) return Promise.resolve(originalView)
+      if (openCalls === 2) return reopen
+      return Promise.resolve(freshView)
+    },
+    gitRescan: () => oldRescan,
+    gitClose: async () => { closeCalls++ },
+    onGitChanged: listener => { push = listener; return () => undefined },
+  }
+  const store = new Map()
+  const panel = { generation: 0, view: null as typeof originalView | null, error: null as string | null, reconnecting: false }
+  const otherPanel = { ...panel }
+  const first = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store)
+  const second = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(otherPanel, state), store)
+  await Promise.resolve()
+  assert.equal(openCalls, 1)
+  assert.equal(panel.view, originalView)
+  assert.deepEqual(panel, otherPanel)
+  const oldGeneration = panel.generation
+  const rescan = first.rescan()
+  assert.equal(first.reportError(new Error('Invalid repository'), oldGeneration), false)
+  const missing = new Error("Error invoking remote method 'desktop:git-turns': Error: " + GIT_SUBSCRIPTION_MISSING)
+  assert.equal(first.reportError(missing, oldGeneration), true)
+  assert.equal(second.reportError(missing, oldGeneration), true)
+  assert.equal(openCalls, 2)
+  assert.equal(panel.reconnecting, true)
+  assert.equal(panel.view, null)
+  assert.deepEqual(panel, otherPanel)
+
+  const sharedReopen = second.rescan()
+  push({ profileId: 'workspace', view: lateView })
+  first.replace(lateView, oldGeneration)
+  resolveRescan(lateView)
+  await rescan
+  assert.equal(panel.view, null)
+  first.dispose()
+  assert.equal(closeCalls, 0, 'the second panel still owns the subscription')
+  rejectReopen(new Error('Workspace unavailable'))
+  await sharedReopen
+  assert.equal(otherPanel.reconnecting, false)
+  assert.match(otherPanel.error ?? '', /Use Rescan repositories to reconnect/)
+
+  await second.rescan()
+  second.replace(lateView, oldGeneration)
+  assert.equal(second.reportError(missing, oldGeneration), true)
+  assert.equal(otherPanel.view, freshView)
+  assert.equal(otherPanel.error, null)
+  assert.equal(openCalls, 3, 'a late failure from the prior subscription does not reopen')
+  assert.equal(second.reportError(missing, otherPanel.generation), true)
+  assert.equal(openCalls, 3, 'a second loss before a successful read requires Rescan')
+  await second.rescan()
+  second.readSucceeded(otherPanel.generation)
+  assert.equal(second.reportError(missing, otherPanel.generation), true)
+  assert.equal(openCalls, 5, 'a successful read restores automatic recovery')
+  await Promise.resolve()
+  second.dispose()
+  assert.equal(closeCalls, 1)
+})
+
+test('an active cancelled Git open is retried once', async () => {
+  let attempts = 0
+  let error: string | null = null
+  let reconnecting = false
+  const sub = acquireGitProjectSubscription('workspace', {
+    gitOpen: async () => { attempts++; throw new Error('GitCancelledError: ' + GIT_OPEN_CANCELLED) },
+    gitRescan: async () => assert.fail('no subscription to rescan'),
+    gitClose: async () => undefined,
+    onGitChanged: () => () => undefined,
+  }, state => { error = state.error; reconnecting = state.reconnecting }, new Map())
+  await sub.rescan()
+  assert.equal(attempts, 2)
+  assert.equal(reconnecting, false)
+  assert.match(error ?? '', /Use Rescan repositories to reconnect/)
+  sub.dispose()
+})
+
+test('opening another Git panel retries a failed open for the same workspace', async () => {
+  const view: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  let opens = 0
+  const ipc: GitPanelIpcClient = {
+    gitOpen: async () => {
+      if (++opens === 1) throw new Error('Workspace temporarily unavailable')
+      return view
+    },
+    gitRescan: async () => assert.fail('no Rescan was requested'),
+    gitClose: async () => undefined,
+    onGitChanged: () => () => undefined,
+  }
+  const store = new Map()
+  const firstView = { view: null as GitProjectView | null, error: null as string | null }
+  const secondView = { ...firstView }
+  const first = acquireGitProjectSubscription('workspace', ipc, ({ view, error }) => Object.assign(firstView, { view, error }), store)
+  await Promise.resolve()
+  assert.match(firstView.error ?? '', /Workspace temporarily unavailable/)
+  const second = acquireGitProjectSubscription('workspace', ipc, ({ view, error }) => Object.assign(secondView, { view, error }), store)
+  await Promise.resolve()
+  assert.equal(opens, 2)
+  assert.deepEqual(firstView, { view, error: null })
+  assert.deepEqual(secondView, firstView)
+  first.dispose()
+  second.dispose()
+})
+
+test('overview groups listed linked worktrees under their main repo and unlisted sibling worktrees by repository group', () => {
+  const mainA = summary({ id: 'repo-1', name: 'app', relativePath: 'services/app', folder: 'D:\\ws\\services\\app', kind: 'nested' })
+  const wtA1 = summary({ id: 'repo-2', name: 'app-wt', relativePath: 'worktrees/app-wt', folder: 'D:\\ws\\worktrees\\app-wt', kind: 'nested', worktreeOf: 'repo-1', linkedWorktree: true })
+  const wtA2 = summary({ id: 'repo-3', name: 'desktop-fix-123456', relativePath: 'D:\\ws.worktrees\\desktop-fix-123456', folder: 'D:\\ws.worktrees\\desktop-fix-123456', kind: 'worktree', worktreeOf: 'repo-1', linkedWorktree: true })
+  const repoB = summary({ id: 'repo-4', name: 'app', relativePath: 'packages/app', folder: 'D:\\ws\\packages\\app', kind: 'nested' })
+  const ext1 = summary({ id: 'repo-5', name: 'ext-1', relativePath: 'ext-1', folder: 'D:\\ws\\ext-1', kind: 'nested', linkedWorktree: true, worktreeGroup: { id: 'grp-ext', name: 'shared-mono' } })
+  const ext2 = summary({ id: 'repo-6', name: 'ext-2', relativePath: 'ext-2', folder: 'D:\\ws\\ext-2', kind: 'nested', linkedWorktree: true, worktreeGroup: { id: 'grp-ext', name: 'shared-mono' } })
+  const lone = summary({ id: 'repo-7', name: 'solo-wt', relativePath: 'solo-wt', folder: 'D:\\ws\\solo-wt', kind: 'nested', linkedWorktree: true, worktreeGroup: { id: 'grp-solo', name: 'other-mono' } })
+
+  const groups = groupOverviewRepos([mainA, wtA2, wtA1, repoB, ext2, ext1, lone])
+  assert.equal(groups.length, 4)
+  assert.equal(groups[0]?.primary?.id, 'repo-1')
+  assert.deepEqual(groups[0]?.worktrees.map(item => item.id), ['repo-3', 'repo-2'])
+  assert.equal(groups[1]?.primary?.id, 'repo-4')
+  assert.deepEqual(groups[1]?.worktrees, [])
+  assert.equal(groups[2]?.primary, null)
+  assert.equal(groups[2]?.unlistedName, 'shared-mono')
+  assert.deepEqual(groups[2]?.worktrees.map(item => item.id), ['repo-5', 'repo-6'])
+  assert.equal(groups[3]?.primary?.id, 'repo-7', 'a single unlisted worktree renders standalone without a synthetic group header')
+  assert.deepEqual(groups[3]?.worktrees, [])
+})
+
+test('overviewStatus enforces precedence and never labels loading, stale, refreshing, needs-review, or unavailable as clean', () => {
+  const errRepo = summary({ state: 'error', statusLoaded: false, error: 'dubious ownership', branch: null, headOid: null })
+  const reviewRepo = summary({ state: 'needs-review', statusLoaded: false, branch: null, headOid: null })
+  const loadingRepo = summary({ state: 'ready', statusLoaded: false, branch: null, headOid: null })
+  const cleanRepo = summary({ state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 0 })
+  const parentRepo = summary({ kind: 'parent', state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 0 })
+  const conflictRepo = summary({ state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 2, conflictCount: 1, stagedCount: 1, merging: true })
+  const dirtyRepo = summary({ state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 2, stagedCount: 1, unstagedCount: 1, untrackedCount: 1, statusTruncated: true })
+
+  // Unavailable and needs-review are never masked by stale or refreshing.
+  assert.equal(overviewStatus(errRepo, { stale: true, refreshing: true }).kind, 'unavailable')
+  assert.equal(overviewStatus(reviewRepo, { stale: true, refreshing: true }).kind, 'needs-review')
+  assert.equal(overviewStatus(loadingRepo, { stale: true, refreshing: true }).kind, 'loading')
+  assert.equal(overviewStatus(cleanRepo, { stale: true, refreshing: true }).kind, 'stale')
+  assert.equal(overviewStatus(cleanRepo, { refreshing: true }).kind, 'refreshing')
+  assert.equal(overviewStatus(conflictRepo).kind, 'conflicts')
+  assert.match(overviewStatus(conflictRepo).label, /1 conflict/)
+  assert.match(overviewStatus(conflictRepo).detail ?? '', /merge in progress/)
+  assert.equal(overviewStatus(dirtyRepo).kind, 'changes')
+  assert.match(overviewStatus(dirtyRepo).detail ?? '', /1 staged · 1 changed · 1 untracked · list truncated/)
+  assert.equal(overviewStatus(cleanRepo).kind, 'clean')
+  assert.equal(overviewStatus(cleanRepo).label, 'Clean')
+  assert.equal(overviewStatus(parentRepo).label, 'Clean (tracked)')
+  assert.match(overviewStatus(parentRepo).detail ?? '', /Untracked files are not scanned/)
+})
+
+test('overviewBranchLabel distinguishes unborn repositories from unread or unavailable ones', () => {
+  assert.equal(overviewBranchLabel(summary({ state: 'error', statusLoaded: false, branch: null, headOid: null })), null)
+  assert.equal(overviewBranchLabel(summary({ state: 'needs-review', statusLoaded: false, branch: null, headOid: null })), null)
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: false, branch: null, headOid: null })), null)
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: 'main', headOid: null, detached: false })), 'main (no commits yet)')
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: null, headOid: null, detached: false })), 'No commits yet')
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: null, headOid: 'a'.repeat(40), detached: true })), 'Detached HEAD')
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: 'feat/x', headOid: 'a'.repeat(40), detached: false })), 'feat/x')
+})
+
+test('GitRepoOverview renders read-only grouped checkouts with distinct relative paths and zero write controls', () => {
+  const repos: GitRepoSummary[] = [
+    summary({ id: 'repo-1', name: 'service', relativePath: 'apps/service', branch: 'main', headOid: 'a'.repeat(40), statusLoaded: true, changeCount: 2, stagedCount: 1, unstagedCount: 1 }),
+    summary({ id: 'repo-2', name: 'service-wt', relativePath: 'worktrees/service-wt', branch: 'feat/wt', headOid: 'b'.repeat(40), statusLoaded: true, worktreeOf: 'repo-1', linkedWorktree: true, changeCount: 1, conflictCount: 1, merging: true }),
+    summary({ id: 'repo-3', name: 'service', relativePath: 'libs/service', branch: 'main', headOid: 'c'.repeat(40), statusLoaded: true, changeCount: 0 }),
+    summary({ id: 'repo-4', name: 'broken', relativePath: 'libs/broken', state: 'error', statusLoaded: false, branch: null, headOid: null, error: 'git status timed out' }),
+  ]
+  const html = renderToStaticMarkup(<GitRepoOverview repos={repos} selectedRepoId="repo-1" onSelect={() => undefined} />)
+  assert.match(html, /aria-label="Repositories overview"/)
+  assert.match(html, /apps\/service/)
+  assert.match(html, /libs\/service/)
+  assert.match(html, /worktrees\/service-wt/)
+  assert.match(html, /aria-label="Linked worktrees of service"/)
+  assert.match(html, /1 conflict/)
+  assert.match(html, /Unavailable/)
+  assert.match(html, /git status timed out/)
+  assert.doesNotMatch(html, /No commits yet/, 'errored repo is never mislabelled as unborn')
+  // Strictly read-only: only checkout selection buttons, never any write controls.
+  assert.equal((html.match(/<button /g) ?? []).length, 4)
+  assert.doesNotMatch(html, /\b(Stage|Unstage|Commit|Discard|Fetch|Pull|Push|Switch)\b/)
+
+  const staleHtml = renderToStaticMarkup(<GitRepoOverview repos={repos} selectedRepoId="repo-1" stale onSelect={() => undefined} />)
+  assert.match(staleHtml, /Showing the last known status/)
+  assert.doesNotMatch(staleHtml, />Clean</)
 })
 
 test('deliverBrowserPrompt reports failure when no terminal accepts the prompt insert instead of falsely claiming success', () => {
@@ -641,4 +878,148 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     insertText: (dest, text) => dest === 'tab-1' && text === 'ok',
   })
   assert.deepEqual(accepted, { ok: true, notice: 'Elements added to the prompt box.' })
+})
+
+test('panels open the workspace again once its folder is repaired, sharing one reopen', async () => {
+  const oldView: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: ['old folder'] }
+  const newView = { ...oldView, notes: ['new folder'] }
+  let openCalls = 0
+  let closeCalls = 0
+  const ipc: GitPanelIpcClient = {
+    gitOpen: async () => (++openCalls === 1 ? oldView : newView),
+    gitRescan: async () => oldView,
+    gitClose: async () => { closeCalls++ },
+    onGitChanged: () => () => undefined,
+  }
+  const store = new Map()
+  const panel = { view: null as GitProjectView | null }
+  const other = { view: null as GitProjectView | null }
+  const first = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store, 'D:/old')
+  const second = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(other, state), store, 'D:/old')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(openCalls, 1)
+  assert.equal(panel.view, oldView)
+  // Each panel re-acquires for the repaired folder; the first one to do so opens it again, once.
+  first.dispose()
+  const firstAgain = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store, 'D:/new')
+  second.dispose()
+  const secondAgain = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(other, state), store, 'D:/new')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(openCalls, 2)
+  assert.equal(closeCalls, 0, 'the subscription is never closed under a panel that still shows it')
+  assert.equal(panel.view, newView)
+  assert.equal(other.view, newView)
+  firstAgain.dispose()
+  secondAgain.dispose()
+  assert.equal(closeCalls, 1)
+})
+
+test('a folder repaired while the panel is still opening the old one is opened once that open settles', async () => {
+  const oldView: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: ['old folder'] }
+  const newView = { ...oldView, notes: ['new folder'] }
+  let resolveFirst!: (view: GitProjectView) => void
+  let openCalls = 0
+  const ipc: GitPanelIpcClient = {
+    gitOpen: () => (++openCalls === 1 ? new Promise<GitProjectView>(resolve => { resolveFirst = resolve }) : Promise.resolve(newView)),
+    gitRescan: async () => oldView,
+    gitClose: async () => undefined,
+    onGitChanged: () => () => undefined,
+  }
+  const store = new Map()
+  const panel = { view: null as GitProjectView | null }
+  const other = { view: null as GitProjectView | null }
+  const first = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store, 'D:/old')
+  // A second panel already sees the repaired folder while the first open is under way.
+  const second = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(other, state), store, 'D:/new')
+  resolveFirst(oldView)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(openCalls, 2, 'the new folder is opened after the old open settles')
+  assert.equal(panel.view, newView)
+  assert.equal(other.view, newView)
+  first.dispose()
+  second.dispose()
+})
+
+test('overview groups listed linked worktrees under their main repo and unlisted sibling worktrees by repository group', () => {
+  const mainA = summary({ id: 'repo-1', name: 'app', relativePath: 'services/app', folder: 'D:\\ws\\services\\app', kind: 'nested' })
+  const wtA1 = summary({ id: 'repo-2', name: 'app-wt', relativePath: 'worktrees/app-wt', folder: 'D:\\ws\\worktrees\\app-wt', kind: 'nested', worktreeOf: 'repo-1', linkedWorktree: true })
+  const wtA2 = summary({ id: 'repo-3', name: 'desktop-fix-123456', relativePath: 'D:\\ws.worktrees\\desktop-fix-123456', folder: 'D:\\ws.worktrees\\desktop-fix-123456', kind: 'worktree', worktreeOf: 'repo-1', linkedWorktree: true })
+  const repoB = summary({ id: 'repo-4', name: 'app', relativePath: 'packages/app', folder: 'D:\\ws\\packages\\app', kind: 'nested' })
+  const ext1 = summary({ id: 'repo-5', name: 'ext-1', relativePath: 'ext-1', folder: 'D:\\ws\\ext-1', kind: 'nested', linkedWorktree: true, worktreeGroup: { id: 'grp-ext', name: 'shared-mono' } })
+  const ext2 = summary({ id: 'repo-6', name: 'ext-2', relativePath: 'ext-2', folder: 'D:\\ws\\ext-2', kind: 'nested', linkedWorktree: true, worktreeGroup: { id: 'grp-ext', name: 'shared-mono' } })
+  const lone = summary({ id: 'repo-7', name: 'solo-wt', relativePath: 'solo-wt', folder: 'D:\\ws\\solo-wt', kind: 'nested', linkedWorktree: true, worktreeGroup: { id: 'grp-solo', name: 'other-mono' } })
+
+  const groups = groupOverviewRepos([mainA, wtA2, wtA1, repoB, ext2, ext1, lone])
+  assert.equal(groups.length, 4)
+  assert.equal(groups[0]?.primary?.id, 'repo-1')
+  assert.deepEqual(groups[0]?.worktrees.map(item => item.id), ['repo-3', 'repo-2'])
+  assert.equal(groups[1]?.primary?.id, 'repo-4')
+  assert.deepEqual(groups[1]?.worktrees, [])
+  assert.equal(groups[2]?.primary, null)
+  assert.equal(groups[2]?.unlistedName, 'shared-mono')
+  assert.deepEqual(groups[2]?.worktrees.map(item => item.id), ['repo-5', 'repo-6'])
+  assert.equal(groups[3]?.primary?.id, 'repo-7', 'a single unlisted worktree renders standalone without a synthetic group header')
+  assert.deepEqual(groups[3]?.worktrees, [])
+})
+
+test('overviewStatus enforces precedence and never labels loading, stale, refreshing, needs-review, or unavailable as clean', () => {
+  const errRepo = summary({ state: 'error', statusLoaded: false, error: 'dubious ownership', branch: null, headOid: null })
+  const reviewRepo = summary({ state: 'needs-review', statusLoaded: false, branch: null, headOid: null })
+  const loadingRepo = summary({ state: 'ready', statusLoaded: false, branch: null, headOid: null })
+  const cleanRepo = summary({ state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 0 })
+  const parentRepo = summary({ kind: 'parent', state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 0 })
+  const conflictRepo = summary({ state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 2, conflictCount: 1, stagedCount: 1, merging: true })
+  const dirtyRepo = summary({ state: 'ready', statusLoaded: true, headOid: 'a'.repeat(40), changeCount: 2, stagedCount: 1, unstagedCount: 1, untrackedCount: 1, statusTruncated: true })
+
+  // Unavailable and needs-review are never masked by stale or refreshing.
+  assert.equal(overviewStatus(errRepo, { stale: true, refreshing: true }).kind, 'unavailable')
+  assert.equal(overviewStatus(reviewRepo, { stale: true, refreshing: true }).kind, 'needs-review')
+  assert.equal(overviewStatus(loadingRepo, { stale: true, refreshing: true }).kind, 'loading')
+  assert.equal(overviewStatus(cleanRepo, { stale: true, refreshing: true }).kind, 'stale')
+  assert.equal(overviewStatus(cleanRepo, { refreshing: true }).kind, 'refreshing')
+  assert.equal(overviewStatus(conflictRepo).kind, 'conflicts')
+  assert.match(overviewStatus(conflictRepo).label, /1 conflict/)
+  assert.match(overviewStatus(conflictRepo).detail ?? '', /merge in progress/)
+  assert.equal(overviewStatus(dirtyRepo).kind, 'changes')
+  assert.match(overviewStatus(dirtyRepo).detail ?? '', /1 staged · 1 changed · 1 untracked · list truncated/)
+  assert.equal(overviewStatus(cleanRepo).kind, 'clean')
+  assert.equal(overviewStatus(cleanRepo).label, 'Clean')
+  assert.equal(overviewStatus(parentRepo).label, 'Clean (tracked)')
+  assert.match(overviewStatus(parentRepo).detail ?? '', /Untracked files are not scanned/)
+})
+
+test('overviewBranchLabel distinguishes unborn repositories from unread or unavailable ones', () => {
+  assert.equal(overviewBranchLabel(summary({ state: 'error', statusLoaded: false, branch: null, headOid: null })), null)
+  assert.equal(overviewBranchLabel(summary({ state: 'needs-review', statusLoaded: false, branch: null, headOid: null })), null)
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: false, branch: null, headOid: null })), null)
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: 'main', headOid: null, detached: false })), 'main (no commits yet)')
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: null, headOid: null, detached: false })), 'No commits yet')
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: null, headOid: 'a'.repeat(40), detached: true })), 'Detached HEAD')
+  assert.equal(overviewBranchLabel(summary({ state: 'ready', statusLoaded: true, branch: 'feat/x', headOid: 'a'.repeat(40), detached: false })), 'feat/x')
+})
+
+test('GitRepoOverview renders read-only grouped checkouts with distinct relative paths and zero write controls', () => {
+  const repos: GitRepoSummary[] = [
+    summary({ id: 'repo-1', name: 'service', relativePath: 'apps/service', branch: 'main', headOid: 'a'.repeat(40), statusLoaded: true, changeCount: 2, stagedCount: 1, unstagedCount: 1 }),
+    summary({ id: 'repo-2', name: 'service-wt', relativePath: 'worktrees/service-wt', branch: 'feat/wt', headOid: 'b'.repeat(40), statusLoaded: true, worktreeOf: 'repo-1', linkedWorktree: true, changeCount: 1, conflictCount: 1, merging: true }),
+    summary({ id: 'repo-3', name: 'service', relativePath: 'libs/service', branch: 'main', headOid: 'c'.repeat(40), statusLoaded: true, changeCount: 0 }),
+    summary({ id: 'repo-4', name: 'broken', relativePath: 'libs/broken', state: 'error', statusLoaded: false, branch: null, headOid: null, error: 'git status timed out' }),
+  ]
+  const html = renderToStaticMarkup(<GitRepoOverview repos={repos} selectedRepoId="repo-1" onSelect={() => undefined} />)
+  assert.match(html, /aria-label="Repositories overview"/)
+  assert.match(html, /apps\/service/)
+  assert.match(html, /libs\/service/)
+  assert.match(html, /worktrees\/service-wt/)
+  assert.match(html, /aria-label="Linked worktrees of service"/)
+  assert.match(html, /1 conflict/)
+  assert.match(html, /Unavailable/)
+  assert.match(html, /git status timed out/)
+  assert.doesNotMatch(html, /No commits yet/, 'errored repo is never mislabelled as unborn')
+  // Strictly read-only: only checkout selection buttons, never any write controls.
+  assert.equal((html.match(/<button /g) ?? []).length, 4)
+  assert.doesNotMatch(html, /\b(Stage|Unstage|Commit|Discard|Fetch|Pull|Push|Switch)\b/)
+
+  const staleHtml = renderToStaticMarkup(<GitRepoOverview repos={repos} selectedRepoId="repo-1" stale onSelect={() => undefined} />)
+  assert.match(staleHtml, /Showing the last known status/)
+  assert.doesNotMatch(staleHtml, />Clean</)
 })

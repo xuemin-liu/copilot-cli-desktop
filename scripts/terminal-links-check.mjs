@@ -1,5 +1,6 @@
 // Real Electron IPC/preload, React and xterm mouse-click regression. Only the
 // main handlers are fixtures; file resolution is covered by main-lifecycle tests.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
@@ -19,16 +20,20 @@ if (!process.versions.electron) {
       import { StrictMode, useState } from 'react';
       import { TerminalPane } from './src/renderer/components/TerminalPane';
       import { SessionStoppedNotice } from './src/renderer/components/SessionStoppedNotice';
-      import './src/renderer/styles.css';
       import '@xterm/xterm/css/xterm.css';
+      import './src/renderer/styles.css';
       window.unhandled = [];
       window.addEventListener('unhandledrejection', event => window.unhandled.push(String(event.reason)));
       function Fixture() {
         const [active, setActive] = useState(true);
+        // The link checks show the restart notice alongside the terminal. The geometry checks toggle the real stopped state.
+        const [stopped, setStopped] = useState(null);
         window.setActive = setActive;
-        return <div className="session-terminal session-terminal-with-bar" style={{ height: '100vh' }}>
-          <TerminalPane tabId="tab-1" active={active} sessionProcessId={1} />
-          <SessionStoppedNotice tab={{ status: 'crashed', remote: false }} hasText focused={false} onRestart={() => { window.restarted = true; }} onShowLog={() => {}} />
+        window.setStopped = setStopped;
+        const showBar = stopped !== false;
+        return <div className={showBar ? 'session-terminal session-terminal-with-bar' : 'session-terminal'} style={{ height: '100vh' }}>
+          <TerminalPane tabId="tab-1" active={active} stopped={stopped === true} sessionProcessId={1} />
+          {showBar && <SessionStoppedNotice tab={{ status: 'crashed', remote: false }} hasText focused={false} onRestart={() => { window.restarted = true; }} onShowLog={() => {}} />}
         </div>;
       }
       createRoot(document.getElementById('root')).render(<StrictMode><Fixture /></StrictMode>);
@@ -46,6 +51,8 @@ if (!process.versions.electron) {
   } finally { clearTimeout(timeout) }
 } else {
   const { app, BrowserWindow, ipcMain } = await import('electron')
+  // Keep xterm rendering while another desktop window covers the inactive fixture.
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
   app.setPath('userData', join(artifacts, 'user-data'))
   void run().catch(error => { console.error(error); app.exit(1) })
   async function run() {
@@ -60,7 +67,9 @@ if (!process.versions.electron) {
     const hyperlink = (label, target) => `\u001b]8;id=copilot;${target}\u001b\\${label}\u001b]8;;\u001b\\`
     ipcMain.handle('desktop:get-tab-snapshot', () => ({ sequence: 0, data: '\u001b[?1003h\u001b[?1006h' + [
       'https://example.com/', 'src/missing.txt', '`./folder with spaces/example.txt`', '`node dist/src/cli/cli.js`', 'src/app.ts:42:7 - error', String.raw`"C:\My Repo\lib\file.ts:9:3" failed`,
+      'docs/my notes.md:12:4', '`docs/my guide.md`',
       hyperlink('Read the guide', 'README.md'), hyperlink('View application', 'src/app.ts#L42-L44'),
+      hyperlink('Open spaced URI', 'file:///D:/repo/my%20file.md#L10'),
       hyperlink('Open website', 'https://example.com/docs'), hyperlink('Unrecognized target', 'javascript:alert(1)'),
       hyperlink('src/fallback.ts', 'file://server/share'),
     ].join('\r\n') }))
@@ -97,13 +106,16 @@ if (!process.versions.electron) {
     }
     const notice = () => ui('document.querySelector(".terminal-link-error")?.textContent ?? null')
     const preview = () => ui('document.querySelector(".terminal-link-preview")?.textContent ?? null')
-    const locate = async text => {
+    const locate = async (text, { exactRow = false } = {}) => {
       window.webContents.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 })
       await delay(100)
       const point = await ui(`(() => {
         const text = ${JSON.stringify(text)};
         const normalize = value => value.replace(/\\u00a0/g, ' ');
-        const row = Array.from(document.querySelectorAll('.xterm-rows > div')).find(row => normalize(row.textContent).includes(text));
+        const row = Array.from(document.querySelectorAll('.xterm-rows > div')).find(row => {
+          const rendered = normalize(row.textContent);
+          return ${exactRow} ? rendered.trimEnd() === text : rendered.includes(text);
+        });
         if (!row) throw new Error('Missing row: ' + text);
         let offset = normalize(row.textContent).indexOf(text) + 3;
         const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
@@ -126,8 +138,8 @@ if (!process.versions.electron) {
       await delay(150)
       return point
     }
-    const clickLink = async (text, modifiers = []) => {
-      const point = await locate(text)
+    const clickLink = async (text, modifiers = [], options) => {
+      const point = await locate(text, options)
       window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, modifiers, ...point })
       window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, modifiers, ...point })
       await delay(100)
@@ -135,11 +147,14 @@ if (!process.versions.electron) {
     try {
       window.showInactive()
       await window.loadFile(join(artifacts, 'index.html'))
+      // Electron persists zoom for the fixture's origin. Link input uses its unzoomed coordinates.
+      window.webContents.setZoomFactor(1)
       await until(() => ui('document.querySelector(".xterm-rows")?.textContent.includes("folder with spaces")'), 'terminal output')
       await delay(300)
       // From here on nothing changes the window, so nothing may change the terminal's size: not a click, not a notice.
       const size = sizes.at(-1)
       assert.ok(size, 'the terminal reported its size once it was laid out')
+      const initialContentSize = window.getContentSize()
       const terminalBox = () => ui('(() => { const r = document.querySelector(".terminal-viewport").getBoundingClientRect(); return [Math.round(r.top), Math.round(r.height), Math.round(r.width)].join() })()')
       const box = await terminalBox()
       sizes.length = 0
@@ -193,6 +208,10 @@ if (!process.versions.electron) {
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42, column: 7 } })
       await clickLink('My Repo')
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: String.raw`C:\My Repo\lib\file.ts`, location: { line: 9, column: 3 } })
+      await clickLink('docs/my notes.md:12:4')
+      assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'docs/my notes.md', location: { line: 12, column: 4 } })
+      await clickLink('docs/my guide.md')
+      assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'docs/my guide.md' })
       await clickLink('src/app.ts', ['control'])
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42, column: 7, reveal: true } })
       written.length = 0
@@ -215,6 +234,14 @@ if (!process.versions.electron) {
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42 } })
       await clickLink('View application', ['control'])
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42, reveal: true } })
+      {
+        const point = await locate('Open spaced URI')
+        assert.equal(await until(preview, 'hover preview for local file:// URI with spaces'), 'D:/repo/my file.md:10')
+        window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+        window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+        await delay(100)
+        assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'D:/repo/my file.md', location: { line: 10 } })
+      }
       // Hovering a web link whose label hides the URL discloses the destination without resizing the terminal.
       {
         const point = await locate('Open website')
@@ -318,15 +345,29 @@ if (!process.versions.electron) {
         const terminal = document.querySelector('.terminal-viewport')
         const viewport = terminal.querySelector('.xterm-viewport')
         const track = terminal.querySelector('.xterm-scrollable-element > .scrollbar.vertical')
-        const slider = track.querySelector('.slider').getBoundingClientRect()
+        const thumb = track.querySelector('.slider')
+        const slider = thumb.getBoundingClientRect()
         const screen = terminal.querySelector('.xterm-screen').getBoundingClientRect()
         const area = track.getBoundingClientRect()
+        const opening = terminal.getBoundingClientRect()
         const style = getComputedStyle(track)
+        const outerStyle = getComputedStyle(terminal)
         return {
           visible: style.opacity === '1' && style.pointerEvents !== 'none',
           nativeScrollbarWidth: getComputedStyle(viewport).scrollbarWidth,
+          outerScrollbarWidth: outerStyle.scrollbarWidth,
+          outerScrollbarColor: outerStyle.scrollbarColor,
+          outerOverflow: outerStyle.overflow,
+          outerOffset: [terminal.scrollLeft, terminal.scrollTop],
+          outerScrollsX: terminal.scrollWidth > terminal.clientWidth,
+          outerScrollsY: terminal.scrollHeight > terminal.clientHeight,
           aligned: Math.abs(area.top - screen.top) < 1 && Math.abs(area.bottom - screen.bottom) < 1
-            && area.right <= terminal.getBoundingClientRect().right,
+            && area.right <= opening.right,
+          clearOfText: area.left >= screen.right - 0.5,
+          thumbFits: slider.left >= opening.left - 0.5 && slider.right <= opening.left + terminal.clientWidth + 0.5
+            && slider.top >= opening.top - 0.5 && slider.bottom <= opening.top + terminal.clientHeight + 0.5,
+          thumbEdgesReachable: [slider.left + 1, slider.right - 1].every(x =>
+            thumb.contains(document.elementFromPoint(x, slider.top + slider.height / 2))),
           x: Math.round(slider.x + slider.width / 2),
           y: Math.round(slider.y + slider.height / 2),
           top: Math.ceil(area.top),
@@ -351,8 +392,89 @@ if (!process.versions.electron) {
       window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 2, data: '\u001b[3J' })
       await until(async () => !(await scrollbar()).visible, 'scrollbar disappears after clearing scrollback')
 
+      await ui('window.setStopped(false)')
+      window.webContents.setZoomFactor(1.25)
+      window.setContentSize(640, 400)
+      const liveSize = await until(() => sizes.at(-1) !== size && sizes.at(-1), 'live terminal refits at fractional zoom')
+      const cols = Number(liveSize.split('x')[0])
+      const colorRow = '\u001b[48;2;225;220;235m' + ' '.repeat(cols - 1) + '│\u001b[0m'
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 3,
+        // Begin with a fresh viewport after the earlier drag to the top of scrollback.
+        data: '\u001bc' + Array.from({ length: 100 }, (_, index) => index % 2 ? colorRow : `Narrow history ${index}`).join('\r\n') + '\r\nNarrow history end',
+      })
+      await until(() => ui('document.querySelector(".xterm-rows").textContent.includes("Narrow history end")'), 'full-width rows reach scrollback')
+      const liveTrack = await scrollbar()
+      assert.equal(liveTrack.visible && liveTrack.clearOfText && liveTrack.thumbFits && liveTrack.thumbEdgesReachable, true, 'the live thumb has its full width beside the final cell')
+      assert.equal(liveTrack.outerScrollsX || liveTrack.outerScrollsY, false, 'the live pane has one scroll surface')
+
+      await ui('window.setStopped(true)')
+      const stoppedAtLiveWidth = await until(async () => {
+        const state = await scrollbar()
+        return state.outerOverflow === 'auto' && state.outerScrollsY && state
+      }, 'the stopped notice displaces rows from the frozen grid')
+      assert.equal(stoppedAtLiveWidth.outerScrollsX, false, 'stopping at the same width does not scroll into trailing padding')
+      window.setContentSize(420, 280)
+      await until(async () => { const state = await scrollbar(); return state.outerScrollsX && state.outerScrollsY }, 'the stopped viewport can pan over the frozen screen')
+      assert.equal(sizes.at(-1), liveSize, 'stopping and narrowing preserve the terminal grid')
+      assert.equal((await scrollbar()).clearOfText, true, 'the stopped thumb does not overlap the preserved terminal cells')
+      await ui(`(() => {
+        const viewport = document.querySelector('.terminal-viewport');
+        viewport.scrollTo(viewport.scrollWidth, viewport.scrollHeight);
+      })()`)
+      const stoppedTrack = await scrollbar()
+      assert.equal(stoppedTrack.outerScrollbarWidth, 'thin', 'the stopped scrollbars use unobtrusive chrome')
+      assert.notEqual(stoppedTrack.outerScrollbarColor, 'auto', 'the stopped scrollbars use the terminal palette')
+      assert.equal(stoppedTrack.thumbFits && stoppedTrack.thumbEdgesReachable, true, 'both edges of the stopped thumb can be reached by scrolling')
+      await writeFile(join(artifacts, 'stopped-scrollback.png'), (await window.webContents.capturePage()).toPNG())
+
+      await ui('window.setStopped(false)')
+      await until(() => sizes.at(-1) !== liveSize, 'resuming refits at the new size')
+      const resumedTrack = await scrollbar()
+      assert.equal(resumedTrack.clearOfText && resumedTrack.thumbFits, true, 'after resuming the thumb fits again')
+      assert.equal(resumedTrack.outerOverflow, 'hidden', 'resuming removes the outer native scrollbars')
+      assert.deepEqual(resumedTrack.outerOffset, [0, 0], 'resuming resets both scroll offsets from the frozen view')
+
+      const wrapCols = Number(size.split('x')[0])
+      window.webContents.setZoomFactor(1)
+      window.setContentSize(...initialContentSize)
+      await until(() => Number(sizes.at(-1).split('x')[0]) === wrapCols, 'unzoomed terminal refits for wrapped click cases')
+      const widePrefix = './wideSegment/'
+      const wideFirstRow = widePrefix + 'a'.repeat(wrapCols - widePrefix.length - 1)
+      const wideSecondRow = '界target.ts:42:7'
+      const locationPrefix = 'src/locationSegment/'
+      const locationFirstRow = locationPrefix + 'b'.repeat(wrapCols - locationPrefix.length - '.ts'.length) + '.ts'
+      const locationSecondRow = ':43:8'
+      const oscFirstRow = 'docs/'
+      const oscSecondRow = 'sub/target.ts'
+      const oscPath = oscFirstRow + oscSecondRow
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 4,
+        // Clear scrollback and restore mouse reporting after the full reset above.
+        data: '\u001b[3J\u001b[2J\u001b[H\u001b[?1003h\u001b[?1006h' + [
+          wideFirstRow + wideSecondRow,
+          locationFirstRow + locationSecondRow,
+          hyperlink(`${oscFirstRow}\r\n${oscSecondRow}`, `${oscPath}:12:3`),
+        ].join('\r\n'),
+      })
+      for (const [first, second, text, line, column] of [
+        [wideFirstRow, wideSecondRow, wideFirstRow + '界target.ts', 42, 7],
+        [locationFirstRow, locationSecondRow, locationFirstRow, 43, 8],
+        [oscFirstRow, oscSecondRow, oscPath, 12, 3],
+      ]) {
+        await until(() => ui(`(() => {
+          const rows = Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent.replace(/\\u00a0/g, ' ').trimEnd());
+          const first = rows.indexOf(${JSON.stringify(first)});
+          return first >= 0 && rows[first + 1] === ${JSON.stringify(second)};
+        })()`), `adjacent terminal rows for ${second}`)
+        for (const row of [first, second]) {
+          written.length = 0
+          await clickLink(row, [], { exactRow: true })
+          assert.deepEqual(calls.splice(0), [{ type: 'path', tabId: 'tab-1', text, location: { line, column } }], `click on ${row}`)
+          assert.deepEqual(written.filter(leftButton), [], 'wrapped link clicks are consumed')
+        }
+      }
+
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb'] }, null, 2))
-      console.log('PASS: Electron terminal links, feedback, and scrollback scrollbar')
+      console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
     } catch (error) {
       console.error(error)
       console.error(JSON.stringify({ mode, calls, notice: await notice() }))

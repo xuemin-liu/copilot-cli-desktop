@@ -3,10 +3,13 @@
 // and checks that the tabs come back showing the right worktree's file.
 // With --asar=<path to app.asar> the main process, renderer and viewer script are the packaged ones, read from inside the
 // archive: this proves the viewer script that is loaded on first use is found in a packaged build, with no network.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
+import fileSystem from 'node:fs/promises'
 import { mkdir, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { makePdf } from './pdf-fixture.mjs'
 
@@ -18,15 +21,32 @@ if (!process.versions.electron) {
   await mkdir(out, { recursive: true })
   const directory = join(out, `run-${Date.now()}`)
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
-  for (const pass of ['1', '2']) {
-    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter(arg => arg.startsWith('--asar=')), directory, pass], { env, stdio: 'inherit', windowsHide: true })
+  for (const pass of process.argv.includes('--quote-only') ? ['quote'] : ['1', '2', 'quote']) {
+    if (pass === 'quote') {
+      const bin = join(directory, 'bin')
+      await mkdir(bin, { recursive: true })
+      if (process.platform === 'win32') await fileSystem.copyFile(process.execPath, join(bin, 'agy.exe'))
+      else await symlink(process.execPath, join(bin, 'agy'))
+      const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
+      env[key] = bin + delimiter + env[key]
+      env.ANTIGRAVITY_GEMINI_DIR = join(directory, 'gemini')
+      delete env.SHELL
+      // A real PTY with a predictable idle screen. Record every input byte, including any accidental Enter.
+      await writeFile(join(directory, 'prompt.cjs'), String.raw`
+const fs = require('node:fs')
+process.stdin.setRawMode(true)
+process.stdin.on('data', data => fs.appendFileSync(__dirname + '/' + process.pid + '.log', data))
+process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\r\n? for shortcuts')
+`)
+    }
+    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter(arg => arg.startsWith('--asar=')), pass === 'quote' ? join(directory, 'quote') : directory, pass], { env, stdio: 'inherit', windowsHide: true })
     const timer = setTimeout(() => child.kill(), 240_000)
     try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, `pass ${pass} failed`) }
     finally { clearTimeout(timer) }
   }
-  console.log(`PASS: File tabs in the real app, across a restart${process.argv.some(arg => arg.startsWith('--asar=')) ? ' (packaged archive)' : ''}`)
+  if (!process.argv.includes('--quote-only')) console.log(`PASS: File tabs in the real app, across a restart${process.argv.some(arg => arg.startsWith('--asar=')) ? ' (packaged archive)' : ''}`)
 } else {
-  const { app, BrowserWindow, shell, clipboard } = await import('electron')
+  const { app, BrowserWindow, shell, clipboard, dialog } = await import('electron')
   const [directory, pass] = process.argv.slice(-2)
   const asar = process.argv.find(arg => arg.startsWith('--asar='))?.slice('--asar='.length)
   const built = path => asar ? pathToFileURL(join(resolve(asar), 'dist', 'src', 'main', path)).href : `../dist/src/main/${path}`
@@ -34,23 +54,24 @@ if (!process.versions.electron) {
   void run().catch(error => { console.error(error); app.exit(1) })
 
   async function run() {
-    const workspace = join(directory, 'workspace'), worktree = join(directory, 'linked-worktree'), outside = join(directory, 'outside')
+    const workspace = join(directory, 'workspace'), worktree = join(workspace, 'worktrees', 'linked-worktree'), outside = join(directory, 'outside')
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const revealed = []
     shell.showItemInFolder = path => { revealed.push(path) }
     const openedWithApp = []
     shell.openPath = async path => { openedWithApp.push(path); return '' }
-    if (pass === '1') {
+    if (pass === '1' || pass === 'quote') {
       await mkdir(join(directory, 'userdata'), { recursive: true })
       await mkdir(join(directory, 'copilot-home'), { recursive: true })
       await mkdir(join(workspace, 'src'), { recursive: true })
       await mkdir(join(workspace, 'docs', 'img'), { recursive: true })
       await mkdir(join(workspace, 'folder with spaces'))
+      await mkdir(join(workspace, 'worktrees'))
       await mkdir(outside)
-      execFileSync('git', ['init', '-q'], { cwd: workspace })
-      await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '   comment */', ''].join('\n'))
-      await writeFile(join(workspace, 'folder with spaces', 'notes.txt'), 'plain notes\nsecond line\n')
+      execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
+      await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '', '   comment */', ''].join('\n'))
+      await writeFile(join(workspace, 'folder with spaces', 'notes.txt'), '\nplain notes\n\n\nsecond line\n' + 'more text\n'.repeat(100))
       await writeFile(join(workspace, 'docs', 'img', 'dot.png'), PNG)
       await writeFile(join(workspace, 'docs', 'other.md'), '# Other page\n')
       await writeFile(join(workspace, 'docs', 'guide.md'), [
@@ -69,13 +90,14 @@ if (!process.versions.electron) {
       await writeFile(join(outside, 'secret.txt'), 'outside secret\n')
       await writeFile(join(outside, 'secret.png'), PNG)
       await symlink(outside, join(workspace, 'escape'), 'junction')
-      execFileSync('git', ['add', 'src', 'docs'], { cwd: workspace })
-      execFileSync('git', ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace })
-      execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace })
+      execFileSync('git', ['add', 'src', 'docs'], { cwd: workspace, stdio: 'pipe' })
+      execFileSync('git', ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace, stdio: 'pipe' })
+      execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(worktree, 'src', 'app.ts'), '// worktree version\nexport const where = "worktree"\n')
       const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import(built('desktop-config.js'))
       const profile = createWorkspaceProfile(workspace)
-      await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
+      const alternateProfile = { ...createWorkspaceProfile(outside), manualSessionStart: true }
+      await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, alternateProfile], activeProfileId: profile.id,
         closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     }
     await import(built('main.js'))
@@ -102,12 +124,91 @@ if (!process.versions.electron) {
     }
     const panel = '.tool-file-host:not([hidden])'
     const q = (selector, expression = 'element') => ui(`(() => { const element = document.querySelector(${JSON.stringify(`${panel} ${selector}`)}); return element ? ${expression} : null })()`)
+    const checkSelectionCopy = async (expected, label) => {
+      await clipboard.writeText('before copy')
+      win.webContents.copy()
+      for (let index = 0; index < 50 && await clipboard.readText() === 'before copy'; index++) await delay(20)
+      assert.ok((await clipboard.readText()).replace(/\r\n?/g, '\n') === expected, `Copied source differs from ${label}`)
+      const [item] = await clipboard.read()
+      if (item?.types.includes('text/html')) {
+        const html = await (await item.getType('text/html')).text()
+        assert.ok(!/class="file-ln"[^>]*>\d+/.test(html), 'no gutter numbers in rich text')
+      }
+      await ui('getSelection().removeAllRanges()')
+    }
+    const checkSourceCopy = async path => {
+      const expected = (await readFile(join(workspace, path), 'utf8')).replace(/\r\n?/g, '\n')
+      await q('.file-code', `(() => {
+        element.focus()
+        element.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }))
+      })()`)
+      await checkSelectionCopy(expected, path)
+    }
     const click = label => ui(`[...document.querySelectorAll(${JSON.stringify(`${panel} button`)})].find(button => button.textContent === ${JSON.stringify(label)}).click()`)
     const buttons = () => ui(`[...document.querySelectorAll(${JSON.stringify(`${panel} .file-panel-actions button, ${panel} .file-card button`)})].map(button => button.textContent)`)
     const profileId = await ui('window.copilotDesktop.getState().then(state => state.activeProfileId)')
     const tools = async () => (await ui('window.copilotDesktop.toolsState()')).projects.find(project => project.profileId === profileId)
     const fileTabs = async () => (await tools()).tabs.filter(tab => tab.kind === 'file')
     const action = value => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(profileId)}, ${JSON.stringify(value)})`)
+    const activateSession = id => ui(`window.copilotDesktop.activateTab(${JSON.stringify(id)})`)
+    const activateWorkspace = id => ui(`window.copilotDesktop.activateProfile(${JSON.stringify(id)})`)
+    const folderPanel = '.workspace-folder-panel:not([hidden])'
+    const folderPath = folderPanel + ' .workspace-folder-path'
+    const backToFolder = `[...document.querySelectorAll(${JSON.stringify(panel + ' .file-panel-actions button')})].find(button => button.textContent === 'Back to folder')`
+    const folderItem = name => `[...document.querySelectorAll(${JSON.stringify(folderPanel + ' .workspace-folder-entries button')})].find(button => button.title === ${JSON.stringify(name)})`
+    const chooseFolderItem = async name => { await until(folderItem(name), `folder entry ${name}`); await ui(`${folderItem(name)}.click()`) }
+    const folderAction = label => `[...document.querySelectorAll(${JSON.stringify(folderPanel + ' .workspace-folder-toolbar button')})].find(button => button.textContent === ${JSON.stringify(label)})`
+    const goUp = () => ui(`${folderAction('Up')}.click()`)
+    const pressEnter = async target => {
+      await until(target, 'control is ready for keyboard input')
+      await ui(`${target}.focus()`)
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+      win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+    }
+    const launchFolder = async () => {
+      const launcher = '.workspace-tools:not([hidden]) .tool-launcher'
+      if (!await ui(`!!document.querySelector(${JSON.stringify(launcher)})`)) {
+        await ui(`(document.querySelector('.workspace-tools:not([hidden]) [aria-label="New tab"]') ?? document.querySelector('.session-tools-toggle')).click()`)
+      }
+      await until(`document.querySelector(${JSON.stringify(launcher)})`, 'right-sidebar New tab launcher')
+      await ui(`[...document.querySelectorAll(${JSON.stringify(launcher + ' button')})].find(button => button.querySelector('strong')?.textContent === 'Workspace Folder').click()`)
+      await until(`document.querySelector(${JSON.stringify(folderPanel)})`, 'Workspace Folder is selected')
+      const project = await tools()
+      const folderTab = project.tabs.find(tab => tab.id === project.activeId)
+      assert.equal(folderTab.kind, 'folder')
+      return folderTab
+    }
+    const locationEndsWith = suffix => `document.querySelector(${JSON.stringify(folderPath)})?.title.endsWith(${JSON.stringify(suffix)})`
+    const verifyDelayedOpenCanceled = async (folder, changeSelection, label) => {
+      await until(folderItem('app.ts'), 'src is ready for another open')
+      const originalRealpath = fileSystem.realpath
+      let beginOpen, resumeOpen
+      const openStarted = new Promise(done => { beginOpen = done })
+      const pauseOpen = new Promise(done => { resumeOpen = done })
+      fileSystem.realpath = async (path, ...args) => {
+        if (path === workspace) {
+          fileSystem.realpath = originalRealpath
+          syncBuiltinESMExports()
+          beginOpen()
+          await pauseOpen
+        }
+        return originalRealpath(path, ...args)
+      }
+      syncBuiltinESMExports()
+      const staleOpen = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(profileId)}, ${JSON.stringify(folder.id)}, 'src/app.ts')`)
+      try {
+        await Promise.race([openStarted, staleOpen.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
+        await changeSelection()
+      } finally {
+        fileSystem.realpath = originalRealpath
+        syncBuiltinESMExports()
+        resumeOpen()
+      }
+      assert.deepEqual(await staleOpen, { ok: false, reason: 'canceled' }, label)
+      assert.equal((await tools()).activeId, folder.id)
+      await until(locationEndsWith(' / src'), 'the newer folder selection is shown')
+    }
     await until('document.querySelector(".session-pane")', 'initial session tab')
 
     if (pass === '2') {
@@ -116,13 +217,20 @@ if (!process.versions.electron) {
       assert.deepEqual(tabs.map(tab => tab.file.path), ['src/app.ts', 'src/app.ts'], 'both files with the same relative path came back')
       const [main, linked] = tabs
       assert.notEqual(main.file.root, linked.file.root)
+      const folder = (await tools()).tabs.find(tab => tab.kind === 'folder')
+      assert.ok(folder, 'Workspace Folder comes back after restart')
+      await action({ type: 'select', id: folder.id })
+      await until(folderItem('src'), 'restored folder starts at the workspace root')
+      assert.equal(await ui(`${folderAction('Up')}.disabled`), true)
       await action({ type: 'select', id: main.id })
       await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('main version')`, 'restored main file')
       await action({ type: 'select', id: linked.id })
       await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('worktree version')`, 'restored worktree file')
+      assert.equal(await ui(`Boolean(${backToFolder})`), false, 'a restored File tab has no previous folder opener')
+      assert.ok(tabs.every(tab => tab.originFolderId === undefined))
       await shot('restored-worktree-tab.png')
       // The worktree goes away: the tab stays and says so; it is not dropped, and it does not fall back to the main file.
-      execFileSync('git', ['worktree', 'remove', '--force', worktree], { cwd: workspace })
+      execFileSync('git', ['worktree', 'remove', '--force', worktree], { cwd: workspace, stdio: 'pipe' })
       await click('Reload')
       await until(`document.querySelector(${JSON.stringify(`${panel} .file-panel-status`)})?.textContent.includes('no longer')`, 'missing root state')
       assert.equal((await fileTabs()).length, 2, 'a tab whose root is gone is kept')
@@ -139,25 +247,177 @@ if (!process.versions.electron) {
     const session = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
     const open = (path, location, source = { tabId: session }) => ui(`window.copilotDesktop.openFile(${JSON.stringify(source)}, ${JSON.stringify(path)}, ${JSON.stringify(location ?? null)})`)
 
+    if (pass === 'quote') {
+      process.env.NODE_REPL_EXTERNAL_MODULE = resolve(directory, '..', 'prompt.cjs')
+      const tabs = () => ui('window.copilotDesktop.getState().then(state => state.tabs)')
+      const start = async title => {
+        await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profileId)}, ${JSON.stringify(title)}, { cli: 'antigravity' })`)
+        for (let count = 0; count < 150; count++) {
+          const tab = (await tabs()).find(tab => tab.title === title)
+          if (tab?.screenActivity === 'idle') return tab
+          await delay(100)
+        }
+        throw new Error('No fixture prompt: ' + JSON.stringify(await tabs()))
+      }
+      const other = await start('Other')
+      const target = await start('Quote')
+      const log = tab => readFile(resolve(directory, '..', tab.processId + '.log'), 'utf8').catch(() => '')
+      const quoteButton = `[...document.querySelectorAll('${panel} button')].find(b => b.textContent === 'Quote in prompt')`
+      const select = async () => {
+        await q('.file-code', `(() => {
+          const cells = element.querySelectorAll('.file-lc')
+          const range = document.createRange()
+          range.setStart(cells[5].querySelector('span').firstChild, 3)
+          range.setEnd(cells[7].querySelector('span').firstChild, 10)
+          getSelection().removeAllRanges()
+          getSelection().addRange(range)
+        })()`)
+        await until(`${quoteButton}?.disabled === false`, 'source selection can be quoted')
+      }
+      const notice = text => `document.querySelector('${panel} .file-panel-notice')?.textContent.includes(${JSON.stringify(text)})`
+      const show = async path => {
+        assert.deepEqual(await open(path, null, { tabId: target.id }), { ok: true })
+        await until(`document.querySelector('${panel} .file-code .hljs-comment')`, 'highlighted source')
+        await delay(500)
+      }
+      await show('src/app.ts')
+      await click('Wrap')
+      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(target.id)}, 'Explain')`)
+      let confirm = async () => ({ response: 1 })
+      dialog.showMessageBox = (window, options) => options.title === 'Quote in prompt' ? confirm() : Promise.resolve({ response: 0 })
+      await select()
+      await click('Quote in prompt')
+      await until(notice('Quote added'), 'quote appended to draft')
+      const fence = '```'
+      const expected = 'Explain\x1b[200~\n\nFrom src/app.ts:6–8\n' + fence + '\na block\n\n   comment\n' + fence + '\x1b[201~'
+      await delay(150)
+      assert.equal(await log(target), expected)
+      await writeFile(join(workspace, 'src', 'app.ts'), (await readFile(join(workspace, 'src', 'app.ts'), 'utf8')) + '// changed\n')
+      await until(notice('Select the text again'), 'refresh drops the selection')
+      assert.equal(await ui(quoteButton + '.disabled'), true)
+      await select()
+      let switched
+      const switchDone = new Promise(resolve => { switched = resolve })
+      confirm = async () => { await activateSession(other.id); switched(); return { response: 1 } }
+      await click('Quote in prompt')
+      await switchDone
+      await delay(300)
+      assert.equal((await ui('window.copilotDesktop.getState()')).activeTabId, other.id)
+      assert.equal(await log(target), expected)
+      assert.equal(await log(other), '')
+      await activateSession(target.id)
+      confirm = async () => ({ response: 1 })
+      await show('worktrees/linked-worktree/src/app.ts')
+      await q('.file-code', "getSelection().selectAllChildren(element.querySelector('.file-source-rows'))")
+      await until(quoteButton + '?.disabled === false', 'select all')
+      await click('Quote in prompt')
+      await until(notice('worktree'), 'a nested worktree cannot be quoted into the parent')
+      assert.equal(await log(target), expected)
+      assert.equal(await log(other), '')
+      console.log('PASS: File quote preserves the draft, checks the file, and never submits or changes sessions')
+      app.exit(0)
+      return
+    }
+
     // --- Nothing is loaded or shown before the first file. ---
     assert.equal(await ui('typeof window.copilotFileViewers'), 'undefined', 'no viewer code is loaded at start-up')
     assert.equal((await fileTabs()).length, 0)
 
+    // --- The New tab launcher opens a folder. Clicking a file opens the existing viewer in the dock. ---
+    const firstFolder = await launchFolder()
+    await until(folderItem('src'), 'initial workspace contents')
+    assert.equal(await ui(`Boolean(${folderItem('escape')})`), false, 'folder links are not browsable entries')
+    assert.equal(await ui(`${folderItem('src')}.dataset.kind`), 'folder')
+    assert.equal(await ui(`${folderItem('pixel.png')}.dataset.kind`), 'file')
+    assert.equal(await ui(`${folderAction('Up')}.disabled`), true)
+    await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    await shot('workspace-folder.png')
+    const dockWidth = (await tools()).width
+    await action({ type: 'width', width: 320 })
+    await chooseFolderItem('docs')
+    await chooseFolderItem('img')
+    await until(folderItem('dot.png'), 'image shown in the nested folder')
+    assert.equal(await ui(`document.querySelector(${JSON.stringify(folderPath + ' [aria-current="location"]')}).textContent`), 'img')
+    await until(`(() => {
+      const pane = document.querySelector(${JSON.stringify(folderPanel)}).getBoundingClientRect()
+      const controls = document.querySelectorAll(${JSON.stringify(folderPanel + ' .workspace-folder-toolbar button, ' + folderPath + ' [aria-current="location"]')})
+      return pane.width <= 320 && [...controls].every(control => {
+        const rect = control.getBoundingClientRect()
+        return rect.width > 0 && rect.left >= pane.left && rect.right <= pane.right
+      })
+    })()`, 'navigation controls fit at the narrow dock width')
+    await shot('workspace-folder-narrow.png')
+    await ui(`document.querySelector(${JSON.stringify(folderPath + ' button[title="docs"]')}).click()`)
+    await until(folderItem('guide.md'), 'ancestor breadcrumb returns to docs')
+    await ui(`document.querySelector(${JSON.stringify(folderPath + ' > button')}).click()`)
+    await until(folderItem('src'), 'root breadcrumb returns to the workspace')
+    await action({ type: 'width', width: dockWidth })
+    await pressEnter(folderItem('src'))
+    await until(locationEndsWith(' / src'), 'navigated to src')
+    assert.equal(await ui(`document.activeElement.matches(${JSON.stringify(folderPath)})`), true, 'keyboard navigation moves focus off the removed entry')
+    await chooseFolderItem('app.ts')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('main version')`, 'file clicked in folder appears in a new File tab')
+    assert.equal((await fileTabs()).length, 1)
+    const firstFileId = (await fileTabs())[0].id
+    assert.notEqual(firstFileId, firstFolder.id)
+    await pressEnter(backToFolder)
+    await until(locationEndsWith(' / src'), 'the folder tab keeps its location while viewing a file')
+    await until(`document.activeElement?.dataset.tabId === ${JSON.stringify(firstFolder.id)}`, 'Back focuses the originating tab')
+    await chooseFolderItem('app.ts')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('main version')`, 'clicking the same file selects its existing tab')
+    assert.deepEqual((await fileTabs()).map(tab => tab.id), [firstFileId])
+    await click('Back to folder')
+    await until(locationEndsWith(' / src'), 'returns again to src')
+    await verifyDelayedOpenCanceled(firstFolder, async () => {
+      await action({ type: 'select', id: firstFileId })
+      await action({ type: 'select', id: firstFolder.id })
+    }, 'an open from an earlier folder selection cannot take over')
+    await verifyDelayedOpenCanceled(firstFolder, async () => {
+      await action({ type: 'visible', visible: false })
+      await until(`!document.querySelector(${JSON.stringify(folderPanel)})`, 'the dock is hidden')
+      await action({ type: 'visible', visible: true })
+    }, 'hiding and showing the dock cancels an earlier file open')
+    const alternateProfileId = (await ui('window.copilotDesktop.getState()')).profiles.find(profile => profile.path === outside).id
+    await verifyDelayedOpenCanceled(firstFolder, async () => {
+      assert.equal((await activateWorkspace(alternateProfileId)).activeProfileId, alternateProfileId)
+      assert.equal((await activateWorkspace(profileId)).activeProfileId, profileId)
+    }, 'leaving and returning to the workspace cancels an earlier file open')
+    await goUp()
+    await chooseFolderItem('folder with spaces')
+    await chooseFolderItem('notes.txt')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('plain notes')`, 'a second file opens in its own tab')
+    await checkSourceCopy('folder with spaces/notes.txt')
+    await q('.file-code', `(() => {
+      const lines = element.querySelectorAll('.file-lc')
+      getSelection().setBaseAndExtent(lines[1].firstChild, 6, lines[4].firstChild, 6)
+    })()`)
+    await checkSelectionCopy('notes\n\n\nsecond', 'partial selection')
+    assert.deepEqual((await fileTabs()).map(tab => tab.file.path), ['src/app.ts', 'folder with spaces/notes.txt'])
+    await click('Back to folder')
+    await until(locationEndsWith(' / folder with spaces'), 'the second file returns to its folder')
+    await action({ type: 'close', id: (await fileTabs()).find(tab => tab.file.path.endsWith('/notes.txt')).id })
+    await action({ type: 'close', id: firstFolder.id })
+    await action({ type: 'select', id: firstFileId })
+    await until(`document.querySelector(${JSON.stringify(panel)})`, 'first File tab remains after closing its folder')
+    assert.equal(await ui(`Boolean(${backToFolder})`), false, 'a closed folder has no Back action')
+
     // --- A bare path with a location opens in a File tab, at that line. ---
     assert.deepEqual(await open('src/app.ts', { line: 3, column: 9 }), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target`)})`, 'file tab at its line')
-    assert.equal(await q('.file-line-target .file-ln', 'element.textContent'), '3')
+    assert.equal(await q('.file-line-target .file-ln', 'element.dataset.line'), '3')
     assert.match(await q('.file-line-target .file-lc', 'element.textContent'), /const value = 42/)
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code .hljs-keyword`)})`, 'syntax colors')
+    assert.deepEqual(await q('.file-line-target .file-ln', '[element.textContent, getComputedStyle(element, "::before").content]'), ['', '"3"'])
+    await checkSourceCopy('src/app.ts')
     assert.equal(await q('.file-code .hljs-keyword', 'getComputedStyle(element).color'), 'rgb(255, 123, 114)', 'keywords are colored')
     assert.equal(await q('.file-code .hljs-comment', 'getComputedStyle(element).color'), 'rgb(139, 148, 158)')
     assert.equal(await ui('typeof window.copilotFileViewers.text.markdown'), 'function', 'the viewer script loaded on first use')
     const viewerUrl = await ui(`document.querySelector('script[src*="viewer-text"]').src`)
     assert.match(viewerUrl, /^file:/, 'the viewer is a local file')
     if (asar) assert.ok(viewerUrl.includes('app.asar'), `the viewer came from the packaged archive: ${viewerUrl}`)
-    assert.equal(await q('.file-code', 'element.querySelectorAll(".file-line").length'), 8)
+    assert.equal(await q('.file-code', 'element.querySelectorAll(".file-line").length'), 9)
     assert.equal(await q('.file-code', '[...element.querySelectorAll(".file-line")].every(line => line.querySelectorAll(":scope > span").length === 2)'), true, 'a block comment across lines keeps every line well-formed')
-    assert.equal(await q('.file-code', '[...element.querySelectorAll(".file-line")][6].querySelector(".hljs-comment") !== null'), true)
+    assert.equal(await q('.file-code', '[...element.querySelectorAll(".file-line")][7].querySelector(".hljs-comment") !== null'), true)
     assert.ok((await ui('[...document.querySelectorAll(".tool-tab")].map(tab => tab.textContent.trim()).join("|")')).endsWith('app.ts'), 'the tab is named after the file')
     assert.equal((await tools()).visible, true)
     assert.deepEqual(revealed, [])
@@ -165,7 +425,7 @@ if (!process.versions.electron) {
 
     // --- The same file again, at another line: one tab, moved. ---
     assert.deepEqual(await open('./src/app.ts', { line: 5 }), { ok: true })
-    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '5'`, 'second click moves the line')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.dataset.line === '5'`, 'second click moves the line')
     assert.equal((await fileTabs()).length, 1)
     assert.deepEqual(await open(join(workspace, 'src', 'app.ts')), { ok: true }, 'an absolute path to the same file')
     assert.equal((await fileTabs()).length, 1)
@@ -327,10 +587,13 @@ if (!process.versions.electron) {
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-markdown h1`)})?.textContent === 'Guide title'`, 'back on the guide')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('# Guide title')`, 'Markdown source')
+    await click('Wrap')
+    await checkSourceCopy('docs/guide.md')
+    await click('Wrap')
     await click('Rendered')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-markdown h1`)})`, 'rendered again')
     assert.deepEqual(await open('docs/guide.md', { line: 5 }), { ok: true })
-    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '5'`, 'a line click shows the source')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.dataset.line === '5'`, 'a line click shows the source')
 
     // --- Pictures, and files with no viewer. ---
     assert.deepEqual(await open('pixel.png'), { ok: true })
@@ -547,11 +810,12 @@ if (!process.versions.electron) {
     await shot('email-view.png')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('Q2Fmw6k=')`, 'raw email source')
+    await checkSourceCopy('email.eml')
     assert.ok((await buttons()).includes('Find'))
     await click('Rendered')
     await until(`document.querySelector(${JSON.stringify(frameSelector)})`, 'return to preview')
     assert.deepEqual(await open('email.eml', { line: 3 }), { ok: true })
-    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '3'`, 'email line target')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.dataset.line === '3'`, 'email line target')
     await closeTab('email.eml')
 
     await writeFile(join(workspace, 'fallback.eml'), 'broken email source')
@@ -577,6 +841,7 @@ if (!process.versions.electron) {
     assert.equal(await ui(`getComputedStyle(${view}.querySelector('td.file-cell-number')).textAlign`), 'right')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('"Smith, J"')`, 'CSV source')
+    await checkSourceCopy('people.csv')
     await click('Table')
     await until(`${view}?.querySelector('table.file-sheet')`, 'CSV table again')
     await writeFile(join(workspace, 'people.csv'), 'name;city\nAda;London\n')
@@ -680,6 +945,7 @@ if (!process.versions.electron) {
     await shot('notebook-view.png')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('"nbformat"')`, 'notebook source')
+    await checkSourceCopy('analysis.ipynb')
     await writeFile(join(workspace, 'broken.ipynb'), '{ "cells": [ this is not JSON')
     assert.deepEqual(await open('broken.ipynb'), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-panel-notice`)})?.textContent.includes('Showing its source')`, 'a notebook that is not JSON says so')
@@ -728,14 +994,104 @@ if (!process.versions.electron) {
     assert.deepEqual(await open('../outside/secret.txt', null, { profileId, folder: workspace }), { ok: false, reason: 'outside-workspace' })
 
     // --- Two worktrees hold different versions of the same relative path: two tabs. ---
+    assert.deepEqual(await open('worktrees/linked-worktree/src/app.ts'), { ok: true })
+    await until(shows('worktree version'), 'a main workspace terminal link can open the nested worktree file')
+    const fromMainTerminal = (await tools()).activeId
+    await writeFile(join(worktree, 'src', 'workspace-image.md'), '# Workspace image\n\n![Workspace picture](../../../docs/img/dot.png)\n')
+    assert.deepEqual(await open('worktrees/linked-worktree/src/workspace-image.md'), { ok: true })
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-markdown img`)})?.naturalWidth === 2`, 'nested Markdown opened from the workspace can still read an image in the workspace')
+    await action({ type: 'close', id: (await tools()).activeId })
+    const sharedFolder = await launchFolder()
+    if (sharedFolder.ownerId) await action({ type: 'promote', id: sharedFolder.id })
+    await chooseFolderItem('src')
+    await chooseFolderItem('app.ts')
+    await until(backToFolder, 'opening from the shared folder shows its return action')
     const linkedSession = await ui(`window.copilotDesktop.createTab('new',${JSON.stringify(profileId)},'Worktree session', {worktreePath:${JSON.stringify(worktree)}}).then(state => state.activeTabId)`)
+    const markdownImage = `document.querySelector(${JSON.stringify(`${panel} .file-markdown img`)})?.naturalWidth === 2`
+    const missingPicture = `document.querySelector(${JSON.stringify(`${panel} .file-image-note`)})?.textContent.includes('picture not found')`
+    assert.deepEqual(await open('src/workspace-image.md', null, { tabId: linkedSession }), { ok: true })
+    await until(missingPicture, 'a worktree-terminal open uses its narrower image root')
+    const markdownTabId = (await tools()).activeId
+    await click('Find')
+    await ui(`(() => { const input = document.querySelector(${JSON.stringify(`${panel} .file-find input`)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Workspace image'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+    const liveMatch = `(() => { const range = CSS.highlights.get('file-find-current')?.values().next().value; return range && document.querySelector(${JSON.stringify(`${panel} .file-markdown`)})?.contains(range.startContainer); })()`
+    await until(liveMatch, 'Find highlights the title before reopening the Markdown tab')
+    assert.deepEqual(await open('worktrees/linked-worktree/src/workspace-image.md'), { ok: true })
+    await until(markdownImage, 'reopening from the workspace loads the image in the existing Markdown tab')
+    assert.equal((await tools()).activeId, markdownTabId)
+    await until(liveMatch, 'Find highlights the title in the refreshed workspace preview')
+    assert.deepEqual(await open('src/workspace-image.md', null, { tabId: linkedSession }), { ok: true })
+    await until(missingPicture, 'reopening from the worktree drops the now-outside image from the same tab')
+    assert.equal((await tools()).activeId, markdownTabId)
+    await until(liveMatch, 'Find highlights the title in the refreshed worktree preview')
+    await action({ type: 'close', id: markdownTabId })
     assert.deepEqual(await open('src/app.ts', { line: 2 }, { tabId: linkedSession }), { ok: true })
     await until(shows('worktree version'), 'the worktree file')
-    const apps = (await fileTabs()).filter(tab => tab.file.path === 'src/app.ts')
-    assert.equal(apps.length, 2, 'same relative path, two roots, two tabs')
-    assert.deepEqual(apps.map(tab => tab.file.root).sort(), [worktree, workspace].sort())
-    await action({ type: 'select', id: apps.find(tab => tab.file.root === workspace).id })
+    const apps = (await fileTabs()).filter(tab => tab.file.path.endsWith('src/app.ts'))
+    assert.equal(apps.length, 2, 'one tab for each file across both terminal entry points')
+    assert.equal((await tools()).activeId, fromMainTerminal, 'the terminal links share the nested worktree File tab')
+    assert.equal(apps.find(tab => tab.id === fromMainTerminal).file.root, worktree, 'the reused viewer takes on the linked opener’s root')
+    const mainFile = apps.find(tab => tab.file.root === workspace)
+    assert.equal(mainFile.originFolderId, sharedFolder.id)
+    await action({ type: 'pop-out', id: mainFile.id })
+    const detachedFile = (await fileTabs()).find(tab => tab.id === mainFile.id)
+    assert.equal(detachedFile.detached, true)
+    assert.equal(detachedFile.originFolderId, undefined, 'detaching a File tab clears the dock return target')
+    const folder = await launchFolder()
+    assert.ok(folder.ownerId, 'the linked session has its own folder alongside the shared one')
+    assert.notEqual(folder.id, sharedFolder.id)
+    await chooseFolderItem('src')
+    await chooseFolderItem('app.ts')
     await until(shows('main version'), 'the main file is still its own tab')
+    assert.equal((await tools()).activeId, mainFile.id, 'the folder opens the configured workspace file during a linked session')
+    assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).detached, undefined, 'the existing viewer returned to the dock')
+    assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).originFolderId, folder.id)
+    await activateSession(session)
+    await action({ type: 'select', id: mainFile.id })
+    await until(`!document.querySelector('[data-tab-id="${folder.id}"]') && document.querySelector('[data-tab-id="${mainFile.id}"]')?.ariaSelected === 'true'`, 'only the shared folder is available to the other session')
+    assert.equal(await ui(`Boolean(${backToFolder})`), false, 'a different owner cannot return to a private folder')
+    await activateSession(linkedSession)
+    await until(backToFolder, 'the original linked session can return to its folder')
+    await click('Back to folder')
+    await until(locationEndsWith(' / src'), 'the linked session folder still shows src')
+    assert.equal((await tools()).activeId, folder.id, 'Back selects the exact source even with another folder in the strip')
+    await verifyDelayedOpenCanceled(folder, async () => {
+      assert.equal((await activateSession(session)).activeTabId, session)
+      assert.equal((await activateSession(linkedSession)).activeTabId, linkedSession)
+    }, 'leaving and returning to the owning session cancels an earlier file open')
+    await goUp()
+    await chooseFolderItem('worktrees')
+    await chooseFolderItem('linked-worktree')
+    await chooseFolderItem('src')
+    await chooseFolderItem('app.ts')
+    await until(shows('worktree version'), 'the folder browser also reuses the nested worktree File tab')
+    assert.equal((await tools()).activeId, fromMainTerminal, 'the folder click finds the tab originally opened from the main terminal')
+    assert.deepEqual((await fileTabs()).filter(tab => tab.file.path.endsWith('app.ts')).map(tab => tab.id), apps.map(tab => tab.id))
+    await action({ type: 'close', id: fromMainTerminal })
+    assert.deepEqual(await open('src/app.ts', { line: 2 }, { tabId: linkedSession }), { ok: true })
+    await until(shows('worktree version'), 'opening from the linked terminal after close uses its worktree root')
+    assert.deepEqual((await fileTabs()).filter(tab => tab.file.path === 'src/app.ts').map(tab => tab.file.root).sort(), [worktree, workspace].sort())
+
+    // A File tab opened under a containing linked worktree can also be matched from the folder browser.
+    const container = join(worktree, 'trees')
+    const inner = join(container, 'inner')
+    await mkdir(container)
+    execFileSync('git', ['worktree', 'add', '--detach', inner], { cwd: workspace, stdio: 'pipe' })
+    await writeFile(join(inner, 'src', 'app.ts'), '// innermost version\n')
+    assert.deepEqual(await open('trees/inner/src/app.ts', null, { tabId: linkedSession }), { ok: true })
+    await until(shows('innermost version'), 'opened from the containing worktree')
+    const innerFileId = (await tools()).activeId
+    assert.equal((await fileTabs()).find(tab => tab.id === innerFileId).file.root, worktree)
+    await action({ type: 'select', id: folder.id })
+    assert.deepEqual(await ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(profileId)}, ${JSON.stringify(folder.id)}, 'worktrees/linked-worktree/trees/inner/src/app.ts')`), { ok: true })
+    await until(shows('innermost version'), 'folder open selects the containing-root tab')
+    assert.equal((await tools()).activeId, innerFileId)
+    assert.equal((await fileTabs()).find(tab => tab.id === innerFileId).file.root, workspace, 'the folder click applies its configured workspace root')
+    await action({ type: 'close', id: innerFileId })
+    execFileSync('git', ['worktree', 'remove', '--force', inner], { cwd: workspace, stdio: 'pipe' })
+    await action({ type: 'close', id: sharedFolder.id })
+    await action({ type: 'select', id: folder.id })
+    if (folder.ownerId) await action({ type: 'promote', id: folder.id })
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(linkedSession)})`)
 
     // Leave only the two app.ts tabs for the restart pass.
@@ -745,6 +1101,7 @@ if (!process.versions.electron) {
     const saved = JSON.parse(await readFile(join(directory, 'userdata', 'workspace-tool-tabs-v2.json'), 'utf8'))
     const savedFiles = saved.projects[0].tabs.filter(tab => tab.kind === 'file')
     assert.deepEqual(savedFiles.map(tab => Object.keys(tab.file).sort()), [['path', 'root'], ['path', 'root']], 'only the root and the path are saved')
+    assert.ok(savedFiles.every(tab => !Object.hasOwn(tab, 'originFolderId')), 'folder navigation stays out of the saved tabs')
     assert.deepEqual(errors.filter(quiet), [])
     console.log('PASS 1: File tab views, safety, refresh, limit, worktrees')
     app.exit(0)

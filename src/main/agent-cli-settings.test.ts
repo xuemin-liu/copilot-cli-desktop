@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   AGENT_CLI_SETTINGS,
   buildOtherCliLaunchArgs,
+  describeOtherCliPermissions,
   helpListsFlag,
   incompatibleOtherCliFields,
   otherCliModelsOnly,
@@ -170,4 +171,22 @@ test('validateOtherCliConfig keeps an unsupported saved level only when it is un
   const previous = { claude: { approval: 'dontAsk' } }
   assert.deepEqual(validateOtherCliConfig({ claude: { approval: 'dontAsk', model: 'm' } }, previous), { claude: { approval: 'dontAsk', model: 'm' } })
   assert.throws(() => validateOtherCliConfig({ codex: { approval: 'dontAsk' } }, previous), /does not support approval/)
+})
+
+test('Codex persistent effort survives validation and launch', () => {
+  const codex = { model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }
+  assert.deepEqual(validateOtherCliConfig({ codex }, undefined), { codex })
+  assert.deepEqual(buildOtherCliLaunchArgs('codex', codex), [
+    '--model', codex.model, '--config', 'model_reasoning_effort="persistent"',
+  ])
+})
+
+test('permission previews show unsupported settings and omit bypassed Codex sandbox settings', () => {
+  const bypass = describeOtherCliPermissions('codex', { approval: 'allow-all', sandbox: 'read-only' })
+  assert.match(bypass, /Allow all/)
+  assert.doesNotMatch(bypass, /Read only/)
+  assert.match(describeOtherCliPermissions('codex', { sandbox: 'read-only' }), /Read only/)
+  assert.equal(describeOtherCliPermissions('codex', undefined), 'Use CLI settings')
+  assert.equal(describeOtherCliPermissions('claude', { approval: 'future' }), 'future (unsupported)')
+  assert.equal(describeOtherCliPermissions('antigravity', undefined), 'Use CLI settings')
 })

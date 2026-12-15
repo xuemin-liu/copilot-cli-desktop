@@ -176,13 +176,14 @@ export function parseDesktopChord(text: string, reservedAccelerators: string[]):
     if (part === 'win' || part === 'windows' || part === 'meta' || part === 'super' || part === 'cmd' || part === 'command') {
       throw new Error('Win-key chords are refused: they open Run, Start, Explorer and other launchers.')
     }
-    const modifier = MODIFIERS[part]
+    // Own entries only: `constructor` or `__proto__` would otherwise come from Object.prototype.
+    const modifier = Object.hasOwn(MODIFIERS, part) ? MODIFIERS[part] : undefined
     if (!modifier) throw new Error(`Unknown modifier in ${text}: use ctrl, alt or shift.`)
     if (!modifiers.includes(modifier.name)) modifiers.push(modifier.name)
   }
   if (keyName === 'win' || keyName === 'lwin' || keyName === 'rwin' || keyName === 'meta') throw new Error('The Win key is refused.')
   const normalizedKey = keyName === 'esc' ? 'escape' : keyName === 'return' ? 'enter' : keyName === 'del' ? 'delete' : keyName === 'menu' ? 'apps' : keyName
-  const vk = DESKTOP_KEY_NAMES[normalizedKey]
+  const vk = Object.hasOwn(DESKTOP_KEY_NAMES, normalizedKey) ? DESKTOP_KEY_NAMES[normalizedKey] : undefined
   if (vk === undefined) throw new Error(`Unknown key: ${keyName}`)
   const chord = chordText(modifiers, normalizedKey)
   const reserved = new Set(reservedAccelerators.map(acceleratorChord))

@@ -102,6 +102,8 @@ export class SessionStoreDiscovery {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private cancelled = false
+  private foundId: string | null = null
+  private inFlight: Promise<string | null> | null = null
   private readonly pollMs: number
   private readonly slowAfterMs: number
   private readonly slowPollMs: number
@@ -112,7 +114,7 @@ export class SessionStoreDiscovery {
     this.list = options.listSessions ?? listSessionIds
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
-    this.baseline = this.list(options.root)
+    this.baseline = this.list(options.root).then(ids => new Set(ids))
     this.pollMs = options.pollMs ?? 500
     this.slowAfterMs = options.slowAfterMs ?? 90_000
     this.slowPollMs = options.slowPollMs ?? 3_000
@@ -129,24 +131,38 @@ export class SessionStoreDiscovery {
     this.cancelled = true
   }
 
+  private async scanOnce(): Promise<string | null> {
+    const known = await this.baseline
+    for (const id of await this.list(this.options.root)) {
+      if (known.has(id)) continue
+      const start = await readSessionStart(join(this.options.root, id, 'events.jsonl'))
+      if (!start) continue
+      known.add(id)
+      if (start.startTime < this.options.since - this.slackMs) continue
+      if (start.cwd === null || sameFolder(start.cwd, this.options.launchCwd)) continue
+      if (folderName(start.cwd).toLowerCase() !== this.options.worktreeName.toLowerCase()) continue
+      this.foundId = id
+      return id
+    }
+    return null
+  }
+
+  check(): Promise<string | null> {
+    if (this.foundId !== null) return Promise.resolve(this.foundId)
+    if (this.inFlight) return this.inFlight
+    const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
+    this.inFlight = scan
+    return scan
+  }
+
   async find(): Promise<string | null> {
-    const known = new Set(await this.baseline)
+    await this.baseline
     const begun = this.now()
     const deadline = begun + this.timeoutMs
     while (!this.cancelled && this.now() < deadline) {
-      for (const id of await this.list(this.options.root)) {
-        if (known.has(id)) continue
-        const start = await readSessionStart(join(this.options.root, id, 'events.jsonl'))
-        if (!start) continue // not written yet, or not a session; look again next poll
-        // Decided once per directory: a session that started before the spawn, has no cwd, runs in the launch folder, or
-        // runs in any folder but the worktree this launch named, is not ours.
-        known.add(id)
-        if (start.startTime < this.options.since - this.slackMs) continue
-        if (start.cwd === null || sameFolder(start.cwd, this.options.launchCwd)) continue
-        if (folderName(start.cwd).toLowerCase() !== this.options.worktreeName.toLowerCase()) continue
-        if (this.cancelled) return null
-        return id
-      }
+      const id = await this.check()
+      if (this.cancelled) return null
+      if (id) return id
       await this.sleep(this.now() - begun >= this.slowAfterMs ? this.slowPollMs : this.pollMs)
     }
     return null

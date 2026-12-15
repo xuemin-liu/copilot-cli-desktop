@@ -1,5 +1,6 @@
 // Real Settings renderer, preload, IPC handlers and migration service. Native
 // file dialogs select disposable fixture paths; no user data or model calls.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'

@@ -1,20 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { cp, lstat, mkdir, readdir, readFile, readlink, rm, stat, unlink } from 'node:fs/promises'
+import { cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 
-/** The pull request and review meeting skills the desktop installs for every CLI. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'deliver-pr'] as const
-export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
+import { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName } from './bundled-skills.js'
+
+/** The bundled skills the desktop installs for every CLI; the session skills picker lists the same. */
+export { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName }
 
 export const MANAGED_SKILL_MARKER_FILE = '.copilot-desktop-managed.json'
 const MANAGED_BY = 'copilot-cli-desktop'
 
 interface ManagedSkillMarker {
   managedBy: typeof MANAGED_BY
-  skill: PrWorkflowSkillName
+  skill: string
   sha256: string
 }
 
@@ -133,6 +134,27 @@ async function allocateBackupPath(backupsDir: string, baseName: string): Promise
   return join(backupsDir, `${baseName}-${randomUUID()}`)
 }
 
+/** Remove the retired skill from CLI discovery while keeping a recoverable copy. */
+async function archiveRetiredCrewSkill(locations: CliSkillsLocations): Promise<void> {
+  const skillDir = join(locations.skillsDir, 'crew')
+  const info = await lstat(skillDir).catch(() => null)
+  if (!info?.isDirectory()) return
+  const baseDir = await realpath(locations.baseDir)
+  const source = await realpath(skillDir)
+  if (normalizeLockKey(source) !== normalizeLockKey(join(baseDir, relative(locations.baseDir, skillDir)))) return
+
+  const entries = await readdir(source, { withFileTypes: true })
+  if (entries.length !== 2 || !entries.every(entry =>
+    entry.isFile() && (entry.name === 'SKILL.md' || entry.name === MANAGED_SKILL_MARKER_FILE))) return
+  const marker = await readManagedMarker(join(source, MANAGED_SKILL_MARKER_FILE))
+  if (marker?.skill !== 'crew' || marker.sha256 !== sha256Hex(await readFile(join(source, 'SKILL.md'), 'utf8'))) return
+
+  await mkdir(locations.backupsDir, { recursive: true })
+  const backups = await realpath(locations.backupsDir)
+  if (normalizeLockKey(backups) !== normalizeLockKey(join(baseDir, relative(locations.baseDir, locations.backupsDir)))) return
+  await rename(source, await allocateBackupPath(backups, 'crew'))
+}
+
 async function provisionSingleSkill(
   locations: CliSkillsLocations,
   skillName: PrWorkflowSkillName,
@@ -219,8 +241,8 @@ const inFlightBySkillsDir = new Map<string, Promise<void>>()
 
 /**
  * Ensures every skill in `PR_WORKFLOW_SKILL_NAMES` from `prToolsDir/skills` is provisioned in `cli`'s global
- * user skills directory so slash commands and `Skill(...)` invocations work across Copilot CLI, Claude Code, Codex CLI,
- * and Antigravity CLI.
+ * user skills directory so `/name` invocations work in Copilot CLI, Claude Code and Antigravity CLI, and `$name` mentions
+ * in Codex CLI.
  */
 export function provisionPrWorkflowSkillsForCli(
   cli: SessionCli,
@@ -232,6 +254,8 @@ export function provisionPrWorkflowSkillsForCli(
   const key = normalizeLockKey(locations.skillsDir)
   const previous = inFlightBySkillsDir.get(key) ?? Promise.resolve()
   const run = previous.catch(() => {}).then(async () => {
+    // A locked or inaccessible old skill does not prevent provisioning current skills.
+    await archiveRetiredCrewSkill(locations).catch(() => {})
     for (const skillName of PR_WORKFLOW_SKILL_NAMES) {
       await provisionSingleSkill(locations, skillName, prToolsDir)
     }
@@ -245,7 +269,7 @@ export function provisionPrWorkflowSkillsForCli(
 }
 
 /**
- * At Desktop startup, provisions the four bundled skills into every CLI config directory that already exists on disk,
+ * At Desktop startup, provisions the bundled skills into every CLI config directory that already exists on disk,
  * without creating config directories for CLIs the user has never installed.
  */
 export async function provisionExistingCliPrWorkflowSkills(

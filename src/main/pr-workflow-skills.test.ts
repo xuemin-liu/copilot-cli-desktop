@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -16,7 +17,44 @@ import { SESSION_CLIS } from './session-cli.js'
 
 const BUNDLED_PR_TOOLS = resolve('resources', 'pr-workflows')
 
-test('provisions the four bundled skills across Copilot, Claude, Codex, and Antigravity', async (t) => {
+test('archives only unchanged Desktop-managed Crew skills and preserves existing backups', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pr-workflow-retired-crew-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const env = { COPILOT_HOME: join(root, 'copilot'), CLAUDE_CONFIG_DIR: join(root, 'claude'),
+    CODEX_HOME: join(root, 'codex'), ANTIGRAVITY_GEMINI_DIR: join(root, 'antigravity') }
+  const original = '# Original Crew skill\n'
+  const marker = { managedBy: 'copilot-cli-desktop', skill: 'crew',
+    sha256: createHash('sha256').update(original).digest('hex') }
+  for (const cli of SESSION_CLIS) {
+    const { skillsDir, backupsDir } = cliSkillsLocations(cli, env, root)
+    const crewDir = join(skillsDir, 'crew')
+    await mkdir(crewDir, { recursive: true })
+    const content = cli === 'claude' ? '# Customized Crew skill\n' : original
+    await writeFile(join(crewDir, 'SKILL.md'), content)
+    if (cli !== 'codex') await writeFile(join(crewDir, MANAGED_SKILL_MARKER_FILE), JSON.stringify(marker))
+    if (cli === 'antigravity') await writeFile(join(crewDir, 'notes.md'), 'User notes')
+    if (cli === 'copilot') {
+      await mkdir(join(backupsDir, 'crew'), { recursive: true })
+      await writeFile(join(backupsDir, 'crew', 'SKILL.md'), '# Previous backup\n')
+    }
+
+    await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+    assert.ok((await readdir(skillsDir)).includes('review-pr'))
+    if (cli === 'copilot') {
+      await assert.rejects(lstat(crewDir), { code: 'ENOENT' })
+      assert.equal(await readFile(join(backupsDir, 'crew', 'SKILL.md'), 'utf8'), '# Previous backup\n')
+      assert.equal(await readFile(join(backupsDir, 'crew-2', 'SKILL.md'), 'utf8'), original)
+      assert.deepEqual(JSON.parse(await readFile(join(backupsDir, 'crew-2', MANAGED_SKILL_MARKER_FILE), 'utf8')), marker)
+      await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+      assert.deepEqual((await readdir(backupsDir)).sort(), ['crew', 'crew-2'])
+    } else {
+      assert.equal(await readFile(join(crewDir, 'SKILL.md'), 'utf8'), content)
+      await assert.rejects(lstat(backupsDir), { code: 'ENOENT' })
+    }
+  }
+})
+
+test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-'))
   t.after(() => rm(root, { recursive: true, force: true }))
 
@@ -213,7 +251,7 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
 })
 
-test('every bundled skill ships a SKILL.md named after it, and review-meeting names both channels to the desktop', async () => {
+test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {
   const skills = resolve('resources/pr-workflows/skills')
   assert.deepEqual((await readdir(skills)).sort(), [...PR_WORKFLOW_SKILL_NAMES].sort(), 'the folder and the list of provisioned skills are the same')
   for (const name of PR_WORKFLOW_SKILL_NAMES) {
@@ -229,6 +267,12 @@ test('every bundled skill ships a SKILL.md named after it, and review-meeting na
   assert.match(meeting, /Never start reviewer CLIs yourself/)
   assert.match(meeting, /Tell the person the meeting id at once/)
   assert.match(meeting, /\*\*Peek\*\*, \*\*Retry\*\* and \*\*Dismiss\*\*/)
+
+  const host = await readFile(join(skills, 'host-meeting', 'SKILL.md'), 'utf8')
+  assert.match(host, /`meeting_start`.*`reviewers: false`/)
+  assert.match(host, /COPILOT_DESKTOP_MEETING_HELPER start -Topic/)
+  assert.match(host, /`join meeting <id>`/)
+  assert.doesNotMatch(host, /-Reviewers|reviewers: true/)
 })
 
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
@@ -260,4 +304,20 @@ test('bundled skills name only helper flags, meeting tools and paths that exist'
     // Inside a linked worktree .git is a file, so a worktree cannot be added under it.
     assert.doesNotMatch(text, /worktree add[^`\n]*\s["']?\.git[\\/]/, `${name} adds a worktree under a plain .git path`)
   }
+})
+
+test('the Desktop feedback guide files once on explicit request and keeps previews unpublished', async () => {
+  const guide = await readFile(resolve('resources/pr-workflows/skills/report-desktop-issue/SKILL.md'), 'utf8')
+  assert.match(guide, /user suspects a vulnerability or the report itself suggests one, stop before asking for details, searching public issues, or drafting a public report/)
+  assert.match(guide, /This applies even to an explicit request to file a public issue/)
+  assert.match(guide, /gh issue create --repo github\.com\/xuemin-liu\/copilot-cli-desktop /)
+  assert.match(guide, /explicit request .* authorizes one submission without a separate draft approval/)
+  assert.match(guide, /Invoking the skill or describing a problem alone does not authorize publication/)
+  assert.match(guide, /draft or preview only, keep it unpublished/)
+  assert.match(guide, /Before any GitHub lookup or draft, remove tokens, credentials/)
+  assert.match(guide, /Pause filing until the user decides whether to open a separate issue/)
+  assert.match(guide, /Bind the login recheck, creation, read-back, and any uncertain submission lookup to the same credential/)
+  assert.match(guide, /If the login changed, stop without writing/)
+  assert.match(guide, /return the verified issue number and URL/)
+  assert.match(guide, /Do not retry or hand off a draft for manual submission while the outcome is uncertain/)
 })

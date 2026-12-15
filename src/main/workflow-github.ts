@@ -71,19 +71,29 @@ async function rows(api: GithubApi, path: string, field?: string): Promise<Recor
   if (result.length > 1000) throw new Error('GitHub source exceeds its read limit')
   return result
 }
-/** No partial observation is returned when permissions, pagination or head/base consistency cannot be established. */
-export async function readGithubPull(api: GithubApi, repository: string, number: number, options: GithubReadOptions = {}): Promise<GithubSnapshot> {
+/** Reviewer startup needs the PR itself even when comments or reviews cannot be listed. */
+export async function readGithubPullMetadata(api: GithubApi, repository: string, number: number) {
   if (!validGithubRepository(repository) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid GitHub source')
-  const root = `repos/${repository}`
-  const path = `${root}/pulls/${number}`
+  const path = `repos/${repository}/pulls/${number}`
   const pull = record(await api(path))
   const head = record(pull.head), base = record(pull.base)
   const headSha = string(head.sha), baseSha = string(base.sha)
   if (!/^[a-f0-9]{40,64}$/.test(headSha) || !/^[a-f0-9]{40,64}$/.test(baseSha)) throw new Error('Invalid GitHub revision')
   const author = pull.user && typeof pull.user === 'object' && Number.isSafeInteger((pull.user as Record<string, unknown>).id) ? (pull.user as Record<string, unknown>).id as number : null
-  const result: GithubSnapshot = {repository, headRepository: head.repo ? string(record(head.repo).full_name) : '',
-    branch:string(head.ref),head:headSha,base:baseSha,open:pull.state==='open',merged:pull.merged===true,checks:'absent',feedback:[],author,reviews:[],
-    baseRepository: base.repo ? string(record(base.repo).full_name) : ''}
+  return {
+    repository, headRepository: head.repo ? string(record(head.repo).full_name) : '',
+    branch: string(head.ref), head: headSha, base: baseSha, open: pull.state === 'open', merged: pull.merged === true, author,
+    baseRepository: base.repo ? string(record(base.repo).full_name) : '',
+  }
+}
+
+/** No partial observation is returned when permissions, pagination or head/base consistency cannot be established. */
+export async function readGithubPull(api: GithubApi, repository: string, number: number, options: GithubReadOptions = {}): Promise<GithubSnapshot> {
+  const metadata = await readGithubPullMetadata(api, repository, number)
+  const root = `repos/${repository}`
+  const path = `${root}/pulls/${number}`
+  const { head: headSha, base: baseSha } = metadata
+  const result: GithubSnapshot = { ...metadata, checks: 'absent', feedback: [], reviews: [] }
   if (!result.open) return result
   const readChecks = options.checks !== false
   const [inline, conversation, reviews, checks, statuses] = await Promise.all([
@@ -136,7 +146,7 @@ export async function readGithubPull(api: GithubApi, repository: string, number:
   }
   result.checks=failed?'failed':pending?'pending':(currentChecks.length+currentStatuses.length?'complete':'absent')
   const verified=record(await api(path))
-  if (verified.state!==pull.state || record(verified.head).sha!==headSha || record(verified.base).sha!==baseSha) throw new Error('GitHub source changed during collection')
+  if (verified.state!=='open' || record(verified.head).sha!==headSha || record(verified.base).sha!==baseSha) throw new Error('GitHub source changed during collection')
   return result
 }
 
@@ -190,12 +200,12 @@ export function readFailure(stderr: string): GithubReadFailed {
 }
 
 /** Uses an absolute gh executable and a non-project cwd, never a shell or repository command. */
-export async function githubCliApi(cwd: string): Promise<GithubApi> {
+export async function githubCliApi(cwd: string, signal?: AbortSignal): Promise<GithubApi> {
   const executable=await (process.platform==='win32' ? findWindowsExecutable('gh') : findPosixExecutable('gh'))
   if (!executable || !isAbsolute(executable)) throw new Error('Install GitHub CLI and sign in before enabling follow-ups')
   return (path,paged=false) => new Promise((resolve,reject) => {
     const args=['api','--hostname','github.com',path,...(paged?['--paginate','--slurp']:[])]
-    execFile(executable,args,{cwd,env:{...process.env,GH_PROMPT_DISABLED:'1'},windowsHide:true,timeout:30_000,maxBuffer:2*1024*1024},(error,stdout,stderr) => {
+    execFile(executable,args,{cwd,env:{...process.env,GH_PROMPT_DISABLED:'1'},windowsHide:true,timeout:30_000,maxBuffer:16*1024*1024,...(signal ? { signal } : {})},(error,stdout,stderr) => {
       if (error) {reject(readFailure(String(stderr??'')));return}
       try {resolve(JSON.parse(stdout))} catch {reject(new Error('GitHub returned an invalid response'))}
     })

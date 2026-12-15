@@ -1,4 +1,5 @@
 // Site permissions: a few can be granted after a native prompt; everything else stays blocked.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

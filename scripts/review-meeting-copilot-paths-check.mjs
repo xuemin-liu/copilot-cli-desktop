@@ -6,6 +6,7 @@
 // conversation leaves the meeting with that reason; a seat that takes a message and never answers is taken out after
 // two rounds without a reply. With E2E_NO_PROMPT=1, "Ask before starting hidden reviewers" is left at its default (off) and case 4 checks
 // that the seat starts and joins without the question. Not covered: a conversation change while the first prompt's recipient is being verified.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -179,8 +180,7 @@ if (!process.versions.electron) {
     const noPrompt = process.env.E2E_NO_PROMPT === '1'
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     // Full access: the host's model runs the meeting helper in its shell, and nobody answers an approval here.
-    const project = createWorkspaceProfile(repo, 'full-access')
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'full-access', 'new')
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerClis: ['copilot'], reviewerAllowAll: true,
       ...(noPrompt ? {} : { reviewerStartPrompt: true }), meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,

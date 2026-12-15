@@ -1,4 +1,5 @@
 // Production React/xterm/preload with synthetic clipboard events; no OS clipboard changes.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'

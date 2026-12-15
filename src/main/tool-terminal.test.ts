@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
+import { terminalUpdateBlocked } from './terminal-update.js'
 import type { PtyLike } from './pty-backend.js'
 import { spawnMyTerminal } from './myterminal-backend.js'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
@@ -33,11 +34,16 @@ test('background lifecycle distinguishes transport failure from explicit close a
   manager.close('p', 't'); assert.deepEqual(ended, [true, false])
   spawn = async () => pty
   await manager.start('p', 't', 'ssh', config, '/work', {})
+  assert.equal(manager.hasActive(), true)
+  assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked }, 'managed SSH cannot establish remote idleness')
   pty.exit(); assert.equal(ended.at(-1), true)
+  assert.equal(manager.hasActive(), false)
+  assert.deepEqual(manager.updateTargets().targets, [])
   manager.close('p', 't'); pty.exit(); assert.equal(ended.at(-1), false, 'late exit cannot schedule retry')
   let release!: (pty: PtyLike) => void
   spawn = () => new Promise(resolve => { release = resolve })
   const pending = manager.start('p', 't', 'ssh', config, '/work', {})
+  assert.equal(manager.hasActive(), true)
   manager.close('p', 't'); const count = ended.length; release(mockPty())
   await assert.rejects(pending, /closed during startup/)
   assert.equal(ended.length, count, 'cancelled startup never schedules another retry')
@@ -55,6 +61,42 @@ test('terminal output cursors, project ownership, exit, and close are independen
   pty.exit(); assert.equal(manager.read('p1', 't1').exitCode, 7); assert.throws(() => manager.write('p1', 't1', 'bad'), /not running/)
   manager.close('p1', 't1'); assert.throws(() => manager.read('p1', 't1'), /not connected/)
 })
+test('unverified processes and SSH clients cannot authorize an update with prompt-looking output', async () => {
+  for (const kind of ['ssh', 'local'] as const) {
+    const pty = mockPty(), manager = new ToolTerminals(() => pty)
+    await manager.start('p', 't', kind, { host: 'example' }, '/work', {})
+    pty.data('\x1b]133;B\x07\x1b[?2004h$ ')
+    if (kind === 'local' && process.platform === 'win32') {
+      assert.equal(manager.updateTargets().mode, 'powershell', 'prompt-looking output never authorizes an idle close')
+    } else assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked })
+    assert.equal(pty.kills, 0)
+    manager.dispose()
+  }
+})
+
+test('PowerShell consent covers output but not new input, replacements or mixed connections', { skip: process.platform !== 'win32' }, async () => {
+  const pty = mockPty()
+  const manager = new ToolTerminals(() => pty)
+  const start = () => manager.start('p', 'tab', 'local', {}, null, {})
+  await start()
+  const batch = manager.updateTargets()
+  await batch.verify()
+  pty.data('progress...')
+  batch.check()
+  manager.write('p', 'tab', 'draft')
+  assert.throws(batch.check, /activity changed/)
+  const replacement = manager.updateTargets()
+  manager.close('p', 'tab')
+  await start()
+  assert.throws(replacement.check, /activity changed/, 'even when a PID is reused')
+  for (const kind of ['wsl', 'ssh'] as const) {
+    await manager.start('q', 'other', kind, { host: 'example' }, null, {})
+    assert.throws(() => manager.updateTargets(), /WSL and SSH/)
+    manager.close('q', 'other')
+  }
+  manager.dispose()
+})
+
 test('closing a tab during asynchronous spawn cannot leak the eventual process', async () => {
   let resolve!: (pty: PtyLike) => void
   const pty = mockPty(), manager = new ToolTerminals(() => new Promise<PtyLike>(done => { resolve = done }))
@@ -62,6 +104,26 @@ test('closing a tab during asynchronous spawn cannot leak the eventual process',
   manager.close('p1', 't1'); resolve(pty)
   await assert.rejects(pending, /closed during startup/)
   assert.equal(pty.kills, 1); assert.equal(pty.disposed, 1)
+})
+
+test('terminal layout can reapply a grid and tolerates a concurrently closed PTY', async () => {
+  const resizes: number[][] = []
+  const manager = new ToolTerminals(() => {
+    const pty = mockPty()
+    pty.resize = (cols, rows) => { resizes.push([cols, rows]) }
+    return pty
+  })
+  await manager.start('p', 't', 'local', {}, '/work', {})
+  manager.resize('p', 't', 48, 37, true)
+  manager.resize('p', 't', 48, 37, true)
+  assert.deepEqual(resizes, [[48, 37], [48, 37]], 'a refit can restore a grid changed by the shell')
+  manager.close('p', 't')
+  manager.resize('p', 't', 48, 37, true)
+  assert.throws(() => manager.resize('p', 't', 48, 37), /not connected/)
+  await manager.start('p', 't', 'local', {}, '/work', {})
+  manager.resize('p', 't', 48, 37)
+  assert.deepEqual(resizes, [[48, 37], [48, 37], [48, 37]])
+  manager.close('p', 't')
 })
 
 test('closing a terminal forces termination even if its shell ignores graceful signals', async () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { prepareSessionWorktree } from './session-worktree-launch.js'
@@ -80,4 +81,32 @@ test('creates a real linked worktree from the selected HEAD, including when laun
     assert.equal(fixture.plain(prepared.options.cwd, 'branch', '--show-current').trim(), name)
     assert.deepEqual(prepared.args, [])
   } finally { fixture.cleanup() }
+})
+
+test('the default runner never uses a hooks folder someone else could have made in the temp folder', async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  // A temp folder this test owns, so nothing it plants reaches another run or a live app.
+  const temp = mkdtempSync(join(fixture.root, 'temp-'))
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP }
+  process.env.TMPDIR = temp; process.env.TEMP = temp; process.env.TMP = temp
+  try {
+    assert.equal(realpathSync.native(tmpdir()), realpathSync.native(temp))
+    // What another local user could leave behind under the old fixed name.
+    const planted = join(temp, 'copilot-desktop-no-hooks')
+    mkdirSync(planted)
+    const marker = join(fixture.root, 'hook-ran').replace(/\\/g, '/')
+    writeFileSync(join(planted, 'post-checkout'), `#!/bin/sh\necho ran > "${marker}"\n`, { mode: 0o755 })
+    const repo = fixture.repo('project')
+    const prepared = await prepareSessionWorktree([`--worktree=${name}`], { cwd: repo, env: fixture.env, cols: 80, rows: 24 })
+    assert.equal(fixture.plain(prepared.options.cwd, 'branch', '--show-current').trim(), name)
+    assert.equal(existsSync(marker), false, 'a hook planted under the old fixed name ran')
+    assert.deepEqual(readdirSync(temp).filter(entry => entry.startsWith('copilot-desktop-no-hooks-')), [], 'the private hooks folder was removed')
+    // A Git failure still removes it, and the Git error is the one reported.
+    await assert.rejects(prepareSessionWorktree([`--worktree=${name}`], { cwd: repo, env: fixture.env, cols: 80, rows: 24 }), /Could not create session worktree/)
+    assert.deepEqual(readdirSync(temp).filter(entry => entry.startsWith('copilot-desktop-no-hooks-')), [])
+  } finally {
+    for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value }
+    fixture.cleanup()
+  }
 })

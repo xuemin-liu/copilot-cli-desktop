@@ -30,13 +30,16 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
     return () => ipcRenderer.removeListener('desktop-settings:cli-quotas-changed', handler)
   },
   get: () => ipcRenderer.invoke('desktop-settings:get'),
+  measureLocalStorage: () => ipcRenderer.invoke('desktop-settings:measure-local-storage'),
   getModelCatalog: (cli, reload) => ipcRenderer.invoke('desktop-settings:model-catalog', cli, reload),
   updatePreferences: (preferences) => ipcRenderer.invoke('desktop-settings:update-preferences', preferences),
+  saveTieredReview: (profileId, settings) => ipcRenderer.invoke('desktop-settings:save-tiered-review', profileId, settings),
   setLaunchAtLogin: (enabled) => ipcRenderer.invoke('desktop-settings:set-launch-at-login', enabled),
   clearSharedBrowserData: () => ipcRenderer.invoke('desktop-settings:clear-shared-browser-data'),
   clearBrowserHistory: () => ipcRenderer.invoke('desktop-settings:clear-browser-history'),
-  updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries) =>
-    ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries),
+  updateWorkspaceDefaults: (edit) => ipcRenderer.invoke('desktop-settings:update-workspace-defaults', edit),
+  updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults) =>
+    ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults),
   removeWorkspaceProfile: (profileId) => ipcRenderer.invoke('desktop-settings:remove-workspace-profile', profileId),
   updateProvider: (provider) => ipcRenderer.invoke('desktop-settings:update-provider', provider),
   checkForUpdates: () => ipcRenderer.invoke('desktop-settings:check-for-updates'),

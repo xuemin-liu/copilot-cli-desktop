@@ -14,7 +14,7 @@ const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.expor
 export const listen = async server => { server.listen(0, '127.0.0.1'); await once(server, 'listening'); return server.address().port }
 export const until = async predicate => { for (let i = 0; i < 200; i++) { if (await predicate()) return; await delay(10) } throw new Error('Timed out') }
 
-export async function fixture() {
+export async function fixture({ tunnelChanged } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'myterminal-services-'))
   const data = {}, files = new Map([['/sample.txt', Buffer.from('remote original')]]), directories = new Set()
   let savePath, openPaths, trusted = 0, available = true
@@ -29,7 +29,7 @@ export async function fixture() {
     showSaveDialog: async () => ({ canceled: !savePath, filePath: savePath }),
     showOpenDialog: async () => ({ canceled: !openPaths, filePaths: openPaths }),
   }, safeStorage: { isEncryptionAvailable: () => available, encryptString: value => Buffer.from('encrypted:' + value), decryptString: value => { const text = value.toString(); if (!text.startsWith('encrypted:')) throw new Error('bad cipher'); return text.slice(10) } } }
-  const service = new Services(directory, () => null, { Store, electron })
+  const service = new Services(directory, () => null, { Store, electron, tunnelChanged })
   const clients = new Set(), shells = new Set(), forwards = new Set(), grids = new Map()
   const server = new Server({ hostKeys: [key] }, client => {
     clients.add(client); client.on('error', () => {}); client.on('close', () => clients.delete(client))

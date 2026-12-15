@@ -5,6 +5,7 @@
 // itself. Every checkout where `pnpm install` ran has one (electron/dist/resources/default_app.asar), so reviewer
 // folders were left behind and a stopped review stalled on them. Unit tests run under Node, where fs is not patched,
 // so only this check sees it. Run with: npm run reviewer-removal:check
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'

@@ -34,9 +34,10 @@ the existing reviewer settings. The reviewers join, answer each round, and are c
 1. **Surface.** `reviewers: true` on the existing meeting start (MCP `meeting_start`; a helper flag for a Copilot
    host). No separate tool set. Seat state shows in `meeting_status` and the ReviewerBar.
 2. **State.** A separate meeting reviewer group registry. The launcher, the hidden-tab lifecycle and the capacity
-   accounting are shared with pull request reviewers. One hidden reviewer group per workspace across both start
-   paths, with a shared reservation keyed to the resolved workspace, taken before consent is awaited and covering
-   pending launches.
+   accounting are shared with pull request reviewers. Multiple hidden reviewer groups may run concurrently in the same
+   workspace across different host sessions, meetings, or pull requests, bounded by the shared global hidden-reviewer
+   slot cap (`MAX_TEMP_REVIEWER_TABS = 8`), per-session/per-meeting/per-PR uniqueness, and per-repository Git
+   worktree/fetch serialization.
 3. **Consent.** Explicit, default-decline, once per meeting. It names the configured CLIs, the provider exposure of
    the post, the checkout and the attachments, whether later attachments are covered, and what full access grants,
    including reads and writes outside the launch directory. For a plan-only session it says what the desktop supplies

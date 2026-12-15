@@ -1,5 +1,6 @@
 import { parseSafeHttpUrl } from './external-targets.js'
 import { frameAlias, type FrameCommitSpec, type FrameSequenceSpec } from './browser-frame-sequence.js'
+import type { ImageCheck } from './browser-image-measure.js'
 import type { TestViewport } from './browser-test-viewport.js'
 
 export const MAX_TEST_BYTES = 128 * 1024
@@ -8,6 +9,8 @@ export const MAX_BASELINE_BYTES = 2 * 1024 * 1024
 export const MAX_BASELINE_BASE64 = Math.ceil(MAX_BASELINE_BYTES / 3) * 4
 /** Screenshots and comparisons together. Each comparison can keep two images: the capture and a diff. */
 export const MAX_TEST_IMAGES = 5
+export const MAX_CANVAS_CAPTURES = 4
+export const MAX_IMAGE_ASSERTIONS = 8
 /** The largest test request: the plan plus one reference image per allowed comparison. */
 export const MAX_TEST_REQUEST_BYTES = MAX_TEST_BYTES + MAX_TEST_IMAGES * (MAX_BASELINE_BASE64 + 64)
 /** How many image files a helper reserves for a plan: one per screenshot, two per comparison. */
@@ -39,7 +42,7 @@ export interface TestNetworkConditions { latencyMs?: number; downloadKbps?: numb
 /** One bounded scalar from this run, or a public attribute in the same document. */
 export interface TestValueReference {
   captured?: string; selector?: string; targetRef?: string; attribute?: string
-  op?: 'equal' | 'changed' | 'greater' | 'within'
+  op?: 'equal' | 'changed' | 'greater' | 'less' | 'within'
   numeric?: boolean
 }
 export interface BrowserTestCondition {
@@ -47,7 +50,9 @@ export interface BrowserTestCondition {
   targetRef?: string
   text?: string
   frame?: string
-  condition?: 'visible' | 'hidden' | 'enabled' | 'text' | 'count' | 'checked' | 'value' | 'numericValue' | 'attribute' | 'imageLoaded' | 'canvasPainted' | 'url' | 'requestComplete' | 'stable' | 'consoleMessage' | 'visualStable' | 'frameCommitted'
+  condition?: 'visible' | 'hidden' | 'enabled' | 'text' | 'count' | 'checked' | 'value' | 'numericValue' | 'attribute' | 'imageLoaded' | 'canvasPainted' | 'url' | 'requestComplete' | 'stable' | 'consoleMessage' | 'visualStable' | 'frameCommitted' | 'popupOpened'
+  /** popupOpened: popups created since this earlier step started (1-based). Default: the nearest earlier input step that ran. */
+  since?: number
   /** frameCommitted: the viewport, epoch and frame that must be the viewport's latest committed request. */
   commit?: FrameCommitSpec
   /** consoleMessage: only messages of this level. */
@@ -70,8 +75,17 @@ export interface BrowserTestCondition {
 /** compareScreenshot: per-channel difference allowed for a pixel to match, and the share of pixels allowed to differ. */
 export interface TestImageTolerance { channel?: number; maxDiffRatio?: number }
 export interface BrowserTestStep extends BrowserTestCondition {
-  action: 'navigate' | 'reload' | 'discover' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
+  action: 'navigate' | 'reload' | 'discover' | 'inspect' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'assertImage' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
   label: string
+  /** Mutating actions: wait for two animation frames after delivery and attach fresh target discovery. */
+  discoverAfter?: boolean
+  /** assertImage: local colour and line geometry checks on the captured bitmap. */
+  checks?: ImageCheck[]
+  onlyIf?: 'visible' | 'unchecked'
+  /** Fractional rectangle in the canvas content box. A comparison inherits the reference region. */
+  relativeRegion?: { x: number; y: number; width: number; height: number }
+  onUnavailable?: 'continue'
+  normalizeSize?: boolean
   sequence?: FrameSequenceSpec
   viewport?: TestViewport
   networkMatch?: TestRequestMatch
@@ -81,6 +95,14 @@ export interface BrowserTestStep extends BrowserTestCondition {
   inputSelector?: string
   inputRef?: string
   point?: { x: number; y: number }
+  /** Fractions of the selected element's current CSS bounding box. */
+  relativePoint?: { x: number; y: number }
+  /** A named region the page publishes on the target canvas in data-test-regions. Pointer points become region-relative. */
+  canvasRegion?: string
+  /** The region's top-viewport CSS-pixel bounds as an earlier inspect reported them; a different live region fails before any input. */
+  regionBounds?: { x: number; y: number; width: number; height: number; tolerance?: number }
+  /** Fractions of the selected frame's current CSS viewport. */
+  viewportPoint?: { x: number; y: number }
   modifiers?: ('Alt' | 'Control' | 'Meta' | 'Shift')[]
   button?: 'left' | 'middle' | 'right'
   url?: string
@@ -125,10 +147,14 @@ export interface BrowserTestStep extends BrowserTestCondition {
   dropRef?: string
   dropText?: string
   dropPoint?: { x: number; y: number }
+  /** Fractions of the drop target's current CSS bounding box. */
+  dropRelativePoint?: { x: number; y: number }
   durationMs?: number
   timeoutMs?: number
   /** All conditions must hold in the same polling pass. No user code is evaluated. */
   all?: BrowserTestCondition[]
+  /** The first condition to hold ends the wait; data.matched says which. */
+  any?: BrowserTestCondition[]
   dialog?: { accept: boolean; message?: string }
 }
 export interface BrowserTestPlan {
@@ -139,6 +165,21 @@ export interface BrowserTestPlan {
   failOnConsoleError?: boolean
   consoleErrorIgnore?: string[]
 }
+/** Check the entire validated plan before any action can change the application. */
+export function canRunInBackground(plan: BrowserTestPlan): boolean {
+  const functional = ({ condition }: BrowserTestCondition): boolean => condition === undefined || [
+    'visible', 'hidden', 'enabled', 'text', 'count', 'checked', 'value', 'numericValue', 'attribute',
+    'imageLoaded', 'url', 'requestComplete', 'stable', 'consoleMessage',
+  ].includes(condition)
+  return !plan.viewport && plan.steps.every(step =>
+    ['navigate', 'reload', 'discover', 'capture', 'click', 'doubleClick', 'hover', 'fill', 'select',
+      'press', 'scroll', 'waitFor', 'assert', 'networkSummary'].includes(step.action)
+    && !step.discoverAfter && !step.dialog && !step.modifiers?.length && !step.scope
+    && !step.canvasRegion && !step.regionBounds && !step.point && !step.relativePoint && !step.viewportPoint
+    && !step.inputSelector && !step.inputRef && (!step.button || step.button === 'left')
+    && functional(step) && (step.all ?? []).every(functional) && (step.any ?? []).every(functional))
+}
+
 export const CONSOLE_LEVELS = ['debug', 'info', 'warning', 'error'] as const
 export type ConsoleLevel = typeof CONSOLE_LEVELS[number]
 /** Console messages logged by the test page during one step. */
@@ -151,10 +192,43 @@ export interface BrowserTestStepResult {
   id?: string; action: string; label: string; status: 'passed' | 'failed' | 'skipped'; durationMs: number
   outcome?: 'delivered' | 'assertion-passed' | 'assertion-failed' | 'observed' | 'skipped' | 'cancelled' | 'uncertain' | 'failed'
   delivery?: TestDelivery; reason?: string; detail?: string; data?: Record<string, unknown>
+  continued?: true
   console?: TestStepConsole
+}
+/** Why a run stopped before its last step: recorded where the stop happened, never guessed from a message. */
+export interface TestStop {
+  reason: 'user-stopped' | 'page-selected' | 'popup-selected' | 'left-origin' | 'navigation-blocked' | 'page-closed' | 'page-hidden'
+    | 'disposed' | 'client-disconnected' | 'timed-out' | 'unknown'
+  /** The page selected instead (page-selected, popup-selected). */
+  pageId?: number
+  /** The page that opened the popup (popup-selected). */
+  openerId?: number
+  /** left-origin: the HTTP(S) origin the test page went to; nonHttp when it was not an HTTP(S) address (never reported). */
+  origin?: string
+  nonHttp?: true
+}
+/** The text a step reports for a stop. */
+export function testStopMessage(stop: TestStop): string {
+  switch (stop.reason) {
+    case 'user-stopped': return 'Stopped: the test was stopped in the browser.'
+    case 'page-selected': return stop.pageId === undefined ? 'Stopped: another page was selected.' : `Stopped: page ${stop.pageId} was selected instead of the test page.`
+    case 'popup-selected': return `Stopped: the test page opened popup page ${stop.pageId}, which was selected.`
+    case 'left-origin': return stop.origin ? `Stopped: the test page navigated to ${stop.origin}, outside the origin the run is bound to.` : 'Stopped: the test page navigated to a non-HTTP(S) address.'
+    case 'navigation-blocked': return 'Test navigation outside the enabled origin was blocked.'
+    case 'page-closed': return 'Stopped: the test page was closed.'
+    case 'page-hidden': return 'Stopped: the test page was hidden.'
+    case 'disposed': return 'Stopped: the browser closed.'
+    case 'client-disconnected': return 'Stopped: the helper that started the test disconnected.'
+    case 'timed-out': return 'Test timed out.'
+    default: return 'Stopped: the run ended for a reason that could not be determined.'
+  }
 }
 export interface BrowserTestReport {
   runId?: string; completed?: boolean; origin?: string; testingEnabled?: boolean
+  /** Set when the run stopped before its last step. */
+  stop?: TestStop
+  /** A popup branch matched: the test continues in pageId, opened by openerId; matchedStep is 1-based. */
+  continuation?: { pageId: number; openerId: number; matchedStep: number }
   description: string; expected: string; pageId: number; status: 'passed' | 'failed' | 'cancelled'; startedAt: string; durationMs: number
   steps: BrowserTestStepResult[]
   screenshots: { step: number; imageBase64?: string; redacted: boolean; path?: string; region?: { x: number; y: number; width: number; height: number }
@@ -165,6 +239,8 @@ export interface BrowserTestReport {
   measurements?: Record<string, unknown>[]
 }
 export interface BrowserTestState {
+  backgroundReady?: boolean
+  visibilityRequired?: boolean
   /** Compatibility field: the current HTTP(S) page is visible and ready for a new test; no opt-in is required. */
   enabled: boolean; running: boolean; step: number; total: number; label: string; report: Omit<BrowserTestReport, 'screenshots'> | null
   runId?: string
@@ -255,12 +331,27 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
   const attribute = (v: unknown): void => {
     if (typeof v !== 'string' || !/^(data-[a-z0-9][a-z0-9-]{0,63}|aria-[a-z-]{1,64}|role|title|class)$/.test(v)) fail('use a public data-*, aria-*, role, title or class attribute.')
   }
-  const conditionFields = ['selector', 'targetRef', 'text', 'frame', 'condition', 'attribute', 'expected', 'tolerance', 'stableMs', 'level', 'request', 'region', 'ignore', 'imageTolerance', 'commit']
-  /** `index` is the step's 0-based position: a frameCommitted `since` must name an earlier step. */
-  const condition = (v: Record<string, unknown>, index: number, measureEnd = false): void => {
-    if (!['visible', 'hidden', 'enabled', 'text', 'count', 'checked', 'value', 'numericValue', 'attribute', 'imageLoaded', 'canvasPainted', 'url', 'requestComplete', 'stable', 'consoleMessage', 'visualStable', 'frameCommitted'].includes(String(v.condition))) fail('unsupported condition.')
-    const pageWide = ['url', 'requestComplete', 'consoleMessage', 'frameCommitted'].includes(String(v.condition))
+  const conditionFields = ['selector', 'targetRef', 'text', 'frame', 'condition', 'attribute', 'expected', 'tolerance', 'stableMs', 'level', 'request', 'region', 'ignore', 'imageTolerance', 'commit', 'since']
+  /** `index` is the step's 0-based position: a frameCommitted or popupOpened `since` must name an earlier step. `place` is
+   * where the condition stands: alone on a waitFor/assert, in `any`, in `all` (or reload readiness), or as a measure end. */
+  const condition = (v: Record<string, unknown>, index: number, place: 'single' | 'any' | 'all' | 'measure' = 'single'): void => {
+    if (!['visible', 'hidden', 'enabled', 'text', 'count', 'checked', 'value', 'numericValue', 'attribute', 'imageLoaded', 'canvasPainted', 'url', 'requestComplete', 'stable', 'consoleMessage', 'visualStable', 'frameCommitted', 'popupOpened'].includes(String(v.condition))) fail('unsupported condition.')
+    const pageWide = ['url', 'requestComplete', 'consoleMessage', 'frameCommitted', 'popupOpened'].includes(String(v.condition))
+    if (v.condition === 'popupOpened') {
+      // A popup can end the run by being selected, so it is a branch of its own: alone or one of `any`.
+      if (place !== 'single' && place !== 'any') fail('popupOpened is a waitFor or assert condition, alone or in any; not in all, reload readiness or a measure end.')
+      if (conditionFields.some(key => !['condition', 'expected', 'since'].includes(key) && v[key] !== undefined)) fail('popupOpened takes only expected and since.')
+      if (v.expected !== undefined) {
+        string(v.expected, 2048)
+        const glob = String(v.expected)
+        if (!/^https?:\/\/[^/?#\s]+(\/[^?#\s]*)?$/.test(glob)) fail('popupOpened expected is an http(s) origin and path glob with no query, fragment or spaces.')
+      }
+      if (v.since !== undefined && (typeof v.since !== 'number' || !Number.isInteger(v.since) || v.since < 1 || v.since > index)) fail('popupOpened since must name an earlier step.')
+      return
+    }
+    if (v.since !== undefined) fail('since requires the popupOpened condition.')
     if (v.condition === 'visualStable') {
+      if (place === 'any') fail('visualStable cannot be one of any: its captures cannot run beside other probes.')
       // The pixels of one top-frame element or of a viewport region, captured the way test screenshots are.
       if (v.frame !== undefined) fail('visualStable reads the top frame; it takes no frame.')
       if (v.region !== undefined) { region(v.region); if (v.selector !== undefined || v.targetRef !== undefined || v.text !== undefined) fail('use a region or a target, not both.') }
@@ -282,7 +373,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     } else if (v.request !== undefined) fail('request requires requestComplete.')
     if (v.condition === 'frameCommitted') {
       // Timing a commit needs its arrival relative to the start, which a polled wait does not have.
-      if (measureEnd) fail('frameCommitted is a waitFor or assert condition, not a measure end.')
+      if (place === 'measure') fail('frameCommitted is a waitFor or assert condition, not a measure end.')
       const commit = object(v.commit); fields(commit, ['viewport', 'epoch', 'frame', 'since'])
       if (!frameAlias(commit.viewport) || !frameAlias(commit.epoch)) fail('commit viewport and epoch must be 1–64 letters, digits, underscores or hyphens; use fixture aliases.')
       if (typeof commit.frame !== 'number' || !Number.isInteger(commit.frame) || commit.frame < 0 || commit.frame > 10_000_000) fail('commit frame must be an integer within 0–10,000,000.')
@@ -298,12 +389,12 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
         if (typeof reference.captured !== 'string' || !captures.has(reference.captured)) fail('captured must name an earlier capture.')
         if ([reference.selector, reference.targetRef, reference.attribute].some(x => x !== undefined)) fail('use a captured value or a live attribute, not both.')
       } else { target(reference, true); attribute(reference.attribute) }
-      if (reference.op !== undefined && !['equal', 'changed', 'greater', 'within'].includes(String(reference.op))) fail('unsupported comparison operator.')
+      if (reference.op !== undefined && !['equal', 'changed', 'greater', 'less', 'within'].includes(String(reference.op))) fail('unsupported comparison operator.')
       if (reference.numeric !== undefined && typeof reference.numeric !== 'boolean') fail('numeric must be boolean.')
-      if (reference.numeric === false && (v.condition === 'numericValue' || ['greater', 'within'].includes(String(reference.op)))) fail('this comparison requires numeric mode.')
+      if (reference.numeric === false && (v.condition === 'numericValue' || ['greater', 'less', 'within'].includes(String(reference.op)))) fail('this comparison requires numeric mode.')
     }
-    const numeric = v.condition === 'numericValue' || v.condition === 'attribute' && (typeof v.expected === 'number' || reference?.numeric === true || ['greater', 'within'].includes(String(reference?.op)))
-    if (v.tolerance !== undefined && (!(numeric || v.condition === 'stable') || reference?.op === 'greater' || typeof v.tolerance !== 'number' || !Number.isFinite(v.tolerance) || v.tolerance < 0
+    const numeric = v.condition === 'numericValue' || v.condition === 'attribute' && (typeof v.expected === 'number' || reference?.numeric === true || ['greater', 'less', 'within'].includes(String(reference?.op)))
+    if (v.tolerance !== undefined && (!(numeric || v.condition === 'stable') || reference?.op === 'greater' || reference?.op === 'less' || typeof v.tolerance !== 'number' || !Number.isFinite(v.tolerance) || v.tolerance < 0
       || v.tolerance > (v.condition === 'stable' ? 50 : 1e12))) fail(v.condition === 'stable' ? 'stable tolerance must be within 0–50 CSS pixels.' : 'invalid numeric tolerance.')
     if (v.stableMs !== undefined && (v.condition !== 'stable' || typeof v.stableMs !== 'number' || !Number.isInteger(v.stableMs) || v.stableMs < 100 || v.stableMs > 5000)) fail('stableMs requires the stable condition and must be within 100–5000 milliseconds.')
     if (reference) { /* Validated above; the document resolves the operand. */ }
@@ -353,25 +444,33 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if (conditions.offline === true && plan.allowNetworkFailures !== true) fail('an offline network requires explicit allowNetworkFailures: true.')
   }
   if (!Array.isArray(plan.steps) || plan.steps.length < 1 || plan.steps.length > 50) fail('use 1–50 steps.')
-  let assertions = 0; let screenshots = 0
+  let assertions = 0; let screenshots = 0; let canvases = 0; let imageAssertions = 0
   for (const [index, raw] of (plan.steps as unknown[]).entries()) {
     const step = object(raw)
     const pointer = ['selector', 'targetRef', 'inputSelector', 'inputRef', 'point', 'text', 'frame', 'modifiers']
+    const regionFields = ['canvasRegion', 'regionBounds']
     const extra: Record<string, string[]> = {
-      navigate: ['url', 'dialog'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'],
+      navigate: ['url', 'dialog', 'discoverAfter'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'], inspect: ['selector', 'targetRef', 'text', 'frame', 'canvasRegion'],
       capture: ['name', 'selector', 'targetRef', 'text', 'frame', 'attribute'],
       frameSequence: ['sequence'], resizeViewport: ['viewport'],
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
       sampleMetrics: ['selector', 'targetRef', 'frame', 'samples', 'since'],
       assertMeasurement: ['selector', 'targetRef', 'frame', 'expected', 'tolerance', 'unit'],
-      click: [...pointer, 'button', 'dialog'], doubleClick: [...pointer, 'button', 'dialog'], hover: pointer,
-      drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs'],
-      dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'durationMs', 'dialog'],
-      fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'], select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'],
-      press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope'], scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels'],
-      wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs'],
-      waitFor: [...conditionFields, 'all', 'timeoutMs'], assert: [...conditionFields, 'all', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
+      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'onlyIf', 'discoverAfter', ...regionFields],
+      doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'discoverAfter', ...regionFields],
+      hover: [...pointer, 'discoverAfter', ...regionFields, ...(step.canvasRegion !== undefined ? ['relativePoint'] : [])],
+      drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs', 'discoverAfter', ...regionFields],
+      dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'relativePoint', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'dropRelativePoint', 'durationMs', 'dialog', 'discoverAfter'],
+      fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog', 'discoverAfter'],
+      select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog', 'discoverAfter'],
+      press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope', 'discoverAfter'],
+      scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels', 'discoverAfter'],
+      wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs', 'discoverAfter', ...regionFields, ...(step.canvasRegion !== undefined ? ['relativePoint'] : [])],
+      waitFor: [...conditionFields, 'all', 'any', 'timeoutMs'], assert: [...conditionFields, 'all', 'any', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
       compareScreenshot: ['region', 'selector', 'targetRef', 'text', 'baseline', 'baselineStep', 'baselineImage', 'ignore', 'imageTolerance'],
+      captureCanvas: ['selector', 'targetRef', 'relativeRegion', 'onUnavailable'],
+      compareCanvas: ['selector', 'targetRef', 'baselineStep', 'ignore', 'imageTolerance', 'normalizeSize', 'onUnavailable'],
+      assertImage: ['region', 'selector', 'targetRef', 'text', 'checks'],
       measure: ['name', 'from', 'to', 'maxMs', 'timeoutMs', 'rateOf', 'windowMs', 'minPerSecond', 'maxPerSecond'],
       metrics: ['collectGarbage', 'since', 'maxHeapGrowthMb', 'maxNodeGrowth'],
     }
@@ -379,6 +478,131 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     fields(step, ['action', 'label', ...extra[String(step.action)]!])
     if (step.label === undefined) step.label = `${step.action} step ${index + 1}`
     string(step.label, 200)
+    if (step.discoverAfter !== undefined && typeof step.discoverAfter !== 'boolean') fail('discoverAfter must be true or false.')
+    if (step.onlyIf !== undefined) {
+      if (step.onlyIf !== 'visible' && step.onlyIf !== 'unchecked') fail('onlyIf is visible or unchecked.')
+      if (step.modifiers !== undefined || step.dialog !== undefined || step.button !== undefined) fail('a guarded click uses the left button without modifiers or a native dialog expectation.')
+    }
+    if (step.action === 'captureCanvas' || step.action === 'compareCanvas') {
+      if (++canvases > MAX_CANVAS_CAPTURES) fail('use at most four canvas captures and comparisons together.')
+      target(step, true)
+      if (step.onUnavailable !== undefined && step.onUnavailable !== 'continue') fail('onUnavailable must be continue.')
+      if (step.relativeRegion !== undefined) {
+        const crop = object(step.relativeRegion); fields(crop, ['x', 'y', 'width', 'height'])
+        const { x, y, width, height } = crop
+        if (typeof x !== 'number' || typeof y !== 'number' || typeof width !== 'number' || typeof height !== 'number'
+          || ![x, y, width, height].every(Number.isFinite) || x < 0 || x >= 1 || y < 0 || y >= 1
+          || width <= 0 || height <= 0 || x + width > 1 || y + height > 1) {
+          fail('relativeRegion must be a positive rectangle contained within the canvas content-box fractions 0–1.')
+        }
+      }
+      if (step.action === 'compareCanvas') {
+        if (typeof step.baselineStep !== 'number' || !Number.isInteger(step.baselineStep) || step.baselineStep < 1 || step.baselineStep > index
+          || (plan.steps as Record<string, unknown>[])[step.baselineStep - 1]?.action !== 'captureCanvas') fail('baselineStep must name an earlier captureCanvas step.')
+        if (step.normalizeSize !== undefined && typeof step.normalizeSize !== 'boolean') fail('normalizeSize must be true or false.')
+        imageOptions(step)
+        assertions++
+      }
+    }
+    if (step.action === 'assertImage') {
+      if (++imageAssertions > MAX_IMAGE_ASSERTIONS) fail('use at most eight assertImage steps.')
+      if (step.region !== undefined) {
+        region(step.region)
+        if (step.selector !== undefined || step.targetRef !== undefined || step.text !== undefined) fail('crop to a region or to a target, not both.')
+      }
+      if (step.text !== undefined && step.selector === undefined && step.targetRef === undefined) fail('assertImage text filters a selector or targetRef.')
+      if (!Array.isArray(step.checks) || step.checks.length < 1 || step.checks.length > 20) fail('assertImage needs 1–20 checks.')
+      const rgb = (raw: unknown): void => {
+        if (!Array.isArray(raw) || raw.length !== 3 || !raw.every(c => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c <= 255)) {
+          fail('color must be an [r, g, b] array of integers within 0–255.')
+        }
+      }
+      for (const rawCheck of step.checks as unknown[]) {
+        const c = object(rawCheck)
+        if (c.kind === 'color') {
+          fields(c, ['kind', 'label', 'x', 'y', 'radius', 'color', 'tolerance'])
+          if (c.label !== undefined) string(c.label, 120)
+          if (![c.x, c.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 20000)) {
+            fail('color check coordinates must be finite CSS pixels within 0–19999.')
+          }
+          if (c.radius !== undefined && (typeof c.radius !== 'number' || !Number.isInteger(c.radius) || c.radius < 0 || c.radius > 20)) {
+            fail('color check radius must be an integer within 0–20 device pixels.')
+          }
+          rgb(c.color)
+          if (c.tolerance !== undefined && (typeof c.tolerance !== 'number' || !Number.isInteger(c.tolerance) || c.tolerance < 0 || c.tolerance > 255)) {
+            fail('color check tolerance must be an integer within 0–255.')
+          }
+        } else if (c.kind === 'line') {
+          fields(c, ['kind', 'label', 'orientation', 'color', 'colorTolerance', 'position', 'positionTolerance', 'span', 'minCoverage', 'minThickness', 'maxThickness', 'searchRadius'])
+          if (c.label !== undefined) string(c.label, 120)
+          if (c.orientation !== 'horizontal' && c.orientation !== 'vertical') fail('line check orientation must be horizontal or vertical.')
+          rgb(c.color)
+          if (c.colorTolerance !== undefined && (typeof c.colorTolerance !== 'number' || !Number.isInteger(c.colorTolerance) || c.colorTolerance < 0 || c.colorTolerance > 255)) {
+            fail('line check colorTolerance must be an integer within 0–255.')
+          }
+          if (typeof c.position !== 'number' || !Number.isFinite(c.position) || c.position < 0 || c.position >= 20000) {
+            fail('line check position must be a finite CSS pixel within 0–19999.')
+          }
+          if (c.positionTolerance !== undefined && (typeof c.positionTolerance !== 'number' || !Number.isFinite(c.positionTolerance) || c.positionTolerance < 0 || c.positionTolerance > 20000)) {
+            fail('line check positionTolerance must be a finite number within 0–20000.')
+          }
+          if (c.span !== undefined) {
+            if (!Array.isArray(c.span) || c.span.length !== 2 || !c.span.every(v => typeof v === 'number' && Number.isFinite(v))
+              || c.span[0] < 0 || c.span[0] >= c.span[1] || c.span[1] > 1) {
+              fail('line check span must be [start, end] fractions with 0 <= start < end <= 1.')
+            }
+          }
+          if (c.minCoverage !== undefined && (typeof c.minCoverage !== 'number' || !Number.isFinite(c.minCoverage) || c.minCoverage <= 0 || c.minCoverage > 1)) {
+            fail('line check minCoverage must be a finite fraction within (0, 1].')
+          }
+          for (const key of ['minThickness', 'maxThickness'] as const) {
+            if (c[key] !== undefined && (typeof c[key] !== 'number' || !Number.isFinite(c[key]) || c[key] <= 0 || c[key] > 20000)) {
+              fail(`line check ${key} must be a finite number within (0, 20000].`)
+            }
+          }
+          if (typeof c.minThickness === 'number' && typeof c.maxThickness === 'number' && c.minThickness > c.maxThickness) {
+            fail('line check minThickness cannot exceed maxThickness.')
+          }
+          if (c.searchRadius !== undefined && (typeof c.searchRadius !== 'number' || !Number.isFinite(c.searchRadius) || c.searchRadius < 0 || c.searchRadius > 20000)) {
+            fail('line check searchRadius must be a finite number within 0–20000.')
+          }
+        } else if (c.kind === 'lineAngle' || c.kind === 'lineSpacing') {
+          const common = ['kind', 'label', 'color', 'colorTolerance', 'minCoverage', 'maxThickness']
+          const within = (value: unknown, min: number, max: number): value is number =>
+            typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+          if (c.label !== undefined) string(c.label, 120)
+          rgb(c.color)
+          if (c.colorTolerance !== undefined && (!within(c.colorTolerance, 0, 255) || !Number.isInteger(c.colorTolerance))) {
+            fail('guide colorTolerance must be an integer within 0–255.')
+          }
+          if (c.minCoverage !== undefined && (!within(c.minCoverage, 0, 1) || c.minCoverage === 0)) {
+            fail('guide minCoverage must be a finite fraction within (0, 1].')
+          }
+          if (c.maxThickness !== undefined && (!within(c.maxThickness, 0, 20000) || c.maxThickness === 0)) {
+            fail('guide maxThickness must be a finite number within (0, 20000] CSS px.')
+          }
+          if (c.kind === 'lineAngle') {
+            fields(c, [...common, 'region', 'angle', 'angleTolerance'])
+            region(c.region)
+            if (!within(c.angle, 0, 180) || c.angle === 180 || !within(c.angleTolerance, 0, 45)) {
+              fail('lineAngle needs angle within [0, 180) and angleTolerance within 0–45 degrees.')
+            }
+          } else {
+            fields(c, [...common, 'regions', 'spacing', 'spacingTolerance', 'parallelTolerance'])
+            const regions = c.regions
+            if (!Array.isArray(regions) || regions.length !== 2) fail('lineSpacing needs two search regions.')
+            for (const area of regions as unknown[]) region(area)
+            if (!within(c.spacing, 0, 20000) || c.spacing === 0 || !within(c.spacingTolerance, 0, 20000)
+              || !within(c.parallelTolerance, 0, 45)) {
+              fail('lineSpacing needs positive spacing up to 20000 CSS px, spacingTolerance within 0–20000 CSS px, and parallelTolerance within 0–45 degrees.')
+            }
+          }
+        } else {
+          fail('assertImage check kind must be color, line, lineAngle or lineSpacing.')
+        }
+      }
+      assertions++
+    }
     if (step.action === 'resizeViewport') viewport(step.viewport)
     if (step.action === 'frameSequence') {
       const spec = object(step.sequence); fields(spec, ['viewport', 'epoch', 'since', 'minFrames', 'order', 'wrapAt', 'maxRepeats', 'maxSkipped', 'maxStallMs', 'maxLatencyMs'])
@@ -431,7 +655,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       if (step.action !== 'press' || step.scope !== 'page') fail('scope "page" is only for press.')
       if ([step.selector, step.targetRef, step.text, step.frame].some(x => x !== undefined)) fail('a page-level press takes no target, text or frame.')
     }
-    target(step, ['click', 'doubleClick', 'hover', 'drag', 'dragTo', 'fill', 'select', 'wheel'].includes(String(step.action)) || step.action === 'press' && step.scope === undefined)
+    target(step, ['click', 'doubleClick', 'hover', 'drag', 'dragTo', 'fill', 'select', 'wheel', 'inspect'].includes(String(step.action)) || step.action === 'press' && step.scope === undefined)
     if (step.inputSelector !== undefined) string(step.inputSelector, 512)
     if (step.inputRef !== undefined) target({ targetRef: step.inputRef }, true)
     if (step.inputSelector !== undefined && step.inputRef !== undefined) fail('use one inputSelector or inputRef.')
@@ -439,8 +663,37 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       const p = object(raw); fields(p, ['x', 'y'])
       if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 20000)) fail('coordinates must be finite CSS pixels within 0–19999.')
     }
+    const fractionPoint = (raw: unknown, field: string): void => {
+      const p = object(raw); fields(p, ['x', 'y'])
+      if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1)) {
+        fail(`${field} needs finite x and y fractions from 0 up to, but excluding, 1.`)
+      }
+    }
     if (step.point !== undefined) point(step.point)
-    if (step.action !== 'drag' && (step.inputSelector !== undefined || step.inputRef !== undefined) && step.point === undefined) fail('pointer input surface requires a point.')
+    if (step.viewportPoint !== undefined) {
+      if (step.point !== undefined) fail('use one point or viewportPoint.')
+      fractionPoint(step.viewportPoint, 'viewportPoint')
+    }
+    if (step.relativePoint !== undefined) {
+      if (step.point !== undefined || step.viewportPoint !== undefined) fail('relativePoint cannot be combined with point or viewportPoint.')
+      fractionPoint(step.relativePoint, 'relativePoint')
+    }
+    if (step.action !== 'drag' && (step.inputSelector !== undefined || step.inputRef !== undefined)
+      && step.point === undefined && step.viewportPoint === undefined && step.relativePoint === undefined) fail('pointer input surface requires a point.')
+    if (step.canvasRegion !== undefined) {
+      if (typeof step.canvasRegion !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(step.canvasRegion)) fail('canvasRegion must be 1–64 letters, digits, underscores or hyphens.')
+      if (step.selector === undefined && step.targetRef === undefined) fail('canvasRegion needs a selector or targetRef for the canvas.')
+      for (const field of ['point', 'viewportPoint', 'inputSelector', 'inputRef', 'text', 'frame', 'onlyIf']) {
+        if (step[field] !== undefined) fail(`canvasRegion cannot be combined with ${field}: the canvas in the top frame is the input surface.`)
+      }
+    }
+    if (step.regionBounds !== undefined) {
+      if (step.canvasRegion === undefined) fail('regionBounds requires canvasRegion.')
+      const bounds = object(step.regionBounds); fields(bounds, ['x', 'y', 'width', 'height', 'tolerance'])
+      if (![bounds.x, bounds.y, bounds.width, bounds.height].every(value => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < 100000)
+        || Number(bounds.width) <= 0 || Number(bounds.height) <= 0) fail('regionBounds needs finite CSS-pixel x, y and a positive width and height.')
+      if (bounds.tolerance !== undefined && (typeof bounds.tolerance !== 'number' || !Number.isFinite(bounds.tolerance) || bounds.tolerance < 0 || bounds.tolerance > 50)) fail('regionBounds tolerance must be within 0–50 CSS pixels.')
+    }
     if (step.modifiers !== undefined && (!Array.isArray(step.modifiers) || step.modifiers.length > 4 || new Set(step.modifiers).size !== step.modifiers.length || step.modifiers.some(m => !['Alt', 'Control', 'Meta', 'Shift'].includes(String(m))))) fail('invalid modifiers.')
     if (step.button !== undefined && !['left', 'middle', 'right'].includes(String(step.button))) fail('unsupported pointer button.')
     if (step.dialog !== undefined) {
@@ -451,7 +704,12 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if (step.action === 'navigate') { string(step.url, 8192); parseSafeHttpUrl(step.url as string) }
     if (step.action === 'drag') {
       if (!Array.isArray(step.path) || step.path.length < 2 || step.path.length > 100) fail('drag requires 2–100 path points.')
-      for (const rawPoint of step.path as unknown[]) point(rawPoint)
+      for (const [pathIndex, rawPoint] of (step.path as unknown[]).entries()) {
+        // A region drag starts inside the region and may then move left or up from it, within the canvas.
+        if (step.canvasRegion === undefined || pathIndex === 0) { point(rawPoint); continue }
+        const p = object(rawPoint); fields(p, ['x', 'y'])
+        if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < 20000)) fail('region drag points after the first must be finite CSS pixels within ±19999 of the region.')
+      }
     }
     if (step.action === 'dragTo') {
       if (step.dropSelector !== undefined) string(step.dropSelector, 512)
@@ -459,6 +717,10 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       if ((step.dropSelector === undefined) === (step.dropRef === undefined)) fail('dragTo needs exactly one dropSelector or dropRef.')
       if (step.dropText !== undefined) string(step.dropText, 2000)
       if (step.dropPoint !== undefined) point(step.dropPoint)
+      if (step.dropRelativePoint !== undefined) {
+        if (step.dropPoint !== undefined) fail('use one dropPoint or dropRelativePoint.')
+        fractionPoint(step.dropRelativePoint, 'dropRelativePoint')
+      }
     }
     if ((step.action === 'drag' || step.action === 'dragTo') && step.durationMs !== undefined && (typeof step.durationMs !== 'number' || !Number.isInteger(step.durationMs) || step.durationMs < 100 || step.durationMs > 5000)) fail('drag duration must be within 100–5000 milliseconds.')
     if (step.action === 'fill' || step.action === 'select') string(step.value, 8192, true)
@@ -496,7 +758,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
           if (from.at !== undefined && from.at !== 'start' && from.at !== 'end') fail('from.at is start or end.')
           if (from.level !== undefined) fail('level is for a consoleMessage start.')
         } else { glob(from); if (from.at !== undefined) fail('at is for a step start.') }
-        const to = object(step.to); fields(to, conditionFields); condition(to, index, true)
+        const to = object(step.to); fields(to, conditionFields); condition(to, index, 'measure')
         timeout(step.timeoutMs, 60000)
         if (step.maxMs !== undefined) {
           if (typeof step.maxMs !== 'number' || !Number.isInteger(step.maxMs) || step.maxMs < 1 || step.maxMs > 600000) fail('maxMs must be an integer within 1–600000.')
@@ -534,12 +796,17 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if ((step.action === 'screenshot' || step.action === 'compareScreenshot') && step.text !== undefined && step.selector === undefined && step.targetRef === undefined) fail('screenshot text filters a selector or targetRef.')
     if (['waitFor', 'assert', 'reload'].includes(String(step.action))) {
       timeout(step.timeoutMs, 60000)
+      if (step.all !== undefined && step.any !== undefined) fail('use all or any, not both.')
       if (step.all !== undefined) {
         if (conditionFields.some(key => step[key] !== undefined)) fail('all cannot be combined with a single condition.')
         if (!Array.isArray(step.all) || step.all.length < 1 || step.all.length > 10) fail('use 1–10 readiness conditions.')
-        for (const rawCondition of step.all as unknown[]) { const c = object(rawCondition); fields(c, conditionFields); condition(c, index) }
+        for (const rawCondition of step.all as unknown[]) { const c = object(rawCondition); fields(c, conditionFields); condition(c, index, 'all') }
+      } else if (step.any !== undefined) {
+        if (conditionFields.some(key => step[key] !== undefined)) fail('any cannot be combined with a single condition.')
+        if (!Array.isArray(step.any) || step.any.length < 1 || step.any.length > 10) fail('use 1–10 alternative conditions.')
+        for (const rawCondition of step.any as unknown[]) { const c = object(rawCondition); fields(c, conditionFields); condition(c, index, 'any') }
       } else if (step.action !== 'reload') condition(step, index)
-      const stableWindow = Math.max(0, ...[step, ...(Array.isArray(step.all) ? step.all as Record<string, unknown>[] : [])]
+      const stableWindow = Math.max(0, ...[step, ...(Array.isArray(step.all) ? step.all as Record<string, unknown>[] : []), ...(Array.isArray(step.any) ? step.any as Record<string, unknown>[] : [])]
         .filter(c => c.condition === 'stable' || c.condition === 'visualStable').map(c => Number(c.stableMs ?? (c.condition === 'visualStable' ? 750 : 500))))
       if (stableWindow && stableWindow >= Number(step.timeoutMs ?? (step.action === 'assert' ? 5000 : 30000))) fail('the stable window must be shorter than the step timeout.')
       if (step.action === 'assert') assertions++

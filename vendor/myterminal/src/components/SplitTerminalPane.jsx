@@ -48,6 +48,7 @@ export default function SplitTerminalPane({ host, channelId, config, onClose, te
 
     // Let the parent focus this pane and know when the user last focused it
     if (termInstanceRef) termInstanceRef.current = term
+    host?.onTerminal?.(term, channelId)
     const handleFocus = () => onFocused?.()
     term.textarea?.addEventListener('focus', handleFocus)
 
@@ -126,6 +127,7 @@ export default function SplitTerminalPane({ host, channelId, config, onClose, te
       clearInterval(reconnectTimer)
       term.textarea?.removeEventListener('focus', handleFocus)
       if (termInstanceRef) termInstanceRef.current = null
+      host?.onTerminal?.(null, channelId)
       inputDisposer.dispose()
       gridDisposer.dispose()
       osc52ClipboardDisposer?.dispose()

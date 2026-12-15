@@ -1,0 +1,174 @@
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
+import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
+import type { TempReviewerGroupView } from '../../main/types.js'
+import { errorMessage } from '../errors.js'
+import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock } from './ProjectDock.js'
+
+export const SESSION_CHAT_TOOL_ID = 'session-chat'
+
+export function DetachedSessionChatDock({ children, chat, onClose }: { children: ReactNode; chat: ReactNode; onClose(): void }): JSX.Element {
+  const [width, setWidth] = useState(GIT_PANEL_DEFAULT_WIDTH)
+  return <div className="tool-panel-workspace detached-session-workspace">
+    <ProjectDock open={Boolean(chat)} width={width} onWidthChange={setWidth} panel={() => chat && (
+      <aside className="workspace-tools" aria-label="Session chat tools">
+        <div className="workspace-tools-header">
+          <div role="tablist" aria-label="Session tabs">
+            <div className="tool-tab">
+              <button type="button" role="tab" data-tab-id={SESSION_CHAT_TOOL_ID} aria-selected="true" aria-controls={`tool-content-${SESSION_CHAT_TOOL_ID}`}>Chat</button>
+            </div>
+          </div>
+          <button type="button" className="icon-button" aria-label="Close Chat tab" onClick={onClose}>×</button>
+        </div>
+        {chat}
+      </aside>
+    )}>{children}</ProjectDock>
+  </div>
+}
+
+const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
+  starting: 'Starting background sessions…',
+  answering: 'Waiting for answers…',
+  discussing: 'Participants are discussing the answers…',
+  ready: 'Ready for your next message.',
+  waiting: 'Waiting for a background session to join.',
+  closed: 'Chat closed.',
+}
+
+export function SessionChatPanel({ tabId, title, chat, group, canStart, active, focusRequest }: {
+  tabId: string
+  title: string
+  chat: SessionChatView | undefined
+  group: TempReviewerGroupView | undefined
+  canStart: boolean
+  active: boolean
+  focusRequest: number
+}): JSX.Element {
+  const composer = useRef<HTMLTextAreaElement>(null)
+  const lastFocusRequest = useRef(0)
+  const history = useRef<HTMLDivElement>(null)
+  const followLatest = useRef(true)
+  const lastFollowedScrollTop = useRef<number | null>(null)
+  const sending = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [seatBusy, setSeatBusy] = useState<string | null>(null)
+  const [draft, setDraft] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const open = chat !== undefined && chat.stage !== 'closed'
+  const canSend = open ? chat.stage === 'ready' : canStart
+  const lastMessageId = chat?.messages.at(-1)?.id
+
+  const scrollToLatest = useCallback(() => {
+    const viewport = history.current
+    if (!viewport?.clientHeight || !followLatest.current) return
+    viewport.scrollTop = viewport.scrollHeight
+    lastFollowedScrollTop.current = viewport.scrollTop
+  }, [])
+
+  useLayoutEffect(() => {
+    const viewport = history.current
+    if (!active || !viewport) return
+    const observer = new ResizeObserver(scrollToLatest)
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [active, scrollToLatest])
+
+  useLayoutEffect(() => {
+    if (!active || lastFocusRequest.current === focusRequest) return
+    lastFocusRequest.current = focusRequest
+    composer.current?.focus()
+  }, [active, focusRequest])
+
+  useLayoutEffect(() => {
+    if (active) scrollToLatest()
+  }, [active, chat?.id, lastMessageId, scrollToLatest])
+
+  const act = (action: SessionChatAction): Promise<void> => window.copilotDesktop.sessionChatAction(tabId, action)
+  const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault()
+    const text = draft.trim()
+    if (!text || !canSend || sending.current || stopping) return
+    sending.current = true
+    setBusy(true)
+    setError(null)
+    followLatest.current = true
+    try {
+      await act(open ? { type: 'send', chatId: chat.id, round: chat.round, text } : { type: 'start', text })
+      setDraft('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      sending.current = false
+      setBusy(false)
+    }
+  }
+  const stop = async (chatId: string): Promise<void> => {
+    setStopping(true)
+    setError(null)
+    try { await act({ type: 'stop', chatId }) }
+    catch (cause) { setError(errorMessage(cause)) }
+    finally { setStopping(false) }
+  }
+  const recover = async (groupId: string, seatId: string, action: 'retry' | 'dismiss'): Promise<void> => {
+    setSeatBusy(seatId)
+    setError(null)
+    try { await window.copilotDesktop.tempReviewerAction(groupId, action, seatId) }
+    catch (cause) { setError(errorMessage(cause)) }
+    finally { setSeatBusy(null) }
+  }
+
+  return (
+    <section id={`tool-content-${SESSION_CHAT_TOOL_ID}`} className="session-chat-panel" role="tabpanel"
+      aria-labelledby="session-chat-title" hidden={!active}>
+      <header className="session-chat-header">
+        <h2 id="session-chat-title" title={title}>{title}</h2>
+      </header>
+      <div className="session-chat-history" ref={history} role="log" aria-label="Chat messages" tabIndex={0}
+        onScroll={event => {
+          const viewport = event.currentTarget
+          if (!active || !viewport.clientHeight) return
+          // A scroll we queued may arrive after a resize has moved the bottom again.
+          if (viewport.scrollTop === lastFollowedScrollTop.current) return
+          lastFollowedScrollTop.current = null
+          followLatest.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80
+        }}>
+        {!chat && <p className="session-chat-empty">Ask a question to start. Background sessions use this project's reviewer settings and committed files.</p>}
+        {chat?.earlierMessages && <p className="session-chat-empty">Earlier messages are in the transcript.</p>}
+        {chat?.messages.map(message => (
+          <article key={`${chat.id}/${message.id}`} className={`session-chat-message session-chat-message-${message.kind}`}>
+            <header><strong>{message.author}</strong>{message.kind === 'discussion' && <span>Discussion</span>}</header>
+            <p>{message.text}</p>
+          </article>
+        ))}
+      </div>
+      {open && group && group.seats.some(seat => seat.needsAttention) && (
+        <ul className="session-chat-seats" aria-label="Background sessions that need attention">
+          {group.seats.filter(seat => seat.needsAttention).map(seat => (
+            <li key={seat.id}>
+              <span><strong>{seat.label}</strong> {seat.error ?? 'Session unavailable.'}</span>
+              <button type="button" disabled={seatBusy !== null || stopping} onClick={() => { void recover(group.id, seat.id, 'retry') }}>Retry</button>
+              <button type="button" disabled={seatBusy !== null || stopping} onClick={() => { void recover(group.id, seat.id, 'dismiss') }}>Dismiss</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {chat && <p className="session-chat-status" role="status">
+        {chat.closeReason ?? (group?.awaitingConsent ? 'Waiting for you to allow the background sessions.' : chat.stage === 'waiting' && group?.notice ? group.notice : STAGE_LABEL[chat.stage])}
+      </p>}
+      {error && <p className="input-dialog-error" role="alert">{error}</p>}
+      <form className="session-chat-composer" onSubmit={event => { void submit(event) }}>
+        <label htmlFor="session-chat-message">Message</label>
+        <textarea id="session-chat-message" ref={composer} rows={3} value={draft} maxLength={MAX_SESSION_CHAT_POST_CHARS}
+          onChange={event => setDraft(event.target.value)} />
+        <div className="input-dialog-actions">
+          {chat && <button type="button" onClick={() => {
+            setError(null)
+            void act({ type: 'transcript', chatId: chat.id }).catch(cause => setError(errorMessage(cause)))
+          }}>Open transcript</button>}
+          {open && <button type="button" className="session-chat-stop" disabled={stopping} onClick={() => { void stop(chat.id) }}>Stop chat</button>}
+          <button type="submit" className="primary-button" disabled={!canSend || !draft.trim() || busy || stopping}>Send</button>
+        </div>
+      </form>
+    </section>
+  )
+}

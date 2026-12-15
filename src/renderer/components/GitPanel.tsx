@@ -4,6 +4,7 @@ import { GitOutput } from './GitOutput.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent } from 'react'
 import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
+import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from '../../main/git-types.js'
 import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -12,6 +13,7 @@ import { GitResolveBar, folderWithin, resolveBlocker } from './GitResolveBar.js'
 import type { ResolveTarget } from './GitResolveBar.js'
 import { errorMessage } from '../errors.js'
 import { insertIntoPrompt } from '../prompt-insert.js'
+import { registerGitDraftFlusher } from '../git-drafts.js'
 import { GitCommitBox } from './GitCommitBox.js'
 import type { AmendState } from './GitCommitBox.js'
 import { GitSyncBar } from './GitSyncBar.js'
@@ -23,16 +25,22 @@ import type { WorktreeSession } from './GitWorktreeList.js'
 import type { DiffCommentAnchor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
+import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
+import type { GitHandoff, GitHandoffBucket } from '../../main/tool-tabs.js'
 import { GitReviewCard } from './GitReviewCard.js'
+import { GitRepoOverview } from './GitRepoOverview.js'
 import { Splitter } from './Splitter.js'
 import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
 import { markedEntries, nextMarks } from '../git-marks.js'
 import type { MarkMode, MarkSide, Marks } from '../git-marks.js'
 import { GIT_CURSOR_CONTEXT_EVENT } from '../git-cursor-context.js'
 import type { GitCursorContextRequest } from '../git-cursor-context.js'
+import { GitRequestContext } from '../git-request.js'
 
 export interface GitPanelProps {
   profileId: string
+  /** The workspace's folder: when a repair moves it, the panel opens the new folder. */
+  folder?: string | undefined
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
@@ -49,32 +57,40 @@ export interface GitPanelProps {
   embedded?: boolean
   onClose(): void
   /** How text reaches a prompt box. Defaults to the app's own prompt insertion. */
-  insert?: (tabId: string, text: string) => void
+  insert?: (tabId: string, text: string, repoId?: string) => void | boolean | Promise<void | boolean>
   /** How a resolve task reaches a session and claims the repository: sent when it is safe to, otherwise pasted. Defaults to
    * main's `gitResolve`, then `insert`. */
   sendTask?: (repoId: string, tabId: string, text: string) => Promise<TaskDelivery>
+  /** The workspace Git tab this panel shows: its commit message drafts are kept in main, so they move with the tab between windows. */
+  toolTabId?: string | undefined
+  /** Why nothing can be sent to a session from here, shown on the controls that would (a tab in its own window). */
+  promptUnavailable?: string | undefined
+  detached?: boolean
 }
 
 /** What became of a task for a session. */
-export type TaskDelivery = { result: 'sent' } | { result: 'pasted'; message: string } | { result: 'refused'; message: string }
+export type TaskDelivery = { result: 'sent' } | { result: 'cancelled' } | { result: 'pasted'; message: string } | { result: 'refused'; message: string }
 
 /** Main claims the repository, then types the task and presses Enter only at a safe moment; otherwise it is pasted for the person to send. */
-async function sendOrPaste(profileId: string, repoId: string, tabId: string, text: string, insert: (tabId: string, text: string) => void, currentTarget: () => string | undefined): Promise<TaskDelivery> {
+async function sendOrPaste(profileId: string, repoId: string, tabId: string, text: string, insert: NonNullable<GitPanelProps['insert']>, currentTarget: () => string | undefined): Promise<TaskDelivery> {
   const outcome = await window.copilotDesktop.gitResolve(profileId, repoId, tabId, text)
   if (outcome.result !== 'busy') return outcome
   if (currentTarget() !== tabId) return { result: 'refused', message: 'The current session changed. Try the task again in the current session.' }
-  insert(tabId, text)
+  if (await insert(tabId, text, repoId) === false) return { result: 'refused', message: 'The session could not receive the prompt.' }
   return { result: 'pasted', message: outcome.message }
 }
 
 /** A pull that failed in a way Copilot can finish, for the repository, branch and commit it was asked for. */
-interface PullFailure { repoId: string; branch: string; headOid: string; reason: 'diverged' | 'local-changes'; output: string }
+interface PullFailure {
+  profileId: string; relativePath: string
+  branch: string; headOid: string; reason: 'diverged' | 'local-changes'; output: string
+}
 
 type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
 type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
-interface RepoFeedback { area: FeedbackArea; notice?: string; error?: string; output?: string }
+interface RepoFeedback { area: FeedbackArea; notice?: string; error?: string; warning?: string | undefined; output?: string }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
   repoId: string
@@ -83,8 +99,15 @@ interface CommitAttempt {
   branch: string | null
   headOid: string | null
   amend: boolean
+  entryIds?: readonly string[]
 }
 interface HookApproval { attempt: CommitAttempt; names: string[]; hash: string }
+
+function sameCommitAttempt(a: CommitAttempt | null | undefined, b: CommitAttempt | null): boolean {
+  return Boolean(a && b && a.repoId === b.repoId && a.generation === b.generation && a.message === b.message
+    && a.amend === b.amend && a.branch === b.branch && a.headOid === b.headOid
+    && a.entryIds?.length === b.entryIds?.length && (!a.entryIds || a.entryIds.every((id, index) => id === b.entryIds?.[index])))
+}
 
 const writeArea: Record<WriteKind, FeedbackArea> = {
   fetch: 'sync', pull: 'sync', push: 'sync', stage: 'files', unstage: 'files', discard: 'files',
@@ -95,6 +118,7 @@ function GitFeedback({ feedback }: { feedback: RepoFeedback }): JSX.Element {
   return <div className="git-feedback" data-area={feedback.area}>
     {feedback.error && <p className="git-message git-message-error" role="alert">{feedback.error}</p>}
     {feedback.notice && <p className="git-message git-message-info" role="status">{feedback.notice}</p>}
+    {feedback.warning && <p className="git-message git-message-warning" role="alert">{feedback.warning}</p>}
     {feedback.output && <GitOutput text={feedback.output} />}
   </div>
 }
@@ -155,117 +179,172 @@ export interface GitPanelIpcClient {
   onGitChanged(listener: (payload: { profileId: string; view: GitProjectView }) => void): () => void
 }
 
+interface GitProjectState {
+  generation: number
+  view: GitProjectView | null
+  error: string | null
+  reconnecting: boolean
+}
+
+const initialGitProject: GitProjectState = { generation: 0, view: null, error: null, reconnecting: false }
+let nextGitProjectGeneration = 0
+
 interface SharedGitView {
   count: number
   subscribed: boolean
-  inFlight: Promise<GitProjectView> | null
-  latest: Promise<GitProjectView> | null
+  inFlight: Promise<void> | null
+  state: GitProjectState
   seq: number
-  listeners: Set<(state: { view?: GitProjectView; error?: string | null }) => void>
+  canRecover: boolean
+  recovering: boolean
+  off: (() => void) | null
+  listeners: Set<(state: GitProjectState) => void>
+  /** The workspace folder the subscription was opened for; a repaired workspace keeps its id but moves. */
+  folder?: string | undefined
 }
 
 const gitViews = new Map<string, SharedGitView>()
-
-function openSharedGitView(
-  profileId: string,
-  shared: SharedGitView,
-  ipc: Pick<GitPanelIpcClient, 'gitOpen'>,
-): { promise: Promise<GitProjectView>; seq: number } {
-  if (shared.inFlight) return { promise: shared.inFlight, seq: shared.seq }
-  const seq = ++shared.seq
-  const promise = ipc.gitOpen(profileId)
-  shared.inFlight = promise
-  shared.latest = promise
-  promise.then(
-    next => {
-      if (shared.inFlight === promise) shared.inFlight = null
-      if (shared.seq === seq) {
-        shared.subscribed = true
-        shared.latest = Promise.resolve(next)
-        for (const listener of shared.listeners) listener({ view: next, error: null })
-      }
-    },
-    (cause: unknown) => {
-      if (shared.inFlight === promise) shared.inFlight = null
-      if (shared.seq === seq && !shared.subscribed) {
-        shared.latest = null
-        for (const listener of shared.listeners) listener({ error: errorMessage(cause) })
-      }
-    },
-  )
-  return { promise, seq }
+const matchesGitError = (cause: unknown, message: string): boolean => {
+  const text = errorMessage(cause)
+  return text === message || text.endsWith(': ' + message)
 }
+const retryGitMessage = 'The Git panel lost its connection. Use Rescan repositories to reconnect.'
 
 /** Shared subscription lifecycle for `useGitProject`, exported for deterministic unit testing. */
 export function acquireGitProjectSubscription(
   profileId: string,
   ipc: GitPanelIpcClient,
-  onUpdate: (state: { view?: GitProjectView; error?: string | null }) => void,
+  onUpdate: (state: GitProjectState) => void,
   store: Map<string, SharedGitView> = gitViews,
+  folder?: string,
 ): {
   rescan(): Promise<void>
-  replace(next: GitProjectView): void
+  replace(next: GitProjectView, generation: number): void
+  reportError(cause: unknown, generation: number): boolean
+  readSucceeded(generation: number): boolean
+  isCurrent(generation: number): boolean
   dispose(): void
 } {
   let disposed = false
-  let shared = store.get(profileId)
-  if (!shared) {
-    shared = { count: 0, subscribed: false, inFlight: null, latest: null, seq: 0, listeners: new Set() }
-    store.set(profileId, shared)
+  const entry = store.get(profileId) ?? {
+    count: 0, subscribed: false, inFlight: null,
+    state: { ...initialGitProject, generation: ++nextGitProjectGeneration },
+    seq: 0, canRecover: true, recovering: false, off: null, listeners: new Set<(state: GitProjectState) => void>(),
   }
-  const entry = shared
+  store.set(profileId, entry)
   entry.count++
-  const listener = (state: { view?: GitProjectView; error?: string | null }): void => {
-    if (!disposed) onUpdate(state)
+  const publish = (update: Partial<GitProjectState>): void => {
+    entry.state = { ...entry.state, ...update }
+    for (const listener of entry.listeners) listener(entry.state)
   }
+  const isCurrent = (generation: number): boolean => !disposed && entry.state.generation === generation
+
+  function recover(): Promise<void> {
+    const retry = entry.canRecover
+    entry.canRecover = false
+    entry.recovering = true
+    entry.subscribed = false
+    entry.seq++
+    publish({ generation: ++nextGitProjectGeneration, view: null, error: retry ? null : retryGitMessage, reconnecting: retry })
+    return retry ? open() : Promise.resolve()
+  }
+
+  function open(): Promise<void> {
+    if (entry.inFlight) return entry.inFlight
+    // An open started for a folder the workspace has since moved away from is followed by one for the new folder.
+    const folderAtOpen = entry.folder
+    const movedSince = (): boolean => entry.count > 0 && entry.folder !== folderAtOpen
+    entry.inFlight = ipc.gitOpen(profileId).then(
+      next => {
+        entry.inFlight = null
+        if (entry.count === 0) return
+        if (movedSince()) return open()
+        entry.subscribed = true
+        entry.recovering = false
+        publish({ view: next, error: null, reconnecting: false })
+      },
+      (cause: unknown) => {
+        entry.inFlight = null
+        if (entry.count === 0) return
+        if (movedSince()) return open()
+        if (matchesGitError(cause, GIT_OPEN_CANCELLED)) return recover()
+        publish({ error: entry.recovering ? retryGitMessage + ' ' + errorMessage(cause) : errorMessage(cause), reconnecting: false })
+      },
+    )
+    return entry.inFlight
+  }
+
+  // The shared cache accepts pushes only after gitOpen has returned a view for the new subscription.
+  const listener = (next: GitProjectState): void => { if (!disposed) onUpdate(next) }
   entry.listeners.add(listener)
-  const off = ipc.onGitChanged(payload => {
-    if (!disposed && payload.profileId === profileId) {
-      entry.seq++
-      entry.subscribed = true
-      entry.latest = Promise.resolve(payload.view)
-      onUpdate({ view: payload.view, error: null })
-    }
+  entry.off ??= ipc.onGitChanged(payload => {
+    if (entry.count === 0 || payload.profileId !== profileId || !entry.subscribed) return
+    entry.seq++
+    publish({ view: payload.view, error: null })
   })
-  if (entry.subscribed && entry.latest) {
-    const initial = entry.latest
-    void initial.then(next => {
-      if (!disposed && entry.latest === initial) onUpdate({ view: next, error: null })
-    })
+  // The workspace's folder was repaired while its subscription was open: open it again, for the new folder. An open still
+  // under way for the old folder is followed by one for the new folder when it settles.
+  const moved = folder !== undefined && entry.folder !== undefined && entry.folder !== folder
+  if (folder !== undefined) entry.folder = folder
+  if (moved && entry.subscribed) {
+    entry.subscribed = false
+    entry.seq++
+    publish({ generation: ++nextGitProjectGeneration, view: null, error: null, reconnecting: true })
+    void open()
+  } else if (!entry.subscribed && !entry.inFlight) {
+    publish({ error: null, reconnecting: entry.recovering })
+    void open()
   } else {
-    openSharedGitView(profileId, entry, ipc)
+    listener(entry.state)
   }
+
   return {
     rescan: async () => {
-      onUpdate({ error: null })
+      if (disposed) return
       if (!entry.subscribed) {
-        await openSharedGitView(profileId, entry, ipc).promise.catch(() => undefined)
+        publish({ error: null, reconnecting: entry.recovering })
+        await open()
         return
       }
+      publish({ error: null })
+      const generation = entry.state.generation
       const seq = ++entry.seq
       try {
         const next = await ipc.gitRescan(profileId)
+        if (entry.count === 0 || generation !== entry.state.generation) return
+        entry.canRecover = true
         if (entry.seq === seq) {
-          entry.subscribed = true
-          entry.latest = Promise.resolve(next)
-          for (const sub of entry.listeners) sub({ view: next, error: null })
+          publish({ view: next, error: null })
         }
       } catch (cause) {
-        if (!disposed && entry.seq === seq) onUpdate({ error: errorMessage(cause) })
+        if (entry.count === 0 || generation !== entry.state.generation) return
+        if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) await recover()
+        else if (entry.seq === seq) publish({ error: errorMessage(cause) })
       }
     },
-    replace: (next: GitProjectView) => {
+    replace: (next, generation) => {
+      if (!isCurrent(generation) || !entry.subscribed) return
       entry.seq++
-      entry.subscribed = true
-      entry.latest = Promise.resolve(next)
-      for (const sub of entry.listeners) sub({ view: next, error: null })
+      publish({ view: next, error: null })
     },
+    reportError: (cause, generation) => {
+      if (!isCurrent(generation)) return true
+      if (!matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) return false
+      if (entry.subscribed) void recover()
+      return true
+    },
+    readSucceeded: generation => {
+      if (!isCurrent(generation) || !entry.subscribed) return false
+      entry.canRecover = true
+      return true
+    },
+    isCurrent,
     dispose: () => {
       if (disposed) return
       disposed = true
-      off()
       entry.listeners.delete(listener)
       if (--entry.count === 0) {
+        entry.off?.()
         store.delete(profileId)
         void ipc.gitClose(profileId).catch(() => undefined)
       }
@@ -273,40 +352,196 @@ export function acquireGitProjectSubscription(
   }
 }
 
+interface GitHandoffState {
+  repos: readonly GitRepoSummary[] | null
+  messages: Record<string, string>
+  setMessages(update: (current: Record<string, string>) => Record<string, string>): void
+  untouched: Map<string, string>
+  amendRepoId: string | null
+  /** The commit Amend was turned on for (or brought with the tab): a move carries this one, not whatever HEAD is now. */
+  amendTarget: { current: AmendTarget | null }
+  /** True while Amend is the one a move brought: it stays bound to that commit and branch and turns off when either moves on. */
+  amendRestored: { current: boolean }
+  setAmendRepoId(update: (current: string | null) => string | null): void
+  comments: DiffCommentBuckets
+  setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
+  /** The amend target did not survive the move: the last commit changed meanwhile. */
+  amendLost(repoId: string, what: AmendLost): void
+}
+const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string }): string => `${bucket.repo}\0${bucket.staged ? 's' : 'w'}\0${bucket.path}`
+
+/** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
+/** The commit and branch (null: detached HEAD) Amend was turned on for. */
+export interface AmendTarget { headOid: string; branch: string | null }
+type AmendLost = 'commit' | 'branch'
+const branchOf = (repo: GitRepoSummary): string | null => repo.detached ? null : repo.branch
+/** What changed under a restored Amend: its commit first, then its branch (a switch to another branch at the same commit). */
+const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
+  repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
+const amendLostMessage = (what: AmendLost): string =>
+  `Amend was turned off: ${what === 'branch' ? 'the branch' : 'the last commit'} changed while this tab moved.`
+export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendTarget' | 'comments'>): GitHandoff {
+  const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
+  const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
+  const comments: GitHandoffBucket[] = []
+  let diffTexts = 0
+  for (const bucket of state.comments.values()) {
+    const repo = pathOf(bucket.repoId)
+    if (repo === undefined) continue
+    // The diff a bucket was written against only drives the "diff changed" warning: very large ones are left behind.
+    const keepDiff = bucket.diffText !== null && bucket.diffText.length <= GIT_HANDOFF_LIMITS.diffText && diffTexts + bucket.diffText.length <= GIT_HANDOFF_LIMITS.total / 2
+    if (keepDiff) diffTexts += bucket.diffText!.length
+    comments.push({ repo, path: bucket.path, staged: bucket.staged, diffText: keepDiff ? bucket.diffText : null,
+      items: [...bucket.items], pending: [...bucket.pending], unanchored: [...bucket.unanchored] })
+  }
+  return {
+    messages: { ...state.messages },
+    untouched: Object.fromEntries(state.untouched),
+    amend: amendRepo && state.amendTarget.current ? { repo: amendRepo.relativePath, ...state.amendTarget.current } : null,
+    comments,
+  }
+}
+
+/**
+ * Keep a workspace Git tab's commit message drafts, amend target and diff comments in main as they change, so they move
+ * with the tab between windows however the window it leaves closes. The saved state comes back when the panel mounts:
+ * messages at once (what is typed meanwhile wins), the amend target and comments once the repositories are listed, and
+ * Amend only while the last commit is still the one it was turned on for. Nothing is sent before the saved state is read,
+ * so an empty panel never replaces it, and what could not be placed yet is sent on with the panel's own state.
+ */
+function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, state: GitHandoffState): void {
+  const latest = useRef(state)
+  latest.current = state
+  const loaded = useRef<Promise<void> | null>(null)
+  // Saved state not yet placed in this panel (its repositories are not listed yet).
+  const unplaced = useRef<GitHandoff | null>(null)
+  // Saved messages merged into state but not rendered yet: a send meanwhile includes them, so it never drops them.
+  const unrendered = useRef<Record<string, string> | null>(null)
+  // The amend target and comments placed in state but not rendered yet, carried the same way until a render shows them.
+  const placing = useRef<{ at: number; amend: GitHandoff['amend']; comments: GitHandoffBucket[] } | null>(null)
+  const renders = useRef(0)
+  renders.current++
+  // Bumped when the saved state arrives, so it is placed whether the repositories were listed before or after.
+  const [arrived, setArrived] = useState(0)
+  const push = useCallback(async (): Promise<void> => {
+    if (!toolTabId || !loaded.current) return
+    // A failed read rejects here: what main keeps is not replaced by a panel that never saw it.
+    await loaded.current
+    const own = gitHandoffOf(latest.current)
+    if (unrendered.current) own.messages = { ...unrendered.current, ...own.messages }
+    const carry = (handoff: GitHandoff, carried: Pick<GitHandoff, 'amend' | 'comments'> & { untouched?: Record<string, string> }): GitHandoff => ({
+      ...handoff,
+      untouched: { ...carried.untouched, ...handoff.untouched },
+      amend: handoff.amend ?? carried.amend,
+      comments: [...handoff.comments, ...carried.comments.filter(bucket => !handoff.comments.some(mine => handoffBucketKey(mine) === handoffBucketKey(bucket)))],
+    })
+    let handoff = own
+    if (placing.current) handoff = carry(handoff, placing.current)
+    if (unplaced.current) handoff = carry(handoff, unplaced.current)
+    await window.copilotDesktop.gitDrafts(profileId, toolTabId, handoff)
+  }, [profileId, toolTabId])
+  useEffect(() => {
+    if (!toolTabId) { loaded.current = null; unplaced.current = null; return }
+    let live = true
+    const read = (): Promise<void> => window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
+      if (!live || !saved) return
+      unrendered.current = saved.messages
+      latest.current.setMessages(current => ({ ...saved.messages, ...current }))
+      unplaced.current = saved
+      setArrived(count => count + 1)
+    })
+    const first = read()
+    // A failed read is tried once more; a send waits on it and fails (unacknowledged) if it still cannot read.
+    first.catch(() => {
+      if (!live || loaded.current !== first) return
+      const retry = read()
+      retry.catch(() => undefined)
+      loaded.current = retry
+    })
+    loaded.current = first
+    return () => { live = false }
+  }, [profileId, toolTabId])
+  // The saved messages are rendered once every one of their repositories has a message in state.
+  useEffect(() => {
+    if (unrendered.current && Object.keys(unrendered.current).every(path => path in state.messages)) unrendered.current = null
+  }, [state.messages])
+  // Place the amend target and comments once both the saved state and the repositories they name are here, in either order.
+  const repos = state.repos
+  useEffect(() => {
+    const saved = unplaced.current
+    if (!saved || !repos) return
+    unplaced.current = null
+    const byPath = new Map(repos.map(repo => [repo.relativePath, repo]))
+    const current = latest.current
+    for (const [path, text] of Object.entries(saved.untouched)) if (!current.untouched.has(path)) current.untouched.set(path, text)
+    let amend: GitHandoff['amend'] = null
+    if (saved.amend) {
+      const repo = byPath.get(saved.amend.repo)
+      const target = { headOid: saved.amend.headOid, branch: saved.amend.branch }
+      const lost = repo ? amendLostBy(repo, target) : null
+      if (repo && lost === null && current.amendRepoId === null) {
+        amend = saved.amend
+        current.amendTarget.current = target
+        current.amendRestored.current = true
+        current.setAmendRepoId(mine => mine ?? repo.id)
+      } else if (repo && lost !== null) current.amendLost(repo.id, lost)
+    }
+    const comments = saved.comments.filter(bucket => byPath.has(bucket.repo))
+    placing.current = { at: renders.current, amend, comments }
+    if (comments.length > 0) current.setComments(buckets => {
+      const next = new Map(buckets)
+      for (const bucket of saved.comments) {
+        const repo = byPath.get(bucket.repo)
+        if (!repo) continue
+        const target = { repoId: repo.id, path: bucket.path, staged: bucket.staged }
+        const key = bucketKey(target)
+        if (!next.has(key)) next.set(key, { ...target, diffText: bucket.diffText, items: new Map(bucket.items), pending: bucket.pending, unanchored: bucket.unanchored })
+      }
+      return next
+    })
+  }, [repos, arrived])
+  // A render after the placement shows it: the panel's own state carries it from then on.
+  useEffect(() => { if (placing.current && renders.current > placing.current.at) placing.current = null })
+  useEffect(() => {
+    if (!toolTabId) return
+    const timer = setTimeout(() => { void push().catch(() => undefined) }, 300)
+    return () => clearTimeout(timer)
+  }, [state.messages, state.amendRepoId, state.comments, repos, push, toolTabId])
+  useEffect(() => toolTabId ? registerGitDraftFlusher(toolTabId, push) : undefined, [toolTabId, push])
+}
+
 /** Opens the project in the main process, follows its pushed changes, and closes it again on unmount. */
-function useGitProject(profileId: string): { view: GitProjectView | null; error: string | null; busy: boolean; rescan(): void; replace(view: GitProjectView): void } {
-  const [view, setView] = useState<GitProjectView | null>(null)
-  const [error, setError] = useState<string | null>(null)
+function useGitProject(profileId: string, folder?: string) {
+  const [project, setProject] = useState({ profileId, state: initialGitProject })
   const [busy, setBusy] = useState(false)
   const handleRef = useRef<ReturnType<typeof acquireGitProjectSubscription> | null>(null)
   useEffect(() => {
-    setView(null)
-    setError(null)
-    const handle = acquireGitProjectSubscription(profileId, window.copilotDesktop, update => {
-      if (update.error !== undefined) setError(update.error)
-      if (update.view !== undefined) setView(update.view)
-    })
+    setBusy(false)
+    const handle = acquireGitProjectSubscription(profileId, window.copilotDesktop, state => setProject({ profileId, state }), undefined, folder)
     handleRef.current = handle
     return () => {
       if (handleRef.current === handle) handleRef.current = null
       handle.dispose()
     }
-  }, [profileId])
+  }, [profileId, folder])
   const rescan = useCallback(() => {
     const handle = handleRef.current
     if (!handle) return
     setBusy(true)
-    void handle.rescan().finally(() => setBusy(false))
+    void handle.rescan().finally(() => { if (handleRef.current === handle) setBusy(false) })
   }, [])
+  const state = project.profileId === profileId ? project.state : initialGitProject
+  const { generation } = state
   const replace = useCallback((next: GitProjectView) => {
-    const handle = handleRef.current
-    if (handle) handle.replace(next)
-    else {
-      setError(null)
-      setView(next)
-    }
-  }, [])
-  return { view, error, busy, rescan, replace }
+    handleRef.current?.replace(next, generation)
+  }, [generation])
+  const isCurrent = useCallback(() => handleRef.current?.isCurrent(generation) ?? false, [generation])
+  const requests = useMemo(() => ({
+    isCurrent,
+    reportError: (cause: unknown) => handleRef.current?.reportError(cause, generation) ?? true,
+    readSucceeded: () => handleRef.current?.readSucceeded(generation) ?? false,
+  }), [generation, isCurrent])
+  return { ...state, busy, rescan, replace, requests, isCurrent }
 }
 
 /**
@@ -529,13 +764,14 @@ function EntryGroup({ title, entries, codeOf, staged, selection, marked, multipl
   )
 }
 
-export function GitPanel({ profileId, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [] }: GitPanelProps): JSX.Element {
+export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [], toolTabId, promptUnavailable, detached = false }: GitPanelProps): JSX.Element {
+  const noPromptTarget = promptUnavailable ?? 'Open a session in this window first'
   const currentPromptTarget = useRef(promptTarget)
   useLayoutEffect(() => {
     currentPromptTarget.current = promptTarget
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
-  const { view, error, busy, rescan, replace } = useGitProject(profileId)
+  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
   useLayoutEffect(() => {
@@ -548,6 +784,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     previousSelectionKey.current = selectionKey
   }, [selectionKey])
   const [tab, setTab] = useState<Tab>('changes')
+  const [overviewOpen, setOverviewOpen] = useState(false)
   const [picked, setSelection] = useState<Selection | null>(null)
   const [filter, setFilter] = useState<{ repoId: string; value: string } | null>(null)
   const [marks, setMarks] = useState<Marks | null>(null)
@@ -570,6 +807,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
   }, [])
   const [working, setWorking] = useState(false)
+  const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
@@ -577,6 +815,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   const operationRepo = useRef<string | null>(null)
   const [progress, setProgress] = useState('')
   const [hookApproval, setHooks] = useState<HookApproval | null>(null)
+  const [selectedCommitConfirmation, setSelectedCommitConfirmation] = useState<CommitAttempt | null>(null)
   // Branches: the list for the selected repository, a draft per repository, and a counter that reloads the list after a change.
   const [branches, setBranches] = useState<{
     repoId: string; headOid: string | null; branch: string | null; reload: number; items: GitBranchView[] | null; error: string | null
@@ -585,15 +824,22 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   const [branchReload, setBranchReload] = useState(0)
   // Worktrees of the selected repository (read-only), shown under the branches.
   const [worktrees, setWorktrees] = useState<{ repoId: string; items: GitWorktreeView[] } | null>(null)
+  const [worktreePriority, setWorktreePriority] = useState<{ repoId: string; path: string; request: string } | null>(null)
   const [worktreeError, setWorktreeError] = useState<RepoError | null>(null)
   // The session worktree the panel last followed, so a manual choice afterwards is kept until the session changes.
   const followedWorktree = useRef<string | null>(null)
   // Amend: whether the box is amending the last commit, and what is known about that commit.
   const [amendRepoId, setAmendRepoId] = useState<string | null>(null)
+  const amendTarget = useRef<AmendTarget | null>(null)
+  const amendRestored = useRef(false)
   const [headCommit, setHeadCommit] = useState<{ repoId: string; headOid: string; info: GitHeadCommitView } | null>(null)
   const amendPrefill = useRef(false)
   // Repository selection can leave the prefilled message behind after it exits amend mode.
   const untouchedAmendDrafts = useRef(new Map<string, string>())
+  useGitDraftHandoff(profileId, toolTabId, {
+    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendTarget, amendRestored, setAmendRepoId, comments, setComments,
+    amendLost: (lostRepo, what) => updateFeedback(lostRepo, { area: 'commit', error: amendLostMessage(what) }),
+  })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
   const [publish, setPublish] = useState<{ repoId: string; branch: string; headOid: string; remotes: string[]; remote: string } | null>(null)
   const [pullFailure, setPullFailure] = useState<PullFailure | null>(null)
@@ -615,6 +861,15 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   const amending = repoId !== null && amendRepoId === repoId
   const visibleOperation = operation?.repoId === repoId ? operation : null
   const feedback = repoId ? feedbackByRepo.get(repoId) : undefined
+  const canShowOverview = Boolean(view && view.repos.length > 1)
+  const showOverview = canShowOverview && overviewOpen && operation === null
+
+  useEffect(() => {
+    if (!canShowOverview) setOverviewOpen(false)
+  }, [canShowOverview])
+  useEffect(() => {
+    setOverviewOpen(false)
+  }, [profileId, selectionKey])
 
   const switchRepo = useCallback((next: GitRepoSummary, persist: boolean): boolean => {
     if (operationRepo.current !== null) return false
@@ -642,6 +897,22 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     if (match && switchRepo(match, false)) followedWorktree.current = sessionWorktreePath
   }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId])
   const ready = repo?.state === 'ready'
+  // Another workspace may still hold the same Git runtime, so repository IDs can survive this panel's reconnection.
+  useLayoutEffect(() => {
+    previousStatus.current = null
+    setStatus(null)
+    setStatusError(null)
+    setDiff(null)
+    setDiffFailure(null)
+    setBranches(null)
+    setWorktrees(null)
+    setWorktreeError(null)
+    setHeadCommit(null)
+    setHooks(null)
+    setPublish(null)
+    setMarks(null)
+    setCursor(null)
+  }, [generation])
   const currentBranches = branches && branches.repoId === repo?.id && branches.headOid === repo.headOid
     && branches.branch === repo.branch && branches.reload === branchReload ? branches : null
 
@@ -649,15 +920,15 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     setStatus(current => visibleRepo.current !== next.repoId || (current?.repoId === next.repoId && current.generation > next.generation) ? current : next)
   }, [])
 
-  // The file list: reload when this repository's list, branch or commit changes.
+  // Reload on tab selection as well, including views such as empty History that may make no other request.
   useEffect(() => {
     if (!repo || repo.state !== 'ready') { setStatus(null); return }
     let stale = false
     window.copilotDesktop.gitStatus(profileId, repo.id)
-      .then(next => { if (!stale) { acceptStatus(next); setStatusError(null) } })
-      .catch((cause: unknown) => { if (!stale) setStatusError({ repoId: repo.id, message: errorMessage(cause) }) })
+      .then(next => { if (!stale && requests.readSucceeded()) { acceptStatus(next); setStatusError(null) } })
+      .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setStatusError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, repo?.id, repo?.state, repo?.generation, repo?.headOid, repo?.branch, repo?.ahead, repo?.behind]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, repo?.id, repo?.state, repo?.generation, repo?.headOid, repo?.branch, repo?.ahead, repo?.behind, requests, active, tab]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const currentStatus = status && repo && status.repoId === repo.id ? status : null
   const selectedEntry = selection && currentStatus ? entryOnSide(currentStatus, selection.path, selection.staged) ?? null : null
@@ -682,12 +953,12 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     if (!repo || !selectedEntry || !selection || !diffKey) { setDiff(null); setDiffFailure(null); return }
     let stale = false
     window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged, wholeFile)
-      .then(value => { if (!stale) { setDiff({ key: diffKey, value }); setDiffFailure(null) } })
-      .catch((cause: unknown) => { if (!stale) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
+      .then(value => { if (!stale && requests.readSucceeded()) { setDiff({ key: diffKey, value }); setDiffFailure(null) } })
+      .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, diffKey, reload]) // eslint-disable-line react-hooks/exhaustive-deps
-  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, promptTarget?.id])
-  const activeCursor = cursor?.scope === cursorScope && diff?.key === diffKey && !diffError && tab === 'changes'
+  }, [profileId, diffKey, reload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
+  const activeCursor = !showOverview && cursor?.scope === cursorScope && diff?.key === diffKey && !diffError && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
   useLayoutEffect(() => {
@@ -695,7 +966,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   }, [diff?.value.text])
   // Answer synchronously at submission time. Unmounting/closing the panel removes the provider.
   useLayoutEffect(() => {
-    if (!active || !activeCursor || !repo || !selection || !diff || !promptTarget || !ready || currentStatusError) return
+    if (detached || !active || showOverview || !activeCursor || !repo || !selection || !diff || !promptTarget || !ready || currentStatusError) return
     const text = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
       diffText: diff.value.text, ...activeCursor })
     const id = cursor!.id
@@ -710,7 +981,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     }
     window.addEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
     return () => window.removeEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
-  }, [active, activeCursor, cursor?.id, repo, selection, diff, promptTarget?.id, ready, currentStatusError])
+  }, [detached, active, activeCursor, cursor?.id, repo, selection, diff, promptTarget?.id, ready, currentStatusError])
   const commentTarget = selection
   const commentKey = commentTarget ? bucketKey(commentTarget) : null
   const activeComments = commentKey ? comments.get(commentKey) ?? null : null
@@ -762,10 +1033,10 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     if (!amending || !repo || repo.state !== 'ready' || repo.headOid === null) return
     let stale = false
     window.copilotDesktop.gitHeadCommit(profileId, repo.id)
-      .then(info => { if (!stale) setHeadCommit({ repoId: repo.id, headOid: info.oid, info }) })
-      .catch((cause: unknown) => { if (!stale) { updateFeedback(repo.id, { area: 'commit', error: errorMessage(cause) }); setAmendRepoId(null) } })
+      .then(info => { if (!stale && requests.readSucceeded()) setHeadCommit({ repoId: repo.id, headOid: info.oid, info }) })
+      .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) { updateFeedback(repo.id, { area: 'commit', error: errorMessage(cause) }); setAmendRepoId(null) } })
     return () => { stale = true }
-  }, [amending, profileId, repo?.id, repo?.state, repo?.headOid]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [amending, profileId, repo?.id, repo?.state, repo?.headOid, requests]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Branches.
   useEffect(() => {
@@ -774,67 +1045,87 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     const scope = { repoId: repo.id, headOid: repo.headOid, branch: repo.branch, reload: branchReload }
     setBranches(null)
     window.copilotDesktop.gitBranches(profileId, repo.id)
-      .then(items => { if (!stale) setBranches({ ...scope, items, error: null }) })
-      .catch((cause: unknown) => { if (!stale) setBranches({ ...scope, items: null, error: errorMessage(cause) }) })
+      .then(items => { if (!stale && requests.readSucceeded()) setBranches({ ...scope, items, error: null }) })
+      .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setBranches({ ...scope, items: null, error: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   // Worktrees: reloaded with the branches, and whenever the project view changes (a session's worktree may have appeared).
   useEffect(() => {
     if (tab !== 'branches' || !repo || repo.state !== 'ready') return
     let stale = false
-    window.copilotDesktop.gitWorktrees(profileId, repo.id)
-      .then(items => { if (!stale) { setWorktrees({ repoId: repo.id, items }); setWorktreeError(null) } })
-      .catch((cause: unknown) => { if (!stale) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
+    const priority = worktreePriority?.repoId === repo.id ? worktreePriority : null
+    window.copilotDesktop.gitWorktrees(profileId, repo.id, priority?.path, priority?.request)
+      .then(items => { if (!stale && requests.readSucceeded()) { setWorktrees({ repoId: repo.id, items }); setWorktreeError(null) } })
+      .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, worktreePriority, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  const interruptAction = (relativePath: string): void => { setInterruptedAction({ profileId, relativePath }) }
+  const reportActionError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
+    const handled = requests.reportError(cause)
+    if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) {
+      // The action never started. The panel may assign a new repository ID on reopening.
+      interruptAction(owner.key)
+    } else if (!handled) {
+      updateFeedback(owner.id, { area, error: errorMessage(cause) })
+    }
+  }
   const trust = (): void => {
     if (!repo?.configHash) return
+    setInterruptedAction(null)
     setWorking(true)
     updateFeedback(repo.id, { area: 'trust' })
     window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
-      .catch((cause: unknown) => updateFeedback(repo.id, { area: 'trust', error: errorMessage(cause) })).finally(() => setWorking(false))
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
   }
 
   const addToPrompt = (): void => {
     if (!repo || !selection || !selectedEntry || !diff || diff.key !== diffKey || !promptTarget) return
-    const send = (value: GitDiff): void => {
+    setInterruptedAction(null)
+    const send = async (value: GitDiff): Promise<void> => {
+      if (!isCurrent()) { interruptAction(repo.relativePath); return }
       const target = currentPromptTarget.current
       if (!target) { updateFeedback(repo.id, { area: 'diff', error: 'Open or resume a session in this project to add Git context.' }); return }
-      insert(target.id, composeDiffPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, diff: value }))
+      if (detached && target.id !== promptTarget.id) { interruptAction(repo.relativePath); return }
+      if (await insert(target.id, composeDiffPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, diff: value }), repo.id) === false) return
       updateFeedback(repo.id, { area: 'diff', notice: `Added to the prompt box of “${target.title}”. Review it and press Enter to send.` })
     }
-    if (!wholeFile) { send(diff.value); return }
+    if (!wholeFile) { void send(diff.value).catch(cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')); return }
     // The whole file would crowd the change out of the prompt: send the change with its usual context instead.
     updateFeedback(repo.id, { area: 'diff' })
     window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
-      .then(send).catch((cause: unknown) => updateFeedback(repo.id, { area: 'diff', error: errorMessage(cause) }))
+      .then(send).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
   }
 
   const addCommentsToPrompt = (): void => {
     if (!repo || !selection || !activeComments || activeComments.pending.length || !promptTarget) return
     const ordered = orderedComments(activeComments)
     const result = composeReviewCommentsPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, comments: ordered })
-    insert(promptTarget.id, result.text)
     const left = ordered.length - result.included
-    updateFeedback(repo.id, { area: 'diff', notice: `Added ${result.included} comment${result.included === 1 ? '' : 's'} to the prompt box of “${promptTarget.title}”.`
-      + (left > 0 ? ` ${left} did not fit.` : '') + (result.quotesDropped ? ' The quoted lines were left out to fit.' : '') + ' Review it and press Enter to send.' })
+    void Promise.resolve().then(() => insert(promptTarget.id, result.text, repo.id)).then(inserted => {
+      if (inserted === false) return
+      updateFeedback(repo.id, { area: 'diff', notice: `Added ${result.included} comment${result.included === 1 ? '' : 's'} to the prompt box of “${promptTarget.title}”.`
+        + (left > 0 ? ` ${left} did not fit.` : '') + (result.quotesDropped ? ' The quoted lines were left out to fit.' : '') + ' Review it and press Enter to send.' })
+    }).catch(cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
   }
 
   const draftMessage = (): void => {
     if (!repo || !currentStatus || !promptTarget) return
+    setInterruptedAction(null)
     // Read a bounded number of diffs, but hand the composer the whole staged inventory so it can name and count the rest.
     const read = currentStatus.staged.slice(0, MAX_DRAFT_FILES)
     const omitted = currentStatus.staged.slice(MAX_DRAFT_FILES).map(entry => entry.path)
     setWorking(true)
     updateFeedback(repo.id, { area: 'commit' })
     Promise.all(read.map(entry => window.copilotDesktop.gitDiff(profileId, repo.id, entry.id, true).then(value => ({ path: entry.path, diff: value }))))
-      .then(parts => {
+      .then(async parts => {
+        if (!isCurrent()) { interruptAction(repo.relativePath); return }
         const target = currentPromptTarget.current
         if (!target) { updateFeedback(repo.id, { area: 'commit', error: 'Open or resume a session in this project to add Git context.' }); return }
-        insert(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }))
+        if (detached && target.id !== promptTarget.id) { interruptAction(repo.relativePath); return }
+        if (await insert(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }), repo.id) === false) return
         updateFeedback(repo.id, { area: 'commit', notice: `Asked “${target.title}” to draft a commit message. Review the prompt and press Enter to send.` })
       })
-      .catch((cause: unknown) => updateFeedback(repo.id, { area: 'commit', error: errorMessage(cause) })).finally(() => setWorking(false))
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit')).finally(() => setWorking(false))
   }
 
   // What a running write prints (a commit hook's messages, say) appears as it arrives.
@@ -846,14 +1137,10 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   const message = draftOf(messages, messageKey)
   const commitAttempt: CommitAttempt | null = repo && currentStatus ? {
     repoId: repo.id, generation: currentStatus.generation, message,
-    branch: repo.detached ? null : repo.branch, headOid: repo.headOid, amend: amending,
+    amend: amending,
+    // A restored Amend names the commit and branch its draft was written for, so main refuses it if either has moved on.
+    ...(amending && amendRestored.current && amendTarget.current ? amendTarget.current : { branch: branchOf(repo), headOid: repo.headOid }),
   } : null
-  const requestedCommit = hookApproval?.attempt
-  const hooks = requestedCommit && commitAttempt
-    && requestedCommit.repoId === commitAttempt.repoId
-    && requestedCommit.generation === commitAttempt.generation && requestedCommit.generation === repo?.generation
-    && requestedCommit.message === commitAttempt.message && requestedCommit.amend === commitAttempt.amend
-    && requestedCommit.branch === commitAttempt.branch && requestedCommit.headOid === commitAttempt.headOid ? hookApproval : null
   const setMessage = (value: string): void => {
     if (value !== message) setHooks(null)
     if (value.trim() !== untouchedAmendDrafts.current.get(messageKey)?.trim()) untouchedAmendDrafts.current.delete(messageKey)
@@ -870,6 +1157,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     indexMove?: { paths: readonly string[]; staged: boolean }
   } = {}): void => {
     if (operationRepo.current !== null || visibleRepo.current !== owner.id) return
+    setInterruptedAction(null)
     operationRepo.current = owner.id
     setOperation({ kind, repoId: owner.id })
     setProgress('')
@@ -881,7 +1169,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     const seenBranch = options.seen
     task().then((result: GitOperationResult) => {
       const next = result.status
-      if (next?.repoId === owner.id) {
+      if (isCurrent() && next?.repoId === owner.id) {
         const latest = previousStatus.current
         if (result.ok && options.indexMove && !(latest?.repoId === owner.id && latest.generation > next.generation)) {
           const { paths, staged } = options.indexMove
@@ -901,18 +1189,20 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
         acceptStatus(next)
       }
       if (kind === 'pull' && seenBranch && (result.reason === 'diverged' || result.reason === 'local-changes')) {
-        setPullFailure({ repoId: owner.id, branch: seenBranch.branch, headOid: seenBranch.headOid, reason: result.reason, output: result.output })
+        setPullFailure({ profileId, relativePath: owner.key, branch: seenBranch.branch, headOid: seenBranch.headOid, reason: result.reason, output: result.output })
       }
       const output = readableOutput(result.output).trimEnd()
+      if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
-        updateFeedback(owner.id, { area, notice: result.message, output })
+        if (kind === 'fetch' || kind === 'pull') setBranchReload(count => count + 1)
+        updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
           untouchedAmendDrafts.current.delete(owner.key)
-          setMessages(current => ({ ...current, [owner.key]: '' }))
+          setMessages(current => options.attempt?.entryIds && current[owner.key] !== options.attempt.message
+            ? current : { ...current, [owner.key]: '' })
           setAmendRepoId(current => current === owner.id ? null : current)
         }
-        if (kind === 'worktree') setBranchReload(count => count + 1)
       } else if (result.reason === 'cancelled' && (kind === 'discard' || kind === 'branch' || kind === 'worktree')) {
         updateFeedback(owner.id, { area, notice: result.message, output })
       } else if (result.reason === 'hooks-need-approval' && result.hooksHash && options.attempt) {
@@ -924,7 +1214,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
       } else {
         updateFeedback(owner.id, { area, error: result.message, output })
       }
-    }).catch((cause: unknown) => updateFeedback(owner.id, { area, error: errorMessage(cause) })).finally(() => {
+    }).catch((cause: unknown) => reportActionError(cause, owner, area)).finally(() => {
       operationRepo.current = null
       setOperation(null)
       if (kind === 'branch') setBranchReload(count => count + 1)
@@ -959,10 +1249,12 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     })
   }
 
-  // The service checks that the worktree is merged, unused and unlocked, then asks in a native window; nothing here decides.
-  const removeWorktree = (path: string): void => {
-    if (!repo) return
-    runWrite('worktree', { id: repo.id, key: repo.relativePath }, () => window.copilotDesktop.gitWorktreeRemove(profileId, repo.id, path))
+  // The service verifies the preview's checkout again before confirming and before removing it.
+  const removeWorktree = (worktree: GitWorktreeView): void => {
+    if (!repo || !worktree.head) return
+    const expected = { branch: worktree.branch, headOid: worktree.head }
+    runWrite('worktree', { id: repo.id, key: repo.relativePath }, () =>
+      window.copilotDesktop.gitWorktreeRemove(profileId, repo.id, worktree.path, expected))
   }
 
   // The native window in main lists the files and asks; nothing here decides for the person.
@@ -974,12 +1266,17 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     runWrite('discard', { id: repo.id, key: repo.relativePath }, () => window.copilotDesktop.gitDiscard(profileId, repo.id, ids, generation))
   }
 
-  const commit = (approval: HookApproval | null): void => {
-    const attempt = approval?.attempt ?? commitAttempt
+  const commit = (approval: HookApproval | null, selected?: CommitAttempt): void => {
+    const attempt = approval?.attempt ?? selected ?? commitAttempt
     if (!repo || !attempt || attempt.repoId !== repo.id || (approval && approval !== hooks)) return
     const { repoId, generation, branch, headOid, message } = attempt
     const hash = approval?.hash ?? null
     const owner = { id: repoId, key: repo.relativePath }
+    setSelectedCommitConfirmation(null)
+    if (attempt.entryIds) {
+      runWrite('commit', owner, () => window.copilotDesktop.gitCommitSelected(profileId, repoId, attempt.entryIds!, message, generation, hash, { branch, headOid }), { attempt })
+      return
+    }
     if (attempt.amend) {
       if (headOid === null) return
       runWrite('commit', owner, () => window.copilotDesktop.gitAmend(profileId, repoId, message, generation, hash, { branch, headOid }), { attempt })
@@ -991,6 +1288,8 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
 
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
+    amendTarget.current = on && repo?.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
+    amendRestored.current = false
     setAmendRepoId(on ? repoId : null)
     setHooks(null)
     if (on) amendPrefill.current = message.trim() === ''
@@ -1003,6 +1302,17 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     untouchedAmendDrafts.current.set(repo.relativePath, headCommit.info.message)
     setMessages(current => ({ ...current, [repo.relativePath]: headCommit.info.message }))
   }, [amending, headCommit, repo?.headOid]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A restored Amend whose commit or branch is no longer current (fresh Git data after it was placed) turns off: choose Amend again.
+  // This panel's own writes are left alone; a successful commit turns Amend off itself.
+  useEffect(() => {
+    const lost = amending && amendRestored.current && repo && operation === null && amendTarget.current ? amendLostBy(repo, amendTarget.current) : null
+    if (!repo || lost === null) return
+    amendRestored.current = false
+    amendTarget.current = null
+    setAmendRepoId(current => current === repo.id ? null : current)
+    setHooks(null)
+    updateFeedback(repo.id, { area: 'commit', error: amendLostMessage(lost) })
+  }, [amending, repo?.id, repo?.headOid, repo?.branch, repo?.detached, operation]) // eslint-disable-line react-hooks/exhaustive-deps
   const amendInfo = headCommit && headCommit.repoId === repoId && headCommit.headOid === repo?.headOid ? headCommit.info : null
   const amendState: AmendState | null = repo && repo.headOid !== null ? {
     on: amending,
@@ -1013,7 +1323,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   } : null
 
   // Cancel the repository that owns the running write, not whichever one is selected.
-  const cancelWrite = (): void => { if (operation) void window.copilotDesktop.gitCancel(profileId, operation.repoId).catch(() => undefined) }
+  const cancelWrite = (): void => { if (operation) void window.copilotDesktop.gitCancel(profileId, operation.repoId).catch(requests.reportError) }
 
   const feedbackAt = (area: FeedbackArea): JSX.Element | null => {
     if (visibleOperation && writeArea[visibleOperation.kind] === area && (area === 'files' || area === 'branch' || area === 'worktree')) {
@@ -1022,7 +1332,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
         <GitOutput text={progress} live />
       </div>
     }
-    return feedback?.area === area && (feedback.notice || feedback.error || feedback.output)
+    return feedback?.area === area && (feedback.notice || feedback.error || feedback.warning || feedback.output)
       ? <GitFeedback key={repoId} feedback={feedback} /> : null
   }
 
@@ -1046,6 +1356,19 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     setMarks(null)
   }
   const markedNow = marks ? markedEntries(marks, marks.side, sideEntries(marks.side)) : []
+  const stagedSelection = marks?.side === 'staged' && markedNow.length > 0 ? markedNow
+    : selection?.staged && selection.repoId === repoId ? stagedFiles.filter(entry => entry.path === selection.path) : []
+  const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !amending && stagedSelection.length > 0
+    ? { ...commitAttempt, entryIds: stagedSelection.map(entry => entry.id) } : null
+  const requestedCommit = hookApproval?.attempt
+  const hooks = requestedCommit?.generation === repo?.generation && sameCommitAttempt(requestedCommit, requestedCommit?.entryIds ? selectedCommitAttempt : commitAttempt)
+    ? hookApproval : null
+  const selectedCommitConfirmedContext = selectedCommitConfirmation?.generation === repo?.generation
+    && sameCommitAttempt(selectedCommitConfirmation, selectedCommitAttempt)
+  useEffect(() => {
+    if (selectedCommitConfirmation && !selectedCommitConfirmedContext) setSelectedCommitConfirmation(null)
+    if (hookApproval?.attempt.entryIds && !hooks) setHooks(null)
+  }, [selectedCommitConfirmation, selectedCommitConfirmedContext, hookApproval, hooks])
   const several = markedNow.length > 1 ? markedNow : []
   const markedPaths = new Set(markedNow.map(entry => entry.path))
   const groupMarks = (side: MarkSide): ReadonlySet<string> | null => marks?.side === side ? markedPaths : null
@@ -1058,7 +1381,8 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   const canInsert = promptTarget !== null
 
   // Resolve with Copilot: after a pull Copilot can finish, or while a merge is stopped on conflicts.
-  const failure = pullFailure && repo && pullFailure.repoId === repo.id && pullFailure.branch === repo.branch && pullFailure.headOid === repo.headOid ? pullFailure : null
+  const failure = pullFailure && repo && pullFailure.profileId === profileId && pullFailure.relativePath === repo.relativePath
+    && pullFailure.branch === repo.branch && pullFailure.headOid === repo.headOid ? pullFailure : null
   // Conflicts from a cherry-pick, revert or rebase are not a merge: the task's "finish and commit the merge" would leave that
   // operation half done, so nothing is offered for them.
   const conflicted = (currentStatus?.conflicted.length ?? 0) > 0
@@ -1094,33 +1418,51 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     const deliver = sendTask ?? ((repoId: string, tabId: string, task: string) => sendOrPaste(profileId, repoId, tabId, task, insert, () => currentPromptTarget.current?.id))
     // One request at a time, until main's answer (and its claim) is in: a second click must not hand the task over twice.
     if (resolveInFlight.current) return
+    setInterruptedAction(null)
     resolveInFlight.current = true
     setResolveSending(true)
     updateFeedback(owner, { area: 'sync' })
     deliver(owner, target.id, text).finally(() => { resolveInFlight.current = false; setResolveSending(false) }).then(outcome => {
+      if (outcome.result === 'cancelled') return
       if (outcome.result === 'refused') { updateFeedback(owner, { area: 'sync', error: outcome.message }); return }
-      setPullFailure(current => current?.repoId === owner ? null : current)
+      setPullFailure(current => current === failure ? null : current)
       updateFeedback(owner, { area: 'sync', notice: outcome.result === 'sent'
         ? `Asked “${target.title}” to pull and resolve the conflicts. Follow it in the session, and answer if it asks you something.`
         : `${outcome.message} The task is in the prompt box of “${target.title}”; press Enter there when it is ready.` })
-    }).catch((cause: unknown) => updateFeedback(owner, { area: 'sync', error: errorMessage(cause) }))
+    }).catch((cause: unknown) => reportActionError(cause, { id: owner, key: repo.relativePath }, 'sync'))
   }
 
-  return (
+  return <GitRequestContext.Provider value={requests}>
     <aside className="git-panel" aria-label="Git">
       <header className="git-panel-header">
         <h2>Git</h2>
         {repo && view && view.repos.length > 1
-          ? <RepoSwitcher active={active} repos={view.repos} repo={repo} locked={operation !== null} onSelect={item => switchRepo(item, true)} />
+          ? <RepoSwitcher active={active} repos={view.repos} repo={repo} locked={operation !== null} onSelect={item => { if (switchRepo(item, true)) setOverviewOpen(false) }} />
           : <span className="git-panel-sub">{repo?.name ?? (view ? '0 repositories' : 'Loading…')}</span>}
-        <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy}
+        {canShowOverview && (
+          <button
+            type="button"
+            className={`git-overview-toggle${showOverview ? ' git-overview-toggle-active' : ''}`}
+            aria-pressed={showOverview}
+            disabled={operation !== null}
+            title={operation !== null
+              ? 'Wait for the running Git operation to finish, or cancel it, before opening the repositories overview'
+              : showOverview ? 'Return to the selected repository' : 'Show read-only overview of all repositories and worktrees'}
+            onClick={() => setOverviewOpen(current => !current)}
+          >
+            Overview
+          </button>
+        )}
+        <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting}
           onClick={() => { setBranchReload(count => count + 1); rescan() }}>↻</button>
         {!embedded && <button type="button" className="icon-button" aria-label={takeover ? 'Close Git panel and return to the session' : 'Close Git panel'}
           title={takeover ? 'Back to the session' : 'Close (Ctrl+Shift+G)'} onClick={onClose}>×</button>}
       </header>
 
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
-      {!view && !error && <p className="git-message" role="status">Looking for repositories…</p>}
+      {!view && !error && <p className="git-message" role="status">{reconnecting ? 'Reconnecting to Git repositories…' : 'Looking for repositories…'}</p>}
+      {repo && interruptedAction?.profileId === profileId && interruptedAction.relativePath === repo.relativePath &&
+        <p className="git-message git-message-error" role="alert">The Git action was cancelled before it started. Try the action again.</p>}
       {view && !view.git.available && <p className="git-message git-message-error" role="alert">{view.git.error}</p>}
       {view && view.git.available && !view.git.supported && <p className="git-message git-message-error" role="alert">{view.git.error}</p>}
       {view && view.git.available && view.repos.length === 0 && (
@@ -1128,8 +1470,24 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
       )}
       {view && view.notes.length > 0 && view.repos.length > 0 && <p className="git-note" role="status">{view.notes.join(' ')}</p>}
 
-      {repo && (
-        <div className="git-repo-view">
+      {showOverview && view && (
+        <GitRepoOverview
+          repos={view.repos}
+          selectedRepoId={repoId}
+          stale={Boolean(view.stale || error || reconnecting)}
+          refreshing={busy}
+          onSelect={item => {
+            const switching = item.id !== repoId
+            if (switchRepo(item, true)) {
+              if (switching) setTab('changes')
+              setOverviewOpen(false)
+            }
+          }}
+        />
+      )}
+
+      {!showOverview && repo && (
+        <div className="git-repo-view" key={generation}>
           {ready && (
             <div className="git-branch" role="status">
               <span className="git-branch-name">{repo.detached ? 'Detached HEAD' : repo.branch ?? 'No commits yet'}</span>
@@ -1154,7 +1512,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
           {ready && situation && repo.branch && !copilotWriting && (
             <GitResolveBar situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
               outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd) : false}
-              blocker={resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
+              blocker={!promptTarget && promptUnavailable ? `${promptUnavailable}.` : resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
           )}
           {copilotWriting && <p className="git-message git-message-info" role="status">{lockedReason}</p>}
           {repo.state === 'needs-review' && <GitReviewCard items={repo.reviewItems} working={working} onTrust={trust} />}
@@ -1255,8 +1613,17 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
                     <GitCommitBox stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
                       message={message} onMessageChange={setMessage} busy={visibleOperation?.kind ?? null} progress={visibleOperation ? progress : ''}
                       canDraft={canInsert && currentStatus.staged.length > 0 && !working}
-                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : 'Open a session in this window first'}
+                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
                       onDraft={draftMessage} onCommit={() => commit(null)} onCancel={cancelWrite}
+                      selected={stagedSelection.length === 0 ? undefined : {
+                        paths: stagedSelection.map(entry => entry.originalPath ? `${entry.originalPath} → ${entry.path}` : entry.path),
+                        confirming: selectedCommitConfirmedContext,
+                        onRequest: () => setSelectedCommitConfirmation(selectedCommitAttempt),
+                        onConfirm: () => {
+                          if (selectedCommitConfirmedContext && selectedCommitConfirmation) commit(null, selectedCommitConfirmation)
+                        },
+                        onCancel: () => setSelectedCommitConfirmation(null),
+                      }}
                       hooks={hooks?.names ?? null} onApproveHooks={() => { if (hooks) commit(hooks) }} onDismissHooks={() => setHooks(null)}
                       amend={amendState} onToggleAmend={toggleAmend} lockedReason={lockedReason} />
                   )}
@@ -1279,7 +1646,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
                         </button>
                         <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
                         <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diff || diff.key !== diffKey} onClick={addToPrompt}
-                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : 'Open a session in this window first'}>
+                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                           Add to prompt
                         </button>
                       </div>
@@ -1288,10 +1655,10 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {!diffError && selectedEntry !== null && diff?.key === diffKey && (
                         <GitDiffView diff={diff.value} cursorKey={activeCursor ? `${activeCursor.side}:${activeCursor.line}` : null}
-                          onCursor={anchor => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false })}
+                          {...(detached ? {} : { onCursor: (anchor: DiffCommentAnchor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment }} />
                       )}
-                      {activeCursor && <p className="git-cursor-status" role="status">
+                      {!detached && activeCursor && <p className="git-cursor-status" role="status">
                         CLI context: {activeCursor.side === 'old' ? 'old line' : 'line'} {activeCursor.line}. {cursor?.declined
                           ? 'Not added to the last prompt. The reference is still selected.'
                           : 'Added to your next question in the CLI.'}
@@ -1307,7 +1674,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
                             <ul>{activeComments.unanchored.map((comment, index) => <li key={index}>{comment.text}</li>)}</ul>
                           </div>}
                           <button type="button" disabled={!canInsert || pendingComments > 0} onClick={addCommentsToPrompt}
-                            title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : 'Open a session in this window first'}>
+                            title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                             Add comments to prompt
                           </button>
                           <button type="button" onClick={clearComments} title="Remove every comment on this file">Clear</button>
@@ -1328,7 +1695,8 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />
                   <GitWorktreeList feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
-                    locked={writesLocked} onRemove={removeWorktree} />
+                    locked={writesLocked} onRemove={removeWorktree}
+                    onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />
                 </>
               )}
 
@@ -1342,5 +1710,5 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
         </div>
       )}
     </aside>
-  )
+  </GitRequestContext.Provider>
 }

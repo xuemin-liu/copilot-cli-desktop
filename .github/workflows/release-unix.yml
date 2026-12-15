@@ -1,9 +1,13 @@
 name: macOS and Linux release
 
 # Adds macOS and Linux builds to a GitHub release. release.yml dispatches this into the draft it creates (a release it
-# creates with GITHUB_TOKEN starts no `release` workflows). A release published by a person starts it through the
-# `release` event, which builds only when the release does not already have both platforms' builds, so publishing a
-# draft that release.yml filled does not replace them.
+# creates with GITHUB_TOKEN starts no `release` workflows). Publishing a release starts it again through the `release`
+# event, which builds only a platform the release has none of the files of, so publishing a draft that release.yml
+# filled does not replace them.
+#
+# Files of a release are never replaced. Each platform checks the live release before building and again before
+# uploading: with none of its files it uploads them, with exactly its expected files (from package.json), all fully
+# uploaded, it does nothing, and with anything else it fails for a person to repair (or release a new version).
 on:
   release:
     types:
@@ -19,31 +23,41 @@ permissions:
   id-token: write
   attestations: write
 
+# One run per tag at a time, so the dispatched run and a `release: published` run never upload together. GitHub keeps one
+# pending run per group: a third run for the same tag cancels the pending one.
+concurrency:
+  group: release-unix-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
+  # Runs for every published release too: the live check below skips a platform whose complete set is there (without
+  # building) and fails on a partial one, which the update metadata names alone cannot tell apart.
   build:
-    if: >-
-      github.event_name != 'release' ||
-      !(contains(github.event.release.assets.*.name, 'latest-mac.yml') &&
-      contains(github.event.release.assets.*.name, 'latest-linux.yml'))
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            platform: linux
             command: dist:linux
-            files: release/*.AppImage release/*.deb release/latest-linux.yml
+            binaries: release/*.AppImage release/*.deb
+            metadata: release/SHA256SUMS-linux.txt release/latest-linux.yml
             subjects: |
               release/*.AppImage
               release/*.deb
               release/latest-linux.yml
+              release/SHA256SUMS-linux.txt
           - os: macos-latest
+            platform: mac
             command: dist:mac
-            files: release/*.dmg release/*.zip release/*.blockmap release/latest-mac.yml
+            binaries: release/*.dmg release/*.zip release/*.blockmap
+            metadata: release/SHA256SUMS-mac.txt release/latest-mac.yml
             subjects: |
               release/*.dmg
               release/*.zip
               release/*.blockmap
               release/latest-mac.yml
+              release/SHA256SUMS-mac.txt
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -68,17 +82,25 @@ jobs:
             echo "Release tag $RELEASE_TAG does not match package version $version" >&2
             exit 1
           fi
+      - name: Check the release before building
+        id: before
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-guard.mjs platform-state --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --platform ${{ matrix.platform }} --github-output
       - name: Enable pinned pnpm
+        if: steps.before.outputs.skip != 'true'
         run: corepack enable
       - name: Install dependencies
+        if: steps.before.outputs.skip != 'true'
         run: corepack pnpm install --frozen-lockfile
       - name: Verify source
+        if: steps.before.outputs.skip != 'true'
         run: |
           corepack pnpm typecheck
           corepack pnpm test
       - name: Check macOS signing
         id: signing
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.before.outputs.skip != 'true'
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
         run: |
@@ -87,6 +109,7 @@ jobs:
             echo "::notice title=Unsigned macOS build::MAC_CSC_LINK is not set, so the app is not signed or notarized. macOS blocks it until the person allows it in System Settings, and it cannot update itself."
           fi
       - name: Build
+        if: steps.before.outputs.skip != 'true'
         env:
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -103,11 +126,31 @@ jobs:
             export CSC_IDENTITY_AUTO_DISCOVERY=false
           fi
           corepack pnpm ${{ matrix.command }}
+      # Checks the update metadata against the built bytes and lists every file's SHA-256; `pnpm release publish` matches
+      # the list against the digests GitHub reports for the uploaded files.
+      - name: Write the checksum file
+        if: steps.before.outputs.skip != 'true'
+        run: node scripts/release-guard.mjs local --platform ${{ matrix.platform }} --dir release
+      - name: Check the release again before uploading
+        id: again
+        if: steps.before.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-guard.mjs platform-state --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --platform ${{ matrix.platform }} --github-output
       - name: Attest build provenance
+        if: steps.before.outputs.skip != 'true' && steps.again.outputs.skip != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: ${{ matrix.subjects }}
-      - name: Upload to the release
+      # Two uploads, without --clobber: the installers first, then the checksum file and update metadata, so a release
+      # that has this platform's metadata has all of its files.
+      - name: Upload the installers
+        if: steps.before.outputs.skip != 'true' && steps.again.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" ${{ matrix.files }} --clobber
+        run: gh release upload "$RELEASE_TAG" ${{ matrix.binaries }} --repo "$GITHUB_REPOSITORY"
+      - name: Upload the checksum file and update metadata
+        if: steps.before.outputs.skip != 'true' && steps.again.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" ${{ matrix.metadata }} --repo "$GITHUB_REPOSITORY"

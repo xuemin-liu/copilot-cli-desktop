@@ -9,6 +9,7 @@
 // Run it from a copy of the same script in an older tree to compare. --out must be on a plain drive: the agents read and write
 // there, and a packaged session redirects AppData. Windows only. Needs both agents signed in; agent settings files are not
 // touched. Claude Code is allowed curl.exe up front, so this does not exercise its permission question.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'

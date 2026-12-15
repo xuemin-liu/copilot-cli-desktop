@@ -36,6 +36,7 @@ async function check(name, args, expectedTest) {
     await writeFile(resolve(directory, 'failure.txt'), redactDiagnosticText(output))
     throw new Error(`${name} failed; inspect the redacted failure.txt in ${directory}`)
   }
+  return output
 }
 try {
   if (!resolution.version) throw new Error('A locally installed Copilot CLI is required; this probe cannot pass by skipping it.')
@@ -54,6 +55,10 @@ try {
     'failed restart setup never restores held input after a native conversation switch',
   ])
   await check('real CLI helper and A/B/B/A session switching in one PTY', ['scripts/session-meeting-binding-check.mjs'])
+  const desktopSend = await check('real CLI desktop send from a bound idle prompt through a correlated turn', ['scripts/workflow-desktop-send-check.mjs'])
+  const evidence = desktopSend.split(/\r?\n/).find(line => line.startsWith('Desktop send evidence: '))
+  if (!evidence) throw new Error('The desktop send check did not report version evidence.')
+  result.desktopSendEvidence = JSON.parse(evidence.slice('Desktop send evidence: '.length))
   result.completedAt = new Date().toISOString()
   await save()
   console.log(`Evidence written to ${resolve(directory, 'result.json')}`)

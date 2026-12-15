@@ -20,8 +20,21 @@ export function renameWithRetry(from: string, to: string): void {
   retryFileOperationSync(() => renameSync(from, to))
 }
 
+export async function renameFileWithRetry(from: string, to: string, beforePublish?: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    // A restore may have replaced the destination while a transient lock delayed the rename.
+    if (beforePublish) await beforePublish()
+    try { await rename(from, to); return }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? ''
+      if (!RETRYABLE_RENAME_CODES.has(code) || attempt >= 4) throw error
+      await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)))
+    }
+  }
+}
+
 /** Atomically replace a UTF-8 file, retrying transient Windows rename locks. */
-export async function writeFileAtomic(filename: string, contents: string | Buffer, mode = 0o600): Promise<void> {
+export async function writeFileAtomic(filename: string, contents: string | Buffer, mode = 0o600, beforePublish?: () => Promise<void>): Promise<void> {
   await mkdir(dirname(filename), { recursive: true, mode: 0o700 })
   const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`
   try {
@@ -36,16 +49,7 @@ export async function writeFileAtomic(filename: string, contents: string | Buffe
     } finally {
       await handle.close()
     }
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(temporary, filename)
-        return
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code ?? ''
-        if (!RETRYABLE_RENAME_CODES.has(code) || attempt >= 4) throw error
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 25 * (attempt + 1)))
-      }
-    }
+    await renameFileWithRetry(temporary, filename, beforePublish)
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined)
   }

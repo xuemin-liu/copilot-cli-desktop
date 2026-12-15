@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import fs, { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import {
   DEFAULT_DESKTOP_CONFIG,
@@ -12,6 +13,10 @@ import {
   preferenceRollback,
   queueConfigWrite,
   readDesktopConfig,
+  readDesktopConfigSnapshot,
+  backupWorkspaceSettings,
+  WorkspaceSourceChangedError,
+  readRestoredTabs,
   removeWorkspaceProfile,
   restoreWorkspaceProfile,
   recordDesktopVersion,
@@ -90,6 +95,45 @@ test('reviewer entries migrate legacy CLIs and round-trip global and workspace o
     assert.equal(loaded.reviewerStartPrompt, true)
     assert.deepEqual(loaded.profiles[0]?.reviewerEntries, profile.reviewerEntries)
     assert.deepEqual(normalizeDesktopConfig({ profiles: [{ ...profile, reviewerEntries: undefined, reviewerClis: ['codex'] }] }).profiles[0]?.reviewerEntries, [{ id: 'legacy-codex', cli: 'codex' }])
+  })
+})
+
+test('the workspace reviewer override is its own setting: upgraded, kept off with its list, and fail-closed', async () => {
+  const own = [{ id: 'own-2', cli: 'codex', model: 'm', reasoningEffort: 'high' }, { id: 'own-1', cli: 'claude' }]
+  const fields = (profile: Record<string, unknown>) => {
+    const loaded = normalizeDesktopConfig({ profiles: [{ path: 'C:\work\a', ...profile }] }).profiles[0]!
+    return { reviewerOverride: loaded.reviewerOverride, reviewerEntries: loaded.reviewerEntries, inactiveReviewerEntries: loaded.inactiveReviewerEntries }
+  }
+  const none = { reviewerOverride: undefined, reviewerEntries: undefined, inactiveReviewerEntries: undefined }
+  // Before the switch existed, a workspace with its own list used it (legacy reviewerClis too), and one without inherited.
+  assert.deepEqual(fields({ reviewerEntries: own }), { ...none, reviewerOverride: true, reviewerEntries: own })
+  assert.deepEqual(fields({ reviewerClis: ['codex'] }), { ...none, reviewerOverride: true, reviewerEntries: [{ id: 'legacy-codex', cli: 'codex' }] })
+  assert.deepEqual(fields({}), none)
+  assert.deepEqual(fields({ reviewerEntries: [] }), none)
+  assert.deepEqual(fields({ reviewerEntries: [{ id: 'bad', cli: 'unknown' }] }), none)
+  // A saved switch is kept: on with nothing valid stays an empty override, never the global list.
+  assert.deepEqual(fields({ reviewerOverride: true, reviewerEntries: [{ id: 'bad', cli: 'unknown' }] }), { ...none, reviewerOverride: true, reviewerEntries: [] })
+  assert.deepEqual(fields({ reviewerOverride: true }), { ...none, reviewerOverride: true, reviewerEntries: [] })
+  assert.deepEqual(fields({ reviewerOverride: true, reviewerEntries: own, inactiveReviewerEntries: [{ id: 'x', cli: 'copilot' }] }), { ...none, reviewerOverride: true, reviewerEntries: own })
+  // Off keeps the list under its own key, an emptied list included; never having one stays absent.
+  assert.deepEqual(fields({ reviewerOverride: false, inactiveReviewerEntries: own }), { ...none, reviewerOverride: false, inactiveReviewerEntries: own })
+  assert.deepEqual(fields({ reviewerOverride: false, inactiveReviewerEntries: [] }), { ...none, reviewerOverride: false, inactiveReviewerEntries: [] })
+  assert.deepEqual(fields({ reviewerOverride: false }), { ...none, reviewerOverride: false })
+  assert.deepEqual(fields({ reviewerOverride: false, reviewerEntries: own }), { ...none, reviewerOverride: false }, 'an off switch never runs a list')
+  await withTempFile(async filename => {
+    const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
+    const off = activateWorkspaceProfile(config, 'C:\work\off')
+    Object.assign(off, { reviewerOverride: false, inactiveReviewerEntries: own })
+    const empty = activateWorkspaceProfile(config, 'C:\work\empty')
+    Object.assign(empty, { reviewerOverride: true, reviewerEntries: [] })
+    await writeDesktopConfig(filename, config)
+    const loaded = await readDesktopConfig(filename)
+    const byPath = (path: string) => loaded.profiles.find((profile) => profile.path.endsWith(path))!
+    assert.equal(byPath('off').reviewerOverride, false)
+    assert.deepEqual(byPath('off').inactiveReviewerEntries, own, 'the same entries, order, models and efforts come back')
+    assert.equal(byPath('off').reviewerEntries, undefined, 'an older build sees no list to run')
+    assert.equal(byPath('empty').reviewerOverride, true)
+    assert.deepEqual(byPath('empty').reviewerEntries, [])
   })
 })
 
@@ -262,6 +306,20 @@ test('side-chat restrictions and parent session survive config persistence witho
   })
 })
 
+test('only side chats keep a valid browser profile link to an unbound parent', () => {
+  const valid = '11111111-1111-4111-8111-111111111111'
+  const side = { title: 'Child', lastSessionId: null, cli: 'codex', sideChat: true, withholdAutoStart: true }
+  assert.deepEqual(readRestoredTabs([
+    { ...side, sideParentBrowserProfileId: valid },
+    { ...side, sideParentBrowserProfileId: 'invalid' },
+    { ...side, sideChat: false, sideParentBrowserProfileId: valid },
+  ]), [
+    { ...side, sideParentBrowserProfileId: valid },
+    side,
+    { title: 'Child', lastSessionId: null, cli: 'codex' },
+  ])
+})
+
 test('readDesktopConfig tolerates a corrupt file by falling back to defaults', async () => {
   await withTempFile(async (filename) => {
     await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG })
@@ -311,7 +369,8 @@ test('readDesktopConfig reports and sanitizes legacy provider URL credentials', 
     const migrations: string[] = []
     const config = await readDesktopConfig(filename, (message) => migrations.push(message))
     assert.equal(config.provider.baseUrl, 'https://example.test/v1')
-    assert.equal(migrations.length, 1)
+    assert.equal(migrations.length, 2)
+    assert.ok(migrations.some(message => message.includes('workspace launch settings')))
   })
 })
 
@@ -384,6 +443,25 @@ test('a non-Copilot tab keeps its snapshotted per-CLI config; an older tab stays
     { title: 'Codex bad snapshot', lastSessionId: 'c', cli: 'codex' },
     // Kept so launch validation can name it, rather than restoring as inherit and starting under the CLI's defaults.
     { title: 'Claude newer level', lastSessionId: 'd', cli: 'claude', otherCliConfig: { approval: 'dontAsk', model: 'm' } },
+  ])
+})
+
+test('a saved Claude Code or Codex side chat keeps only its model and effort; an Antigravity one is dropped', () => {
+  const config = normalizeDesktopConfig({ profiles: [{ id: 'p', name: 'project', path: 'D:\\project', tabs: [
+    { title: 'Claude', lastSessionId: 'a', cli: 'claude', otherCliConfig: { approval: 'allow-all', model: 'm' } },
+    { title: 'Claude side', lastSessionId: 'b', cli: 'claude', otherCliConfig: { approval: 'allow-all', model: 'm', reasoningEffort: 'high' },
+      sideChat: true, sideParentSessionId: 'a', sideForkSourceId: 'a' },
+    { title: 'Codex side', lastSessionId: 'c', cli: 'codex', otherCliConfig: { approval: 'allow-all', sandbox: 'danger-full-access' },
+      sideChat: true, sideParentSessionId: 'x' },
+    { title: 'Antigravity side', lastSessionId: 'd', cli: 'antigravity', otherCliConfig: { model: 'g' }, sideChat: true },
+    { title: 'Antigravity', lastSessionId: 'e', cli: 'antigravity' },
+  ] }] })
+  assert.deepEqual(config.profiles[0]!.tabs, [
+    { title: 'Claude', lastSessionId: 'a', cli: 'claude', otherCliConfig: { approval: 'allow-all', model: 'm' } },
+    { title: 'Claude side', lastSessionId: 'b', cli: 'claude', otherCliConfig: { model: 'm', reasoningEffort: 'high' },
+      sideChat: true, sideParentSessionId: 'a', sideForkSourceId: 'a' },
+    { title: 'Codex side', lastSessionId: 'c', cli: 'codex', sideChat: true, sideParentSessionId: 'x' },
+    { title: 'Antigravity', lastSessionId: 'e', cli: 'antigravity' },
   ])
 })
 
@@ -466,6 +544,10 @@ test('a failed preference save restores the values it changed but not a newer ch
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
     reviewerStartPrompt: config.reviewerStartPrompt,
+    prReviewRoundLimit: config.prReviewRoundLimit,
+    prReviewMaxRounds: config.prReviewMaxRounds,
+    minorFindingDeferral: config.minorFindingDeferral,
+    minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })
@@ -482,6 +564,19 @@ test('a failed preference save restores the values it changed but not a newer ch
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('the PR review round limit defaults to nine and persists opt-out and a custom count', async () => {
+  await withTempFile(async filename => {
+    await writeFile(filename, JSON.stringify({ prReviewMaxRounds: 0 }))
+    const config = await readDesktopConfig(filename)
+    assert.equal(config.prReviewRoundLimit, true)
+    assert.equal(config.prReviewMaxRounds, 9)
+    await writeDesktopConfig(filename, { ...config, prReviewRoundLimit: false, prReviewMaxRounds: 3 })
+    const saved = await readDesktopConfig(filename)
+    assert.equal(saved.prReviewRoundLimit, false)
+    assert.equal(saved.prReviewMaxRounds, 3)
+  })
 })
 
 test('a save queued behind a failing one does not write the rejected preference', async () => {
@@ -609,4 +704,234 @@ test('a workspace dropped at the limit is reported, and the limit names what kee
     /All \d+ workspaces are in use: each has a session, a saved session or open tools\. Remove one/)
   assert.equal(evicted.length, 1)
   assert.equal(config.profiles.length, MAX_PROFILES)
+})
+
+test('a repaired workspace keeps its id, is found by its new folder, and its old folder gets a new profile', () => {
+  const config: DesktopConfig = structuredClone(DEFAULT_DESKTOP_CONFIG)
+  const oldPath = fixturePath('work', 'old-name')
+  const newPath = fixturePath('work', 'new-name')
+  const repaired = activateWorkspaceProfile(config, oldPath)
+  const id = repaired.id
+  assert.equal(id, workspaceProfileId(oldPath))
+  repaired.path = newPath
+
+  // Opening the new folder reuses the repaired profile instead of listing it twice.
+  assert.equal(activateWorkspaceProfile(config, newPath).id, id)
+  assert.equal(config.profiles.length, 1)
+  // Opening the old folder again makes a separate profile, with an id of its own.
+  const recreated = activateWorkspaceProfile(config, oldPath)
+  assert.notEqual(recreated.id, id)
+  assert.equal(config.profiles.length, 2)
+  assert.equal(new Set(config.profiles.map((profile) => profile.id)).size, 2)
+  assert.equal(activateWorkspaceProfile(config, newPath).id, id)
+  assert.equal(config.profiles.length, 2)
+
+  // The ids survive a save and a load.
+  const loaded = normalizeDesktopConfig(JSON.parse(JSON.stringify(config)))
+  assert.deepEqual(loaded.profiles.map((profile) => [profile.id, profile.path]), config.profiles.map((profile) => [profile.id, profile.path]))
+})
+
+test('a stored profile id is kept only when valid and unused; a repeated folder is dropped', () => {
+  const a = fixturePath('work', 'a')
+  const b = fixturePath('work', 'b')
+  const c = fixturePath('work', 'c')
+  const loaded = normalizeDesktopConfig({ profiles: [
+    // b keeps the id a's folder would have, as a profile repaired from a to b does.
+    { id: workspaceProfileId(a), path: b },
+    // a's own id is taken, so it gets the next one derived from its folder.
+    { id: workspaceProfileId(a), path: a },
+    { id: 'NOT-AN-ID', path: c },
+    // The same folder spelled in another case is the same workspace.
+    { id: '0123456789abcdef', path: b.toUpperCase() },
+  ] })
+  assert.equal(loaded.profiles.length, 3)
+  const [first, second, third] = loaded.profiles
+  assert.equal(first!.id, workspaceProfileId(a))
+  assert.equal(first!.path, b)
+  assert.notEqual(second!.id, workspaceProfileId(a))
+  assert.match(second!.id, /^[0-9a-f]{16}$/)
+  assert.equal(third!.id, workspaceProfileId(c))
+  // Loading again gives the same ids: the fallback is deterministic.
+  assert.deepEqual(normalizeDesktopConfig(JSON.parse(JSON.stringify(loaded))).profiles.map((profile) => profile.id), loaded.profiles.map((profile) => profile.id))
+})
+
+test('automatic Desktop updates default on and preserve an existing opt-out', async () => {
+  assert.equal(normalizeDesktopConfig({}).automaticUpdateChecks, true)
+  await withTempFile(async filename => {
+    await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG, automaticUpdateChecks: false })
+    assert.equal((await readDesktopConfig(filename)).automaticUpdateChecks, false)
+  })
+})
+
+test('upgrade preserves installed settings, verifies a private backup, and is idempotent after interruptions and downgrade', async () => {
+  await withTempFile(async file => {
+    const tab = {
+      title: 'Side', lastSessionId: null, cli: 'claude', sideChat: true, withholdAutoStart: true,
+      sideParentBrowserProfileId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherCliConfig: { model: 'saved' },
+    }
+    const original = {
+      lastRunVersion: '0.1.204', rollbackVersion: '0.1.203', activeProfileId: 'abcdef1234567890',
+      profiles: [
+        { id: 'abcdef1234567890', path: 'offline', permissionPreset: 'read-only', launch: { mode: 'plan' }, tabs: [tab], manualSessionStart: true,
+          reviewerOverride: false, inactiveReviewerEntries: [{ id: 'local', cli: 'claude' }] },
+        { path: 'general', general: true, otherCli: {} },
+      ],
+      sessionArchive: { future: true },
+    }
+    const bytes = Buffer.from('\uFEFF' + JSON.stringify(original, null, 4))
+    await writeFile(file, bytes)
+    const first = await readDesktopConfigSnapshot(file)
+    assert.equal(first.upgradeWorkspaceDefaults, true)
+    assert.equal(first.readOnlyReason, undefined)
+    const [project, general] = first.config.profiles
+    assert.deepEqual(project!.overriddenFields, ['permissionPreset', 'launch.mode'])
+    assert.deepEqual(general!.overriddenFields, [])
+    assert.deepEqual(project!.tabs, [tab])
+    assert.equal(project!.manualSessionStart, true)
+    assert.equal(project!.id, original.activeProfileId)
+    assert.deepEqual(project!.inactiveReviewerEntries, original.profiles[0]!.inactiveReviewerEntries)
+    assert.equal(general!.general, true)
+    assert.deepEqual(first.config.sessionArchive, original.sessionArchive)
+    assert.deepEqual(await readFile(file), bytes)
+    assert.deepEqual(await readdir(dirname(file)), ['desktop.json'], 'preview alone never writes')
+    const backup = await backupWorkspaceSettings(file, bytes)
+    await writeFile(backup, 'partial')
+    const recovered = await backupWorkspaceSettings(file, bytes)
+    assert.notEqual(recovered, backup)
+    await writeDesktopConfig(file, first.config, bytes)
+    assert.deepEqual(await readFile(recovered), bytes)
+    const next = await readDesktopConfigSnapshot(file)
+    assert.equal(next.upgradeWorkspaceDefaults, undefined)
+    assert.equal(next.readOnlyReason, undefined)
+    assert.deepEqual(next.config, first.config)
+    assert.equal((await readdir(dirname(file))).length, 3, 'retry reused exact matching backup')
+    const downgraded = Buffer.from(JSON.stringify({ ...original, notifications: false }))
+    await writeFile(file, downgraded)
+    await assert.rejects(writeDesktopConfig(file, first.config, bytes), WorkspaceSourceChangedError)
+    assert.deepEqual(await readFile(file), downgraded)
+    const upgradeAgain = await readDesktopConfigSnapshot(file)
+    await writeDesktopConfig(file, upgradeAgain.config, downgraded)
+    assert.equal((await readDesktopConfig(file)).notifications, false)
+    assert.deepEqual(await readFile(recovered), bytes)
+    assert.equal((await readdir(dirname(file))).length, 4)
+  })
+})
+
+test('legacy upgrade keeps the old profile repairs, backs up discarded entries and stays writable', async () => {
+  await withTempFile(async file => {
+    const profiles = [
+      null, { path: '  ' }, { name: 'No path' },
+      { path: 'project', permissionPreset: 'read-only' },
+      { path: 'project/', permissionPreset: 'full-access' },
+      { path: 'second', launch: { worktree: true } },
+      ...Array.from({ length: MAX_PROFILES }, (_, i) => ({ path: `extra-${i}` })),
+    ]
+    const original = Buffer.from(JSON.stringify({ profiles }))
+    await writeFile(file, original)
+    const first = await readDesktopConfigSnapshot(file)
+    assert.equal(first.readOnlyReason, undefined)
+    assert.equal(first.upgradeWorkspaceDefaults, true)
+    assert.equal(first.config.profiles.length, MAX_PROFILES)
+    const [project, second] = first.config.profiles
+    assert.equal(project!.permissionPreset, 'read-only')
+    assert.deepEqual(project!.overriddenFields, ['permissionPreset'])
+    assert.deepEqual(second!.overriddenFields, ['launch.worktree'])
+    await writeDesktopConfig(file, first.config, original)
+    const backup = (await readdir(dirname(file))).find(name => name.startsWith('desktop.json.pre-defaults-'))
+    assert.ok(backup)
+    assert.deepEqual(await readFile(join(dirname(file), backup)), original)
+    const next = await readDesktopConfigSnapshot(file)
+    assert.equal(next.readOnlyReason, undefined)
+    assert.equal(next.upgradeWorkspaceDefaults, undefined)
+    assert.deepEqual(next.config.profiles, first.config.profiles)
+  })
+})
+
+test('the original version 1 launch shape stays writable when launch fields evolve', async () => {
+  // Keep this fixture independent of the current defaults, types and normalizers.
+  const settings = {
+    permissionPreset: 'default', defaultResumeMode: 'auto-resume',
+    launch: {
+      model: '', reasoningEffort: 'default', contextTier: 'default', mode: 'interactive',
+      maxAutopilotContinues: null, maxAiCredits: null, agent: '', worktree: false,
+      screenReader: false, remoteControl: 'inherit', remoteExport: 'inherit',
+    },
+  }
+  await withTempFile(async file => {
+    await writeFile(file, JSON.stringify({
+      workspaceDefaultsVersion: 1, workspaceDefaults: settings,
+      profiles: [{ path: 'project', ...settings, overriddenFields: [] }],
+    }))
+    const next = await readDesktopConfigSnapshot(file)
+    assert.equal(next.readOnlyReason, undefined, 'migrate earlier settings before enforcing a new schema')
+    assert.equal(next.config.profiles.length, 1)
+    assert.deepEqual(next.config.profiles[0]!.overriddenFields, [])
+  })
+})
+
+test('a restore during a transient rename lock cancels the pending workspace upgrade', async t => {
+  await withTempFile(async file => {
+    const original = Buffer.from('{"profiles":[]}')
+    const restored = Buffer.from('{"profiles":[],"notifications":false}')
+    await writeFile(file, original)
+    const snapshot = await readDesktopConfigSnapshot(file)
+    const rename = fs.rename
+    let locked = false
+    try {
+      t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+        if (args[1] !== file || locked) return rename(...args)
+        locked = true
+        await writeFile(file, restored)
+        throw Object.assign(new Error('file busy'), { code: 'EBUSY' })
+      })
+      syncBuiltinESMExports()
+      await assert.rejects(writeDesktopConfig(file, snapshot.config, original), WorkspaceSourceChangedError)
+      assert.ok(locked)
+      assert.deepEqual(await readFile(file), restored)
+    } finally {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  })
+})
+
+test('an unknown or inconsistent schema keeps concrete permissions without recomputing or scheduling an upgrade', async () => {
+  await withTempFile(async file => {
+    const config = normalizeDesktopConfig({ profiles: [{ path: 'test', permissionPreset: 'read-only' }] })
+    config.workspaceDefaults.permissionPreset = 'full-access'
+    for (const damaged of [
+      { profiles: config.profiles }, { workspaceDefaults: config.workspaceDefaults },
+      { ...config, profiles: [...config.profiles, null] },
+      { ...config, workspaceDefaultsVersion: 2 }, { ...config, workspaceDefaults: null },
+      ...[undefined, false, [], ['unknown'], ['permissionPreset', 'permissionPreset']].map(overriddenFields =>
+        ({ ...config, profiles: [{ ...config.profiles[0], overriddenFields }] })),
+      null, [],
+    ]) {
+      await writeFile(file, JSON.stringify(damaged))
+      const snapshot = await readDesktopConfigSnapshot(file)
+      assert.ok(snapshot.readOnlyReason)
+      assert.ok(!snapshot.upgradeWorkspaceDefaults)
+      if (snapshot.config.profiles.length) assert.equal(snapshot.config.profiles[0]!.permissionPreset, 'read-only')
+    }
+  })
+})
+
+test('invalid inactive launch settings block writes instead of silently losing permissions', async () => {
+  await withTempFile(async file => {
+    const config = normalizeDesktopConfig({ profiles: [{ path: 'project' }] })
+    const base = { ...config.profiles[0], useDesktopDefaults: true }
+    for (const invalid of [
+      { useDesktopDefaults: 'yes' }, { useDesktopDefaults: false, inactiveLaunchPins: {} },
+      { overriddenFields: ['permissionPreset'] }, { inactiveLaunchPins: null },
+      { inactiveLaunchPins: { unknown: { value: 'bad' } } },
+      { inactiveLaunchPins: { permissionPreset: 'reset' } },
+      { inactiveLaunchPins: { permissionPreset: { value: 'bad' } } },
+      { inactiveLaunchPins: { 'launch.worktree': { value: 1 } } },
+    ]) {
+      await writeFile(file, JSON.stringify({ ...config, profiles: [{ ...base, ...invalid }] }))
+      assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason, JSON.stringify(invalid))
+    }
+    await writeFile(file, JSON.stringify({ profiles: [{ path: 'legacy', useDesktopDefaults: true }] }))
+    assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason)
+  })
 })

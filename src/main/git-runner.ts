@@ -298,8 +298,12 @@ export class GitRunner {
   }
 
   private ensureHooksDirectory(): Promise<void> {
-    this.hooksReady ??= mkdir(this.options.hooksDirectory, { recursive: true }).then(() => undefined)
-    return this.hooksReady
+    if (this.hooksReady) return this.hooksReady
+    const ready = mkdir(this.options.hooksDirectory, { recursive: true }).then(() => undefined)
+    this.hooksReady = ready
+    // A failure is not kept: the next command tries again once whatever was in the way is gone.
+    ready.catch(() => { if (this.hooksReady === ready) this.hooksReady = null })
+    return ready
   }
 }
 

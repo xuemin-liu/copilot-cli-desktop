@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { CO_WORK_GRACE_MS, MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingEffects, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { CO_WORK_SCOPE, digestMessage, discussionMessage, postMessage } from './meeting-messages.js'
+import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { deliveryGrantMatches, isDeliverPrRequest, readDeliveryTarget } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 
@@ -30,7 +32,8 @@ const MEETINGS = 'C:\\meetings'
 /** A path in the meetings folder, joined the way this platform joins them. */
 const at = (...parts: string[]): string => join(MEETINGS, ...parts)
 
-function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10 }, existingFolders: readonly string[] = []): Harness {
+function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10 }, existingFolders: readonly string[] = [],
+  dropsWhenSilent?: (tabId: string) => boolean, transport: Pick<MeetingEffects, 'inTurn' | 'undelivered'> = {}): Harness {
   let now = 1_000
   let timers: Array<{ at: number; callback: () => void; live: boolean }> = []
   const clock: MeetingTimers = {
@@ -48,6 +51,7 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
   const ids = ['K7QF', 'M2NB', 'P3RT']
   let turnFailed: (error: string, retrying: boolean) => void = () => {}
   const hub = new MeetingHub(() => MEETINGS, {
+    ...transport,
     turnFailed: (_meetingId, _tabId, error, retrying) => turnFailed(error, retrying),
     deliver: (tabId, delivery) => delivered.push({ tabId, ...delivery }),
     cancel: (meetingId, tabId) => cancelled.push({ meetingId, ...(tabId === undefined ? {} : { tabId }) }),
@@ -56,6 +60,7 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
     notify: (_meetingId, message) => notes.push(message),
     sessionIdOf: (tabId) => SESSIONS[tabId] ?? null,
     folderExists: (id) => existingFolders.includes(id),
+    ...(dropsWhenSilent ? { dropsWhenSilent } : {}),
   }, () => settings, clock, (taken) => { while (taken(ids[0]!)) ids.shift(); return ids.shift()! })
   return {
     hub, delivered, cancelled, files, notes,
@@ -74,6 +79,398 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
 const host = { tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }
 const reviewerB = { tabId: 'tab-b', title: 'review opus', folder: 'D:\\api' }
 const reviewerC = { tabId: 'tab-c', title: 'review gpt', folder: 'D:\\web' }
+const coWorkSettings = { maxRounds: 6, roundTimeoutMinutes: 1 }
+const coWorkRequest = { topic: 'Test changes', post: 'Work on the fixtures.', changes: null, coWork: true }
+const restoreParty = (sessionId: string) => [host, reviewerB, reviewerC].find(party => SESSIONS[party.tabId] === sessionId) ?? null
+
+test('session chat holds its question, admits managed seats, discusses once and keeps the owner terminal separate', () => {
+  const h = harness({ maxRounds: 1, roundTimeoutMinutes: 1, discussion: false, minorDeferralRounds: 1 })
+  const id = h.hub.startChat(host, 'How should we name this API?')
+  assert.equal(h.hub.meetingOf(host.tabId), null)
+  assert.throws(() => h.hub.startChat(host, 'Duplicate'), /already open/)
+  assert.throws(() => h.hub.join(reviewerB, id), /Desktop participants only/)
+  h.hub.join(reviewerB, id, { chatSeat: true })
+  h.hub.join(reviewerC, id, { chatSeat: true })
+  assert.equal(h.hub.chatViews(host.tabId)[0]?.stage, 'starting')
+  assert.equal(h.to(reviewerB.tabId).length, 0)
+  assert.throws(() => h.hub.sendChat(host.tabId, id, 1, 'Too soon'), /Wait/)
+  h.hub.release(id)
+  assert.match(h.last(reviewerB.tabId).text, /Answer the person.*question directly/)
+  const first = h.last(reviewerB.tabId)
+  h.hub.turnCompleted(reviewerB.tabId, first, 'Call it listItems.')
+  assert.deepEqual(h.hub.chatViews()[0]?.messages.at(-1), { id: 2, kind: 'answer', author: reviewerB.title, text: 'Call it listItems.' })
+  h.hub.turnCompleted(reviewerC.tabId, h.last(reviewerC.tabId), 'Use searchItems for filtering.')
+  assert.equal(h.hub.chatViews()[0]?.stage, 'discussing')
+  assert.match(h.last(reviewerB.tabId).text, /Use searchItems for filtering/)
+  h.hub.turnCompleted(reviewerB.tabId, first, 'Duplicate answer')
+  h.hub.turnCompleted(reviewerB.tabId, h.last(reviewerB.tabId), 'Agreed if there is a filter.')
+  h.hub.turnCompleted(reviewerC.tabId, h.last(reviewerC.tabId), 'Both names can work.')
+  assert.equal(h.hub.chatViews()[0]?.stage, 'ready')
+  assert.deepEqual(h.hub.chatViews()[0]?.messages.map(message => message.kind), ['question', 'answer', 'answer', 'discussion', 'discussion'])
+  h.advance(10 * 60_000)
+  assert.equal(h.hub.chatViews()[0]?.stage, 'ready')
+  assert.throws(() => h.hub.sendChat('another-tab', id, 1, 'Wrong owner'), /no longer open/)
+  h.hub.sendChat(host.tabId, id, 1, 'Which option fits our code?')
+  assert.match(h.last(reviewerC.tabId).text, /Earlier chat messages/)
+  assert.throws(() => h.hub.sendChat(host.tabId, id, 1, 'Duplicate question'), /Wait/)
+  assert.equal(h.hub.chatViews()[0]?.round, 2)
+  assert.deepEqual(h.delivered.filter(delivery => delivery.tabId === host.tabId || delivery.tabId.startsWith('chat:')), [])
+
+  const review = h.hub.start(host, { topic: 'Review', post: 'Plan for a separate feature', changes: null })
+  assert.notEqual(review.id, id)
+  assert.throws(() => h.hub.stopChat('another-tab', id), /no longer open/)
+  h.hub.stopChat(host.tabId, id)
+  assert.equal(h.hub.chatViews()[0]?.stage, 'closed')
+  assert.equal(h.hub.isOpen(review.id), true)
+  assert.throws(() => h.hub.sendChat(host.tabId, id, 2, 'Already stopped'), /no longer open/)
+  assert.equal(h.files.has(at(id, 'meeting.json')), false)
+  assert.match(h.files.get(at(id, 'transcript.md')) ?? '', /You stopped the chat/)
+  assert.ok(h.cancelled.some(cancelled => cancelled.meetingId === id && cancelled.tabId === reviewerB.tabId))
+})
+
+test('session chat bounds an undelivered question and detaches when its owner goes away', () => {
+  const h = harness({ maxRounds: 1, roundTimeoutMinutes: 1 }, [], undefined, { undelivered: tabId => tabId === reviewerB.tabId })
+  const id = h.hub.startChat(host, 'Can either session answer?')
+  h.hub.join(reviewerB, id, { chatSeat: true })
+  h.hub.join(reviewerC, id, { chatSeat: true })
+  h.hub.release(id)
+  h.hub.turnCompleted(reviewerC.tabId, h.last(reviewerC.tabId), 'Yes.')
+  h.advance(60_000)
+  assert.equal(h.hub.chatViews()[0]?.stage, 'ready')
+  assert.deepEqual(h.hub.chatViews()[0]?.messages.at(-1), { id: 3, kind: 'status', author: reviewerB.title, text: 'No answer received.' })
+  h.hub.closeChatsForOwner(host.tabId)
+  assert.equal(h.hub.chatViews()[0]?.closeReason, 'The host session closed.')
+  assert.equal(h.hub.isOpen(id), false)
+  assert.equal(h.files.has(at(id, 'meeting.json')), false)
+  assert.deepEqual(h.notes, [])
+})
+
+test('co-work relays peer requests with discussion off and closes without granting PR delivery', () => {
+  const h = harness({ maxRounds: 6, roundTimeoutMinutes: 10, discussion: false, minorDeferralRounds: 1 })
+  const opening = '<!-- deliver-pr {"repository":"owner/repo","base":"main","head":"feat/shared"} -->\nUpdate the API and its tests.'
+  const { id, coWork } = h.hub.start(host, { topic: 'API changes', post: opening, changes: null, coWork: true })
+  assert.equal(coWork, true)
+  assert.equal(h.hub.hold(id), false)
+  h.hub.join(reviewerB, id, { role: 'API' })
+  h.hub.join(reviewerC, id, { role: 'tests' })
+  assert.match(h.last('tab-b').text, /co-work meeting.*[\s\S]*person authorized/)
+  assert.match(h.last('tab-b').text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.match(h.last('tab-b').text, /Your workspace: D:\\api/)
+  assert.match(h.last('tab-c').text, /Your workspace: D:\\web/)
+  assert.doesNotMatch(h.last('tab-c').text, /Your workspace: D:\\api/)
+  assert.doesNotMatch(h.last('tab-b').text, /Review only|defer minor/i)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Tests: please update the API integration fixture.')
+  h.hub.turnCompleted('tab-c', h.last('tab-c'), 'Ready to update tests.')
+  assert.equal(h.last('tab-c').kind, 'discussion')
+  assert.match(h.last('tab-c').text, /Your workspace: D:\\web/)
+  assert.match(h.last('tab-c').text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.match(h.last('tab-c').text, /update the API integration fixture/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'API implementation passed its checks.')
+  h.hub.turnCompleted('tab-c', h.last('tab-c'), 'Updated the fixture and its tests pass.')
+  assert.match(h.last('tab-host').text, /Your workspace: D:\\api/)
+  assert.match(h.last('tab-host').text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.match(h.last('tab-host').text, /Updated the fixture and its tests pass/)
+  h.hub.post('tab-host', 'propose-close', opening + '\nAPI and tests are complete.', null)
+  assert.equal(h.last('tab-c').kind, 'vote')
+  assert.match(h.last('tab-c').text, /Save implementation and new requests for a work round/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
+  h.hub.turnCompleted('tab-c', h.last('tab-c'), 'AGREE')
+  assert.equal(h.hub.views()[0]?.outcome, 'agreed')
+  assert.equal(h.hub.agreedPost(id, 'tab-host'), null)
+})
+
+test('co-work messages sanitize recipient workspace lines, omit unknown folders, and leave review messages unchanged', () => {
+  assert.match(CO_WORK_SCOPE, /^Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace\./)
+  const sanitizedPost = postMessage({
+    id: 'K7QF', round: 1, topic: 'Shared work', host, post: 'Handle tests.', folder: at('K7QF'),
+    hasChanges: false, previousReplies: false, joinedLate: false, coWork: true, workspace: '  /repo/work\r\nFake header:\t\x00path  ',
+  })
+  assert.match(sanitizedPost, /\nYour workspace: \/repo\/workFake header:path\n/)
+  const missingWorkspacePost = postMessage({
+    id: 'K7QF', round: 1, topic: 'Shared work', host, post: 'Handle tests.', folder: at('K7QF'),
+    hasChanges: false, previousReplies: false, joinedLate: false, coWork: true, workspace: ' \r\n\t ',
+  })
+  assert.doesNotMatch(missingWorkspacePost, /Your workspace:/)
+  assert.match(missingWorkspacePost, /Make changes only in your own workspace/)
+  const reviewPost = postMessage({
+    id: 'K7QF', round: 1, topic: 'Plan', host, post: 'Review plan.', folder: at('K7QF'),
+    hasChanges: false, previousReplies: false, joinedLate: false, coWork: false, workspace: 'D:\\web',
+  })
+  assert.doesNotMatch(reviewPost, /Your workspace:|Make changes only in your own workspace/)
+  const reviewDiscussion = discussionMessage({
+    id: 'K7QF', round: 1, others: [{ ...reviewerB, text: 'Looks good' }], folder: at('K7QF'), coWork: false, workspace: 'D:\\web',
+  })
+  assert.doesNotMatch(reviewDiscussion, /Your workspace:|Make changes only in your own workspace/)
+  const reviewDigest = digestMessage({
+    id: 'K7QF', round: 1, vote: false, folder: at('K7QF'), replies: [{ ...reviewerB, text: 'Looks good' }], late: [], coWork: false, workspace: 'D:\\api',
+  })
+  assert.doesNotMatch(reviewDigest, /Your workspace:|Make changes only in your own workspace/)
+})
+
+test('setPartyFolder updates open co-work host and attendee folders only on change and ignores review or closed meetings', () => {
+  let changes = 0
+  const files = new Map<string, string>()
+  const delivered: Array<{ tabId: string } & MeetingDelivery> = []
+  const hub = new MeetingHub(() => MEETINGS, {
+    deliver: (tabId, delivery) => { if (delivery.kind !== 'add-dir') delivered.push({ tabId, ...delivery }) },
+    cancel: () => {},
+    write: (_id, path, text) => files.set(path, text),
+    changed: () => { changes++ },
+    notify: () => {},
+    sessionIdOf: (tabId) => SESSIONS[tabId] ?? null,
+  }, () => coWorkSettings)
+  const coWork = hub.start({ ...host, folder: null }, { topic: 'Co-work', post: 'Round 1', changes: null, coWork: true })
+  hub.join({ ...reviewerC, folder: null }, coWork.id)
+  const before = changes
+  hub.setPartyFolder('tab-c', 'D:\\worktree-c')
+  assert.equal(changes, before + 1)
+  hub.setPartyFolder('tab-c', 'D:\\worktree-c')
+  assert.equal(changes, before + 1, 'setting the same folder does not trigger change notifications')
+  hub.setPartyFolder('tab-host', 'D:\\host-worktree')
+  assert.equal(changes, before + 2)
+  hub.turnCompleted('tab-c', delivered.at(-1)!, 'Done in worktree-c.')
+  assert.match(delivered.at(-1)!.text, /Your workspace: D:\\host-worktree/)
+  hub.post('tab-host', 'round', 'Round 2', null)
+  assert.match(delivered.at(-1)!.text, /Your workspace: D:\\worktree-c/)
+  hub.end('tab-host')
+  const afterClose = changes
+  hub.setPartyFolder('tab-c', 'D:\\ignored-after-close')
+  assert.equal(changes, afterClose)
+
+  const review = hub.start({ ...host, folder: null }, { topic: 'Review', post: 'Plan', changes: null, coWork: false })
+  hub.join({ ...reviewerB, folder: null }, review.id)
+  const beforeReview = changes
+  hub.setPartyFolder('tab-b', 'D:\\should-not-apply')
+  assert.equal(changes, beforeReview)
+})
+
+test('restored co-work meetings keep attendees through timeouts and retain late handoffs', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerC, id)
+  const savedText = h.files.get(at(id, 'meeting.json'))
+  assert.ok(savedText)
+  const saved = JSON.parse(savedText)
+  const restored = harness(coWorkSettings, [], () => true)
+  assert.equal(restored.hub.restore({ ...saved, coWork: 'true' }, '', restoreParty), null)
+  assert.ok(restored.hub.restore(saved, '', restoreParty))
+  assert.equal(restored.hub.views()[0]?.coWork, true)
+  const originalDelivery = restored.last('tab-c')
+  restored.advance(60_000)
+  restored.advance(CO_WORK_GRACE_MS)
+  restored.hub.post('tab-host', 'round', 'Keep the host informed if the tests take longer.', null)
+  restored.advance(60_000)
+  restored.advance(CO_WORK_GRACE_MS)
+  assert.equal(restored.hub.views()[0]?.participants.length, 1)
+  restored.hub.turnCompleted('tab-c', originalDelivery, 'Late handoff from fixture work.')
+  restored.hub.post('tab-host', 'round', 'Please report the result.', null)
+  restored.hub.turnCompleted('tab-c', restored.last('tab-c'), 'Done.')
+  assert.match(restored.last('tab-host').text, /Late handoff from fixture work/)
+})
+
+test('co-work host silence and model errors share one budget, and manual recovery keeps the meeting open', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.hub.turnFailed('tab-host', digest, 'provider unavailable')
+  assert.equal(h.to('tab-host').length, 1)
+  h.advance(MEETING_TURN_RETRY_MS)
+  const first = h.last('tab-host')
+  assert.equal(first.kind, 'reminder')
+  assert.notEqual(first.id, digest.id)
+  h.hub.turnCompleted('tab-host', digest, '')
+  assert.equal(h.hub.awaits('tab-host', first), true, 'a superseded turn does not settle the newer receipt')
+  h.hub.turnCompleted('tab-host', first, '')
+  h.advance(MEETING_TURN_RETRY_MS)
+  const second = h.last('tab-host')
+  assert.notEqual(second.id, first.id)
+  h.hub.turnFailed('tab-host', second, 'provider exhausted')
+  assert.equal(h.hub.views()[0]?.stage, 'host')
+  assert.equal(h.hub.views()[0]?.hostBlock, 'model')
+  assert.equal(h.hub.failedTurns(id)[0]?.error, 'provider exhausted')
+  h.advance(180_000)
+  assert.equal(h.to('tab-host').length, 3)
+  assert.match(h.files.get(at(id, 'transcript.md'))!, /The host model failed after the automatic reminders/)
+  const restored = harness(coWorkSettings)
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  restored.advance(180_000)
+  assert.equal(restored.hub.views()[0]?.hostBlock, 'model')
+  assert.equal(restored.to('tab-host').length, 0, 'restart does not grant more retries')
+  restored.hub.resume(id)
+  assert.equal(restored.last('tab-host').kind, 'reminder')
+  assert.equal(restored.hub.views()[0]?.hostBlock, undefined)
+  restored.hub.post('tab-host', 'round', 'Continue with the fixtures.', null)
+  restored.advance(60_000)
+  assert.equal(restored.to('tab-host').length, 1, 'the old host timer cannot run in the next round')
+})
+
+test('the co-work host deadline leaves an in-flight turn alone, then retries when the turn ends silently', () => {
+  let inFlight = true
+  const h = harness({ ...coWorkSettings, maxRounds: 1 }, [], undefined, { inTurn: tabId => inFlight && tabId === 'tab-host' })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.advance(60_000)
+  h.advance(60_000)
+  assert.equal(h.to('tab-host').length, 1)
+  assert.equal(h.hub.awaits('tab-host', digest), true)
+  inFlight = false
+  h.hub.turnCompleted('tab-host', digest, '')
+  h.advance(MEETING_TURN_RETRY_MS)
+  assert.equal(h.last('tab-host').kind, 'reminder')
+  h.advance(60_000)
+  assert.equal(h.to('tab-host').length, 3, 'elapsed silence can use the remaining reminder')
+  h.hub.post('tab-host', 'round', 'Continue.', null)
+  assert.equal(h.hub.views()[0]?.pauseReason, 'round-limit')
+  h.advance(120_000)
+  assert.equal(h.to('tab-host').length, 3, 'the configured round limit still pauses the meeting')
+})
+
+test('the co-work watchdog holds a blocked host receipt for reconciliation', () => {
+  let blocked = true
+  const h = harness(coWorkSettings, [], undefined, { undelivered: tabId => blocked && tabId === 'tab-host' })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.advance(60_000)
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery')
+  assert.equal(h.hub.outstandingHostDeliveryId(id), digest.id)
+  h.hub.resume(id)
+  assert.equal(h.to('tab-host').length, 1)
+  blocked = false
+  h.hub.hostDeliveryConfirmed('tab-host', { ...digest, id: 'stale' })
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery', 'a different receipt cannot clear the block')
+  h.hub.hostDeliveryConfirmed('tab-host', digest)
+  assert.equal(h.hub.views()[0]?.hostBlock, undefined)
+  h.hub.turnCompleted('tab-host', digest, '')
+  h.advance(MEETING_TURN_RETRY_MS)
+  assert.equal(h.last('tab-host').kind, 'reminder')
+  assert.equal(h.hub.views()[0]?.hostBlock, undefined)
+  h.hub.turnCompleted('tab-host', h.last('tab-host'), '')
+  h.hub.stop(id)
+  h.advance(90_000)
+  assert.equal(h.to('tab-host').length, 2)
+})
+
+test('an in-flight co-work host can reach Handoffs reconciliation and recover after discard', () => {
+  let active = true
+  let uncertain = false
+  const h = harness(coWorkSettings, [], undefined, {
+    inTurn: tabId => active && tabId === 'tab-host',
+    undelivered: tabId => uncertain && tabId === 'tab-host',
+  })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.advance(60_000)
+  assert.equal(h.to('tab-host').length, 1)
+  active = false
+  uncertain = true
+  h.advance(60_000)
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery')
+  h.hub.hostDeliveryDiscarded('tab-host', id, 'stale')
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery')
+  uncertain = false
+  h.hub.hostDeliveryDiscarded('tab-host', id, digest.id!)
+  assert.equal(h.hub.views()[0]?.hostBlock, 'discarded')
+  h.advance(120_000)
+  assert.equal(h.to('tab-host').length, 1, 'discard leaves the decision to send a new reminder to the person')
+  h.hub.resume(id)
+  assert.equal(h.last('tab-host').kind, 'reminder')
+  assert.notEqual(h.last('tab-host').id, digest.id)
+})
+
+test('co-work follows up only with the awaited attendee and accepts an original reply during grace', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.join(reviewerC, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Original B reply.')
+  const original = h.last('tab-c')
+  h.advance(60_000)
+  const followUp = h.last('tab-c')
+  assert.deepEqual(h.hub.views()[0]?.waitingFor, ['tab-c'])
+  assert.equal(h.to('tab-b').length, 1)
+  assert.equal(followUp.kind, 'post')
+  assert.equal(followUp.again, true)
+  assert.notEqual(followUp.id, original.id)
+  assert.match(followUp.text, /current status/)
+  assert.doesNotMatch(followUp.text, /Work on the fixtures/)
+  h.hub.turnCompleted('tab-c', original, 'Original C reply.')
+  assert.ok(h.cancelled.some(item => item.tabId === 'tab-c'), 'accepting the original drops any queued follow-up')
+  assert.equal(h.hub.superseded('tab-c', followUp), true)
+  assert.equal(h.last('tab-c').kind, 'discussion')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Discussion B reply.')
+  h.advance(60_000)
+  assert.equal(h.last('tab-c').kind, 'discussion')
+  assert.equal(h.last('tab-c').again, true)
+  h.advance(CO_WORK_GRACE_MS)
+  assert.match(h.last('tab-host').text, /Original B reply\.[\s\S]*Original C reply\.[\s\S]*Discussion B reply/)
+  assert.match(h.last('tab-host').text, /No discussion reply in time from/)
+  assert.match(h.files.get(at(id, 'transcript.md'))!, /no reply from.*No reply in time for the discussion/s)
+})
+
+test('co-work grace expires across restarts even when an assignment is undelivered', () => {
+  const transport = { undelivered: (tabId: string) => tabId === 'tab-c' }
+  const h = harness(coWorkSettings, [], undefined, transport)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.join(reviewerC, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Keep this reply.')
+  const original = h.last('tab-c')
+  h.advance(60_000)
+  h.advance(CO_WORK_GRACE_MS / 2)
+  assert.equal(h.to('tab-c').length, 1, 'the blocked original has no new receipt')
+  const restored = harness(coWorkSettings, [], undefined, transport)
+  restored.advance(60_000 + CO_WORK_GRACE_MS / 2)
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  assert.equal(restored.last('tab-c').id, original.id)
+  restored.advance(CO_WORK_GRACE_MS / 2)
+  assert.match(restored.last('tab-host').text, /No reply in time from: .*review gpt/)
+  assert.match(restored.last('tab-host').text, /Keep this reply/)
+  assert.equal(restored.hub.views()[0]?.participants.length, 2)
+})
+
+test('a co-work attendee still working when grace starts keeps its receipt until it goes idle', () => {
+  const h = harness(coWorkSettings, [], undefined, { inTurn: tabId => tabId === 'tab-b' })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  const original = h.last('tab-b')
+  h.advance(60_000)
+  assert.equal(h.to('tab-b').length, 1)
+  assert.equal(h.hub.outstandingDelivery('tab-b', id, original.id!)?.id, original.id)
+  h.hub.turnCompleted('tab-b', original, '')
+  assert.equal(h.last('tab-b').again, true)
+  assert.match(h.last('tab-b').text, /current status/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'The task is blocked on the fixture.')
+  assert.match(h.last('tab-host').text, /The task is blocked on the fixture/)
+})
+
+test('co-work vote follow-ups ask for a vote, and model failure cannot replay or replenish a follow-up', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnFailed('tab-b', h.last('tab-b'), 'provider temporarily unavailable')
+  h.advance(MEETING_TURN_RETRY_MS)
+  assert.match(h.last('tab-b').text, /current status/)
+  assert.doesNotMatch(h.last('tab-b').text, /Work on the fixtures/)
+  h.hub.turnFailed('tab-b', h.last('tab-b'), 'provider exhausted')
+  assert.equal(h.hub.failedTurns(id)[0]?.error, 'provider exhausted')
+  h.advance(60_000)
+  assert.equal(h.to('tab-b').length, 2, 'a deadline does not replenish the model retry')
+  h.advance(CO_WORK_GRACE_MS)
+  h.hub.post('tab-host', 'propose-close', 'Closing summary.', null)
+  h.advance(60_000)
+  assert.equal(h.last('tab-b').kind, 'vote')
+  assert.match(h.last('tab-b').text, /AGREE or OBJECT/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
+  assert.equal(h.hub.views()[0]?.outcome, 'agreed')
+})
 
 test('a native delivery resumes from the voted plan in its own meeting wake', () => {
   const h = harness()
@@ -1050,6 +1447,34 @@ test('a meeting that closes while its first round is held is not left gathering'
   assert.deepEqual(h.to('tab-b'), [])
 })
 
+test('a restart while the first round is held opens it for whoever had joined', () => {
+  const h = harness()
+  const { id } = h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.hold(id)
+  h.hub.join(reviewerB, id)
+  assert.deepEqual(h.to('tab-b'), [])
+  // The desktop restarts before the reviewers it was starting are all in: nothing will release the hold now.
+  const restored = harness()
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  assert.equal(restored.hub.isGathering(id), false)
+  assert.equal(restored.hub.views()[0]!.stage, 'reviewing')
+  assert.equal(restored.to('tab-b').at(-1)?.kind, 'post', 'the reviewer who joined is sent round 1')
+  assert.deepEqual([...restored.hub.views()[0]!.waitingFor], ['tab-b'])
+  restored.hub.turnCompleted('tab-b', restored.last('tab-b'), 'fine')
+  assert.equal(restored.to('tab-host').at(-1)?.kind, 'digest')
+})
+
+test('a meeting restored waiting with nobody in it stays waiting', () => {
+  const h = harness()
+  const { id } = h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.hold(id)
+  const restored = harness()
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  assert.equal(restored.hub.views()[0]!.stage, 'waiting')
+  restored.hub.join(reviewerB, id)
+  assert.equal(restored.to('tab-b').at(-1)?.kind, 'post')
+})
+
 test('a seat that replaces another mid-round gets nothing until the next round', () => {
   const h = harness()
   h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
@@ -1133,4 +1558,177 @@ test('a vote everyone it was put to agrees with closes although someone joined m
   h.hub.join(reviewerD, 'K7QF')
   h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
   assert.equal(h.hub.views()[0]!.outcome, 'agreed')
+})
+
+test('minor-finding deferral: the close vote after the last allowed round goes out, follow-ups are kept, and an objection still keeps it open', () => {
+  const settings: MeetingSettings = { maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 2 }
+  const h = harness(settings)
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  assert.doesNotMatch(h.last('tab-b').text, /Deferring minor findings/, 'review round 1 is below the threshold')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  assert.match(h.last('tab-b').text, /Deferring minor findings is on/, 'review round 2 reaches it')
+  assert.match(h.last('tab-b').text, /Follow-up: <what>/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Nit-level naming only.')
+  assert.match(h.last('tab-host').text, /you may propose to close, listing those follow-ups/)
+  // A review round at the cap still pauses; the close vote does not.
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2\n- Follow-up: rename x — cosmetic (deferred at round 2)', null), /^Sent round 3/)
+  assert.equal(h.hub.views()[0]!.vote, true)
+  assert.match(h.last('tab-b').text, /you may AGREE and add the points you defer as Follow-up lines/)
+  // An objection keeps the meeting open, follow-ups or not, and another proposal past the cap pauses.
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'OBJECT\n- Blocking: logout race is still open\nFollow-up: rename x — cosmetic (deferred at round 3)')
+  assert.equal(h.hub.views()[0]!.stage, 'host')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /reached its limit of 2 rounds/)
+  assert.equal(h.hub.views()[0]!.stage, 'paused')
+  // More rounds count from where the meeting is, past the vote that went over the cap.
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.maxRounds, 6)
+  assert.equal(h.hub.views()[0]!.round, 4)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE\nFollow-up: rename x — cosmetic (deferred at round 4)')
+  assert.equal(h.hub.views()[0]!.outcome, 'agreed')
+  assert.ok(h.last('tab-host').text.includes(`Follow-up lines the reviewers added to their votes are in ${at('K7QF', 'round-4', 'replies.md')}`))
+  assert.match(h.files.get(at('K7QF', 'round-4', 'replies.md'))!, /Follow-up: rename x/)
+})
+
+test('minor-finding deferral off: the meeting pauses at its cap for a close vote as before, with no deferral wording', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  assert.ok(h.delivered.every((delivery) => !/Deferring minor findings|Follow-up/.test(delivery.text)))
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /reached its limit of 2 rounds/)
+  // On, a review round at the cap still pauses.
+  const on = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  on.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  on.hub.join(reviewerB, 'K7QF')
+  on.hub.turnCompleted('tab-b', on.last('tab-b'), 'r1')
+  on.hub.post('tab-host', 'round', 'v2', null)
+  on.hub.turnCompleted('tab-b', on.last('tab-b'), 'r2')
+  assert.match(on.hub.post('tab-host', 'round', 'v3', null), /reached its limit of 2 rounds/)
+})
+
+test('minor-finding deferral counts review rounds: an early close vote neither brings it on nor counts toward it', () => {
+  const h = harness({ maxRounds: 3, roundTimeoutMinutes: 10, minorDeferralRounds: 3 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'propose-close', '- ship it', null)
+  assert.doesNotMatch(h.last('tab-b').text, /Deferring minor findings/, 'a vote after one review round')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'OBJECT\n- missing tests')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  assert.equal(h.hub.views()[0]!.round, 3)
+  assert.doesNotMatch(h.last('tab-b').text, /Deferring minor findings/, 'round 3 is only the second review round')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  // At the cap with two review rounds of three: no deferral, so the close vote pauses as before.
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /reached its limit of 3 rounds/)
+  // The count is saved, and a meeting saved before it existed starts again from 0.
+  const saved = JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!)
+  assert.equal(saved.reviewRounds, 2)
+  const tabs = (sessionId: string) => ({ tabId: sessionId === SESSIONS['tab-host'] ? 'h2' : 'b2', title: 't', folder: null })
+  const restored = harness({ maxRounds: 3, roundTimeoutMinutes: 10, minorDeferralRounds: 2 })
+  restored.hub.restore(saved, '', tabs)
+  assert.equal(JSON.parse(restored.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 2)
+  const { reviewRounds: _reviewRounds, ...legacy } = saved
+  const fromLegacy = harness({ maxRounds: 3, roundTimeoutMinutes: 10, minorDeferralRounds: 2 })
+  fromLegacy.hub.restore(legacy, '', tabs)
+  assert.equal(JSON.parse(fromLegacy.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 0)
+})
+
+test('minor-finding deferral: a failed vote held at the cap does not open another round without the person', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship it', null), /^Sent round 2/, 'a vote inside the limit goes out as always')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'OBJECT\n- the race is still open')
+  assert.equal(h.hub.views()[0]!.round, 2)
+  // Round 2 was the vote, not a review: the extra close vote is only for after a review round at the cap.
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship it', null), /reached its limit of 2 rounds/)
+  assert.equal(h.hub.views()[0]!.stage, 'paused')
+})
+
+test('minor-finding deferral: a review that replaces a held close vote counts as a review round', () => {
+  const h = harness({ maxRounds: 1, roundTimeoutMinutes: 10, minorDeferralRounds: 2 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship it', null), /reached its limit of 1 round/, 'one review round of two: no deferral yet')
+  h.hub.leave('tab-b')
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.stage, 'waiting', 'the vote waits for the next reviewer')
+  h.hub.post('tab-host', 'round', 'plan v2', null)
+  h.hub.join(reviewerC, 'K7QF')
+  assert.match(h.last('tab-c').text, /Deferring minor findings is on for this meeting/, 'the replacing review is the second review round')
+  assert.equal(JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 2)
+})
+
+test('minor-finding deferral: follow-ups in an agreeing vote are pointed out even if the setting was turned off during it', () => {
+  const settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10, minorDeferralRounds: 1 }
+  const h = harness(settings)
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'propose-close', '- ship it', null)
+  assert.match(h.last('tab-b').text, /you may AGREE and add the points you defer as Follow-up lines/)
+  settings.minorDeferralRounds = null
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE\n- Follow-up: rename x — cosmetic (deferred at round 2)')
+  assert.equal(h.hub.views()[0]!.outcome, 'agreed')
+  assert.match(h.last('tab-host').text, /Follow-up lines the reviewers added to their votes are in/)
+  // Without follow-ups and with the setting off, the closing message is as before.
+  const plain = harness({ maxRounds: 6, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  plain.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  plain.hub.join(reviewerB, 'K7QF')
+  plain.hub.turnCompleted('tab-b', plain.last('tab-b'), 'r1')
+  plain.hub.post('tab-host', 'propose-close', '- ship it', null)
+  plain.hub.turnCompleted('tab-b', plain.last('tab-b'), 'AGREE')
+  assert.doesNotMatch(plain.last('tab-host').text, /Follow-up/)
+})
+
+test('minor-finding deferral: a review posted in place of a close vote everyone left past the cap waits for the person', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /^Sent round 3/)
+  // Leaving a live vote fails it (the host is asked again, and a post past the cap pauses). A vote restored after a restart
+  // without its voters is different: it waits for whoever joins next, past the cap.
+  const saved = JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!)
+  const after = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  after.hub.restore(saved, '', (sessionId) => sessionId === SESSIONS['tab-host'] ? { tabId: 'h2', title: 't', folder: null } : null)
+  assert.equal(after.hub.views()[0]!.stage, 'waiting')
+  assert.equal(after.hub.views()[0]!.round, 3)
+  assert.match(after.hub.post('h2', 'round', 'v3', null), /reached its limit of 2 rounds/, 'a review in place of the vote is past the limit too')
+  assert.equal(after.hub.views()[0]!.stage, 'paused')
+  after.hub.join(reviewerC, 'K7QF')
+  assert.ok(after.to('tab-c').every((delivery) => !/v3/.test(delivery.text)), 'no review past the limit goes out without the person')
+  assert.deepEqual(after.to('tab-c'), [], 'nor is the joiner asked to vote on the proposal being replaced')
+  after.hub.resume('K7QF')
+  assert.match(after.last('tab-c').text, /v3/)
+  assert.equal(JSON.parse(after.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 3, 'the review after the vote counts')
+})
+
+test('a post the person already allowed past the highest round limit is revised in place while it waits', () => {
+  const h = harness({ maxRounds: MAX_MEETING_MAX_ROUNDS, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  for (let round = 2; round <= MAX_MEETING_MAX_ROUNDS; round++) {
+    h.hub.post('tab-host', 'round', `v${round}`, null)
+    h.hub.turnCompleted('tab-b', h.last('tab-b'), `r${round}`)
+  }
+  assert.match(h.hub.post('tab-host', 'round', 'v31', null), /reached its limit of 30 rounds/)
+  h.hub.leave('tab-b')
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.stage, 'waiting')
+  assert.equal(h.hub.views()[0]!.round, 31)
+  // The person allowed round 31: revising it before anyone joins does not ask them again.
+  assert.match(h.hub.post('tab-host', 'round', 'v31 revised', null), /revised post will be the first thing they see/)
+  h.hub.join(reviewerC, 'K7QF')
+  assert.match(h.last('tab-c').text, /v31 revised/)
+  assert.equal(h.hub.views()[0]!.round, 31)
 })

@@ -1,5 +1,6 @@
 // Real Electron, CLI, PTYs and disk persistence across three app processes.
 // Run after npm run build: node scripts/session-restore-check.mjs
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'

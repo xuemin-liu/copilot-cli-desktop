@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import type { FileViewResult } from '../../main/file-view.js'
 import type { ToolTab } from '../../main/tool-tabs.js'
 import { errorMessage } from '../errors.js'
 import { findRanges, formatFileSize, loadViewer, type PdfHandle, type TextViewer } from '../file-viewers.js'
 import { convertOffice, guessDelimiter, parseDelimited, sheetHtml, type OfficeProblem, type SheetData } from '../file-documents.js'
+import { selectedSource, sourceLines, type FileQuote } from '../../main/source-selection.js'
+import { sourceSelection } from '../source-quote.js'
 import { sourceWindow } from '../file-source-lines.js'
 import { FileEmail } from './FileEmail.js'
 
@@ -51,10 +53,10 @@ const GONE = {
   directory: 'This is a folder, not a file.',
 } as const
 
-interface Props { profileId: string; tab: ToolTab; active: boolean; onClose(): void }
+interface Props { quoteTarget?: FileQuote['target'] | null; profileId: string; tab: ToolTab; active: boolean; onClose(): void; onBackToFolder?(): void }
 
 /** Shows one file in the right panel: rendered Markdown, colored code, a picture, or a card for anything else. */
-export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Element {
+export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBackToFolder }: Props): JSX.Element {
   const [view, setView] = useState<Exclude<FileViewResult, { status: 'busy' | 'unchanged' }> | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -85,24 +87,27 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const pdfBox = useRef<HTMLDivElement>(null)
   const pdfView = useRef<PdfHandle | null>(null)
   const jumped = useRef(0)
+  const fileLocation = JSON.stringify([tab.file?.root, tab.file?.path])
+  const lastReadLocation = useRef<string | null>(null)
 
   const load = useCallback(async (force: boolean): Promise<void> => {
     clearTimeout(retryRead.current)
     const current = ++request.current
     try {
-      const result = await window.copilotDesktop.fileRead(profileId, tab.id, force ? null : shown.current)
+      const result = await window.copilotDesktop.fileRead(profileId, tab.id, force || lastReadLocation.current !== fileLocation ? null : shown.current)
       // A read that finishes after a newer one started would put old content back.
       if (current !== request.current || result.status === 'unchanged') return
       if (result.status === 'busy') {
         retryRead.current = setTimeout(() => { if (current === request.current) void load(force) }, 250)
         return
       }
+      lastReadLocation.current = fileLocation
       shown.current = result.status === 'ok' ? result.revision : null
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
       setFailure(null)
     } catch (error) { if (current === request.current) setFailure(errorMessage(error)) }
-  }, [profileId, tab.id])
+  }, [profileId, tab.id, fileLocation])
 
   // Read when shown, and again every time the tab is shown: nothing watches the file while it is hidden.
   useEffect(() => {
@@ -189,16 +194,60 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   useEffect(() => { if (jump > 0 && line) setSource(true) }, [jump, line])
   const codeHtml = useMemo(() => {
     if (!text || !showCode) return ''
-    const lines = viewer ? viewer.highlight(text.text, text.language) : text.text.replace(/\r\n?/g, '\n').split('\n').map(escapeHtml)
+    const lines = viewer ? viewer.highlight(text.text, text.language) : sourceLines(text.text).map(escapeHtml)
     // A very long file is drawn in part: see `sourceWindow`. Line numbers stay the file's own.
     const shown = sourceWindow(lines.length, target)
     const note = shown.note ? `<div class="file-line-note" role="status">${escapeHtml(shown.note)}</div>` : ''
     // The line a click pointed at is marked in the HTML itself, so it is still marked after the file is read again.
-    return note + lines.slice(shown.start, shown.end).map((line, offset) => {
+    return note + '<div class="file-source-rows">' + lines.slice(shown.start, shown.end).map((line, offset) => {
       const number = shown.start + offset + 1
-      return `<div class="file-line${number === target ? ' file-line-target' : ''}"><span class="file-ln">${number}</span><span class="file-lc">${line || ' '}</span></div>`
-    }).join('') + note
+      // A highlighted blank line may contain empty spans. Keep its break in native selections.
+      const content = line.replace(/<[^>]*>/g, '') ? line : '<br>'
+      return `<div class="file-line${number === target ? ' file-line-target' : ''}"><span class="file-ln" aria-hidden="true" data-line="${number}"></span><span class="file-lc">${content}</span></div>`
+    }).join('') + '</div>' + note
   }, [text, showCode, viewer, target])
+  const sourceMarkup = useMemo(() => ({ __html: codeHtml }), [codeHtml])
+  const quotable = active && quoteTarget !== undefined && showCode && (text?.kind === 'text' || text?.kind === 'markdown')
+    && lastReadLocation.current === fileLocation && !failure
+  const [selected, setSelected] = useState(false)
+  const [quoting, setQuoting] = useState(false)
+  const targetKey = JSON.stringify(quoteTarget)
+  const hasSelection = useRef(false)
+  useLayoutEffect(() => {
+    if (hasSelection.current) {
+      hasSelection.current = false
+      setSelected(false)
+      setNotice('The file or session changed. Select the text again.')
+      if (sourceSelection(body.current)) window.getSelection()?.removeAllRanges()
+    }
+    if (!quotable) return
+    const changed = (): void => {
+      const valid = !!sourceSelection(body.current)
+      if (valid && !hasSelection.current) setNotice(null)
+      hasSelection.current = valid
+      setSelected(valid)
+    }
+    document.addEventListener('selectionchange', changed)
+    return () => document.removeEventListener('selectionchange', changed)
+  }, [quotable, targetKey, text, sourceMarkup, fileLocation])
+
+  const quote = async (): Promise<void> => {
+    if (!quotable || quoting || !text || !tab.file) return
+    const selection = sourceSelection(body.current)
+    if (!selection || !hasSelection.current) return setNotice('Select the text again.')
+    if (!quoteTarget) return setNotice('Select a local session in this window, then select the text again.')
+    const excerpt = selectedSource(sourceLines(text.text), selection)
+    if (!excerpt || excerpt.length > 11_000) return setNotice('Select between 1 and 11,000 characters.')
+    setQuoting(true)
+    try {
+      const message = await window.copilotDesktop.fileQuote(profileId, tab.id, {
+        target: quoteTarget, path: tab.file.path, root: tab.file.root, revision: text.revision, selection, excerpt,
+      })
+      setNotice(message || null)
+    } catch (error) { setNotice(errorMessage(error)) }
+    finally { setQuoting(false) }
+  }
+
   // The rendered view as HTML; null while it is not ready. A notebook that cannot be rendered is shown as its source.
   const [renderProblem, setRenderProblem] = useState<string | null>(null)
   const sheets = office && 'sheets' in office ? office.sheets : null
@@ -262,7 +311,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     }
     for (let reader = 0; reader < MARKDOWN_PICTURE_READS; reader++) next()
     return () => { current = false }
-  }, [markdownHtml, profileId, tab.id])
+  }, [markdownHtml, profileId, tab.id, fileLocation])
 
   // Scroll once for each click. A refresh after an edit keeps the mark but leaves the view where it is.
   useEffect(() => {
@@ -293,7 +342,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     if (found.length) registry.set('file-find', new Highlight(...found))
     setMatch({ index: 0, count: found.length })
     return () => { registry.delete('file-find'); registry.delete('file-find-current') }
-  }, [active, finding, query, content, richView, pdfRevision])
+  }, [active, finding, query, content, richView, pdfRevision, fileLocation])
   useEffect(() => {
     if (!pdfRevision || pdfProblem) return
     const timer = setTimeout(() => pdfView.current?.find(finding ? query : ''), 150)
@@ -356,7 +405,10 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
         <span>{path}{file ? ` · ${formatFileSize(file.size)}` : ''}{pdf && pdfPage ? ` · page ${pdfPage.current} of ${pdfPage.total}` : ''}</span>
       </div>
       <div className="file-panel-actions">
+        {onBackToFolder && <button type="button" onClick={onBackToFolder}>Back to folder</button>}
         {text && text.kind !== 'text' && !renderProblem && !emailProblem && <button type="button" aria-pressed={source} title={source ? 'Show the rendered view' : 'Show the text of the file'} onClick={() => setSource(value => !value)}>{source ? text.kind === 'csv' ? 'Table' : 'Rendered' : 'Source'}</button>}
+        {quotable && <button type="button" disabled={!selected || quoting} title="Add selected source to the current draft without sending"
+          onMouseDown={event => event.preventDefault()} onClick={() => void quote()}>Quote in prompt</button>}
         {showCode && <button type="button" aria-pressed={wrap} title="Wrap long lines" onClick={() => setWrap(value => !value)}>Wrap</button>}
         {file?.kind === 'image' && <button type="button" aria-pressed={actualSize} title={actualSize ? 'Fit the picture to the panel' : 'Show the picture at its own size'} onClick={() => setActualSize(value => !value)}>{actualSize ? 'Fit' : 'Actual size'}</button>}
         {pdf && !pdfProblem && <>
@@ -404,7 +456,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     </div>}
     {binary && office && !('problem' in office) && (markdownHtml === null
       ? <div className="file-panel-status" role="status">Opening…</div>
-      : <div className={`file-markdown ${sheets ? 'file-table-view' : 'file-document'}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
+      : <div key={fileLocation} className={`file-markdown ${sheets ? 'file-table-view' : 'file-document'}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
     {pdf && pdfProblem && <div className="file-card">
       <strong>{pdf.name}</strong>
       <p>{PDF_PROBLEM[pdfProblem]}</p>
@@ -419,9 +471,18 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     </div>}
     {text && rendered && (markdownHtml === null
       ? <div className="file-panel-status" role="status">Opening…</div>
-      : <div className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
+      : <div key={fileLocation} className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
     {emailPreview && <FileEmail email={emailPreview} viewer={viewer} openAttachment={openAttachment} />}
     {showCode && <div className={`file-code${wrap ? ' file-code-wrap' : ''}`} tabIndex={0} ref={body} role="region" aria-label={`Contents of ${tab.title}`}
-      dangerouslySetInnerHTML={{ __html: codeHtml }} />}
+      onKeyDown={event => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'a') {
+          const rows = event.currentTarget.querySelector('.file-source-rows')
+          if (!rows) return
+          event.preventDefault()
+          event.stopPropagation()
+          window.getSelection()?.selectAllChildren(rows)
+        }
+      }}
+      dangerouslySetInnerHTML={sourceMarkup} />}
   </div>
 }

@@ -1,4 +1,5 @@
 // Exercises the production worker in the installed Electron runtime without starting a model or showing a window.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'

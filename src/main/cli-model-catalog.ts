@@ -20,8 +20,27 @@ export interface CliModelOption {
 }
 
 const TIMEOUT = 15_000
+const GRACEFUL_EXIT_MS = 5_000
 const MAX_OUTPUT = 8 * 1024 * 1024
 const execFileAsync = promisify(execFile)
+
+function waitForExit(exited: Promise<void>, graceMs: number, signal?: AbortSignal): Promise<void> {
+  if (graceMs <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, graceMs)
+    timer.unref()
+    signal?.addEventListener('abort', finish, { once: true })
+    void exited.then(finish)
+  })
+}
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {}
@@ -78,31 +97,46 @@ export async function readCopilotModelCatalog(resolution: CopilotResolution, env
   })
 }
 
-async function readJsonLines<T>(
-  resolution: AgentCliResolution,
+/** Exchanges JSON lines with a CLI until the caller's deadline, defaulting to 15 seconds for catalog queries. */
+export async function readJsonLines<T>(
+  resolution: { command: string; prefixArgs: readonly string[] },
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
   exchange: (send: (message: object) => void, receive: () => Promise<Record<string, unknown>>) => Promise<T>,
+  signal?: AbortSignal,
+  gracefulExitMs = GRACEFUL_EXIT_MS,
 ): Promise<T> {
+  signal?.throwIfAborted()
   const child = spawn(resolution.command, [...resolution.prefixArgs, ...args], {
     cwd, env, windowsHide: true, detached: detachedGroup(),
     stdio: ['pipe', 'pipe', 'ignore'],
   })
   const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  let interrupted = false
+  const abort = (): void => { interrupted = true; lines.close() }
+  signal?.addEventListener('abort', abort, { once: true })
   const iterator = lines[Symbol.asyncIterator]()
-  const timer = setTimeout(() => lines.close(), TIMEOUT)
+  const timer = signal ? undefined : setTimeout(abort, TIMEOUT)
   let bytes = 0
-  child.stdout.on('data', (chunk: Buffer) => {
+  const countOutput = (chunk: Buffer): void => {
     bytes += chunk.length
-    if (bytes > MAX_OUTPUT) lines.close()
+    if (bytes > MAX_OUTPUT) abort()
+  }
+  child.stdout.on('data', countOutput)
+  child.on('error', abort)
+  child.stdin.on('error', abort)
+  child.stdout.on('error', abort)
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => {
+      watchdog?.release()
+      resolve()
+    })
   })
-  child.on('error', () => lines.close())
-  child.stdin.on('error', () => lines.close())
-  child.once('exit', () => watchdog?.release())
+  let completed = false
   try {
-    return await exchange(
+    const result = await exchange(
       (message) => { child.stdin.write(JSON.stringify(message) + '\n') },
       async () => {
         const next = await iterator.next()
@@ -110,10 +144,22 @@ async function readJsonLines<T>(
         return record(JSON.parse(next.value) as unknown)
       },
     )
+    completed = true
+    return result
   } finally {
+    signal?.removeEventListener('abort', abort)
     clearTimeout(timer)
     lines.close()
+    child.stdout.off('data', countOutput)
+    if (completed && !interrupted && child.pid && child.exitCode === null && child.signalCode === null && !signal?.aborted) {
+      // Close stdin cleanly and give the CLI a brief grace window to finish background work
+      // (such as Claude Code persisting a rotated OAuth refresh token) before forcing a kill.
+      child.stdout.resume()
+      if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end()
+      await waitForExit(exited, gracefulExitMs, signal)
+    }
     child.stdin.destroy()
+    child.stdout.destroy()
     if (child.pid && child.exitCode === null && child.signalCode === null) await killProcessTree(child.pid)
     watchdog?.release()
   }
@@ -126,7 +172,9 @@ export async function readOtherCliModelCatalog(resolution: AgentCliResolution, e
   const cliEnv = withCopilotPathAdditions(env, resolution.pathAdditions)
   return inCatalogDirectory(async (cwd) => {
     if (cli === 'claude') {
-      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--setting-sources', 'user']
+      // A throwaway probe should not run user hooks such as SessionEnd on graceful shutdown.
+      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+        '--strict-mcp-config', '--setting-sources', 'user', '--settings', JSON.stringify({ disableAllHooks: true })]
       return readJsonLines(resolution, args, cwd, cliEnv, async (send, receive) => {
         // The Claude Agent SDK's initialize response includes supportedModels() before any user message.
         send({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } })

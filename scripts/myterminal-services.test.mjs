@@ -6,6 +6,27 @@ import net from 'node:net'
 import { once } from 'node:events'
 import { fixture, delay, listen, until } from './myterminal-ssh-fixture.mjs'
 
+test('tunnel invalidation follows the SSH channel and lists only owned tunnels', async () => {
+  const events = []
+  const f = await fixture({ tunnelChanged: channel => events.push(channel) })
+  try {
+    const pty = await f.service.spawn('terminal', 'saved', new AbortController().signal)
+    const probe = net.createServer()
+    const port = await listen(probe)
+    await new Promise(resolve => probe.close(resolve))
+    const result = await f.invoke('tunnel:start', 'terminal', 'local-fixture', { type: 'dynamic', localPort: port })
+    assert.equal(result.tunnelId, 'local-fixture')
+    assert.deepEqual(events, ['terminal'])
+    const belongsTo = channel => f.service.invoke('tunnel:list', [], id => id === channel)
+    assert.deepEqual(await belongsTo('second'), [])
+    assert.deepEqual((await belongsTo('terminal')).map(tunnel => tunnel.id), ['local-fixture'])
+    pty.kill()
+    await until(() => events.length === 2)
+    assert.deepEqual(events, ['terminal', 'terminal'])
+    assert.deepEqual(await belongsTo('terminal'), [])
+  } finally { await f.close() }
+})
+
 test('reused services encrypt/redact connections, merge backups, scope snippets and reject arbitrary operations', async () => {
   const f = await fixture()
   try {
@@ -167,4 +188,34 @@ test('background logging uses the original MyTerminal ANSI cleanup for OSC, CSI 
     await f.service.dispose()
     assert.equal(await readFile(started.filePath, 'utf8'), 'plainred\n')
   } finally { await f.close() }
+})
+
+test('dialogs open over the window that asked, and host-key prompts over the window showing that terminal', async () => {
+  const { createRequire } = await import('node:module')
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const require = createRequire(import.meta.url)
+  const Services = require('../vendor/myterminal/services.cjs')
+  const window = name => ({ name, isDestroyed: () => false })
+  const main = window('main'), detached = window('detached')
+  const parents = []
+  const record = kind => async (...args) => { parents.push([kind, args.length === 2 ? args[0]?.name ?? null : 'none']); return kind === 'message' ? { response: 0 } : { canceled: true } }
+  const data = {}
+  class Store { constructor() { this.path = 'store.json' } get(key, fallback) { return data[key] ?? fallback } set(key, value) { data[key] = value } delete(key) { delete data[key] } }
+  const electron = { dialog: { showOpenDialog: record('open'), showSaveDialog: record('save'), showMessageBox: record('message') },
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value), decryptString: value => value.toString() } }
+  const owners = []
+  const service = new Services(await mkdtemp(join(tmpdir(), 'myterminal-parent-')), id => { owners.push(id); return id === 'term' ? detached : main }, { Store, electron })
+  try {
+    await service.invoke('dialog:openFile', [{}], () => true, detached)
+    await service.invoke('backup:export', [{ includeCredentials: false }], () => true, detached)
+    await service.invoke('dialog:saveFile', [{}], () => true)
+    assert.deepEqual(parents, [['open', 'detached'], ['save', 'detached'], ['save', 'main']])
+    // Host keys: the prompt for terminal "term" goes over the window that shows it, whatever window asked last.
+    parents.length = 0
+    const accepted = await new Promise(resolve => service.verifier('example.test', 22, new AbortController().signal, 'term')(Buffer.from('key'), resolve))
+    assert.equal(accepted, false)
+    assert.deepEqual(parents, [['message', 'detached']])
+    assert.ok(owners.includes('term'))
+  } finally { await service.dispose() }
 })

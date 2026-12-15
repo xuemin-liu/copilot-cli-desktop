@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { sideChatProfile } from './side-chat.js'
+import {
+  assertCodexMcpOff, assertSideChatFlags, codexBuiltInMcpOffArgs, codexMcpOffArgs, isSideChatOtherCli, otherCliSideChatWarning, parseCodexMcpList, sideChatProfile,
+} from './side-chat.js'
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
 import { createWorkspaceProfile } from './desktop-config.js'
 import { buildPermissionArgs } from './permission-presets.js'
@@ -23,6 +25,46 @@ test('side chats never inherit full access, autopilot, custom agent or remote la
   assert.equal(original.permissionPreset, 'full-access')
   assert.equal(original.launch.mode, 'autopilot')
   assert.throws(() => sideChatProfile(original, EMPTY_COPILOT_CAPABILITIES), /requires Copilot CLI tool allowlists/)
+})
+
+test('only Claude Code and Codex can fork a side chat of another CLI, each with its own warning', () => {
+  assert.equal(isSideChatOtherCli('claude'), true)
+  assert.equal(isSideChatOtherCli('codex'), true)
+  assert.equal(isSideChatOtherCli('antigravity'), false)
+  assert.equal(isSideChatOtherCli('copilot'), false)
+  assert.match(otherCliSideChatWarning('claude'), /Read, Grep and Glob only; no MCP servers/)
+  assert.match(otherCliSideChatWarning('codex'), /Read-only sandbox; approval requests refused; MCP servers, plugins, apps and hooks off/)
+})
+
+test('a side chat refuses an installation whose help does not list every restriction it needs', () => {
+  const claudeHelp = '  --tools <tools...>\n  --strict-mcp-config\n  -r, --resume [value]\n  --fork-session\n  --session-id <uuid>'
+  assert.doesNotThrow(() => assertSideChatFlags('claude', claudeHelp))
+  assert.throws(() => assertSideChatFlags('claude', claudeHelp.replace('--fork-session', '')), /Update Claude Code to use side chats: .*--fork-session/)
+  // `--tools-extra` is not `--tools`.
+  assert.throws(() => assertSideChatFlags('claude', claudeHelp.replace('--tools <', '--tools-extra <')), /--tools/)
+  assert.throws(() => assertSideChatFlags('claude', null), /Update Claude Code/)
+  const codexHelp = 'Commands:\n  mcp  Manage\n  resume  Resume\n  app-server  Run\nOptions:\n  -s, --sandbox\n  -a, --ask-for-approval\n  --disable <FEATURE>\n  --no-daemon'
+  assert.doesNotThrow(() => assertSideChatFlags('codex', codexHelp))
+  assert.throws(() => assertSideChatFlags('codex', codexHelp.replace('--no-daemon', '')), /Update Codex CLI to use side chats: .*--no-daemon/)
+})
+
+test('Codex MCP servers are turned off one by one, and any that stays on refuses the side chat', () => {
+  assert.deepEqual(codexMcpOffArgs(['copilot-meeting', 'node_repl']), ['-c', 'mcp_servers.copilot-meeting.enabled=false', '-c', 'mcp_servers.node_repl.enabled=false'])
+  assert.deepEqual(codexMcpOffArgs([]), [])
+  // A name that would change the dotted path (or the argument) is refused rather than quoted.
+  for (const name of ['a.b', 'a b', 'x=y', '', '"q"']) assert.throws(() => codexMcpOffArgs([name]), /cannot be turned off/)
+  assert.deepEqual(parseCodexMcpList('[{"name":"a","enabled":false,"transport":{}},{"name":"b","enabled":true}]'), [{ name: 'a', enabled: false }, { name: 'b', enabled: true }])
+  assert.throws(() => parseCodexMcpList('{}'), /did not list/)
+  assert.throws(() => parseCodexMcpList('[{"name":"a"}]'), /did not describe/)
+  assert.throws(() => parseCodexMcpList('not json'))
+  const tui = { name: 'codex_tui', enabled: false }
+  assert.doesNotThrow(() => assertCodexMcpOff([tui, { name: 'a', enabled: false }]))
+  assert.doesNotThrow(() => assertCodexMcpOff([tui]))
+  assert.throws(() => assertCodexMcpOff([tui, { name: 'a', enabled: false }, { name: 'copilot-meeting', enabled: true }]), /copilot-meeting stayed on/)
+  // The terminal's own thread and worktree tools: off only when Codex lists the replacement entry, turned off.
+  assert.deepEqual(codexBuiltInMcpOffArgs(), ['-c', 'mcp_servers.codex_tui.command=copilot-desktop-disabled', '-c', 'mcp_servers.codex_tui.enabled=false'])
+  assert.throws(() => assertCodexMcpOff([]), /codex_tui stayed on/)
+  assert.throws(() => assertCodexMcpOff([{ name: 'codex_tui', enabled: true }]), /codex_tui stayed on/)
 })
 
 function pairedTabs() {

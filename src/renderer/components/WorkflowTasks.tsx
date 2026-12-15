@@ -1,19 +1,30 @@
 import { useState } from 'react'
 import type { JSX } from 'react'
 import type { WorkflowTask, TaskAction, TaskArtifact } from '../../main/workflow-types.js'
-import type { DesktopSessionTab } from '../../main/types.js'
+import type { DesktopSessionTab, WorkspaceProfile } from '../../main/types.js'
+import type { TieredReviewSettings } from '../../main/tiered-review-settings.js'
+import type { TieredReviewView } from '../../main/tiered-review.js'
 import { isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION, workflowCliVersionNotice } from '../../main/workflow-capabilities.js'
 import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followups.js'
 import { ReviewPrForm, TaskFollowups } from './WorkflowFollowups.js'
+import { TieredReviewResults } from './TieredReviewResults.js'
 
-export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[],tabs=[],installedCliVersion=null,onRestart }: { tasks: readonly WorkflowTask[]; error?: string | null;followups?:readonly FollowupGrant[];prPosts?:readonly import('../../main/types.js').PrPostView[];defaults?:readonly FollowupDefault[];tabs?:readonly DesktopSessionTab[];installedCliVersion?:string|null;onRestart?:(tabId:string)=>void }): JSX.Element | null {
+export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[],tabs=[],installedCliVersion=null,onRestart,
+  profiles=[],activeProfileId, tieredReviewDefault, tieredReviews=[] }: {
+  tasks: readonly WorkflowTask[]; error?: string | null; followups?: readonly FollowupGrant[]
+  prPosts?: readonly import('../../main/types.js').PrPostView[]; defaults?: readonly FollowupDefault[]
+  tabs?: readonly DesktopSessionTab[]; installedCliVersion?: string | null; onRestart?: (tabId: string) => void
+  profiles?: readonly WorkspaceProfile[]; activeProfileId?: string | null | undefined
+  tieredReviewDefault?: TieredReviewSettings | undefined; tieredReviews?: readonly TieredReviewView[]
+}): JSX.Element | null {
   const [failure, setFailure] = useState<string | null>(null)
   const [historyLimit, setHistoryLimit] = useState(50)
   const [sessionChoice,setSessionChoice]=useState(''),[title,setTitle]=useState(''),[pending,setPending]=useState(false)
   // Task records follow Copilot sessions: another CLI's conversation is not in Copilot's store, so it is never offered.
   const known=tabs.filter(tab=>tab.lastSessionId&&!tab.cli)
   const selected=known.find(tab=>tab.id===sessionChoice)??known[0]
-  if (!tasks.length && !error && !known.length) return null
+  const hasTieredWorkspace = profiles.some(profile => !profile.general && (profile.tieredReview?.tier ?? tieredReviewDefault?.tier ?? 'existing') !== 'existing')
+  if (!tasks.length && !error && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
   const finish = (id: string, action: TaskAction): void => {
     setFailure(null)
     void window.copilotDesktop.taskAction(id, action).catch(() => setFailure('The task could not be updated. Try again.'))
@@ -86,7 +97,8 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
       <p>Track an existing conversation, or end its current task and start another at a verified idle, empty prompt. This records an Unknown outcome; it sends no input and grants no tools.</p>
       <button disabled={pending||!title.trim()} type="submit">{tasks.some(task=>task.sessionId===selected?.lastSessionId&&!['completed','cancelled'].includes(task.outcome))?'End current task and track another':'Track this conversation'}</button>
     </form>}
-    <ReviewPrForm />
+    <ReviewPrForm profiles={profiles} activeProfileId={activeProfileId} defaults={tieredReviewDefault} />
+    <TieredReviewResults runs={tieredReviews} />
     {active.length > 0 && <><h3>Active · {active.length}</h3>{renderTasks(active)}</>}
     {history.length > 0 && <><h3>History · {history.length}</h3>{renderTasks(history.slice(0, historyLimit))}
       {history.length > historyLimit && <button type="button" onClick={() => setHistoryLimit(limit => limit + 50)}>Show more history</button>}

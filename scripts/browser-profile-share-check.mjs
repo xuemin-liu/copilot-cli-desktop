@@ -1,5 +1,6 @@
 // Real Electron/Chromium check: site permissions and zoom are shared by every session's browser and kept across
 // restarts, and the shared browser profile gives sessions one set of cookies while each keeps its own pages and capture.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

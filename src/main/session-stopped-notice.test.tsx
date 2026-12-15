@@ -29,6 +29,16 @@ test('a session without a process says why its terminal is empty and how to star
   for (const markup of [dormant, crashed, completed]) assert.doesNotMatch(markup, /saved|conversation|continue/i)
 })
 
+test('a dormant tab distinguishes a fresh start from an unverified restricted side chat', () => {
+  const fresh = { status: 'dormant' as const, remote: false, lastSessionId: null }
+  assert.equal(stoppedNoticeContent(fresh)?.action, 'Start session')
+  assert.match(stoppedNoticeContent(fresh)!.text!, /new conversation/)
+  const side = stoppedNoticeContent({ ...fresh, sideChat: true, withholdAutoStart: true })!
+  assert.match(side.text!, /fork a new side chat/)
+  assert.doesNotMatch(side.text!, /start a new conversation/i)
+  assert.equal(stoppedNoticeContent({ ...fresh, lastSessionId: 'saved' })?.action, 'Resume session')
+})
+
 test('a session that runs or needs approval has no notice, local or remote', () => {
   for (const status of ['running', 'approval-needed', 'stopping'] as const) {
     for (const remote of [false, true]) {
@@ -66,4 +76,45 @@ test('the notice is a card over an empty terminal and a bar under one that still
   assert.match(bar, /session-stopped-bar/)
   assert.doesNotMatch(bar, /session-stopped-overlay/)
   assert.match(bar, />Restart session</)
+})
+
+test('a session whose folder is missing offers Check again and a replacement, and says what a replacement changes', () => {
+  const tab = (folderMissing: NonNullable<Parameters<typeof stoppedNoticeContent>[0]['folderMissing']>, status: SessionLifecycleStatus = 'dormant') =>
+    ({ status, remote: false, folderMissing })
+  const workspace = stoppedNoticeContent(tab({ kind: 'workspace', path: '/gone/project', reason: 'missing', sessions: 3 }))!
+  assert.equal(workspace.heading, 'This session\'s workspace folder is missing')
+  assert.match(workspace.text!, /\/gone\/project no longer exists/)
+  assert.match(workspace.text!, /all 3 of its saved sessions/)
+  assert.match(workspace.text!, /Worktrees are not changed/)
+  assert.equal(workspace.action, 'Check again')
+  assert.equal(workspace.chooseFolder, 'Choose replacement folder…')
+  assert.equal(workspace.showLog, false)
+
+  const worktree = stoppedNoticeContent(tab({ kind: 'worktree', path: '/work/wt', reason: 'missing', sessions: 1 }, 'crashed'))!
+  assert.equal(worktree.heading, 'This session\'s worktree folder is missing')
+  assert.match(worktree.text!, /git worktree repair/)
+  assert.match(worktree.text!, /changes only this session/)
+
+  const unusable = stoppedNoticeContent(tab({ kind: 'worktree', path: '/work/wt', reason: 'unusable', issue: 'The .git file does not name a git directory', sessions: 1 }))!
+  assert.match(unusable.heading, /cannot be used as a worktree of this project/)
+  assert.match(unusable.text!, /\(The \.git file does not name a git directory\)/)
+  assert.match(unusable.text!, /git worktree repair.*Check again/)
+
+  // A folder not known to be a worktree gets no git advice.
+  const folder = stoppedNoticeContent(tab({ kind: 'folder', path: '/work/project/sub', reason: 'missing', sessions: 1 }))!
+  assert.equal(folder.heading, 'The folder this session last ran in is missing')
+  assert.doesNotMatch(folder.text!, /git/)
+
+  // Only a stopped tab shows it; a running one keeps running.
+  assert.equal(stoppedNoticeContent(tab({ kind: 'workspace', path: '/gone', reason: 'missing', sessions: 1 }, 'running')), null)
+})
+
+test('the replacement button shows only where the window can pick a folder', () => {
+  const tab = { status: 'dormant' as const, remote: false, folderMissing: { kind: 'workspace' as const, path: '/gone', reason: 'missing' as const, sessions: 1 } }
+  const withPicker = renderToStaticMarkup(<SessionStoppedNotice tab={tab} hasText={false} focused onRestart={() => undefined} onShowLog={() => undefined} onChooseFolder={() => undefined} />)
+  assert.match(withPicker, />Check again</)
+  assert.match(withPicker, />Choose replacement folder…</)
+  const without = renderToStaticMarkup(<SessionStoppedNotice tab={tab} hasText={false} focused onRestart={() => undefined} onShowLog={() => undefined} />)
+  assert.match(without, />Check again</)
+  assert.doesNotMatch(without, /Choose replacement folder/)
 })

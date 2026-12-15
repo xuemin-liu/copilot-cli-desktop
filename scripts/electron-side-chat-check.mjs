@@ -1,6 +1,7 @@
 // Manual integrated UI check: real Electron, IPC and CLI, isolated data,
 // and a loopback-only mock model. Run after building with:
 // node scripts/electron-side-chat-check.mjs
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -47,6 +48,7 @@ if (process.versions.electron) {
   if (recordingPath) await writeFile(recordingPath, '')
   const activityMode = mode?.flag === '--activity'
   const meetingMode = mode?.flag === '--meeting'
+  const freshWorktrees = mode?.flag === '--worktree' || mode?.flag === '--fan-out'
   const checkpointsMode = mode?.flag === '--turn-checkpoints'
   // The activity check makes the model read one workspace file so the real CLI writes a tool record to its event log.
   // The meeting check scripts the model: it runs the meeting helper as the host, and reviews and votes as the reviewer.
@@ -81,25 +83,29 @@ if (process.versions.electron) {
       await writeFile(join(copilotHome, 'settings.json'), JSON.stringify(flags))
       await writeFile(join(copilotHome, 'config.json'), JSON.stringify({ trustedFolders: [workspace], ...flags }))
     }
-    rpc = new CopilotRpc(resolution, workspace, env)
     const sessionId = randomUUID()
-    const provider = { type: 'openai', baseUrl, apiKey: 'local-ui-check-only', wireApi: 'completions' }
-    await rpc.request('session.create', { sessionId, workingDirectory: workspace, availableTools: [], model: 'ui-check-model', provider })
-    await rpc.request('session.send', { sessionId, prompt: 'Remember the test marker desktop-side-chat-42.' })
-    let ready = false
-    for (let index = 0; index < 30; index++) {
-      if (JSON.stringify(await rpc.request('session.getMessages', { sessionId })).includes('assistant.message')) { ready = true; break }
-      await new Promise((resolveWait) => setTimeout(resolveWait, 500))
-    }
-    assert.ok(ready, 'Mock model did not finish')
-    await rpc.request('session.destroy', { sessionId })
-    await rpc.stop()
     const historyPath = join(copilotHome, 'session-state', sessionId, 'events.jsonl')
-    const originalHistory = await readFile(historyPath, 'utf8')
+    let originalHistory
+    // Worktree and meeting checks start fresh sessions in the app. No saved conversation is restored.
+    if (!meetingMode && !freshWorktrees) {
+      rpc = new CopilotRpc(resolution, workspace, env)
+      const provider = { type: 'openai', baseUrl, apiKey: 'local-ui-check-only', wireApi: 'completions' }
+      await rpc.request('session.create', { sessionId, workingDirectory: workspace, availableTools: [], model: 'ui-check-model', provider })
+      await rpc.request('session.send', { sessionId, prompt: 'Remember the test marker desktop-side-chat-42.' })
+      let ready = false
+      for (let index = 0; index < 30; index++) {
+        if (JSON.stringify(await rpc.request('session.getMessages', { sessionId })).includes('assistant.message')) { ready = true; break }
+        await new Promise((resolveWait) => setTimeout(resolveWait, 500))
+      }
+      assert.ok(ready, 'Mock model did not finish')
+      await rpc.request('session.destroy', { sessionId })
+      await rpc.stop()
+      originalHistory = await readFile(historyPath, 'utf8')
+    }
     const profile = createWorkspaceProfile(workspace, 'read-only')
     profile.name = 'Isolated Electron test'
     profile.tabs = [{ title: 'Main UI test', lastSessionId: sessionId }]
-    if (mode?.flag === '--worktree' || mode?.flag === '--fan-out') {
+    if (freshWorktrees) {
       // A fresh worktree session needs a repository to branch from; the tab is created by the check itself.
       const { execFileSync } = await import('node:child_process')
       const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(directory, 'gitconfig') }
@@ -111,6 +117,7 @@ if (process.versions.electron) {
       git('commit', '-q', '-m', 'init')
       profile.tabs = []
       profile.defaultResumeMode = 'new'
+      profile.overriddenFields.push('defaultResumeMode', 'launch.worktree')
       profile.launch = { ...profile.launch, worktree: true }
       // Copilot asks to trust the worktree folder; it lives beside the workspace, inside the disposable directory.
       await writeFile(join(copilotHome, 'config.json'), JSON.stringify({ trustedFolders: [workspace, directory] }))
@@ -152,8 +159,8 @@ if (process.versions.electron) {
       env.GIT_CONFIG_GLOBAL = join(directory, 'gitconfig')
       // Any free port for the meeting tools, so the check never meets an app already serving them on the fixed one.
       env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
-      Object.assign(profile, createWorkspaceProfile(workspace, 'full-auto'), { name: 'Meeting host', tabs: [], defaultResumeMode: 'new' })
-      profiles.push(Object.assign(createWorkspaceProfile(reviewerFolder, 'read-only'), { name: 'Meeting reviewer', tabs: [], defaultResumeMode: 'new' }))
+      Object.assign(profile, createWorkspaceProfile(workspace, 'full-auto', 'new'), { name: 'Meeting host', tabs: [] })
+      profiles.push(Object.assign(createWorkspaceProfile(reviewerFolder, 'read-only', 'new'), { name: 'Meeting reviewer', tabs: [] }))
     }
     await writeDesktopConfig(join(appData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles, activeProfileId: profile.id, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, provider: { type: 'openai', baseUrl, model: 'ui-check-model', offline: true } })
     const electronPath = (await import('electron')).default
@@ -178,11 +185,14 @@ if (process.versions.electron) {
     if (mode) {
       const result = JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8'))
       assert.equal(result.passed, true, result.error || `${mode.label} regression failed (see ${artifacts})`)
-      if (mode.flag !== '--worktree' && mode.flag !== '--fan-out' && mode.flag !== '--meeting') assert.equal(result.sourceSessionId, sessionId, 'UI result must belong to this run')
+      if (!freshWorktrees && !meetingMode) assert.equal(result.sourceSessionId, sessionId, 'UI result must belong to this run')
     }
-    const remainingHistory = await readFile(historyPath, 'utf8')
-    for (const event of originalHistory.trim().split('\n').map(JSON.parse)) assert.ok(remainingHistory.includes(event.id), 'Original history was changed')
-    console.log('[electron-check] App exited cleanly; original conversation preserved.')
+    if (originalHistory !== undefined) {
+      const remainingHistory = await readFile(historyPath, 'utf8')
+      for (const event of originalHistory.trim().split('\n').map(JSON.parse)) assert.ok(remainingHistory.includes(event.id), 'Original history was changed')
+      console.log('[electron-check] Original conversation preserved.')
+    }
+    console.log('[electron-check] App exited cleanly.')
   } finally {
     await rpc?.stop()
     modelServer.closeAllConnections()

@@ -226,7 +226,7 @@ test('over HTTP: a host woken while holding the replies or a reminder is told to
       if (kind === 'reminder') { mailbox.answer(seat.id); mailbox.enqueue(seat.id, delivery(1, kind)) }
       assert.equal(mailbox.take(seat.id)?.kind, kind)
       const text = await woken()
-      assert.match(text, /waiting for your answer to the reviewers' replies\. Answer with meeting_round, meeting_propose_close or meeting_end, then call meeting_next/, kind)
+      assert.match(text, /waiting for your answer to the replies\. Answer with meeting_round, meeting_propose_close or meeting_end, then call meeting_next/, kind)
       assert.doesNotMatch(text, /Call meeting_next and answer/, kind)
     }
   } finally { await server.close() }

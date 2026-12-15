@@ -491,3 +491,48 @@ test('a project\'s linked worktrees are listed from the filesystem, from the mai
   mkdirSync(plain)
   assert.deepEqual(await listLinkedWorktrees(plain), [])
 })
+
+test('nested linked worktrees record worktreeOf post-BFS without losing safety issues', async (t) => {
+  const fixture = await createGitFixture()
+  if (!fixture) { t.skip('git is not installed'); return }
+  t.after(() => fixture.cleanup())
+  const project = join(fixture.root, 'workspace')
+  const alpha = join(project, 'alpha')
+  const alphaWt = join(project, 'alpha-wt')
+  const beta = join(project, 'beta')
+  const outside = join(fixture.root, 'outside-repo')
+  const outsideWt = join(project, 'outside-wt')
+  mkdirSync(alpha, { recursive: true })
+  mkdirSync(beta, { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  for (const dir of [alpha, beta, outside]) {
+    fixture.plain(dir, 'init', '-q')
+    writeFileSync(join(dir, 'README.md'), 'init\n')
+    fixture.plain(dir, 'add', '.')
+    fixture.plain(dir, 'commit', '-q', '-m', 'init')
+  }
+  fixture.plain(alpha, 'worktree', 'add', '-q', alphaWt, '-b', 'wt-alpha')
+  fixture.plain(outside, 'worktree', 'add', '-q', outsideWt, '-b', 'wt-outside')
+
+  const result = await discoverRepos(project)
+  const byRel = new Map(result.repos.map(repo => [repo.relativePath, repo]))
+  assert.equal(byRel.get('alpha')?.worktreeOf, undefined)
+  assert.equal(byRel.get('beta')?.worktreeOf, undefined)
+  const canonicalAlpha = await realPathNative(alpha)
+  const canonicalOutside = await realPathNative(outside)
+  assert.ok(sameFolderText(byRel.get('alpha-wt')?.worktreeOf ?? '', canonicalAlpha), 'nested linked worktree records main repo root')
+  assert.ok(sameFolderText(byRel.get('outside-wt')?.worktreeOf ?? '', canonicalOutside), 'nested linked worktree of external repo records its main root')
+  assert.equal(byRel.get('alpha-wt')?.issue, null)
+
+  // An unsafe alternates entry inside the linked worktree keeps its issue while still reporting worktreeOf.
+  if (process.platform === 'win32') {
+    const infoDir = join(alpha, '.git', 'worktrees', 'alpha-wt', 'objects', 'info')
+    mkdirSync(infoDir, { recursive: true })
+    writeFileSync(join(infoDir, 'alternates'), '\\\\attacker\\share\\objects\n')
+    const unsafe = await discoverRepos(project)
+    const entry = unsafe.repos.find(repo => repo.relativePath === 'alpha-wt')
+    assert.ok(entry)
+    assert.match(entry.issue ?? '', /outside local storage/)
+    assert.ok(sameFolderText(entry.worktreeOf ?? '', canonicalAlpha))
+  }
+})

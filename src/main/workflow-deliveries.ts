@@ -113,6 +113,10 @@ export class WorkflowDeliveries {
   submitted(id: string): void { this.transition(id, 'submitting', 'submitted') }
   /** Only for a gate that proves no input was typed; exceptions or timeouts are not that proof. */
   notSubmitted(id: string): void { this.transition(id, 'submitting', 'queued') }
+  /** Remove a transient desktop-send row after its paste gate proved that no input was typed. */
+  removeUnsent(id: string): void {
+    if (this.db.prepare("DELETE FROM deliveries WHERE id=? AND state='queued'").run(id).changes) this.cached = null
+  }
   uncertain(id: string): void {
     this.db.prepare("UPDATE deliveries SET state='uncertain' WHERE id=? AND state IN ('submitting','submitted')").run(id);this.cached=null
   }

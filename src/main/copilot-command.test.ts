@@ -25,6 +25,7 @@ test('parseCopilotCapabilities detects supported integration surfaces', () => {
     remoteSessions: true,
     plugins: true,
     acp: true,
+    changeDirectory: false,
     supportedOptions: [
       '--acp', '--available-tools', '--connect', '--effort', '--mode', '--model', '--name', '--plugin-dir',
       '--remote', '--session-id',
@@ -32,6 +33,12 @@ test('parseCopilotCapabilities detects supported integration surfaces', () => {
     probeFailed: false,
   })
   assert.deepEqual(parseCopilotCapabilities('old copilot help'), EMPTY_COPILOT_CAPABILITIES)
+})
+
+test('-C <directory> in Copilot help means a resumed session can be moved to another folder', () => {
+  assert.equal(parseCopilotCapabilities('Options:\n  -C <directory>\n          Change working directory before doing anything else\n').changeDirectory, true)
+  // Only the option's own line counts, not a mention in another option's text.
+  assert.equal(parseCopilotCapabilities('      --add-dir <directory>\n          session working directory (the --resume/--worktree/-C directory)\n').changeDirectory, false)
 })
 
 test('launch profiles are supported when Copilot help only lists the long reasoning effort option', () => {

@@ -5,7 +5,7 @@ import { basename, join, resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
 import { ReviewReservations } from './pr-review-reservations.js'
-import { cloneForReview, createReviewerArea, endedReviewNote, firstReviewPrompt, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshReviewCheckout, removeReviewerArea, removeReviewerAreaDetailed, reviewCandidateReason, reviewCheckoutState, verifyReviewerPolicy, writeReviewerPolicy } from './pr-review-launch.js'
+import { cloneForReview, createReviewerArea, endedReviewNote, firstReviewPrompt, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshReviewCheckout, removeReviewerArea, removeReviewerAreaDetailed, reviewCandidateReason, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy } from './pr-review-launch.js'
 
 /** "GitHub" (upstream, with refs/pull/<n>/head) and the person's project, a clone of it on its own branch. */
 function repos(f: GitFixture, number = 7): { upstream: string; project: string; base: string; head: string } {
@@ -597,5 +597,96 @@ test('prepareAgnosticReviewWorktree and prepareMeetingReviewWorktree abort mid-f
       /Reviewer launch cancelled/,
     )
     assert.equal(existsSync(meetingArea.checkout), false)
+  } finally { f.cleanup() }
+})
+
+test('withLocalGitWorktreeLock serializes across linked worktrees and aborts waiters without releasing early', async (t) => {
+  const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
+  try {
+    const { project } = repos(f)
+    const linked = join(f.root, 'linked-wt')
+    f.plain(project, 'worktree', 'add', '-q', '--detach', linked, 'HEAD')
+
+    const order: string[] = []
+    let releaseFirst!: () => void
+    const firstEntered = new Promise<void>((resolveEnter) => {
+      void withLocalGitWorktreeLock(f.runner, project, async () => {
+        order.push('first-start')
+        resolveEnter()
+        await new Promise<void>((resolveDone) => { releaseFirst = resolveDone })
+        order.push('first-end')
+      })
+    })
+    await firstEntered
+
+    const abortSecond = new AbortController()
+    const secondPromise = withLocalGitWorktreeLock(f.runner, linked, async () => {
+      order.push('second-ran')
+    }, { signal: abortSecond.signal })
+
+    const thirdPromise = withLocalGitWorktreeLock(f.runner, linked, async () => {
+      order.push('third-start')
+    })
+
+    // Give second & third a tick to queue on the same canonical --git-common-dir lock.
+    await new Promise((r) => setTimeout(r, 50))
+    abortSecond.abort()
+    await assert.rejects(secondPromise, /Reviewer launch cancelled/)
+    // Wait briefly: third MUST still wait for first even though second aborted!
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(order, ['first-start'])
+
+    releaseFirst()
+    await thirdPromise
+    assert.deepEqual(order, ['first-start', 'first-end', 'third-start'])
+  } finally { f.cleanup() }
+})
+
+test('concurrent prepareAgnosticReviewWorktree calls coalesce origin fetches without blocking local meeting worktrees', async (t) => {
+  const f = await createGitFixture(); if (!f) { t.skip('Git unavailable'); return }
+  try {
+    const { upstream, project, base } = repos(f)
+    f.plain(upstream, 'checkout', '-q', 'feature')
+    writeFileSync(join(upstream, 'a.txt'), 'concurrent branch commit\n')
+    f.plain(upstream, 'commit', '-qam', 'concurrent')
+    const unfetchedHead = f.plain(upstream, 'rev-parse', 'HEAD').trim()
+
+    let fetchCount = 0
+    let releaseFetch!: () => void
+    let fetchStartedResolve!: () => void
+    const fetchStarted = new Promise<void>((r) => { fetchStartedResolve = r })
+    const holdingFetch = new Promise<void>((r) => { releaseFetch = r })
+
+    const trackingRunner = {
+      run: async (req: Parameters<typeof f.runner.run>[0]) => {
+        if (req.args[0] === 'fetch') {
+          fetchCount += 1
+          fetchStartedResolve()
+          await holdingFetch
+        }
+        return f.runner.run(req)
+      },
+    } as unknown as typeof f.runner
+
+    const area1 = await createReviewerArea(join(f.root, 'reviewers'))
+    const area2 = await createReviewerArea(join(f.root, 'reviewers'))
+    const meetingArea = await createReviewerArea(join(f.root, 'reviewers'))
+
+    const p1 = prepareAgnosticReviewWorktree(trackingRunner, project, upstream, area1, unfetchedHead, base, 7)
+    const p2 = prepareAgnosticReviewWorktree(trackingRunner, project, upstream, area2, unfetchedHead, base, 8)
+    await fetchStarted
+
+    // While the origin fetch is paused, a local meeting worktree prepares without blocking on the fetch queue!
+    await prepareMeetingReviewWorktree(f.runner, project, meetingArea, base)
+    assert.equal(existsSync(meetingArea.checkout), true)
+
+    releaseFetch()
+    await Promise.all([p1, p2])
+    assert.equal(fetchCount, 1, 'second caller re-checks isOnOriginBranch after fetch lock and skips duplicate fetch')
+    assert.equal(existsSync(area1.checkout), true)
+    assert.equal(existsSync(area2.checkout), true)
+    assert.equal(await removeReviewerArea(area1, f.runner), 'removed')
+    assert.equal(await removeReviewerArea(area2, f.runner), 'removed')
+    assert.equal(await removeReviewerArea(meetingArea, f.runner), 'removed')
   } finally { f.cleanup() }
 })

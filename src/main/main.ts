@@ -1,18 +1,35 @@
+import { buildAboutPanelOptions, REPOSITORY_URL, resolveAboutPanelIconPath } from './about-panel.js'
 import { readPrFeedbackPage } from './pr-feedback-page.js'
-import { ProjectToolService } from './project-tools.js'
-import type { ToolFile, ToolsAction } from './tool-tabs.js'
-import { automaticWorkVersionRefusal, isWorkflowCliVersion, supportsTaskReporting } from './workflow-capabilities.js'
+import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from './project-tools.js'
+import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
+import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
+import { fitToolWindow, type ToolWindowBounds } from './tool-window-placement.js'
+import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, supportsTaskReporting } from './workflow-capabilities.js'
+import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
+import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
 import { PrLoopPosts, PrPostRejected } from './pr-loop-posts.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
 import { PrReviewQueue, QUEUE_FILE, startupReopens } from './pr-review-queue.js'
-import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
+import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
-import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull } from './workflow-github.js'
+import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
+import { TieredReviews } from './tiered-review.js'
+import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
+import { tieredProvider } from './tiered-review-provider.js'
+import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
+import { readTransfer } from './session-transfer.js'
+import { importTransfer, writeTransfer } from './session-transfer-file.js'
+import { cleanTransferText, transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
+import { agentSwitchChoice, agentSwitchFolder, type AgentSwitchPreview, type AgentSwitchResult, type SwitchFolder } from './session-agent-switch.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
+import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
+import { LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
+import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import type { AutomationEvent } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
@@ -20,10 +37,11 @@ import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
 import { writeFileAtomic } from './atomic-file.js'
 import { resolveConfigRecovery, type ConfigRecoveryOutcome, type RecoveryOperations } from './config-recovery.js'
-import { access, appendFile, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { access, appendFile, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { SessionLogs } from './session-logs.js'
+import { createLocalStorageMeasure, type LocalStorageResult } from './local-storage.js'
 import { createGeneralWorkspaceFolder, GENERAL_WORKSPACES_FOLDER } from './general-workspace.js'
-import { existsSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -42,6 +60,7 @@ import {
   session as electronSession,
   shell,
   Tray,
+  type BaseWindow,
   type IpcMainInvokeEvent,
 } from 'electron'
 import electronUpdater from 'electron-updater'
@@ -56,6 +75,7 @@ import {
 import {
   DEFAULT_DESKTOP_CONFIG,
   activateWorkspaceProfile,
+  profilePathKey,
   activeWorkspaceProfile,
   isBrowserOverridesMode,
   isBrowserProfileMode,
@@ -63,6 +83,8 @@ import {
   preferenceRollback,
   queueConfigWrite,
   readDesktopConfigSnapshot,
+  WorkspaceSourceChangedError,
+  type DesktopConfigReadSnapshot,
   removeWorkspaceProfile,
   restoreWorkspaceProfile,
   recordDesktopVersion,
@@ -73,6 +95,12 @@ import {
   type DesktopPreferences,
   type RemovedWorkspaceProfile,
 } from './desktop-config.js'
+import {
+  assertWorkspaceChanges, changedWorkspaceFields, normalizeWorkspaceDefaults, replaceLaunchSettings,
+  usesDesktopDefaults, workspaceDraft, workspaceValue,
+  type DefaultsEdit, type WorkspaceChanges, type WorkspaceDefaults,
+} from './workspace-defaults.js'
+import { launchChecks, prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
 import { formatDesktopDiagnostics, redactDiagnosticText } from './desktop-diagnostics.js'
 import { attentionTitle,workflowAttention,type AttentionItem } from './workflow-attention.js'
 import { WorkflowResources } from './workflow-resources.js'
@@ -118,7 +146,11 @@ import {
 } from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
-import { fileOpenable, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
+import { readFileQuote } from './file-quote.js'
+import { collectionAliases, editCollections, resolveMembers, type CollectionAction } from './session-collections.js'
+import type { FileQuote } from './source-selection.js'
+import { fileOpenable, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
+import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
 import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
@@ -142,14 +174,17 @@ import {
   type CopilotProviderConfig,
 } from './provider-config.js'
 import { PtySession, type PtySessionExit } from './pty-session.js'
-import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionStored, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
+import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
+import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
+  emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
+  reviewersCheckedOnSave,
   type ResolvedReviewer, type ReviewerEntry, type ReviewerModelCatalogs,
 } from './reviewer-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli, type SessionCliChoice } from './session-cli.js'
@@ -161,8 +196,10 @@ import {
   fetchForgePullEvidence,
   hashSeatReceiptToken,
   resolveTrustedForgeEndpoint,
+  reviewOriginMatchesPull,
   resolveVerifiedForgeKind,
   verifySeatOutcomeFromSnapshot,
+  hasPrReviewLimitRecord,
   type ForgePullEvidenceSnapshot,
   type ParsedForgeEndpoint,
   isVerifiedGitea,
@@ -177,8 +214,11 @@ import {
   buildReviewerBrief,
   CLAUDE_REVIEWER_SETTINGS_FILE,
   cleanupReviewerSeatCredentials,
+  normalizePullUrlKey,
   parseAnyPullRequestInput,
   prReviewAndFixRequest,
+  prReviewRoundLimitHeading,
+  prReviewRoundLimitReached,
   reconcileSeatWithEvidenceLoader,
   submitSeatReceipt,
   recoverSweptReviewerCredentials,
@@ -188,6 +228,7 @@ import {
   reviewerHelperDirAccess,
   reviewerPromptLine,
   shutdownActiveReviewerSeats,
+  snapshotReviewerSeats,
   TempReviewerRegistry,
   type TempReviewerGroup,
   type TempReviewerSeat,
@@ -198,23 +239,38 @@ import {
   MEETING_REVIEWER_BRIEF_FILE, MeetingReviewerError, MeetingReviewerRegistry, meetingCopilotPrimer, meetingSeatStallReason, meetingReviewerBrief, meetingReviewerConsentDetail, meetingReviewerPromptLine,
   type MeetingReviewerGroup, type MeetingReviewerSeat,
 } from './meeting-reviewers.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
+import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
+import {
+  catalogNativeKey, isCatalogTab, normalizeCatalogId, normalizeSessionSummary, pageDesktopSessions,
+  readDesktopSessionArchive, readDesktopSessionQuery, recordDesktopSessionClose,
+  type ClosedDesktopSession, type DesktopSessionArchive, type DesktopSessionRow, type DesktopSessionsPage,
+} from './desktop-session-catalog.js'
+import { readRestoredTabs } from './desktop-config.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
-import { listStoredSessions, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
+import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
-import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen } from './session-task.js'
+import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
+import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
+import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
+import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
+import { isPrReviewMaxRounds, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
-import { MeetingTurnReader, confirmedMeetingReply } from './meeting-turns.js'
-import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, roundPaths } from './meeting-messages.js'
+import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, type CompletedTurn } from './meeting-turns.js'
+import { SessionActivityTracker } from './session-activity.js'
+import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, cleanTopic, roundPaths } from './meeting-messages.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_ID_PATTERN, GUEST_MCP_SERVER_NAME, GUEST_SEATS_FILE, GuestMailbox, guestHelperCommand, guestHostInvitation, guestInvitation,
   cleanGuestName, guestDeliveryText, guestSeatFolder, handleGuestRequest, type GuestDeps, type GuestSeat,
@@ -222,17 +278,22 @@ import {
 import { DEFAULT_GUEST_MCP_PORT, GuestMcpServer } from './meeting-guest-mcp.js'
 import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
-import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse } from './meeting-session.js'
+import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
-import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree } from './git-discovery.js'
-import type { DesktopSessionTab, FanOutResult, SessionWorktreeInfo } from './types.js'
+import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
+import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
+import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
+import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
 import { loopbackPeerPid } from './loopback-peer.js'
 import { MeetingGrants, type GrantAnswer, type GrantQuestion } from './meeting-grants.js'
 import { hostPath, isSameOrInside, samePath } from './host-path.js'
 import { desktopPosixPath } from './posix-executables.js'
 import { linuxAutostartEnabled, setLinuxAutostart } from './linux-autostart.js'
-import { sideChatProfile, SIDE_CHAT_PERMISSION_WARNING } from './side-chat.js'
+import {
+  assertSideChatFlags, CLAUDE_SIDE_CHAT_ARGS, isSideChatOtherCli, otherCliSideChatWarning, sideChatProfile, SIDE_CHAT_PERMISSION_WARNING,
+  type SideChatOtherCli,
+} from './side-chat.js'
 import { resolveCopilotBinary, withCopilotPathAdditions } from './resolve-copilot.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
@@ -265,7 +326,7 @@ import {
   setTabLaunchConfig,
   setTabProcessId,
   setTabPermissionMode,
-  setTabSessionId,
+  setTabSessionId as updateTabSessionId,
   setTabStatus,
   tempReviewerTabCount,
   touchTab,
@@ -273,12 +334,15 @@ import {
   type TabsState,
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
-import type { CopilotResolution, DesktopEvent, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, WorkspaceProfile } from './types.js'
-import { DesktopUpdateController, type DesktopUpdateState, type UpdateAdapter } from './update-controller.js'
+import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, TempReviewerGroupView, WorkspaceProfile } from './types.js'
+import { discardUnopenedDeb, updateFormat } from './update-artifact.js'
+import { DesktopUpdateController, type DesktopUpdateState } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
+import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
-import { browserSessionPaths, prepareBrowserSessionEnvironment } from './browser-session.js'
+import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
 import { SHARED_BROWSER_PROFILE_ID, browserProfilePaths, selectBrowserProfileId } from './browser-profile.js'
@@ -368,6 +432,8 @@ function recoverUpdateAttempt(): void {
   usageService?.resumeCollection()
   if (desktopConfig.showCliUsage) void cliQuotaService?.setEnabled(true).catch(() => {})
   updateController?.installationDidNotQuit()
+  // The sessions the install stopped stay stopped: they are shown as such, and can be resumed.
+  settleTabsStoppedForShutdown()
   refreshMenus()
 }
 
@@ -382,7 +448,16 @@ async function bestEffortUsage(work: Promise<unknown> | undefined): Promise<void
   catch (error) { void writeAppLog(`Usage maintenance failed: ${String(error)}`).catch(() => {}) }
 }
 
-const { autoUpdater } = electronUpdater
+async function createUpdateController(): Promise<DesktopUpdateController> {
+  const marker = app.isPackaged && process.platform === 'linux'
+    ? await readFile(join(process.resourcesPath, 'package-type'), 'utf8').catch(() => '') : ''
+  const format = updateFormat(app.isPackaged, process.platform, process.arch, process.resourcesPath, process.env, marker.trim())
+  const adapter = format === 'deb' ? new electronUpdater.DebUpdater()
+    : format === 'AppImage' ? new electronUpdater.AppImageUpdater()
+    : format === 'exe' ? new electronUpdater.NsisUpdater() : null
+  return new DesktopUpdateController(adapter, app.getVersion(), format,
+    app.isPackaged ? 'Get new versions from the Releases page (Help → Open Releases).' : undefined)
+}
 const BACKGROUND_START_ARGUMENT = '--background'
 const PACKAGE_SMOKE_ENVIRONMENT = 'COPILOT_DESKTOP_PACKAGE_SMOKE'
 const PACKAGE_SMOKE_READY_MARKER = '[package-smoke] renderer-ready'
@@ -397,13 +472,14 @@ const GLOBAL_TOGGLE_SHORTCUT_LABEL = process.platform === 'darwin' ? 'Command+Al
 // Turns desktop control off everywhere; registered only while it is on in a session.
 const DESKTOP_STOP_SHORTCUT = 'Control+Alt+Shift+X'
 const DESKTOP_STOP_SHORTCUT_LABEL = 'Ctrl+Alt+Shift+X'
-const RELEASES_URL = 'https://github.com/xuemin-liu/copilot-cli-desktop/releases'
+const RELEASES_URL = `${REPOSITORY_URL}/releases`
 const COPILOT_RESOLUTION_REFRESH_DELAYS_MS = [10_000, 60_000, 5 * 60_000] as const
 
 let mainWindow: BrowserWindow | null = null
 let projectToolService: ProjectToolService | null = null
 function projectTools(): ProjectToolService {
   return projectToolService ??= new ProjectToolService({
+    shuttingDown,
     userData: app.getPath('userData'), owner: () => mainWindow,
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
     session: id => tabsState.tabs.find(tab => tab.id === id),
@@ -426,20 +502,329 @@ function projectTools(): ProjectToolService {
       return main.id
     },
     currentProject: () => desktopConfig.activeProfileId ?? null,
-    activateProject: async (id, ownerId) => {
-      await activateProfile(id)
-      const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === id && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
-      if (owner) {
-        lastDockedToolSession.set(id, owner.id)
-        selectSessionInMain(owner.id)
-      }
+    activateProject: activateToolProject,
+    ownerPanelShown: (profileId, ownerId) => {
+      const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+      return !owner || !sessionWindows.has(owner.id)
     },
+    deliverPrompt: (window, profileId, sessionId, text, current) => {
+      const paste = taskPasteSequence(text)
+      if (!paste.slice(6, -6).trim()) return Promise.resolve({ result: 'refused', message: 'There is no text to add to the prompt.' })
+      return deliverPromptToSession(window, profileId, sessionId, paste, current, write => { write(); return null })
+    },
+    saveRecording: (window, name, json) => saveBrowserRecording(window, name, json),
+    windows: {
+      open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
+      flush: async id => {
+        const entry = toolWindows.list().find(item => item.tabId === id)
+        if (entry && !await requestToolWindowFlush(entry) && entry.kind === 'git') operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
+      },
+    },
+    gitBusy: id => gitService?.hasPendingWrites(id) ?? false,
     defaults: () => ({ shared: desktopConfig.browserProfile === 'shared', overrides: desktopConfig.browserOverrides }),
     browserOptions: () => ({ history: sharedBrowserHistory(), sitePermissions: sharedSitePermissions(), zoom: sharedBrowserZoom(), reportError: logBrowserError,
       onAppShortcut: name => { if (name === 'git-toggle') { toggleGitPanel(); return true } return false } }),
-    changed: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.state()) },
+    changed: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.state())
+      notifyToolWindows()
+    },
     error: error => logBrowserError(String(error)),
   })
+}
+/** Bring a workspace forward in the main window, with the session that owns a tool tab (its browser profile id), if any. */
+async function activateToolProject(id: string, ownerId?: string): Promise<void> {
+  await activateProfile(id)
+  const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === id && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+  if (owner) {
+    lastDockedToolSession.set(id, owner.id)
+    selectSessionInMain(owner.id)
+  }
+}
+
+// --- Windows of detached tool tabs (Git, File, terminals) ------------------------
+const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
+  create: (profileId, tab, atCursor) => createToolWindow(profileId, tab.id, tab.kind, tab.windowBounds, atCursor),
+  docked: (profileId, tabId, failure) => {
+    projectToolService?.toolWindowGone(profileId, tabId, failure)
+    recomputeGitPause()
+  },
+  beforeClose: entry => toolWindowMayClose(entry),
+  shuttingDown: () => shuttingDown(),
+  error: error => logBrowserError(String(error)),
+})
+const pendingToolFlushes = new Map<string, { sender: Electron.WebContents; accept(): void }>()
+/** A frame close of a Git tab's window: refused while a Git write runs, otherwise its drafts are saved first. */
+async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+  if (isTerminalKind(entry.kind)) { await requestToolWindowFlush(entry); return true }
+  if (entry.kind !== 'git') return true
+  if (gitService?.hasPendingWrites(entry.profileId)) {
+    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
+    return false
+  }
+  const flushed = await requestToolWindowFlush(entry)
+  if (entry.window.isDestroyed() || shuttingDown() || toolWindows.window(entry.tabId) !== entry.window) return true
+  // Another Git tab of the workspace can start a write while this one saves: check again before the tab moves.
+  if (gitService?.hasPendingWrites(entry.profileId)) {
+    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
+    return false
+  }
+  if (!flushed) {
+    operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
+  }
+  return true
+}
+/**
+ * Ask a tool window to save the current Git draft or terminal view before it moves.
+ * True when saved or nothing was owed (still loading, or the window closed another way meanwhile); false after 2 s.
+ */
+async function requestToolWindowFlush(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+  // A window still loading has nothing typed in it: what main keeps is already the latest.
+  if ((entry.kind !== 'git' && !isTerminalKind(entry.kind)) || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
+  const requestId = randomUUID()
+  return new Promise<boolean>(resolve => {
+    const settle = (value: boolean): void => {
+      clearTimeout(timer); pendingToolFlushes.delete(requestId); entry.window.off('closed', gone); resolve(value)
+    }
+    const gone = (): void => settle(true)
+    const timer = setTimeout(() => settle(false), 2_000)
+    pendingToolFlushes.set(requestId, { sender: entry.window.webContents, accept: () => settle(true) })
+    // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
+    entry.window.once('closed', gone)
+    entry.window.webContents.send('desktop:tool-window-flush', requestId)
+  })
+}
+function operationNotice(message: string): void {
+  workflowNotice = message
+  broadcastState()
+}
+function toolWindowTitle(profileId: string, tabId: string): string {
+  const tab = projectToolService?.detachedTab(profileId, tabId)
+  return `${tab?.label || tab?.title || 'Tab'} — Copilot CLI Desktop`
+}
+
+function toolPromptTarget(profileId: string, ownerId: string | undefined): DesktopSessionTab | undefined {
+  const eligible = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.reviewer && !tab.tempReviewer
+    && tab.status === 'running' && managedTabs.has(tab.id))
+  if (ownerId) return eligible.find(tab => tab.browserProfileId === ownerId)
+  return eligible.find(tab => tab.id === tabsState.activeTabId)
+    ?? eligible.find(tab => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? eligible[0]
+}
+
+function toolResolveBlocker(tab: DesktopSessionTab): string | null {
+  return sessionTaskBlocker({ cli: tab.cli, status: tab.status, preset: tab.sessionPermissionPreset,
+    remote: tab.remote, sideChat: tab.sideChat === true })
+}
+
+const requestingToolPrompts = new Set<number>()
+const pendingToolPrompts = new Map<string, { sender: Electron.WebContents; tabId: string; accept(): boolean }>()
+
+async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: ToolPromptInsert): Promise<ToolPromptResult> {
+  const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
+  const { profileId, tabId: toolId, window } = entry
+  const source = projectToolService?.detachedTab(profileId, toolId)
+  const target = source && toolPromptTarget(profileId, source.ownerId)
+  const session = target && managedTabs.get(target.id)?.session
+  if (!source || !target || !session || target.id !== request.tabId) return refused('The target session changed. Check the session and try again.')
+  const paste = taskPasteSequence(request.text)
+  if (!paste.slice(6, -6).trim()) return refused('There is no text to add to the prompt.')
+  const senderId = window.webContents.id
+  const git = request.repoId ? gitServiceInstance() : null
+  const repo = git && request.repoId ? git.promptRepo(senderId, profileId, request.repoId) : null
+  if (entry.kind === 'git' && !repo) return refused('The Git repository is no longer available.')
+  const blocker = request.resolve ? toolResolveBlocker(target) : null
+  if (blocker) return refused(blocker)
+  const current = (): boolean => {
+    const tab = projectToolService?.detachedTab(profileId, toolId)
+    return !window.isDestroyed() && toolWindows.window(toolId) === window && tab !== null && tab !== undefined
+      && tab.ownerId === source.ownerId && toolPromptTarget(profileId, tab.ownerId)?.id === target.id
+  }
+  return deliverPromptToSession(window, profileId, target.id, paste, current, write => {
+    if (git && repo && request.repoId) {
+      const live = git.promptRepo(senderId, profileId, request.repoId)
+      if (live.folder !== repo.folder || live.generation !== repo.generation) return refused('The Git repository changed during confirmation. Refresh and try again.')
+    }
+    if (git && repo && request.resolve) {
+      const currentTab = tabsState.tabs.find(tab => tab.id === target.id)!
+      const blocker = toolResolveBlocker(currentTab)
+      if (blocker || git.hasPendingWrites(profileId)) return refused(blocker ?? GIT_BUSY_MESSAGE)
+      const decision = gitResolvers.request(repo.folder, target.id, target.title, sessionStateOf, () => {
+        write()
+        // A prepared prompt claims the repository when its person submits it.
+        return { result: 'busy', message: 'Review the prepared prompt before submitting.' }
+      })
+      if (decision.result === 'refused') return refused(decision.message)
+      git.requestRefresh(profileId)
+    } else write()
+    return null
+  })
+}
+
+/** Save JSON for a browser recording, asked in the window whose review it came from. */
+async function saveBrowserRecording(window: BaseWindow, name: string, json: string): Promise<boolean> {
+  const file = name.replace(/[^\w .-]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'browser-recording'
+  const result = await dialog.showSaveDialog(window, { title: 'Save browser recording', defaultPath: `${file}.json`, filters: [{ name: 'Browser recording', extensions: ['json'] }] })
+  if (result.canceled || !result.filePath) return false
+  await writeFileAtomic(result.filePath, json)
+  return true
+}
+
+/**
+ * Put text from a tool's own window into a session's prompt box, unsent: after the person confirms in that window, and
+ * once the session's window accepts it. `current` says whether the tool and what it pastes for still hold, and is asked
+ * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. One confirmation at a time
+ * per window.
+ */
+async function deliverPromptToSession(window: BaseWindow, profileId: string, targetId: string, paste: string, current: () => boolean,
+  accept: (write: () => void) => ToolPromptResult | null): Promise<ToolPromptResult> {
+  const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
+  const target = tabsState.tabs.find(tab => tab.id === targetId)
+  const session = target && managedTabs.get(target.id)?.session
+  if (!target || !session) return refused('The target session changed. Check the session and try again.')
+  const live = (): boolean => !window.isDestroyed() && current() && tabsState.tabs.some(tab => tab.id === target.id && tab.status === 'running')
+    && managedTabs.get(target.id)?.session === session && session.acceptsInput
+    && sameSessionRecipient(target.id, session, target.lastSessionId) && !inputTransitionPending(target.id)
+  const busyKey = window.id
+  if (requestingToolPrompts.has(busyKey)) return refused('A prompt confirmation is already open for this tool.')
+  requestingToolPrompts.add(busyKey)
+  try {
+    const workspace = desktopConfig.profiles.find(profile => profile.id === profileId)?.name ?? 'Workspace'
+    const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Add to session prompt',
+      message: `Add this text to “${target.title}”?`, detail: `Workspace: ${workspace}\nReview it in the session and press Enter to send.`,
+      buttons: ['Cancel', 'Add to prompt'], defaultId: 0, cancelId: 0, noLink: true })
+    if (response !== 1) return { result: 'cancelled' }
+    if (!live()) return refused('The tool or its target session changed during confirmation.')
+    const destination = sessionWindows.get(target.id) ?? mainWindow
+    if (!destination || destination.isDestroyed()) return refused('The target session window is unavailable.')
+    if (!sessionWindows.has(target.id)) selectSessionInMain(target.id)
+    const recipient = destination.webContents
+    const id = randomUUID()
+    return await new Promise<ToolPromptResult>(resolve => {
+      const finish = (result: ToolPromptResult): void => {
+        clearTimeout(timer)
+        pendingToolPrompts.delete(id)
+        recipient.off('destroyed', gone)
+        recipient.off('render-process-gone', gone)
+        recipient.off('did-start-navigation', gone)
+        window.off('closed', gone)
+        resolve(result)
+      }
+      const gone = (): void => finish(refused('A window closed or reloaded before the text reached its prompt.'))
+      const timer = setTimeout(() => finish(refused('The target prompt did not acknowledge the request.')), 3_000)
+      recipient.once('destroyed', gone)
+      recipient.once('render-process-gone', gone)
+      recipient.once('did-start-navigation', gone)
+      window.once('closed', gone)
+      pendingToolPrompts.set(id, { sender: recipient, tabId: target.id, accept: () => {
+        if (!live() || (sessionWindows.get(target.id) ?? mainWindow) !== destination) {
+          finish(refused('The target session changed before it accepted the paste.')); return false
+        }
+        if (!session.bracketedPaste || heldInput.has(target.id) || sessionDialogMayBeOpen(target.id)) {
+          finish(refused('The target prompt is unavailable. Return to the prompt and try again.')); return false
+        }
+        try {
+          let written = false
+          const write = (): void => {
+            if (written) return
+            written = true
+            writePromptPaste(target.id, session, paste)
+          }
+          const refusal = accept(write)
+          if (refusal) { finish(refusal); return false }
+        } catch (error) { finish(refused(error instanceof Error ? error.message : String(error))); return false }
+        finish({ result: 'pasted' })
+        focusSessionWindow(destination)
+        return true
+      } })
+      recipient.send('desktop:tool-prompt-request', id, target.id)
+    })
+  } finally { requestingToolPrompts.delete(busyKey) }
+}
+function writePromptPaste(tabId: string, session: PtySession, paste: string): void {
+  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, paste)
+  promptDrafts.get(tabId)?.note(paste)
+  noteOtherCliInput(tabId, paste)
+  session.write(paste)
+}
+
+/** What a tool tab's window shows: its tab, and the workspace facts its panel needs. Null for any other window. */
+function toolWindowState(sender: Electron.WebContents): Record<string, unknown> | null {
+  const entry = toolWindows.forSender(sender)
+  if (!entry || !projectToolService) return null
+  const tab = projectToolService.detachedTab(entry.profileId, entry.tabId)
+  if (!tab) return null
+  const profile = desktopConfig.profiles.find(item => item.id === entry.profileId)
+  const sessions = tabsState.tabs.filter(item => item.workspaceProfileId === entry.profileId)
+  const owner = tab.ownerId ? sessions.find(item => item.browserProfileId === tab.ownerId) : undefined
+  const target = (tab.kind === 'git' || isTerminalKind(tab.kind)) && toolPromptTarget(entry.profileId, tab.ownerId)
+  return {
+    profileId: entry.profileId, tab, folder: profile?.path ?? null, general: Boolean(profile?.general),
+    worktreeSessions: sessions.flatMap(item => item.worktree ? [{ path: item.worktree.path, title: item.title }] : []),
+    sessionWorktreePath: owner?.worktree?.path ?? owner?.launchWorktreePath ?? null,
+    ownerTitle: owner?.title ?? null,
+    promptTarget: target ? { id: target.id, title: target.title, cwd: target.sessionCwd ?? profile?.path ?? null,
+      taskBlocker: toolResolveBlocker(target) } : null,
+  }
+}
+function notifyToolWindows(): void {
+  for (const entry of toolWindows.list()) {
+    const state = toolWindowState(entry.window.webContents)
+    if (!state) continue
+    entry.window.setTitle(toolWindowTitle(entry.profileId, entry.tabId))
+    entry.window.webContents.send('desktop:tool-window-changed', state)
+  }
+}
+function mainWindowShown(): boolean {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized())
+}
+function gitWindowShown(): boolean {
+  return toolWindows.list().some(entry => entry.kind === 'git' && entry.window.isVisible() && !entry.window.isMinimized())
+}
+/** Git refreshes while the main window or a Git tab's window is on screen, and pauses when none is. */
+function recomputeGitPause(): void {
+  gitService?.setPaused(!mainWindowShown() && !gitWindowShown())
+}
+/** The main window or a tool tab's window, by its webContents id. */
+function shellWindowByContentsId(id: number): BrowserWindow | null {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id) return mainWindow
+  return toolWindows.list().find(entry => entry.window.webContents.id === id)?.window ?? null
+}
+function createToolWindow(profileId: string, tabId: string, kind: string, saved: ToolWindowBounds | undefined, atCursor: boolean): BrowserWindow {
+  if (shuttingDown()) throw new Error('The application is shutting down')
+  const width = saved?.width ?? (kind === 'git' ? 1000 : 900), height = saved?.height ?? 720
+  const cursor = atCursor ? screen.getCursorScreenPoint() : null
+  const position = cursor ? { x: cursor.x - Math.min(80, Math.floor(width / 4)), y: cursor.y - 12, width, height } : saved
+  const window = new BrowserWindow({
+    width, height, minWidth: 420, minHeight: 300,
+    show: false, backgroundColor: '#0b1020', icon: iconPath(),
+    title: toolWindowTitle(profileId, tabId),
+    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
+  })
+  if (position) {
+    const display = cursor ? screen.getDisplayNearestPoint(cursor) : screen.getDisplayMatching(position)
+    window.setBounds(fitToolWindow(position, display.workArea))
+  }
+  const rememberBounds = (): void => {
+    if (!window.isDestroyed() && !window.isMinimized()) projectToolService?.setToolWindowBounds(profileId, tabId, window.getNormalBounds())
+  }
+  hardenPopoutWindow(window)
+  // A File tab shows email bodies in a sandboxed srcdoc frame, as in the main window; no other frame may load.
+  window.webContents.on('will-frame-navigate', event => {
+    if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
+  })
+  window.webContents.on('render-process-gone', () => { if (!window.isDestroyed()) window.destroy() })
+  window.once('ready-to-show', () => {
+    if (window.isDestroyed()) return
+    focusSessionWindow(window)
+    rememberBounds()
+  })
+  window.on('move', rememberBounds)
+  window.on('resize', rememberBounds)
+  window.on('close', rememberBounds)
+  window.on('focus', () => { if (kind === 'git') gitService?.requestRefresh(profileId) })
+  for (const event of ['show', 'hide', 'minimize', 'restore'] as const) window.on(event as 'show', () => recomputeGitPause())
+  window.on('closed', () => recomputeGitPause())
+  window.loadFile(rendererPath('index.html')).catch(error => toolWindows.fail(tabId, error))
+  return window
 }
 const logBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
 // Shared by every session's browser and kept across launches, like one Chrome profile.
@@ -452,6 +837,7 @@ const sharedSitePermissions = (): SitePermissions => sitePermissions ??= new Sit
 let browserZoom: BrowserZoom | null = null
 const sharedBrowserZoom = (): BrowserZoom => browserZoom ??= new BrowserZoom(join(app.getPath('userData'), 'browser-zoom.json'), logBrowserError)
 const lastDockedToolSession = new Map<string, string>()
+const lastFocusedWorkspaceTab = new Map<string, string>()
 let focusedPeekTabId: string | null = null
 const sessionWindows = new Map<string, BrowserWindow>()
 
@@ -531,6 +917,15 @@ let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
 let configWriteQueue: Promise<void> = Promise.resolve()
 /** Set when an unreadable desktop.json could not be preserved: never replace the only copy. */
 let configWritesBlocked = false
+let workspaceUpgradeSource: Buffer | undefined
+let settingsWarning: string | undefined
+
+function useSettingsSnapshot(snapshot: DesktopConfigReadSnapshot, writesBlocked: boolean): void {
+  desktopConfig = snapshot.config
+  configWritesBlocked = writesBlocked || !!snapshot.readOnlyReason
+  settingsWarning = snapshot.readOnlyReason ?? (writesBlocked ? 'Settings are read-only until recovery is complete.' : undefined)
+  workspaceUpgradeSource = snapshot.upgradeWorkspaceDefaults ? snapshot.rawBytes ?? undefined : undefined
+}
 let pendingFallbackExclusiveCreate = false
 class FallbackDestinationChangedError extends Error {}
 let appLogWriteQueue: Promise<void> = Promise.resolve()
@@ -596,13 +991,27 @@ function requestSessionHistory(): void {
 }
 
 /**
- * Ctrl/Cmd+W and Ctrl/Cmd+T pressed in the main window belong to whatever has focus there: a session, or a tool tab.
+ * The main window routes both tab shortcuts by focus. A detached session routes Close by focus as well.
  * Only the page knows which, so a menu accelerator hands the key to it. Answers false when there is no page to ask.
  */
 function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | undefined): boolean {
-  const window = mainWindow
-  if (!triggeredByAccelerator || !window || window.isDestroyed() || BrowserWindow.getFocusedWindow() !== window) return false
+  if (!triggeredByAccelerator) return false
+  const window = BrowserWindow.getFocusedWindow()
+  if (!window || window.isDestroyed()) return false
+  if (window !== mainWindow && (key !== 'w' || !sessionWindowId(window.webContents))) return false
   window.webContents.send('desktop:tab-shortcut-request', key)
+  return true
+}
+
+/**
+ * Ctrl/Cmd+, from the menu while the main window has focus: the page may have a dialog open that this key must not get past,
+ * so it is handed to the page as well. Answers false when the key came from the mouse, another window, or no page.
+ */
+function forwardSettingsShortcut(triggeredByAccelerator: boolean | undefined): boolean {
+  if (!triggeredByAccelerator) return false
+  const window = BrowserWindow.getFocusedWindow()
+  if (!window || window.isDestroyed() || window !== mainWindow) return false
+  window.webContents.send('desktop:settings-shortcut-request')
   return true
 }
 
@@ -700,14 +1109,13 @@ function gitServiceInstance(): GitService | null {
       return executable ? { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') }) } : null
     },
     trustStore: gitTrustStore(),
+    worktreeGithubApi: (signal) => githubCliApi(app.getPath('userData'), signal),
     resolveProject: (profileId) => desktopConfig.profiles.find((profile) => profile.id === profileId)?.path ?? null,
     onProgress: (subscriberId, profileId, event) => {
-      const window = mainWindow
-      if (window && !window.isDestroyed() && window.webContents.id === subscriberId) window.webContents.send('desktop:git-progress', { profileId, event })
+      shellWindowByContentsId(subscriberId)?.webContents.send('desktop:git-progress', { profileId, event })
     },
     onChanged: (subscriberId, profileId, view) => {
-      const window = mainWindow
-      if (window && !window.isDestroyed() && window.webContents.id === subscriberId) window.webContents.send('desktop:git-changed', { profileId, view })
+      shellWindowByContentsId(subscriberId)?.webContents.send('desktop:git-changed', { profileId, view })
     },
     // A branch switch rewrites files, so it is refused while a session in the project is working and otherwise confirmed in a native window.
     sessionActivity: (profileId) => projectActivity(tabsState.tabs, profileId, Date.now()),
@@ -728,8 +1136,9 @@ function gitServiceInstance(): GitService | null {
     // Discarding saves a copy of each tracked file here first, and sends untracked files to the Recycle Bin (never deletes them outright).
     snapshotDirectory: join(app.getPath('userData'), 'git-discarded'),
     trash: (absolutePath) => shell.trashItem(absolutePath),
-    confirm: async (_profileId, request) => {
-      const window = mainWindow
+    confirm: async (_profileId, request, subscriberId) => {
+      // Asked over the window the request came from: a Git tab's own window, or the main one.
+      const window = (subscriberId === undefined ? null : shellWindowByContentsId(subscriberId)) ?? mainWindow
       if (!window || window.isDestroyed()) return false
       const answer = await dialog.showMessageBox(window, {
         type: request.danger ? 'warning' : 'question', buttons: [request.confirmLabel, 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
@@ -738,7 +1147,8 @@ function gitServiceInstance(): GitService | null {
       return answer.response === 0
     },
     // Hidden or minimized windows (including tray mode), shutdown and migration all pause refreshing.
-    shouldPause: () => shuttingDown() || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized(),
+    // A Git tab in its own window keeps refreshing while that window is on screen.
+    shouldPause: () => shuttingDown() || (!mainWindowShown() && !gitWindowShown()),
   })
   return gitService
 }
@@ -874,6 +1284,40 @@ function protectedCredentialPath(): string {
 // filename.
 const launchId = randomUUID()
 function browserSessionRoot(): string { return join(app.getPath('userData'), 'browser-sessions', launchId) }
+
+interface SessionToolLaunch {
+  env: NodeJS.ProcessEnv
+  bridge: PreparedSessionBridge
+}
+
+async function prepareSessionTools(tabId: string, profileId: string, policy: SessionToolsPolicy,
+  environment: NodeJS.ProcessEnv = {}): Promise<SessionToolLaunch | null> {
+  if (!sessionBrowserAllowed(policy)) return null
+  const env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, environment, logBrowserError, {
+    isolated: true, terminal: policy.cli === 'codex' || sessionTerminalAllowed(policy), copilotInstructions: !policy.cli,
+  })
+  const endpoint = env.COPILOT_DESKTOP_BROWSER_STATE!
+  const directory = dirname(endpoint)
+  try {
+    const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory, Boolean(env.COPILOT_DESKTOP_TERMINAL_HELPER))
+    return { env, bridge }
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(error => logBrowserError(String(error)))
+    throw error
+  }
+}
+
+function sessionToolSetupFailed(error: unknown): null {
+  logBrowserError(`Could not prepare this session's browser tools: ${String(error)}`)
+  return null
+}
+
+function sessionToolEnv(tools: SessionToolLaunch | null, desktop: NodeJS.ProcessEnv | null = null): NodeJS.ProcessEnv {
+  return { ...tools?.env, ...(desktop ? {
+    COPILOT_DESKTOP_CONTROL_STATE: desktop.COPILOT_DESKTOP_CONTROL_STATE,
+    COPILOT_DESKTOP_CONTROL_HELPER: desktop.COPILOT_DESKTOP_CONTROL_HELPER,
+  } : {}) }
+}
 
 /** A session gets desktop control's helper when Settings allows it and the session can run shell commands on this computer. */
 async function prepareDesktopControlEnvironment(tabId: string, preset: string | null, sideChat: boolean, environment: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv | null> {
@@ -1079,7 +1523,7 @@ function workflowDestinationBlocked(sessionId:string|null):boolean {
 }
 function followupReady(grant:FollowupGrant):boolean {
   const task=workflowViews().find(task=>task.id===grant.taskId),tab=task?followupTab(task):null
-  return Boolean(tab&&!automaticTurns.has(tab.id)&&!meetingOutbox.inTurn(tab.id)&&!meetingOutbox.readyTabs().includes(tab.id)
+  return Boolean(tab&&!automaticTurns.has(tab.id)&&!desktopSendTurns.has(tab.id)&&!desktopSendsStarting.has(tab.id)&&!meetingOutbox.inTurn(tab.id)&&!meetingOutbox.readyTabs().includes(tab.id)
     &&automaticProjectReady(grant.projectId)
     &&meetingPromptSettled(tab.id)&&sessionTaskAvailability(tab.id).result==='sent'&&!workflowDestinationBlocked(grant.sessionId))
 }
@@ -1332,6 +1776,51 @@ const reviewEnrollments=new Map<string,Promise<unknown>>()
 /** Where reviewer folders live: beside the desktop's data, never inside it, because the sandbox denies that folder. */
 function reviewerAreaBase():string{return join(dirname(app.getPath('userData')),`${basename(app.getPath('userData'))}-pr-reviewers`)}
 
+const tieredReviews = new TieredReviews(() => MAX_TEMP_REVIEWER_TABS - hiddenReviewerSlotsInUse(), () => broadcastState())
+let tieredStorage: Promise<string> | undefined
+
+function tieredReviewStorage(): Promise<string> {
+  return tieredStorage ??= openTieredReviewStorage(app.getPath('userData')).catch(error => {
+    tieredStorage = undefined
+    throw error
+  })
+}
+
+async function startTieredPrReview(url: string, profile: WorkspaceProfile, settings: TieredReviewSettings): Promise<void> {
+  if (profile.general || !desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
+  const pull = parseGithubPullUrl(url)
+  const canonicalUrl = `https://github.com/${pull.repository.toLowerCase()}/pull/${pull.number}`
+  const plan = tieredReviewPlan(settings)
+  const userData = app.getPath('userData')
+  const root = await tieredReviewStorage()
+  if (!desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
+  const run = tieredProvider({
+    root,
+    resolve: cli => otherCliResolution(cli),
+    catalog: getModelCatalog,
+  })
+  tieredReviews.start(profile.id, canonicalUrl, plan, {
+    async prepare(signal) {
+      const runner = await meetingGitRunner()
+      signal.throwIfAborted()
+      if (!runner) throw new Error('Git is unavailable')
+      const origin = await runner.run({ cwd: profile.path, args: ['remote', 'get-url', 'origin'], signal })
+      const originUrl = origin.stdout.toString('utf8').trim()
+      if (origin.exitCode !== 0 || githubRemoteRepository(originUrl) !== pull.repository.toLowerCase()) {
+        throw new Error('The selected workspace must have this GitHub repository as its origin')
+      }
+      const api = await githubCliApi(userData, signal)
+      const revision = await readTieredRevision(api, canonicalUrl)
+      if (!revision) throw new Error('Tiered reviews require an open pull request with its head and base in this repository')
+      return prepareTieredInput({ runner, root, origin: originUrl, revision, signal })
+    },
+    async verify(revision, signal) {
+      return sameTieredRevision(revision, await readTieredRevision(await githubCliApi(userData, signal), canonicalUrl, false))
+    },
+    run,
+  })
+}
+
 /**
  * Review a PR (docs/pr-loops-plan.md, Phases 2-3): the person's consent, a same-repository PR by the person's own account,
  * a project whose origin is that repository, the desktop's own clone at the PR head, a sandboxed session there with the
@@ -1359,9 +1848,16 @@ async function startPrReview(url:string,profileId?:string):Promise<{profileId:st
   // Recorded before anything is made: a second start of this review is refused, and a crash leaves nothing unaccounted for.
   const area=planReviewerArea(reviewerAreaBase()),launchId=basename(area.root)
   await clearDetachedReviewHold(store,pull.repository,pull.number,String(me.id))
-  await store.reserve({launchId,repository:pull.repository,number:pull.number,reviewer:String(me.id),project:resolve(profile.path),root:area.root,checkout:area.checkout,ref:area.ref})
+  // Claimed before the record exists: `reserve` adds it, then waits for the save, and a sweep in that wait must find it ours.
   reviewLaunches.add(launchId)
   currentRunReviewLaunchIds.add(launchId)
+  try{
+    await store.reserve({launchId,repository:pull.repository,number:pull.number,reviewer:String(me.id),project:resolve(profile.path),root:area.root,checkout:area.checkout,ref:area.ref})
+  }catch(error){
+    reviewLaunches.delete(launchId)
+    currentRunReviewLaunchIds.delete(launchId)
+    throw error
+  }
   let tabId:string|null=null
   try{
     await makeReviewerArea(area)
@@ -1421,6 +1917,8 @@ async function startPrReview(url:string,profileId?:string):Promise<{profileId:st
  */
 async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:import('./pr-loop-request.js').PrLoopRequest):Promise<MeetingResponse>{
   const profile=desktopConfig.profiles.find(candidate=>candidate.id===tab.workspaceProfileId),runner=await meetingGitRunner()
+  const tierSettings = profile?.tieredReview ?? desktopConfig.tieredReview
+  const tiered = asked.kind === 'review' && tierSettings.tier !== 'existing'
   let repository=asked.repository
   if(!repository){
     if(!profile||profile.general||!runner)return {ok:false,message:'Name the PR by its URL: this conversation is not in a project with a GitHub origin.'}
@@ -1434,11 +1932,12 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
     // "review my PR": the person's own open PR here. Several: they choose. None: like /review-pr, wait for the next one.
     if(!profile||profile.general)return {ok:false,message:'Ask from a Copilot tab in the project whose pull request should be reviewed.'}
     let listing:import('./pr-review-queue.js').QueueListing
-    try{listing=await reviewCandidates(profile.id)}catch(error){return {ok:false,message:`GitHub did not list the pull requests: ${error instanceof Error?error.message:'unknown error'}`}}
+    try{listing=await reviewCandidates(profile.id,tiered)}catch(error){return {ok:false,message:`GitHub did not list the pull requests: ${error instanceof Error?error.message:'unknown error'}`}}
     const mine=listing.pulls.filter(pull=>pull.reason===null)
     if(mine.length>1)return {ok:true,message:`You have ${mine.length} open pull requests here that can be reviewed: ${mine.slice(0,20).map(pull=>`#${pull.number} ${pull.title}`).join('; ')}. Tell the person to say which one, for example "review PR ${mine[0]!.number}".`}
     if(mine.length===1){asked={...asked,number:mine[0]!.number}}
     else{
+      if (tiered) return { ok: false, message: 'No open pull request of yours is available for a tiered review in this workspace.' }
       try{await (await openReviewQueue()).enable(profile.id,repository);broadcastState()}
       catch(error){return {ok:false,message:`No open pull request of yours here can be reviewed now, and new ones could not be watched: ${error instanceof Error?error.message:'unknown error'}`}}
       return {ok:true,message:`No open pull request of yours in ${repository} can be reviewed now, so the desktop waits for the next one: each new PR of yours here gets a sandboxed review loop in its own tab as it opens. Say "stop reviewing new PRs" to turn that off.`}
@@ -1457,6 +1956,15 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
     repository=own;asked={...asked,number:found[0]!.number}
   }
   const number=asked.number as number,url=`https://github.com/${repository}/pull/${number}`
+  if (tiered) {
+    if (!profile || profile.general) return { ok: false, message: 'Start a tiered review from the workspace that owns the PR.' }
+    try {
+      await startTieredPrReview(url, profile, tierSettings)
+      return { ok: true, message: `Started a ${REVIEW_TIER_LABEL[tierSettings.tier]} review of PR #${number}. The assigned providers receive the PR diff and relevant code for analysis. Track the run and results in Tasks.` }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'The tiered review could not start.' }
+    }
+  }
   if(asked.kind==='review'){
     // A PR asked for by number that GitHub does not know yet (it is being created in another tab) is waited for.
     const exists=await api(`repos/${repository}/pulls/${number}`).then(()=>true,(error:unknown)=>error instanceof GithubReadFailed&&error.status===404?false:true)
@@ -1492,7 +2000,7 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
   }catch(error){return {ok:false,message:`The fix loop did not start: ${error instanceof Error?error.message:'unknown error'}`}}
 }
 /** Every open PR of a project's repository (all pages), each with why it cannot be reviewed, if it cannot. */
-async function reviewCandidates(profileId:string):Promise<import('./pr-review-queue.js').QueueListing>{
+async function reviewCandidates(profileId:string,advisory=false):Promise<import('./pr-review-queue.js').QueueListing>{
   const profile=desktopConfig.profiles.find(candidate=>candidate.id===profileId),runner=await meetingGitRunner()
   if(!profile||profile.general)throw new Error('Choose a project first')
   if(!runner)throw new Error('Git is not available')
@@ -1506,7 +2014,7 @@ async function reviewCandidates(profileId:string):Promise<import('./pr-review-qu
   const pulls=(pages as unknown[][]).flat().filter((pull):pull is Record<string,any>=>!!pull&&typeof pull==='object'&&Number.isSafeInteger((pull as {number?:unknown}).number))
   return {repository,pulls:pulls.map(pull=>({
     number:pull.number,title:typeof pull.title==='string'?pull.title.slice(0,200):'',author:typeof pull.user?.login==='string'?pull.user.login:'',
-    url:`https://github.com/${repository}/pull/${pull.number}`,reason:reviewCandidateReason(pull,me.id as number,loops.has(pull.number)),
+    url:`https://github.com/${repository}/pull/${pull.number}`,reason:reviewCandidateReason(pull,me.id as number,!advisory&&loops.has(pull.number)),
     // An unreadable date counts as old: it never starts a review by itself.
     createdAt:Number.isFinite(Date.parse(pull.created_at))?Date.parse(pull.created_at):0}))}
 }
@@ -1654,7 +2162,7 @@ const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>{
   else if(item&&tabsState.tabs.some(tab=>tab.id===item.tabId))activateSessionTab(item.tabId)
   else restoreMainWindow()
 }))
-function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[]):workflowAttention(tabsState.tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews())}
+function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[],Date.now(),{keepGoing:view.keepGoing??[],schedules:view.schedules??[]}):workflowAttention(tabsState.tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews(),Date.now(),{keepGoing:keepGoingViews(),schedules:scheduleViewsNow()})}
 function workflowViews(): import('./workflow-types.js').WorkflowTask[] {
   try { return workflowResources.views(workflowStore?.list()??[],new Set(tabsState.tabs.map(tab=>tab.lastSessionId).filter((id):id is string=>id!==null))) }
   catch { workflowError = 'Task tracking is unavailable. Your terminal sessions remain usable.'; return [] }
@@ -1664,8 +2172,32 @@ function navigableSessionIds(): ReadonlySet<string> {
   return new Set(tabsState.tabs.filter(tab => !sessionWindows.has(tab.id) && !tab.tempReviewer).map(tab => tab.id))
 }
 
-function snapshot(windowSessionId?: string): DesktopState {
+function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
+  stripRetentionPass()
+  return { tabs: state.tabs.map(tab => tab.cli === 'codex'
+    ? { ...tab, terminalAccess: projectToolService?.codexTerminalAccess(tab.id)
+      ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
+    : { ...tab }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
+}
+
+/**
+ * Before the runs are read: the hub forgets meetings past their linger time first, so the ended hidden-reviewer runs of
+ * a forgotten meeting go on the same pass, and the strip's removed items are kept only while their record is.
+ */
+function stripRetentionPass(): void {
+  meetingHub.prune()
+  meetingReviewers.forgetEndedWithoutMeeting((meetingId) => meetingHub.has(meetingId))
+  stripRetention.prune({
+    meeting: (id) => meetingHub.has(id),
+    group: (id) => tempReviewers.group(id) !== null || meetingReviewers.group(id) !== null,
+  })
+}
+
+function snapshot(windowSessionId?: string, windowData = sessionWindowData()): DesktopState {
   const navigable = navigableSessionIds()
+  const tasks = workflowViews()
+  const schedules = scheduleViewsNow()
+  const availability = desktopSendAvailability(tasks)
   return {
     ...state,
     sessionNavigation: {
@@ -1675,12 +2207,14 @@ function snapshot(windowSessionId?: string): DesktopState {
     poppedOutTabIds: [...sessionWindows.keys()],
     ...(windowSessionId ? { windowSessionId } : {}),
     profiles: state.profiles.map((profile) => ({ ...profile, tabs: profile.tabs.map((tab) => ({ ...tab })) })),
-    tabs: state.tabs.map((tab) => ({ ...tab })),
+    ...sessionWindowChatState(windowSessionId ?? mainChatOwnerTabId(), windowData),
     recentLogs: [...state.recentLogs],
     newSessionPrivateOverrides: desktopConfig.browserOverrides === 'private',
-    meetings: meetingViews(),
-    tempReviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()],
-    workflowTasks: workflowViews(),
+    // The strip's history leaves out closed meetings the person removed; other readers use meetingViews() itself.
+    meetings: stripRetention.meetings(meetingViews()),
+    tieredReviews: tieredReviews.views(),
+    tieredReviewDefault: desktopConfig.tieredReview,
+    workflowTasks: tasks,
     workflowFollowups: followupViews(),
     workflowPrPosts: prPostViews(),
     workflowPrPostsError: prPostsError,
@@ -1688,9 +2222,19 @@ function snapshot(windowSessionId?: string): DesktopState {
     workflowFollowupError: followupError,
     workflowAutomation: automationViews(),
     workflowAutomationError: automationError,
+    projectSchedules: projectSchedules?.list().map(({ snapshot, text, ...row }) => ({ ...row, preview: text.slice(0, 160) })) ?? [],
+    projectScheduleError: projectScheduleError ?? null,
     workflowAutomaticPaused: workflowsPaused(),
     workflowPausedProjects: state.profiles.filter(p=>automations?.projectPaused(p.id)).map(p=>p.id),
     workflowDeliveries: deliveryViews(),
+    keepGoing: keepGoingViews(),
+    desktopSendAvailability: availability,
+    schedules: schedules.map(schedule => {
+      if (schedule.pending?.hold !== 'target') return schedule
+      const reason = heldRecipientRefusal(schedule.sessionId, availability).reason
+      return reason ? { ...schedule, pending: { ...schedule.pending, sendBlocked: reason } } : schedule
+    }),
+    scheduleError,
     workflowDeliveryError: deliveryError??(meetingDeliveryNotices.size?`${meetingDeliveryNotices.size} meeting handoff(s) are waiting: ${[...meetingDeliveryNotices.values()][0]}. Other handoffs and recovery controls remain available.`:null),
     workflowError: workflowError ?? workflowNotice,
     meetingToolsUrl: guestMcp.url(),
@@ -1708,8 +2252,15 @@ function syncWorkspaceState(): void {
 }
 
 function syncTabState(): void {
-  state.tabs = tabsState.tabs.map((tab) => ({ ...tab }))
+  state.tabs = tabsState.tabs.map(tab => {
+    const session = managedTabs.get(tab.id)?.session
+    if (session?.displayReady) return { ...tab, displayReady: true }
+    if (session?.screenActivity) return { ...tab, screenActivity: session.screenActivity }
+    return { ...tab }
+  })
   state.activeTabId = tabsState.activeTabId
+  const active = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
+  if (active && !active.tempReviewer) lastFocusedWorkspaceTab.set(active.workspaceProfileId, active.id)
   sessionNavigation.record(tabsState)
 }
 
@@ -1718,8 +2269,10 @@ function broadcastState(): void {
   const { main } = visibleSessionTabs(tabsState)
   if (main && !main.tempReviewer && !main.reviewer && !sessionWindows.has(main.id)) lastDockedToolSession.set(main.workspaceProfileId, main.id)
   projectToolService?.refreshConnections()
-  const shared=snapshot()
-  if(workflowAttentionReady)workflowNotifications.update(attentionItems(shared),desktopConfig.notifications)
+  const windowData = sessionWindowData()
+  const shared=snapshot(undefined, windowData)
+  // Desktop notifications include background seats hosted in any window.
+  if (workflowAttentionReady) workflowNotifications.update(attentionItems({ ...shared, tabs: windowData.tabs }), desktopConfig.notifications)
   const window = mainWindow
   if (window && !window.isDestroyed() && isLauncherShellUrl(window.webContents.getURL(), shellUrl())) {
     window.webContents.send('desktop:state-changed', shared)
@@ -1727,9 +2280,14 @@ function broadcastState(): void {
   for (const [tabId, popout] of sessionWindows) {
     if (!popout.isDestroyed() && isLauncherShellUrl(popout.webContents.getURL(), shellUrl())) {
       popout.setTitle(`${state.tabs.find(tab => tab.id === tabId)?.title ?? 'Session'} — Copilot CLI Desktop`)
-      popout.webContents.send('desktop:state-changed', {...shared,windowSessionId:tabId})
+      popout.webContents.send('desktop:state-changed', { ...shared, windowSessionId: tabId, ...sessionWindowChatState(tabId, windowData) })
     }
   }
+  notifyToolWindows()
+  // Refresh open windows when the next finished item leaves the strip, even if nothing else happens until then.
+  const deadlines = [meetingHub.nextForgetAt(), stripRetention.nextGroupDeadline(windowData.reviewerGroups, (id) => meetingHub.has(id))]
+    .filter((deadline): deadline is number => deadline !== null)
+  stripRetention.arm(deadlines.length ? Math.min(...deadlines) : null, () => broadcastState())
 }
 
 function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefined {
@@ -1740,6 +2298,20 @@ function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefin
 // state update. Ignore stale input/resize messages from the previous terminal.
 function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
   return (sessionWindows.get(tabId) ?? mainWindow)?.webContents === event.sender
+}
+
+function mainChatOwnerTabId(): string | undefined {
+  const { main } = visibleSessionTabs(tabsState, null, desktopConfig.activeProfileId)
+  return main && !sessionWindows.has(main.id) ? main.id : undefined
+}
+
+function sessionWindowChatState(ownerTabId: string | undefined, { tabs, reviewerGroups }: ReturnType<typeof sessionWindowData>) {
+  const { otherChatGroups, shown } = windowReviewerGroups(reviewerGroups, ownerTabId, stripRetention, (id) => meetingHub.has(id))
+  return {
+    tabs: tabs.filter(tab => !tab.tempReviewer || !otherChatGroups.has(tab.tempReviewer.groupId)),
+    tempReviewerGroups: shown,
+    sessionChats: ownerTabId === undefined ? [] : meetingHub.chatViews(ownerTabId),
+  }
 }
 
 /** The shell's own pop-out windows load only its page and grant nothing. */
@@ -1805,27 +2377,41 @@ function dockSessionTab(tabId: string): DesktopState {
  * `onFailure` undoes it before the next queued write copies the config: a change that fails to save
  * is never written by another write.
  */
-async function persistConfig(change?: () => void, onFailure?: () => void): Promise<void> {
-  if (configWritesBlocked) {
-    change?.()
-    return
-  }
+async function persistConfig(change?: () => void, onFailure?: () => void, whenBlocked: 'reject' | 'memory' = 'reject'): Promise<void> {
+  let started = false
   const { operation, queue } = queueConfigWrite(
     configWriteQueue,
     async () => {
       if (configWritesBlocked) {
-        change?.()
+        if (whenBlocked === 'memory') change?.()
+        else if (change) throw new Error(settingsWarning ?? 'Desktop settings are read-only until recovery is complete.')
         return
       }
+      started = true
       change?.()
       const nextConfig = structuredClone(desktopConfig)
       if (!pendingFallbackExclusiveCreate) {
-        await writeDesktopConfig(configPath(), nextConfig)
+        // Every writer passes this gate until a verified upgrade actually reaches disk.
+        try {
+          await writeDesktopConfig(configPath(), nextConfig, workspaceUpgradeSource)
+          workspaceUpgradeSource = undefined
+          settingsWarning = undefined
+        } catch (error) {
+          if (error instanceof WorkspaceSourceChangedError) {
+            configWritesBlocked = true
+            settingsWarning = 'Desktop settings changed on disk. Restart to load the restored settings.'
+          } else if (workspaceUpgradeSource) {
+            settingsWarning = 'Could not back up and upgrade workspace settings. Desktop will retry on the next save.'
+          }
+          throw error
+        }
+        legacyTabSanitizationUnflushed = false
         return
       }
       try {
         await writeDesktopConfigExclusive(configPath(), nextConfig)
         pendingFallbackExclusiveCreate = false
+        legacyTabSanitizationUnflushed = false
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
           pendingFallbackExclusiveCreate = false
@@ -1835,11 +2421,10 @@ async function persistConfig(change?: () => void, onFailure?: () => void): Promi
         throw error
       }
     },
-    onFailure,
+    () => { if (started) onFailure?.() },
   )
   configWriteQueue = queue
   await operation
-  legacyTabSanitizationUnflushed = false
 }
 
 /**
@@ -1852,21 +2437,30 @@ async function persistConfig(change?: () => void, onFailure?: () => void): Promi
  * when this runs.
  */
 function persistProfileTabs(): void {
+  writeProfileTabsIntoConfig()
+  void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
+}
+
+/** Copies the open tabs into their profiles' saved tabs, ready for the next config write. */
+function writeProfileTabsIntoConfig(): void {
   const rawActive = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
   const activeForPersist = rawActive?.tempReviewer
     ? (visibleSessionTabs(tabsState).main?.id ?? null)
     : rawActive?.reviewer
       ? (tabsState.tabs.find((tab) => tab.workspaceProfileId === rawActive.workspaceProfileId && !tab.remote && !tab.tempReviewer && !tab.reviewer)?.id ?? null)
       : tabsState.activeTabId
+  const activeWorkspaceForPersist = tabsState.tabs.find((tab) => tab.id === activeForPersist)?.workspaceProfileId
   for (const profile of desktopConfig.profiles) {
     if (!profilesWithSessionTabs.has(profile.id)) continue
+    const focusedTabId = activeWorkspaceForPersist === profile.id ? activeForPersist : lastFocusedWorkspaceTab.get(profile.id)
     profile.tabs = tabsState.tabs
       .filter((tab) => tab.workspaceProfileId === profile.id && !tab.remote && !tab.tempReviewer && !tab.reviewer && !(tab.lastSessionId && knownReviewerSessionIds.has(tab.lastSessionId)))
       .map((tab) => {
-        const parentSessionId = tabsState.tabs.find((parent) => parent.id === tab.sideParentTabId)?.lastSessionId
+        const parent = tabsState.tabs.find(candidate => candidate.id === tab.sideParentTabId)
         return {
           title: tab.title,
           lastSessionId: tab.lastSessionId,
+          ...(!tab.sideChat ? { catalogId: desktopCatalogId(tab), lastActivityAt: tab.lastActivityAt } : {}),
           ...(tab.cli ? { cli: tab.cli } : {}),
           ...(tab.cli && tab.otherCliConfig && Object.keys(tab.otherCliConfig).length > 0 ? { otherCliConfig: tab.otherCliConfig } : {}),
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
@@ -1875,18 +2469,20 @@ function persistProfileTabs(): void {
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
           ...(tab.renamePending ? { renamePending: true as const } : {}),
           ...(tab.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
-          ...(tab.id === activeForPersist ? { active: true as const } : {}),
+          ...(tab.moveOnResume ? { moveOnResume: true as const } : {}),
+          ...(tab.id === focusedTabId ? { active: true as const } : {}),
           ...(tab.browserProfileId ? { browserProfileId: tab.browserProfileId } : {}),
           ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
           ...(tab.lastSessionId && tab.sessionPermissionMode && !tab.sideChat
             ? { sessionPermissionMode: tab.sessionPermissionMode }
             : {}),
           ...(tab.sideChat ? { sideChat: true as const } : {}),
-          ...(parentSessionId ? { sideParentSessionId: parentSessionId } : {}),
+          ...(parent?.lastSessionId ? { sideParentSessionId: parent.lastSessionId }
+            : parent?.browserProfileId ? { sideParentBrowserProfileId: parent.browserProfileId } : {}),
+          ...(tab.sideChat && tab.sideForkSourceId ? { sideForkSourceId: tab.sideForkSourceId } : {}),
         }
       }).concat(unrestoredProfileTabs.get(profile.id) ?? [])
   }
-  void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
 }
 
 function loginItemOptions(): { path: string; args: string[] } {
@@ -1922,6 +2518,26 @@ function applyGlobalShortcut(enabled: boolean): void {
     }
     restoreMainWindow()
   })
+}
+
+// A launcher click can arrive while login startup is still preparing the window.
+let foregroundRequested = false
+
+function handleSecondInstance(args: string[], platform = process.platform): void {
+  if (platform === 'linux') {
+    if (args.includes(BACKGROUND_START_ARGUMENT) || shuttingDown()) return
+    if (!mainWindow) {
+      foregroundRequested = true
+      return
+    }
+  }
+  restoreMainWindow()
+}
+
+function consumeStartupVisibility(startHidden: boolean): boolean {
+  const reveal = !startHidden || foregroundRequested
+  foregroundRequested = false
+  return reveal
 }
 
 function restoreMainWindow(): void {
@@ -2064,7 +2680,7 @@ function activeAccessLabel(): string {
   if (activeTab?.cli) return `Set in ${sessionCliLabel(activeTab.cli)}`
   const preset = activeTab?.sessionPermissionPreset
     ?? activeWorkspaceProfile(desktopConfig)?.permissionPreset
-    ?? 'default'
+    ?? desktopConfig.workspaceDefaults.permissionPreset
   return describeSessionPermission(preset, activeTab?.sessionPermissionMode ?? null).label
 }
 
@@ -2216,6 +2832,8 @@ interface SessionSpawnPlan {
   nameSession?: boolean
   /** A fresh launch takes this id instead of a new one: a session that was never stored keeps its id. */
   sessionId?: string
+  /** A resume moves the session to this folder (`-C`) instead of the one Copilot last ran it in: set after a repair. */
+  changeDirectory?: string
 }
 
 /**
@@ -2321,7 +2939,10 @@ async function buildSessionSpawnPlan(
     resolution.pathAdditions,
   )
   if (!connectSessionId && shouldProvisionCliSkills('copilot', environment as NodeJS.ProcessEnv)) {
-    await provisionPrWorkflowSkillsForCli('copilot', bundledPrWorkflows().tools, environment as NodeJS.ProcessEnv).catch(async (error) => {
+    await provisionPrWorkflowSkillsForCli('copilot', bundledPrWorkflows().tools, environment as NodeJS.ProcessEnv).then(() => {
+      skillProvisioningFailed.delete('copilot')
+    }, async (error) => {
+      skillProvisioningFailed.set('copilot', String(error))
       await writeAppLog(`Could not provision PR workflow skills for Copilot CLI: ${String(error)}`).catch(() => {})
     })
   }
@@ -2387,6 +3008,7 @@ function finalizeSessionArgs(
     // continue to work even if the CLI's default or saved setting is off.
     '--mouse=on',
     ...identity,
+    ...(plan.changeDirectory && !freshSession && !plan.connectSessionId ? ['-C', plan.changeDirectory] : []),
     ...plan.attachmentPaths.map((path) => `--attachment=${path}`),
     ...launchArgs.map((argument) => argument === '--worktree' && worktreeName ? `--worktree=${worktreeName}` : argument),
     ...(plan.connectSessionId
@@ -2409,6 +3031,7 @@ async function applySessionCwd(id: string, session: PtySession, cwd: string | nu
   if (gitDir) sessionWorktreeGitDirs.set(id, gitDir)
   else sessionWorktreeGitDirs.delete(id)
   tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id ? { ...candidate, sessionCwd: cwd, worktree } : candidate) }
+  meetingHub.setPartyFolder(id, cwd ?? coWorkTabFolder(id))
   linkTaskContext(id)
   syncTabState()
   broadcastState()
@@ -2515,19 +3138,42 @@ async function refreshWorktreeBranches(): Promise<void> {
  * id but is backed by a brand-new `PtySession` instance. */
 function wireSessionEvents(id: string, session: PtySession): void {
   deliveryGrants.delete(id)
+  // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
+  endDesktopSends(id, 'closed')
+  followUpConfirmations.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
+  // Each new process of another CLI starts with an empty prompt and no trust screen seen yet.
+  if (wiredTab?.cli) otherCliInput.set(id, { session, draft: new PromptDraft(), trust: new TrustScreenTracker() })
+  else {
+    otherCliInput.delete(id)
+    quoteTrust.set(session, new TrustScreenTracker())
+  }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
     deliveryGrants.delete(id)
+    endDesktopSends(id, 'changed')
+    followUpConfirmations.clear(id)
     meetingReader(id).reset(reason)
+  })
+  session.on('screen-activity', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
+  })
+  session.on('display-ready', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
+  })
+  session.on('delivery-binding-changed', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
   session.on('activity', () => {
     if (managedTabs.get(id)?.session !== session) return
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === id ? { ...tab, activity: session.activity } : tab) }
+    // The detail event follows this broadcast. Drop the prior turn's tools immediately.
+    tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
+      ? { ...tab, activity: session.activity, activityDetail: session.activity === 'working' ? tab.activityDetail ?? null : null }
+      : tab) }
     gitResolvers.observe(sessionStateOf)
     syncTabState()
     broadcastState()
@@ -2555,9 +3201,9 @@ function wireSessionEvents(id: string, session: PtySession): void {
       }
     }
   })
-  session.on('session-record', (line: string, live: boolean) => {
+  session.on('session-record', (line: string, live: boolean, recordEnd: number) => {
     if (managedTabs.get(id)?.session !== session) return
-    onMeetingRecord(id, line, live)
+    onMeetingRecord(id, line, live, recordEnd)
   })
   session.on('activity-detail', () => {
     if (managedTabs.get(id)?.session !== session) return
@@ -2581,26 +3227,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     if (tempSeat && tempSeat.group.stage !== 'ended' && !tempSeatLaunchCancelled(tempSeat.seat)) {
       if (status === 'approval-needed') { tempSeat.seat.needsAttention = true; tempReviewers.wakeAll() }
       else if (status === 'running') { tempSeat.seat.needsAttention = false }
-      else if (!shuttingDown() && (status === 'crashed' || status === 'completed') && (tempSeat.seat.lifecycle === 'starting' || tempSeat.seat.lifecycle === 'running')) {
-        const expectedRound = tempSeat.group.round
-        const expectedGeneration = tempSeat.seat.generation
-        const eventArea = tempSeat.seat.area
-        const eventLaunchId = tempSeat.seat.launchId
-        clearTempSeatTimer(tempSeat.seat)
-        if (session.lastSessionId) tempSeat.seat.lastSessionId = session.lastSessionId
-        const pidToKill = pidBeforeStatus ?? session.processId
-        void (async () => {
-          if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
-          if (tempSeat.seat.generation === expectedGeneration) {
-            await cleanupReviewerSeatCredentials(eventArea).catch(() => {})
-            if (eventLaunchId) await reviewReservations()?.setCodexAuthSync(eventLaunchId, null).catch(() => {})
-          }
-          await reconcileTempReviewerSeatEvidence(tempSeat.group, tempSeat.seat, status, {
-            expectedRound,
-            expectedGeneration,
-          })
-        })()
-      }
+      else if (status === 'crashed' || status === 'completed') settleEndedTempSeat(tempSeat, status, pidBeforeStatus ?? session.processId, session.lastSessionId)
     }
     if (managedTabs.get(id)?.session === session && (status === 'completed' || status === 'crashed')) {
       void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
@@ -2616,6 +3243,10 @@ function wireSessionEvents(id: string, session: PtySession): void {
   })
   session.on('log', (chunk: string) => {
     sessionLastOutputAt.set(id, Date.now())
+    transferGrants.get(session)?.trust?.noteOutput(chunk)
+    quoteTrust.get(session)?.noteOutput(chunk)
+    const otherInput = otherCliInput.get(id)
+    if (otherInput?.session === session) otherInput.trust.noteOutput(chunk)
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
     tabsState = touchTab(tabsState, id)
@@ -2627,18 +3258,23 @@ function wireSessionEvents(id: string, session: PtySession): void {
   session.on('session-id', (sessionId: string) => {
     if (managedTabs.get(id)?.session !== session) return
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
+    if (previous !== sessionId) transferGrants.delete(session)
     if (previous && previous !== sessionId) {
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
       cancelHeldInput(id,true)
+      endDesktopSends(id, 'changed')
       endAutomatic(id,false);endMeetingJournal(id,false)
       sessionLastOutputAt.delete(id)
+      meetingHub.closeChatsForOwner(id)
       meetingHub.leave(id)
       meetingOutbox.forget(id)
       onMeetingCopilotSeatSwitched(id)
     }
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
+    if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
+      && isCatalogTab(tab, knownReviewerSessionIds)) void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
     if (!tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
     syncTabState()
     persistProfileTabs()
@@ -2650,6 +3286,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   })
   session.on('desktop-event', (event: DesktopEvent) => handleDesktopEvent(id, event))
   session.on('exit', (exit: PtySessionExit) => {
+    transferGrants.delete(session)
     if (managedTabs.get(id)?.session === session) {
       // Not for a session a restart already replaced: the tab's open turn would be the new session's.
       noteTurn((turns) => turns.tabClosed(id))
@@ -2657,7 +3294,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
       void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
     }
     usageService?.noteSourceChanged()
-    if (session.lastSessionId) {
+    if (managedTabs.get(id)?.session === session && session.lastSessionId) {
       tabsState = setTabSessionId(tabsState, id, session.lastSessionId)
       const tab = tabsState.tabs.find((candidate) => candidate.id === id)
       if (!tab?.remote && !tab?.cli) usageService?.associate(session.lastSessionId, tab?.sideChat === true)
@@ -2673,6 +3310,35 @@ function wireSessionEvents(id: string, session: PtySession): void {
     const window = sessionWindows.get(id) ?? mainWindow
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-exit', { tabId: id, exit })
   })
+}
+
+/**
+ * A temporary reviewer seat whose session ended: its process tree is ended, its credentials are cleaned while the seat is
+ * still on that generation, and its verdict is read from the PR. Not while the app quits, and not for a seat that is
+ * ended, being taken over, or already past its run.
+ */
+function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempReviewerSeat }, status: 'crashed' | 'completed',
+  pidToKill: number | null, lastSessionId: string | null): void {
+  const { group, seat } = tempSeat
+  if (shuttingDown() || group.stage === 'ended' || tempSeatLaunchCancelled(seat)) return
+  if (seat.lifecycle !== 'starting' && seat.lifecycle !== 'running') return
+  const expectedRound = group.round
+  const expectedGeneration = seat.generation
+  const eventArea = seat.area
+  const eventLaunchId = seat.launchId
+  clearTempSeatTimer(seat)
+  if (lastSessionId) seat.lastSessionId = lastSessionId
+  void (async () => {
+    if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
+    // In the seat's area queue: a round or Retry that takes the seat over (a new generation, perhaps in the same area)
+    // runs either before, and this leaves its files alone, or after this has finished.
+    await shutdownActiveReviewerSeats([{ seat, generation: expectedGeneration, area: eventArea, launchId: eventLaunchId }],
+      reviewReservations(), undefined, withTempSeatArea)
+    await reconcileTempReviewerSeatEvidence(group, seat, status, {
+      expectedRound,
+      expectedGeneration,
+    })
+  })()
 }
 
 function applySessionPermissionMode(id: string, session: PtySession, mode: SessionPermissionMode): void {
@@ -2705,6 +3371,7 @@ function workspacesInUse(): Set<string> {
     ...tabsState.tabs.map((tab) => tab.workspaceProfileId), ...startingWorkspaceSessions.keys(),
     ...desktopConfig.profiles.filter((profile) => profile.tabs.length > 0).map((profile) => profile.id),
     ...unrestoredProfileTabs.keys(),
+    ...(projectSchedules?.list().map(row => row.projectId) ?? []),
     ...(projectToolService?.projectsWithTools() ?? []),
   ])
 }
@@ -2713,12 +3380,14 @@ function workspacesInUse(): Set<string> {
  * Adds or selects a workspace. At the limit the least recently used idle workspace makes room, and gets the same
  * cleanup as one removed by hand, so nothing of it keeps running or is offered again under a project that is gone.
  */
-function activateWorkspace(folder: string, options: { general?: boolean } = {}): WorkspaceProfile {
+function activateWorkspace(folder: string, options: { general?: boolean; manualSessionStart?: boolean } = {}): WorkspaceProfile {
   return activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
     ...options,
     onEvicted: (evicted) => {
+      removeProjectSchedules(evicted.id)
       profilesWithSessionTabs.delete(evicted.id)
       unrestoredProfileTabs.delete(evicted.id)
+      lastFocusedWorkspaceTab.delete(evicted.id)
       observe(projectToolService?.removeProject(evicted.id) ?? Promise.resolve(), `Could not clean up the workspace ${evicted.name}`)
       void writeAppLog(`The workspace ${evicted.name} (${evicted.path}) was dropped to make room for ${folder}; it had no sessions or tools.`).catch(() => {})
     },
@@ -2768,13 +3437,17 @@ async function startSessionTab(
   titleOverride: string | null = null,
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
-  sideOptions: { sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+  sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+    /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
+    checkSwitch?: (cwd: string) => Promise<void>
+    /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
+    expectedActiveProfileId?: string | null
     /** A review loop's session: sandboxed, in the desktop's own clone of the PR, with its own Copilot home (pr-review-launch.ts). */
     reviewer?: { area: ReviewerArea; policy: ReviewerPolicy } } = {},
   sessionPermissionPresetOverride: PermissionPreset | null = null,
   sessionPermissionModeOverride: SessionPermissionMode | null = null,
   /** Called with the new tab's id the moment it is registered, before anything else can create a tab. */
-  onCreated: ((tabId: string) => void) | null = null,
+  onCreated: ((tabId: string, session: PtySession) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
@@ -2820,9 +3493,15 @@ async function startSessionTab(
   const sessionPermissionMode = connectSessionId || sideOptions.sideChat ? null : sessionPermissionModeOverride
   pendingSessionCreations++
   let plan: Awaited<ReturnType<typeof buildSessionSpawnPlan>>
-  let desktopEnvironment: NodeJS.ProcessEnv | null
+  let desktopEnvironment: NodeJS.ProcessEnv | null = null
+  let sessionTools: SessionToolLaunch | null = null
   try {
+    // Counted as starting first, so nothing slips in while the folder is checked.
+    if (!sideOptions.reviewer) await requireWorkspaceFolder(profile)
     plan = await buildSessionSpawnPlan(launchProfile, resumeMode, resumeSessionId, attachmentPaths, connectSessionId, sessionTitle)
+    if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) return snapshot()
+    if (sideOptions.scheduledSpawn && (copilotCapabilities.probeFailed || !copilotCapabilities.supportedOptions.includes('--interactive')))
+      throw new LaunchBlocked('This Copilot CLI needs --interactive support.')
     plan.nameSession = !autoTitle
     if (existingWorktree) plan.cwd = existingWorktree.root
     if (reusedSessionId) plan.sessionId = reusedSessionId
@@ -2834,67 +3513,92 @@ async function startSessionTab(
       plan.env = reviewerEnvironment(plan.env, reviewer.area.home, reviewer.area.github)
       plan.env = await prepareMeetingSessionEnvironment(reviewer.area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset: sessionPermissionPreset })
       await verifyReviewerPolicy(reviewer.area, reviewer.policy)
-      desktopEnvironment = null
-    } else {
-      plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), id, plan.env, logBrowserError)
+    } else if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, sessionToolSetupFailed)) {
+      sessionTools = await prepareSessionTools(id, profile.id, {
+        ...(sideOptions.sideChat ? { sideChat: true } : {}), remote: Boolean(connectSessionId), sessionPermissionPreset,
+      }, plan.env).catch(sessionToolSetupFailed)
+      if (sessionTools) plan.env = sessionTools.env
       plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), id).directory, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: Boolean(sideOptions.sideChat), remote: Boolean(connectSessionId), preset: sessionPermissionPreset }, bundledPrWorkflows())
-      desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
+      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
       if (desktopEnvironment) plan.env = desktopEnvironment
     }
+    if (sideOptions.checkSwitch) await sideOptions.checkSwitch(plan.cwd)
+  } catch (error) {
+    await sessionTools?.bridge.dispose()
+    throw error
   }
   finally { pendingSessionCreations-- }
   // Recheck after credential resolution: another creation or shutdown may
   // have completed during the await. Register the new tab synchronously.
-  if (shuttingDown()) throw new Error('The app is shutting down or updating')
-  if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
-  assertWorkspaceListed(profile)
-  const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
-  if (sideOptions.sideChat) args.push('--mode=interactive')
-  if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
+  if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) {
+    await sessionTools?.bridge.dispose()
+    meetingControl.forget(id)
+    await removeBrowserLaunch(app.getPath('userData'), launchId, id)
+      .catch((error) => writeAppLog(`Could not remove the unused session helpers for ${id}: ${String(error)}`))
+    return snapshot()
+  }
+  let session: PtySession
+  let nextTabs: typeof tabsState
+  try {
+    if (shuttingDown()) throw new Error('The app is shutting down or updating')
+    if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
+    assertWorkspaceListed(profile)
+    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
+    if (sideOptions.sideChat) args.push('--mode=interactive')
+    if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
 
-  const session = new PtySession({
-    file: plan.file,
-    args,
-    cwd: plan.cwd,
-    env: plan.env,
-    spawnPty: spawnNodePty,
-    worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
-    sessionId: deterministicSessionId,
-    discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,
-    // An unnamed session reaches the store only with its first prompt, which can come any time.
-    ...(worktreeName ? { discoverSessionIdFromStore: { root: copilotSessionRoot({ ...process.env, ...plan.env }), since: Date.now(), launchCwd: plan.cwd, worktreeName,
-      ...(plan.nameSession === false ? { timeoutMs: Number.POSITIVE_INFINITY } : {}) } } : {}),
-    monitorSessionPermissions: connectSessionId === null,
-  })
+    session = new PtySession({
+      file: plan.file,
+      args,
+      cwd: plan.cwd,
+      env: plan.env,
+      closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
+      toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
+      spawnPty: sideOptions.scheduledSpawn ?? spawnNodePty,
+      worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
+      sessionId: deterministicSessionId,
+      discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,
+      // An unnamed session reaches the store only with its first prompt, which can come any time.
+      ...(worktreeName ? { discoverSessionIdFromStore: { root: copilotSessionRoot({ ...process.env, ...plan.env }), since: Date.now(), launchCwd: plan.cwd, worktreeName,
+        ...(plan.nameSession === false ? { timeoutMs: Number.POSITIVE_INFINITY } : {}) } } : {}),
+      monitorSessionPermissions: connectSessionId === null,
+      ...(connectSessionId !== null ? { screenCli: 'copilot' as const } : {}),
+    })
+    nextTabs = createTab(tabsState, {
+      id,
+      title: connectSessionId ? `Remote ${connectSessionId.slice(0, 12)}` : sessionTitle,
+      ...(sideOptions.reviewer ? {} : { browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)) }),
+      workspaceProfileId: profile.id,
+      sessionPermissionPreset,
+      sessionPermissionMode,
+      permissionWarning: sideOptions.sideChat ? SIDE_CHAT_PERMISSION_WARNING : connectSessionId ? null : permissionCompatibilityWarning(sessionPermissionPreset!, copilotCapabilities),
+      remote: connectSessionId !== null,
+      cliVersion: plan.cliVersion,
+      lastSessionId: deterministicSessionId,
+      ...(sideOptions.sideChat ? { sideChat: true as const } : {}),
+      ...(sideOptions.sideParentTabId ? { sideParentTabId: sideOptions.sideParentTabId } : {}),
+      ...(sideOptions.reviewer ? { reviewer: true as const } : {}),
+      privateOverrides: !connectSessionId && !sideOptions.reviewer && (sideOptions.privateOverrides
+        ?? desktopConfig.browserOverrides === 'private'),
+      canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
+      ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
+      ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
+      autoTitle,
+    }, desktopConfig.maxSessionTabs)
+    onCreated?.(id, session)
+  } catch (error) {
+    await sessionTools?.bridge.dispose()
+    throw error
+  }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, resumeMode === 'picker')
+  if (sideOptions.scheduledSpawn) retainUnrestoredTabs(profile.id)
   profilesWithSessionTabs.add(profile.id)
-  if (deterministicSessionId && !connectSessionId) usageService?.associate(deterministicSessionId, sideOptions.sideChat === true)
+  if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
-  onCreated?.(id)
-  tabsState = createTab(tabsState, {
-    id,
-    title: connectSessionId ? `Remote ${connectSessionId.slice(0, 12)}` : sessionTitle,
-    ...(sideOptions.reviewer ? {} : { browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)) }),
-    workspaceProfileId: profile.id,
-    sessionPermissionPreset,
-    sessionPermissionMode,
-    permissionWarning: sideOptions.sideChat ? SIDE_CHAT_PERMISSION_WARNING : connectSessionId ? null : permissionCompatibilityWarning(sessionPermissionPreset!, copilotCapabilities),
-    remote: connectSessionId !== null,
-    cliVersion: plan.cliVersion,
-    lastSessionId: deterministicSessionId,
-    ...(sideOptions.sideChat ? { sideChat: true as const } : {}),
-    ...(sideOptions.sideParentTabId ? { sideParentTabId: sideOptions.sideParentTabId } : {}),
-    ...(sideOptions.reviewer ? { reviewer: true as const } : {}),
-    privateOverrides: !connectSessionId && !sideOptions.reviewer && (sideOptions.privateOverrides
-      ?? desktopConfig.browserOverrides === 'private'),
-    canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
-    ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
-    ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
-    autoTitle,
-  }, desktopConfig.maxSessionTabs)
-  desktopConfig.activeProfileId = profile.id
+  tabsState = sideOptions.scheduledSpawn ? { ...nextTabs, activeTabId: tabsState.activeTabId } : nextTabs
+  if (!sideOptions.scheduledSpawn) desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
   broadcastState()
@@ -2906,11 +3610,9 @@ async function startSessionTab(
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
-      if (!sideOptions.reviewer) {
-        await projectTools().startBridge(id, profile.id, browserSessionPaths(browserSessionRoot(), id).endpoint)
-      }
+      sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(id)
-      await session.start()
+      await session.start(sideOptions.checkSwitch)
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')
@@ -2918,7 +3620,7 @@ async function startSessionTab(
     })
     scheduleCopilotResolutionRefresh()
   } catch (error) {
-    await projectToolService?.stopBridge(id)
+    await sessionTools?.bridge.dispose()
     if (managedTabs.get(id)?.session === session) {
       await desktopControl?.forget(id)
       session.removeAllListeners()
@@ -2968,12 +3670,7 @@ function startCodexStartupUpdate(): void {
   }).then(status, () => status({ status: 'failed', message: 'Could not prepare the Codex CLI update.' }))
 }
 
-interface CachedModelCatalog {
-  providerKey: string
-  promise: Promise<CliModelOption[]>
-  models?: CliModelOption[]
-}
-const modelCatalogs = new Map<SessionCli, CachedModelCatalog>()
+const modelCatalogs = new ModelCatalogCache()
 let copilotModelCatalogRevision = 0
 
 function invalidateCopilotModelCatalog(): void {
@@ -2984,19 +3681,7 @@ function invalidateCopilotModelCatalog(): void {
 function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOption[]> {
   const provider = desktopConfig.provider
   const providerKey = cli === 'copilot' ? JSON.stringify(provider) : ''
-  const cached = modelCatalogs.get(cli)
-  if (!reload && cached?.providerKey === providerKey) return cached.promise
-  const entry: CachedModelCatalog = {
-    providerKey,
-    ...(cached?.providerKey === providerKey && cached.models ? { models: cached.models } : {}),
-    promise: load().catch(() => []).then((models) => {
-      entry.models = models
-      if (models.length === 0 && modelCatalogs.get(cli) === entry) modelCatalogs.delete(cli)
-      return models
-    }),
-  }
-  modelCatalogs.set(cli, entry)
-  return entry.promise
+  return modelCatalogs.get(cli, providerKey, reload, load)
 
   async function load(): Promise<CliModelOption[]> {
     const models = cli === 'copilot'
@@ -3021,8 +3706,9 @@ function persistReviewerSettings(
   return saveWithReviewerCatalogs(
     () => {
       const known: ReviewerModelCatalogs = {}
-      for (const [cli, entry] of modelCatalogs) {
-        if (entry.models) known[cli] = entry.models
+      for (const cli of SESSION_CLIS) {
+        const models = modelCatalogs.known(cli, cli === 'copilot' ? JSON.stringify(desktopConfig.provider) : '')
+        if (models) known[cli] = models
       }
       return { required: requiredClis(), known, copilotRevision: copilotModelCatalogRevision }
     },
@@ -3045,6 +3731,22 @@ async function listSessionClis(): Promise<SessionCliChoice[]> {
 /** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
 const claimedOtherCliSessions = new Set<string>()
 
+// Workspace-based discovery can swap IDs when fresh tabs overlap. Withhold summaries for both processes even after
+// one closes, since the surviving tab's guessed ID may still belong to the other process.
+const ambiguousCloseSummarySessions = new WeakSet<PtySession>()
+const discoveredCloseSummarySessions = new WeakSet<PtySession>()
+const verifiedCloseSummaryIds = new WeakMap<PtySession, string>()
+
+/**
+ * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
+ * the fork before it answers its id, so until the id is claimed a regular tab's search must not take it.
+ */
+const pendingCodexSideForks = new Map<string, number>()
+
+function codexSideForkPending(forkedFromId: string): boolean {
+  return pendingCodexSideForks.has(forkedFromId.toLowerCase())
+}
+
 function claimOtherCliSession(id: string): boolean {
   if (claimedOtherCliSessions.has(id) || tabsState.tabs.some((tab) => tab.lastSessionId === id)) return false
   claimedOtherCliSessions.add(id)
@@ -3061,7 +3763,10 @@ async function otherCliLaunchResolution(cli: OtherCli): Promise<AgentCliResoluti
     const prWorkflows = bundledPrWorkflows()
     await mkdir(prWorkflows.state, { recursive: true, mode: 0o700 }).catch(() => {})
     if (shouldProvisionCliSkills(cli, process.env)) {
-      await provisionPrWorkflowSkillsForCli(cli, prWorkflows.tools, process.env).catch(async (error) => {
+      await provisionPrWorkflowSkillsForCli(cli, prWorkflows.tools, process.env).then(() => {
+        skillProvisioningFailed.delete(cli)
+      }, async (error) => {
+        skillProvisioningFailed.set(cli, String(error))
         await writeAppLog(`Could not provision PR workflow skills for ${sessionCliLabel(cli)}: ${String(error)}`).catch(() => {})
       })
     }
@@ -3152,6 +3857,12 @@ function otherCliHelp(resolution: AgentCliResolution): Promise<string | null> {
   return help
 }
 
+async function supportsCodexInline(resolution: AgentCliResolution): Promise<boolean> {
+  if (resolution.cli !== 'codex') return false
+  const help = await otherCliHelp(resolution)
+  return help !== null && helpListsFlag(help, '--no-alt-screen')
+}
+
 /** Saved settings a launch could not apply; `fields` names each one so the user can clear just those. */
 class OtherCliSettingsError extends Error {
   constructor(message: string, readonly fields: IncompatibleField[]) { super(message) }
@@ -3183,38 +3894,242 @@ function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): 
   broadcastState()
 }
 
+/** A saved session was not started because the folder it would start in is missing: it is never started elsewhere. */
+class SessionFolderMissingError extends Error {
+  constructor(readonly problem: SessionFolderMissing) { super(sessionFolderMissingMessage(problem)) }
+}
+
+function sessionFolderMissingMessage(problem: SessionFolderMissing): string {
+  const next = 'Restore it and use Check again, or choose a replacement folder.'
+  if (problem.kind === 'workspace') return `The workspace folder ${problem.path} no longer exists. ${next}`
+  if (problem.kind === 'folder') return `The folder this session last ran in, ${problem.path}, no longer exists. ${next}`
+  if (problem.reason === 'unusable') {
+    return `${problem.path} cannot be used as a worktree of this project${problem.issue ? ` (${problem.issue})` : ''}. If the project or the worktree moved, run "git worktree repair" in the project folder, then use Check again.`
+  }
+  return `This session's worktree folder ${problem.path} no longer exists. ${next}`
+}
+
+const sessionFolderChecks: ReplacementChecks = {
+  isDirectory: async (path) => { try { return (await stat(path)).isDirectory() } catch { return false } },
+  linkedWorktree: (projectPath, path) => resolveLinkedWorktree(projectPath, path),
+  worktreeIssue: async (path) => (await inspectSessionWorktree(path, () => true).catch(() => null))?.issue ?? null,
+  sameFolder: sameFolderOnDisk,
+}
+
+/** A new session starts only in a workspace folder that exists; it is never started somewhere else instead. */
+async function requireWorkspaceFolder(profile: WorkspaceProfile): Promise<void> {
+  if (await sessionFolderChecks.isDirectory(profile.path)) return
+  throw new Error(`The workspace folder ${profile.path} no longer exists. Restore it, or open one of this workspace's saved sessions to choose a replacement folder.`)
+}
+
+/** The saved sessions of a workspace, shown or not yet restored: a repair of its folder applies to all of them. */
+function savedSessionsIn(profileId: string): number {
+  return tabsState.tabs.filter((tab) => tab.workspaceProfileId === profileId && !tab.tempReviewer && !tab.reviewer && !tab.remote).length
+    + (unrestoredProfileTabs.get(profileId)?.length ?? 0)
+}
+
+/** Why this tab cannot start where it would start, or null when it can. Checked before a start stops anything. */
+async function tabFolderProblem(tab: DesktopSessionTab, profile: WorkspaceProfile): Promise<SessionFolderMissing | null> {
+  if (tab.remote) return null
+  // A worktree the desktop made is known only from where Copilot last ran the session.
+  const sessionId = managedTabs.get(tab.id)?.session.lastSessionId ?? tab.lastSessionId
+  const recordedCwd = !tab.cli && !tab.sideChat && tab.launchWorktree && !tab.launchWorktreePath && sessionId
+    ? await storedSessionCwd(copilotSessionRoot(process.env), sessionId).catch(() => null)
+    : null
+  return sessionFolderProblem({
+    profilePath: profile.path, launchWorktreePath: tab.launchWorktreePath, sideChat: Boolean(tab.sideChat), recordedCwd,
+    sessions: savedSessionsIn(profile.id),
+  }, sessionFolderChecks)
+}
+
+function setFolderMissing(tabId: string, problem: SessionFolderMissing | null): void {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+  if (!tab || (!problem && !tab.folderMissing)) return
+  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+    if (candidate.id !== tabId) return candidate
+    const { folderMissing: _previous, ...rest } = candidate
+    return problem ? { ...rest, folderMissing: problem } : rest
+  }) }
+  syncTabState()
+  broadcastState()
+}
+
+/**
+ * The environment of another CLI's processes. A side chat gets no PR workflow helpers: like a Copilot side chat, it only
+ * reads and discusses.
+ */
+function otherCliEnvironment(cli: OtherCli, resolution: AgentCliResolution, sideChat: boolean, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const prWorkflows = bundledPrWorkflows()
+  const env = withNativeCliUpdatePreference(cli, desktopConfig, {
+    ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
+    ...(extraEnv ?? {}),
+    ...(sideChat ? {} : { COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools, COPILOT_DESKTOP_PR_STATE: prWorkflows.state }),
+  })
+  if (sideChat) {
+    // Not even ones the desktop itself inherited: emptied rather than left out, since a session's environment is laid
+    // over the desktop's own.
+    env.COPILOT_DESKTOP_PR_TOOLS = ''
+    env.COPILOT_DESKTOP_PR_STATE = ''
+  }
+  return env
+}
+
+/** Whether a main tab of this CLI offers to fork a side chat. */
+function otherCliCanFork(cli: OtherCli): boolean {
+  return isSideChatOtherCli(cli)
+}
+
+/**
+ * The root flags of a side chat of another CLI, built the same way for its fork, its first launch, a restart and a
+ * restore: the parent's model and effort, never its approval or sandbox settings, then the CLI's read-only
+ * restrictions. No meeting-tools address: a side chat only reads and discusses.
+ */
+async function otherCliSideChatArgs(cli: SideChatOtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined, cwd: string): Promise<string[]> {
+  assertSideChatFlags(cli, await otherCliHelp(resolution))
+  const configArgs = await otherCliLaunchArgs(cli, resolution, otherCliModelSelection(config))
+  if (cli === 'claude') return [...configArgs, ...CLAUDE_SIDE_CHAT_ARGS]
+  return codexSideChatRootArgs(resolution, configArgs, cwd, otherCliEnvironment(cli, resolution, true))
+}
+
+/**
+ * The folder a side chat of another CLI runs in: its parent's (or its own saved) worktree while that is still one of the
+ * project's, else the project folder. A worktree that is gone refuses: the CLI files the session under the folder it ran
+ * in, so another folder would not find it.
+ */
+async function otherCliSideChatFolder(profile: WorkspaceProfile, worktreePath: string | undefined): Promise<{ cwd: string; worktree: string | null }> {
+  if (!worktreePath) return { cwd: profile.path, worktree: null }
+  const linked = await resolveLinkedWorktree(profile.path, worktreePath)
+  if (!linked) throw new Error(`This side chat's worktree no longer exists: ${worktreePath}`)
+  return { cwd: linked.root, worktree: linked.root }
+}
+
+/**
+ * Checks that `sessionId` is stored by the CLI and ran in `cwd`. `role` names it in the refusal. Answers whether it is
+ * stored; a session that ran elsewhere, or whose folder cannot be read, throws.
+ */
+async function otherCliSessionInFolder(cli: SideChatOtherCli, sessionId: string, cwd: string, role: string): Promise<boolean> {
+  const folder = cli === 'claude' ? await claudeSessionCwd(sessionId) : await codexSessionCwd(sessionId)
+  if (folder === undefined) return false
+  if (folder === null) throw new Error(`Could not read which folder ${role} ${sessionId} ran in.`)
+  if (!samePath(folder, cwd)) throw new Error(`${role[0]!.toUpperCase()}${role.slice(1)} ${sessionId} ran in ${folder}, not in ${cwd}.`)
+  return true
+}
+
+/** What `startOtherCliTab` needs to open a side chat of another CLI, prepared by `forkOtherCliSideChat`. */
+interface OtherCliSideChatStart {
+  parentTabId: string
+  resolution: AgentCliResolution
+  /** From `otherCliSideChatArgs`, for this resolution and folder. */
+  launchArgs: string[]
+  /** The side chat's own session: the new id a Claude Code fork takes, or the id of the Codex fork already made. */
+  sessionId: string
+  /** Claude Code only: the stored session it forks from at launch. Left out, the side chat starts empty. */
+  forkFrom?: string
+  /** The parent's model and effort. */
+  config?: PerCliConfig
+}
+
+/** Refuses a side chat whose parent tab was closed, or already has one, while the fork was being prepared. */
+function assertSideChatParent(parentTabId: string): void {
+  if (!tabsState.tabs.some((tab) => tab.id === parentTabId)) throw new Error('The main session was closed before its side chat opened')
+  if (tabsState.tabs.some((tab) => tab.sideParentTabId === parentTabId)) throw new Error('This session already has a side chat. Close it before creating another fork.')
+}
+
+/**
+ * Forks a Claude Code or Codex main tab's stored session into a side chat beside it. The source must be stored and have
+ * run in the folder the side chat runs in (its parent's worktree, when it has one). A Codex fork is made first, through
+ * its app server, so the side chat knows its session id before it starts; Claude Code forks at launch into an id the
+ * desktop gives it. Claude Code stores a session only with its first prompt, so a Claude Code main tab's own session
+ * that has none yet has no history to copy: its side chat starts empty in that folder instead.
+ */
+async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOtherCli, sourceSessionId: string, title: string): Promise<DesktopState> {
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === parent.workspaceProfileId)
+  if (!profile) throw new Error('This session workspace is no longer available')
+  const label = sessionCliLabel(cli)
+  const { cwd, worktree } = await otherCliSideChatFolder(profile, parent.launchWorktreePath)
+  // The parent's own Claude Code session is looked up as the desktop spelled it at launch: Claude Code names its file by
+  // that spelling, which a case-sensitive file system would not find in another case.
+  const parentSession = cli === 'claude' && parent.lastSessionId?.toLowerCase() === sourceSessionId.toLowerCase()
+  const source = parentSession ? parent.lastSessionId! : sourceSessionId
+  const stored = await otherCliSessionInFolder(cli, source, cwd, 'session')
+  // Only the parent's own unstored session starts an empty side chat. Any other unstored id is refused: it may be mistyped.
+  const startEmpty = !stored && parentSession
+  if (!stored && !startEmpty) {
+    throw new Error(`${label} has not stored session ${sourceSessionId} yet. Send a prompt in it first.`)
+  }
+  const resolution = await otherCliLaunchResolution(cli)
+  if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
+  const config = otherCliModelSelection(parent.otherCliConfig)
+  const launchArgs = await otherCliSideChatArgs(cli, resolution, config, cwd)
+  if (shuttingDown()) throw new Error('The app is shutting down or updating')
+  assertSideChatParent(parent.id)
+  let sessionId: string
+  if (cli === 'codex') {
+    const source = sourceSessionId.toLowerCase()
+    pendingCodexSideForks.set(source, (pendingCodexSideForks.get(source) ?? 0) + 1)
+    try {
+      sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId)
+      claimOtherCliSession(sessionId.toLowerCase())
+    } finally {
+      const left = (pendingCodexSideForks.get(source) ?? 1) - 1
+      if (left > 0) pendingCodexSideForks.set(source, left)
+      else pendingCodexSideForks.delete(source)
+    }
+  } else {
+    sessionId = randomUUID()
+  }
+  const sessionTitle = title.trim().slice(0, 120) || `Side: ${parent.title}`.slice(0, 120)
+  try {
+    return await startOtherCliTab(profile, cli, sessionTitle, worktree, {
+      privateOverrides: parent.privateOverrides === true,
+      side: { parentTabId: parent.id, resolution, launchArgs, sessionId, ...(cli === 'claude' && !startEmpty ? { forkFrom: source } : {}), ...(config ? { config } : {}) },
+    }, null)
+  } catch (error) {
+    if (cli !== 'codex') throw error
+    // Like a Copilot fork: the copied conversation is kept, and named so it can be resumed by hand.
+    throw new Error(`Fork ${sessionId} was saved, but its side terminal could not open: ${error instanceof Error ? error.message : String(error)}. Resume that ID to recover it.`)
+  }
+}
+
 /**
  * The process for a tab that runs another CLI: its own terminal UI in `cwd`, with the desktop's own environment and none
  * of Copilot's credentials, helpers or flags. `sessionId` is the CLI's session id when the tab has one; `stored` says
  * whether the CLI can resume it.
  */
 function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
-  configArgs: string[], dimensions?: { cols: number; rows: number }, extraEnv?: Record<string, string>): PtySession {
-  const prWorkflows = bundledPrWorkflows()
-  const env = withNativeCliUpdatePreference(cli, desktopConfig, {
-    ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
-    ...(extraEnv ?? {}),
-    COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools,
-    COPILOT_DESKTOP_PR_STATE: prWorkflows.state,
-  })
+  configArgs: string[], terminal: {
+    inlineCodex: boolean
+    scheduledSpawn?: typeof spawnNodePty | undefined
+    dimensions?: { cols: number; rows: number } | undefined
+    extraEnv?: Record<string, string> | undefined
+    toolEnv?: NodeJS.ProcessEnv | undefined
+    side?: { forkFrom?: string } | undefined
+  }): PtySession {
+  const { inlineCodex, dimensions, extraEnv, toolEnv, side } = terminal
+  const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
-  return new PtySession({
+  const session = new PtySession({
     file: resolution.command,
-    // The descriptor's permission/model flags are global options; the resume/session-id args (a bare Codex `resume`
-    // subcommand, Claude's --session-id/--resume) follow them.
-    args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, { id: knownId, stored: resuming })],
+    // Inline mode gives the embedded terminal scrollback. Keep it on the PTY's argv, outside shared Codex config args.
+    args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, {
+      id: knownId, stored: resuming, inlineCodex, ...(side?.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {}),
+    })],
     cwd,
     env,
-    spawnPty: spawnNodePty,
+    closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env },
+    ...(toolEnv ? { toolEnv } : {}),
+    spawnPty: terminal.scheduledSpawn ?? spawnNodePty,
     sessionId: knownId,
     discoverSessionIdFromOutput: false,
     monitorSessionPermissions: false,
     detectApprovals: false,
+    screenCli: cli,
     processLabel: sessionCliLabel(cli),
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,
       claim: claimOtherCliSession,
+      skipFork: codexSideForkPending,
     }) } : {}),
     ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
       root: antigravityDataRoot(env), cwd,
@@ -3222,6 +4137,21 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     }) } : {}),
     ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
   })
+  if (knownId === null && (cli === 'codex' || cli === 'antigravity')) {
+    discoveredCloseSummarySessions.add(session)
+    const dataRoot = cli === 'codex' ? codexSessionsRoot : antigravityDataRoot
+    for (const tab of tabsState.tabs) {
+      if (tab.cli !== cli) continue
+      const other = managedTabs.get(tab.id)?.session
+      const launch = other?.closeSummaryLaunch
+      if (!other || !launch || other.lastSessionId !== null || other.status === 'completed' || other.status === 'crashed') continue
+      if (sameRealPath(cwd, launch.cwd) && sameRealPath(dataRoot(env), dataRoot(launch.env))) {
+        ambiguousCloseSummarySessions.add(other)
+        ambiguousCloseSummarySessions.add(session)
+      }
+    }
+  }
+  return session
 }
 
 /** A new tab that runs another CLI in the project folder, or in an existing worktree of the project. */
@@ -3230,27 +4160,41 @@ async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean },
-  onCreated: ((tabId: string) => void) | null,
+  options: { scheduledSpawn?: typeof spawnNodePty; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; checkSwitch?: (cwd: string) => Promise<void> },
+  onCreated: ((tabId: string, session: PtySession) => void) | null,
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
+  const side = options.side
   // Snapshot the workspace's settings for this CLI now, so a later profile edit never changes how this tab relaunches.
-  const otherCliConfig = profile.otherCli?.[cli]
+  // A side chat keeps only its parent's model and effort.
+  const otherCliConfig = side ? side.config : profile.otherCli?.[cli]
   const cwd = worktreeRoot ?? profile.path
   const id = `tab-${nextTabSequence++}`
   pendingSessionCreations++
   let resolution: AgentCliResolution
   let configArgs: string[]
+  let inlineCodex: boolean
   let quotaSpawn: PreparedStatusLineSpawn | null = null
   let quotaSkipReason: StatusLineBridgeSkipReason | null = null
+  let sessionTools: SessionToolLaunch | null = null
   const meetingTag = newMeetingTabTag()
   try {
+    await requireWorkspaceFolder(profile)
+    if (side) {
+      // Prepared by the fork: the restricted flags, checked against this resolution. No meeting tools or status line.
+      resolution = side.resolution
+      configArgs = side.launchArgs
+    } else {
     resolution = await otherCliLaunchResolution(cli)
     if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
+    if (options.scheduledSpawn && cli === 'antigravity' && !helpListsFlag(await otherCliHelp(resolution) ?? '', '--prompt-interactive'))
+      throw new LaunchBlocked('Antigravity needs --prompt-interactive support.')
     configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
     // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
     configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
-    if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+    }
+    inlineCodex = await supportsCodexInline(resolution)
+    if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
       if (!desktopConfig.showCliUsage) {
         quotaSkipReason = 'disabled'
       } else {
@@ -3270,7 +4214,12 @@ async function startOtherCliTab(
         }
       }
     }
+    if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
+      cli, ...(otherCliConfig ? { otherCliConfig } : {}),
+    }).catch(sessionToolSetupFailed)
+    if (options.checkSwitch) await options.checkSwitch(cwd)
   } catch (error) {
+    await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
@@ -3284,7 +4233,9 @@ async function startOtherCliTab(
     if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    if (side) assertSideChatParent(side.parentTabId)
   } catch (error) {
+    await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
@@ -3292,10 +4243,18 @@ async function startOtherCliTab(
     throw error
   }
 
-  // Claude Code takes the id of a new session. The other CLIs pick their own ids.
+  // Claude Code takes the id of a new session. The other CLIs pick their own ids. A Codex side chat resumes the fork it
+  // was given; a Claude Code one forks at launch into its own new id, or starts empty under it when it has no source.
   let session: PtySession
   try {
-    session = createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
+    session = side
+      ? createOtherCliSession(cli, resolution, cwd, side.sessionId, cli === 'codex', configArgs, {
+        inlineCodex, side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {},
+      })
+      : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, {
+        inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
+      })
+    const previousActive = tabsState.activeTabId
     tabsState = createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
@@ -3305,24 +4264,31 @@ async function startOtherCliTab(
       workspaceProfileId: profile.id,
       sessionPermissionPreset: null,
       sessionPermissionMode: null,
-      permissionWarning: null,
+      permissionWarning: side && isSideChatOtherCli(cli) ? otherCliSideChatWarning(cli) : null,
       remote: false,
       cliVersion: resolution.version,
       lastSessionId: session.lastSessionId,
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
-      canFork: false,
+      canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
+      ...(side ? {
+        sideChat: true as const,
+        sideParentTabId: side.parentTabId,
+        ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}),
+      } : {}),
     }, desktopConfig.maxSessionTabs)
+    if (options.scheduledSpawn) tabsState.activeTabId = previousActive
   } catch (error) {
+    await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
     }
     throw error
   }
-  meetingTabTags.set(meetingTag, id)
+  if (!side) meetingTabTags.set(meetingTag, id)
   if (quotaSpawn) {
     activeQuotaSpawns.set(id, quotaSpawn)
     const ownedSpawn = quotaSpawn
@@ -3334,12 +4300,13 @@ async function startOtherCliTab(
   managedTabs.set(id, { session })
   cliQuotaService?.noteRegularTabOpened(
     cli,
-    cli === 'claude' || cli === 'antigravity' ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
+    !side && (cli === 'claude' || cli === 'antigravity') ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
   )
+  if (options.scheduledSpawn) retainUnrestoredTabs(profile.id)
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
-  onCreated?.(id)
-  desktopConfig.activeProfileId = profile.id
+  onCreated?.(id, session)
+  if (!options.scheduledSpawn) desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
   broadcastState()
@@ -3350,14 +4317,16 @@ async function startOtherCliTab(
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
-      await session.start()
+      if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
+      sessionTools?.bridge.activate()
+      await session.start(options.checkSwitch)
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')
       }
     })
   } catch (error) {
-    await projectToolService?.stopBridge(id)
+    await sessionTools?.bridge.dispose()
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()
       retireAndCleanupQuotaSpawn(id, true)
@@ -3395,10 +4364,13 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
   const operation = queueTabTransition(tabId, async () => {
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-    if (!tab || tab.remote || tab.sideChat || tab.cli || tab.tempReviewer || tab.reviewer) throw new Error('Select a local main Copilot session to fork into a side chat')
+    if (!tab || tab.remote || tab.sideChat || (tab.cli && !isSideChatOtherCli(tab.cli)) || tab.tempReviewer || tab.reviewer) {
+      throw new Error('Select a local main Copilot, Claude Code or Codex session to fork into a side chat')
+    }
     const existing = tabsState.tabs.find((candidate) => candidate.sideParentTabId === tabId)
     if (existing) throw new Error('This session already has a side chat. Close it before creating another fork.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a session tab before opening a side chat')
+    if (tab.cli && isSideChatOtherCli(tab.cli)) return await forkOtherCliSideChat(tab, tab.cli, sourceSessionId, title)
     const sourceProfile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
     if (!sourceProfile || !state.resolution) throw new Error('This session workspace is no longer available')
     const profile = sideChatProfile(sourceProfile, copilotCapabilities)
@@ -3547,6 +4519,13 @@ const terminalSizes = new Map<string, { cols: number; rows: number }>()
 /** Where each tab's session keeps its name, the prompt-draft state of its terminal, and the name last read from it. */
 const sessionNameRoots = new Map<string, string>()
 const promptDrafts = new Map<string, PromptDraft>()
+/**
+ * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
+ * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
+ */
+const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
+/** CLIs whose last skills provisioning failed; a later success clears the entry. */
+const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 const renamesSent = new Map<string, { title: string; at: number }>()
 /**
@@ -3615,6 +4594,7 @@ function forgetSessionName(tabId: string): void {
   cancelHeldInput(tabId)
   sessionNameRoots.delete(tabId)
   promptDrafts.delete(tabId)
+  otherCliInput.delete(tabId)
   copilotNames.delete(tabId)
   renamesSent.delete(tabId)
 }
@@ -3704,7 +4684,7 @@ function sessionTaskAvailability(tabId:string,needsWrite=true):SessionTaskSend {
     sideChat:tab.sideChat===true,remote:tab.remote,cli:tab.cli,draft:!draft.empty,recentInput:!draft.quiet(),picker:draft.beforeFirstEnter,dialog:sessionDialogMayBeOpen(tabId),typing:heldInput.has(tabId),bracketedPaste:session.bracketedPaste},needsWrite)
 }
 function sendSessionTask(tabId: string, text: string, needsWrite = true, hooks?: {beforePaste():boolean;beforeEnter():boolean;aborted():void;maximumChars?:number}): SessionTaskSend {
-  if(!hooks&&(automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)))return {result:'busy',message:'An automatic task turn is still running.'}
+  if(!hooks&&(automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)))return {result:'busy',message:'An automatic task turn is still running.'}
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const managed = managedTabs.get(tabId)
   const draft = promptDrafts.get(tabId)
@@ -3775,14 +4755,16 @@ function meetingRoot(): string { return join(app.getPath('userData'), 'meetings'
 const meetingReaders = new Map<string, MeetingTurnReader>()
 const meetingWrites = new Map<string, Promise<void>>()
 const meetingWriteFailures=new Map<string,Set<string>>()
-const meetingCommands = new Map<string, Promise<MeetingResponse>>()
+const meetingCommands = new Map<string, Promise<unknown>>()
 const deliveryGrants = new Map<string, DeliveryGrant>()
 const DELIVERY_GRANT_MS = 2 * 60 * 60_000
+/** A one-time Desktop confirmation for a follow-up from a native meeting's agreed close. */
+const followUpConfirmations = new FollowUpMeetingConfirmations()
 let meetingPumpTimer: NodeJS.Timeout | null = null
 let meetingPumpPromise: Promise<void> | null = null
 let meetingPumpAgain = false
 const meetingDeliveryChecks = new Map<string, () => boolean>()
-const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;stopping:boolean;promptsBefore?:number}>()
+const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;deliveryId?:string|undefined;stopping:boolean;promptsBefore?:number}>()
 /** A meeting's message the session recorded, then the person typed in it during that turn: what it answers now is theirs. */
 const meetingTurnsTakenOver=new Map<string,MeetingDelivery>()
 function endMeetingJournal(tabId:string,answered:boolean):void {
@@ -3821,7 +4803,7 @@ function confirmMeetingPrompt(tabId: string, deliveryId: string, seen: number): 
     if (run?.id !== deliveryId || meetingReader(tabId).desktopPromptCount !== seen) return
     void writeAppLog(`Meeting ${run.meetingId}: session ${tabId} did not record the typed message within ${MEETING_PROMPT_CONFIRM_MS / 1000} s; the handoff is uncertain.`).catch(() => {})
     endMeetingJournal(tabId, false)
-    meetingOutbox.turnEnded(tabId)
+    followUpConfirmations.wakeEnded(tabId, meetingOutbox.turnEnded(tabId))
     meetingReader(tabId).cancelExpectedDesktopPrompt()
     broadcastState()
     scheduleMeetingPump(0)
@@ -3830,10 +4812,730 @@ function confirmMeetingPrompt(tabId: string, deliveryId: string, seen: number): 
   meetingPromptChecks.set(tabId, timer)
 }
 
+// Desktop sends: keep going (docs/keep-going.md) and scheduled prompts (docs/scheduled-prompts.md). Both type desktop words
+// into an idle Copilot session the person opted in, through the same journal, recipient checks and exact prompt correlation.
+const keepGoingLoops = new Map<string, KeepGoingLoop>()
+/** The desktop send being answered in a tab, from its journal begin until its interaction settles: at most one per tab. */
+interface DesktopSendTurn {
+  kind: 'keep-going' | 'schedule'; deliveryId: string; nonceLine: string; scope: string; session: PtySession; sessionId: string
+  promptsBefore: number; reporting: boolean; occurrenceId?: string
+  /** The person typed over it (a key between paste and Enter, or a prompt of their own): their action discarded it. */
+  takenOver: boolean
+  recorded: boolean
+}
+const desktopSendTurns = new Map<string, DesktopSendTurn>()
+const desktopSendsStarting = new Set<string>()
+const desktopSendChecks = new Map<string, NodeJS.Timeout>()
+const unsentDesktopSends = new Map<string, () => void>()
+let projectSchedules: ProjectSchedules | undefined
+let projectScheduleError: string | undefined
+let projectScheduleTimer: NodeJS.Timeout | undefined
+const scheduledTabs = new WeakMap<PtySession, string>()
+
+// Copilot may be unavailable at startup, leaving saved tabs only in the profile. Keep them
+// before the first timer-created tab makes the live list authoritative for persistence.
+function retainUnrestoredTabs(projectId: string): void {
+  if (profilesWithSessionTabs.has(projectId) || unrestoredProfileTabs.has(projectId)) return
+  const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
+  if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+}
+
+function projectTarget(id: string, cli: SessionCli) {
+  const original = desktopConfig.profiles.find(p => p.id === id && !p.general)
+  if (!original || !SESSION_CLIS.includes(cli)) throw new LaunchBlocked('Select an existing local project and CLI.')
+  const profile = scheduledProfile(original, cli)
+  const settings = cli === 'copilot' ? [profile.permissionPreset, profile.launch, desktopConfig.provider] : profile.otherCli?.[cli]
+  const folder = realpathSync.native(profile.path)
+  const snapshot = createHash('sha256').update(JSON.stringify([profile.id, profile.path, folder, cli, settings])).digest('hex')
+  return { profile, snapshot, permissions: schedulePermissions(original, cli) }
+}
+
+function previousRunBusy(row: ProjectSchedule): boolean {
+  const known = row.history.flatMap(run => run.sessionId ?? [])
+  return tabsState.tabs.some(tab => {
+    if (tab.workspaceProfileId !== row.projectId || (tab.cli ?? 'copilot') !== row.cli) return false
+    if (tab.status === 'completed' || tab.status === 'crashed' || tab.status === 'dormant') return false
+    const session = managedTabs.get(tab.id)?.session
+    if ((!session || scheduledTabs.get(session) !== row.id) && !known.includes(tab.lastSessionId ?? '') && tab.title !== scheduleTitle(row)) return false
+    return tab.status !== 'running' || (session?.activity ?? session?.screenActivity) !== 'idle'
+  })
+}
+
+function scheduleTitle(row: ProjectSchedule): string {
+  return 'Scheduled · ' + sessionCliLabel(row.cli) + ' · ' + row.id.slice(0, 8)
+}
+
+async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, current: () => boolean): Promise<string | null> {
+  const { cli, projectId } = row
+  const { profile } = projectTarget(projectId, cli)
+  const authorized = () => {
+    if (!current() || shuttingDown() || migrationService?.exclusive || (cli === 'copilot' && copilotBeingReplaced))
+      throw new LaunchBlocked('Automatic work stopped.')
+    if (projectTarget(projectId, cli).snapshot !== row.snapshot) throw new LaunchBlocked('Project folder or settings changed. Recreate this schedule.')
+    return true
+  }
+  authorized()
+  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new LaunchBlocked('Tab limit reached. Close a session before retrying.')
+  if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new LaunchBlocked('Open Claude Code and review folder trust first.')
+  let launched: PtySession | undefined
+  let consumed = false
+  const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
+    // Last synchronous check, after store discovery, native imports and worktree handling.
+    if (consumed) throw new LaunchBlocked('Launch cancelled.')
+    authorized()
+    if (Date.now() - row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch took too long. Check the session before retrying.')
+    consumed = true
+    return scheduledArgs(cli, occurrence, row.text, file)
+  })
+  await createSessionTab(profile, 'new', null, [], null, scheduleTitle(row), {
+    ...(cli === 'copilot' ? {} : { cli }), scheduledSpawn, authorizeAutomatic: authorized,
+  }, null, null, (_id, session) => {
+    launched = session
+    scheduledTabs.set(session, row.id)
+  })
+  return launched?.lastSessionId ?? null
+}
+
+function stopProjectSchedules(): void {
+  clearInterval(projectScheduleTimer)
+  projectSchedules?.close()
+  projectSchedules = undefined
+}
+
+function failProjectSchedules(): void {
+  stopProjectSchedules()
+  projectScheduleError = 'Project schedules stopped. Check Desktop storage and restart.'
+  broadcastState()
+}
+
+function tickProjectSchedules(): void {
+  if (!shuttingDown() && !migrationService?.exclusive) void projectSchedules?.tick().catch(failProjectSchedules)
+}
+
+function removeProjectSchedules(projectId: string): void {
+  try {
+    for (const row of projectSchedules?.list() ?? []) {
+      if (row.projectId === projectId) projectSchedules?.action(row.id, 'delete')
+    }
+  } catch { failProjectSchedules() }
+}
+
+ipcMain.handle('desktop:project-schedule-create', (event, input: ProjectScheduleInput) => {
+  assertTrustedIpcSender(event)
+  if (!projectSchedules || !input) throw new Error('Project schedules are unavailable.')
+  const { snapshot, permissions } = projectTarget(input.projectId, input.cli)
+  projectSchedules.create(input, snapshot, permissions)
+})
+ipcMain.handle('desktop:project-schedule-action', (event, id: string, action: ScheduleAction) => {
+  assertTrustedIpcSender(event)
+  if (!projectSchedules) throw new Error('Project schedules are unavailable.')
+  projectSchedules.action(id, action)
+})
+
+let scheduleStore: WorkflowSchedules | null = null
+let scheduleError: string | null = null
+let desktopSendTimer: NodeJS.Timeout | null = null
+let scheduleRetryAt = 0
+
+function pauseForScheduleLock(error: unknown): boolean {
+  const code = ((error as { errcode?: number } | null)?.errcode ?? -1) & 255
+  if (code !== 5 && code !== 6) return false // SQLITE_BUSY and SQLITE_LOCKED
+  scheduleRetryAt = Date.now() + 2_000
+  return true
+}
+
+function reportDesktopSendFailure(error: unknown): void {
+  if (!pauseForScheduleLock(error)) void writeAppLog(`Desktop send storage failure: ${error instanceof Error ? error.message : String(error)}`).catch(() => {})
+}
+
+function workflowSchedules(): WorkflowSchedules | null {
+  if (typeof app.isReady !== 'function' || !app.isReady() || scheduleError) return null
+  try { return scheduleStore ??= new WorkflowSchedules(join(app.getPath('userData'), 'workflow-schedules.sqlite')) }
+  catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be opened.'; return null }
+}
+
+/** What unattended sends are bound to: the conversation, its folder, CLI version and permissions. */
+function desktopSendSnapshot(tabId: string): string | null {
+  const tab = tabsState.tabs.find(t => t.id === tabId), session = managedTabs.get(tabId)?.session
+  if (!tab?.lastSessionId || !session?.sessionCwd) return null
+  return createHash('sha256').update(JSON.stringify([tab.lastSessionId, session.sessionCwd, tab.cliVersion, tab.sessionPermissionPreset, tab.sessionPermissionMode])).digest('hex')
+}
+
+type DesktopSendBlock = { reason: string; kind: 'kind' | 'meeting' | 'version' | 'starting' | 'stopped' | 'unbound' | 'store' | 'paused' }
+/** Why this tab cannot take keep going or scheduled prompts now; null when it can. */
+function desktopSendBlocker(tabId: string, tasks?: ReturnType<typeof workflowViews>): DesktopSendBlock | null {
+  const tab = tabsState.tabs.find(t => t.id === tabId), session = managedTabs.get(tabId)?.session
+  if (!tab || !session) return { kind: 'stopped', reason: 'The session is not open.' }
+  if (tab.cli) return { kind: 'kind', reason: `Keep going and scheduled prompts work in Copilot sessions; this one runs ${sessionCliLabel(tab.cli)}.` }
+  if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) return { kind: 'kind', reason: 'This kind of session cannot take keep going or scheduled prompts.' }
+  if (tab.lastSessionId && (tasks ?? workflowViews()).some(task => task.sessionId === tab.lastSessionId && task.origin === 'automation'))
+    return { kind: 'kind', reason: 'An automatic investigation cannot take keep going or scheduled prompts.' }
+  if (meetingHub.meetingOf(tabId)) return { kind: 'meeting', reason: 'This session is in a review meeting.' }
+  if (tab.status === 'starting') return { kind: 'starting', reason: 'The session is still starting.' }
+  if (tab.status !== 'running' && tab.status !== 'approval-needed') return { kind: 'stopped', reason: 'This session is not running. Start or resume it first.' }
+  const versionRefusal = desktopSendVersionRefusal(tab.cliVersion, session.freshSessionVersion)
+  if (versionRefusal) return { kind: 'version', reason: versionRefusal }
+  if (!tab.lastSessionId || !session.sessionCwd) return { kind: 'unbound', reason: 'The session has not started a conversation yet.' }
+  if (!deliveryJournal || deliveryError) return { kind: 'store', reason: 'Handoff history is unavailable.' }
+  if (workflowsPaused(tab.workspaceProfileId)) return { kind: 'paused', reason: 'Automatic work is paused.' }
+  return null
+}
+/** Positive ownership of the foreground conversation, which unattended input requires. */
+function desktopSendBound(tabId: string, sessionId: string): boolean {
+  const session = managedTabs.get(tabId)?.session, binding = session?.bindingDiagnostic
+  return Boolean(session && binding?.kind === 'bound' && binding.sessionId === sessionId && binding.deliveryReady && session.sessionBindingReady
+    && session.lastSessionId === sessionId && tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === sessionId)
+}
+
+function desktopSendSetupRefusal(tabId: string, allowPaused: boolean, block: DesktopSendBlock | null): string | null {
+  if (block && (!allowPaused || block.kind !== 'paused')) return block.reason
+  const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
+  if (!sessionId || !desktopSendBound(tabId, sessionId)) return 'The desktop has not verified this conversation yet. Try again in a moment.'
+  return null
+}
+
+function keepGoingStartRefusal(tabId: string, block = desktopSendBlocker(tabId)): string | null {
+  const loop = keepGoingLoops.get(tabId)
+  return desktopSendSetupRefusal(tabId, false, block)
+    ?? (loop?.active || loop?.inFlight ? 'Keep going is already on, or its last nudge is still being answered.' : null)
+}
+
+function keepGoingMoreRefusal(loop: KeepGoingLoop, block = desktopSendBlocker(loop.tabId)): string | null {
+  if (keepGoingCheck(loop, block)) return block?.reason ?? 'The session changed since keep going started. Turn keep going on again.'
+  return loop.canAllowMore ? null : 'No more nudges can be allowed for this run. Turn keep going on again.'
+}
+
+function scheduleSetupRefusal(tabId: string, block = desktopSendBlocker(tabId)): string | null {
+  return desktopSendSetupRefusal(tabId, true, block) ?? scheduleError
+}
+
+function desktopSendAvailability(tasks: ReturnType<typeof workflowViews>): Record<string, DesktopSendAvailability> {
+  return Object.fromEntries(tabsState.tabs.filter(tab => !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer).map(tab => {
+    const block = desktopSendBlocker(tab.id, tasks)
+    const loop = keepGoingLoops.get(tab.id)
+    return [tab.id, {
+      start: keepGoingStartRefusal(tab.id, block),
+      allowMore: loop?.canAllowMore ? keepGoingMoreRefusal(loop, block) : null,
+      schedule: scheduleSetupRefusal(tab.id, block),
+    }]
+  }))
+}
+/** Nothing else types into the tab or waits to, and its prompt is positively idle, empty and quiet. */
+function desktopSendQuiet(tabId: string, sessionId: string): boolean {
+  const session = managedTabs.get(tabId)?.session
+  return Boolean(session && session.activity === 'idle' && !desktopSendTurns.has(tabId) && !automaticTurns.has(tabId) && !meetingJournalTurns.has(tabId)
+    && !heldInput.has(tabId) && !meetingOutbox.inTurn(tabId) && !meetingOutbox.readyTabs().includes(tabId) && !workflowDestinationBlocked(sessionId)
+    && !deliveryViews().some(d => d.sessionId === sessionId && d.state === 'queued') && meetingPromptSettled(tabId)
+    && sessionTaskAvailability(tabId, false).result === 'sent')
+}
+
+interface DesktopSendRequest {
+  kind: 'keep-going' | 'schedule'; tabId: string; sessionId: string; scope: string; revision: string; text: string; reporting: boolean
+  occurrenceId?: string
+  /** Still wanted by its owner (the loop is on, the occurrence is not settled); checked before paste and before Enter. */
+  wanted(): boolean
+  /** Runs just before the journal's begin; false stops the send (a schedule records its occurrence as begun here). */
+  beforeBegin?(): boolean
+  /** The journal refused to begin, so nothing was typed. */
+  notBegun?(): void
+  began?(deliveryId: string): void
+}
+
+/**
+ * Types one desktop send. Rechecked after the recipient is verified, before paste and before Enter; the journal commits
+ * intent before anything is typed. The prompt counts as submitted only when the session records it with this send's
+ * nonce line (the confirm timer and onMeetingIdle decide), never because the paste went out.
+ */
+async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | 'busy' | 'refused'> {
+  const { tabId, sessionId } = request
+  const session = managedTabs.get(tabId)?.session, journal = deliveryJournal
+  if (!session || !journal || desktopSendsStarting.has(tabId)) return 'busy'
+  const ok = (): boolean => request.wanted() && !shuttingDown() && managedTabs.get(tabId)?.session === session
+    && desktopSendBlocker(tabId) === null && desktopSendBound(tabId, sessionId)
+  if (!ok() || !desktopSendQuiet(tabId, sessionId)) return 'busy'
+  desktopSendsStarting.add(tabId)
+  try {
+    const ready = await session.prepareMeetingDelivery(sessionId)
+    if (!ready() || !ok() || !desktopSendQuiet(tabId, sessionId)) return 'busy'
+    let delivery: import('./workflow-deliveries.js').WorkflowDelivery
+    try { delivery = journal.enqueue({ sessionId, source: request.kind, revision: request.revision, scope: request.scope, text: request.text }) }
+    catch (error) {
+      if (!(error instanceof WorkflowDeliveryRejected)) deliveryError = 'Handoff history could not be saved; automatic delivery is disabled.'
+      return 'refused'
+    }
+    const nonceLine = promptFirstLine(delivery.text)
+    const reader = meetingReader(tabId)
+    let scheduleBegun = false, pasteAuthorized = false
+    const cleanUnsent = (): void => {
+      const state = journal.get(delivery.id)?.state
+      if (state !== 'queued' && state !== 'submitting') return
+      // A failure inside journal.begin may leave its intent behind. This gate never authorized the paste.
+      if (state === 'submitting') journal.notSubmitted(delivery.id)
+      if (scheduleBegun) { request.notBegun?.(); scheduleBegun = false }
+      journal.removeUnsent(delivery.id)
+    }
+    try {
+      const result = sendSessionTask(tabId, delivery.text, false, {
+        beforePaste: () => {
+          if (!ready() || !ok()) return false
+          if (request.beforeBegin) {
+            if (!request.beforeBegin()) return false
+            scheduleBegun = true
+          }
+          if (!journal.begin(delivery.id, () => ready() && ok())) return false
+          desktopSendTurns.set(tabId, { kind: request.kind, deliveryId: delivery.id, nonceLine, scope: request.scope, session, sessionId,
+            promptsBefore: reader.desktopPromptCount, reporting: request.reporting, takenOver: false, recorded: false, ...(request.occurrenceId ? { occurrenceId: request.occurrenceId } : {}) })
+          reader.expectExactDesktopPrompt(nonceLine)
+          request.began?.(delivery.id)
+          pasteAuthorized = true
+          return true
+        },
+        // The paste itself ends the delivery revision `ready` was taken at. Recheck the bound recipient before Enter.
+        beforeEnter: () => {
+          const run = desktopSendTurns.get(tabId)
+          try { return run?.deliveryId === delivery.id && !run.takenOver && ok() }
+          catch (error) { reportDesktopSendFailure(error); return false }
+        },
+        aborted: () => abortDesktopSend(tabId, delivery.id),
+      })
+      if (result.result === 'sent' && pasteAuthorized) {
+        journal.submitted(delivery.id)
+        return 'sent'
+      }
+      return result.result === 'refused' ? 'refused' : 'busy'
+    } finally {
+      if (pasteAuthorized) {
+        confirmDesktopSend(tabId, delivery.id)
+        broadcastState()
+      } else {
+        try { cleanUnsent() }
+        catch (error) { unsentDesktopSends.set(delivery.id, cleanUnsent); reportDesktopSendFailure(error) }
+      }
+    }
+  } finally { desktopSendsStarting.delete(tabId) }
+}
+
+/** Like a meeting message, a send can be lost without an error: unrecorded in time, it is uncertain and its loop stops. */
+function confirmDesktopSend(tabId: string, deliveryId: string): void {
+  clearTimeout(desktopSendChecks.get(tabId))
+  const timer = setTimeout(() => {
+    if (desktopSendChecks.get(tabId) === timer) desktopSendChecks.delete(tabId)
+    desktopSendConfirmExpired(tabId, deliveryId)
+  }, MEETING_PROMPT_CONFIRM_MS)
+  timer.unref()
+  desktopSendChecks.set(tabId, timer)
+}
+function desktopSendConfirmExpired(tabId: string, deliveryId: string): void {
+  const run = desktopSendTurns.get(tabId)
+  if (run?.deliveryId !== deliveryId || run.takenOver || meetingReader(tabId).desktopPromptCount !== run.promptsBefore) return
+  void writeAppLog(`Desktop send in session ${tabId} was not recorded within ${MEETING_PROMPT_CONFIRM_MS / 1000} s; the handoff is uncertain.`).catch(() => {})
+  settleDesktopSendLost(tabId, run)
+  broadcastState()
+}
+
+function forgetDesktopSendTurn(tabId: string): void {
+  desktopSendTurns.delete(tabId)
+  clearTimeout(desktopSendChecks.get(tabId)); desktopSendChecks.delete(tabId)
+}
+/** Its prompt may have run, but nothing ties an answer to it: uncertain, for the person in Handoffs. */
+function settleDesktopSendLost(tabId: string, run: DesktopSendTurn): void {
+  forgetDesktopSendTurn(tabId)
+  meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
+  deliveryJournal?.uncertain(run.deliveryId)
+  if (run.kind === 'keep-going') {
+    const loop = keepGoingLoopOf(run.scope)
+    if (loop?.inFlight === run.deliveryId) loop.settle({ matched: false, end: 'final', rootTool: false, finalMessage: null }, Date.now(), run.reporting)
+  }
+}
+function keepGoingLoopOf(scope: string): KeepGoingLoop | null {
+  for (const loop of keepGoingLoops.values()) if (loop.scope === scope) return loop
+  return null
+}
+/** The person discarded it by their own action: cancelled, its occurrence settled, its scope retired once resolved. */
+function discardDesktopSend(run: DesktopSendTurn): void {
+  const journal = deliveryJournal
+  if (!journal) return
+  try {
+    journal.uncertain(run.deliveryId)
+    const state = journal.get(run.deliveryId)?.state
+    if (state !== 'uncertain' && state !== 'queued') return
+    if (run.kind === 'schedule' && run.occurrenceId) {
+      const store = workflowSchedules()
+      if (!store) return
+      store.settle(run.occurrenceId, 'skipped', false, run.recorded)
+    }
+    journal.discard(run.deliveryId)
+    retireDesktopSendScope(run.scope)
+  } catch (error) { reportDesktopSendFailure(error) }
+}
+/** Retires a scope whose owner is done with it: a stopped keep-going activation or a settled occurrence. */
+function retireDesktopSendScope(scope: string): void {
+  const journal = deliveryJournal
+  if (!journal) return
+  if (scope.startsWith('keep-going:')) {
+    const loop = keepGoingLoopOf(scope)
+    if (loop && (loop.active || loop.inFlight !== null)) return
+    journal.cancelScope(scope)
+  } else {
+    const ref = parseScheduleScope(scope)
+    if (!ref || workflowSchedules()?.occurrence(ref.occurrenceId)?.state !== 'settled') return
+  }
+  journal.retireScope(scope)
+}
+
+/** The paste was cancelled before Enter (the recipient changed, the person typed, the owner stopped wanting it). */
+function abortDesktopSend(tabId: string, deliveryId: string): void {
+  const run = desktopSendTurns.get(tabId)
+  if (run?.deliveryId !== deliveryId) return
+  forgetDesktopSendTurn(tabId)
+  meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
+  const loop = run.kind === 'keep-going' ? keepGoingLoopOf(run.scope) : null
+  if (loop?.inFlight === deliveryId) loop.inFlight = null
+  let scheduleDeleted = false
+  try { scheduleDeleted = run.occurrenceId !== undefined && workflowSchedules()?.get(parseScheduleScope(run.scope)?.scheduleId ?? '')?.endReason === 'deleted' }
+  catch (error) { reportDesktopSendFailure(error) }
+  const person = run.takenOver || (loop !== null && loop.stopped !== null && PERSON_STOPS.includes(loop.stopped)) || scheduleDeleted
+  if (person) discardDesktopSend(run)
+  else {
+    try { deliveryJournal?.uncertain(deliveryId) }
+    catch (error) { reportDesktopSendFailure(error) }
+    if (loop) stopKeepGoing(loop, 'changed')
+  }
+  broadcastState()
+}
+
+/**
+ * What the session's own log says about the prompt whose first line is `nonceLine`: whether the CLI received it,
+ * answered or not, and whether its final answer carried the done marker.
+ */
+async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<{ recorded: boolean; done: boolean }> {
+  const none = { recorded: false, done: false }
+  if (!isValidSessionId(sessionId) || !nonceLine) return none
+  let text: string
+  try { text = await readFile(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl'), 'utf8') } catch { return none }
+  const reader = new MeetingTurnReader()
+  const activity = new SessionActivityTracker()
+  let recorded = false
+  for (const line of text.split('\n')) {
+    if (!recorded) {
+      if (!line.includes('"user.message"')) continue
+      reader.expectExactDesktopPrompt(nonceLine)
+      const prompt = reader.consume(line)
+      recorded = prompt !== null && promptFirstLine(prompt.content) === nonceLine
+      continue
+    }
+    if (reader.consume(line)) break // The next root prompt starts a different interaction.
+    if (activity.consume(line) !== 'idle') continue
+    const turn = reader.finish()
+    return { recorded, done: Boolean(turn?.interactionId && turn.nonce === nonceLine && turn.end === 'final' && markerInFinal(turn.finalMessage)) }
+  }
+  return { recorded, done: false }
+}
+
+/** The session recorded a desktop send's prompt: a scheduled one counts towards its schedule from now on. */
+function desktopSendRecorded(tabId: string, content: string): void {
+  const run = desktopSendTurns.get(tabId)
+  if (run?.kind !== 'schedule' || run.takenOver || !run.occurrenceId || promptFirstLine(content) !== run.nonceLine) return
+  run.recorded = true
+  // A failed write here is not fatal: settling the answer, or discarding the handoff (which reads the session's log),
+  // counts the prompt instead.
+  try { workflowSchedules()?.recorded(run.occurrenceId) } catch { /* counted when it settles */ }
+}
+
+/** A prompt of the person's own arrived while a desktop send was being answered: what follows is theirs. */
+function desktopSendTakenOver(tabId: string): void {
+  const loop = keepGoingLoops.get(tabId)
+  if (loop?.active) stopKeepGoing(loop, 'person-typed')
+  const run = desktopSendTurns.get(tabId)
+  if (!run || run.takenOver) return
+  run.takenOver = true
+  clearTimeout(desktopSendChecks.get(tabId)); desktopSendChecks.delete(tabId)
+  const owner = run.kind === 'keep-going' ? keepGoingLoopOf(run.scope) : null
+  if (owner?.inFlight === run.deliveryId) owner.inFlight = null
+  discardDesktopSend(run)
+  broadcastState()
+}
+
+/** Keys from the person's terminal. Passive input (focus, mouse moves, terminal replies) and approval answers are not. */
+function noteDesktopSendInput(tabId: string, data: string): void {
+  if (isPassiveTerminalInput(data)) return
+  const interrupt = data === '\x03' || data === '\x1b'
+  if (tabsState.tabs.find(t => t.id === tabId)?.status === 'approval-needed' && !interrupt) return
+  let changed = false
+  const loop = keepGoingLoops.get(tabId)
+  if (loop?.active) { stopKeepGoing(loop, interrupt ? 'interrupted' : 'person-typed'); changed = true }
+  const run = desktopSendTurns.get(tabId)
+  // Between the paste and its Enter: the person takes the prompt over, so Enter is not pressed.
+  if (run && !run.takenOver && heldInput.has(tabId)) { run.takenOver = true; changed = true }
+  if (changed) broadcastState()
+}
+
+/** The session went idle. Settles the desktop send it answered, if any; otherwise starts a loop's delay. */
+function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPending: boolean): void {
+  const run = desktopSendTurns.get(tabId)
+  const now = Date.now()
+  if (!run) { keepGoingLoops.get(tabId)?.idle(now); return }
+  // Idle before the send was recorded (nothing started yet): the confirm timer decides.
+  if (turn === null && !bindingPending && meetingReader(tabId).desktopPromptCount === run.promptsBefore) return
+  forgetDesktopSendTurn(tabId)
+  if (run.takenOver) { keepGoingLoops.get(tabId)?.idle(now); return }
+  const journal = deliveryJournal
+  const matched = Boolean(turn && turn.nonce === run.nonceLine && turn.interactionId)
+  const same = !bindingPending && managedTabs.get(tabId)?.session === run.session && tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === run.sessionId
+    && run.session.bindingDiagnostic.kind === 'bound'
+  if (!journal || !turn || !matched || !same || journal.get(run.deliveryId)?.state !== 'submitted') { settleDesktopSendLost(tabId, run); return }
+  // A schedule's outcome, done marker included, is saved before the journal acknowledges the answer: a crash between the
+  // two leaves an uncertain row for the person, never an answered one whose marker was lost.
+  // If that write fails, the handoff becomes uncertain instead: discarding it reads the answer, marker included, from the
+  // session's log.
+  if (run.kind === 'schedule' && run.occurrenceId) {
+    try {
+      const store = workflowSchedules()
+      if (!store) throw new Error('Scheduled prompts are unavailable')
+      store.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage), true)
+    } catch {
+      journal.uncertain(run.deliveryId)
+      broadcastState()
+      return
+    }
+  }
+  if (turn.end === 'abort') { journal.uncertain(run.deliveryId); journal.discard(run.deliveryId) }
+  else journal.answered(run.deliveryId)
+  if (run.kind === 'keep-going') {
+    const loop = keepGoingLoopOf(run.scope)
+    if (loop) {
+      loop.settle({ matched: true, end: turn.end, rootTool: turn.rootTool, finalMessage: turn.finalMessage }, now, run.reporting)
+      if (!loop.active) finishKeepGoing(loop)
+    } else retireDesktopSendScope(run.scope)
+  } else if (run.occurrenceId) retireDesktopSendScope(run.scope)
+}
+
+/** The session stopped, was closed, restarted or switched: no loop goes on, and an unanswered send is uncertain. */
+function endDesktopSends(tabId: string, reason: KeepGoingStop): void {
+  const loop = keepGoingLoops.get(tabId)
+  const run = desktopSendTurns.get(tabId)
+  // The session's reason is what the person sees; the nudge it cut short is then settled as lost.
+  if (loop) { loop.stop(reason); loop.renewable = false }
+  if (run && !run.takenOver) settleDesktopSendLost(tabId, run)
+  else if (run) {
+    // The person typed over it before Enter, which then never went out: their action discarded it. Its paste callback,
+    // which would have settled it, no longer finds the run.
+    forgetDesktopSendTurn(tabId)
+    meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
+    const owner = run.kind === 'keep-going' ? keepGoingLoopOf(run.scope) : null
+    if (owner?.inFlight === run.deliveryId) owner.inFlight = null
+    discardDesktopSend(run)
+  }
+  if (loop) stopKeepGoing(loop, reason)
+}
+
+function stopKeepGoing(loop: KeepGoingLoop, reason: KeepGoingStop): void {
+  loop.stop(reason)
+  if (loop.inFlight === null) finishKeepGoing(loop)
+}
+/** A stopped activation with nothing in flight: its queued rows are cancelled and its resolved scope retired. */
+function finishKeepGoing(loop: KeepGoingLoop): void {
+  if (loop.active || loop.inFlight !== null) return
+  try { retireDesktopSendScope(loop.scope) } catch { /* retired at the next start */ }
+}
+
+/** Why a running loop must stop now, or null. Checked every second and before each nudge. */
+function keepGoingCheck(loop: KeepGoingLoop, block = desktopSendBlocker(loop.tabId)): KeepGoingStop | null {
+  const tab = tabsState.tabs.find(t => t.id === loop.tabId)
+  if (!tab || !managedTabs.get(loop.tabId)) return 'closed'
+  if (block) return block.kind === 'paused' ? 'paused' : block.kind === 'store' ? 'store-error' : block.kind === 'stopped' ? 'closed' : block.kind === 'unbound' ? 'changed' : block.kind === 'version' ? 'changed' : 'unavailable'
+  if (tab.lastSessionId !== loop.sessionId || desktopSendSnapshot(loop.tabId) !== loop.snapshot) return 'changed'
+  if (managedTabs.get(loop.tabId)?.session.bindingDiagnostic.kind !== 'bound') return 'changed'
+  if (loop.assignment) {
+    const active = workflows()?.active(loop.sessionId)
+    if (!active || active.id !== loop.assignment.taskId || active.assignmentId !== loop.assignment.assignmentId) return 'changed'
+  }
+  return null
+}
+
+async function nudgeKeepGoing(loop: KeepGoingLoop): Promise<void> {
+  const now = Date.now()
+  if (!desktopSendQuiet(loop.tabId, loop.sessionId)) { loop.backOff(now); return }
+  const reporting = loop.assignment !== null
+  const result = await startDesktopSend({
+    kind: 'keep-going', tabId: loop.tabId, sessionId: loop.sessionId, scope: loop.scope, revision: loop.nextRevision(),
+    text: nudgeText(newNonce(), reporting, loop.message), reporting,
+    wanted: () => loop.active && keepGoingLoops.get(loop.tabId) === loop && keepGoingCheck(loop) === null,
+    began: deliveryId => loop.began(deliveryId),
+  })
+  if (result === 'busy') loop.backOff(Date.now())
+  else if (result === 'refused' && loop.inFlight === null) stopKeepGoing(loop, deliveryError ? 'store-error' : 'unavailable')
+  broadcastState()
+}
+
+function scheduleWaitsFor(block: DesktopSendBlock): boolean { return block.kind === 'paused' || block.kind === 'store' || block.kind === 'meeting' || block.kind === 'unbound' || block.kind === 'starting' }
+/** Saved sessions are still being restored just after startup: a missing or changed recipient may only be late. */
+const SCHEDULE_TARGET_GRACE_MS = 2 * 60_000
+let desktopSendsStartedAt = 0
+function scheduleTargetSettling(): boolean { return Date.now() - desktopSendsStartedAt < SCHEDULE_TARGET_GRACE_MS }
+
+/** One occurrence that is due and not held: sent at the next safe moment, or held for the person when its session cannot take it. */
+async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./workflow-schedules.js').Occurrence): Promise<void> {
+  const schedule = store.get(occurrence.scheduleId)
+  if (!schedule) return
+  if (schedule.state !== 'active') { store.settle(occurrence.id, 'skipped'); broadcastState(); return }
+  const tabs = tabsState.tabs.filter(t => t.lastSessionId === schedule.sessionId)
+  const holdForPerson = (): void => { if (!scheduleTargetSettling()) { store.hold(occurrence.id, 'target'); broadcastState() } }
+  if (tabs.length !== 1) { holdForPerson(); return }
+  const tabId = tabs[0]!.id
+  if (desktopSendsStarting.has(tabId) || desktopSendTurns.has(tabId)) return
+  const block = desktopSendBlocker(tabId)
+  if (block) { if (!scheduleWaitsFor(block)) holdForPerson(); return }
+  if (desktopSendSnapshot(tabId) !== schedule.snapshot) { holdForPerson(); return }
+  if (!desktopSendBound(tabId, schedule.sessionId) || !desktopSendQuiet(tabId, schedule.sessionId)) return
+  const nonce = newNonce()
+  await startDesktopSend({
+    kind: 'schedule', tabId, sessionId: schedule.sessionId, scope: scheduleScope(schedule.id, occurrence.id), revision: nonce,
+    text: scheduledText(desktopNonceLine('scheduled', nonce), schedule, KEEP_GOING_MARKER), reporting: false, occurrenceId: occurrence.id,
+    wanted: () => { const current = store.occurrence(occurrence.id); return current !== null && current.state !== 'settled' && current.hold === null && store.get(schedule.id)?.state === 'active' && desktopSendSnapshot(tabId) === schedule.snapshot },
+    beforeBegin: () => store.begun(occurrence.id),
+    notBegun: () => store.unbegin(occurrence.id),
+  })
+  broadcastState()
+}
+
+function desktopSendTick(): void {
+  if (shuttingDown()) return
+  const now = Date.now()
+  let changed = false
+  for (const [tabId, loop] of keepGoingLoops) {
+    if (!tabsState.tabs.some(t => t.id === tabId)) { endDesktopSends(tabId, 'closed'); keepGoingLoops.delete(tabId); changed = true; continue }
+    if (!loop.active) continue
+    const reason = keepGoingCheck(loop)
+    if (reason) { stopKeepGoing(loop, reason); changed = true; continue }
+    if (loop.isDue(now)) void nudgeKeepGoing(loop).catch(error => { loop.backOff(Date.now()); reportDesktopSendFailure(error) })
+  }
+  const store = workflowSchedules()
+  if (now >= scheduleRetryAt) {
+    for (const [id, clean] of unsentDesktopSends) {
+      try { clean(); unsentDesktopSends.delete(id); changed = true }
+      catch (error) { reportDesktopSendFailure(error); if (Date.now() < scheduleRetryAt) break }
+    }
+  }
+  if (store && Date.now() >= scheduleRetryAt) {
+    try {
+      for (const schedule of store.list()) {
+        if (schedule.state !== 'active') continue
+        const action = scheduleTick(schedule, store.pending(schedule.id) !== null, now)
+        if (action.kind !== 'none') { store.apply(schedule.id, action); changed = true }
+      }
+      for (const occurrence of store.unsettled()) if (occurrence.state === 'minted' && occurrence.hold === null && occurrence.dueAt <= now) void sendOccurrence(store, occurrence).catch(reportDesktopSendFailure)
+    } catch (error) {
+      if (!pauseForScheduleLock(error)) { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'; changed = true }
+    }
+  }
+  if (changed) broadcastState()
+}
+
+/**
+ * At startup: keep-going activations do not survive a restart, so their queued rows are cancelled and resolved scopes
+ * retired; uncertain rows wait for Discard. Each scheduled occurrence is reconciled with its journal row (FVAR/RSZ2 table).
+ */
+function reconcileDesktopSends(): void {
+  const journal = deliveryJournal
+  if (!journal || deliveryError) return
+  const rows = deliveryViews()
+  for (const scope of new Set(rows.filter(r => r.scope.startsWith('keep-going:')).map(r => r.scope))) { journal.cancelScope(scope); journal.retireScope(scope) }
+  const store = workflowSchedules()
+  if (!store) return
+  const now = Date.now()
+  const rank = (state: string): number => ['submitting', 'submitted', 'uncertain'].includes(state) ? 0 : state === 'queued' ? 1 : state === 'answered' ? 2 : 3
+  try {
+    for (const occurrence of store.occurrences()) {
+      const schedule = store.get(occurrence.scheduleId)
+      if (!schedule) continue
+      const scope = scheduleScope(schedule.id, occurrence.id)
+      const row = rows.filter(r => r.scope === scope).sort((a, b) => rank(a.state) - rank(b.state))[0] ?? null
+      const recovery = recoverOccurrence(occurrence, schedule.kind, row?.state ?? null, now - occurrence.dueAt > SCHEDULE_LATE_MS)
+      const cancelQueued = (): void => { journal.cancelScope(scope) }
+      switch (recovery.kind) {
+        case 'send': cancelQueued(); break
+        case 'hold': cancelQueued(); store.hold(occurrence.id, recovery.hold); break
+        case 'cancel-and-settle': cancelQueued(); store.settle(occurrence.id, recovery.outcome); journal.retireScope(scope); break
+        case 'settle': store.settle(occurrence.id, recovery.outcome); journal.retireScope(scope); break
+        case 'retire': journal.retireScope(scope); break
+        case 'keep': case 'await-person': break
+      }
+    }
+    // A scope whose occurrence is gone (its schedule was removed) is retired once resolved.
+    for (const scope of new Set(rows.map(r => r.scope))) {
+      const ref = parseScheduleScope(scope)
+      if (ref && !store.occurrence(ref.occurrenceId)) journal.retireScope(scope)
+    }
+  } catch { scheduleError = 'Scheduled prompts could not be reconciled. Restart Desktop to recover.' }
+}
+
+/** At startup, before sessions are restored: settle what the journal and the schedules recorded. */
+function startDesktopSends(): void {
+  try { reconcileDesktopSends() } catch { /* stores report their own errors */ }
+}
+/** Once saved tabs and meetings are restored: from now on a due prompt finds its session if it is there. */
+function startDesktopSendTimer(): void {
+  desktopSendsStartedAt = Date.now()
+  desktopSendTimer ??= setInterval(desktopSendTick, 1_000)
+  desktopSendTimer.unref?.()
+}
+
+function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budget?: unknown; message?: unknown }): void {
+  const reason = keepGoingStartRefusal(tabId)
+  if (reason) throw new Error(reason)
+  const tab = tabsState.tabs.find(t => t.id === tabId)!, session = managedTabs.get(tabId)!.session, sessionId = tab.lastSessionId!
+  const current = keepGoingLoops.get(tabId)
+  const snapshot = desktopSendSnapshot(tabId)
+  if (!snapshot) throw new Error('The session has not started a conversation yet.')
+  const task = workflows()?.active(sessionId)
+  const reporting = supportsTaskReporting({ version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset })
+    && task && !task.awaitingSubmission ? { taskId: task.id, assignmentId: task.assignmentId } : null
+  if (current) finishKeepGoing(current)
+  const loop = new KeepGoingLoop({ tabId, sessionId, snapshot, delaySeconds: options.delaySeconds as number, budget: options.budget as number,
+    message: typeof options.message === 'string' ? options.message : '', assignment: reporting, now: Date.now() })
+  keepGoingLoops.set(tabId, loop)
+  // Only a session seen idle after a turn has one to continue; a fresh one is never nudged.
+  if (session.activity === 'idle' && !desktopSendTurns.has(tabId)) loop.idle(Date.now())
+}
+
+/** A task report reached the desktop: a loop on its assignment stops (keep going only; schedules end on the marker). */
+function keepGoingTaskReported(sessionId: string, task: import('./workflow-types.js').WorkflowTask): void {
+  const report = task.reports?.at(-1)
+  if (!report) return
+  for (const loop of keepGoingLoops.values()) {
+    if (loop.sessionId !== sessionId || !loop.reported(task.assignmentId, report.outcome, report.reportedAt)) continue
+    if (loop.inFlight === null) finishKeepGoing(loop)
+  }
+}
+
+function keepGoingViews(): KeepGoingView[] {
+  return [...keepGoingLoops.values()].filter(loop => tabsState.tabs.some(t => t.id === loop.tabId)).map(keepGoingView)
+}
+function scheduleViewsNow(): ScheduleView[] {
+  const store = workflowSchedules()
+  if (!store) return []
+  try { return scheduleViews(store.list(), store.unsettled()) }
+  catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be read.'; return [] }
+}
+
 function meetingParty(tabId: string): { tabId: string; title: string; folder: string | null } {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   return { tabId, title: tab?.title ?? 'A session', folder: session ? session.sessionCwd : tab?.sessionCwd ?? null }
+}
+
+function coWorkTabFolder(tabId: string): string | null {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId && !candidate.remote && !candidate.sideChat && !candidate.tempReviewer && !candidate.reviewer)
+  if (!tab) return null
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId && !candidate.general)
+  const fallback = runsInWorkspaceFolder(tab) ? profile?.path ?? null : null
+  return managedTabs.get(tab.id)?.session.sessionCwd ?? tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? fallback
+}
+
+function coWorkMeetingParty(tabId: string): { tabId: string; title: string; folder: string | null } {
+  const party = meetingParty(tabId)
+  return party.folder !== null ? party : { ...party, folder: coWorkTabFolder(tabId) }
 }
 
 /**
@@ -3966,7 +5668,7 @@ function stalledMeetingDeliveries(): Array<{ tabId: string; meetingId: string; r
   return [...blocked, ...lost]
 }
 
-/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting bar current. */
+/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting strip current. */
 function reportBlockedDeliveries(): void {
   const long = stalledMeetingDeliveries()
   const told = new Set<string>()
@@ -4032,11 +5734,13 @@ const meetingOutbox = new MeetingOutbox({
     try{
       const item=journalMeetingDelivery(deliveryJournal,sessionId,delivery,broadcastState)
       if(meetingDeliveryNotices.delete(delivery.id??delivery.meetingId))broadcastState()
+      if (item?.state === 'cancelled' && delivery.id) meetingHub.hostDeliveryDiscarded(tabId, delivery.meetingId, delivery.id)
+      else if (item?.state === 'answered') meetingHub.hostDeliveryConfirmed(tabId, delivery)
       return item!==null&&['answered','cancelled'].includes(item.state)
     }catch(error){meetingDeliveryNotice(delivery,error);return false}
   },
   sendTask: (tabId, text,delivery) => {
-    if(automaticTurns.has(tabId)||workflowDestinationBlocked(tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId??null))return {result:'busy',message:'A workflow handoff needs reconciliation.'}
+    if(automaticTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)||workflowDestinationBlocked(tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId??null))return {result:'busy',message:'A workflow handoff needs reconciliation.'}
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     // Nothing is starting a stopped session, so waiting for it would never end.
     if (tab?.status === 'dormant' && !wakingTabs.has(tabId)) return { result: 'refused', message: 'This session is not running. Resume it first.' }
@@ -4046,21 +5750,22 @@ const meetingOutbox = new MeetingOutbox({
     const session=managedTabs.get(tabId)?.session,sessionId=tab.lastSessionId
     if(!session)return {result:'busy',message:'The session is unavailable.'}
     const journal=deliveryJournal
+    const chatDeliveryCurrent = (): boolean => !meetingHub.isChat(delivery.meetingId) || !meetingHub.superseded(tabId, delivery)
     try{
       const item=journalMeetingDelivery(journal,sessionId,delivery,broadcastState)
       if(!item||item.state!=='queued')return {result:'busy',message:'Inspect the meeting handoff in Handoffs.'}
       return sendSessionTask(tabId,delivery.text,false,{
         maximumChars:MAX_MEETING_POST_CHARS+MAX_MEETING_REPLY_CHARS*MAX_MEETING_PARTICIPANTS,
         beforePaste:()=>{
-          if(!meetingPromptShown(tabId)||!journal.begin(item.id,()=>!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingPromptShown(tabId)))return false
-          meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,stopping:false});return true
+          if(!meetingPromptShown(tabId)||!journal.begin(item.id,()=>!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingPromptShown(tabId)&&chatDeliveryCurrent()))return false
+          meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,deliveryId:delivery.id,stopping:false});return true
         },
-        beforeEnter:()=>session.sessionBindingReady&&!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingJournalTurns.get(tabId)?.stopping===false&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===sessionId,
+        beforeEnter:()=>session.sessionBindingReady&&!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingJournalTurns.get(tabId)?.stopping===false&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===sessionId&&chatDeliveryCurrent(),
         aborted:()=>{
           if(meetingJournalTurns.get(tabId)?.id!==item.id)return
           clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
           endMeetingJournal(tabId,false)
-          meetingOutbox.turnEnded(tabId)
+          followUpConfirmations.wakeEnded(tabId,meetingOutbox.turnEnded(tabId))
           meetingReader(tabId).cancelExpectedDesktopPrompt()
           broadcastState()
           scheduleMeetingPump(0)
@@ -4076,7 +5781,7 @@ const meetingOutbox = new MeetingOutbox({
     const run=meetingJournalTurns.get(tabId)
     if(run)deliveryJournal?.submitted(run.id)
     const reader=meetingReader(tabId)
-    reader.expectDesktopPrompt(delivery.text)
+    reader.expectDesktopPrompt(delivery.text, delivery.id)
     if(run){run.promptsBefore=reader.desktopPromptCount;confirmMeetingPrompt(tabId,run.id,reader.desktopPromptCount)}
     broadcastState()
   },
@@ -4121,13 +5826,17 @@ const meetingHub = new MeetingHub(meetingRoot, {
         else grant.agreedPost = post
       }
     }
+    followUpConfirmations.meetingChanged(Date.now(), (id) => meetingHub.isOpen(id), (id, tabId) => meetingHub.agreedPost(id, tabId))
     // Hidden reviewers the desktop started for a meeting end with it, however it closed.
     reapMeetingReviewers()
     broadcastState()
   },
   notify: (meetingId, message) => {
     void writeAppLog(message).catch(() => {})
-    if(meetingHub.views().find(meeting=>meeting.id===meetingId)?.stage==='paused'){if(workflowAttentionReady)workflowNotifications.update(attentionItems(),desktopConfig.notifications)}
+    const meeting = meetingHub.views().find((view) => view.id === meetingId)
+    if (meeting?.stage === 'paused' || meeting?.hostBlock) {
+      if (workflowAttentionReady) workflowNotifications.update(attentionItems(), desktopConfig.notifications)
+    }
     else showNotification('Copilot CLI Desktop', 'A review meeting finished. Open Desktop to review its result.')
   },
   sessionIdOf: (tabId) => {
@@ -4145,13 +5854,24 @@ const meetingHub = new MeetingHub(meetingRoot, {
     onMeetingReviewerSeatGone(tabId, 'The meeting took it out after two rounds without a reply.')
   },
   // A message typed and never confirmed has not asked that session anything either, as far as anyone can tell.
-  undelivered: (tabId, meetingId) => meetingOutbox.undelivered(tabId, meetingId) || lostMeetingDeliveries().some((item) => item.tabId === tabId && item.meetingId === meetingId),
+  undelivered: (tabId, meetingId, delivery) => {
+    if (GUEST_ID_PATTERN.test(tabId)) return delivery !== undefined && guestMailbox.given(tabId)?.id !== delivery.id
+    if (meetingOutbox.undelivered(tabId, meetingId) ||
+      lostMeetingDeliveries().some((item) => item.tabId === tabId && item.meetingId === meetingId)) return true
+    // A refused prompt can leave a queued journal row after the outbox dropped it.
+    return delivery?.id !== undefined && deliveryViews().some((item) => item.state === 'queued' &&
+      item.source === `meeting/${meetingId}/${delivery.id}`)
+  },
+  inTurn: (tabId, delivery) => delivery.id !== undefined && meetingOutbox.inTurn(tabId)?.id === delivery.id,
+  canNudgePending: (tabId) => GUEST_ID_PATTERN.test(tabId),
   turnFailed: (meetingId, tabId, error, retrying) => {
     const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
     void writeAppLog(`Meeting ${meetingId}: the model failed in "${title}" (${tabId})${retrying ? '; its message goes in again' : '; no more tries'}: ${error}`).catch(() => {})
-    if (!retrying) showNotification('Copilot CLI Desktop', `Meeting ${meetingId}: the model of "${title}" keeps failing, so it has not answered. ${error}`)
+    if (!retrying && !(meetingHub.isCoWork(meetingId) && meetingHub.meetingOf(tabId)?.role === 'host')) {
+      showNotification('Copilot CLI Desktop', `Meeting ${meetingId}: the model of "${title}" keeps failing, so it has not answered. ${error}`)
+    }
   },
-}, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion }))
+}, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
 
 // Outside agents as reviewers (docs/meeting-guests-plan.md): seats, tokens and messages live in the mailbox; the hub sees
 // each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
@@ -4203,9 +5923,9 @@ async function askMeetingGrant(question: GrantQuestion): Promise<GrantAnswer> {
     message: attach
       ? `Attach the uncommitted changes of this folder to a review meeting?\n\n${question.folder}`
       : `Let “${question.agent}” read the changes shared in meeting ${question.meetingId}?`,
-    detail: attach
+    detail: 'Permission to share uncommitted changes is separate from your hidden reviewer setting.\n\n' + (attach
       ? `An agent that calls itself “${question.agent}” is starting a review meeting and named this folder. It would get the folder's uncommitted changes and up to 100 of its new files, with secrets masked, and so would every reviewer in the meeting.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you asked an agent to host a meeting for this project.`
-      : `It joined with the meeting's id only, not with an invitation you made. The post and the replies are already open to it; this is about the uncommitted changes the host attached.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you told an agent to join this meeting.`,
+      : `It joined with the meeting's id only, not with an invitation you made. The post and the replies are already open to it; this is about the uncommitted changes the host attached.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you told an agent to join this meeting.`),
     buttons: attach ? ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'] : ['Don’t allow', 'Allow'],
     // It can appear while the person is pressing Enter somewhere else.
     defaultId: 0,
@@ -4218,16 +5938,30 @@ async function askMeetingGrant(question: GrantQuestion): Promise<GrantAnswer> {
 const guestDeps: GuestDeps = {
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
+  isCoWork: (id) => meetingHub.isCoWork(id),
+  isChat: (id) => meetingHub.isChat(id),
   join: (seat) => {
     if (meetingReviewerPlacesUsed(seat.meetingId) > MAX_MEETING_PARTICIPANTS) {
       return `Meeting ${seat.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
     }
     // A hidden reviewer that takes the place of an earlier launch of its seat starts with the next round.
-    const replacement = meetingReviewers.seatByGuest(seat.id)?.seat.replacement === true
-    try { meetingHub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}) }) }
+    const managed = meetingReviewers.seatByGuest(seat.id)
+    const replacement = managed?.seat.replacement === true
+    const taggedTabId = seat.desktopTag ? meetingTabTags.get(seat.desktopTag) : undefined
+    const folder = meetingHub.isCoWork(seat.meetingId) && taggedTabId ? coWorkTabFolder(taggedTabId) : null
+    const chatSeat = managed?.group.meetingId === seat.meetingId && managed.group.chat === true
+    const title = chatSeat ? managed.seat.label : `${seat.name} (guest)`
+    try { meetingHub.join({ tabId: seat.id, title, folder }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}), ...(chatSeat ? { chatSeat: true } : {}) }) }
     catch (error) { if (error instanceof MeetingError) return error.message; throw error }
     onMeetingReviewerJoined(seat.id)
     return null
+  },
+  onDesktopTag: (seat) => {
+    if (!seat.meetingId || !meetingHub.isCoWork(seat.meetingId)) return
+    const taggedTabId = seat.desktopTag ? meetingTabTags.get(seat.desktopTag) : undefined
+    if (!taggedTabId) return
+    if (seat.kind === 'host' && seat.folder !== null) return
+    meetingHub.setPartyFolder(seat.id, coWorkTabFolder(taggedTabId))
   },
   leave: (seat) => { meetingHub.leave(seat.id); onMeetingReviewerSeatGone(seat.id, 'It left the meeting.') },
   turnCompleted: (seat, delivery, reply) => meetingHub.turnCompleted(seat.id, delivery, reply),
@@ -4238,8 +5972,9 @@ const guestDeps: GuestDeps = {
     const paths = roundPaths(folder, round)
     return readFile(name === 'transcript' ? paths.transcript : paths[name], 'utf8').catch(() => null)
   },
-  start: (seat, topic, post, changes) => {
-    try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes }).id } }
+  start: (seat, topic, post, changes, coWork) => {
+    if (shuttingDown()) return { error: 'Desktop is closing.' }
+    try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
     catch (error) { if (error instanceof MeetingError) return { error: error.message }; throw error }
   },
   post: (seat, kind, text, changes) => {
@@ -4255,6 +5990,7 @@ const guestDeps: GuestDeps = {
     return reviewers ? `${meetingStatus(seat.id)}\n${reviewers}` : meetingStatus(seat.id)
   },
   startReviewers: (seat, desktopTag, hasChanges) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag, folder: seat.folder, hasChanges }),
+  retryReviewer: (seat, seatId) => retryHostedReviewer(seat.id, seatId),
   waitingOn: (seat) => {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
     return view ? meetingWaitingOn(view, seat.id) : null
@@ -4292,6 +6028,7 @@ function writeGuestEndpoint(port: number): void {
 
 const tempReviewers = new TempReviewerRegistry()
 const meetingReviewers = new MeetingReviewerRegistry()
+const stripRetention = new StripRetention()
 const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
 
 async function resolveGitRevisionsForReview(
@@ -4454,6 +6191,7 @@ function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | null {
 
 async function loadForgeEvidenceForGroup(
   group: Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath'>,
+  options: { metadataOnly?: boolean; liveBranchTips?: boolean } = {},
 ): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }> {
   const allowHttpOrigin = explicitHttpOriginFromGitOrigin(group.origin)
   let endpoint: ParsedForgeEndpoint | null = resolveTrustedForgeEndpoint({
@@ -4480,6 +6218,7 @@ async function loadForgeEvidenceForGroup(
     : await resolveVerifiedForgeKind({ endpoint, projectCwd: group.projectPath, runner })
   if (!verifiedEndpoint) return { supported: false }
   const snapshot = await fetchForgePullEvidence({
+    ...options,
     endpoint: verifiedEndpoint,
     userDataDir: app.getPath('userData'),
     projectCwd: group.projectPath,
@@ -4841,6 +6580,7 @@ async function launchTempReviewerSeatNow(
       roundHistory: group.roundHistory,
       forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
       seatReceiptConfigPath: seatReceiptPath,
+      ...rememberMinorDeferral(group, group.round),
     }), { encoding: 'utf8', mode: 0o600 })
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
@@ -5112,24 +6852,28 @@ async function askTempReviewerConsent(
   reviewers: readonly Pick<ResolvedReviewer, 'cli' | 'label'>[],
   requireExplicitConsent: boolean,
   allowAll: boolean,
-  warnings: readonly string[] = [],
-  // Settings turned the question off and nothing about this pull request needs it: see startTempReviewersFlow.
-  skipQuestion = false,
+  reasons: readonly string[],
+  warnings: readonly string[],
+  stillWanted: () => boolean,
 ): Promise<boolean> {
+  const ask = desktopConfig.reviewerStartPrompt
   const nonCopilotReviewers = [...new Set(reviewers.map((reviewer) => reviewer.cli).filter((cli) => cli !== 'copilot'))]
-  if (!requireExplicitConsent && nonCopilotReviewers.length === 0 && warnings.length === 0) return true
-  if (skipQuestion) return true
+  const copilotRequest = !requireExplicitConsent && nonCopilotReviewers.length === 0 && warnings.length === 0
+  if (reasons.length === 0 && (!ask || copilotRequest)) return stillWanted()
   const previous = tempReviewerConsentChain
   let release!: () => void
   tempReviewerConsentChain = new Promise<void>((resolveGate) => { release = resolveGate })
   await previous.catch(() => {})
   try {
+    if (!stillWanted()) return false
     const owner = mainWindow
     if (!owner || owner.isDestroyed()) return false
     if (!owner.isVisible()) owner.show()
     owner.focus()
     if (!owner.isFocused()) owner.flashFrame(true)
     const details: string[] = [
+      ...(!ask ? ['“Ask before starting hidden reviewers” is off. This review still needs your permission.'] : []),
+      ...reasons,
       `Reviewers to launch: ${reviewers.map((reviewer) => reviewer.label).join(', ')}.`,
       'Each reviewer runs in a hidden background tab inside an isolated detached Git worktree, accesses the pull request using your configured CLI and Git credentials, and posts its review comments and approvals directly on the pull request.',
       allowAll
@@ -5145,7 +6889,7 @@ async function askTempReviewerConsent(
       details.push(warning)
     }
     const { response } = await dialog.showMessageBox(owner, {
-      type: warnings.length > 0 ? 'warning' : 'question',
+      type: reasons.length > 0 || warnings.length > 0 ? 'warning' : 'question',
       title: 'Temporary PR reviewers',
       message: `Start temporary PR reviewer session(s) for ${repository} ${prLabel}?`,
       detail: details.join('\n\n'),
@@ -5160,11 +6904,22 @@ async function askTempReviewerConsent(
   }
 }
 
+/**
+ * The deferral setting for a brief of this review's round, read once. A round that allows it is remembered, so later
+ * rounds keep carrying the follow-ups already recorded even after the setting is turned off or its round raised.
+ */
+function rememberMinorDeferral(group: TempReviewerGroup, round: number): { minorDeferralRounds: number | null; minorDeferralSeen: boolean } {
+  const rounds = minorDeferralRounds(desktopConfig)
+  if (minorDeferralActive(rounds, round)) group.minorDeferralSeen = true
+  return { minorDeferralRounds: rounds, minorDeferralSeen: group.minorDeferralSeen === true }
+}
+
 function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): string {
-  const basePayload = tempReviewers.statusPayload(group)
-  if (!hostKey) return basePayload
-  const parsed = JSON.parse(basePayload) as Record<string, unknown>
-  return JSON.stringify({ ...parsed, hostKey })
+  const parsed = JSON.parse(tempReviewers.statusPayload(group)) as Record<string, unknown>
+  // The author's view of the minor-finding deferral: null while the setting is off.
+  const afterRounds = minorDeferralRounds(desktopConfig)
+  const minorDeferral = afterRounds === null ? null : { afterRounds, active: minorDeferralActive(afterRounds, group.round) }
+  return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
 }
 
 async function startTempReviewersFlow(options: {
@@ -5172,6 +6927,7 @@ async function startTempReviewersFlow(options: {
   hostTabId: string | null
   hostSessionId: string | null
   checkoutFolder: string
+  nestedCheckout?: boolean
   prInput?: string | undefined
   prUrlInput?: string | undefined
   headInput?: string | undefined
@@ -5185,6 +6941,10 @@ async function startTempReviewersFlow(options: {
   if (!runner || options.profile.general) {
     return { ok: false, message: 'Start temporary PR reviewers in a Git workspace project.' }
   }
+  // A workspace whose own list is empty starts no reviewers, never the global ones; refuse before any host work. A
+  // review already running for this tab still answers with its status below.
+  const emptyOverride = emptyReviewerOverrideError(options.profile)
+  if (emptyOverride && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: emptyOverride }
   let parsedPr: ReturnType<typeof parseAnyPullRequestInput> | null = null
   const rawPr = options.prInput?.trim() || options.prUrlInput?.trim() || options.askedFromPrompt?.prUrl || (options.askedFromPrompt?.number !== null && options.askedFromPrompt?.number !== undefined ? String(options.askedFromPrompt.number) : '')
   if (rawPr) {
@@ -5220,9 +6980,12 @@ async function startTempReviewersFlow(options: {
   }
 
   const topLevelRes = await runner.run({ cwd: options.checkoutFolder, args: ['rev-parse', '--show-toplevel'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
-  const checkoutRoot = topLevelRes && topLevelRes.exitCode === 0 && topLevelRes.stdout.toString('utf8').trim()
-    ? resolve(topLevelRes.stdout.toString('utf8').trim())
-    : resolve(options.checkoutFolder)
+  const topLevel = topLevelRes?.exitCode === 0 ? topLevelRes.stdout.toString('utf8').trim() : ''
+  const checkoutRoot = resolve(topLevel || options.checkoutFolder)
+  if (options.nestedCheckout && (!topLevel || !isLocalFilesystemPath(topLevel)
+    || !await isSameFolder(checkoutRoot, options.checkoutFolder))) {
+    return { ok: false, message: 'Pass the exact Git checkout root inside this workspace.' }
+  }
 
   const originRes = await runner.run({ cwd: checkoutRoot, args: ['remote', 'get-url', 'origin'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
   const origin = originRes && originRes.exitCode === 0 ? originRes.stdout.toString('utf8').trim() : ''
@@ -5243,6 +7006,9 @@ async function startTempReviewersFlow(options: {
       message: 'Pass the pull request number or URL (for example -Pr 12 or pr: "http://omaha:3001/org/repo/pulls/12"). Local branch-only reviews are not supported.',
     }
   }
+  if (options.nestedCheckout && (!prUrl || prNumber === null || !reviewOriginMatchesPull(origin, prUrl, prNumber))) {
+    return { ok: false, message: 'Pass a pull request URL matching the selected checkout’s Git remote "origin".' }
+  }
   const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
   const deliveryTarget = options.delivery?.grant.target
 
@@ -5256,8 +7022,15 @@ async function startTempReviewersFlow(options: {
 
   if (options.hostTabId) {
     const existingForHost = tempReviewers.activeForHost(options.hostTabId)
-    if (existingForHost && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber) {
+    const samePull = existingForHost !== null && (
+      (prNumber !== null && existingForHost.prNumber !== null && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber)
+      || (prUrl !== null && existingForHost.prUrl !== null && normalizePullUrlKey(existingForHost.prUrl) === normalizePullUrlKey(prUrl))
+    )
+    if (existingForHost && samePull) {
       if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
+      if (options.nestedCheckout && !await isSameFolder(existingForHost.projectPath, checkoutRoot)) {
+        return { ok: false, message: 'This tab is already reviewing the pull request from a different checkout.' }
+      }
       return { ok: true, message: tempGroupStatusPayload(existingForHost) }
     }
   }
@@ -5265,11 +7038,10 @@ async function startTempReviewersFlow(options: {
     return { ok: false, message: `${repository} ${prLabel} already has an active standalone review loop.` }
   }
 
-  const busyMeeting = meetingReviewers.activeForProfile(options.profile.id)
-  if (busyMeeting) {
-    return { ok: false, message: `${options.profile.name} is already running hidden reviewers for meeting ${busyMeeting.meetingId}. Stop them first.` }
-  }
-  const entries = options.profile.reviewerEntries ?? desktopConfig.reviewerEntries
+  // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
+  const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
+  if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
+  const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
   const clis = entries.map((entry) => entry.cli)
   const allowAll = desktopConfig.reviewerAllowAll
   if (!allowAll && clis.includes('copilot') && options.profile.permissionPreset === 'read-only') {
@@ -5292,10 +7064,13 @@ async function startTempReviewersFlow(options: {
     }
   }
 
-  let verifiedOwnPull = false
-  const consentWarnings: string[] = []
+  // A preset warning must never hide the reason that a review requires confirmation.
+  let ownershipWarning: string | null = ghRepo
+    ? `Desktop could not verify who opened ${repository} ${prLabel}. Check that GitHub CLI is signed in and can read the pull request and your account.`
+    : 'Desktop can only verify pull request ownership on GitHub.'
+  const permissionWarnings: string[] = []
   if (allowAll && clis.includes('copilot') && options.profile.permissionPreset !== 'full-access') {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} uses the "${PERMISSION_PRESET_INFO[options.profile.permissionPreset].label}" Copilot preset, while "Allow all permissions in hidden reviewer sessions" elevates Copilot reviewers to Full computer access (--allow-all).`,
     )
   }
@@ -5309,17 +7084,17 @@ async function startTempReviewersFlow(options: {
       || options.profile.otherCli?.codex?.approval === 'on-request'
     )
   ) {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} configures narrower Codex CLI permissions, while "Allow all permissions in hidden reviewer sessions" launches Codex CLI with --dangerously-bypass-approvals-and-sandbox.`,
     )
   }
   if (allowAll && clis.includes('claude') && options.profile.otherCli?.claude?.approval && options.profile.otherCli.claude.approval !== 'allow-all') {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} configures Claude Code approval mode "${options.profile.otherCli.claude.approval}", while "Allow all permissions in hidden reviewer sessions" launches Claude Code with --dangerously-skip-permissions.`,
     )
   }
   if (allowAll && clis.includes('antigravity') && options.profile.otherCli?.antigravity?.approval && options.profile.otherCli.antigravity.approval !== 'allow-all') {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} configures Antigravity CLI approval mode "${options.profile.otherCli.antigravity.approval}", while "Allow all permissions in hidden reviewer sessions" launches Antigravity CLI with --dangerously-skip-permissions.`,
     )
   }
@@ -5332,7 +7107,7 @@ async function startTempReviewersFlow(options: {
   if (!deliveryTarget && ghRepo && prNumber !== null) {
     try {
       const api = await githubCliApi(app.getPath('userData'))
-      const snapshot = await readGithubPull(api, ghRepo, prNumber, { checks: false })
+      const snapshot = await readGithubPullMetadata(api, ghRepo, prNumber)
       if (!snapshot.open) {
         return { ok: false, message: `${ghRepo} ${prLabel} is closed.` }
       }
@@ -5351,25 +7126,18 @@ async function startTempReviewersFlow(options: {
       if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
         revisions.base = snapshot.base.toLowerCase()
       }
-      const me = await api('user').catch(() => null) as { id?: unknown } | null
       // Reviewers get prUrl: it must name the pull request checked here, or the check says nothing about it.
       const checkedUrl = `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()
-      const sameTarget = !prUrl || githubPullUrlKey(prUrl) === checkedUrl
-      if (!sameTarget) {
-        consentWarnings.push(
-          `The pull request link given (${prUrl}) is not ${checkedUrl}, the pull request checked on GitHub; reviewers are given that link.`,
-        )
-      } else if (me && snapshot.author === me.id) {
-        verifiedOwnPull = true
+      if (prUrl && githubPullUrlKey(prUrl) !== checkedUrl) {
+        ownershipWarning = `The link given to reviewers (${prUrl}) differs from the pull request checked on GitHub (${checkedUrl}).`
       } else {
-        consentWarnings.push(
-          `${ghRepo} ${prLabel} was not opened by your GitHub account. Reviewing it runs unsandboxed CLI sessions inside its checkout.`,
-        )
+        const me = await api('user') as { id?: unknown } | null
+        if (snapshot.author !== null && Number.isSafeInteger(me?.id)) {
+          ownershipWarning = snapshot.author === me?.id ? null : `${ghRepo} ${prLabel} was opened by a different GitHub account.`
+        }
       }
     } catch {
-      consentWarnings.push(
-        `Could not pre-verify ${ghRepo} ${prLabel} ownership via GitHub CLI; confirm you trust this pull request branch before starting unsandboxed reviewers.`,
-      )
+      // Keep the unverified ownership warning if either GitHub read failed.
     }
   } else if (!deliveryTarget && (prNumber !== null || prUrl)) {
     // On Gitea/GitLab/GHE, sync the authoritative forge target branch tip SHA when reachable so divergent target branches match.
@@ -5412,35 +7180,29 @@ async function startTempReviewersFlow(options: {
     try {
       const loaded = await loadForgeEvidenceForGroup({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot })
       requireDeliveryEvidence({ prNumber, deliveryTarget }, loaded, revisions.head, revisions.base)
-      verifiedOwnPull = Boolean(ghRepo)
+      if (ghRepo) ownershipWarning = null
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : 'Could not verify the agreed delivery PR.' }
     }
   }
-  if (!verifiedOwnPull && consentWarnings.length === 0) {
-    consentWarnings.push(
-      `Confirm that you trust ${repository} ${prLabel} before starting unsandboxed CLI reviewer sessions inside its checkout.`,
-    )
-  }
+  const reasons = ownershipWarning ? [`${ownershipWarning} Only start reviewers if you trust the code in this branch.`] : []
   if (!configInspection.complete) {
-    consentWarnings.push(
+    reasons.push(
       `Could not read which files ${repository} ${prLabel} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
   if (configInspection.modifiedAgentConfigs.length > 0) {
-    consentWarnings.push(
+    reasons.push(
       `Warning: this pull request adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
   if (configInspection.presentAgentConfigs.length > 0) {
-    consentWarnings.push(
+    reasons.push(
       `Warning: this repository contains repo-local CLI/MCP configuration (${configInspection.presentAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
-  // Checked again here, with nothing awaited before the group is recorded: a meeting may have taken this workspace, or
-  // the last free slots, while the pull request was being read.
-  const meetingNow = meetingReviewers.activeForProfile(options.profile.id)
-  if (meetingNow) return { ok: false, message: `${options.profile.name} is already running hidden reviewers for meeting ${meetingNow.meetingId}. Stop them first.` }
+  // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
+  // while the pull request was being read.
   const seatsNow = hiddenReviewerSlotsInUse()
   if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
     return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
@@ -5450,6 +7212,7 @@ async function startTempReviewersFlow(options: {
   }
   let created: { group: TempReviewerGroup; hostKey: string }
   try {
+    if (shuttingDown()) return { ok: false, message: 'Desktop is closing.' }
     created = tempReviewers.createGroup({
       hostTabId: options.hostTabId,
       hostSessionId: options.hostSessionId,
@@ -5462,6 +7225,7 @@ async function startTempReviewersFlow(options: {
       marker: DEFAULT_PR_MARKER,
       head: revisions.head,
       base: revisions.base,
+      maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
       reviewers,
       allowAll,
       origin,
@@ -5478,12 +7242,7 @@ async function startTempReviewersFlow(options: {
   void (async () => {
     const isOver = (): boolean => group.stage === 'ended' || group.round !== firstRound
     try {
-      // Skipped only for the person's own pull request in a repository with no repo-local CLI/MCP configuration at all:
-      // a scan that could not read the changes shows nothing, and an existing startup hook can run scripts anywhere in
-      // the repository, which no path check can clear.
-      const skipQuestion = !desktopConfig.reviewerStartPrompt && verifiedOwnPull && configInspection.complete
-        && configInspection.modifiedAgentConfigs.length === 0 && configInspection.presentAgentConfigs.length === 0
-      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, consentWarnings, skipQuestion)
+      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, reasons, permissionWarnings, () => !isOver())
       if (!approved) {
         if (!isOver()) {
           const seats = tempReviewers.endGroup(group.id, 'stopped', 'Temporary PR reviewers were cancelled by the user.')
@@ -5602,7 +7361,9 @@ async function prepareNativeDelivery(
   ])
   const origin = fetchUrls[0]
   const pushUrl = pushUrls[0]
-  if (!root || resolve(root) !== checkout || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
+  // Git prints the root as it is spelled on disk; the session's folder may be spelled otherwise (case, on Windows).
+  const atRoot = !!root && (samePath(resolve(root), checkout) || await sameFolderOnDisk(root, checkout))
+  if (!atRoot || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
     throw new MeetingError('Delivery requires the repository root and one fetch and push destination on origin.')
   }
   const endpoint = resolveTrustedForgeEndpoint({ origin, prNumber: 1, prUrl: null })
@@ -5628,8 +7389,10 @@ async function prepareNativeDelivery(
   return { sessionId, profileId, checkout, origin, target }
 }
 
-async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string): Promise<
-  | { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string }
+const checkoutRequired = { ok: false, message: 'Pass folder as the exact Git repository or linked worktree root inside this workspace.' } as const
+
+async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string, purpose: 'meeting' | 'pr' = 'meeting'): Promise<
+  | { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string; nestedCheckout?: true }
   | { ok: false; message: string }
 > {
   const taggedTabId = desktopTag ? meetingTabTags.get(desktopTag) : undefined
@@ -5637,9 +7400,15 @@ async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?
   if (taggedTab) {
     const profile = desktopConfig.profiles.find((p) => p.id === taggedTab.workspaceProfileId && !p.general)
     if (!profile) return { ok: false, message: 'This tab is not in a Git project workspace.' }
+    if (purpose === 'pr' && await nonGitWorkspace(profile.path)) {
+      const workspace = await localReviewFolder(profile.path)
+      const checkout = folderInput && await localReviewFolder(folderInput)
+      if (!workspace || !checkout || !await nestedPrCheckout(workspace, checkout)) return checkoutRequired
+      return { ok: true, profile, hostTab: taggedTab, checkoutFolder: checkout, nestedCheckout: true }
+    }
     let checkoutFolder = managedTabs.get(taggedTab.id)?.session.sessionCwd ?? taggedTab.worktree?.path ?? taggedTab.launchWorktreePath ?? profile.path
     if (folderInput && folderInput.trim()) {
-      if (!isAbsolute(folderInput) || !isLocalFilesystemPath(folderInput)) {
+      if (!isAbsolute(folderInput) || folderInput.length > 4096 || !isLocalFilesystemPath(folderInput)) {
         return { ok: false, message: 'Pass folder as a local absolute path.' }
       }
       const sameMain = await isSameFolder(folderInput, profile.path)
@@ -5664,35 +7433,52 @@ async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?
   } catch {
     return { ok: false, message: `${folderInput} does not exist.` }
   }
-  const resolveUntaggedAntigravityTab = (profileId: string): DesktopSessionTab | null => {
-    const activeAg = tabsState.tabs.find((t) => (
-      t.id === tabsState.activeTabId
-      && t.workspaceProfileId === profileId
-      && t.cli === 'antigravity'
-      && !t.remote
-      && !t.sideChat
-      && !t.tempReviewer
-      && !t.reviewer
-    ))
-    if (activeAg) return activeAg
-    const agTabs = tabsState.tabs.filter((t) => (
+  if (!isLocalFilesystemPath(canonical)) return { ok: false, message: 'Pass folder as a local absolute path.' }
+  const resolveUntaggedAntigravityTab = async (profileId: string, targetCheckout: string): Promise<DesktopSessionTab | null> => {
+    const candidates = tabsState.tabs.filter((t) => (
       t.workspaceProfileId === profileId
       && t.cli === 'antigravity'
       && !t.remote
       && !t.sideChat
       && !t.tempReviewer
       && !t.reviewer
+      && tempReviewers.activeForHost(t.id) === null
+      && !meetingReviewers.list().some((g) => g.stage !== 'ended' && g.hostTabId === t.id)
     ))
-    return agTabs.length === 1 ? agTabs[0]! : null
+    const matching: DesktopSessionTab[] = []
+    for (const tab of candidates) {
+      const folder = coWorkTabFolder(tab.id)
+      if (folder !== null && await isSameFolder(folder, targetCheckout)) matching.push(tab)
+    }
+    const activeAg = matching.find((t) => t.id === tabsState.activeTabId)
+    if (activeAg) return activeAg
+    return matching.length === 1 ? matching[0]! : null
   }
   for (const profile of desktopConfig.profiles) {
     if (profile.general) continue
     if (await isSameFolder(canonical, profile.path)) {
-      return { ok: true, profile, hostTab: resolveUntaggedAntigravityTab(profile.id), checkoutFolder: canonical }
+      if (purpose === 'pr' && await nonGitWorkspace(profile.path)) return checkoutRequired
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical }
     }
     const linked = await resolveProjectWorktree(profile.path, canonical).catch(() => null)
     if (linked) {
-      return { ok: true, profile, hostTab: resolveUntaggedAntigravityTab(profile.id), checkoutFolder: linked.root }
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, linked.root), checkoutFolder: linked.root }
+    }
+  }
+  // A containing workspace must never shadow an explicitly opened repository or its registered worktrees.
+  if (purpose === 'pr') {
+    let owner: { profile: WorkspaceProfile; workspace: string } | undefined
+    for (const profile of desktopConfig.profiles) {
+      if (profile.general) continue
+      const workspace = await localReviewFolder(profile.path)
+      if (!workspace || !await containsCheckout(workspace, canonical)) continue
+      if (owner) return { ok: false, message: 'Several workspaces contain this checkout. Open the repository as a workspace to select it directly.' }
+      owner = { profile, workspace }
+    }
+    if (owner) {
+      const { profile, workspace } = owner
+      if (!await nonGitWorkspace(workspace) || !await nestedPrCheckout(workspace, canonical)) return checkoutRequired
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical, nestedCheckout: true }
     }
   }
   return { ok: false, message: `Open ${canonical} as a workspace in Copilot CLI Desktop first, then call pr_reviewers_start.` }
@@ -5719,13 +7505,14 @@ async function startTempReviewersMcp(options: {
   context?: string
 }): Promise<{ ok: boolean; message: string; hostKey?: string }> {
   if (!app.isReady() || shuttingDown()) return { ok: false, message: 'Copilot CLI Desktop is still starting or shutting down; retry in a moment.' }
-  const resolved = await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder)
+  const resolved = await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder, 'pr')
   if (!resolved.ok) return resolved
   return startTempReviewersFlow({
     profile: resolved.profile,
     hostTabId: resolved.hostTab?.id ?? null,
     hostSessionId: resolved.hostTab?.lastSessionId ?? null,
     checkoutFolder: resolved.checkoutFolder,
+    nestedCheckout: resolved.nestedCheckout === true,
     prInput: options.pr,
     prUrlInput: options.prUrl,
     headInput: options.head,
@@ -5746,7 +7533,7 @@ async function startTempReviewersMcp(options: {
 function hiddenReviewerSlotsInUse(): number {
   const pullSeats = tempReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.requiredSeats.values()].filter((seat) => seat.tabId === null && seat.lifecycle === 'starting').length), 0)
   const meetingSeats = meetingReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.seats.values()].filter((seat) => seat.tabId === null && seat.lifecycle === 'starting').length), 0)
-  return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats
+  return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats + tieredReviews.slots()
 }
 
 /** How long a started reviewer has to take its seat in the meeting before its seat counts as failed. */
@@ -5770,7 +7557,9 @@ function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
   if (group.stage !== 'starting' || !meetingReviewers.settled(group)) return
   group.stage = 'active'
   if (meetingReviewers.joinedCount(group) === 0) {
-    group.notice = `No hidden reviewer joined meeting ${group.meetingId}. Retry a seat here, or have an agent join with "join meeting ${group.meetingId}".`
+    group.notice = group.chat
+      ? 'No background session joined the chat. Retry a session or stop the chat.'
+      : `No hidden reviewer joined meeting ${group.meetingId}. Retry a seat here, or have an agent join with "join meeting ${group.meetingId}".`
   }
   meetingHub.release(group.meetingId)
   broadcastState()
@@ -5778,7 +7567,7 @@ function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
 
 /**
  * A managed seat's meeting seat is gone by a road other than its session ending: its agent left, the person removed it
- * in the meeting bar, or the meeting took it out for its silence. The run says so, and the seat can be started again.
+ * in the meeting strip, or the meeting took it out for its silence. The run says so, and the seat can be started again.
  * Its session may well be running still; the tab stays for the person to look at.
  */
 function onMeetingReviewerSeatGone(guestSeatId: string, why: string): void {
@@ -5991,10 +7780,10 @@ function onMeetingReviewerExit(tabId: string, status: 'completed' | 'crashed'): 
   })
 }
 
-async function askMeetingReviewerConsent(meetingId: string, ask: boolean, detail: string, stillWanted: () => boolean): Promise<boolean> {
+async function askMeetingReviewerConsent(group: MeetingReviewerGroup, detail: string, stillWanted: () => boolean): Promise<boolean> {
   // Turned off in Settings when the run was made: reviewers of the person's own project start without the question,
   // and without waiting behind another question still open.
-  if (!ask) return stillWanted()
+  if (!group.ask) return stillWanted()
   const previous = tempReviewerConsentChain
   let release!: () => void
   tempReviewerConsentChain = new Promise<void>((resolveGate) => { release = resolveGate })
@@ -6002,17 +7791,17 @@ async function askMeetingReviewerConsent(meetingId: string, ask: boolean, detail
   try {
     // It may have waited behind another question: a run whose meeting closed meanwhile asks nothing.
     if (!stillWanted()) return false
-    const owner = mainWindow
+    const owner = (group.chat && group.hostTabId ? sessionWindows.get(group.hostTabId) : undefined) ?? mainWindow
     if (!owner || owner.isDestroyed()) return false
     if (!owner.isVisible()) owner.show()
     owner.focus()
     if (!owner.isFocused()) owner.flashFrame(true)
     const { response } = await dialog.showMessageBox(owner, {
       type: 'question',
-      title: 'Hidden meeting reviewers',
-      message: `Start hidden reviewer sessions for meeting ${meetingId}?`,
+      title: group.chat ? 'Session chat' : 'Hidden meeting reviewers',
+      message: group.chat ? 'Start background sessions for this chat?' : `Start hidden reviewer sessions for meeting ${group.meetingId}?`,
       detail,
-      buttons: ['Cancel', 'Start reviewers'],
+      buttons: ['Cancel', group.chat ? 'Start chat' : 'Start reviewers'],
       // It can appear while the person is pressing Enter somewhere else.
       defaultId: 0,
       cancelId: 0,
@@ -6067,15 +7856,26 @@ function meetingReviewerPlacesUsed(meetingId: string): number {
  */
 async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hasChanges: boolean; hostTabId?: string }): Promise<string> {
   const { meetingId } = options
+  const chat = meetingHub.isChat(meetingId)
+  if (meetingHub.isCoWork(meetingId)) return 'Invite co-work attendees manually.'
   if (!meetingHub.hold(meetingId)) return 'Hidden reviewers were not started: the meeting already has reviewers.'
-  const refuse = (reason: string): string => { meetingHub.release(meetingId); return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".` }
+  const refuse = (reason: string): string => {
+    if (chat) {
+      meetingHub.closeChat(meetingId, reason)
+      return reason
+    }
+    meetingHub.release(meetingId)
+    return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
+  }
   const resolved = options.hostTabId !== undefined
     ? resolveMeetingHostTab(options.hostTabId)
     : await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder ?? undefined).catch((error) => ({ ok: false as const, message: String(error) }))
   if (!resolved.ok) return refuse(`${resolved.message.replace(/ when calling pr_reviewers_start\.?$/, '.').replace(/, then call pr_reviewers_start\.?$/, '.')}`)
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
   const { profile } = resolved
-  const entries = profile.reviewerEntries ?? desktopConfig.reviewerEntries
+  const emptyOverride = emptyReviewerOverrideError(profile)
+  if (emptyOverride) return refuse(emptyOverride)
+  const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
   const allowAll = desktopConfig.reviewerAllowAll
   let reviewers: ResolvedReviewer[]
   try {
@@ -6084,14 +7884,12 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
     return refuse(error instanceof Error ? error.message : String(error))
   }
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
-  const busyPull = tempReviewers.activeForProfile(profile.id)
-  if (busyPull) return refuse(`${profile.name} is already running hidden reviewers for ${busyPull.prLabel}. Stop them first.`)
   const inUseSeats = hiddenReviewerSlotsInUse()
   if (inUseSeats + reviewers.length > MAX_TEMP_REVIEWER_TABS) return refuse(`${inUseSeats} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${reviewers.length} more are needed.`)
   if (meetingReviewerPlacesUsed(meetingId) + reviewers.length > MAX_MEETING_PARTICIPANTS) return refuse(`a meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
   let group: MeetingReviewerGroup
   try {
-    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: desktopConfig.reviewerStartPrompt })
+    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: desktopConfig.reviewerStartPrompt, chat })
   } catch (error) {
     if (error instanceof MeetingReviewerError) return refuse(error.message)
     meetingHub.release(meetingId)
@@ -6099,7 +7897,9 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   }
   broadcastState()
   void runMeetingReviewers(group, profile, options.hasChanges).catch((error) => {
-    const seats = meetingReviewers.end(group.id, 'stopped', `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
+    const reason = error instanceof Error ? error.message : String(error)
+    if (chat) { meetingHub.closeChat(meetingId, `Background sessions could not start. ${reason}`); return }
+    const seats = meetingReviewers.end(group.id, 'stopped', `Hidden reviewers could not be started: ${reason}`)
     revokeMeetingReviewerSeats(seats, 'This reviewer was not started.')
     meetingHub.release(meetingId)
     void teardownMeetingReviewerSeats(seats, 'This reviewer was not started.')
@@ -6114,9 +7914,10 @@ async function runMeetingReviewers(group: MeetingReviewerGroup, profile: Workspa
   group.projectPath = pinned.project
   group.commit = pinned.commit
   const reviewers = [...group.seats.values()]
-  const approved = await askMeetingReviewerConsent(group.meetingId, group.ask, meetingReviewerConsentDetail({ reviewers, allowAll: group.allowAll, allowAllFlags: MEETING_ALLOW_ALL_FLAGS, commit: group.commit, projectPath: group.projectPath, hasChanges }), () => !over())
+  const approved = await askMeetingReviewerConsent(group, meetingReviewerConsentDetail({ reviewers, allowAll: group.allowAll, allowAllFlags: MEETING_ALLOW_ALL_FLAGS, commit: group.commit, projectPath: group.projectPath, hasChanges, chat: group.chat === true }), () => !over())
   if (over()) return
   if (!approved) {
+    if (group.chat) { meetingHub.closeChat(group.meetingId, 'You declined to start the background sessions.'); return }
     meetingReviewers.end(group.id, 'stopped', `You declined hidden reviewers for meeting ${group.meetingId}. Reviewers can still join with "join meeting ${group.meetingId}".`)
     meetingHub.release(group.meetingId)
     broadcastState()
@@ -6211,8 +8012,8 @@ async function launchMeetingReviewerSeatNow(
     seat.guestSeatId = guest.id
     await mkdir(guestSeatFolder(guestRoot(), guest.id), { recursive: true })
     const briefPath = join(area.helper, MEETING_REVIEWER_BRIEF_FILE)
-    await writeFile(briefPath, meetingReviewerBrief({ name: guest.name, meetingId: group.meetingId, token, checkout: area.checkout, commit: group.commit, serverName: GUEST_MCP_SERVER_NAME }), { encoding: 'utf8', mode: 0o600 })
-    const prompt = meetingReviewerPromptLine(group.meetingId, briefPath)
+    await writeFile(briefPath, meetingReviewerBrief({ name: guest.name, meetingId: group.meetingId, token, checkout: area.checkout, commit: group.commit, serverName: GUEST_MCP_SERVER_NAME, chat: group.chat === true }), { encoding: 'utf8', mode: 0o600 })
+    const prompt = meetingReviewerPromptLine(group.meetingId, briefPath, group.chat === true)
 
     // The mode the person allowed for this run, not the setting as it is now.
     const allowAll = group.allowAll
@@ -6464,7 +8265,7 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
         throw new Error('Its tab changed to another conversation before it joined. Retry starts a new session, or Dismiss.')
       }
       if (tab.lastSessionId && sameSessionRecipient(tabId, session, tab.lastSessionId) && meetingPromptSettled(tabId)) {
-        const text = meetingCopilotPrimer({ meetingId: group.meetingId, checkout: area.checkout, commit: group.commit })
+        const text = meetingCopilotPrimer({ meetingId: group.meetingId, checkout: area.checkout, commit: group.commit, chat: group.chat === true })
         const promptsBefore = reader.desktopPromptCount
         const sessionId = tab.lastSessionId
         // The ids the tab and the terminal hold are cached: a conversation chosen in the CLI a moment ago may not have
@@ -6500,7 +8301,7 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
     await new Promise((resolveWait) => setTimeout(resolveWait, 250))
   }
   try {
-    meetingHub.join(meetingParty(tabId), group.meetingId, { role: null, ...(seat.replacement ? { nextRound: true } : {}) })
+    meetingHub.join({ ...meetingParty(tabId), ...(group.chat ? { title: seat.label } : {}) }, group.meetingId, { role: null, ...(seat.replacement ? { nextRound: true } : {}), ...(group.chat ? { chatSeat: true } : {}) })
   } catch (error) {
     if (error instanceof MeetingError) throw new Error(`It could not join: ${error.message}`)
     throw error
@@ -6520,61 +8321,101 @@ async function discardMeetingReviewerArea(area: ReviewerArea, launchId: string):
   else await store?.keep(launchId, removal.reason === 'detached' ? removal.detachedAt : undefined).catch(() => {})
 }
 
-/** The ReviewerBar's buttons, for a meeting's run. */
-async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknown, payload: unknown): Promise<DesktopState> {
+/** The reviewer controls in the meeting strip's details, for a meeting's run. */
+async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknown, payload: unknown, windowSessionId?: string): Promise<DesktopState> {
   if (action === 'dismiss-ended') {
     meetingReviewers.forgetEnded(group.id)
     broadcastState()
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   if (action === 'stop') {
+    if (group.chat) {
+      meetingHub.closeChat(group.meetingId, 'You stopped the chat.')
+      return snapshot(windowSessionId)
+    }
     const seats = meetingReviewers.end(group.id, 'stopped', 'Stopped by you. The meeting goes on without hidden reviewers.')
     // All of them leave the meeting before the held round is released for whoever else is there.
     revokeMeetingReviewerSeats(seats, 'The person stopped the hidden reviewers.')
     meetingHub.release(group.meetingId)
     await teardownMeetingReviewerSeats(seats, 'The person stopped the hidden reviewers.')
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
   if (action === 'dismiss') {
     const removed = meetingReviewers.dismiss(group.id, payload)
     if (group.stage === 'ended') {
-      meetingHub.release(group.meetingId)
+      if (group.chat) meetingHub.closeChat(group.meetingId, 'You dismissed all background sessions.')
+      else meetingHub.release(group.meetingId)
     }
     await releaseMeetingReviewerSeat(removed, 'The person removed this reviewer.')
     settleMeetingReviewerGate(group)
     broadcastState()
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   if (action === 'retry') {
-    const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
-    if (!profile) throw new Error('Workspace profile is no longer available')
-    // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
-    const current = group.seats.get(payload)
-    if (current && current.tabId === null && current.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
-      throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
-    }
-    if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {
-      throw new Error(`Meeting ${group.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
-    }
-    const { previous, next } = meetingReviewers.replace(group.id, payload)
-    broadcastState()
-    await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
-    // The run may have ended meanwhile (the meeting closed): then there is nothing to start.
-    if (group.stage === 'ended' || group.seats.get(payload) !== next || next.lifecycle !== 'starting') { broadcastState(); return snapshot() }
-    try {
-      await launchMeetingReviewerSeat(group, next, profile)
-    } catch (error) {
-      if (meetingReviewers.failSeat(next, next.generation, error instanceof Error ? error.message : String(error))) {
-        await releaseMeetingReviewerSeat(next, 'This reviewer could not be started.')
-      }
-      settleMeetingReviewerGate(group)
-      broadcastState()
-      throw error
-    }
-    return snapshot()
+    await retryMeetingReviewer(group, payload, 'ui')
+    return snapshot(windowSessionId)
   }
   throw new Error('Invalid temporary reviewer action')
+}
+
+/** Resolve the meeting from the authenticated party, never from a workspace, display tab or supplied meeting id. */
+function retryHostedReviewer(partyId: string, seatId: string, expected?: Pick<MeetingReviewerSeat, 'generation' | 'lifecycle'> | null): MeetingResponse {
+  const meeting = meetingHub.meetingOf(partyId)
+  if (!meeting || meeting.role !== 'host' || meetingHub.isChat(meeting.id) || meetingHub.isCoWork(meeting.id)) {
+    return { ok: false, message: 'Only the host of an open review meeting can retry a hidden reviewer.' }
+  }
+  const group = meetingReviewers.forMeeting(meeting.id)
+  if (!group || group.chat) return { ok: false, message: 'This meeting has no active hidden reviewer run.' }
+  if (!seatId) return { ok: false, message: 'Specify a reviewer seat ID from meeting status.' }
+  const current = group.seats.get(seatId)
+  if (expected !== undefined && (current?.generation !== expected?.generation || current?.lifecycle !== expected?.lifecycle)) {
+    return { ok: false, message: 'This reviewer seat changed while the retry was pending. Check meeting status.' }
+  }
+  try {
+    // Keep the helper queue free for status and end while Desktop prepares the checkout and starts the CLI.
+    void retryMeetingReviewer(group, seatId, 'host').catch((error) => {
+      void writeAppLog(`Meeting reviewer retry failed: ${String(error)}`).catch(() => {})
+    })
+    return { ok: true, message: `Retry started for seat ${seatId}. Check meeting status for the outcome.` }
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Validate and claim synchronously so callers see rejections before any background work begins. */
+function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, caller: 'ui' | 'host'): Promise<void> {
+  if (shuttingDown() || !meetingHub.isOpen(group.meetingId)) throw new Error('The meeting is closed.')
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
+  if (!profile) throw new Error('Workspace profile is no longer available')
+  // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
+  const current = group.seats.get(seatId)
+  if (current && current.tabId === null && current.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+    throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
+  }
+  if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {
+    throw new Error(`Meeting ${group.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
+  }
+  const { previous, next } = meetingReviewers.replace(group.id, seatId, caller)
+  broadcastState()
+  return restartMeetingReviewer(group, previous, next, profile)
+}
+
+async function restartMeetingReviewer(group: MeetingReviewerGroup, previous: MeetingReviewerSeat, next: MeetingReviewerSeat, profile: WorkspaceProfile): Promise<void> {
+  try {
+    await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
+    if (group.stage === 'ended' || group.seats.get(next.id) !== next || next.lifecycle !== 'starting'
+      || shuttingDown() || !meetingHub.isOpen(group.meetingId)) return
+    await launchMeetingReviewerSeat(group, next, profile)
+  } catch (error) {
+    if (meetingReviewers.failSeat(next, next.generation, error instanceof Error ? error.message : String(error))) {
+      await releaseMeetingReviewerSeat(next, 'This reviewer could not be started.')
+    }
+    throw error
+  } finally {
+    settleMeetingReviewerGate(group)
+    broadcastState()
+  }
 }
 
 async function waitGroupTempReviewers(group: TempReviewerGroup, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
@@ -6622,6 +8463,7 @@ async function advanceGroupTempReviewers(
   options?: { force?: boolean },
 ): Promise<MeetingResponse> {
   if (!group.consentGranted) return { ok: false, message: 'Answer the question about hidden reviewers first.' }
+  if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
   const previousRound = group.round
   const runner = await meetingGitRunner()
   if (!runner) return { ok: false, message: 'Git is not available.' }
@@ -6634,7 +8476,7 @@ async function advanceGroupTempReviewers(
     if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
       try {
         const api = await githubCliApi(app.getPath('userData'))
-        const snapshot = await readGithubPull(api, ghRepo, group.prNumber, { checks: false })
+        const snapshot = await readGithubPullMetadata(api, ghRepo, group.prNumber)
         if (!snapshot.open) {
           return { ok: false, message: `${ghRepo} ${group.prLabel} is closed.` }
         }
@@ -6686,7 +8528,28 @@ async function advanceGroupTempReviewers(
     // A scan that could not read the round's changes cannot show that no CLI/MCP configuration changed, and
     // configuration no approved question has shown in this version (new, or changed through a moved base) asks again.
     const unaskedConfigs = undisclosedAgentConfigs(group, configInspection.presentAgentConfigObjects)
-    const requiresConsent = unverifiedHead || unaskedConfigs.length > 0 || !configInspection.complete || configInspection.modifiedAgentConfigs.length > 0
+    const reasons = [
+      ...(unverifiedHead ? [`Could not confirm on GitHub that ${revisions.head.slice(0, 12)} is the head of ${group.prLabel}; it is on a branch of origin.`] : []),
+      ...(unaskedConfigs.length > 0 ? [`Warning: the repository at round ${previousRound + 1} contains repo-local CLI/MCP configuration (${unaskedConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
+      ...(configInspection.complete ? [] : [`Could not read which files round ${previousRound + 1} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load.`]),
+      ...(configInspection.modifiedAgentConfigs.length > 0 ? [`Warning: round ${previousRound + 1} adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
+    ]
+    const requiresConsent = reasons.length > 0
+    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
+      const canReuseInteractiveCopilot = !requiresConsent
+        && !group.allowAll
+        && seat.cli === 'copilot'
+        && seat.lifecycle === 'running'
+        && Boolean(seat.tabId && seat.area)
+      return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
+    }).length
+    const slotsInUse = hiddenReviewerSlotsInUse()
+    if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
+      return {
+        ok: false,
+        message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
+      }
+    }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
     const targetRound = group.round
     // Each seat's generation as this round found it: a same-round Retry that moves one on owns that seat from then.
@@ -6741,12 +8604,9 @@ async function advanceGroupTempReviewers(
             activeReviewers,
             true,
             group.allowAll,
-            [
-              ...(unverifiedHead ? [`Could not confirm on GitHub that ${revisions.head.slice(0, 12)} is the head of ${group.prLabel}; it is on a branch of origin.`] : []),
-              ...(unaskedConfigs.length > 0 ? [`Warning: the repository at round ${targetRound} contains repo-local CLI/MCP configuration (${unaskedConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
-              ...(configInspection.complete ? [] : [`Could not read which files round ${targetRound} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load.`]),
-              ...(configInspection.modifiedAgentConfigs.length > 0 ? [`Warning: round ${targetRound} adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
-            ],
+            reasons,
+            [],
+            () => !isStaleOrEnded(),
           )
           // A newer round replaced this one while the question was open: its answer applies to nothing now.
           if (isStaleOrEnded()) return
@@ -6862,6 +8722,9 @@ async function advanceGroupTempReviewers(
                 if (!seatReceiptPath) return 'relaunch'
                 const seatStateDir = join(area.helper, 'pr-state')
                 // A brief that could not be written would leave the tab reading the previous round's: relaunch instead.
+                // One reading of the deferral setting, so the prompt below says what the brief it points at says.
+                const deferral = rememberMinorDeferral(group, targetRound)
+                const deferralRounds = deferral.minorDeferralRounds
                 const briefWritten = await writeFile(join(area.helper, 'reviewer-brief.md'), buildReviewerBrief({
                   tag: seat.tag,
                   repository: group.repository,
@@ -6879,6 +8742,7 @@ async function advanceGroupTempReviewers(
                   roundHistory: group.roundHistory,
                   forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
                   seatReceiptConfigPath: seatReceiptPath,
+                  ...deferral,
                 }), { encoding: 'utf8', mode: 0o600 }).then(() => true, () => false)
                 if (!briefWritten) return owned() ? 'relaunch' : 'stale'
                 if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'
@@ -6890,9 +8754,14 @@ async function advanceGroupTempReviewers(
                   requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
                 }
                 startTempSeatRoundTimer(group, seat)
+                // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
+                // the minor-finding deferral it describes now applies.
+                const deferralNote = minorDeferralActive(deferralRounds, targetRound)
+                  ? ' Deferring minor findings is active in this round: follow its section in the brief.'
+                  : ''
                 const sent = sendSessionTask(
                   seat.tabId,
-                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Inspect the delta and 🤖 replies on the PR, run checks in this detached worktree, and post your updated review or current-head approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. Use the updated reviewer brief and receipt instructions.`,
+                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Inspect the delta and 🤖 replies on the PR, run checks in this detached worktree, and post your updated review or current-head approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} and follow it and its receipt instructions.${deferralNote}`,
                   false,
                 )
                 return sent.result === 'sent' ? 'done' : 'relaunch'
@@ -6935,12 +8804,44 @@ async function roundMcpTempReviewers(
 ): Promise<MeetingResponse> {
   const group = resolveMcpHostGroup(hostKey, desktopTag)
   if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  const hostTab = group.hostTabId ? tabsState.tabs.find((t) => t.id === group.hostTabId) : null
-  const folder = (hostTab ? managedTabs.get(hostTab.id)?.session.sessionCwd ?? hostTab.worktree?.path ?? hostTab.launchWorktreePath : null) ?? group.projectPath
-  return advanceGroupTempReviewers(group, folder, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
+  // The tab can stay in a non-Git parent or change directory between rounds.
+  return advanceGroupTempReviewers(group, group.projectPath, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
 }
 
-async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'approved' | 'stopped', confirmedRemoteTags = false): Promise<MeetingResponse> {
+async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, options: PrReviewerFinishOptions): Promise<void> {
+  const { recordId, confirmedRemoteRecord } = options
+  if (!group.consentGranted || !prReviewRoundLimitReached(group) || !tempReviewers.allSeatsSettledForRound(group)) {
+    throw new Error('Finish at the PR review round limit after all seats in the final round have settled.')
+  }
+  if (!isPrReviewRecordId(recordId)) {
+    throw new Error('Pass the PR conversation note ID after recording and reading back the remaining findings.')
+  }
+  const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true })
+  if (group.stage === 'ended') return
+  if (loaded.supported) {
+    const { snapshot } = loaded
+    // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
+    requireDeliveryEvidence(group, loaded, snapshot.head, snapshot.base)
+    if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
+    if (!hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
+      throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
+    }
+    // Comment pagination can outlast the first metadata read. Recheck before accepting the note.
+    const live = await loadForgeEvidenceForGroup(group, { metadataOnly: true, liveBranchTips: true })
+    if (!live.supported || !live.snapshot.open || live.snapshot.merged
+      || live.snapshot.head !== snapshot.head || live.snapshot.base !== snapshot.base) {
+      throw new Error('The live PR state or revision changed while reading the round-limit note. Check the PR and retry.')
+    }
+    requireDeliveryEvidence(group, live, snapshot.head, snapshot.base)
+  } else {
+    requireDeliveryEvidence(group, loaded, group.head, group.base)
+    if (!confirmedRemoteRecord) {
+      throw new Error('Desktop cannot verify notes on this forge. Read back the PR note first, then confirm the remote record.')
+    }
+  }
+}
+
+async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}): Promise<MeetingResponse> {
   try {
     if (outcome === 'approved' && group.stage !== 'ended') {
       if (!tempReviewers.allApprovedCurrentHead(group)) {
@@ -6988,11 +8889,18 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'appr
           }
           for (const k of verified.claimedKeys) liveClaimed.add(k)
         }
-      } else if (group.requireExactReviewerTags && !confirmedRemoteTags) {
+      } else if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
         return { ok: false, message: 'Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.' }
       }
     }
-    const { seats } = tempReviewers.finishByHost(group.id, outcome)
+    if (outcome === 'round-limit' && group.stage !== 'ended') {
+      const settled = tempReviewers.settledStateKey(group)
+      await verifyTempReviewerRoundLimitRecord(group, options)
+      if (group.endedAt === null && tempReviewers.settledStateKey(group) !== settled) {
+        throw new Error('Reviewer status changed while verifying the PR note. Read the latest findings and retry.')
+      }
+    }
+    const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId)
     await teardownTempReviewerSeats(seats)
     const payload = tempGroupStatusPayload(group)
     if (outcome === 'stopped') {
@@ -7005,21 +8913,21 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'appr
   }
 }
 
-async function finishMcpTempReviewers(hostKey: string | null, desktopTag: string | null, outcome: 'approved' | 'stopped', confirmedRemoteTags: boolean): Promise<MeetingResponse> {
+async function finishMcpTempReviewers(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<MeetingResponse> {
   const group = resolveMcpHostGroup(hostKey, desktopTag)
   if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  return finishGroupTempReviewers(group, outcome, confirmedRemoteTags)
+  return finishGroupTempReviewers(group, outcome, options)
 }
 
 const meetingControl = new MeetingControlServer(handleMeetingCommand, {
   handle: async (token, command, fields, signal) => {
     const seat = guestMailbox.seatOf(token)
     if (!seat) return null
-    // Every request says the guest is still there, which the meeting bar shows.
+    // Every request says the guest is still there, which the meeting strip shows.
     try { return await handleGuestRequest(guestMailbox, guestDeps, seat, command, fields, signal) } finally { broadcastState() }
   },
   release: () => guestMailbox.release(),
-}, writeGuestEndpoint, handleTempSeatReceipt)
+}, writeGuestEndpoint, handleTempSeatReceipt, captureMeetingStart)
 
 // Start MCP before tabs can connect. The meeting hub tracks when restored meetings are ready to join.
 const guestMcp = new GuestMcpServer(guestMailbox, guestDeps, () => broadcastState(), antigravityMeetingTabTag)
@@ -7052,7 +8960,7 @@ function meetingViews(): MeetingView[] {
     return tabId && tabsState.tabs.some((tab) => tab.id === tabId) ? tabId : null
   }
   const blocked = stalledMeetingDeliveries()
-  return meetingHub.views().map((meeting) => {
+  return meetingHub.views().filter(meeting => !meetingHub.isChat(meeting.id)).map((meeting) => {
     const hostGuest = contactOf(meeting.hostTabId)
     const hostDesktopTabId = tabOfSeat(meeting.hostTabId)
     const failed = meetingHub.failedTurns(meeting.id).map(({ tabId, error, since }) => ({ tabId, meetingId: meeting.id, since, reason: `It got the message, but its model failed each time: ${error} Try /model, then ask it yourself.` }))
@@ -7142,7 +9050,7 @@ async function validateMeetingCallerBinding(
       return { ok: false, response: { ok: command === 'status', message: 'This CLI session is not bound to an open meeting in this tab.' } }
     }
     const callerSession = managedTabs.get(tabId)?.session
-    if (canRebind || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
+    if (canRebind || command === 'retry-reviewer' || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
     const currentTab = tabsState.tabs.find(candidate => candidate.id === tabId)
     if (!currentTab || currentTab.remote || managedTabs.get(tabId)?.session !== callerSession) {
       return { ok: false, response: { ok: false, message: 'This session is not open in the desktop.' } }
@@ -7168,31 +9076,201 @@ async function validateMeetingCallerBinding(
   }
 }
 
-function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
-  // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
-  // the queue so status/stop commands in the same tab are never blocked behind an open wait.
-  if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
-    const previous = meetingCommands.get(tabId) ?? Promise.resolve()
-    const check = previous.catch(() => {}).then(() => validateMeetingCallerBinding(tabId, command, request))
-    const gate = check.then(() => ({ ok: true, message: '' }))
-    meetingCommands.set(tabId, gate)
-    const release = (): void => { if (meetingCommands.get(tabId) === gate) meetingCommands.delete(tabId) }
-    void gate.then(release, release)
-    return check.then(async (checked) => {
-      if (!checked.ok) return checked.response
-      return waitHostTempReviewers(tabId, request.wait ?? 45, signal)
-    })
-  }
-  // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
+function queueMeetingCommand<T>(tabId: string, run: () => Promise<T>): Promise<T> {
   const previous = meetingCommands.get(tabId) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(() => runMeetingCommand(tabId, command, request, signal))
+  const next = previous.catch(() => {}).then(run)
   meetingCommands.set(tabId, next)
   const release = (): void => { if (meetingCommands.get(tabId) === next) meetingCommands.delete(tabId) }
   void next.then(release, release)
   return next
 }
 
-async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
+const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'Desktop is already asking about a follow-up meeting.' }
+const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
+
+function captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt {
+  const session = managedTabs.get(tabId)?.session
+  const wake = meetingOutbox.inTurn(tabId)
+  const destinationSessionId = sessionHint ?? session?.lastSessionId ?? null
+  return {
+    confirmationPending: followUpConfirmations.isConfirming(tabId),
+    agreed: session && wake?.kind === 'agreed'
+      ? { wake, sessionId: meetingJournalTurns.get(tabId)?.sessionId ?? session.lastSessionId, destinationSessionId,
+        promptWasOnDisk: session.captureSessionRecordBoundary(destinationSessionId) }
+      : null,
+  }
+}
+
+function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
+  startReceipt = command === 'start' ? captureMeetingStart(tabId, request.sessionId) : null): Promise<MeetingResponse> {
+  if (command === 'start' && (startReceipt?.confirmationPending || followUpConfirmations.isConfirming(tabId))) {
+    return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
+  }
+  if (command === 'retry-reviewer') {
+    // Pin the generation before queuing. The first retry can fail again while a concurrent helper waits for binding.
+    const seatId = request.seatId ?? ''
+    const meeting = meetingHub.meetingOf(tabId)
+    const seat = meeting?.role === 'host' ? meetingReviewers.forMeeting(meeting.id)?.seats.get(seatId) : undefined
+    const expected = seat ? { generation: seat.generation, lifecycle: seat.lifecycle } : null
+    return queueMeetingCommand(tabId, async () => {
+      const checked = await validateMeetingCallerBinding(tabId, command, request)
+      if (!checked.ok) return checked.response
+      const { currentTab, callerSession } = checked
+      if (currentTab.tempReviewer || currentTab.reviewer || currentTab.sideChat || callerSession?.status !== 'running'
+        || !callerSession.sessionBindingReady || callerSession.lastSessionId !== currentTab.lastSessionId) {
+        return { ok: false, message: 'Retry a reviewer from the active meeting host conversation.' }
+      }
+      return retryHostedReviewer(tabId, seatId, expected)
+    })
+  }
+  // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
+  // the queue so status/stop commands in the same tab are never blocked behind an open wait.
+  if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
+    return queueMeetingCommand(tabId, () => validateMeetingCallerBinding(tabId, command, request)).then(async (checked) => {
+      if (!checked.ok) return checked.response
+      return waitHostTempReviewers(tabId, request.wait ?? 45, signal)
+    })
+  }
+  // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
+  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, startReceipt?.agreed ?? null))
+    .then((result) => 'confirm' in result ? result.confirm() : result)
+}
+
+function followUpContext(tabId: string, session: PtySession): FollowUpMatchContext | null {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+  if (!tab || tab.remote || shuttingDown() || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return null
+  const binding = session.bindingDiagnostic
+  const journal = meetingJournalTurns.get(tabId)
+  const reader = meetingReader(tabId)
+  return {
+    now: Date.now(),
+    native: !tab.cli,
+    boundSessionId: binding.kind === 'bound' ? binding.sessionId : null,
+    bindingReady: session.sessionBindingReady,
+    profileId: tab.workspaceProfileId,
+    journal: journal ? { sameSession: journal.session === session, sessionId: journal.sessionId, meetingId: journal.meetingId,
+      stopping: journal.stopping, promptsBefore: journal.promptsBefore, deliveryId: journal.deliveryId } : null,
+    desktopPromptCount: reader.desktopPromptCount,
+    confirmedDeliveryId: reader.confirmedDesktopDeliveryId,
+    personPromptActive: reader.activePersonPrompt !== null,
+    wake: meetingOutbox.inTurn(tabId),
+  }
+}
+
+function followUpCheckout(tabId: string): string | null {
+  const host = resolveMeetingHostTab(tabId)
+  return host.ok ? host.checkoutFolder : meetingParty(tabId).folder
+}
+
+async function askFollowUpConfirmation(tabId: string, meetingId: string, checkout: string | null, request: MeetingRequest, signal: AbortSignal, stillCurrent: () => boolean): Promise<boolean> {
+  if (signal.aborted) return false
+  const answer = tempReviewerConsentChain.then(async () => {
+    const owner = sessionWindows.get(tabId) ?? mainWindow
+    if (!owner || owner.isDestroyed() || signal.aborted || !stillCurrent()) return false
+    if (owner.isMinimized()) owner.restore()
+    if (!owner.isVisible()) owner.show()
+    owner.focus()
+    if (!owner.isFocused()) owner.flashFrame(true)
+    const display = (value: string): string => cleanTopic(value.replace(/\p{Bidi_Control}/gu, ''))
+    // Keep valid paths intact. Quote and escape a path if it contains characters that can alter the dialog layout.
+    const pathControls = /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u
+    const displayedCheckout = checkout && pathControls.test(checkout)
+      ? JSON.stringify(checkout).replaceAll(new RegExp(pathControls, 'gu'), (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+      : checkout
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question',
+      title: 'Follow-up review meeting',
+      message: `Start a follow-up to meeting ${meetingId}?`,
+      detail: [
+        `Session: ${display(meetingParty(tabId).title) || 'Untitled session'}`,
+        `Workspace: ${displayedCheckout ?? 'No workspace folder'}`,
+        `Topic proposed by the agent: ${display(request.topic) || 'Untitled meeting'}`,
+        request.reviewers
+          ? 'This request starts the configured hidden reviewers. Desktop applies your reviewer approval setting.'
+          : 'No hidden reviewers requested.',
+        request.changes?.trim()
+          ? 'The attached patch will be shared with meeting reviewers, including agents who join with the meeting ID.'
+          : 'No patch attached.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Start follow-up'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      signal,
+    })
+    return response === 1
+  })
+  tempReviewerConsentChain = answer.then(() => {}, () => {})
+  let cancel!: () => void
+  const canceled = new Promise<boolean>((resolveCanceled) => { cancel = () => resolveCanceled(false) })
+  signal.addEventListener('abort', cancel, { once: true })
+  try { return await Promise.race([answer, canceled]) }
+  finally { signal.removeEventListener('abort', cancel) }
+}
+
+type NativeDelivery = Awaited<ReturnType<typeof prepareNativeDelivery>>
+
+async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, request: MeetingRequest, fromPerson: boolean, delivery?: NativeDelivery): Promise<MeetingResponse> {
+  const tabId = tab.id
+  session.commitSessionBinding()
+  if (shuttingDown()) throw new Error('Desktop is closing.')
+  const meeting = meetingHub.start(request.coWork === true ? coWorkMeetingParty(tabId) : meetingParty(tabId), {
+    topic: request.topic, post: request.text, changes: request.changes, coWork: request.coWork === true,
+  }, meetingReader(tabId).usage)
+  if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
+  const binding = session.bindingDiagnostic
+  if (fromPerson && !meeting.coWork && !delivery && !tab.cli && binding.kind === 'bound' && session.sessionBindingReady) {
+    followUpConfirmations.record(tabId, { meetingId: meeting.id, sessionId: binding.sessionId, profileId: tab.workspaceProfileId, now: Date.now() })
+  } else followUpConfirmations.clear(tabId)
+  linkTaskContext(tabId,{meetingId:meeting.id})
+  const pause = meetingRecipientPause(session)
+  // No reply can arrive until the person acts or the desktop verifies the recipient.
+  const nextStep = (tell: string): string => pause
+    ? `${tell}, and tell them this: "${meetingPauseForPerson(pause)}" Then end your turn; the replies arrive as your next message once messages can be sent to this conversation.`
+    : `${tell}, then end your turn; the replies arrive as your next message.`
+  if (request.reviewers === true) {
+    // Hold the first round from the moment the meeting exists.
+    const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hasChanges: request.changes !== null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
+    return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
+  }
+  const meetingName = meeting.coWork ? 'Co-work meeting' : 'Meeting'
+  const purpose = meeting.coWork ? 'work on it' : 'review it'
+  return { ok: true, message: `${meetingName} ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should ${purpose}`)}` }
+}
+
+/** Wait for the person outside the command queue, then refresh and start inside it. */
+async function confirmFollowUpStart(tabId: string, session: PtySession, request: MeetingRequest, attempt: FollowUpMeetingConfirmation,
+  scope: { cwd: string | null; checkout: string | null }, connection?: AbortSignal): Promise<MeetingResponse> {
+  const deadline = AbortSignal.timeout(Math.max(0, Math.min(120_000, attempt.expiresAt - Date.now())))
+  const signal = AbortSignal.any(connection ? [attempt.signal, deadline, connection] : [attempt.signal, deadline])
+  const stillCurrent = (): boolean => {
+    const context = followUpContext(tabId, session)
+    return context !== null && followUpConfirmations.isCurrent(tabId, attempt, context)
+      && session.sessionCwd === scope.cwd && followUpCheckout(tabId) === scope.checkout && !meetingHub.meetingOf(tabId)
+  }
+  try {
+    const approved = await askFollowUpConfirmation(tabId, attempt.meetingId, scope.checkout, request, signal, stillCurrent)
+    if (signal.aborted || !stillCurrent()) return FOLLOW_UP_CONFIRMATION_EXPIRED
+    if (!approved) return { ok: false, message: 'Desktop did not approve the follow-up meeting. Ask the person for a new message to start another meeting.' }
+    return await queueMeetingCommand(tabId, async () => {
+      if (signal.aborted) return FOLLOW_UP_CONFIRMATION_EXPIRED
+      await session.refreshSessionRecords(request.sessionId)
+      const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+      if (!tab || signal.aborted || !stillCurrent()) {
+        return FOLLOW_UP_CONFIRMATION_EXPIRED
+      }
+      return startHostedMeeting(tab, session, request, false)
+    })
+  } catch (error) {
+    if (error instanceof MeetingError) return { ok: false, message: error.message }
+    return { ok: false, message: 'Desktop could not confirm the follow-up meeting. Ask the person for a new message to start another meeting.' }
+  } finally {
+    followUpConfirmations.finish(tabId, attempt)
+  }
+}
+
+async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand, 'retry-reviewer'>, request: MeetingRequest, signal: AbortSignal | undefined,
+  agreedStart: MeetingStartReceipt['agreed']): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
   const validated = await validateMeetingCallerBinding(tabId, command, request)
   if (!validated.ok) return validated.response
   const { currentTab, callerSession } = validated
@@ -7225,10 +9303,10 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           const folder = managedTabs.get(tabId)?.session.sessionCwd ?? currentTab.worktree?.path ?? currentTab.launchWorktreePath ?? group.projectPath
           return advanceGroupTempReviewers(group, folder, request.head ?? '', request.base, request.text, request.force ? { force: true } : undefined)
         }
-        if (action === 'finish') {
+        if (action === 'finish' || action === 'round-limit') {
           const group = tempReviewers.latestForHost(tabId)
           if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-          return finishGroupTempReviewers(group, 'approved', request.confirmedRemoteTags)
+          return finishGroupTempReviewers(group, action === 'finish' ? 'approved' : 'round-limit', request)
         }
         if (action === 'stop') {
           const group = tempReviewers.activeForHost(tabId)
@@ -7240,7 +9318,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           }
           return finishGroupTempReviewers(group, 'stopped')
         }
-        return { ok: false, message: 'Unknown pr-reviewers action; expected start, status, wait, round, finish, or stop.' }
+        return { ok: false, message: 'Unknown pr-reviewers action; expected start, status, wait, round, finish, round-limit, or stop.' }
       }
       case 'pr-start': {
         if (currentTab.tempReviewer || currentTab.reviewer) return { ok: false, message: 'Start a PR loop from a regular session tab.' }
@@ -7344,6 +9422,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         if (!store) return { ok: false, message: workflowError ?? 'Task tracking is unavailable.' }
         try {
           const task = command === 'task-report' ? store.report(request.sessionId, JSON.parse(request.text)) : store.active(request.sessionId)
+          if (command === 'task-report' && task) keepGoingTaskReported(request.sessionId, task)
           broadcastState()
           return { ok: Boolean(task), message: task ? JSON.stringify({ version:1,taskId: task.id, assignmentId: task.assignmentId, scopeRevision: task.scopeRevision, outcome: task.outcome }) : 'No active task is tracked.' }
         } catch { return { ok: false, message: 'Invalid, stale, or foreign task report.' } }
@@ -7370,7 +9449,10 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         session.commitSessionBinding()
         joinMeetingFromPrompt(tabId, join, reader.usage)
         const pause = meetingRecipientPause(session)
-        return { ok: true, message: `Joined meeting ${join.id} as a reviewer.${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
+        const joined = target.coWork
+          ? `Joined co-work meeting ${join.id} as an attendee. Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace. Work within the scope your person authorized.`
+          : `Joined meeting ${join.id} as a reviewer.`
+        return { ok: true, message: `${joined}${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
       }
       case 'start': {
         const session = callerSession
@@ -7380,10 +9462,33 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
             ? 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.'
             : 'The helper did not identify its session, and the desktop has not verified this conversation yet. Update Copilot CLI, or ask again in a moment.' }
         }
-        // Only the person starts a meeting: the prompt this session is answering must be theirs, not a meeting message.
         const reader = meetingReader(tabId)
         const rejection = reader.startRejection
+        if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
+        if (request.coWork && (request.reviewers || agreedStart || rejection ||
+          !/^\s*(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(reader.activePersonPrompt ?? ''))) {
+          return { ok: false, message: 'Start co-work from a new request from the person, using the co-work skill and manual invitations.' }
+        }
+        if (agreedStart) {
+          const binding = session.bindingDiagnostic
+          if (binding.kind !== 'bound' || binding.sessionId !== agreedStart.destinationSessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
+          const promptEnd = reader.activePersonPromptEnd
+          const identifiedTurn = rejection
+            ? binding.sessionId === agreedStart.sessionId && meetingOutbox.inTurn(tabId) === agreedStart.wake
+            : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
+          if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
+        }
         if (rejection) {
+          const context = followUpContext(tabId, session)
+          if (context?.wake?.kind === 'agreed') {
+            if (followUpConfirmations.isConfirming(tabId)) return FOLLOW_UP_CONFIRMATION_PENDING
+            meetingHub.validateStart(tabId, request.text)
+            const attempt = followUpConfirmations.begin(tabId, context)
+            if (attempt) {
+              const scope = { cwd: session.sessionCwd, checkout: followUpCheckout(tabId) }
+              return { confirm: () => confirmFollowUpStart(tabId, session, request, attempt, scope, signal) }
+            }
+          }
           const diagnostic = JSON.stringify({ tabId, tabSessionId: tabsState.tabs.find(candidate => candidate.id === tabId)?.lastSessionId ?? null,
             sessionId: session.lastSessionId, monitor: session.monitorDiagnostic, binding: session.bindingDiagnostic,
             ownership: session.bindingOwnershipDiagnostic, ...reader.diagnostic })
@@ -7391,12 +9496,12 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           return { ok: false, message: `${rejection}\nDiagnostics: ${diagnostic}` }
         }
         const prompt = reader.activePersonPrompt
-        let delivery: Awaited<ReturnType<typeof prepareNativeDelivery>> | undefined
+        let delivery: NativeDelivery | undefined
         if (!currentTab.cli && isDeliverPrRequest(prompt)) {
           const target = readDeliveryTarget(request.text)
           const binding = session.bindingDiagnostic
           const cwd = session.sessionCwd
-          if (!target || !request.reviewers || request.changes !== null || binding.kind !== 'bound' || !session.sessionBindingReady || cwd === null) {
+          if (request.coWork || !target || !request.reviewers || request.changes !== null || binding.kind !== 'bound' || !session.sessionBindingReady || cwd === null) {
             return { ok: false, message: 'Start the delivery meeting with reviewers, a bound plan target, and no attached changes.' }
           }
           delivery = await prepareNativeDelivery(resolve(cwd), currentTab.workspaceProfileId, binding.sessionId, target)
@@ -7407,21 +9512,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
             return { ok: false, message: 'The session or user request changed during delivery preflight.' }
           }
         }
-        session.commitSessionBinding()
-        const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
-        if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
-        linkTaskContext(tabId,{meetingId:meeting.id})
-        const pause = meetingRecipientPause(session)
-        // No reply can arrive until the person acts (or the desktop verifies), and only the agent's answer reaches them now.
-        const nextStep = (tell: string): string => pause
-          ? `${tell}, and tell them this: "${meetingPauseForPerson(pause)}" Then end your turn; the replies arrive as your next message once messages can be sent to this conversation.`
-          : `${tell}, then end your turn; the replies arrive as your next message.`
-        if (request.reviewers === true) {
-          // Called at once, before anything is awaited: the first round is held from the moment the meeting exists.
-          const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hasChanges: request.changes !== null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
-          return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
-        }
-        return { ok: true, message: `Meeting ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should review it`)}` }
+        return await startHostedMeeting(currentTab, session, request, true, delivery)
       }
       case 'round':
       case 'propose-close': {
@@ -7453,8 +9544,13 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         return { ok: true, message }
       }
       case 'end':
+        if (followUpConfirmations.isConfirming(tabId)) {
+          followUpConfirmations.clear(tabId)
+          return { ok: true, message: 'The follow-up confirmation was cancelled.' }
+        }
         meetingHub.end(tabId)
         deliveryGrants.delete(tabId)
+        followUpConfirmations.clear(tabId)
         scheduleMeetingPump(0)
         return { ok: true, message: 'The meeting is closed.' }
       case 'status': {
@@ -7474,11 +9570,16 @@ function meetingStatus(partyId: string): string {
   const current = meetingHub.meetingOf(partyId)
   const view = current ? meetingHub.views().find((meeting) => meeting.id === current.id) : undefined
   if (!view) return 'You are not in an open meeting.'
-  return `Meeting ${view.id}: you are the ${current!.role}; round ${view.round} of at most ${view.maxRounds}, ${view.stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} reviewer(s). ${meetingWaitingOn(view, partyId)}`
+  const rounds = view.round > view.maxRounds
+    ? `round ${view.round}, ${view.vote ? 'a close vote ' : ''}past the limit of ${view.maxRounds}`
+    : `round ${view.round} of at most ${view.maxRounds}`
+  const stage = view.coWork && view.stage === 'reviewing' && !view.vote ? (view.discussing ? 'discussion' : 'working') : view.stage
+  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${meetingWaitingOn(view, partyId)}`
 }
 
 function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {
-  meetingHub.join(meetingParty(tabId), request.id, { role: request.role, usage })
+  const party = meetingHub.isCoWork(request.id) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
+  meetingHub.join(party, request.id, { role: request.role, usage })
   linkTaskContext(tabId, { meetingId: request.id })
 }
 
@@ -7486,9 +9587,9 @@ function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<ty
  * A record of a session's event log. Live ones may be a prompt the person typed asking to join a meeting, and usage totals
  * add to the session's meeting cost. History supplies usage and diagnostic metadata, never authorization or joins.
  */
-function onMeetingRecord(tabId: string, line: string, live: boolean): void {
+function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: number): void {
   const reader = meetingReader(tabId)
-  const prompt = reader.consume(line, live)
+  const prompt = reader.consume(line, live, recordEnd)
   const usage = reader.takeUsageChange()
   // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
   // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
@@ -7499,7 +9600,12 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   if (prompt) promptDrafts.get(tabId)?.commandOpensNoDialog()
   // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
   if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
-  if (prompt && !prompt.desktop) deliveryGrants.delete(tabId)
+  if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); followUpConfirmations.clear(tabId); desktopSendTakenOver(tabId) }
+  if (prompt?.desktop) {
+    desktopSendRecorded(tabId, prompt.content)
+    const delivery = meetingOutbox.inTurn(tabId)
+    if (delivery?.id && reader.confirmedDesktopDeliveryId === delivery.id) meetingHub.hostDeliveryConfirmed(tabId, delivery)
+  }
   if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
   endAutomatic(tabId,false)
   const journalRun=meetingJournalTurns.get(tabId)
@@ -7536,9 +9642,12 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
 /** The session went idle: a prompt the desktop typed (if that is what it answered) is done. */
 function onMeetingIdle(tabId: string): void {
   const turn = meetingReaders.get(tabId)?.finish() ?? null
+  settleDesktopSend(tabId, turn, managedTabs.get(tabId)?.session.sessionBindingPending === true)
   if (turn && !turn.desktop && !turn.failure && turn.reply.trim()) { sessionAnswers.set(tabId, { text: turn.reply, at: Date.now() }); broadcastState() }
   if (managedTabs.get(tabId)?.session.sessionBindingPending) return
   const delivery = meetingOutbox.turnEnded(tabId)
+  // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
+  followUpConfirmations.wakeEnded(tabId, delivery)
   endAutomatic(tabId,Boolean(turn?.desktop)&&!turn?.failure)
   // Only a turn confirmed as the typed prompt answers it; otherwise the reviewer stays awaited and the handoff uncertain.
   const reply = confirmedMeetingReply(turn)
@@ -7556,7 +9665,10 @@ function onMeetingIdle(tabId: string): void {
 }
 
 function forgetMeetingSession(tabId: string): void {
+  meetingHub.closeChatsForOwner(tabId)
+  endDesktopSends(tabId, 'closed')
   deliveryGrants.delete(tabId)
+  followUpConfirmations.clear(tabId)
   meetingTurnsTakenOver.delete(tabId)
   clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
   endAutomatic(tabId,false)
@@ -7615,24 +9727,50 @@ async function flushSessionName(tabId: string): Promise<void> {
 
 /** Stops a session's process and its browser to free their memory, but keeps the tab: it becomes Not running, keeping
  * its conversation, folder and browser data, and resumes when Resume (Restart) is chosen. */
-async function unloadSessionTab(tabId: string): Promise<DesktopState> {
-  const requested=tabsState.tabs.find(tab=>tab.id===tabId)
-  if(requested&&!requested.remote&&!requested.tempReviewer&&!requested.reviewer&&requested.status!=='dormant')cancelHeldInput(tabId)
-  return queueTabTransition(tabId, async () => {
+async function unloadSessionTab(tabId: string, update?: {
+  check: (transition: Promise<unknown>) => void
+  target: UpdateSleepTarget
+}): Promise<DesktopState> {
+  const requested = tabsState.tabs.find(tab => tab.id === tabId)
+  if (!update && requested && !requested.remote && !requested.tempReviewer && !requested.reviewer && requested.status !== 'dormant') cancelHeldInput(tabId)
+  const transition = queueTabTransition(tabId, async (): Promise<DesktopState> => {
+    update?.check(transition)
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab) throw new Error('This session tab no longer exists')
-    if (tab.remote) throw new Error('A remote session cannot be unloaded')
+    if (tab.remote && !update) throw new Error('A remote session cannot be unloaded')
     if (tab.tempReviewer) throw new Error('Temporary PR reviewer sessions cannot be unloaded; use Stop reviewers or Dismiss instead')
     if (tab.reviewer) throw new Error('Sandboxed PR review sessions cannot be unloaded; close the tab to end the review')
     if (tab.status === 'dormant') return snapshot()
-    const finishTools = await projectTools().releaseSession(tabId, true)
-    if (!finishTools) return snapshot()
+    const finishTools = await projectTools().releaseSession(tabId, !tab.remote)
+    if (!finishTools) {
+      if (update) throw new Error('A tool prevented the session from sleeping.')
+      return snapshot()
+    }
     try {
-      cancelHeldInput(tabId)
+      update?.check(transition)
+      if (!update) cancelHeldInput(tabId)
       const managed = managedTabs.get(tabId)
       if (managed) {
-        await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
-        await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
+        // A closing rename types into the PTY. Keep renamePending for Resume instead during updates.
+        if (!update) await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
+        if (update) {
+          // Only a silent sleep relies on the conversation still being saved.
+          if (update.target.quiet && (!tab.lastSessionId || !await copilotSessionStored(tab.lastSessionId))) {
+            throw new Error('The saved conversation changed. Try the update again.')
+          }
+          update.check(transition)
+          cancelHeldInput(tabId)
+          // A force-kill timeout can resolve stop before exit, even on backends without a PID.
+          let exited = false
+          const onExit = (): void => { exited = true }
+          managed.session.once('exit', onExit)
+          // An ID published while the dialog was open already belongs to the live tab.
+          // Only suppress the last folder scan for overlapping tabs that are still unbound.
+          const skipDiscovery = managed.session.lastSessionId === null && ambiguousCloseSummarySessions.has(managed.session)
+          try { await managed.session.stop({ skipDiscovery }) }
+          finally { managed.session.off('exit', onExit) }
+          if (!exited || managed.session.processId !== null) throw new Error('The CLI process has not exited.')
+        } else await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
         // A stop can return before `exit` fires, and the listeners go next.
         retireAndCleanupQuotaSpawn(tabId, true)
         noteTurn((turns) => turns.tabClosed(tabId))
@@ -7643,12 +9781,14 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
       }
       forgetSessionName(tabId)
       // An unloaded session cannot answer: it leaves its meeting (closing it, for a host).
-      forgetMeetingSession(tabId)
+      if (!update || !meetingHub.views().some(meeting => meeting.stage !== 'closed')) forgetMeetingSession(tabId)
       // Until the tab is marked as not running, a browser request finds it closing rather than creating a new browser.
       await projectToolService?.stopBridge(tabId)
-      // The session resumes where it ran, so its folder and worktree stay known and protected.
+      // Keep local folders and worktrees protected for Resume. An update only ends a remote connection.
+      const status = tab.remote ? 'completed' : 'dormant'
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === tabId
-        ? { ...candidate, status: 'dormant' as const, processId: null, activity: null, activityDetail: null }
+        ? { ...candidate, status, processId: null, activity: null, activityDetail: null,
+            ...(update?.target.holdSideChat ? { withholdAutoStart: true as const } : {}) }
         : candidate) }
       sessionWindows.get(tabId)?.close()
       syncTabState()
@@ -7658,11 +9798,13 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
       return snapshot()
     } finally { finishTools() }
   })
+  return transition
 }
 
-async function closeSessionTab(tabId: string): Promise<DesktopState> {
+async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string } = {}): Promise<DesktopState> {
+  const preview = takeCloseSummary(tabId, options.summaryToken)
   cancelHeldInput(tabId)
-  noteTurn((turns) => turns.tabClosed(tabId))
+  // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
   // is still in flight could otherwise stop the very session the restart is
   // about to replace, then delete the tab from tabsState — after which the
@@ -7694,6 +9836,7 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       cancelHeldInput(tabId)
       await projectToolService?.stopBridge(tabId)
       const managed = managedTabs.get(tabId)
+      const previewMatches = preview && managed?.session === preview.session && await matchesCloseSummarySession(preview).catch(() => false)
       if (managed) {
         await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before closing: ${String(error)}`))
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
@@ -7706,6 +9849,7 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
           cliQuotaService?.noteRegularTabExited(closingBeforeStop.cli ?? 'copilot', tabId)
         }
       }
+      const copilotRoot = sessionNameRoots.get(tabId) ?? copilotSessionRoot(process.env)
       forgetSessionName(tabId)
       terminalSizes.delete(tabId)
       forgetMeetingSession(tabId)
@@ -7718,6 +9862,9 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       }
       // Read before the tab is dropped: its worktree is cleaned up once it is gone.
       const closing = tabsState.tabs.find((tab) => tab.id === tabId)
+      const catalogClose = !options.failedCatalogResume && closing && isCatalogTab(closing, knownReviewerSessionIds)
+        ? await closedCatalogSession(closing, managed?.session.lastSessionId ?? closing.lastSessionId, managed?.session.sessionCwd, copilotRoot)
+        : null
       const reportBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
       try {
         const profileId = tabsState.tabs.find(tab => tab.id === tabId)?.browserProfileId
@@ -7734,6 +9881,25 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       catch (error) { reportBrowserError(`Failed to turn off desktop control for ${tabId}: ${String(error)}`) }
       try { await removeBrowserLaunch(app.getPath('userData'), launchId, tabId) }
       catch (error) { reportBrowserError(`Failed to remove browser helper for ${tabId}: ${String(error)}`) }
+      let summarySaveFailed = false
+      if (catalogClose) {
+        const confirmed = previewMatches && catalogClose.id === preview.catalogId && catalogNativeKey(catalogClose.tab) === preview.nativeKey
+        if (confirmed) {
+          try {
+            await saveClosedSessionPreview(catalogClose, preview)
+          } catch (error) {
+            summarySaveFailed = true
+            void writeAppLog(`Could not save the close summary: ${String(error)}`).catch(() => {})
+          }
+        }
+        if (!confirmed || summarySaveFailed) {
+          try {
+            await saveClosedSessionArchive(catalogClose, tabId)
+          } catch (error) {
+            void writeAppLog(`Could not save the closed session record: ${String(error)}`).catch(() => {})
+          }
+        }
+      }
       tabsState = closeTab(tabsState, tabId)
       if (focusedPeekTabId === tabId) focusedPeekTabId = null
       if (closing?.tempReviewer) {
@@ -7753,6 +9919,8 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
         await releaseMeetingReviewerSeat(closedMeetingSeat.seat, 'This reviewer\'s tab was closed.', { fromCloseTab: true }).catch(() => {})
         if (closedMeetingSeat.wasLive) settleMeetingReviewerGate(closedMeetingSeat.group)
       }
+      // Runs this tab hosted that had already ended stay whole for a late host-key wait or finish, bounded per workspace.
+      tempReviewers.hostTabClosed(tabId)
       const hostedTempGroup = tempReviewers.activeForHost(tabId)
       if (hostedTempGroup) {
         const seats = tempReviewers.endGroup(hostedTempGroup.id, 'stopped', 'Host session closed.')
@@ -7773,7 +9941,8 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       broadcastState()
       refreshMenus()
       if (closing?.reviewer) void sweepReviewerAreas().catch(() => {})
-      if (closing) cleanUpSessionWorktree(closing)
+      if (closing && !options.failedCatalogResume) cleanUpSessionWorktree(closing)
+      if (summarySaveFailed) throw new Error('The session closed, but its summary could not be saved.')
       return snapshot()
     } finally { finishTools() }
   })
@@ -7839,7 +10008,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
       log(`Kept the worktree of a closed session; it changed while it was being checked: ${folder}`)
       return
     }
-    const { branchDeleted } = await removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) })
+    const { branchDeleted } = await withLocalGitWorktreeLock(runner, current.mainPath, () => removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) }))
     log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
   }).catch((error: unknown) => {
     log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
@@ -7849,7 +10018,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
   })
 }
 
-async function restartSessionTab(tabId: string): Promise<DesktopState> {
+async function restartSessionTab(tabId: string, catalogResume?: { id: string; cwd: string; workspacePath: string }): Promise<DesktopState> {
   // Admission check: a shutdown already underway shouldn't accept a new
   // restart even if the per-tab queue is currently free — checked again
   // below, once this restart's turn actually comes up, in case a shutdown
@@ -7868,6 +10037,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
   // cancel before requesting its stop. A close/unload/native switch independently cancels and wins over restoration.
   const restoreInput=tabTransitionQueue.has(tabId)?undefined:suspendHeldInput(tabId)
   let stopRequested=false
+  let sessionTools: SessionToolLaunch | null = null
   const restartPromise = queueTabTransition(tabId, async () => {
     if (shuttingDown()) throw new Error('An update is installing; sessions cannot be restarted right now')
     // Re-read tab/profile fresh: this callback may run well after the
@@ -7888,29 +10058,55 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     const workspaceProfileId = tab.workspaceProfileId
     const savedProfile = desktopConfig.profiles.find((candidate) => candidate.id === workspaceProfileId)
     if (!savedProfile) throw new Error('This session\'s workspace profile no longer exists')
+    // A missing folder is never swapped for another one: the session stays where it is (a running process keeps
+    // running) and its tab offers Check again or a replacement folder.
+    const folderProblem = await tabFolderProblem(tab, savedProfile)
+    setFolderMissing(tabId, folderProblem)
+    if (folderProblem) throw new SessionFolderMissingError(folderProblem)
+    const handleToolSetupFailure = (error: unknown): null => {
+      if (projectToolService?.hasSessionBridge(tabId)) throw error
+      return sessionToolSetupFailed(error)
+    }
     if (tab.cli) {
       // Another CLI: the same program in the same folder, resuming its own session when it stored one.
       const cli = tab.cli
+      // A side chat relaunches with its restrictions every time, and only in the folder its session is filed under.
+      const sideCli = tab.sideChat ? (isSideChatOtherCli(cli) ? cli : null) : undefined
+      if (sideCli === null) throw new Error(`A ${sessionCliLabel(cli)} side chat cannot be started`)
+      if (sideCli === 'codex' && !(managed?.session.lastSessionId ?? tab.lastSessionId)) {
+        throw new Error('This Codex side chat has no saved session. Close it and fork a new one.')
+      }
       const resolution = await otherCliLaunchResolution(cli)
       if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is not available`)
-      const linked = tab.launchWorktreePath ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
-      const gone = !linked && !!tab.launchWorktreePath
-      if (gone) void writeAppLog(`A session's worktree is no longer one of the project's; it restarts in the project folder: ${tab.launchWorktreePath}`).catch(() => {})
-      const cwd = linked?.root ?? savedProfile.path
+      const sideFolder = sideCli ? await otherCliSideChatFolder(savedProfile, tab.launchWorktreePath) : null
+      const linked = !sideFolder && tab.launchWorktreePath ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
+      // Checked above; a worktree that stopped resolving since then is refused rather than swapped for the project folder.
+      if (!sideFolder && !linked && tab.launchWorktreePath) {
+        const problem: SessionFolderMissing = { kind: 'worktree', path: tab.launchWorktreePath, reason: 'unusable', sessions: 1 }
+        setFolderMissing(tabId, problem)
+        throw new SessionFolderMissingError(problem)
+      }
+      const cwd = catalogResume?.cwd ?? sideFolder?.cwd ?? linked?.root ?? savedProfile.path
       // Build the permission/model args from the tab's own saved snapshot (never the profile's current settings) and
       // check them against the resolved binary BEFORE stopping the live process, so a saved value this installation
       // cannot apply leaves the session running and names the fields the user can clear.
       let configArgs: string[]
       try {
-        configArgs = await otherCliLaunchArgs(cli, resolution, tab.otherCliConfig)
+        configArgs = sideCli
+          ? await otherCliSideChatArgs(sideCli, resolution, tab.otherCliConfig, cwd)
+          : await otherCliLaunchArgs(cli, resolution, tab.otherCliConfig)
       } catch (error) {
         if (error instanceof OtherCliSettingsError) setOtherCliBlocked(tabId, error.fields)
         throw error
       }
       setOtherCliBlocked(tabId, null)
-      configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
+      if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
+      const inlineCodex = await supportsCodexInline(resolution)
+      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab).catch(handleToolSetupFailure)
       stopRequested = true
+      meetingHub.closeChatsForOwner(tabId)
       cancelHeldInput(tabId)
+      await projectToolService?.stopBridge(tabId)
       if (managed) await managed.session.stop()
       retireAndCleanupQuotaSpawn(tabId, true)
       noteTurn((turns) => turns.tabClosed(tabId))
@@ -7920,15 +10116,52 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         cliQuotaService?.noteRegularTabExited(cli, tabId)
       }
       const sessionId = managed?.session.lastSessionId ?? tab.lastSessionId ?? null
+      const failStopped = (error: unknown): never => {
+        managedTabs.delete(tabId)
+        tabsState = setTabStatus(tabsState, tabId, 'crashed')
+        tabsState = setTabProcessId(tabsState, tabId, null)
+        cliQuotaService?.noteRegularTabExited(cli, tabId)
+        syncTabState()
+        broadcastState()
+        throw error
+      }
       // Codex ids are only ever read from its store. Claude Code and Antigravity store a conversation with its first prompt.
-      const stored = sessionId !== null && (
-        cli === 'codex'
-        || (cli === 'claude' && await claudeSessionStored(sessionId))
-        || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
-      )
+      let stored: boolean
+      let forkFrom: string | undefined
+      if (catalogResume) {
+        try {
+          if (sessionId !== catalogResume.id) throw new Error('The saved conversation changed.')
+          await requireCatalogFolder(savedProfile, catalogResume.workspacePath, cwd, tab.launchWorktreePath)
+          await requireCatalogConversation(cli, catalogResume.id, cwd, otherCliEnvironment(cli, resolution, false))
+        } catch (error) { return failStopped(error) }
+        stored = true
+      } else if (sideCli === 'claude') {
+        // A Claude Code side chat that was never used forks again into the same id, or starts empty under it again when it
+        // was opened empty (with no source); once stored, it resumes it. Its session must have run here: forking into an id
+        // that is stored elsewhere would not be a resume.
+        try {
+          if (!sessionId) throw new Error('This Claude Code side chat has no session id. Close it and fork a new one.')
+          stored = await otherCliSessionInFolder('claude', sessionId, cwd, 'this side chat\'s session')
+          const source = tab.sideForkSourceId
+          if (!stored && source) {
+            if (!await otherCliSessionInFolder('claude', source, cwd, 'its source session')) {
+              throw new Error('This Claude Code side chat was never used and its source session is no longer stored. Close it and fork a new one.')
+            }
+            forkFrom = source
+          }
+        } catch (error) {
+          return failStopped(error)
+        }
+      } else {
+        stored = sessionId !== null && (
+          cli === 'codex'
+          || (cli === 'claude' && await claudeSessionStored(sessionId))
+          || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
+        )
+      }
       let quotaSpawn: PreparedStatusLineSpawn | null = null
       let quotaSkipReason: StatusLineBridgeSkipReason | null = null
-      if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+      if (!sideCli && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
         if (!desktopConfig.showCliUsage) {
           quotaSkipReason = 'disabled'
         } else {
@@ -7954,7 +10187,10 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       const dimensions = terminalSizes.get(tabId) ?? managed?.session.dimensions
       let replacement: PtySession
       try {
-        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions)
+        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, {
+          inlineCodex, dimensions, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
+          side: sideCli ? (forkFrom !== undefined ? { forkFrom } : {}) : undefined,
+        })
       } catch (error) {
         if (quotaSpawn) {
           quotaSpawn.retireToken()
@@ -7979,17 +10215,20 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       managedTabs.set(tabId, { session: replacement })
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId) return candidate
-        const { launchWorktreePath: _gone, ...rest } = candidate
-        return { ...rest, ...(gone || !candidate.launchWorktreePath ? {} : { launchWorktreePath: candidate.launchWorktreePath }),
-          activity: null, activityDetail: null, sessionCwd: null, worktree: null }
+        const { folderMissing: _found, withholdAutoStart: _resumed, ...rest } = candidate
+        return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
       }) }
       sessionWorktreeGitDirs.delete(tabId)
       tabsState = setTabStatus(tabsState, tabId, 'starting')
-      tabsState = setTabLaunchConfig(tabsState, tabId, { cliVersion: resolution.version, sessionPermissionPreset: null, sessionPermissionMode: null, permissionWarning: null, canFork: false })
+      tabsState = setTabLaunchConfig(tabsState, tabId, {
+        cliVersion: resolution.version, sessionPermissionPreset: null, sessionPermissionMode: null,
+        permissionWarning: sideCli ? otherCliSideChatWarning(sideCli) : null,
+        canFork: sideCli ? false : otherCliCanFork(cli),
+      })
       tabsState = setTabSessionId(tabsState, tabId, replacement.lastSessionId)
       cliQuotaService?.noteRegularTabOpened(
         cli,
-        cli === 'claude' || cli === 'antigravity' ? { tabId, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
+        !sideCli && (cli === 'claude' || cli === 'antigravity') ? { tabId, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
       )
       syncTabState()
       broadcastState()
@@ -7997,6 +10236,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       wireSessionEvents(tabId, replacement)
       reportOtherCliFolder(tabId, replacement, cwd)
       try {
+        sessionTools?.bridge.activate()
         await replacement.start()
       } catch (error) {
         replacement.removeAllListeners()
@@ -8041,16 +10281,53 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     // A session started in an existing worktree runs there again while it is still one of the project's worktrees.
     const existingWorktree = tab.launchWorktreePath && !tab.sideChat ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
     if (existingWorktree) plan.cwd = existingWorktree.root
-    const worktreeGone = !existingWorktree && !!tab.launchWorktreePath && !tab.sideChat
-    if (worktreeGone) void writeAppLog(`A session's worktree is no longer one of the project's; it restarts in the project folder: ${tab.launchWorktreePath}`).catch(() => {})
-    plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, plan.env, logBrowserError)
-    plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
-    const desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
+    // Checked above; a worktree that stopped resolving since then is refused rather than swapped for the project folder.
+    if (!existingWorktree && tab.launchWorktreePath && !tab.sideChat) {
+      const problem: SessionFolderMissing = { kind: 'worktree', path: tab.launchWorktreePath, reason: 'unusable', sessions: 1 }
+      setFolderMissing(tabId, problem)
+      throw new SessionFolderMissingError(problem)
+    }
+    if (catalogResume) plan.cwd = catalogResume.cwd
+    // Copilot resumes in the folder it last ran the session in while that folder exists: after a repair, move it to the
+    // chosen folder for good. The move stays pending until Copilot's own record shows the chosen folder, and a Copilot
+    // that cannot move a session is refused while the recorded folder exists elsewhere.
+    // Decided for the session id that resumes: checked here, and again below if the running CLI switched sessions meanwhile.
+    const movePending = Boolean(tab.moveOnResume)
+    const sessionRoot = copilotSessionRoot({ ...process.env, ...plan.env })
+    const decideMove = async (sessionId: string): Promise<'done' | 'move' | 'falls-back'> => {
+      const recorded = await storedSessionCwd(sessionRoot, sessionId).catch(() => null)
+      if (recorded && (samePath(recorded, plan.cwd) || await sameFolderOnDisk(recorded, plan.cwd))) return 'done'
+      // A conversation Copilot runs in a surviving linked worktree of the project stays there, as it would without a repair:
+      // only the workspace folder itself moved.
+      if (recorded) {
+        // Every worktree, not the picker's first few, and the folder as it is on disk (a junction or link to a worktree).
+        const canonical = await realPathNative(recorded).catch(() => recorded)
+        const worktrees = await listLinkedWorktrees(savedProfile.path, { max: Number.POSITIVE_INFINITY }).catch(() => [])
+        if (worktrees.some((worktree) => isSameOrInside(recorded, worktree.root) || isSameOrInside(canonical, worktree.root))) return 'done'
+      }
+      if (copilotCapabilities.changeDirectory) return 'move'
+      if (recorded && await sessionFolderChecks.isDirectory(recorded)) {
+        throw new Error(`This Copilot version resumes the conversation in its recorded folder ${recorded} while that folder exists. Update Copilot, or remove or rename that folder, then restart the session.`)
+      }
+      return 'falls-back'
+    }
+    const decidedFor = movePending && bestKnownStored ? bestKnownSessionId : null
+    let moveDecision = decidedFor ? await decideMove(decidedFor) : null
+    if (moveDecision === 'move') plan.changeDirectory = plan.cwd
+    let desktopEnvironment: NodeJS.ProcessEnv | null = null
+    if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, handleToolSetupFailure)) {
+      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env).catch(handleToolSetupFailure)
+      if (sessionTools) plan.env = sessionTools.env
+      plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
+      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
+    }
     if (desktopEnvironment) plan.env = desktopEnvironment
     await desktopControl?.unregister(tabId, 'Turned off: the session restarted.')
 
     stopRequested=true
+    meetingHub.closeChatsForOwner(tabId)
     cancelHeldInput(tabId)
+    await projectToolService?.stopBridge(tabId)
     if (managed) await managed.session.stop()
     // Read the freshest known session id directly off the old session
     // object, before removing its listeners: PtySession.stop() can return as
@@ -8065,6 +10342,43 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
     noteTurn((turns) => turns.tabClosed(tabId))
     managed?.session.removeAllListeners()
+    // Checked again on the final record and folders: the session id, its record or its folders may have changed while the
+    // old process stopped. The checks before the stop only keep a running session from being stopped for nothing.
+    try {
+      const finalProblem = await tabFolderProblem(tab, savedProfile)
+      if (finalProblem) {
+        setFolderMissing(tabId, finalProblem)
+        throw new SessionFolderMissingError(finalProblem)
+      }
+      if (catalogResume) {
+        if (resumeSessionId !== catalogResume.id) throw new Error('The saved conversation is no longer available.')
+        await requireCatalogFolder(savedProfile, catalogResume.workspacePath, catalogResume.cwd, tab.launchWorktreePath)
+        await requireCatalogConversation('copilot', catalogResume.id, catalogResume.cwd, { ...process.env, ...plan.env })
+      }
+      if (movePending && resumeSessionId) moveDecision = await decideMove(resumeSessionId)
+    } catch (error) {
+      // The old process is already gone: the tab must not look alive.
+      managedTabs.delete(tabId)
+      tabsState = setTabStatus(tabsState, tabId, 'crashed')
+      tabsState = setTabProcessId(tabsState, tabId, null)
+      syncTabState()
+      broadcastState()
+      throw error
+    }
+    if (movePending && resumeSessionId) {
+      if (moveDecision === 'move') plan.changeDirectory = plan.cwd
+      else delete plan.changeDirectory
+    }
+    // Copilot already records the chosen folder for the session that resumes: the move is done.
+    if (resumeSessionId && moveDecision === 'done') {
+      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
+        const { moveOnResume: _moved, ...rest } = candidate
+        return rest
+      }) }
+      tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
+      syncTabState()
+    }
     // Capture the terminal size as the very last step before constructing
     // the replacement — no further awaits happen between this line and
     // `new PtySession(...)` below, so whatever size is current at this exact
@@ -8088,6 +10402,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         args: finalized.args,
         cwd: plan.cwd,
         env: plan.env,
+        closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
+        toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
         spawnPty: spawnNodePty,
         worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
         sessionId: deterministicSessionId,
@@ -8112,10 +10428,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     trackSessionName(tabId, { ...process.env, ...plan.env }, false)
     tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
       if (candidate.id !== tabId) return candidate
-      const { launchWorktreePath: _gone, ...rest } = candidate
-      // It runs in the project folder now, so it is no longer a session of that worktree.
-      return { ...rest, ...(worktreeGone || !candidate.launchWorktreePath ? {} : { launchWorktreePath: candidate.launchWorktreePath }),
-        activity: null, activityDetail: null, sessionCwd: null, worktree: null }
+      const { folderMissing: _found, ...rest } = candidate
+      return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
     }) }
     sessionCwdGenerations.set(tabId, (sessionCwdGenerations.get(tabId) ?? 0) + 1)
     sessionWorktreeGitDirs.delete(tabId)
@@ -8138,9 +10452,18 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     wireSessionEvents(tabId, session)
 
     try {
-      await projectTools().startBridge(tabId, tab.workspaceProfileId, browserSessionPaths(browserSessionRoot(), tabId).endpoint)
+      sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(tabId)
       await session.start()
+      // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
+      if (!resumeSessionId) {
+        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+          if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
+          const { moveOnResume: _moved, ...rest } = candidate
+          return rest
+        }) }
+        syncTabState()
+      }
       scheduleCopilotResolutionRefresh()
     } catch (error) {
       await desktopControl?.unregister(tabId, 'Turned off: the session failed to start.')
@@ -8168,7 +10491,11 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     }
     persistProfileTabs()
     return snapshot()
-  }).catch(async error=>{if(!stopRequested)restoreInput?.();else await projectToolService?.stopBridge(tabId);throw error})
+  }).catch(async error => {
+    await sessionTools?.bridge.dispose()
+    if (!stopRequested) restoreInput?.()
+    throw error
+  })
   pendingRestarts.set(tabId, restartPromise)
   void restartPromise.catch(() => {}).finally(() => {
     if (pendingRestarts.get(tabId) === restartPromise) pendingRestarts.delete(tabId)
@@ -8176,17 +10503,24 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
   return restartPromise
 }
 
+function isSavedSideParent(parent: Pick<RestoredTab, 'sideChat' | 'lastSessionId' | 'browserProfileId'>, child: RestoredTab): boolean {
+  if (!child.sideChat || parent.sideChat) return false
+  return child.sideParentSessionId ? parent.lastSessionId === child.sideParentSessionId
+    : !!child.sideParentBrowserProfileId && parent.browserProfileId === child.sideParentBrowserProfileId
+}
+
 /** Lists a saved tab without starting it (bounded only by the hard tab limit: a caller opening a new tab checks the
  * configured one first), so a launch with many saved tabs starts one Copilot process instead of all of
  * them. Showing it does not start it: only Resume does, apart from the starts that call `startDormantTab`. */
-function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab): string {
+function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab, takeFocusWhenEmpty = true): string {
   assertWorkspaceListed(profile)
   const id = `tab-${nextTabSequence++}`
-  const parent = candidate.sideParentSessionId
-    ? tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.sideChat && tab.lastSessionId === candidate.sideParentSessionId)
-    : undefined
+  const parent = tabsState.tabs.find(tab => tab.workspaceProfileId === profile.id && isSavedSideParent(tab, candidate))
   if (candidate.cli) {
-    // Another CLI's tab: no Copilot permission, name or side chat to restore, and its folder is the one it started in.
+    // Another CLI's tab: no Copilot permission or name to restore, and its folder is the one it started in. A side chat
+    // keeps its restriction notice and its pairing; a saved side chat of a CLI that cannot run one was dropped on load.
+    const sideCli = candidate.sideChat && isSideChatOtherCli(candidate.cli) ? candidate.cli : null
+    if (candidate.sideChat && !sideCli) throw new Error(`A ${sessionCliLabel(candidate.cli)} side chat cannot be restored`)
     tabsState = addDormantTab(tabsState, {
       id,
       title: candidate.title.trim().slice(0, 120) || sessionCliLabel(candidate.cli),
@@ -8195,19 +10529,26 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
       browserProfileId: selectBrowserProfileId(candidate.browserProfileId, tabsState.tabs.map(tab => tab.browserProfileId)),
       workspaceProfileId: profile.id,
       lastSessionId: candidate.lastSessionId,
+      ...(!candidate.sideChat ? { catalogId: desktopCatalogId(candidate), ...(candidate.lastActivityAt ? { lastActivityAt: candidate.lastActivityAt } : {}) } : {}),
       sessionPermissionPreset: null,
       sessionPermissionMode: null,
-      permissionWarning: null,
+      permissionWarning: sideCli ? otherCliSideChatWarning(sideCli) : null,
       remote: false,
       cliVersion: null,
-      canFork: false,
+      canFork: sideCli ? false : otherCliCanFork(candidate.cli),
       privateOverrides: candidate.privateOverrides === true,
       launchWorktree: false,
       ...(candidate.launchWorktreePath ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
       autoTitle: false,
-    }, MAX_MAX_SESSION_TABS)
+      ...(sideCli ? {
+        sideChat: true as const,
+        ...(candidate.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
+        ...(parent && !tabsState.tabs.some((tab) => tab.sideParentTabId === parent.id) ? { sideParentTabId: parent.id } : {}),
+        ...(sideCli === 'claude' && candidate.sideForkSourceId ? { sideForkSourceId: candidate.sideForkSourceId } : {}),
+      } : {}),
+    }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty)
     profilesWithSessionTabs.add(profile.id)
-    if (candidate.cli === 'claude' || candidate.cli === 'antigravity') {
+    if (!sideCli && (candidate.cli === 'claude' || candidate.cli === 'antigravity')) {
       cliQuotaService?.noteStatusLineTabRestored(candidate.cli)
     }
     return id
@@ -8219,6 +10560,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
     browserProfileId: selectBrowserProfileId(candidate.browserProfileId, tabsState.tabs.map(tab => tab.browserProfileId)),
     workspaceProfileId: profile.id,
     lastSessionId: candidate.lastSessionId,
+    ...(!candidate.sideChat ? { catalogId: desktopCatalogId(candidate), ...(candidate.lastActivityAt ? { lastActivityAt: candidate.lastActivityAt } : {}) } : {}),
     sessionPermissionPreset,
     sessionPermissionMode: candidate.sideChat ? null : candidate.sessionPermissionMode ?? null,
     permissionWarning: candidate.sideChat ? SIDE_CHAT_PERMISSION_WARNING : permissionCompatibilityWarning(sessionPermissionPreset, copilotCapabilities),
@@ -8233,7 +10575,8 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
     autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
     renamePending: candidate.renamePending === true,
     ...(candidate.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
-  }, MAX_MAX_SESSION_TABS)
+    ...(candidate.moveOnResume ? { moveOnResume: true as const } : {}),
+  }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty)
   profilesWithSessionTabs.add(profile.id)
   if (candidate.lastSessionId) {
     const reading = applyDormantSessionCwd(id, candidate.lastSessionId)
@@ -8270,6 +10613,180 @@ async function useCliSettingsForTab(tabId: string, keys: string[]): Promise<Desk
   return restartSessionTab(tabId)
 }
 
+/** Folder repairs run one at a time, whichever workspace they are for: two dialogs cannot both commit, and two workspaces
+ * cannot both be repaired to one folder. */
+let folderRepairs: Promise<unknown> = Promise.resolve()
+function queueFolderRepair<T>(work: () => Promise<T>): Promise<T> {
+  const next = folderRepairs.catch(() => {}).then(work)
+  folderRepairs = next.catch(() => {})
+  return next
+}
+
+/**
+ * The recovery for a tab whose folder is missing: the person picks a replacement folder and confirms what it changes, and
+ * only then is the binding changed and the tab started. A workspace folder is changed for every saved session of the
+ * workspace (which keeps its id, so its tabs, browser and tools stay with it); a worktree only for this session. Nothing is
+ * moved, created or removed, and a cancelled or refused choice changes nothing.
+ */
+async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Promise<DesktopState> {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+  if (!tab) throw new Error('This session tab no longer exists')
+  if (tab.remote || tab.tempReviewer || tab.reviewer) throw new Error('This session has no folder of its own to replace')
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
+  if (!profile) throw new Error('This session\'s workspace profile no longer exists')
+  if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
+  const problem = await tabFolderProblem(tab, profile)
+  setFolderMissing(tabId, problem)
+  // The folder is back: start the tab the usual way.
+  if (!problem) return restartSessionTab(tabId)
+  const oldPath = profile.path
+  const window = owner ?? mainWindow
+  const pickerOptions: Electron.OpenDialogOptions = {
+    title: problem.kind === 'workspace' ? `Choose the new folder of ${profile.name}` : 'Choose the folder this session runs in',
+    properties: ['openDirectory'],
+    defaultPath: await nearestExistingParent(problem.kind === 'workspace' ? problem.path : profile.path, sessionFolderChecks.isDirectory) ?? app.getPath('home'),
+  }
+  const picked = window ? await dialog.showOpenDialog(window, pickerOptions) : await dialog.showOpenDialog(pickerOptions)
+  const chosenRaw = picked.filePaths[0]
+  if (picked.canceled || !chosenRaw) return snapshot()
+  const chosen = resolve(chosenRaw)
+  const otherWorkspacePaths = (): string[] => desktopConfig.profiles.filter((candidate) => candidate.id !== profile.id).map((candidate) => candidate.path)
+  const choice = await validateReplacement(problem, chosen, { profilePath: profile.path, otherWorkspacePaths: otherWorkspacePaths() }, sessionFolderChecks)
+  if (!choice.ok) throw new Error(choice.error)
+  // Copilot resumes in the folder it last ran the session in while that folder exists; without -C it cannot be moved. A
+  // workspace repair moves only the sessions that run in the workspace folder itself, never one in its own worktree.
+  const moves = choice.kind === 'worktree' ? copilotTab(tab) : runsInWorkspaceFolder(tab)
+  const launchFolder = choice.kind === 'workspace' ? choice.path : (choice.worktree ?? profile.path)
+  const copilotSession = moves ? managedTabs.get(tabId)?.session.lastSessionId ?? tab.lastSessionId : null
+  if (copilotSession && !copilotCapabilities.changeDirectory) {
+    const recorded = await storedSessionCwd(copilotSessionRoot(process.env), copilotSession).catch(() => null)
+    if (recorded && await sessionFolderChecks.isDirectory(recorded) && !samePath(recorded, launchFolder) && !await sameFolderOnDisk(recorded, launchFolder)) {
+      throw new Error(`This Copilot version resumes the conversation in its recorded folder ${recorded} while that folder exists. Update Copilot, or fix that folder (for a worktree: "git worktree repair") and use Check again.`)
+    }
+  }
+  const worktreeHint = 'Linked worktrees still point at the old location: run "git worktree repair <worktree folders>" in the new folder, then use Check again on their sessions (or choose their new folders).'
+  const confirmation: Electron.MessageBoxOptions = choice.kind === 'workspace'
+    ? {
+        type: 'question', buttons: ['Use this folder', 'Cancel'], defaultId: 0, cancelId: 1, noLink: true,
+        title: 'Replace the workspace folder',
+        message: `Use ${choice.path} as the folder of ${profile.name}?`,
+        detail: `It replaces ${oldPath} for all ${problem.sessions} saved session${problem.sessions === 1 ? '' : 's'} of this workspace. Worktrees are not changed, and no files are moved. ${worktreeHint}`,
+      }
+    : {
+        type: 'question', buttons: ['Use this folder', 'Cancel'], defaultId: 0, cancelId: 1, noLink: true,
+        title: 'Replace this session\'s folder',
+        message: `Run "${tab.title}" in ${choice.worktree ?? `the project folder ${profile.path}`}?`,
+        detail: `It replaces ${problem.path} for this session only. The project folder and other worktrees are not changed, and no files are moved.`,
+      }
+  const answer = window ? await dialog.showMessageBox(window, confirmation) : await dialog.showMessageBox(confirmation)
+  if (answer.response !== 0) return snapshot()
+  await queueFolderRepair(async () => {
+    // Everything may have changed while the dialogs were open: check it all again before changing anything.
+    const current = tabsState.tabs.find((candidate) => candidate.id === tabId)
+    if (!current) throw new Error('This session tab was closed while the dialog was open')
+    const currentProfile = desktopConfig.profiles.find((candidate) => candidate.id === current.workspaceProfileId)
+    if (!currentProfile || currentProfile.id !== profile.id || currentProfile.path !== oldPath) throw new Error('This workspace was changed while the dialog was open. Try again.')
+    const still = await tabFolderProblem(current, currentProfile)
+    if (!still || still.kind !== problem.kind || still.path !== problem.path) throw new Error('This session\'s folder changed while the dialog was open. Try again.')
+    const again = await validateReplacement(problem, chosen, { profilePath: currentProfile.path, otherWorkspacePaths: otherWorkspacePaths() }, sessionFolderChecks)
+    if (!again.ok) throw new Error(again.error)
+    if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
+    // What the repair changes, put back if the change cannot be saved; everything else about the tabs is left as it is then.
+    // Taken when the write runs, and put back only once the repair was applied, so nothing saved meanwhile is undone.
+    type RepairedFields = { [K in 'moveOnResume' | 'launchWorktree' | 'launchWorktreePath' | 'folderMissing']: DesktopSessionTab[K] | undefined }
+    let fieldsBefore = new Map<string, RepairedFields>()
+    let unrestoredBefore: ReturnType<typeof unrestoredProfileTabs.get>
+    let profileBefore = { path: currentProfile.path, name: currentProfile.name }
+    let applied = false
+    const rollBack = (): void => {
+      if (!applied) return
+      applied = false
+      currentProfile.path = profileBefore.path
+      currentProfile.name = profileBefore.name
+      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        const before = fieldsBefore.get(candidate.id)
+        if (!before) return candidate
+        const { moveOnResume: _move, launchWorktree: _made, launchWorktreePath: _chosen, folderMissing: _missing, ...rest } = candidate
+        return { ...rest, ...Object.fromEntries(Object.entries(before).filter(([, value]) => value !== undefined)) } as DesktopSessionTab
+      }) }
+      if (unrestoredBefore) unrestoredProfileTabs.set(currentProfile.id, unrestoredBefore)
+      writeProfileTabsIntoConfig()
+    }
+    // Applied as the settings are written, after one last check, so nothing else is written in between.
+    const change = (): void => {
+      // The chosen folder may have gone while the write waited its turn: the saved binding is then left as it was.
+      const target = again.kind === 'workspace' ? again.path : (again.worktree ?? currentProfile.path)
+      let present = false
+      try { present = statSync(target).isDirectory() } catch { present = false }
+      if (!present) throw new Error(`${target} no longer exists, so the folder was not changed.`)
+      // The folder may have become another workspace's meanwhile: two workspaces never share one folder.
+      if (again.kind === 'workspace' && desktopConfig.profiles.some((candidate) => candidate.id !== currentProfile.id && profilePathKey(candidate.path) === profilePathKey(again.path))) {
+        throw new Error(`${again.path} is already the folder of another workspace.`)
+      }
+      fieldsBefore = new Map(tabsState.tabs.filter((candidate) => candidate.workspaceProfileId === currentProfile.id)
+        .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, folderMissing: candidate.folderMissing }]))
+      unrestoredBefore = unrestoredProfileTabs.get(currentProfile.id)
+      profileBefore = { path: currentProfile.path, name: currentProfile.name }
+      applied = true
+      if (again.kind === 'workspace') {
+        currentProfile.path = again.path
+        currentProfile.name = repairedWorkspaceName(profileBefore.name, profileBefore.path, again.path)
+        // Every session that runs in the workspace folder moves with it; one in its own worktree stays there.
+        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+          if (candidate.workspaceProfileId !== currentProfile.id) return candidate
+          const { folderMissing, ...rest } = candidate
+          const kept = folderMissing && folderMissing.kind !== 'workspace' ? { ...rest, folderMissing } : rest
+          return runsInWorkspaceFolder(candidate) && copilotTab(candidate) ? { ...kept, moveOnResume: true as const } : kept
+        }) }
+        const unrestored = unrestoredProfileTabs.get(currentProfile.id)
+        // A saved tab from an older release has no launchWorktree: it is restored with the workspace's setting, so it is
+        // judged by that here too.
+        if (unrestored) unrestoredProfileTabs.set(currentProfile.id, unrestored.map((saved) => !saved.cli && !saved.sideChat
+          && runsInWorkspaceFolder({ launchWorktree: saved.launchWorktree ?? currentProfile.launch.worktree === true, ...(saved.launchWorktreePath ? { launchWorktreePath: saved.launchWorktreePath } : {}) })
+          ? { ...saved, moveOnResume: true as const } : saved))
+      } else if (again.kind === 'worktree') {
+        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+          if (candidate.id !== tabId) return candidate
+          const { launchWorktreePath: _chosen, folderMissing: _missing, ...rest } = candidate
+          // It runs in the folder chosen from now on, never in a new worktree of the desktop's, even on a fresh restart.
+          return { ...rest, launchWorktree: false, ...(again.worktree ? { launchWorktreePath: again.worktree } : {}),
+            ...(copilotTab(candidate) ? { moveOnResume: true as const } : {}) }
+        }) }
+      }
+      writeProfileTabsIntoConfig()
+    }
+    try {
+      await persistConfig(change, rollBack)
+    } catch (error) {
+      rollBack()
+      throw error
+    }
+    // A write that could not be made durable must not leave the repair in memory only.
+    if (configWritesBlocked) {
+      rollBack()
+      throw new Error('Settings cannot be saved right now, so the folder was not changed. Restart the app and try again.')
+    }
+    syncWorkspaceState()
+    refreshMenus()
+    void writeAppLog(again.kind === 'workspace'
+      ? `Workspace ${currentProfile.id} folder replaced: ${profileBefore.path} -> ${again.path}`
+      : `Session ${tabId} folder replaced: ${problem.path} -> ${again.worktree ?? currentProfile.path}`).catch(() => {})
+    syncTabState()
+    broadcastState()
+  })
+  return restartSessionTab(tabId)
+}
+
+/** A Copilot session of its own (not a side chat): only those resume in a folder Copilot recorded. */
+function copilotTab(tab: Pick<DesktopSessionTab, 'cli' | 'sideChat'>): boolean {
+  return !tab.cli && !tab.sideChat
+}
+
+/** A session that runs in the workspace folder itself, not in a worktree of its own (one it was given or the desktop made). */
+function runsInWorkspaceFolder(tab: Pick<DesktopSessionTab, 'launchWorktree' | 'launchWorktreePath'>): boolean {
+  return tab.launchWorktree !== true && !tab.launchWorktreePath
+}
+
 function startDormantTab(tabId: string): Promise<void> {
   const pending = wakingTabs.get(tabId)
   if (pending) return pending
@@ -8281,6 +10798,8 @@ function startDormantTab(tabId: string): Promise<void> {
     // Saved settings the installed CLI cannot apply stopped it before any process started: it stays Not running, with
     // its notice naming the fields, rather than being shown as a session that stopped unexpectedly.
     if (error instanceof OtherCliSettingsError) return
+    // Likewise a missing folder: the tab stays Not running and offers Check again or a replacement folder.
+    if (error instanceof SessionFolderMissingError) return
     tabsState = setTabStatus(tabsState, tabId, 'crashed')
     syncTabState()
     broadcastState()
@@ -8293,6 +10812,663 @@ function startDormantTab(tabId: string): Promise<void> {
 const sessionCatalogCache: SessionCatalogCache = new Map()
 
 const sameOrInside = isSameOrInside
+
+// A tab can switch conversations in place. Keep its identity on first binding, but never
+// carry its collection membership or overwrite its archived conversation on a later switch.
+function setTabSessionId(state: TabsState, tabId: string, lastSessionId: string | null): TabsState {
+  const before = state.tabs.find(tab => tab.id === tabId)
+  const next = updateTabSessionId(state, tabId, lastSessionId)
+  const after = next.tabs.find(tab => tab.id === tabId)
+  if (before?.catalogId && before.lastSessionId && after && catalogNativeKey(before) !== catalogNativeKey(after)) {
+    after.catalogId = randomUUID()
+  }
+  return next
+}
+
+function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
+  return tab.catalogId ??= randomUUID()
+}
+
+interface CloseSummaryTarget {
+  tabId: string
+  catalogId: string
+  nativeKey: string
+  sessionId: string
+  session: PtySession
+  noteRevision: number | undefined
+  catalogNoteRevision: number | undefined
+}
+
+type CloseSummaryReady = CloseSummaryTarget & { preview: CloseSummaryPreview }
+
+interface CloseSummaryRequest {
+  tabId: string
+  requestId: string
+  controller: AbortController
+  ready?: CloseSummaryReady
+}
+
+let closeSummaryRequest: CloseSummaryRequest | undefined
+const summaryNoteRevisions = new Map<string, number>()
+
+function cancelCloseSummary(request = closeSummaryRequest): void {
+  if (!request || closeSummaryRequest !== request) return
+  closeSummaryRequest = undefined
+  request.controller.abort()
+}
+
+function takeCloseSummary(tabId: string, token: string | undefined): CloseSummaryReady | undefined {
+  const request = closeSummaryRequest
+  if (request?.tabId !== tabId) return undefined
+  cancelCloseSummary(request)
+  return request.ready?.preview.token === token ? request.ready : undefined
+}
+
+async function verifyDiscoveredCloseSummary(session: PtySession, cli: 'codex' | 'antigravity', sessionId: string, signal?: AbortSignal): Promise<boolean> {
+  const launch = session.closeSummaryLaunch
+  if (!launch || signal?.aborted || ambiguousCloseSummarySessions.has(session) || session.lastSessionId !== sessionId) return false
+  const pid = session.processId
+  // After /exit the process can no longer supply evidence. Use only an ID this very PTY proved while it was running.
+  if (!session.acceptsInput) return pid === null && verifiedCloseSummaryIds.get(session) === sessionId
+  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal)
+  if (signal?.aborted || !session.acceptsInput || session.processId !== pid || session.lastSessionId !== sessionId
+    || ambiguousCloseSummarySessions.has(session)) return false
+  if (owns) verifiedCloseSummaryIds.set(session, sessionId)
+  else verifiedCloseSummaryIds.delete(session)
+  return owns
+}
+
+async function matchesCloseSummarySession(request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>, signal?: AbortSignal): Promise<boolean> {
+  const { session, sessionId } = request
+  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId
+    || ambiguousCloseSummarySessions.has(session)) return false
+  if (!tab.cli && session.acceptsInput) {
+    await session.refreshSessionRecords()
+    if (!session.sessionBindingReady || session.sessionBindingPending) return false
+  }
+  if (discoveredCloseSummarySessions.has(session)) {
+    if ((tab.cli !== 'codex' && tab.cli !== 'antigravity')
+      || !await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal)) return false
+  }
+  return session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
+    && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
+}
+
+async function prepareCloseSummary(tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
+  cancelCloseSummary()
+  const tab = tabsState.tabs.find(tab => tab.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  const launch = session?.closeSummaryLaunch
+  if (!tab || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
+    || shuttingDown() || configWritesBlocked) return null
+  const request: CloseSummaryRequest = { tabId, requestId, controller: new AbortController() }
+  closeSummaryRequest = request
+  const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
+  try {
+    if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
+      await session.refreshDiscoveredSessionId(signal)
+    }
+    const sessionId = session.lastSessionId
+    if (signal.aborted || managedTabs.get(tabId)?.session !== session || !isForkSessionId(sessionId)) return null
+    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
+    if (!nativeKey) return null
+    const catalogId = desktopCatalogId(tab)
+    const target: CloseSummaryTarget = {
+      tabId, catalogId, nativeKey, sessionId, session,
+      noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
+    }
+    const archive = desktopSessionArchive()
+    const inherited = archive.closed.find(row => catalogNativeKey(row.tab) === nativeKey)
+    const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
+    if (!await matchesCloseSummarySession(target, signal)) return null
+    signal.throwIfAborted()
+    const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
+    if (!summary || !await matchesCloseSummarySession(target, signal)) return null
+    if (closeSummaryRequest !== request || signal.aborted) return null
+    const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
+    request.ready = { ...target, preview }
+    return preview
+  } catch {
+    return null
+  } finally {
+    if (!request.ready) cancelCloseSummary(request)
+  }
+}
+
+async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady): Promise<void> {
+  let fallback: DesktopSessionArchive | undefined
+  let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
+  await persistConfig(() => {
+    if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
+    const archive = editDesktopSessionArchive()
+    recordDesktopSessionClose(archive, row)
+    fallback = { ...archive, summaries: { ...archive.summaries } }
+    if (summaryNoteRevisions.get(request.nativeKey) === request.noteRevision
+      && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
+    desktopConfig.sessionArchive = updated = archive
+    // A manual save queued earlier still sees the open row until this archive update takes its turn.
+    tabsState = closeTab(tabsState, request.tabId)
+    writeProfileTabsIntoConfig()
+  }, () => {
+    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = fallback
+  })
+}
+
+// Closing a live process must still remove the tab in memory during recovery.
+async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string): Promise<void> {
+  await persistConfig(() => {
+    const archive = editDesktopSessionArchive()
+    recordDesktopSessionClose(archive, row)
+    desktopConfig.sessionArchive = archive
+    tabsState = closeTab(tabsState, tabId)
+    writeProfileTabsIntoConfig()
+  }, undefined, 'memory')
+}
+
+let cachedSessionArchive: { source: unknown; archive: DesktopSessionArchive } | null = null
+
+function desktopSessionArchive(): DesktopSessionArchive {
+  const source = desktopConfig.sessionArchive
+  if (cachedSessionArchive && cachedSessionArchive.source === source) return cachedSessionArchive.archive
+  const archive = readDesktopSessionArchive(source, readRestoredTabs)
+  cachedSessionArchive = { source, archive }
+  return archive
+}
+
+function editDesktopSessionArchive(): DesktopSessionArchive {
+  const archive = desktopSessionArchive()
+  return { ...archive, summaries: { ...archive.summaries } }
+}
+
+async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd: string | null | undefined,
+  copilotRoot: string): Promise<ClosedDesktopSession | null> {
+  if (sessionId && knownReviewerSessionIds.has(sessionId)) return null
+  const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
+  if (!profile) return null
+  const workspacePath = profile.path
+  let worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
+  // Copilot can update the saved cwd after its initial session.start record. Resume reads the same value.
+  let storedCwd = !tab.cli && isForkSessionId(sessionId)
+    ? await storedSessionCwd(copilotRoot, sessionId).catch(() => null) : null
+  if (storedCwd && !isAbsolute(storedCwd)) storedCwd = null
+  if (storedCwd && worktree && !isSameOrInside(storedCwd, worktree)) {
+    const [realCwd, realWorktree] = await Promise.all([realPathNative(storedCwd).catch(() => null), realPathNative(worktree).catch(() => null)])
+    if (!realCwd || !realWorktree || !isSameOrInside(realCwd, realWorktree)) storedCwd = null
+  }
+  const reportedCwd = storedCwd ?? [processCwd, tab.sessionCwd].find(path =>
+    path && isAbsolute(path) && (!worktree || isSameOrInside(path, worktree)))
+  if (tab.launchWorktree && !worktree && reportedCwd && !samePath(reportedCwd, workspacePath)) {
+    // The final ID scan can win before the PTY has reported the folder or attached a worktree to the tab.
+    const realCwd = await realPathNative(reportedCwd).catch(() => null)
+    if (realCwd) {
+      const linked = await resolveLinkedWorktree(workspacePath, realCwd).catch(() => null)
+      const containing = linked ? [] : await listLinkedWorktrees(workspacePath, { max: Number.POSITIVE_INFINITY }).catch(() => [])
+      worktree = linked?.root ?? containing.filter(entry => isSameOrInside(realCwd, entry.root))
+        .sort((a, b) => b.root.length - a.root.length)[0]?.root
+    }
+  }
+  const cwd = tab.launchWorktree && !worktree ? null : reportedCwd ?? worktree ?? workspacePath
+  return {
+    // A final store scan during stop may discover a different conversation before its event arrives.
+    id: tab.lastSessionId && catalogNativeKey(tab) !== catalogNativeKey({ ...tab, lastSessionId: sessionId })
+      ? randomUUID() : desktopCatalogId(tab),
+    workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath, cwd,
+    closedAt: Date.now(),
+    tab: {
+      title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
+      ...(tab.cli ? { cli: tab.cli } : {}),
+      ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
+      ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
+      ...(tab.sessionPermissionMode ? { sessionPermissionMode: tab.sessionPermissionMode } : {}),
+      ...(worktree ? { launchWorktreePath: worktree } : {}),
+      launchWorktree: false,
+      ...(tab.privateOverrides ? { privateOverrides: true } : {}),
+      ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
+    },
+  }
+}
+
+type OpenCatalogSession = { id: string; profile: WorkspaceProfile } & (
+  { kind: 'live'; tab: DesktopSessionTab } | { kind: 'saved'; tab: RestoredTab }
+)
+
+function coldCatalogTabs(profile: WorkspaceProfile): RestoredTab[] {
+  return unrestoredProfileTabs.get(profile.id) ?? (profilesWithSessionTabs.has(profile.id) ? [] : profile.tabs)
+}
+
+function openCatalogSessions(): OpenCatalogSession[] {
+  const rows: OpenCatalogSession[] = []
+  for (const profile of desktopConfig.profiles) {
+    for (const tab of tabsState.tabs) {
+      if (tab.workspaceProfileId === profile.id && isCatalogTab(tab, knownReviewerSessionIds)) {
+        rows.push({ id: desktopCatalogId(tab), kind: 'live', profile, tab })
+      }
+    }
+    for (const tab of coldCatalogTabs(profile)) {
+      if (!tab.sideChat && !(tab.lastSessionId && knownReviewerSessionIds.has(tab.lastSessionId))) {
+        rows.push({ id: desktopCatalogId(tab), kind: 'saved', profile, tab })
+      }
+    }
+  }
+  return rows
+}
+
+function catalogWorkspace(row: ClosedDesktopSession): WorkspaceProfile | undefined {
+  return desktopConfig.profiles.find(profile => profile.id === row.workspaceId && samePath(profile.path, row.workspacePath))
+}
+
+// Resolve a catalog entry again here. The renderer never supplies a native ID, store path or working directory.
+async function previewSessionTransfer(id: string, verifiedFolder?: string): Promise<SessionTransfer> {
+  const entry = openCatalogSessions().find(item => item.id === id)
+  const closed = entry ? undefined : desktopSessionArchive().closed.find(item => item.id === id)
+  const tab = entry?.tab ?? closed?.tab
+  const workspace = entry?.profile.path ?? closed?.workspacePath
+  const saved = entry?.kind === 'saved' ? entry.tab : closed?.tab
+  if (!tab || !workspace || !isCatalogTab(tab, knownReviewerSessionIds)
+    || (saved && isAmbiguousUnboundReviewerTabForProfile(workspace, saved, copilotSessionRoot(process.env)))) {
+    throw new Error('This session is unavailable for transfer.')
+  }
+  const cli = tab.cli ?? 'copilot'
+  const manual: SessionTransfer = { version: 1, cli, partial: true, text: '' }
+  const live = entry?.kind === 'live' ? entry.tab : null
+  const session = live && managedTabs.get(live.id)?.session
+  const sessionId = tab.lastSessionId
+  const cwd = closed ? closed.cwd : verifiedFolder ?? live?.sessionCwd ?? live?.worktree?.path ?? tab.launchWorktreePath
+    ?? (tab.launchWorktree ? null : session?.closeSummaryLaunch?.cwd ?? workspace)
+  const nativeKey = catalogNativeKey(tab)
+  if (!isForkSessionId(sessionId) || !cwd || !nativeKey || (live && !session && live.status !== 'dormant')) return manual
+  const verified = async (): Promise<boolean> => {
+    if (shuttingDown() || knownReviewerSessionIds.has(sessionId)) return false
+    if (live && session) {
+      return matchesCloseSummarySession({ tabId: live.id, catalogId: id, nativeKey, sessionId, session })
+    }
+    const current = openCatalogSessions().find(item => item.id === id)
+    if (closed) return !current && desktopSessionArchive().closed.some(item => item.id === id && catalogNativeKey(item.tab) === nativeKey)
+    return !!current && current.kind === entry?.kind && catalogNativeKey(current.tab) === nativeKey
+      && (current.kind === 'saved' || current.tab.status === 'dormant')
+  }
+  try {
+    if (!await verified()) return manual
+    const preview = await readTransfer(cli, sessionId, cwd, session?.closeSummaryLaunch?.env ?? process.env)
+    return preview && await verified() ? preview : manual
+  } catch {
+    // A missing, stale or unsupported store may still be handed off with user-written notes.
+    return manual
+  }
+}
+
+// The main window has one switch dialog. Keep only its launch constraints here, never the conversation
+// or a strong reference to a process that could be closed while the dialog is open.
+interface AgentSwitchReview {
+  token: string
+  request: number
+  tabId: string
+  source: string
+  folder: SwitchFolder
+  destinations: Map<SessionCli, string>
+  hasHistory: boolean
+  retry?: { cli: SessionCli; tabId: string; process: string; digest: string }
+}
+
+let agentSwitchReview: AgentSwitchReview | undefined
+let latestSwitchRequest = 0
+const switchProcessIds = new WeakMap<PtySession, string>()
+const staleSwitch = 'The session, folder or agent settings changed. Review the switch again.'
+
+function switchProcessId(session: PtySession): string {
+  const id = switchProcessIds.get(session) ?? randomUUID()
+  switchProcessIds.set(session, id)
+  return id
+}
+
+function switchSource(tabId: string) {
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const profile = desktopConfig.profiles.find(item => item.id === tab?.workspaceProfileId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !profile || !isCatalogTab(tab, knownReviewerSessionIds) || inputTransitionPending(tabId)
+    || tab.status === 'starting' || tab.status === 'stopping' || tab.folderMissing || tab.moveOnResume || tab.otherCliBlocked
+    || (session?.lastSessionId && knownReviewerSessionIds.has(session.lastSessionId))) {
+    throw new Error('This session is unavailable for an agent switch. Check its folder and wait for any restart to finish.')
+  }
+  const catalogId = desktopCatalogId(tab)
+  const source = JSON.stringify([tab.id, catalogId, tab.title, tab.cli, tab.lastSessionId, session?.lastSessionId,
+    session && switchProcessId(session), tab.status, profile.id, profile.path, tab.launchWorktree, tab.launchWorktreePath,
+    session?.sessionCwd ?? tab.sessionCwd ?? (tab.cli ? session?.closeSummaryLaunch?.cwd : null)])
+  return { tab, profile, session, source, catalogId }
+}
+
+function switchSettings(profile: WorkspaceProfile, cli: SessionCli): string {
+  return JSON.stringify(cli === 'copilot'
+    ? [profile.permissionPreset, { ...profile.launch, worktree: false }, desktopConfig.provider]
+    : profile.otherCli?.[cli] ?? {})
+}
+
+async function switchFolder({ tab, profile, session }: ReturnType<typeof switchSource>): Promise<SwitchFolder> {
+  // A dormant Copilot session can have a more recent cwd in workspace.yaml than its initial event.
+  const recorded = !tab.cli && isForkSessionId(tab.lastSessionId)
+    ? await storedSessionCwd(copilotSessionRoot(session?.closeSummaryLaunch?.env ?? process.env), tab.lastSessionId) : null
+  const reported = session?.sessionCwd ?? (tab.cli ? session?.closeSummaryLaunch?.cwd : null)
+  if (recorded && reported && recorded !== reported
+    && (!isAbsolute(recorded) || !isLocalFilesystemPath(recorded) || !isLocalFilesystemPath(reported)
+      || !await sameFolderOnDisk(recorded, reported))) throw new Error(staleSwitch)
+  return agentSwitchFolder(profile.path, tab, recorded ?? reported ?? null)
+}
+
+async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview> {
+  const request = ++latestSwitchRequest
+  agentSwitchReview = undefined
+  const initial = switchSource(tabId)
+  if (initial.session?.lastSessionId === null && (initial.tab.cli === 'codex' || initial.tab.cli === 'antigravity')) {
+    await initial.session.refreshDiscoveredSessionId(AbortSignal.timeout(5_000)).catch(() => {})
+  }
+  const current = switchSource(tabId)
+  if (current.session !== initial.session) throw new Error(staleSwitch)
+  const folder = await switchFolder(current)
+  const [transfer, available] = await Promise.all([previewSessionTransfer(current.catalogId, folder.cwd), listSessionClis()])
+  const { tab, profile, source } = switchSource(tabId)
+  if (request !== latestSwitchRequest || source !== current.source || transfer.cli !== (tab.cli ?? 'copilot')) throw new Error(staleSwitch)
+  const providerModel = desktopConfig.provider.type === 'github' ? '' : desktopConfig.provider.model
+  const choices = available.filter(choice => choice.cli !== transfer.cli)
+    .map(choice => agentSwitchChoice(profile, choice, process.env.COPILOT_MODEL || providerModel))
+  const token = randomUUID()
+  agentSwitchReview = {
+    token, request, tabId, source, folder, hasHistory: !!transfer.text,
+    destinations: new Map(choices.filter(choice => !choice.error).map(choice => [choice.cli, switchSettings(profile, choice.cli)])),
+  }
+  return { token, title: tab.title, folder: folder.cwd, transfer, choices }
+}
+
+function switchLaunchCheck(event: IpcMainInvokeEvent, review: AgentSwitchReview, cli: SessionCli, copying: boolean) {
+  const { tabId, folder } = review
+  const assertCurrent = () => {
+    transferWindow(event)
+    const current = switchSource(tabId)
+    if (review.request !== latestSwitchRequest || current.source !== review.source
+      || review.destinations.get(cli) !== switchSettings(current.profile, cli)
+      || (cli === 'copilot' && copilotBeingReplaced)) throw new Error(staleSwitch)
+    return current
+  }
+  const checkSwitch = async (cwd: string): Promise<void> => {
+    const current = assertCurrent()
+    if (copying && review.hasHistory && current.session) {
+      const nativeKey = catalogNativeKey(current.tab)
+      const sessionId = current.tab.lastSessionId
+      if (!nativeKey || !sessionId || !await matchesCloseSummarySession({
+        tabId, catalogId: current.catalogId, nativeKey, sessionId, session: current.session,
+      })) throw new Error(staleSwitch)
+    }
+    // Ownership probes can take time. Recheck the actual launch folder after they finish.
+    const fresh = await switchFolder(current)
+    if (cwd !== folder.cwd || fresh.cwd !== folder.cwd || fresh.identity !== folder.identity) throw new Error(staleSwitch)
+    assertCurrent()
+    if (copying && review.hasHistory && current.session && (ambiguousCloseSummarySessions.has(current.session)
+      || (!current.tab.cli && current.session.acceptsInput && !current.session.sessionBindingReady))) throw new Error(staleSwitch)
+  }
+  return checkSwitch
+}
+
+async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitchReview, cli: SessionCli,
+  title: string, transfer: SessionTransfer | null): Promise<AgentSwitchResult> {
+  const { folder } = review
+  const { tab, profile } = switchSource(review.tabId)
+  if (transfer && transfer.cli !== (tab.cli ?? 'copilot')) throw new Error('Invalid source agent.')
+  const prompt = transfer ? transferPrompt(transfer) : null
+  const checkSwitch = switchLaunchCheck(event, review, cli, !!prompt)
+  await checkSwitch(folder.cwd)
+  let destination = ''
+  let processId = ''
+  await createSessionTab(withSessionChoices(profile, { worktree: false }), 'new', null, [], null, title, {
+    checkSwitch,
+    ...(cli === 'copilot' ? {} : { cli }),
+    ...(folder.worktreePath ? { worktreePath: folder.worktreePath } : {}),
+  }, null, null, (id, session) => {
+    destination = id
+    processId = switchProcessId(session)
+  })
+  if (!prompt) return { tabId: destination, copy: 'none' }
+  return copyAgentSwitch(event, review, { cli, tabId: destination, process: processId, digest: transferDigest(prompt) }, prompt)
+}
+
+// Retain only a fingerprint on failure. Retry the exact same copy for the same two processes,
+// without authorizing another launch or keeping conversation text in the main process.
+async function copyAgentSwitch(event: IpcMainInvokeEvent, review: AgentSwitchReview,
+  target: NonNullable<AgentSwitchReview['retry']>, prompt: string): Promise<AgentSwitchResult> {
+  const { tabId } = target
+  try {
+    await switchLaunchCheck(event, review, target.cli, true)(review.folder.cwd)
+    const session = managedTabs.get(tabId)?.session
+    if (review.request !== latestSwitchRequest || tabsState.activeTabId !== tabId || inputTransitionPending(tabId)
+      || !session?.acceptsInput || switchProcessId(session) !== target.process) throw new Error(staleSwitch)
+  } catch { return { tabId, copy: 'stale' } }
+  try {
+    clipboard.writeText(prompt)
+    return { tabId, copy: 'copied' }
+  } catch {
+    agentSwitchReview = { ...review, retry: target }
+    return { tabId, copy: 'failed' }
+  }
+}
+
+function listDesktopSessions(filter: unknown): DesktopSessionsPage {
+  const query = readDesktopSessionQuery(filter)
+  let archiveError: string | null = null
+  let archive = readDesktopSessionArchive(undefined, readRestoredTabs)
+  try { archive = desktopSessionArchive() }
+  catch (error) { archiveError = error instanceof Error ? error.message : String(error) }
+  const { rows, aliases } = catalogRows(archive)
+  return pageDesktopSessions(rows, query, archiveError, archive.collections, aliases)
+}
+
+function catalogRows(archive: DesktopSessionArchive) {
+  const allOpen = openCatalogSessions()
+  const aliases = collectionAliases(new Map(allOpen.map(row => [row.id, catalogNativeKey(row.tab)])),
+    new Map(archive.closed.map(row => [row.id, catalogNativeKey(row.tab)])))
+  const openIds = new Set(allOpen.map(row => row.id))
+  const openNative = new Set(allOpen.map(row => catalogNativeKey(row.tab)).filter(key => key !== null))
+  const closedByNative = new Map(archive.closed.map(row => [catalogNativeKey(row.tab), row.id]))
+  const rows: DesktopSessionRow[] = allOpen.map(({ id, profile, tab, kind }) => {
+    const native = catalogNativeKey(tab)
+    const archivedId = native ? closedByNative.get(native) : undefined
+    return { id, title: tab.title, workspaceId: profile.id, workspaceName: profile.name, cli: tab.cli ?? 'copilot',
+      ...(kind === 'live' ? { tabId: tab.id, status: tab.status } : { status: 'dormant' as const }), lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
+      summary: archive.summaries[id] ?? (archivedId ? archive.summaries[archivedId] : undefined) ?? '', openBlocked: null }
+  })
+  for (const row of archive.closed) {
+    const native = catalogNativeKey(row.tab)
+    if (openIds.has(row.id) || (native && openNative.has(native))
+      || (row.tab.lastSessionId && knownReviewerSessionIds.has(row.tab.lastSessionId))) continue
+    const profile = catalogWorkspace(row)
+    rows.push({ id: row.id, title: row.tab.title, workspaceId: row.workspaceId, workspaceName: profile?.name ?? row.workspaceName,
+      cli: row.tab.cli ?? 'copilot', status: 'closed', lastActivityAt: row.tab.lastActivityAt ?? null, closedAt: row.closedAt,
+      summary: archive.summaries[row.id] ?? '', openBlocked: !profile ? 'Original workspace is unavailable.'
+        : !isForkSessionId(row.tab.lastSessionId) ? 'Desktop has no saved conversation ID.'
+          : !row.cwd ? 'The original working folder is unknown.' : null })
+  }
+  return { rows, aliases, allOpen }
+}
+
+async function editSessionCollection(action: CollectionAction): Promise<void> {
+  let previous: unknown
+  let updated: DesktopSessionArchive | undefined
+  await persistConfig(() => {
+    const archive = editDesktopSessionArchive()
+    const { rows, aliases, allOpen } = catalogRows(archive)
+    const eligible = new Set(rows.map(row => row.id))
+    archive.collections = editCollections(archive.collections, action, eligible, aliases)
+    if (action.type === 'add') {
+      const entry = allOpen.find(row => row.id === action.sessionId)
+      if (entry) {
+        if (entry.kind === 'saved' && isAmbiguousUnboundReviewerTabForProfile(entry.profile.path, entry.tab, copilotSessionRoot(process.env))) {
+          throw new Error('This saved tab may be a legacy reviewer session.')
+        }
+        // A legacy tab may have received its first catalog UUID when the list was read.
+        // Include that UUID in this same write, including partially restored profiles.
+        writeProfileTabsIntoConfig()
+        if (!entry.profile.tabs.some(tab => tab.catalogId === entry.id)) throw new Error('Wait for this session to finish loading.')
+      }
+    }
+    previous = desktopConfig.sessionArchive
+    desktopConfig.sessionArchive = updated = archive
+  }, () => {
+    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+  })
+}
+
+function requireCollectionMember(collectionId: string, id: string): void {
+  const archive = desktopSessionArchive()
+  const item = archive.collections.find(collection => collection.id === collectionId)
+  const { rows, aliases } = catalogRows(archive)
+  const row = rows.find(candidate => candidate.id === id)
+  if (!item || !row || !resolveMembers(item, aliases).has(id)) throw new Error('This session is no longer in the collection.')
+  if (row.openBlocked) throw new Error(row.openBlocked)
+  if (row.status === 'closed') {
+    const closed = archive.closed.find(candidate => candidate.id === id)!
+    const key = catalogNativeKey(closed.tab)
+    if (!key || archive.closed.filter(candidate => catalogNativeKey(candidate.tab) === key).length !== 1) {
+      throw new Error('The saved conversation is ambiguous.')
+    }
+  }
+}
+
+async function saveDesktopSessionSummary(id: string, input: unknown): Promise<void> {
+  const summary = normalizeSessionSummary(input)
+  let previous: unknown
+  let updated: ReturnType<typeof desktopSessionArchive> | undefined
+  const revisions: Array<[string, number | undefined]> = []
+  await persistConfig(() => {
+    if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
+    const archive = editDesktopSessionArchive()
+    const tab = openCatalogSessions().find(row => row.id === id)?.tab ?? archive.closed.find(row => row.id === id)?.tab
+    if (!tab) {
+      throw new Error('That session is no longer in the list.')
+    }
+    const native = catalogNativeKey(tab)
+    for (const key of native ? [id, native] : [id]) {
+      const revision = summaryNoteRevisions.get(key)
+      revisions.push([key, revision])
+      summaryNoteRevisions.set(key, (revision ?? 0) + 1)
+    }
+    previous = desktopConfig.sessionArchive
+    // An empty value also overrides a summary from a previous Desktop tab of the same native conversation.
+    archive.summaries[id] = summary
+    desktopConfig.sessionArchive = updated = archive
+  }, () => {
+    if (desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+    for (const [key, revision] of revisions) {
+      if (revision === undefined) summaryNoteRevisions.delete(key)
+      else summaryNoteRevisions.set(key, revision)
+    }
+  })
+}
+
+async function openExistingCatalogSession(entry: OpenCatalogSession): Promise<DesktopState> {
+  if (entry.kind === 'live') return activateSessionTab(entry.tab.id)
+  await pendingProfileRestores.get(entry.profile.id)
+  const current = openCatalogSessions().find(row => row.id === entry.id)
+  if (!current) throw new Error('That session is no longer in the list.')
+  if (current.kind === 'live') return activateSessionTab(current.tab.id)
+  if (isAmbiguousUnboundReviewerTabForProfile(current.profile.path, current.tab, copilotSessionRoot(process.env))) {
+    throw new Error('This saved tab may be a legacy reviewer session.')
+  }
+  if (regularTabCount(tabsState) >= MAX_MAX_SESSION_TABS) throw new Error('Close a session tab to open this saved session.')
+  const remaining = coldCatalogTabs(current.profile).filter(tab => tab !== current.tab)
+  const tabId = addDormantSessionTab(current.profile, current.tab, false)
+  if (remaining.length) unrestoredProfileTabs.set(current.profile.id, remaining)
+  else unrestoredProfileTabs.delete(current.profile.id)
+  persistProfileTabs()
+  return activateSessionTab(tabId)
+}
+
+async function requireCatalogConversation(cli: SessionCli, id: string, cwd: string, env = process.env): Promise<void> {
+  if (!isForkSessionId(id)) throw new Error('Desktop has no saved conversation ID.')
+  if (cli === 'antigravity') {
+    if (await antigravityConversationInFolder(id, cwd, env)) return
+  } else {
+    let recorded: string | null | undefined
+    if (cli === 'claude') recorded = await claudeSessionCwd(id, env)
+    else if (cli === 'codex') recorded = await codexSessionCwd(id, env)
+    else {
+      const root = copilotSessionRoot(env)
+      const firstRecord = await readSessionStart(join(root, id, 'events.jsonl'))
+      if (firstRecord) recorded = await storedSessionCwd(root, id)
+    }
+    if (recorded && isAbsolute(recorded) && (samePath(recorded, cwd) || await sameFolderOnDisk(recorded, cwd))) return
+  }
+  throw new Error(`${sessionCliLabel(cli)} has no readable copy of this conversation in its original folder.`)
+}
+
+const pendingCatalogOpens = new Map<string, Promise<DesktopState>>()
+
+async function requireCatalogFolder(profile: WorkspaceProfile, workspacePath: string, cwd: string, worktreePath?: string): Promise<void> {
+  if (!desktopConfig.profiles.includes(profile) || !samePath(profile.path, workspacePath)) throw new Error('The original workspace is unavailable.')
+  const linked = worktreePath ? await resolveLinkedWorktree(workspacePath, worktreePath).catch(() => null) : null
+  if (worktreePath && !linked) throw new Error('The original Git worktree is unavailable.')
+  const root = linked?.root ?? workspacePath
+  const [realRoot, realCwd] = await Promise.all([realPathNative(root).catch(() => null), realPathNative(cwd).catch(() => null)])
+  if (!realRoot || !realCwd || !await sessionFolderChecks.isDirectory(realCwd)) throw new Error('The original working folder is unavailable.')
+  if (!isSameOrInside(realCwd, realRoot)) throw new Error('The original working folder is outside this workspace.')
+}
+
+function openDesktopCatalogSession(id: string): Promise<DesktopState> {
+  const current = openCatalogSessions().find(row => row.id === id)
+  const closed = current ? undefined : desktopSessionArchive().closed.find(row => row.id === id)
+  if (!current && !closed) throw new Error('That session is no longer in the list.')
+  // Focus the exact live tab even if another tab with the same native ID has a pending open.
+  if (current?.kind === 'live') return openExistingCatalogSession(current)
+  const key = current ? current.id : catalogNativeKey(closed!.tab) ?? id
+  const pending = pendingCatalogOpens.get(key)
+  if (pending) return pending
+  const operation = (current ? openExistingCatalogSession(current) : resumeClosedCatalogSession(closed!))
+    .finally(() => pendingCatalogOpens.delete(key))
+  pendingCatalogOpens.set(key, operation)
+  return operation
+}
+
+async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<DesktopState> {
+  if (shuttingDown()) throw new Error('Desktop is closing.')
+  const id = row.tab.lastSessionId
+  if (!isForkSessionId(id) || knownReviewerSessionIds.has(id)) throw new Error('Desktop has no saved conversation ID.')
+  const native = catalogNativeKey(row.tab)
+  const opened = () => {
+    const matches = openCatalogSessions().filter(entry => entry.id === row.id || catalogNativeKey(entry.tab) === native)
+    if (matches.length > 1 || (matches[0] && catalogNativeKey(matches[0].tab) !== native)) {
+      throw new Error('The saved conversation is ambiguous.')
+    }
+    return matches[0]
+  }
+  const existing = opened()
+  if (existing) return openExistingCatalogSession(existing)
+  const profile = catalogWorkspace(row)
+  if (!profile) throw new Error('The original workspace is unavailable.')
+  const cwd = row.cwd
+  if (!cwd) throw new Error('The original working folder is unknown.')
+  await requireCatalogFolder(profile, row.workspacePath, cwd, row.tab.launchWorktreePath)
+  const cli = row.tab.cli ?? 'copilot'
+  if (cli === 'copilot') {
+    if (!isCopilotResolved()) throw new Error('Copilot CLI is unavailable.')
+  } else {
+    const resolution = await otherCliLaunchResolution(cli)
+    if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is unavailable.`)
+  }
+  await requireCatalogConversation(cli, id, cwd)
+  await pendingProfileRestores.get(profile.id)
+  const nowOpen = opened()
+  if (nowOpen) return openExistingCatalogSession(nowOpen)
+  if (shuttingDown() || catalogWorkspace(row) !== profile) throw new Error('The original workspace is unavailable.')
+  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) {
+    throw new Error(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
+  }
+  const remaining = coldCatalogTabs(profile)
+  const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
+  if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
+  try { await restartSessionTab(tabId, { id, cwd, workspacePath: row.workspacePath }) }
+  catch (error) {
+    await closeSessionTab(tabId, { failedCatalogResume: true })
+    throw error
+  }
+  return activateSessionTab(tabId)
+}
 
 /** The open project a stored session belongs to: one whose folder holds where it ran, or whose repository it ran in a
  * linked worktree of (then it resumes in that worktree). */
@@ -8326,8 +11502,7 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   if (open) return activateSessionTab(open.id)
   if (!isCopilotResolved()) throw new Error('Copilot CLI is not available yet')
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
-  const session = (await listStoredSessions(copilotSessionRoot(process.env), { cache: sessionCatalogCache, limit: Number.POSITIVE_INFINITY }))
-    .find((candidate) => candidate.sessionId === sessionId)
+  const session = await readStoredSession(copilotSessionRoot(process.env), sessionId)
   if (!session?.cwd) throw new Error('That session is no longer stored')
   let target = await projectForSession(session)
   if (!target) {
@@ -8359,8 +11534,25 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   return snapshot()
 }
 
+function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): void {
+  if (tabId) {
+    tabsState = activateTab(tabsState, tabId)
+    desktopConfig.activeProfileId = profile.id
+    syncWorkspaceState()
+  }
+  syncTabState()
+  persistProfileTabs()
+  broadcastState()
+  if (tabId) carryStandalonePeekToHost(profile.id, tabId)
+  refreshMenus()
+}
+
 /** `activate`: show this project's last saved tab; restoring other projects' tabs in the background leaves focus alone. */
-async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopConfig), activate = true): Promise<void> {
+async function restoreTabsForProfile(
+  profile = activeWorkspaceProfile(desktopConfig),
+  activate = true,
+  allowFreshSession = true,
+): Promise<void> {
   if (!profile || !state.resolution || state.resolution.version === null) return
   const pending = pendingProfileRestores.get(profile.id)
   if (pending) return pending
@@ -8394,16 +11586,21 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
     // Move only a parent that follows its child; keep already adjacent pairs
     // and all other saved tabs in their existing order.
     for (let index = 0; index < restored.length; index++) {
-      const parentId = restored[index]!.sideParentSessionId
-      if (!parentId) continue
-      const parentIndex = restored.findIndex(tab => !tab.sideChat && tab.lastSessionId === parentId)
+      const child = restored[index]!
+      if (!child.sideChat) continue
+      const parentIndex = restored.findIndex(tab => isSavedSideParent(tab, child))
       if (parentIndex > index) restored.splice(index, 0, ...restored.splice(parentIndex, 1))
     }
     // A fresh tab for an empty workspace is not a saved session to retain.
     if (!restored.length) {
       if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-      if (!activate) return
-      try { await createSessionTab(profile, 'new', null, [], null, profile.name, { carryStandalonePeek: true }) }
+      if (!activate || !allowFreshSession || profile.manualSessionStart) return
+      try {
+        await createSessionTab(profile, 'new', null, [], null, profile.name, {
+          carryStandalonePeek: true,
+          expectedActiveProfileId: desktopConfig.activeProfileId,
+        })
+      }
       catch (error) { await writeAppLog(`Failed to start a session for ${profile.path}: ${String(error)}`) }
       return
     }
@@ -8417,7 +11614,7 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
       // Saved tabs come back even above a limit lowered since they were opened; only new tabs follow the setting.
       if (shuttingDown() || tabsState.tabs.length >= MAX_MAX_SESSION_TABS) break
       const ambiguous = candidate.withholdAutoStart === true || isAmbiguousUnboundReviewerTab(candidate)
-      try { last = addDormantSessionTab(profile, ambiguous ? { ...candidate, withholdAutoStart: true } : candidate) }
+      try { last = addDormantSessionTab(profile, ambiguous ? { ...candidate, withholdAutoStart: true } : candidate, activate) }
       catch (error) { await writeAppLog(`Failed to restore tab for ${profile.path}: ${String(error)}`); continue }
       if (ambiguous) {
         ambiguousUnboundTabIds.add(last)
@@ -8431,16 +11628,8 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
       else unrestoredProfileTabs.delete(profile.id)
     }
     const target = nonAmbiguousShown ?? nonAmbiguousLast ?? shown ?? last
-    if (activate && target) {
-      tabsState = activateTab(tabsState, target)
-      desktopConfig.activeProfileId = profile.id
-      syncWorkspaceState()
-    }
-    syncTabState()
-    persistProfileTabs()
-    broadcastState()
-    if (activate && target) carryStandalonePeekToHost(profile.id, target)
-    refreshMenus()
+    if (!activate && shown) lastFocusedWorkspaceTab.set(profile.id, shown)
+    publishRestoredTabs(profile, activate ? target : null)
     // A restore that showed its tab starts it, with its side chat on screen, and is over once they have started. One
     // that only listed its tabs starts nothing. Ambiguous pre-beforePaste tabs stay dormant until the person resumes them.
     if (!activate || !target) return
@@ -8458,13 +11647,14 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
 async function restoreSavedWorkspaceTabs(): Promise<void> {
   const activeProfile = activeWorkspaceProfile(desktopConfig)
   if (!activeProfile) return
-  const profiles = [activeProfile, ...desktopConfig.profiles.filter(profile => profile.id !== activeProfile.id)]
-    .filter(profile => profile.tabs.length > 0)
-  // Do not spend a saved session's slot on a fresh tab in an empty workspace.
-  if (!profiles.length) profiles.push(activeProfile)
-  await restoreTabsForProfile(profiles[0])
-  for (const profile of profiles.slice(1)) await restoreTabsForProfile(profile, false)
-  desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId ?? activeProfile.id
+  const savedProfiles = desktopConfig.profiles.filter(profile => profile.tabs.length > 0)
+  // Older empty workspaces fall back to a saved session when there is one.
+  const shownProfile = activeProfile.manualSessionStart || activeProfile.tabs.length > 0
+    ? activeProfile : savedProfiles[0] ?? activeProfile
+  await restoreTabsForProfile(shownProfile)
+  for (const profile of savedProfiles) {
+    if (profile !== shownProfile) await restoreTabsForProfile(profile, false)
+  }
   syncWorkspaceState()
   syncTabState()
   persistProfileTabs()
@@ -8541,7 +11731,7 @@ async function selectWorkspace(): Promise<DesktopState> {
   if (selection.canceled || !workspace) return snapshot()
   let profile: WorkspaceProfile
   try {
-    profile = activateWorkspace(workspace)
+    profile = activateWorkspace(workspace, { manualSessionStart: true })
   } catch (error) {
     await dialog.showMessageBox(mainWindow, {
       type: 'warning',
@@ -8550,7 +11740,7 @@ async function selectWorkspace(): Promise<DesktopState> {
     })
     return snapshot()
   }
-  return openAddedWorkspace(profile)
+  return activateProfile(profile.id, { allowFreshSession: false })
 }
 
 /** Adds a workspace for work with no project: the desktop makes its folder, so the person only gives it a name. */
@@ -8558,28 +11748,32 @@ async function createGeneralWorkspace(name: string): Promise<DesktopState> {
   const folder = await createGeneralWorkspaceFolder(join(app.getPath('documents'), GENERAL_WORKSPACES_FOLDER), name)
   let profile: WorkspaceProfile
   try {
-    profile = activateWorkspace(folder, { general: true })
+    profile = activateWorkspace(folder, { general: true, manualSessionStart: true })
   } catch (error) {
     await rmdir(folder).catch(() => {})
     throw error
   }
-  return openAddedWorkspace(profile)
+  return activateProfile(profile.id, { allowFreshSession: false })
 }
 
-async function openAddedWorkspace(profile: WorkspaceProfile): Promise<DesktopState> {
-  syncWorkspaceState()
-  await persistConfig()
-  broadcastState()
-  refreshMenus()
-  if (isCopilotResolved()) await createSessionTab(profile, 'new')
-  return snapshot()
+function workspaceTabToShow(profileId: string): DesktopSessionTab | undefined {
+  const tabs = tabsState.tabs.filter((tab) => tab.workspaceProfileId === profileId && !tab.tempReviewer)
+  return tabs.find((tab) => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? tabs[0]
 }
 
-async function activateProfile(profileId: string): Promise<DesktopState> {
+async function activateProfile(profileId: string, { allowFreshSession = true } = {}): Promise<DesktopState> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   desktopConfig.activeProfileId = profile.id
   focusedPeekTabId = null
+  const activeTabBelongsToProfile = tabsState.tabs.some((tab) => tab.id === tabsState.activeTabId && !tab.tempReviewer && tab.workspaceProfileId === profile.id)
+  const profileTab = activeTabBelongsToProfile ? undefined : workspaceTabToShow(profile.id)
+  const needsRestore = !activeTabBelongsToProfile && !profileTab
+  // A regular switch to a legacy workspace can retain the previous tab for a quick return.
+  if (needsRestore && (profile.manualSessionStart || !allowFreshSession) && tabsState.activeTabId !== null) {
+    tabsState = { ...tabsState, activeTabId: null }
+    syncTabState()
+  }
   syncWorkspaceState()
   broadcastState()
   refreshMenus()
@@ -8590,26 +11784,21 @@ async function activateProfile(profileId: string): Promise<DesktopState> {
   // Publish workspace and focus transitions synchronously before awaiting
   // persistence so a subsequent reviewer selection made while saving cannot be
   // cancelled by a delayed clear-peek-focus request.
-  const activeTabBelongsToProfile = tabsState.tabs.some((tab) => tab.id === tabsState.activeTabId && !tab.tempReviewer && tab.workspaceProfileId === profile.id)
-  let needsRestore = false
   if (activeTabBelongsToProfile) {
     if (mainWindow && !mainWindow.isDestroyed() && tabsState.activeTabId) {
       mainWindow.webContents.send('desktop:clear-peek-focus-request', tabsState.activeTabId)
     }
-  } else {
-    const firstProfileTab = tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)
-    if (firstProfileTab) {
-      selectSessionInMain(firstProfileTab.id)
-      const popout = sessionWindows.get(firstProfileTab.id)
-      if (popout) focusSessionWindow(popout)
-    } else {
-      needsRestore = true
-    }
+  } else if (profileTab) {
+    selectSessionInMain(profileTab.id)
+    const popout = sessionWindows.get(profileTab.id)
+    if (popout) focusSessionWindow(popout)
   }
   await persistConfig()
-  if (needsRestore && desktopConfig.activeProfileId === profile.id && isCopilotResolved()
-    && !tabsState.tabs.some((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)) {
-    await restoreTabsForProfile()
+  if (needsRestore && desktopConfig.activeProfileId === profile.id && !activeWorkspaceRegularTabId()) {
+    // Startup may have listed this workspace's saved tabs while the selection was being saved.
+    const restoredTab = workspaceTabToShow(profile.id)
+    if (restoredTab) publishRestoredTabs(profile, restoredTab.id)
+    else if (isCopilotResolved()) await restoreTabsForProfile(profile, true, allowFreshSession)
   }
   return snapshot()
 }
@@ -8617,6 +11806,7 @@ async function activateProfile(profileId: string): Promise<DesktopState> {
 /** Forgets a workspace with no sessions open in it. Its folder is not touched. */
 async function removeWorkspace(profileId: string): Promise<void> {
   let removed: RemovedWorkspaceProfile | null = null
+  let fallbackProfileId: string | null = null
   // Checked and applied when this save's turn comes, so a session opened in the
   // meantime still blocks it.
   await persistConfig(() => {
@@ -8633,6 +11823,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
     // The active session's workspace takes over, so the sidebar and the session stay in step.
     const activeTabProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId ?? null
     removed = removeWorkspaceProfile(desktopConfig, profileId, activeTabProfileId)
+    if (removed.previousActiveId === profileId) fallbackProfileId = removed.activeIdAfterRemoval
     profilesWithSessionTabs.delete(profileId)
     unrestoredProfileTabs.delete(profileId)
     syncWorkspaceState()
@@ -8643,10 +11834,22 @@ async function removeWorkspace(profileId: string): Promise<void> {
     broadcastState()
     refreshMenus()
   })
+  removeProjectSchedules(profileId)
+  lastFocusedWorkspaceTab.delete(profileId)
+  if (fallbackProfileId && desktopConfig.activeProfileId === fallbackProfileId && tabsState.activeTabId === null) {
+    const tab = workspaceTabToShow(fallbackProfileId)
+    if (tab) {
+      tabsState = activateTab(tabsState, tab.id)
+      syncTabState()
+      persistProfileTabs()
+    }
+  }
   await projectToolService?.removeProject(profileId)
   broadcastState()
   refreshMenus()
 }
+
+type SavedWorkspaceReviewers = { [K in 'reviewerOverride' | 'reviewerEntries' | 'inactiveReviewerEntries']: WorkspaceProfile[K] | undefined }
 
 async function updateWorkspaceProfile(
   profileId: string,
@@ -8656,6 +11859,9 @@ async function updateWorkspaceProfile(
   launch: SessionLaunchConfig,
   otherCli: unknown,
   reviewerEntries?: unknown,
+  reviewerOverride?: unknown,
+  changes?: unknown,
+  useDesktopDefaults?: unknown,
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
@@ -8663,57 +11869,69 @@ async function updateWorkspaceProfile(
   if (!normalizedName || normalizedName.length > 100) throw new Error('Workspace name must contain 1–100 characters')
   if (!isPermissionPreset(permissionPreset)) throw new Error('Invalid permission preset')
   if (!isResumeMode(defaultResumeMode)) throw new Error('Invalid resume mode')
+  // With the switch, the list is the workspace's own (0 or more rows, or omitted to keep the saved one). Without it, as
+  // before: a list of 1 or more turns the override on, and null turns it off and clears the workspace's own list.
+  if (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean') throw new Error('Invalid workspace reviewers')
+  if (typeof reviewerOverride === 'boolean' && reviewerEntries === null) throw new Error('Invalid workspace reviewers')
   // Check the submitted settings before changing anything, so a malformed value fails the save instead of being dropped.
-  const validatedOtherCli = validateOtherCliConfig(otherCli, profile.otherCli)
-  const validatedLaunch = normalizeSessionLaunchConfig(launch)
-  const submittedReviewers = reviewerEntries == null ? undefined : validateReviewerEntries(reviewerEntries)
-  const workspaceModels = reviewerWorkspaceModels(validatedLaunch, validatedOtherCli)
-  const workspaceReviewers = () => reviewerEntries === undefined ? profile.reviewerEntries : submittedReviewers
-  const desktopReviewers = () => profile.general ? [] : desktopConfig.reviewerEntries
-  const requiredClis = () => reviewerCatalogClis(workspaceReviewers() ?? desktopReviewers(), [workspaceModels])
-  // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
-  let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {
-    otherCli: WorkspaceProfile['otherCli'] | undefined
-    reviewerEntries: WorkspaceProfile['reviewerEntries'] | undefined
-  } | null = null
+  if (changes !== undefined) assertWorkspaceChanges(changes, true)
+  if (useDesktopDefaults !== undefined && typeof useDesktopDefaults !== 'boolean') throw new Error('Invalid launch mode')
+  // Accept pre-inheritance callers, pinning only the values they actually changed.
+  const edits: WorkspaceChanges = changes ?? {}
+  if (changes === undefined) {
+    const submitted = { permissionPreset, defaultResumeMode, launch: normalizeSessionLaunchConfig(launch), otherCli: validateOtherCliConfig(otherCli, profile.otherCli) }
+    for (const field of changedWorkspaceFields(profile, submitted)) edits[field] = { value: workspaceValue(submitted, field) }
+  }
+  const submittedReviewers = reviewerEntries == null ? undefined
+    : reviewerOverride === undefined ? validateReviewerEntries(reviewerEntries) : validateWorkspaceReviewerEntries(reviewerEntries)
+  // Read when this save's turn comes, so a field it leaves out keeps what earlier saves wrote.
+  const nextReviewers = (): { override: boolean; own: ReviewerEntry[] | undefined } | 'clear' | null => {
+    if (reviewerOverride === undefined) return reviewerEntries === undefined ? null : reviewerEntries === null ? 'clear' : { override: true, own: submittedReviewers }
+    return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
+  }
+  const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
+  const draft = () => {
+    const defaults = desktopConfig.workspaceDefaults
+    const settings = workspaceDraft(defaults, profile, edits, useDesktopDefaults)
+    // Preserve already saved future CLI selectors on restore, without trusting new values from the renderer.
+    const savedSelectors = workspaceDraft(defaults, profile, {}, useDesktopDefaults)
+    const checks = launchChecks(profile, settings, usedReviewers(), savedSelectors)
+    if (useDesktopDefaults !== undefined && useDesktopDefaults !== usesDesktopDefaults(profile)) {
+      // Defaults may have changed while this switch waited for a catalog or an earlier write.
+      const shown = normalizeWorkspaceDefaults({ permissionPreset, defaultResumeMode, launch, otherCli })
+      if (changedWorkspaceFields(settings, shown).length) throw new Error('Launch settings changed. Review the workspace settings again before saving.')
+    }
+    return { settings, checks }
+  }
+  const requiredClis = () => draft().checks.required
+  let before: { profile: WorkspaceProfile; reviewers: SavedWorkspaceReviewers } | null = null
+  const restoreReviewers = (saved: Partial<SavedWorkspaceReviewers>): void => {
+    for (const key of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries'] as const) {
+      if (saved[key] === undefined) delete profile[key]
+      else (profile as unknown as Record<string, unknown>)[key] = saved[key]
+    }
+  }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
-    const validatedReviewerEntries = workspaceReviewers()
-    validateReviewerModelOverrides(
-      validatedReviewerEntries ?? desktopReviewers(),
-      catalogs,
-      workspaceModels,
-      validatedReviewerEntries ? undefined : 'the Desktop list',
-    )
+    const { settings, checks } = draft()
+    checks.validate(catalogs)
+    const next = nextReviewers()
     before = {
-      name: profile.name,
-      permissionPreset: profile.permissionPreset,
-      defaultResumeMode: profile.defaultResumeMode,
-      launch: profile.launch,
-      otherCli: profile.otherCli,
-      reviewerEntries: profile.reviewerEntries,
+      profile: { ...profile },
+      reviewers: { reviewerOverride: profile.reviewerOverride, reviewerEntries: profile.reviewerEntries, inactiveReviewerEntries: profile.inactiveReviewerEntries },
     }
     profile.name = normalizedName
-    profile.permissionPreset = permissionPreset
-    profile.defaultResumeMode = defaultResumeMode
-    profile.launch = validatedLaunch
-    if (Object.keys(validatedOtherCli).length > 0) profile.otherCli = validatedOtherCli
-    else delete profile.otherCli
-    if (validatedReviewerEntries) profile.reviewerEntries = validatedReviewerEntries
-    else delete profile.reviewerEntries
+    replaceLaunchSettings(profile, settings)
+    if (next === 'clear') restoreReviewers({})
+    else if (next) setWorkspaceReviewers(profile, next.override, next.own)
     syncWorkspaceState()
   }, () => {
     // The settings were not saved: they must neither stay in effect nor be written by the next save.
     const saved = before
     if (!saved) return
-    profile.name = saved.name
-    profile.permissionPreset = saved.permissionPreset
-    profile.defaultResumeMode = saved.defaultResumeMode
-    profile.launch = saved.launch
-    if (saved.otherCli !== undefined) profile.otherCli = saved.otherCli
-    else delete profile.otherCli
-    if (saved.reviewerEntries !== undefined) profile.reviewerEntries = saved.reviewerEntries
-    else delete profile.reviewerEntries
+    profile.name = saved.profile.name
+    replaceLaunchSettings(profile, saved.profile)
+    restoreReviewers(saved.reviewers)
     syncWorkspaceState()
     // A window sent state while the write was pending holds the unsaved profile until told again.
     broadcastState()
@@ -8722,6 +11940,7 @@ async function updateWorkspaceProfile(
 }
 
 async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopState> {
+  const wasUnresolved = state.resolution?.version === null
   const probe = await probeCopilotResolution()
   const copilotChanged = Boolean(state.resolution && !sameCopilotResolution(state.resolution, probe.resolution))
   if (copilotChanged) invalidateCopilotModelCatalog()
@@ -8732,7 +11951,9 @@ async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopSta
   broadcastState()
   broadcastCopilotSettingsState()
   if (state.resolution.version !== null && desktopConfig.activeProfileId && tabsState.tabs.length === 0) {
-    if (restoreAllWorkspaces) await restoreSavedWorkspaceTabs()
+    const activeProfile = activeWorkspaceProfile(desktopConfig)
+    const recoveringEmptyWorkspace = wasUnresolved && activeProfile?.manualSessionStart && activeProfile.tabs.length === 0
+    if (restoreAllWorkspaces || recoveringEmptyWorkspace) await restoreSavedWorkspaceTabs()
     else await restoreTabsForProfile()
   }
   return snapshot()
@@ -8848,18 +12069,18 @@ async function saveSettingsAtStartup(migrated: boolean): Promise<boolean> {
     await persistConfig()
     return true
   } catch (error) {
-    if (error instanceof FallbackDestinationChangedError) {
+    if (error instanceof FallbackDestinationChangedError || error instanceof WorkspaceSourceChangedError) {
       // A restore created or replaced desktop.json after recovery's last read and before fallback defaults
       // were published. Retain `configRecoveryHold`, and if the new file is valid JSON, reload and sanitize
       // it into memory; otherwise keep `configWritesBlocked = true` so the in-progress restore stays untouched.
       const lateSnapshot = await readDesktopConfigSnapshot(configPath()).catch(() => null)
       if (lateSnapshot && lateSnapshot.rawBytes !== null && !lateSnapshot.unparseable) {
         for (const message of lateSnapshot.migrations) void writeAppLog(message)
-        desktopConfig = lateSnapshot.config
+        useSettingsSnapshot(lateSnapshot, false)
         const reSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
         legacyTabSanitizationUnflushed = reSanitized
-        configWritesBlocked = false
         syncWorkspaceState()
+        if (configWritesBlocked) return false
         const versionChanged = recordDesktopVersion(desktopConfig, app.getVersion())
         if (!versionChanged && !reSanitized && lateSnapshot.migrations.length === 0) {
           return true
@@ -8937,9 +12158,8 @@ async function loadDesktopConfigWithRecovery(
   }
   pendingFallbackExclusiveCreate = fallbackCanCreateExclusively && !recovery.writesBlocked
   for (const message of snapshot.migrations) onMigrated?.(message)
-  desktopConfig = snapshot.config
+  useSettingsSnapshot(snapshot, recovery.writesBlocked)
   configRecoveryHold = Boolean(recovery.hold)
-  configWritesBlocked = recovery.writesBlocked
   return { migrated: snapshot.migrations.length > 0, recovery }
 }
 
@@ -8951,6 +12171,7 @@ const COPILOT_MAINTENANCE_BLOCKS_SESSIONS = 'Copilot CLI is being installed or u
 let copilotBeingReplaced = false
 
 async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void> {
+  if (shuttingDown()) throw new Error('Desktop is closing.')
   if (copilotMaintenance.status === 'running') throw new Error('A Copilot CLI maintenance operation is already running')
   // Only Copilot's own sessions run the program being replaced; a Claude Code or Codex tab is no reason to refuse.
   const copilotTabs = tabsState.tabs.filter((tab) => managedTabs.has(tab.id) && (tab.cli ?? 'copilot') === 'copilot').length
@@ -9062,7 +12283,10 @@ function installApplicationMenu(): void {
   const focusedPopoutId = focusedWindow ? sessionWindowId(focusedWindow.webContents) : undefined
   const menuTabId = focusedPopoutId ?? (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId())
   const mac = process.platform === 'darwin'
-  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,', click: () => observe(showSettingsWindow(), 'Could not open Settings') }
+  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,',
+    click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
+      if (!forwardSettingsShortcut(event?.triggeredByAccelerator)) observe(showSettingsWindow(), 'Could not open Settings')
+    } }
   const quitItem = { label: mac ? 'Quit Copilot CLI Desktop' : 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => void requestExplicitQuit() }
   const menu = Menu.buildFromTemplate([
     // macOS puts About, Settings and Quit in the application menu, and its copy and paste keys work only through an Edit menu.
@@ -9138,7 +12362,11 @@ function installApplicationMenu(): void {
         {
           label: 'Unload Active Session',
           enabled: !shuttingDown() && tabsState.tabs.some(tab => tab.id === menuTabId && !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant'),
-          click: () => menuTabId && observe(unloadSessionTab(menuTabId), 'Could not unload session tab'),
+          // A refusal the person can act on (a Git write in the session's Git window) is shown, not only logged.
+          click: () => menuTabId && observe(unloadSessionTab(menuTabId).catch((error: unknown) => {
+            if (error instanceof Error && error.message === GIT_BUSY_MESSAGE) operationNotice(GIT_BUSY_MESSAGE)
+            throw error
+          }), 'Could not unload session tab'),
         },
         ...(mac ? [] : [settingsItem, { type: 'separator' as const }, quitItem]),
       ],
@@ -9192,6 +12420,32 @@ function installApplicationMenu(): void {
   // On Windows/Linux this setter installs the menu on every existing window.
   // Remove it again from pop-outs, including its main-window accelerators.
   for (const window of sessionWindows.values()) if (!window.isDestroyed()) window.setMenu(null)
+  for (const { window } of toolWindows.list()) window.setMenu(null)
+}
+
+function revealOnStartup(window: BrowserWindow, platform = process.platform): void {
+  if (platform !== 'linux') {
+    window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show() })
+    return
+  }
+
+  // A hidden Linux window can finish loading without painting its first frame.
+  // An explicit show (e.g. from the tray) also satisfies the startup request.
+  const contents = window.webContents
+  function cancel() {
+    window.off('ready-to-show', reveal)
+    contents.off('did-finish-load', reveal)
+    window.off('show', cancel)
+    window.off('closed', cancel)
+  }
+  function reveal() {
+    cancel()
+    if (!window.isDestroyed() && !contents.isDestroyed()) focusSessionWindow(window)
+  }
+  window.once('ready-to-show', reveal)
+  contents.once('did-finish-load', reveal)
+  window.once('show', cancel)
+  window.once('closed', cancel)
 }
 
 function createWindow(
@@ -9228,9 +12482,7 @@ function createWindow(
       if (!mainFrameLoadFailed) packageSmokeCallbacks.didFinishLoad()
     })
   }
-  window.once('ready-to-show', () => {
-    if (showOnReady) window.show()
-  })
+  if (showOnReady) revealOnStartup(window)
   window.on('focus', refreshMenus)
   window.on('focus', () => {
     cliQuotaService?.noteWindowVisibility(true)
@@ -9238,7 +12490,7 @@ function createWindow(
   })
   // A hidden window (tray mode) or a minimized one must not keep running git.
   window.on('hide', () => {
-    gitService?.setPaused(true)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
   })
   // Ctrl+Shift+G toggles the Git panel. Handled here, before the page sees the key, so the terminal never receives ^G.
@@ -9249,15 +12501,15 @@ function createWindow(
     toggleGitPanel()
   })
   window.on('minimize', () => {
-    gitService?.setPaused(true)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
   })
   window.on('show', () => {
-    gitService?.setPaused(false)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(true)
   })
   window.on('restore', () => {
-    gitService?.setPaused(false)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(true)
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -9277,9 +12529,13 @@ function createWindow(
     event.preventDefault()
     observe(promptForWindowClose(window), 'Could not show close confirmation')
   })
+  // A replacement renderer has no import previews. Loading a file viewer's
+  // embedded frame (for example, an email body) keeps the current renderer.
+  window.webContents.on('did-navigate', resetSessionTransfers)
   recoverMainWindowPage(window)
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
+    cancelCloseSummary()
     mainWindow = null
     // Auxiliary windows must not keep the app alive after closing the main
     // window with Quit selected. before-quit owns all session cleanup.
@@ -9298,6 +12554,7 @@ function recoverMainWindowPage(window: BrowserWindow): void {
   let reloads = new ReloadBudget()
   const reload = (): void => observe(window.loadFile(rendererPath('index.html')), 'Could not reload application window')
   window.webContents.on('render-process-gone', (_event, details) => {
+    resetSessionTransfers()
     const exit = describeProcessExit(details)
     if (window.isDestroyed() || shuttingDown() || details?.reason === 'clean-exit') {
       void writeAppLog(`Main window page process ended: ${exit}`)
@@ -9328,10 +12585,13 @@ function recoverMainWindowPage(window: BrowserWindow): void {
   window.on('responsive', () => { void writeAppLog('Main window is responding again') })
 }
 
-async function showSettingsWindow(): Promise<void> {
+async function showSettingsWindow(platform = process.platform): Promise<void> {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.show()
-    settingsWindow.focus()
+    if (platform === 'linux') focusSessionWindow(settingsWindow)
+    else {
+      settingsWindow.show()
+      settingsWindow.focus()
+    }
     return
   }
   const window = new BrowserWindow({
@@ -9359,7 +12619,7 @@ async function showSettingsWindow(): Promise<void> {
   window.webContents.on('will-navigate', (event, targetUrl) => {
     if (targetUrl !== settingsUrl()) event.preventDefault()
   })
-  window.once('ready-to-show', () => window.show())
+  revealOnStartup(window, platform)
   window.on('closed', () => {
     if (settingsWindow === window) {
       migrationService?.cancel()
@@ -9377,6 +12637,11 @@ async function showSettingsWindow(): Promise<void> {
 }
 
 interface DesktopSettingsSnapshot extends DesktopPreferences {
+  workspaceDefaults: WorkspaceDefaults
+  workspaceRevision: string
+  settingsWarning?: string
+  settingsReadOnly: boolean
+  tieredReview: TieredReviewSettings
   launchAtLogin: boolean
   launchAtLoginAvailable: boolean
   globalShortcutRegistered: boolean
@@ -9427,6 +12692,10 @@ function settingsPreferences(): DesktopPreferences {
     reviewerEntries: desktopConfig.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: desktopConfig.reviewerAllowAll,
     reviewerStartPrompt: desktopConfig.reviewerStartPrompt,
+    prReviewRoundLimit: desktopConfig.prReviewRoundLimit,
+    prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
+    minorFindingDeferral: desktopConfig.minorFindingDeferral,
+    minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
     showCliUsage: desktopConfig.showCliUsage,
   }
 }
@@ -9441,11 +12710,16 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   const activeProfile = activeWorkspaceProfile(desktopConfig)
   const [credentials, access, cliAutoUpdate] = await Promise.all([
     credentialStore ? credentialStore.status() : Promise.resolve(null),
-    readAccessStatus(activeProfile?.permissionPreset ?? 'default', copilotCapabilities),
+    readAccessStatus(activeProfile?.permissionPreset ?? desktopConfig.workspaceDefaults.permissionPreset, copilotCapabilities),
     readCopilotAutoUpdate(copilotUserSettingsPath()),
   ])
   return {
     ...settingsPreferences(),
+    workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
+    workspaceRevision: workspaceRevision(desktopConfig),
+    settingsReadOnly: configWritesBlocked,
+    ...(settingsWarning ? { settingsWarning } : {}),
+    tieredReview: desktopConfig.tieredReview,
     launchAtLogin: launchAtLoginEnabled(),
     launchAtLoginAvailable: launchAtLoginAvailable(),
     globalShortcutRegistered: globalShortcut.isRegistered(GLOBAL_TOGGLE_SHORTCUT),
@@ -9470,6 +12744,7 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
       availableVersion: null,
       downloadPercent: null,
       message: 'Update service is not initialized.',
+      deb: false,
       canCheck: false,
       canDownload: false,
       canInstall: false,
@@ -9502,14 +12777,60 @@ function scheduleAutomaticUpdateCheck(delayMs = 15_000): void {
   if (!desktopConfig.automaticUpdateChecks || !updateController) return
   updateCheckTimer = setTimeout(() => {
     updateCheckTimer = null
-    const operation = !installInProgress && updateController?.snapshot.canCheck ? updateController.check() : Promise.resolve()
+    const enabled = () => desktopConfig.automaticUpdateChecks && !shuttingDown()
+    const operation = enabled() && updateController?.snapshot.canCheck ? updateController.check(enabled) : Promise.resolve()
     void operation.catch((error) => writeAppLog(`Automatic update check failed: ${String(error)}`))
       .finally(() => scheduleAutomaticUpdateCheck(6 * 60 * 60 * 1_000))
   }, delayMs)
   updateCheckTimer.unref()
 }
 
+/**
+ * Tabs a shutdown stopped. A quit never looks at them again. An update install the app outlives (its flush failed, or the
+ * installer never quit the app) leaves them stopped without the exit a stop does not report: `settleTabsStoppedForShutdown`
+ * then marks them as ended, as an unload or an exit would.
+ */
+const tabsStoppedForShutdown = new Set<string>()
+
+function settleTabsStoppedForShutdown(): void {
+  if (shuttingDown() || tabsStoppedForShutdown.size === 0) return
+  const ids = [...tabsStoppedForShutdown]
+  tabsStoppedForShutdown.clear()
+  let settled = false
+  for (const id of ids) {
+    const tab = tabsState.tabs.find((candidate) => candidate.id === id)
+    if (!tab || managedTabs.has(id)) continue
+    const regular = !tab.remote && !tab.tempReviewer && !tab.reviewer
+    // A regular session resumes from Not running; the others are not resumed, so they show as ended. None is closed.
+    tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id
+      ? { ...candidate, status: regular ? 'dormant' as const : 'completed' as const, processId: null, activity: null, activityDetail: null }
+      : candidate) }
+    void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
+    void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
+    if (regular) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', id)
+    settled = true
+    // One tab's cleanup failing leaves the others to settle: the set they were in is already cleared.
+    try {
+      const tempSeat = tempReviewers.seatByTabId(id)
+      if (tempSeat) settleEndedTempSeat(tempSeat, 'completed', null, tab.lastSessionId ?? null)
+      onMeetingReviewerExit(id, 'completed')
+      // As after an exit: a session that is not running cannot answer, so it leaves its meeting (closing it, for a host).
+      forgetMeetingSession(id)
+    } catch (error) {
+      void writeAppLog(`Could not settle session ${id} after an update install: ${String(error)}`).catch(() => {})
+    }
+  }
+  if (!settled) return
+  syncTabState()
+  broadcastState()
+  refreshMenus()
+}
+
 async function stopAllSessions(): Promise<void> {
+  meetingHub.closeChatsForShutdown()
+  // Each seat as it stands now: a Retry after an install the app outlived gives it a new generation, which the credential
+  // cleanup below must leave alone however late it runs.
+  const seatSnapshots = snapshotReviewerSeats(tempReviewers.list())
   // Route every stop through the same per-tab queue restart/close use, so
   // this can't snapshot managedTabs out from under an in-flight restart —
   // stopping the old process it's about to replace while missing the
@@ -9519,20 +12840,25 @@ async function stopAllSessions(): Promise<void> {
   // that hasn't reached managedTabs.set() yet) are included too.
   const tabIds = new Set([...managedTabs.keys(), ...tabTransitionQueue.keys()])
   for(const tabId of tabIds)cancelHeldInput(tabId)
-  await Promise.all([...tabIds].map((tabId) => queueTabTransition(tabId, async () => {
+  const tabStops = [...tabIds].map((tabId) => queueTabTransition(tabId, async () => {
     cancelHeldInput(tabId)
     const managed = managedTabs.get(tabId)
     if (!managed) return
     await managed.session.stop().catch(() => {})
+    // A stop can return before `exit` fires, and the listeners go next.
+    retireAndCleanupQuotaSpawn(tabId, true)
     noteTurn((turns) => turns.tabClosed(tabId))
     managed.session.removeAllListeners()
     managedTabs.delete(tabId)
-  })))
+    tabsStoppedForShutdown.add(tabId)
+    // A stop that outlasted an install the app survived: the tab is settled now, not left stopping.
+    settleTabsStoppedForShutdown()
+  }))
+  await Promise.all([tieredReviews.stop(), ...tabStops])
   // Sync any rotated Codex OAuth refresh tokens from active/starting temporary reviewers back to the user's real
   // CODEX_HOME and delete seat credentials before Desktop exits on quit or update install.
-  const activeTempGroups = tempReviewers.list()
-  if (activeTempGroups.length > 0) {
-    await shutdownActiveReviewerSeats(activeTempGroups, reviewReservations())
+  if (seatSnapshots.length > 0) {
+    await shutdownActiveReviewerSeats(seatSnapshots, reviewReservations(), undefined, withTempSeatArea)
   }
 }
 
@@ -9553,22 +12879,87 @@ ipcMain.handle('desktop:tools-state', (event, width: unknown) => {
 })
 ipcMain.handle('desktop:tools-action', async (event, profileId: unknown, action: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
+  const windowed = toolWindows.forSender(event.sender)
+  if ((event.sender !== mainWindow?.webContents && !windowed) || typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
+  if (windowed) {
+    // A tab's own window returns, renames or closes that tab only.
+    const request = action as { type: string; id?: unknown }
+    if (profileId !== windowed.profileId || request.id !== windowed.tabId) throw new Error('This window can only change its own tab')
+    if (request.type === 'return') { await projectTools().returnToolToPanel(profileId, windowed.tabId); return null }
+    const { expectedOwnerId: _ignored, ...own } = action as ToolsAction
+    await projectTools().action(profileId, own as ToolsAction, toolWindowActor(windowed.tabId))
+    return null
+  }
   return projectTools().action(profileId, action as ToolsAction)
+})
+ipcMain.handle('desktop:tool-window-state', (event) => {
+  assertTrustedIpcSender(event)
+  return toolWindowState(event.sender)
+})
+ipcMain.handle('desktop:tool-prompt-insert', (event, input: unknown) => {
+  assertTrustedIpcSender(event)
+  const entry = toolWindows.forSender(event.sender)
+  const request = input as Partial<ToolPromptInsert> | null
+  if (!entry || (!isTerminalKind(entry.kind) && entry.kind !== 'git') || !request || !isSessionTabId(request.tabId)
+    || typeof request.text !== 'string' || !request.text.trim() || request.text.length > 12_000
+    || (entry.kind === 'git' ? (typeof request.repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(request.repoId)) : request.repoId !== undefined)
+    || (request.resolve !== undefined && (request.resolve !== true || entry.kind !== 'git'))) throw new Error('Invalid tool prompt request')
+  return insertToolPrompt(entry, request as ToolPromptInsert)
+})
+ipcMain.handle('desktop:tool-prompt-accept', (event, id: unknown, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  const request = typeof id === 'string' ? pendingToolPrompts.get(id) : undefined
+  return Boolean(request && request.sender === event.sender && request.tabId === tabId && request.accept())
+})
+ipcMain.handle('desktop:tool-window-flushed', (event, requestId: unknown) => {
+  assertTrustedIpcSender(event)
+  const pending = typeof requestId === 'string' ? pendingToolFlushes.get(requestId) : undefined
+  if (pending?.sender === event.sender) pending.accept()
+})
+ipcMain.handle('desktop:tool-terminal-handoff', (event, profileId: unknown, tabId: unknown, frames: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
+  projectTools().setTerminalHandoff(profileId, tabId, frames, event.sender.id)
+})
+ipcMain.handle('desktop:tool-terminal-handoff-read', (event, profileId: unknown, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
+  return projectTools().takeTerminalHandoff(profileId, tabId, event.sender.id)
+})
+ipcMain.handle('desktop:git-drafts', (event, profileId: unknown, tabId: unknown, drafts: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
+  projectTools().setGitDrafts(profileId, tabId, drafts, event.sender.id)
+})
+ipcMain.handle('desktop:git-drafts-read', (event, profileId: unknown, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
+  return projectTools().gitDraftsFor(profileId, tabId, event.sender.id)
 })
 ipcMain.handle('desktop:tool-terminal', (event, profileId: unknown, request: unknown) => {
   assertTrustedIpcSender(event)
+  const windowed = toolWindows.forSender(event.sender)
+  if (windowed) {
+    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
+    return projectTools().terminalAction(windowed.profileId, request, toolWindowActor(windowed.tabId))
+  }
   if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || (profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
   return projectTools().terminalAction(profileId, request)
 })
 ipcMain.handle('desktop:myterminal', (event, profileId: unknown, method: unknown, args: unknown) => {
   assertTrustedIpcSender(event)
+  const windowed = toolWindows.forSender(event.sender)
+  if (windowed) {
+    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
+    return projectTools().terminalFeature(windowed.profileId, method, args, windowed.tabId, windowed.window)
+  }
   if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
-  return projectTools().terminalFeature(profileId, method, args)
+  return projectTools().terminalFeature(profileId, method, args, undefined, mainWindow)
 })
 ipcMain.handle('desktop:myterminal-drop', (event, profileId: unknown, paths: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
+  const windowed = toolWindows.forSender(event.sender)
+  if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (event.sender !== mainWindow?.webContents || profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
   projectTools().terminalDrop(profileId, paths)
 })
 ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
@@ -9588,7 +12979,53 @@ ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
 })
 
 ipcMain.handle('desktop:browser-open', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
-ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
+ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => {
+  const state = browserForSender(event, tabId).snapshot
+  // Only the panel's own session's recording; never part of what a CLI reads.
+  try { state.recording = projectTools().recordingState(tabId as string) } catch { /* The tab is closing. */ }
+  return state
+})
+/** A recording request from a Browser tab of the main window: the tab, once checked. */
+function recordingTab(event: IpcMainInvokeEvent, tabId: unknown): string {
+  browserForSender(event, tabId)
+  return tabId as string
+}
+const recordingId = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^r[1-9]\d{0,5}$/.test(value)) throw new Error('Invalid recording')
+  return value
+}
+const recordingFlag = (value: unknown): boolean => {
+  if (typeof value !== 'boolean') throw new Error('Invalid recording request')
+  return value
+}
+ipcMain.handle('desktop:browser-record-start', (event, tabId: unknown, options: unknown) => {
+  const id = recordingTab(event, tabId)
+  const { includeText, labels } = (options ?? {}) as { includeText?: unknown; labels?: unknown }
+  return projectTools().startRecording(id, { includeText: recordingFlag(includeText), labels: recordingFlag(labels) })
+})
+ipcMain.handle('desktop:browser-record-pause', (event, tabId: unknown, pause: unknown) => projectTools().pauseRecording(recordingTab(event, tabId), recordingFlag(pause)))
+ipcMain.handle('desktop:browser-record-stop', (event, tabId: unknown) => projectTools().stopRecording(recordingTab(event, tabId)))
+ipcMain.handle('desktop:browser-record-review', (event, tabId: unknown, id: unknown, labels: unknown) =>
+  projectTools().reviewRecording(recordingTab(event, tabId), recordingId(id), recordingFlag(labels)))
+ipcMain.handle('desktop:browser-record-rename', (event, tabId: unknown, id: unknown, name: unknown) => {
+  if (typeof name !== 'string' || name.length > 500) throw new Error('Invalid recording name')
+  projectTools().renameRecording(recordingTab(event, tabId), recordingId(id), name)
+})
+// Add to prompt: the target session is checked before the text is inserted, and again before its CLI may read the recording.
+ipcMain.handle('desktop:browser-record-prompt', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) =>
+  projectTools().recordingPromptFor(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels)))
+ipcMain.handle('desktop:browser-record-share', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) => {
+  projectTools().shareRecording(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels))
+})
+ipcMain.handle('desktop:browser-record-save', async (event, tabId: unknown, id: unknown, labels: unknown) => {
+  const { name, json } = projectTools().recordingJson(recordingTab(event, tabId), recordingId(id), recordingFlag(labels))
+  const owner = BrowserWindow.fromWebContents(event.sender)
+  if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
+  return saveBrowserRecording(owner, name, json)
+})
+ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
+  projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))
+})
 ipcMain.handle('desktop:browser-navigate', (event, tabId: unknown, url: unknown) => {
   const browser = browserForSender(event, tabId)
   if (typeof url !== 'string' || url.length > 8192) throw new Error('Invalid browser URL')
@@ -9646,6 +13083,11 @@ registerGitIpc({
   service: gitServiceInstance,
   assertTrustedSender: (event: GitIpcEvent) => assertTrustedIpcSender(event as unknown as IpcMainInvokeEvent),
   isMainWindowSender: (event: GitIpcEvent) => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id,
+  // A Git tab's own window reaches its own workspace only.
+  isGitWindowSender: (event: GitIpcEvent, profileId: string) => {
+    const entry = toolWindows.forSender(event.sender)
+    return Boolean(entry && entry.kind === 'git' && entry.profileId === profileId)
+  },
   // The Turns tab reads the store only while the feature is on: turning it off deletes the snapshots.
   checkpoints: async () => desktopConfig.turnCheckpoints ? (await turnCheckpointRuntime())?.store ?? null : null,
 })
@@ -9737,6 +13179,38 @@ async function startDesktopControl(): Promise<void> {
   screen.on('display-added', () => desktopControl?.invalidateFrames())
   screen.on('display-removed', () => desktopControl?.invalidateFrames())
 }
+
+const terminalPrompts = new Set<string>()
+ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabled: unknown) => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(id) || typeof enabled !== 'boolean') throw new Error('Invalid terminal access request')
+  const owner = sessionWindows.get(id) ?? mainWindow
+  const session = managedTabs.get(id)?.session
+  const validate = (): void => {
+    assertTrustedIpcSender(event)
+    if (!owner || owner.isDestroyed() || owner !== (sessionWindows.get(id) ?? mainWindow) || event.sender !== owner.webContents
+      || !session || managedTabs.get(id)?.session !== session) throw new Error('Invalid terminal access target')
+  }
+  validate()
+  if (terminalPrompts.has(id)) throw new Error('Terminal access confirmation already open.')
+  terminalPrompts.add(id)
+  try {
+    await projectTools().setCodexTerminalAccess(id, enabled, async () => {
+      const tab = tabsState.tabs.find(t => t.id === id)!
+      const { response } = await dialog.showMessageBox(owner!, {
+        type: 'warning', buttons: ['Cancel', 'Allow terminal'], defaultId: 0, cancelId: 0,
+        message: `Allow Codex in “${tab.title}” to control its local terminals?`,
+        detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+      })
+      if (response !== 1) return false
+      validate()
+      return true
+    })
+    broadcastState()
+  } finally {
+    terminalPrompts.delete(id)
+  }
+})
 
 /** Only the person, from the session's own window or the main window, turns desktop control on or changes its grants. */
 function desktopControlTab(event: IpcMainInvokeEvent, tabId: unknown): string {
@@ -9867,14 +13341,190 @@ ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => 
   if (typeof tabId !== 'string' || typeof title !== 'string') throw new Error('Invalid session title')
   return renameSessionTab(tabId, title)
 })
-ipcMain.handle('desktop:close-tab', (event, tabId: unknown) => {
+ipcMain.handle('desktop:close-tab', (event, tabId: unknown, summaryToken: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  return closeSessionTab(tabId)
+  if (summaryToken === undefined) return closeSessionTab(tabId)
+  if (event.sender !== mainWindow?.webContents || !isForkSessionId(summaryToken)) throw new Error('Invalid session summary preview')
+  return closeSessionTab(tabId, { summaryToken })
+})
+ipcMain.handle('desktop:prepare-close-summary', (event, tabId: unknown, requestId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents || typeof tabId !== 'string' || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
+  return prepareCloseSummary(tabId, requestId)
+})
+ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
+  if (closeSummaryRequest?.requestId === requestId) cancelCloseSummary(closeSummaryRequest)
 })
 ipcMain.handle('desktop:list-session-history', (event) => {
   assertTrustedIpcSender(event)
   return listSessionHistory()
+})
+ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
+  return listDesktopSessions(filter)
+})
+function transferWindow(event: IpcMainInvokeEvent): BrowserWindow {
+  assertTrustedIpcSender(event)
+  if (!mainWindow || event.sender !== mainWindow.webContents || shuttingDown()) throw new Error('Transfers require the main window.')
+  return mainWindow
+}
+
+ipcMain.handle('desktop:preview-agent-switch', (event, tabId: unknown) => {
+  transferWindow(event)
+  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+  return previewAgentSwitch(tabId)
+})
+ipcMain.handle('desktop:cancel-agent-switch', (event, token: unknown) => {
+  transferWindow(event)
+  if (agentSwitchReview?.token === token) agentSwitchReview = undefined
+})
+ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unknown, title: unknown, transfer: unknown) => {
+  transferWindow(event)
+  const review = agentSwitchReview
+  if (!review || review.token !== token || review.retry) throw new Error(staleSwitch)
+  agentSwitchReview = undefined
+  const destination = SESSION_CLIS.find(candidate => candidate === cli)
+  if (!destination || !review.destinations.has(destination)) throw new Error('Choose a different available CLI.')
+  if (typeof title !== 'string' || !title || newSessionTitle(title) !== title || cleanTransferText(title) !== title
+    || /[\n\t]/.test(title)) throw new Error('Enter a single-line session name.')
+  const context = transfer === null ? null : validateTransfer(transfer)
+  // Join the cleanup queue *before* any await. Earlier removals finish before we validate the
+  // folder. A concurrent source close invalidates the review and its cleanup waits for rollback.
+  const launch = worktreeCleanupQueue.then(() => switchSessionAgent(event, review, destination, title, context))
+  worktreeCleanupQueue = launch.then(() => {}, () => {})
+  return launch
+})
+ipcMain.handle('desktop:retry-agent-switch-copy', (event, token: unknown, transfer: unknown) => {
+  transferWindow(event)
+  const review = agentSwitchReview
+  if (!review?.retry || review.token !== token) throw new Error(staleSwitch)
+  const prompt = transferPrompt(transfer)
+  if (transferDigest(prompt) !== review.retry.digest) throw new Error(staleSwitch)
+  agentSwitchReview = undefined
+  return copyAgentSwitch(event, review, review.retry, prompt)
+})
+
+const transferFilters = [{ name: 'Session transfer', extensions: ['json'] }]
+// Bound to the original process, never serialized with a tab. Only the main window
+// keeps the preview text. Other CLIs already have their own startup trust tracker.
+let transferGrants = new WeakMap<PtySession, {
+  digest: string
+  sessionId: string | null
+  trust: TrustScreenTracker | null
+}>()
+
+function resetSessionTransfers(): void {
+  transferGrants = new WeakMap()
+  agentSwitchReview = undefined
+  latestSwitchRequest++
+}
+
+function transferDigest(prompt: string): string {
+  return createHash('sha256').update(prompt).digest('hex')
+}
+
+ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknown, cli: unknown, value: unknown) => {
+  transferWindow(event)
+  const profile = desktopConfig.profiles.find(item => item.id === profileId)
+  if (!profile || !SESSION_CLIS.some(choice => choice === cli)) throw new Error('Choose a workspace and CLI for the transfer.')
+  const choices = newSessionOptions({ cli, worktree: false })
+  const digest = transferDigest(transferPrompt(value))
+  const grants = transferGrants
+  let createdId: string | undefined
+  await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, dialogChoices(choices),
+    null, null, (id, session) => {
+      createdId = id
+      grants.set(session, { digest, sessionId: session.lastSessionId, trust: choices.cli ? null : new TrustScreenTracker() })
+    })
+  transferWindow(event)
+  if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')
+  return createdId
+})
+ipcMain.handle('desktop:dismiss-session-transfer', (event, tabId: unknown) => {
+  transferWindow(event)
+  const session = typeof tabId === 'string' && managedTabs.get(tabId)?.session
+  if (session) transferGrants.delete(session)
+})
+ipcMain.handle('desktop:paste-session-transfer', (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
+  transferWindow(event)
+  if (typeof tabId !== 'string' || !ownsSessionTerminal(event, tabId) || activeWorkspaceRegularTabId() !== tabId || activeFocusedPeekTabId()) {
+    throw new Error('Return to the imported session in the main window to paste.')
+  }
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  const grant = session && transferGrants.get(session)
+  const prompt = transferPrompt(value)
+  if (!tab || !session || !grant || grant.digest !== transferDigest(prompt) || !sameSessionRecipient(tabId, session, grant.sessionId)) {
+    throw new Error('The session or its context changed. Check the destination before pasting manually.')
+  }
+  const other = tab.cli ? otherCliInput.get(tabId) : undefined
+  const draft = tab.cli ? other?.draft : promptDrafts.get(tabId)
+  // Other CLIs report busy and approval states on screen, outside Copilot's event log.
+  const screen = session.screenActivity
+  if (promptConfirmed !== true || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer
+    || tab.status !== 'running' || !session.acceptsInput || !session.bracketedPaste || session.activity === 'working'
+    || screen === 'working' || screen === 'approval-needed'
+    || inputTransitionPending(tabId) || heldInput.has(tabId) || !draft?.empty || draft.beforeFirstEnter
+    || (tab.cli ? other?.session !== session || other.trust.blocked() || draft.panelMayBeOpen
+      : sessionDialogMayBeOpen(tabId) || grant.trust?.blocked())) {
+    throw new Error('Wait for an empty CLI prompt and close any dialogs first. You can also copy the context and paste manually.')
+  }
+  // A validated transfer can exceed the usual task limit. Paste it intact, without Enter.
+  const paste = taskPasteSequence(prompt, prompt.length)
+  transferGrants.delete(session)
+  writePromptPaste(tabId, session, paste)
+})
+
+ipcMain.handle('desktop:preview-session-transfer', (event, rawId: unknown) => {
+  transferWindow(event)
+  const id = normalizeCatalogId(rawId)
+  if (!id) throw new Error('Invalid Desktop session request')
+  return previewSessionTransfer(id)
+})
+ipcMain.handle('desktop:save-session-transfer', async (event, value: unknown) => {
+  const owner = transferWindow(event)
+  const data = validateTransfer(value)
+  const result = await dialog.showSaveDialog(owner, {
+    title: 'Save session transfer as a new file', defaultPath: `session-${data.cli}-${Date.now()}.json`, filters: transferFilters,
+  })
+  if (result.canceled || !result.filePath) return false
+  transferWindow(event)
+  await writeTransfer(result.filePath, data)
+  return true
+})
+ipcMain.handle('desktop:import-session-transfer', async event => {
+  const result = await dialog.showOpenDialog(transferWindow(event), {
+    title: 'Import session transfer', filters: transferFilters, properties: ['openFile'],
+  })
+  if (result.canceled || !result.filePaths[0]) return null
+  transferWindow(event)
+  return importTransfer(result.filePaths[0])
+})
+ipcMain.handle('desktop:edit-session-collection', (event, action: CollectionAction) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents || shuttingDown()) throw new Error('Collections belong to the main window.')
+  return editSessionCollection(action)
+})
+ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown, collectionId?: unknown) => {
+  assertTrustedIpcSender(event)
+  const id = normalizeCatalogId(rawId)
+  if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+  if (collectionId != null) {
+    const collection = normalizeCatalogId(collectionId)
+    if (!collection) throw new Error('Invalid collection.')
+    requireCollectionMember(collection, id)
+  }
+  return openDesktopCatalogSession(id)
+})
+ipcMain.handle('desktop:save-session-summary', (event, rawId: unknown, summary: unknown) => {
+  assertTrustedIpcSender(event)
+  const id = normalizeCatalogId(rawId)
+  if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+  return saveDesktopSessionSummary(id, summary)
 })
 ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
   assertTrustedIpcSender(event)
@@ -9890,6 +13540,11 @@ ipcMain.handle('desktop:restart-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
   return restartSessionTab(tabId)
+})
+ipcMain.handle('desktop:choose-tab-folder', (event, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+  return chooseTabFolder(tabId, BrowserWindow.fromWebContents(event.sender))
 })
 ipcMain.handle('desktop:use-cli-settings', (event, tabId: unknown, keys: unknown) => {
   assertTrustedIpcSender(event)
@@ -9909,12 +13564,17 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
   if (!ownsSessionTerminal(event, tabId)) return { gitCursorContextAttached: false }
+  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, data)
   const held = heldInput.get(tabId)
   if (held) { held.push(data); return { gitCursorContextAttached: false } }
   const draft = promptDrafts.get(tabId)
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const idle = session?.activity === 'idle' || (session?.activity === null && session.recentOutputText.includes('open sidebar'))
+  if (session) {
+    transferGrants.get(session)?.trust?.noteInput(data)
+    quoteTrust.get(session)?.noteInput(data)
+  }
   if (data === '\r' && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
     && !inputTransitionPending(tabId) && draft?.canAttachContext && tab?.status === 'running' && !tab.remote && !tab.tempReviewer && !tab.reviewer && session?.bracketedPaste && idle) {
     // This Enter belongs to the person. Append one bracketed excerpt to their existing draft, then submit once it has
@@ -9936,18 +13596,251 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     return { gitCursorContextAttached: true }
   }
   promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
+  noteOtherCliInput(tabId, data)
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }
 })
-ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown): void => {
+
+/** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
+ * nothing there. */
+function noteOtherCliInput(tabId: string, data: string): void {
+  const input = otherCliInput.get(tabId)
+  if (!input || managedTabs.get(tabId)?.session !== input.session) return
+  input.draft.note(data, Date.now(), false)
+  input.trust.noteInput(data)
+}
+
+/**
+ * Put a bundled skill's invocation in one session's prompt box, never submitting it. Everything is checked again here, after
+ * the only asynchronous read, right before the bytes go to that session's own process.
+ */
+async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skill: PrWorkflowSkillName, options: SkillInsertOptions): Promise<SkillInsertDecision> {
+  const before = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const beforeSession = managedTabs.get(tabId)?.session
+  if (!before || !beforeSession) return { ok: false, reason: 'This session is not running. Start or resume it to insert a skill.' }
+  // Claude records the folders it trusts: a trusted one shows no trust screen, so the screen check is skipped. A folder not
+  // found there may still be trusted (a parent of it, say), so this never refuses by itself.
+  let claudeTrusted = false
+  if (before.cli === 'claude') {
+    const profilePath = desktopConfig.profiles.find(profile => profile.id === before.workspaceProfileId)?.path
+    claudeTrusted = await claudeProjectTrusted([before.sessionCwd, before.launchWorktreePath, profilePath]).catch(() => false)
+  }
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !session || session !== beforeSession || tab.lastSessionId !== before.lastSessionId || session.lastSessionId !== tab.lastSessionId) {
+    return { ok: false, reason: 'This session changed. Try again.' }
+  }
+  if (!ownsSessionTerminal(event, tabId)) return { ok: false, reason: 'This session’s terminal is not in this window.' }
+  const otherInput = tab.cli ? otherCliInput.get(tabId) : undefined
+  if (tab.cli && otherInput?.session !== session) return { ok: false, reason: 'This session is starting. Wait for its prompt.' }
+  const draft = tab.cli ? otherInput?.draft : promptDrafts.get(tabId)
+  const decision = skillInsertDecision({
+    cli: tab.cli,
+    remote: tab.remote,
+    sideChat: tab.sideChat === true,
+    reviewer: Boolean(tab.tempReviewer || tab.reviewer),
+    status: tab.status,
+    preset: tab.sessionPermissionPreset,
+    provisioningFailed: skillProvisioningFailed.has(tab.cli ?? 'copilot'),
+    transitionPending: inputTransitionPending(tabId),
+    typing: heldInput.has(tabId),
+    dialog: !tab.cli && sessionDialogMayBeOpen(tabId),
+    picker: !tab.cli && draft?.beforeFirstEnter === true,
+    trustScreen: Boolean(tab.cli && !claudeTrusted && otherInput?.trust.blocked()),
+    // Its prompt not confirmed by the person: it may still be loading, where the keys are dropped. Asked once per process.
+    startupUnconfirmed: Boolean(tab.cli && !otherInput?.trust.startupConfirmed),
+    // Another CLI's panels (`/skills`, `/codesearch x`) take typed keys; its screens are not read, so a command counts until Esc.
+    panel: Boolean(tab.cli && draft?.panelMayBeOpen),
+    // No record of the prompt box (it was never set up) is treated as possibly holding text.
+    draft: !draft || !draft.empty,
+  }, skill, options)
+  if (!decision.ok) return decision
+  // The person saw the prompt showing: the guesses that it might not be are dropped.
+  if (options.promptConfirmed && otherInput) {
+    otherInput.trust.promptConfirmed()
+    otherInput.draft.promptConfirmed()
+  }
+  const data = session.bracketedPaste ? taskPasteSequence(decision.text) : decision.text
+  draft?.note(data, Date.now(), false)
+  session.write(data)
+  return decision
+}
+
+ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown, promptConfirmed: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || !isPrWorkflowSkillName(skill) || (promptConfirmed !== undefined && typeof promptConfirmed !== 'boolean')) {
+    throw new Error('Invalid skill insert')
+  }
+  return insertBundledSkill(event, tabId, skill, { promptConfirmed: promptConfirmed === true })
+})
+const KEEP_GOING_TAB = /^[A-Za-z0-9_-]{1,128}$/
+ipcMain.handle('desktop:keep-going-set', (event, tabId: unknown, enabled: unknown, options: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || typeof enabled !== 'boolean') throw new Error('Invalid keep-going request')
+  if (enabled) {
+    const value = (options && typeof options === 'object' && !Array.isArray(options) ? options : {}) as Record<string, unknown>
+    if (value.message !== undefined && (typeof value.message !== 'string' || value.message.length > 2_000)) throw new Error('Invalid keep-going message')
+    enableKeepGoing(tabId, { delaySeconds: value.delaySeconds, budget: value.budget, message: value.message })
+  } else {
+    const loop = keepGoingLoops.get(tabId)
+    if (loop) stopKeepGoing(loop, 'off')
+  }
+  broadcastState()
+})
+ipcMain.handle('desktop:keep-going-action', (event, tabId: unknown, action: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || (action !== 'more' && action !== 'dismiss')) throw new Error('Invalid keep-going request')
+  const loop = keepGoingLoops.get(tabId)
+  if (!loop) return
+  if (action === 'more') {
+    const reason = keepGoingMoreRefusal(loop)
+    if (reason) throw new Error(reason)
+    loop.allowMore()
+    if (loop.active && managedTabs.get(tabId)?.session.activity === 'idle') loop.idle(Date.now())
+  } else if (!loop.active && loop.inFlight === null) {
+    finishKeepGoing(loop)
+    keepGoingLoops.delete(tabId)
+  }
+  broadcastState()
+})
+ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid schedule')
+  const value = input as Record<string, unknown>
+  const reason = scheduleSetupRefusal(tabId)
+  if (reason) throw new Error(reason)
+  const tab = tabsState.tabs.find(t => t.id === tabId)!, snapshot = desktopSendSnapshot(tabId)
+  if (!tab.lastSessionId || !snapshot) throw new Error('The session has not started a conversation yet.')
+  const store = workflowSchedules()
+  if (!store) {
+    if (scheduleError) broadcastState()
+    throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  }
+  try {
+    store.create({ sessionId: tab.lastSessionId, projectId: tab.workspaceProfileId, title: tab.title, snapshot,
+      text: typeof value.text === 'string' ? value.text.slice(0, 20_000) : '', kind: value.kind as 'once' | 'every', at: Number(value.at),
+      ...(value.everyMinutes !== undefined ? { everyMinutes: Number(value.everyMinutes) } : {}),
+      ...(value.end && typeof value.end === 'object' ? { end: value.end as import('./workflow-schedules.js').ScheduleEnd } : {}) })
+  } catch (error) {
+    if (error instanceof ScheduleRejected) throw new Error(error.message)
+    scheduleError = 'Scheduled prompts are unavailable: their history could not be saved.'
+    broadcastState()
+    throw new Error(scheduleError)
+  }
+  broadcastState()
+})
+ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid schedule')
+  const store = workflowSchedules()
+  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  const schedule = store.get(id)
+  if (!schedule) return
+  if (schedule.state === 'active') {
+    const pending = store.pending(id)
+    store.end(id, 'deleted')
+    if (pending) retireDesktopSendScope(scheduleScope(id, pending.id))
+  } else store.remove(id)
+  broadcastState()
+})
+/**
+ * For Send now on a prompt held because its session could not take it: the session as it is now, verified, and how it
+ * differs from the one the schedule was made for (null when it does not). One that cannot take it says why.
+ */
+function heldRecipientRefusal(sessionId: string, availability?: Record<string, DesktopSendAvailability>): { tab: DesktopSessionTab; reason: null } | { reason: string } {
+  const tabs = tabsState.tabs.filter(tab => tab.lastSessionId === sessionId)
+  if (tabs.length !== 1) return { reason: tabs.length ? 'Its conversation is open in more than one tab. Close the others first.' : 'Open its conversation first, then use Send now.' }
+  const tab = tabs[0]!
+  const reason = availability?.[tab.id] ? availability[tab.id]!.schedule : scheduleSetupRefusal(tab.id)
+  return reason ? { reason } : { tab, reason: null }
+}
+
+function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot: string; change: string | null } {
+  const schedule = store.get(scheduleId)
+  if (!schedule) throw new Error('This schedule no longer exists.')
+  const recipient = heldRecipientRefusal(schedule.sessionId)
+  if (recipient.reason !== null) throw new Error(recipient.reason)
+  const { tab } = recipient, tabId = tab.id
+  const snapshot = desktopSendSnapshot(tabId)
+  if (!snapshot) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
+  if (snapshot === schedule.snapshot) return { snapshot, change: null }
+  // `snapshot` is a digest of the conversation, folder, CLI version and permissions: the confirmation token.
+  const permissions = [tab.sessionPermissionPreset ?? 'default permissions', tab.sessionPermissionMode].filter(Boolean).join(', ')
+  return { snapshot, change: `Folder ${managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
+}
+/** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
+ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string } | null => {
+  assertTrustedIpcSender(event)
+  if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid scheduled prompt')
+  const store = workflowSchedules()
+  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  const occurrence = store.occurrence(id)
+  if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
+  if (occurrence.hold !== 'target') return null
+  const recipient = heldRecipient(store, occurrence.scheduleId)
+  return recipient.change === null ? null : { change: recipient.change, token: recipient.snapshot }
+})
+ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown, token: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (action === 'send-now-here' && (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token))) throw new Error('Invalid scheduled prompt action')
+  if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'send-now-here' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
+  const store = workflowSchedules()
+  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  const occurrence = store.occurrence(id)
+  if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
+  if (action === 'send-now' || action === 'send-now-here') {
+    if (occurrence.hold === 'target') {
+      const recipient = heldRecipient(store, occurrence.scheduleId)
+      if (recipient.change !== null && action !== 'send-now-here') throw new Error('The session changed since this prompt was scheduled. Confirm the change to send it.')
+      // Only the recipient the person saw and confirmed, even if the session has since returned to the scheduled one:
+      // a confirmation of anything else needs a fresh one.
+      if (action === 'send-now-here' && recipient.snapshot !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
+      if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
+    } else if (action === 'send-now-here') throw new Error('This scheduled prompt is not waiting for a changed session. Use Send now.')
+    if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
+  } else {
+    const scope = scheduleScope(occurrence.scheduleId, id)
+    store.settle(id, 'discarded')
+    deliveryJournal?.cancelScope(scope)
+    retireDesktopSendScope(scope)
+  }
+  broadcastState()
+  desktopSendTick()
+})
+ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unknown): Promise<void> => {
   assertTrustedIpcSender(event)
   if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'retry' && action !== 'discard')) throw new Error('Invalid handoff action')
   if (!deliveryJournal || deliveryError) throw new Error('Handoff history is unavailable')
   const target = deliveryJournal.get(id)
+  const desktopSend = target !== null && (target.scope.startsWith('keep-going:') || parseScheduleScope(target.scope) !== null)
+  if (action === 'retry' && desktopSend) throw new Error('A keep-going or scheduled prompt is never sent again by itself. Discard it, then use Send now on the schedule or turn keep going on again.')
+  if (action === 'discard' && desktopSend && target) {
+    const ref = parseScheduleScope(target.scope)
+    // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
+    const log = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : { recorded: false, done: false }
+    const journal = deliveryJournal
+    if (!journal || deliveryError) throw new Error('Handoff history is unavailable')
+    // It may have moved on while the log was read: only a handoff still waiting for a decision is discarded.
+    const live = journal.get(id)?.state
+    if (live !== 'queued' && live !== 'uncertain') throw new Error('This handoff is not waiting for a decision.')
+    // The occurrence's outcome and count are saved first, in one write: if it fails, or Desktop exits before the journal
+    // write below, the handoff stays to be discarded again and the count is not lost. A settled occurrence ignores a repeat.
+    if (ref) {
+      const store = workflowSchedules()
+      if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable. Restart Desktop, then discard it.')
+      // An answer the session gave, done marker included, still ends the schedule the way it asked.
+      try { store.settle(ref.occurrenceId, 'discarded', log.done, log.recorded) }
+      catch { throw new Error('The scheduled prompt could not be updated. Try again in a moment.') }
+    }
+    journal.discard(id)
+    retireDesktopSendScope(target.scope)
+    broadcastState()
+    return
+  }
+  const ref = target ? meetingDeliverySource(target) : null
+  const tabId = ref && target ? tabOfSession(target.sessionId) : null
   if (action === 'retry') {
     deliveryJournal.retry(id)
-    const ref = target ? meetingDeliverySource(target) : null
-    const tabId = ref && target ? tabOfSession(target.sessionId) : null
     if (ref && tabId && !meetingOutbox.hasDelivery(tabId, ref.deliveryId)) {
       const outstanding = meetingHub.outstandingDelivery(tabId, ref.meetingId, ref.deliveryId)
       if (outstanding) {
@@ -9957,6 +13850,7 @@ ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown):
     }
   } else {
     deliveryJournal.discard(id)
+    if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
   }
   scheduleMeetingPump(0)
   broadcastState()
@@ -9970,7 +13864,7 @@ ipcMain.handle('desktop:task-create', (event,tabId:unknown,title:unknown,replace
   const recipient=managedTabs.get(tabId)?.session
   const verifiedIdle=recipient?.sessionBindingReady&&recipient.bindingDiagnostic.kind==='bound'&&recipient.bindingDiagnostic.sessionId===tab.lastSessionId&&recipient.lastSessionId===tab.lastSessionId&&recipient.activity==='idle'
   // Adoption is bookkeeping. Replacement additionally requires proof that no old worker/input is in flight.
-  if(replace&&(!verifiedIdle||meetingHub.meetingOf(tabId)||automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||(meetingOutbox.inTurn(tabId)||meetingOutbox.next(tabId))||workflowDestinationBlocked(tab.lastSessionId)
+  if(replace&&(!verifiedIdle||meetingHub.meetingOf(tabId)||automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)||(meetingOutbox.inTurn(tabId)||meetingOutbox.next(tabId))||workflowDestinationBlocked(tab.lastSessionId)
     ||sessionTaskAvailability(tabId,false).result!=='sent'||managedTabs.get(tabId)?.session.sessionBindingPending))throw new Error('Finish the meeting, wait for a verified idle, empty prompt and reconcile handoffs before starting another task')
   const previous=store.active(tab.lastSessionId)
   if(Boolean(previous)!==replace)throw new Error('Task state changed; refresh the task list')
@@ -10022,7 +13916,10 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
   assertTrustedIpcSender(event)
   if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
   const meetingGroup = meetingReviewers.group(groupId)
-  if (meetingGroup) return meetingReviewerAction(meetingGroup, action, payload)
+  if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
+    throw new Error('Chat controls belong to the host session window.')
+  }
+  if (meetingGroup) return meetingReviewerAction(meetingGroup, action, payload, meetingGroup.chat ? sessionWindowId(event.sender) : undefined)
   const group = tempReviewers.group(groupId)
   if (!group) throw new Error('This temporary review group is no longer listed')
   if (action === 'dismiss-ended') {
@@ -10049,6 +13946,10 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     const previous = group.requiredSeats.get(payload)
     const retryRound = group.round
     if (!previous) throw new Error('That reviewer seat is not in this group')
+    if (group.stage === 'ended') {
+      broadcastState()
+      return snapshot()
+    }
     // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
     // start a reviewer on a revision nobody has confirmed yet.
     if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
@@ -10056,33 +13957,49 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     if (!profile) throw new Error('Workspace profile is no longer available')
     // The slot limit is shared with meetings: a seat that still has its tab keeps that slot through the retry, and one
     // without a tab needs a free one, or it would take the slot another run has already been admitted for.
-    if (previous.tabId === null && previous.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+    if (previous.lifecycle === 'starting') {
+      throw new Error('That reviewer seat is already starting.')
+    }
+    if (previous.tabId === null && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
       throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
     }
+    // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
+    previous.lifecycle = 'starting'
+    previous.needsAttention = false
+    previous.error = null
     // In the seat's queue, like a round's handover: an earlier launch is cancelled and settled, and a refresh in
     // progress finishes, before the area goes and the generation moves on.
     // A round that began while this Retry waited owns the seat now: it relaunches it at its own revision.
-    const overtaken = (): boolean => group.stage === 'ended' || group.stage === 'starting' || !group.consentGranted || group.round !== retryRound
-    if (overtaken()) {
-      broadcastState()
-      return snapshot()
+    const overtaken = (): boolean => group.stage === 'ended' || group.stage === 'starting' || !group.consentGranted || group.round !== retryRound || group.requiredSeats.get(payload) !== previous
+    let reset: TempReviewerSeat | null
+    try {
+      if (overtaken()) {
+        broadcastState()
+        return snapshot()
+      }
+      const pendingLaunch = cancelTempSeatLaunch(previous)
+      await stopAndCloseTempReviewerTabOnly(previous)
+      if (pendingLaunch) await pendingLaunch
+      if (overtaken()) {
+        broadcastState()
+        return snapshot()
+      }
+      await stopAndCloseTempReviewerTabOnly(previous)
+      reset = await withTempSeatArea(previous, async () => {
+        if (overtaken()) return null
+        await settleTempSeatLaunch(previous)
+        if (overtaken()) return null
+        await cleanupTempReviewerAreaOnly(previous)
+        if (overtaken()) return null
+        return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })
+      })
+    } catch (error) {
+      if (!overtaken() && group.requiredSeats.get(payload) === previous) {
+        tempReviewers.revokeSeat(previous, 'failed', error instanceof Error ? error.message : 'Retry failed during cleanup')
+        broadcastState()
+      }
+      throw error
     }
-    const pendingLaunch = cancelTempSeatLaunch(previous)
-    await stopAndCloseTempReviewerTabOnly(previous)
-    if (pendingLaunch) await pendingLaunch
-    if (overtaken()) {
-      broadcastState()
-      return snapshot()
-    }
-    await stopAndCloseTempReviewerTabOnly(previous)
-    const reset = await withTempSeatArea(previous, async () => {
-      if (overtaken()) return null
-      await settleTempSeatLaunch(previous)
-      if (overtaken()) return null
-      await cleanupTempReviewerAreaOnly(previous)
-      if (overtaken()) return null
-      return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })
-    })
     if (!reset) {
       broadcastState()
       return snapshot()
@@ -10105,10 +14022,67 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
   }
   throw new Error('Invalid temporary reviewer action')
 })
-ipcMain.handle('desktop:pr-review-start',async(event,url:unknown,consent:unknown):Promise<void>=>{
+ipcMain.handle('desktop:pr-review-start',async(event,url:unknown,consent:unknown,profileId?:unknown,expectedTier?:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
-  if(typeof url!=='string'||url.length>300||consent!==true)throw new Error('Confirm that the review session may run this PR\'s code in its sandbox')
-  await startPrReview(url)
+  if (typeof url !== 'string' || url.length > 300 || consent !== true) throw new Error('Confirm the review before starting')
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
+  if (profileId !== undefined && !profile) throw new Error('Choose an open repository workspace')
+  const settings = profile?.tieredReview ?? desktopConfig.tieredReview
+  if ((expectedTier ?? 'existing') !== settings.tier) throw new Error('The review settings changed. Check the displayed tier and confirm again.')
+  if (settings.tier !== 'existing') {
+    if (!profile) throw new Error('Choose a workspace for the tiered review')
+    await startTieredPrReview(url, profile, settings)
+    return
+  }
+  if (profile) {
+    const runner = await meetingGitRunner()
+    if (!runner) throw new Error('Git is unavailable')
+    await projectOrigin(runner, profile.path, parseGithubPullUrl(url).repository)
+  }
+  await startPrReview(url, profile?.id)
+})
+ipcMain.handle('desktop:tiered-review-cancel', (event, id: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof id !== 'string' || id.length !== 36) throw new Error('Invalid review')
+  tieredReviews.cancel(id)
+})
+ipcMain.handle('desktop-settings:save-tiered-review', async (event, profileId: unknown, value: unknown): Promise<DesktopSettingsSnapshot> => {
+  assertTrustedSettingsSender(event)
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
+  if (profileId !== null && !profile) throw new Error('Choose an open repository workspace')
+  const settings = value === null && profile ? undefined : validateTieredReview(value)
+  if (settings && settings.tier !== 'existing') {
+    const plan = tieredReviewPlan(settings)
+    const seats = [...plan.reviewers, ...(plan.checker ? [plan.checker] : [])]
+    await Promise.all(seats.map(async (entry, index) => {
+      const label = index === plan.reviewers.length ? 'Checker' : `Reviewer ${index + 1}`
+      const cli = TIERED_REVIEW_CLIS.find(cli => cli === entry.cli)
+      if (!cli) throw new Error(`${label} needs a supported CLI for tiered review`)
+      const problem = invalidTieredModel(entry, await getModelCatalog(cli))
+      if (problem) throw new Error(`${label}. ${problem}`)
+    }))
+  }
+  let previous: TieredReviewSettings | undefined
+  await persistReviewerSettings(null, () => {
+    if (profile) {
+      assertWorkspaceListed(profile)
+      previous = profile.tieredReview
+      if (settings) profile.tieredReview = settings
+      else delete profile.tieredReview
+      syncWorkspaceState()
+    } else {
+      previous = desktopConfig.tieredReview
+      desktopConfig.tieredReview = settings!
+    }
+  }, () => {
+    if (profile) {
+      if (previous) profile.tieredReview = previous
+      else delete profile.tieredReview
+      syncWorkspaceState()
+    } else if (previous) desktopConfig.tieredReview = previous
+  })
+  broadcastState()
+  return settingsSnapshot()
 })
 ipcMain.handle('desktop:followup-confirm-approval',async(event,id:unknown,shown:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
@@ -10155,10 +14129,76 @@ ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:u
   if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')
   await controller.setPaused(paused,project);broadcastState()
 })
+function canControlSessionChat(event: IpcMainInvokeEvent, tabId: string): boolean {
+  return ownsSessionTerminal(event, tabId) && (event.sender !== mainWindow?.webContents || mainChatOwnerTabId() === tabId)
+}
+
+ipcMain.handle('desktop:session-chat-action', async (event, tabId: unknown, request: unknown): Promise<void> => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(tabId) || !canControlSessionChat(event, tabId)) {
+    throw new Error('Select the host session to control this chat.')
+  }
+  if (!request || typeof request !== 'object') throw new Error('Invalid chat action.')
+  const action = request as Record<string, unknown>
+  if (action.type === 'start' || action.type === 'send') {
+    if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
+    if (action.type === 'start') {
+      const host = resolveMeetingHostTab(tabId)
+      if (shuttingDown() || !host.ok || !host.hostTab || !managedTabs.has(tabId) ||
+        (host.hostTab.status !== 'running' && host.hostTab.status !== 'approval-needed')) {
+        throw new Error('Start a local project session before opening a chat.')
+      }
+      const id = meetingHub.startChat(meetingParty(tabId), action.text)
+      void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hasChanges: false, hostTabId: tabId })
+        .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
+      return
+    }
+  }
+  const { chatId } = action
+  if (typeof chatId !== 'string' || !MEETING_ID_PATTERN.test(chatId)) throw new Error('Invalid chat.')
+  if (action.type === 'send' && typeof action.text === 'string' && typeof action.round === 'number' && Number.isSafeInteger(action.round)) {
+    meetingHub.sendChat(tabId, chatId, action.round, action.text)
+  } else if (action.type === 'stop') {
+    meetingHub.stopChat(tabId, chatId)
+  } else if (action.type === 'transcript' && meetingHub.chatViews(tabId).some(chat => chat.id === chatId)) {
+    const folder = meetingHub.folderOf(chatId)
+    if (!folder) throw new Error('The chat transcript is unavailable.')
+    await meetingWrites.get(chatId)
+    const error = await shell.openPath(join(folder, 'transcript.md'))
+    if (error) throw new Error(error)
+  } else {
+    throw new Error('Invalid chat action.')
+  }
+})
+
 /** The person's controls for a meeting: stop it, let a paused one go on, add a session, open its transcript. */
+// The meeting strip's × and Clear all: every member of a history entry at once (a closed meeting and all its runs), so
+// no half of it comes back on its own. Display only: the hub and the registries keep their records and final results.
+ipcMain.handle('desktop:hide-strip-items', async (event, request: unknown): Promise<void> => {
+  assertTrustedIpcSender(event)
+  const { meetings, groups } = parseStripHideRequest(request)
+  for (const meetingId of meetings) {
+    if (!MEETING_ID_PATTERN.test(meetingId) || !meetingHub.has(meetingId) || meetingHub.isChat(meetingId)) throw new Error('That meeting is no longer listed.')
+    if (meetingHub.isOpen(meetingId)) throw new Error('Only a closed meeting can be removed from the strip.')
+  }
+  for (const groupId of groups) {
+    if (!isValidSessionId(groupId)) throw new Error('Unknown reviewer run.')
+    const meetingGroup = meetingReviewers.group(groupId)
+    const group = meetingGroup ?? tempReviewers.group(groupId)
+    if (!group) throw new Error('That reviewer run is no longer listed.')
+    if (group.stage !== 'ended') throw new Error('Only a finished reviewer run can be removed from the strip.')
+    if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
+      throw new Error('Chat controls belong to the host session window.')
+    }
+  }
+  stripRetention.hide({ meetings, groups })
+  broadcastState()
+})
+
 ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, action: unknown, tabId: unknown, role: unknown): Promise<void> => {
   assertTrustedIpcSender(event)
   if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
+  if (meetingHub.isChat(meetingId)) throw new Error('Use the Chat dialog to control this session chat.')
   if (action === 'stop') meetingHub.stop(meetingId)
   else if (action === 'resume') meetingHub.resume(meetingId)
   else if (action === 'remove') {
@@ -10182,7 +14222,8 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
     if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS && !meeting?.participants.some((participant) => participant.tabId === tabId)) {
       throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
     }
-    try { meetingHub.join(meetingParty(tabId), meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
+    const party = meetingHub.isCoWork(meetingId) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
+    try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
     catch (error) { throw error instanceof MeetingError ? new Error(error.message) : error }
   } else if (action === 'use-answer') {
     if (!isSessionTabId(tabId)) throw new Error('Invalid session')
@@ -10209,6 +14250,7 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
 ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name: unknown, role: unknown, short: unknown): Promise<string> => {
   assertTrustedIpcSender(event)
   if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
+  if (meetingHub.isChat(meetingId)) throw new Error('Session chats are open to their Desktop participants only.')
   if (typeof name !== 'string' || name.length > 200) throw new Error('Invalid name')
   if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
   if (short !== undefined && typeof short !== 'boolean') throw new Error('Invalid invitation kind')
@@ -10223,7 +14265,9 @@ ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name:
   const { seat, token } = guestMailbox.invite(meetingId, name, typeof role === 'string' ? role : null)
   await mkdir(guestSeatFolder(guestRoot(), seat.id), { recursive: true })
   const helper = join(guestRoot(), process.platform === 'win32' ? 'meeting-guest.ps1' : 'meeting-guest.sh')
-  const invitation = guestInvitation({ meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true })
+  const invitation = guestInvitation({
+    meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true, coWork: meetingHub.isCoWork(meetingId),
+  })
   clipboard.writeText(invitation)
   return invitation
 })
@@ -10263,7 +14307,7 @@ async function inviteHostFromMenu(): Promise<void> {
     type: 'question' as const,
     title: 'Host a meeting from an outside agent',
     message: 'Let an outside agent, such as Claude Code, host a review meeting?',
-    // With no meeting open there is no meeting bar to show the address, and a short invitation needs the agent to reach it.
+    // With no meeting open there is no meeting strip to show the address, and a short invitation needs the agent to reach it.
     detail: 'You get an invitation to paste into the agent. It starts the meeting and answers the reviewers you add. To let it attach its uncommitted changes, pick its project folder.'
       + (guestMcp.usesFallbackPort() ? `\n\nThe usual port for the meeting tools was taken, so this run serves them at ${guestMcp.url()}. An agent set up with another address needs this one, and it can change when the desktop restarts.` : ''),
     buttons: ['Pick a Project Folder…', 'No Changes', 'Cancel'],
@@ -10503,8 +14547,10 @@ async function revalidateFileTabs(): Promise<void> {
     const { trusted } = await trustedFile(tab.profileId, tab.id).catch(() => ({ trusted: false }))
     if (!trusted) tools.watchFile(tab.profileId, tab.id, null)
   }
-  if (!mainWindow || mainWindow.isDestroyed()) return
-  for (const tab of tabs) mainWindow.webContents.send('desktop:file-changed', tab.id)
+  for (const tab of tabs) {
+    const window = tools.renderWindow(tab.profileId, tab.id)
+    if (window && !window.isDestroyed()) window.webContents.send('desktop:file-changed', tab.id)
+  }
 }
 /**
  * Which workspace root holds a real (link-resolved) path. A root can be known by a path that is not its real one (a
@@ -10526,6 +14572,86 @@ function assertMainWindowSender(event: IpcMainInvokeEvent): void {
   assertTrustedIpcSender(event)
   if (event.sender !== mainWindow?.webContents) throw new Error('File tabs belong to the main window')
 }
+/** A File tab's request comes from the window that shows it: the main window while docked, its own window once detached. */
+function assertFileTabSender(event: IpcMainInvokeEvent, profileId: unknown, toolTabId: unknown): void {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
+  if (!projectTools().rendersTab(profileId, toolTabId, event.sender.id)) throw new Error('This file tab is shown in another window')
+}
+function showFileInPanel(profileId: string, file: ToolFile, options?: Parameters<ProjectToolService['openFile']>[2]): OpenFileResult & { windowed?: boolean } {
+  try {
+    const { windowed } = projectTools().openFile(profileId, file, options)
+    return windowed ? { ok: true, windowed } : { ok: true }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
+    throw error
+  }
+}
+
+function workspaceFolderContext(event: IpcMainInvokeEvent, profileId: unknown, tabId: unknown) {
+  assertMainWindowSender(event)
+  if (typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof tabId !== 'string') {
+    throw new Error('This workspace folder tab is no longer selected.')
+  }
+  const root = desktopConfig.profiles.find(profile => profile.id === profileId)?.path
+  if (!isWorkspaceFolderRoot(root)) throw new Error('The workspace folder is unavailable.')
+  return { profileId, tabId, root, ...projectTools().workspaceFolderSelection(profileId, tabId) }
+}
+
+function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>, checkSelection = false): boolean {
+  try {
+    const current = workspaceFolderContext(event, context.profileId, context.tabId)
+    return current.root === context.root && current.owner === context.owner
+      && (!checkSelection || (current.selectionRevision === context.selectionRevision && current.openRevision === context.openRevision))
+  } catch { return false }
+}
+
+ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown) => {
+  const context = workspaceFolderContext(event, profileId, tabId)
+  try {
+    const listing = await listWorkspaceFolder(context.root, relative)
+    return workspaceFolderContextCurrent(event, context) ? listing : null
+  } catch (error) {
+    if (workspaceFolderContextCurrent(event, context)) throw error
+    return null
+  }
+})
+
+/** A workspace and its containing linked worktrees can all provide a valid root for one file. */
+async function equivalentFileLocations(root: string, file: ToolFile, realWorkspace?: string): Promise<ToolFile[]> {
+  if (!isWorkspaceFolderRoot(root)) return []
+  const realRoot = realWorkspace ?? await realpath(root).catch(() => null)
+  if (!isWorkspaceFolderRoot(realRoot)) return []
+  const realFileRoot = hostPath.resolve(root) === file.root ? realRoot : await realpath(file.root).catch(() => null)
+  if (!realFileRoot) return []
+  const absolute = hostPath.join(realFileRoot, file.path)
+  const outer = locateInRoots([realRoot], absolute)
+  if (!outer?.path || (realFileRoot !== realRoot && !await isInsideFolder(absolute, realRoot))) return []
+  const equivalent: ToolFile[] = []
+  for (let folder = hostPath.dirname(absolute); folder !== realRoot && isPathWithinRoot(realRoot, folder); folder = hostPath.dirname(folder)) {
+    const marker = await lstat(hostPath.join(folder, '.git')).catch(() => null)
+    if (!marker?.isFile()) continue
+    const worktree = await resolveProjectWorktree(root, folder).catch(() => null)
+    if (!worktree) continue
+    const located = locateInRoots([worktree.root], absolute)
+    if (located?.path) equivalent.push(located)
+  }
+  if (equivalent.length) equivalent.push({ root: hostPath.resolve(root), path: outer.path })
+  return equivalent
+}
+
+ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown): Promise<WorkspaceFolderOpenResult> => {
+  const context = workspaceFolderContext(event, profileId, tabId)
+  const file = await workspaceFolderEntry(context.root, relative, 'file')
+  if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
+  if (!file.ok) return file
+  const location = { root: hostPath.resolve(context.root), path: file.canonical }
+  const equivalent = await equivalentFileLocations(context.root, location, file.realRoot)
+  if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
+  const opened = showFileInPanel(context.profileId, location, { dock: true, equivalent, originFolderId: context.tabId })
+  return opened.ok ? { ok: true } : opened
+})
+
 /**
  * Open a clicked path in a File tab. `source` says where the click was: a session terminal (relative paths start at the
  * session's folder), a File tab (a link in a Markdown file, relative to that file) or a Git panel repository folder.
@@ -10549,7 +14675,10 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     const cwd = tab.remote ? null : tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath
     base = cwd && hostPath.isAbsolute(cwd) && roots.some(root => isSameOrInside(cwd, root)) ? cwd : roots[0]!
   } else {
-    if (event.sender !== mainWindow?.webContents || typeof from.profileId !== 'string') throw new Error('Invalid file request')
+    // A link in a File tab's or Git tab's own window opens in its workspace's panel, as from the main window.
+    const windowed = toolWindows.forSender(event.sender)
+    if ((event.sender !== mainWindow?.webContents && !(windowed && windowed.profileId === from.profileId && (typeof from.fileTabId !== 'string' || from.fileTabId === windowed.tabId)))
+      || typeof from.profileId !== 'string') throw new Error('Invalid file request')
     profile = desktopConfig.profiles.find(item => item.id === from.profileId)
     if (!profile) throw new Error('The workspace is unavailable')
     if (typeof from.fileTabId === 'string') {
@@ -10581,30 +14710,102 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   const info = await Promise.race([stat(resolved.absolute).catch(() => null), new Promise<null>(done => { setTimeout(() => done(null), 3_000).unref() })])
   if (!info) return { ok: false, reason: 'missing' }
   const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null | undefined
-  if (!info.isFile() || where?.reveal === true || event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId) {
+  const file = { root: located.root, path: resolved.canonical }
+  const equivalent = info.isFile() && where?.reveal !== true ? await equivalentFileLocations(profile.path, file) : []
+  const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
+  if (!info.isFile() || where?.reveal === true || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
     shell.showItemInFolder(resolved.absolute)
     return { ok: true, revealed: true }
   }
   const position = (value: unknown): number | undefined => typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 10_000_000 ? value : undefined
   const line = position(where?.line), column = position(where?.column)
-  try {
-    // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-    projectTools().openFile(profile.id, { root: located.root, path: resolved.canonical, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) })
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
-    throw error
+  if (fromToolWindow) {
+    // Opened in the workspace's panel: its workspace, and the session owning the tab the link was in, come forward first.
+    await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
+  }
+  // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
+  const opened = showFileInPanel(profile.id, { ...file, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) }, { equivalent })
+  if (!opened.ok) return opened
+  if (fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show(); mainWindow.focus()
   }
   return { ok: true }
 })
-ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown): Promise<FileViewResult> => {
+// Local Copilot can replay historical idle activity while startup is still asking about folder trust.
+const quoteTrust = new WeakMap<PtySession, TrustScreenTracker>()
+
+function quoteDestination(event: IpcMainInvokeEvent, profileId: string, fileId: string, quote: FileQuote) {
   assertMainWindowSender(event)
+  const id = activeWorkspaceRegularTabId()
+  const tab = tabsState.tabs.find(item => item.id === id)
+  const profile = desktopConfig.profiles.find(item => item.id === profileId)
+  const session = id && managedTabs.get(id)?.session
+  if (!id || !profile || !tab || !session || tab.workspaceProfileId !== profileId || id !== quote.target.id
+    || activeFocusedPeekTabId() || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer
+    || sessionWindows.has(id) || !ownsSessionTerminal(event, id) || session.processId === null
+    || quote.target.processId !== session.processId || !sameSessionRecipient(id, session, quote.target.lastSessionId)) {
+    throw new Error('Select the text again with the intended local session open in this window.')
+  }
+  const selection = projectTools().workspaceFolderSelection(profileId, fileId, 'file')
+  const file = projectTools().fileTab(profileId, fileId)
+  if (file.root !== quote.root || file.path !== quote.path) throw new Error('The file changed. Select the text again.')
+  const other = tab.cli ? otherCliInput.get(id) : undefined
+  const draft = tab.cli ? other?.draft : promptDrafts.get(id)
+  // The screen is only a veto. The person must also confirm the visible prompt below.
+  const ready = tab.cli ? other?.session === session && !other.trust.blocked() && session.screenActivity === 'idle'
+    : session.activity === 'idle' && session.sessionBindingReady && quoteTrust.get(session)?.blocked() === false
+      && !dialogOnScreen(session.recentOutputText) && meetingPromptSettled(id)
+  if (!ready || tab.status !== 'running' || session.status !== 'running' || !session.acceptsInput || !session.bracketedPaste
+    || inputTransitionPending(id) || heldInput.has(id) || automaticTurns.has(id) || meetingJournalTurns.has(id)
+    || desktopSendTurns.has(id) || desktopSendsStarting.has(id) || shuttingDown()
+    || Date.now() - (sessionLastOutputAt.get(id) ?? 0) < 300) {
+    throw new Error('Wait for an idle CLI prompt with bracketed paste enabled, then try again.')
+  }
+  if (!draft?.canQuote) throw new Error('Close menus and use an ordinary prompt with the cursor at the end. Try again after the session settles.')
+  const cwd = session.sessionCwd ?? tab.sessionCwd ?? tab.launchWorktreePath ?? (tab.launchWorktree ? null : session.closeSummaryLaunch?.cwd)
+  if (!cwd) throw new Error('Wait for the session’s working folder to be known.')
+  return { session, draft, id, title: tab.title, cwd, project: profile.path, output: sessionOutputSequences.get(id), revision: draft.revision, ...selection }
+}
+
+ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: string, quote: FileQuote): Promise<string> => {
+  assertMainWindowSender(event)
+  if (!mainWindow || typeof profileId !== 'string' || typeof fileId !== 'string' || typeof quote?.target?.id !== 'string'
+    || typeof quote.root !== 'string' || typeof quote.path !== 'string' || !quote.selection) throw new Error('Invalid file selection.')
+  const window = mainWindow
+  if (requestingToolPrompts.has(window.id)) return 'A prompt confirmation is already open.'
+  const key = window.id
+  requestingToolPrompts.add(key)
+  try {
+    const before = quoteDestination(event, profileId, fileId, quote)
+    const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Quote in prompt',
+      message: 'Is the idle CLI prompt visible in “' + before.title + '”?',
+      detail: 'Check that no menu or approval is open. The selection will be added to the draft without sending it.',
+      buttons: ['Cancel', 'Quote in prompt'], defaultId: 0, cancelId: 0, noLink: true })
+    if (response !== 1) return ''
+    const text = await readFileQuote(before.project, before.cwd, quote)
+    const now = quoteDestination(event, profileId, fileId, quote)
+    if (now.session !== before.session || now.draft !== before.draft || now.revision !== before.revision || now.output !== before.output
+      || now.cwd !== before.cwd || now.project !== before.project || now.owner !== before.owner
+      || now.selectionRevision !== before.selectionRevision || now.openRevision !== before.openRevision) {
+      return 'The session or selection changed. Select the text again.'
+    }
+    writePromptPaste(now.id, now.session, taskPasteSequence((now.draft.empty ? '' : '\n\n') + text))
+    return 'Quote added. Review the draft before sending.'
+  } catch (error) {
+    return error instanceof Error && !('code' in error) ? error.message : 'Could not read the file. Select the text again.'
+  } finally { requestingToolPrompts.delete(key) }
+})
+
+ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown): Promise<FileViewResult> => {
+  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   if (!trusted) return { status: 'root-missing' }
   return readFileView(file.root, file.path, typeof known === 'string' && known.length <= 64 ? known : null)
 })
 let openingEmailAttachment = false
 ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: unknown, toolTabId: unknown, digest: unknown, index: unknown): Promise<void> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof digest !== 'string' || typeof index !== 'number') throw new Error('Invalid attachment request')
   if (openingEmailAttachment) throw new Error('An email attachment is already opening')
   openingEmailAttachment = true
@@ -10622,24 +14823,28 @@ ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: un
   } finally { openingEmailAttachment = false }
 })
 ipcMain.handle('desktop:file-asset', async (event, profileId: unknown, toolTabId: unknown, href: unknown): Promise<string | null> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   return trusted && typeof href === 'string' ? readFileAsset(file.root, file.path, href) : null
 })
 ipcMain.handle('desktop:viewer-asset', async (event, kind: unknown, filename: unknown): Promise<Uint8Array> => {
-  assertMainWindowSender(event)
+  // PDF resources, for a File tab in the main window or in its own window.
+  if (toolWindows.forSender(event.sender)?.kind === 'file') assertTrustedIpcSender(event)
+  else assertMainWindowSender(event)
   return readViewerAsset(rendererPath('pdf'), kind, filename)
 })
 ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId: unknown, on: unknown): Promise<void> => {
-  assertMainWindowSender(event)
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents && !toolWindows.forSender(event.sender)) throw new Error('File tabs belong to the window that shows them')
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
-  // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed.
-  if (on !== true) { projectTools().watchFile(profileId, toolTabId, null); return }
+  // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed. Main ignores a
+  // start or stop from a window that no longer shows the tab, and checks again once the file is resolved.
+  if (on !== true) { projectTools().watchFile(profileId, toolTabId, null, event.sender.id); return }
   const { file, trusted } = await trustedFile(profileId, toolTabId)
-  projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null)
+  projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null, event.sender.id)
 })
 ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown): Promise<void> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   const resolved = trusted ? await resolveInRoot(file.root, file.path) : null
   if (!resolved?.ok) throw new Error('The file is no longer available')
@@ -10655,6 +14860,20 @@ ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTab
 })
 
 // --- IPC: settings window ----------------------------------------------
+const measureLocalStorage = createLocalStorageMeasure(() => app.getPath('userData'))
+let checkpointSettingsWrites = 0
+let localStorageRevision = 0
+ipcMain.handle('desktop-settings:measure-local-storage', async (event): Promise<LocalStorageResult> => {
+  assertTrustedSettingsSender(event)
+  if (!settingsWindow || settingsWindow.isDestroyed() || event.sender !== settingsWindow.webContents
+    || event.senderFrame !== settingsWindow.webContents.mainFrame) {
+    throw new Error('Local storage measurement requires the Settings window.')
+  }
+  if (checkpointSettingsWrites) return { status: 'checkpoint-update' }
+  const revision = localStorageRevision
+  const result = await measureLocalStorage(revision)
+  return revision === localStorageRevision ? result : { status: 'checkpoint-update' }
+})
 ipcMain.handle('desktop-settings:get', (event) => {
   assertTrustedSettingsSender(event, true)
   return settingsSnapshot()
@@ -10670,6 +14889,18 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     throw new Error('Invalid desktop preferences')
   }
   const values = preferences as Record<string, unknown>
+  if (typeof values.turnCheckpoints !== 'boolean') return updateDesktopPreferences(values)
+  // This spans the preference write and checkpoint deletion, even if Settings is reopened.
+  localStorageRevision++
+  checkpointSettingsWrites++
+  try {
+    return await updateDesktopPreferences(values)
+  } finally {
+    checkpointSettingsWrites--
+  }
+})
+
+async function updateDesktopPreferences(values: Record<string, unknown>): Promise<DesktopSettingsSnapshot> {
   const allowedKeys = new Set<keyof DesktopPreferences>([
     'closeBehavior',
     'trayEnabled',
@@ -10693,6 +14924,10 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     'reviewerEntries',
     'reviewerAllowAll',
     'reviewerStartPrompt',
+    'prReviewRoundLimit',
+    'prReviewMaxRounds',
+    'minorFindingDeferral',
+    'minorFindingDeferralRounds',
     'showCliUsage',
   ])
   const keys = Object.keys(values)
@@ -10722,6 +14957,10 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
     || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
+    || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
+    || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
+    || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
+    || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
     || ('showCliUsage' in values && typeof values.showCliUsage !== 'boolean')
   ) {
     throw new Error('Invalid desktop preferences')
@@ -10742,12 +14981,15 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
   const requiredClis = validatedReviewerEntries
     ? () => reviewerCatalogClis(
         validatedReviewerEntries,
-        desktopReviewerWorkspaces(desktopConfig.profiles).map(({ models }) => models),
+        [reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli),
+          ...desktopReviewerWorkspaces(desktopConfig.profiles).map(({ models }) => models)],
       )
     : null
   await persistReviewerSettings(requiredClis, (catalogs) => {
     if (validatedReviewerEntries) {
       validateDesktopReviewerModels(validatedReviewerEntries, desktopConfig.profiles, catalogs)
+      validateReviewerModelOverrides(validatedReviewerEntries, catalogs,
+        reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli), 'Desktop defaults')
     }
     before = settingsPreferences()
     updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
@@ -10793,6 +15035,11 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
     // Read when reviewers are about to start, so a start already waiting on its question still asks.
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
+    if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
+    if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
+    // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
+    if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
+    if (isMinorDeferralRounds(values.minorFindingDeferralRounds)) desktopConfig.minorFindingDeferralRounds = values.minorFindingDeferralRounds
     showCliUsageChanged = typeof values.showCliUsage === 'boolean' && desktopConfig.showCliUsage !== values.showCliUsage
     if (typeof values.showCliUsage === 'boolean') desktopConfig.showCliUsage = values.showCliUsage
     // A remembered tray action is unusable without a tray icon. Move back to
@@ -10840,7 +15087,7 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
   }
   if (updateChecksChanged) scheduleAutomaticUpdateCheck(1_000)
   return settingsSnapshot()
-})
+}
 ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
   assertTrustedSettingsSender(event)
   const userData = app.getPath('userData')
@@ -10863,6 +15110,21 @@ ipcMain.handle('desktop-settings:set-launch-at-login', (event, enabled: unknown)
   setLaunchAtLogin(enabled)
   return settingsSnapshot()
 })
+ipcMain.handle('desktop-settings:update-workspace-defaults', async (event, edit: DefaultsEdit) => {
+  assertTrustedSettingsSender(event)
+  let undo: (() => void) | undefined
+  await persistReviewerSettings(() => prepareDefaultsEdit(desktopConfig, edit).required, catalogs => {
+    undo = prepareDefaultsEdit(desktopConfig, edit).apply(catalogs)
+    syncWorkspaceState()
+  }, () => {
+    if (!undo) return
+    undo()
+    syncWorkspaceState()
+    broadcastState()
+  })
+  broadcastState()
+  return settingsSnapshot()
+})
 ipcMain.handle('desktop-settings:update-workspace-profile', async (
   event,
   profileId: unknown,
@@ -10872,6 +15134,9 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
   launch: unknown,
   otherCli: unknown,
   reviewerEntries?: unknown,
+  reviewerOverride?: unknown,
+  changes?: unknown,
+  useDesktopDefaults?: unknown,
 ) => {
   assertTrustedSettingsSender(event)
   if (
@@ -10884,6 +15149,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     || Array.isArray(launch)
     || (otherCli !== undefined && (typeof otherCli !== 'object' || otherCli === null || Array.isArray(otherCli)))
     || (reviewerEntries !== undefined && reviewerEntries !== null && !Array.isArray(reviewerEntries))
+    || (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean')
   ) {
     throw new Error('Invalid workspace profile')
   }
@@ -10895,6 +15161,9 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     launch as SessionLaunchConfig,
     otherCli,
     reviewerEntries,
+    reviewerOverride,
+    changes,
+    useDesktopDefaults,
   )
   return settingsSnapshot()
 })
@@ -10958,21 +15227,238 @@ ipcMain.handle('desktop-settings:download-update', async (event) => {
   await updateController?.download()
   return settingsSnapshot()
 })
+function assertUpdateReady(owned?: Promise<unknown>): void {
+  if (quittingAllSessions || explicitQuitRequested || quitAfterCodexUpdate) throw new Error('The app is shutting down')
+  if (preparingUpdate && updatePreparationFailed) throw new Error('The updater failed while preparing installation')
+  if (meetingHub.views().some(meeting => meeting.stage !== 'closed')
+    || meetingReviewers.list().some(group => group.stage !== 'ended')
+    || tempReviewers.list().some(group => group.stage !== 'ended')
+    || meetingJournalTurns.size || meetingOutbox.hasWork() || tieredReviews.hasActive() || reviewerTasks.size) {
+    throw new Error('Finish meetings, chats and reviews before updating Desktop.')
+  }
+  if ([...tabTransitionQueue.values()].some(entry => entry !== owned) || pendingSessionCreations
+    || pendingProfileRestores.size || pendingRestarts.size || pendingForks.size || pendingAutomaticLaunches.size
+    || automaticTurns.size || desktopSendTurns.size || desktopSendsStarting.size) {
+    throw new Error('Finish session changes and automatic tasks before updating Desktop.')
+  }
+  if (migrationService?.exclusive || copilotMaintenance.status === 'running' || codexUpdateState.status === 'updating'
+    || (closePromptWindow && !closePromptWindow.isDestroyed())) {
+    throw new Error('Finish maintenance, migrations and close prompts before updating Desktop.')
+  }
+}
+
+
+function assertUpdateIdle(): void {
+  assertUpdateReady()
+  if (projectToolService?.hasActiveTerminals()) throw new Error(terminalUpdateBlocked)
+  if ([...managedTabs.values()].some(({ session }) => !['completed', 'crashed', 'dormant'].includes(session.status))) {
+    throw new Error('A CLI session is still running. Try the update again.')
+  }
+}
+
+function updateSleepTargets(owned?: Promise<unknown>) {
+  assertUpdateReady(owned)
+  const targets = []
+  for (const [id, { session }] of managedTabs) {
+    if (['completed', 'crashed', 'dormant'].includes(session.status)) continue
+    const tab = tabsState.tabs.find(candidate => candidate.id === id)
+    const sessionId = session.lastSessionId
+    if (tab?.tempReviewer || tab?.reviewer || (sessionId && knownReviewerSessionIds.has(sessionId))) {
+      throw new Error('Finish the review and dismiss its reviewer sessions before updating Desktop.')
+    }
+    if (!tab || !['running', 'approval-needed'].includes(session.status) || tab.status !== session.status
+      || !session.acceptsInput || session.sessionBindingPending || tab.lastSessionId !== sessionId) {
+      throw new Error('A session is starting, stopping or switching conversations. Wait for it to finish and try the update again.')
+    }
+    if (configWritesBlocked || (!tab.remote && (!tab.browserProfileId || !profilesWithSessionTabs.has(tab.workspaceProfileId)
+      || !desktopConfig.profiles.some(profile => profile.id === tab.workspaceProfileId)))) {
+      throw new Error('Session tabs cannot be saved. Check your workspace settings and try the update again.')
+    }
+    // A delivery binding is unnecessary for sleep, but a retained conversation's idle signal
+    // may describe another prompt. Only a saved, clearly idle local Copilot tab can skip consent.
+    const draft = promptDrafts.get(id)
+    const quiet = Boolean(!tab.remote && !tab.sideChat && !tab.cli && !tab.withholdAutoStart
+      && sessionId && isForkSessionId(sessionId) && session.sessionBindingReady && session.status === 'running' && session.activity === 'idle'
+      && draft?.empty && !draft.beforeFirstEnter && draft.quiet(Date.now(), 5_000) && !sessionDialogMayBeOpen(id)
+      && Date.now() - (sessionLastOutputAt.get(id) ?? 0) >= 5_000
+      && !heldInput.has(id) && !keepGoingLoops.get(id)?.active)
+    targets.push({
+      id, session, sessionId, profileId: tab.workspaceProfileId, browserProfileId: tab.browserProfileId,
+      cli: tab.cli, title: tab.title, remote: tab.remote, sideChat: tab.sideChat, sideParentTabId: tab.sideParentTabId,
+      sideForkSourceId: tab.sideForkSourceId, quiet, holdSideChat: false,
+    })
+  }
+  // A remote connection cannot be restored. Leave it alone if any local sleep fails.
+  return targets.sort((a, b) => Number(a.remote) - Number(b.remote))
+}
+
+type UpdateSleepTarget = ReturnType<typeof updateSleepTargets>[number]
+
+/** A new CLI can announce its first ID even in stop(). Never follow a switch to a different conversation. */
+function reconcileUpdateId(target: UpdateSleepTarget, sessionId: string | null): void {
+  if (target.sessionId === sessionId) return
+  if (target.sessionId !== null || !sessionId || !isValidSessionId(sessionId) || knownReviewerSessionIds.has(sessionId)
+    || tabsState.tabs.some(tab => tab.id !== target.id && tab.lastSessionId === sessionId)) {
+    throw new Error('The session conversation changed. Review your tabs and try the update again.')
+  }
+  target.sessionId = sessionId
+}
+
+/** Never auto-launch a restricted fork that needs a new source or has no usable fork ID. */
+async function holdUpdateSideChat(target: UpdateSleepTarget): Promise<boolean> {
+  const { cli, sessionId, sideForkSourceId } = target
+  if (!target.sideChat || !cli) return false
+  const cwd = target.session.closeSummaryLaunch?.cwd
+  if (!sessionId || !cwd || !isSideChatOtherCli(cli)) return true
+  try {
+    if (await otherCliSessionInFolder(cli, sessionId, cwd, 'this side chat')) return false
+    if (cli === 'codex') return true
+    // An unused Claude side chat can be started empty or forked again under its preallocated ID.
+    return !!sideForkSourceId && !await otherCliSessionInFolder(cli, sideForkSourceId, cwd, 'its source session')
+  } catch { return true }
+}
+
+function verifyUpdateTabSaved(target: UpdateSleepTarget): void {
+  if (target.remote) return
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === target.profileId)
+  const saved = profile?.tabs.find(candidate => candidate.browserProfileId === target.browserProfileId)
+  if (configWritesBlocked || !saved || saved.lastSessionId !== target.sessionId
+    || saved.cli !== target.cli || saved.sideChat !== target.sideChat) {
+    throw new Error('Could not save sleeping sessions.')
+  }
+}
+
+async function prepareUpdateSessions(slept: string[], disconnected: string[], terminalClosed: () => void): Promise<boolean> {
+  const pending = updateSleepTargets()
+  let terminals = projectToolService?.terminalsForUpdate()
+  const shellCount = terminals?.count ?? 0
+  const powerShell = shellCount > 0 && terminals?.mode === 'powershell'
+  let expired = false
+  function check(owned?: Promise<unknown>): void {
+    if (expired) throw new Error('Update preparation expired.')
+    if (terminals) terminals.check()
+    else if (projectToolService?.hasActiveTerminals()) throw new Error(terminalUpdateBlocked)
+    const live = updateSleepTargets(owned)
+    if (live.length !== pending.length || live.some((tab, index) => {
+      const expected = pending[index]!
+      if (tab.id !== expected.id || tab.session !== expected.session || tab.browserProfileId !== expected.browserProfileId
+        || tab.profileId !== expected.profileId || tab.cli !== expected.cli || tab.remote !== expected.remote
+        || tab.sideChat !== expected.sideChat || tab.sideParentTabId !== expected.sideParentTabId
+        || tab.sideForkSourceId !== expected.sideForkSourceId || (expected.quiet && !tab.quiet)) return true
+      reconcileUpdateId(expected, tab.sessionId)
+      return false
+    })) throw new Error('Session activity changed. Review your tabs and try the update again.')
+  }
+  for (const tab of pending) {
+    if (tab.quiet) tab.quiet = await copilotSessionStored(tab.sessionId!)
+    if (tab.sideChat && tab.cli) tab.holdSideChat = await holdUpdateSideChat(tab)
+    check()
+  }
+  if (terminals && shellCount) {
+    await terminals.verify()
+    check()
+  }
+  if (shellCount || pending.some(tab => !tab.quiet)) {
+    const parent = [settingsWindow, mainWindow].find(window => window && !window.isDestroyed())
+    const local = pending.some(tab => !tab.remote)
+    const action = powerShell ? 'Stop terminals and update' : shellCount ? 'Close idle terminals and update'
+      : local ? 'Sleep sessions and update' : 'Disconnect and update'
+    const confirmation: Electron.MessageBoxOptions = {
+      type: 'warning', buttons: ['Cancel', action], defaultId: 0, cancelId: 0,
+      message: shellCount ? `${powerShell ? 'Stop' : 'Close'} ${shellCount} ${powerShell ? 'PowerShell' : 'idle'} terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
+        : local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
+      detail: [
+        powerShell && 'This includes hidden tabs and split panes across all workspaces. Commands may be interrupted. Programs started from these terminals may keep running.',
+        shellCount && !powerShell && 'Desktop will close idle shells across all workspaces, including split panes.',
+        shellCount && 'Saved terminal tabs can reconnect. You will lose unsent input, split layouts, shell state and unsaved command history.',
+        shellCount && local && 'Running local sessions will go to sleep.',
+        pending.length > 0 && 'Updating interrupts work and discards unsent input.',
+        local && 'Desktop keeps local tabs and saved conversations across all workspaces. If Desktop cannot identify a saved conversation, the tab will start fresh. Check your CLI history for missing conversations.',
+        pending.some(tab => tab.holdSideChat) && 'Some side chats will stay asleep. You may need to fork them again.',
+        pending.some(tab => tab.remote) && 'Remote tabs will disconnect and will not reopen after the update.',
+      ].filter(Boolean).join('\n\n'),
+    }
+    const answer = parent ? await dialog.showMessageBox(parent, confirmation) : await dialog.showMessageBox(confirmation)
+    if (answer.response !== 1) return false
+    check()
+  }
+  followUpConfirmations.clearAll()
+  if (codexUpdateState.status === 'checking') {
+    codexStartupUpdateAbort.abort()
+    await codexStartupUpdate
+    check()
+  }
+  if (!pending.length && !shellCount) return true
+  try {
+    // Detect an unwritable or incomplete profile before interrupting the first session.
+    await withShutdownDeadline(persistConfig(() => {
+      check()
+      writeProfileTabsIntoConfig()
+      pending.forEach(verifyUpdateTabSaved)
+    }))
+    // Session unload also releases its tools. Close only the exact consented
+    // batch before the first unload, then require zero active terminals.
+    if (terminals && shellCount) {
+      check()
+      await terminals.verify()
+      check()
+      const cleanup = terminals.close(terminalClosed)
+      terminals = undefined
+      try { await withShutdownDeadline(cleanup) }
+      catch (cause) { throw new Error(terminalCleanupPending, { cause }) }
+      check()
+    }
+    // Give each process its own bounded cleanup time, even in a workspace with many tabs.
+    while (pending.length) {
+      check()
+      const target = pending[0]!
+      await withShutdownDeadline((async () => {
+        await unloadSessionTab(target.id, { check, target })
+        const tab = tabsState.tabs.find(candidate => candidate.id === target.id)
+        if (!tab || tab.status !== (target.remote ? 'completed' : 'dormant') || managedTabs.has(target.id)) {
+          throw new Error('A CLI session did not stop.')
+        }
+        if (target.remote) disconnected.push(target.title)
+        else slept.push(target.title)
+        pending.shift()
+        check()
+        if (target.remote) return
+        reconcileUpdateId(target, tab.lastSessionId)
+        // persistProfileTabs and the queue tail absorb write failures. Await the actual write here.
+        await persistConfig(writeProfileTabsIntoConfig)
+        check()
+        verifyUpdateTabSaved(target)
+      })())
+    }
+  } finally { expired = true }
+  return true
+}
+
 ipcMain.handle('desktop-settings:install-update', async (event) => {
   assertTrustedSettingsSender(event)
   if (installInProgress) throw new Error('An update installation is already in progress')
   if (quittingAllSessions || explicitQuitRequested) throw new Error('The app is shutting down')
   if (!updateController?.snapshot.canInstall) throw new Error('No downloaded update is ready to install')
+  assertUpdateReady()
   installInProgress = true
+  const slept: string[] = []
+  const disconnected: string[] = []
+  let closedTerminals = 0
   preparingUpdate = true
   updatePreparationFailed = false
+  let staged: string | null = null
   refreshMenus()
   try {
-    if (codexUpdateState.status === 'checking') codexStartupUpdateAbort.abort()
-    if (codexUpdateState.status === 'checking' || codexUpdateState.status === 'updating') await codexStartupUpdate
-    if (quittingAllSessions || quitAfterCodexUpdate) { preparingUpdate = false; return }
+    if (!await prepareUpdateSessions(slept, disconnected, () => { closedTerminals++ })) {
+      preparingUpdate = false
+      installInProgress = false
+      refreshMenus()
+      return
+    }
+    assertUpdateIdle()
     await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
-    if (quittingAllSessions) { preparingUpdate = false; return }
+    if (quittingAllSessions) return
+    assertUpdateIdle()
     // Flush before the installer can launch, retaining the service until before-quit.
     // A failed or no-op installer therefore never requires a second database owner.
     try {
@@ -10985,9 +15471,24 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
       if (!(error instanceof UsageServiceUnavailableError)) throw error
       await writeAppLog(`Usage unavailable during update preparation: ${String(error)}`).catch(() => {})
     }
-    preparingUpdate = false
     if (quittingAllSessions) return
+    assertUpdateIdle()
+    staged = await updateController.prepareInstall(app.getPath('downloads'))
+    if (quittingAllSessions || explicitQuitRequested) return
     if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
+    assertUpdateIdle()
+    if (staged) {
+      const deb = staged
+      staged = null
+      // The handler can be a store or even an archive viewer. A successful
+      // launch is not proof of installation. Never invoke DebUpdater.doInstall.
+      const error = await shell.openPath(deb)
+      if (error) throw new Error(`Could not open the package installer. Find the .deb in Downloads. ${error}`)
+      preparingUpdate = false
+      app.quit()
+      return
+    }
+    preparingUpdate = false
     explicitQuitRequested = true
     dismissClosePromptForUpdate()
     // quitAndInstall can return without quitting or emitting an error.
@@ -10998,7 +15499,18 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     preparingUpdate = false
     recoverUpdateAttempt()
     if (quittingAllSessions) return
+    if (slept.length || disconnected.length || closedTerminals) {
+      throw new Error([
+        error instanceof Error ? error.message : String(error),
+        closedTerminals && `Closed terminals: ${closedTerminals}.`,
+        slept.length && `Sleeping tabs: ${slept.join(', ')}.`,
+        disconnected.length && `Disconnected tabs: ${disconnected.join(', ')}.`,
+      ].filter(Boolean).join(' '))
+    }
     throw error
+  } finally {
+    preparingUpdate = false
+    if (staged) await discardUnopenedDeb(staged)
   }
 })
 ipcMain.handle('desktop-settings:open-releases', async (event) => {
@@ -11232,6 +15744,7 @@ ipcMain.handle('desktop-settings:migration-delete-backup', (event, id: unknown, 
 })
 
 function checkMigrationIdle(): void {
+  if (configWritesBlocked || workspaceUpgradeSource) throw new Error(settingsWarning ?? 'Finish settings recovery before importing.')
   if (managedTabs.size || tabTransitionQueue.size || pendingSessionCreations) throw new Error('Close every Desktop session before importing or recovering migration data. Tray sessions also count.')
   if (installInProgress || copilotMaintenance.status === 'running' || copilotResources.status === 'loading') throw new Error('Wait for updates and resource operations to finish')
 }
@@ -11239,7 +15752,7 @@ function checkMigrationIdle(): void {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', () => restoreMainWindow())
+  app.on('second-instance', (_event, args) => handleSecondInstance(args))
   app.on('activate', restoreMainWindow)
   observeProcessFailures(process, line => { void writeAppLog(line) }, line => console.error(line))
   app.on('child-process-gone', (_event, details) => { void writeAppLog(`Helper process ended: ${describeProcessExit(details)}`) })
@@ -11253,6 +15766,12 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'win32') process.env.PATH = await desktopPosixPath()
     if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError='Automation history is unavailable; automatic work is disabled.'}
     setInterval(()=>{for(const run of automaticTurns.values())if(!run.authorized())interruptAutomatic(run.grant)},1000).unref()
+    try {
+      projectSchedules = new ProjectSchedules(join(app.getPath('userData'), 'project-schedules.sqlite'), {
+        paused: workflowsPaused, busy: previousRunBusy, launch: launchProjectSchedule, changed: () => broadcastState(),
+      })
+    } catch { projectScheduleError = 'Project schedule storage unavailable.' }
+    startDesktopSends()
     // Snapshot persisted reviewer session IDs synchronously before sweepReviewerAreas() can release reservations.
     collectKnownReviewerSessionIds()
     const reopen=startupReopens(name=>existsSync(join(app.getPath('userData'),name)))
@@ -11262,6 +15781,17 @@ if (!app.requestSingleInstanceLock()) {
     setInterval(() => observe(refreshWorktreeBranches(), 'Could not read a worktree branch'), WORKTREE_BRANCH_POLL_MS).unref()
     setInterval(() => observe(refreshSessionNames(), 'Could not read session names'), SESSION_NAME_POLL_MS).unref()
     app.setName('Copilot CLI Desktop')
+    const aboutPanelOptions = buildAboutPanelOptions({
+      platform: process.platform,
+      version: app.getVersion(),
+      iconPath: resolveAboutPanelIconPath({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        appPath: app.getAppPath(),
+        exists: existsSync,
+      }),
+    })
+    if (aboutPanelOptions) app.setAboutPanelOptions(aboutPanelOptions)
     const recovery = await recoverMigrationReport(app.getPath('userData'))
     migrationService = new MigrationService({
       roots: { copilot: process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot'), agentSkills: join(app.getPath('home'), '.agents', 'skills'), desktop: app.getPath('userData') },
@@ -11283,11 +15813,10 @@ if (!app.requestSingleInstanceLock()) {
         if (settingsWindow && !settingsWindow.isDestroyed() && isLauncherShellUrl(settingsWindow.webContents.getURL(), settingsUrl())) settingsWindow.webContents.send('desktop-settings:migration-progress', progress)
       },
       reloaded: async () => {
-        await loadDesktopConfigWithRecovery((message) => void writeAppLog(message))
-        if (sanitizeLegacyReviewerTabsInConfig(desktopConfig)) {
-          legacyTabSanitizationUnflushed = true
-          await persistConfig().catch(() => {})
-        }
+        const { migrated } = await loadDesktopConfigWithRecovery((message) => void writeAppLog(message))
+        const sanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
+        if (sanitized) legacyTabSanitizationUnflushed = true
+        if (migrated || sanitized) await saveSettingsAtStartup(true)
         profilesWithSessionTabs.clear()
         unrestoredProfileTabs.clear()
         syncWorkspaceState(); broadcastState(); broadcastSettingsPreferences(); updateTrayVisibility()
@@ -11333,6 +15862,10 @@ if (!app.requestSingleInstanceLock()) {
     const legacyTabsSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
     if (legacyTabsSanitized) legacyTabSanitizationUnflushed = true
     await saveSettingsAtStartup(desktopConfigMigrated || legacyTabsSanitized)
+    if (settingsWarning && !configRecovery.writesBlocked) {
+      void writeAppLog(settingsWarning)
+      showNotification('Copilot CLI Desktop settings', settingsWarning)
+    }
     const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
     // Publish the gate before startup opens the launcher, quota service, or restored sessions.
     if (!packageSmokeTest) startCodexStartupUpdate()
@@ -11365,22 +15898,18 @@ if (!app.requestSingleInstanceLock()) {
     setInterval(pruneTurnCheckpoints, 6 * 60 * 60 * 1000).unref()
     syncWorkspaceState()
 
-    updateController = new DesktopUpdateController(
-      // In-app updates: the Windows installer, and a Linux AppImage. A .deb updates through its package manager, and macOS
-      // can only replace a signed app.
-      app.isPackaged && (process.platform === 'win32' || (process.platform === 'linux' && process.env.APPIMAGE)) ? autoUpdater as unknown as UpdateAdapter : null,
-      app.getVersion(),
-      ...(app.isPackaged ? ['Get new versions from the Releases page (Help → Open Releases).'] : []),
-    )
+    updateController = await createUpdateController()
+    let notifiedVersion: string | null = null
     updateController.on('state-changed', (update: DesktopUpdateState) => {
       if (installInProgress && update.status === 'error') {
         recoverUpdateAttempt()
       }
       broadcastUpdateState(update)
-      if (update.status === 'available') {
+      if (update.status === 'downloaded' && notifiedVersion !== update.availableVersion) {
+        notifiedVersion = update.availableVersion
         showNotification(
-          'Copilot CLI Desktop update available',
-          `Version ${update.availableVersion ?? 'new'} is ready to download.`,
+          `Copilot CLI Desktop ${update.availableVersion} is ready`,
+          update.deb ? 'Open the installer from Desktop Settings.' : 'Restart to update from Desktop Settings.',
           () => observe(showSettingsWindow(), 'Could not open Settings'),
         )
       }
@@ -11398,7 +15927,7 @@ if (!app.requestSingleInstanceLock()) {
         void writeAppLog(`Could not provision PR workflow skills at startup: ${String(error)}`).catch(() => {})
       })
     }
-    mainWindow = createWindow(!startHidden, packageSmokeTest
+    mainWindow = createWindow(consumeStartupVisibility(startHidden), packageSmokeTest
       ? {
         didFinishLoad: () => {
           // Loading the renderer alone cannot detect a worker missing from app.asar.
@@ -11442,6 +15971,12 @@ if (!app.requestSingleInstanceLock()) {
     if (!guestsReady) {
       await restoreMeetings().catch((error) => writeAppLog(`Could not restore meetings: ${String(error)}`))
     }
+    startDesktopSendTimer()
+    projectScheduleTimer = setInterval(tickProjectSchedules, 1000)
+    projectScheduleTimer.unref()
+    powerMonitor.on('resume', tickProjectSchedules)
+    // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
+    powerMonitor.on('resume', () => desktopSendTick())
     workflowNotifications.prime(attentionItems());workflowAttentionReady=true
     scheduleAutomaticUpdateCheck()
   }).catch((error) => {
@@ -11452,6 +15987,8 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
+  cancelCloseSummary()
+  followUpConfirmations.clearAll()
   // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
   if (codexUpdateState.status === 'updating' && codexStartupUpdate) {
     event.preventDefault()
@@ -11476,7 +16013,7 @@ app.on('before-quit', (event) => {
     return
   }
   clearTimeout(updateQuitTimer)
-  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !usageService && !cliQuotaService && !projectToolService) return
+  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -11516,4 +16053,5 @@ app.on('window-all-closed', () => {
   if (explicitQuitRequested || desktopConfig.closeBehavior !== 'tray' || !tray) app.quit()
 })
 
-app.once('will-quit', () => { workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();automations?.close();automations=null;followups?.stop(); for(const run of automaticTurns.values())clearTimeout(run.timer); followups?.close(); followups=null; if(prPostTimer)clearInterval(prPostTimer); prPostTimer=null; if(reviewQueueTimer)clearInterval(reviewQueueTimer); reviewQueueTimer=null; prPosts?.close(); prPosts=null;workflowStore?.close(); workflowStore = null; deliveryJournal?.close(); deliveryJournal = null })
+app.once('will-quit', stopProjectSchedules)
+app.once('will-quit', () => { if(desktopSendTimer)clearInterval(desktopSendTimer);desktopSendTimer=null;scheduleError='Desktop is quitting.';scheduleStore?.close();scheduleStore=null;workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();automations?.close();automations=null;followups?.stop(); for(const run of automaticTurns.values())clearTimeout(run.timer); followups?.close(); followups=null; if(prPostTimer)clearInterval(prPostTimer); prPostTimer=null; if(reviewQueueTimer)clearInterval(reviewQueueTimer); reviewQueueTimer=null; prPosts?.close(); prPosts=null;workflowStore?.close(); workflowStore = null; deliveryJournal?.close(); deliveryJournal = null })

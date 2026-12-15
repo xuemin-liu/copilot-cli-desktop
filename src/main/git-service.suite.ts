@@ -96,6 +96,23 @@ async function waitFor<T>(read: () => T | undefined | false, timeoutMs = 8_000):
 
 const repoAt = (view: GitProjectView, relativePath: string) => view.repos.find(repo => repo.relativePath === relativePath)
 
+shardedTest('a workspace whose folder was repaired opens again for the new folder and stays subscribed', { skip }, async (t) => {
+  let folder = ''
+  const h = await harness(t, (f, project) => { f.plain(project, 'init', '-q'); folder = project }, { resolveProject: (profileId) => profileId === PROFILE ? folder : null })
+  await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const moved = join(h.fixture.root, 'moved')
+  mkdirSync(moved)
+  h.fixture.plain(moved, 'init', '-q')
+  folder = moved
+  // The panel opens again without closing first: the old folder's project is let go, and the new one stays registered.
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  assert.equal(repoAt(view, '.')?.folder.toLowerCase(), realpathSync.native(moved).toLowerCase())
+  const rescanned = await h.service.rescan(SUBSCRIBER, PROFILE)
+  assert.equal(repoAt(rescanned, '.')?.state, 'ready')
+  h.service.unsubscribe(SUBSCRIBER, PROFILE)
+  assert.equal(h.service.hasSubscribers(), false, 'nothing of either folder keeps running')
+})
+
 shardedTest('subscribing lists the project repository with its branch and no changes', { skip }, async (t) => {
   const h = await harness(t, (f, project) => f.plain(project, 'init', '-q'))
   const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
@@ -1278,6 +1295,273 @@ shardedTest('a staged rename is listed under both names, so a commit with it is 
   const current = await status()
   const result = await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'msg', current.generation, null)
   assert.equal(result.ok, true, `${result.reason}: ${result.message}`)
+})
+
+// ---- selected staged commits -----------------------------------------------------------------------------------------------
+
+async function selectCommit(h: Harness, paths: readonly string[]) {
+  const { repoId, status } = await open(h)
+  const current = await status()
+  const expected = { branch: current.summary.branch, headOid: current.summary.headOid }
+  const ids = paths.map(path => {
+    const entry = current.staged.find(candidate => candidate.path === path)
+    assert.ok(entry, 'selected path is staged: ' + path)
+    return entry.id
+  })
+  return {
+    commit: (hash: string | null = null) => h.service.commitSelected(SUBSCRIBER, PROFILE, repoId, ids, 'selected changes', current.generation, hash, expected),
+    status, repoId, expected,
+  }
+}
+
+shardedTest('selected commit takes the exact staged bytes and leaves excluded stages and working edits intact', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { '[a].txt': 'original a\n', 'b.txt': 'original b\n' })
+    writeFileSync(join(project, '[a].txt'), 'staged a\n'); writeFileSync(join(project, 'b.txt'), 'staged b\n')
+    f.plain(project, 'add', '.')
+    writeFileSync(join(project, '[a].txt'), 'working a\n'); writeFileSync(join(project, 'b.txt'), 'working b\n')
+    writeFileSync(join(project, 'untracked.txt'), 'untracked\n')
+  })
+  const attempt = await selectCommit(h, ['[a].txt'])
+  const result = await attempt.commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  assert.equal(result.commit?.hash, git('rev-parse', 'HEAD'))
+  assert.equal(git('show', 'HEAD:[a].txt'), 'staged a')
+  assert.equal(git('show', 'HEAD:b.txt'), 'original b')
+  assert.equal(git('show', ':b.txt'), 'staged b')
+  for (const [file, content] of [['[a].txt', 'working a'], ['b.txt', 'working b'], ['untracked.txt', 'untracked']] as const) {
+    assert.equal(readFileSync(join(h.project, file), 'utf8').trim(), content)
+  }
+  const fresh = await attempt.status()
+  const whole = await h.service.commit(SUBSCRIBER, PROFILE, attempt.repoId, 'whole index', fresh.generation, null)
+  assert.equal(whole.ok, true)
+  assert.equal(git('show', 'HEAD:b.txt'), 'staged b')
+  assert.equal(git('diff', '--cached', '--name-only'), '')
+})
+
+shardedTest('selected commit refuses stale staged content and a changed branch', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'original\n' })
+    writeFileSync(join(project, 'a.txt'), 'staged one\n'); f.plain(project, 'add', '.')
+  })
+  const stale = await selectCommit(h, ['a.txt'])
+  writeFileSync(join(h.project, 'a.txt'), 'staged two\n')
+  h.fixture.plain(h.project, 'add', '.')
+  await assert.rejects(stale.commit(), GitStaleError)
+  const oldBranch = await selectCommit(h, ['a.txt'])
+  h.fixture.plain(h.project, 'switch', '-c', 'other')
+  await assert.rejects(oldBranch.commit(), GitStaleError)
+  assert.equal(h.fixture.plain(h.project, 'rev-list', '--count', 'HEAD').trim(), '1')
+})
+
+shardedTest('selected commit can create the first commit from a subset', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    writeFileSync(join(project, 'a.txt'), 'selected\n'); writeFileSync(join(project, 'b.txt'), 'excluded\n')
+    f.plain(project, 'add', '.')
+  })
+  const result = await (await selectCommit(h, ['a.txt'])).commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  assert.equal(h.fixture.plain(h.project, 'ls-tree', '--name-only', 'HEAD').trim(), 'a.txt')
+  assert.equal(h.fixture.plain(h.project, 'show', ':b.txt').trim(), 'excluded')
+})
+
+shardedTest('selected commit handles staged renames and deletions while detached', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'old.txt': 'enough unchanged content to recognize the move\n', 'delete.txt': 'remove me\n', 'b.txt': 'old\n' })
+    f.plain(project, 'switch', '--detach')
+    f.plain(project, 'mv', 'old.txt', 'new.txt'); f.plain(project, 'rm', 'delete.txt')
+    writeFileSync(join(project, 'b.txt'), 'later\n'); f.plain(project, 'add', 'b.txt')
+  })
+  const result = await (await selectCommit(h, ['new.txt', 'delete.txt'])).commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  assert.equal(h.fixture.plain(h.project, 'ls-tree', '--name-only', 'HEAD').trim(), 'b.txt\nnew.txt')
+  assert.equal(h.fixture.plain(h.project, 'show', ':b.txt').trim(), 'later')
+})
+
+shardedTest('selected commit refuses to silently include the other half of a file-directory replacement', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'path': 'tracked file\n' })
+    f.plain(project, 'rm', 'path')
+    mkdirSync(join(project, 'path'))
+    writeFileSync(join(project, 'path', 'child'), 'different newly staged file\n')
+    f.plain(project, 'add', 'path/child')
+  })
+  const partial = await selectCommit(h, ['path/child'])
+  await assert.rejects(partial.commit(), /isolate the selected/)
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), partial.expected.headOid)
+  const complete = await selectCommit(h, ['path', 'path/child'])
+  const result = await complete.commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(h.fixture.plain(h.project, 'show', 'HEAD:path/child').trim(), 'different newly staged file')
+})
+
+shardedTest('selected commit checks merge state after conflicts have been resolved or when there were none', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'base.txt': 'base\n' })
+    f.plain(project, 'switch', '-c', 'side')
+    writeFileSync(join(project, 'side.txt'), 'side\n'); f.plain(project, 'add', '.'); f.plain(project, 'commit', '-qm', 'side')
+    f.plain(project, 'switch', 'main')
+    f.plain(project, 'merge', '--no-ff', '--no-commit', 'side')
+    writeFileSync(join(project, 'a.txt'), 'want this selected\n'); f.plain(project, 'add', 'a.txt')
+  })
+  const attempt = await selectCommit(h, ['a.txt'])
+  assert.equal((await attempt.status()).conflicted.length, 0)
+  await assert.rejects(attempt.commit(), /Finish the Git operation in progress/)
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), attempt.expected.headOid)
+  assert.equal(existsSync(join(h.project, '.git', 'MERGE_HEAD')), true)
+})
+
+shardedTest('selected commit approves hooks and preserves both hook staging and a pre-existing excluded stage', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'initial a\n', 'b.txt': 'initial b\n' })
+    writeFileSync(join(project, 'a.txt'), 'selected a\n'); writeFileSync(join(project, 'b.txt'), 'excluded b\n'); f.plain(project, 'add', '.')
+    hookFile(project, 'pre-commit', "printf 'formatted a\\n' > a.txt; printf 'hook b\\n' > b.txt; printf 'hook c\\n' > c.txt; git add a.txt b.txt c.txt")
+    hookFile(project, 'post-commit', "printf 'later hook\\n' > after.txt; git add after.txt")
+  })
+  const attempt = await selectCommit(h, ['a.txt'])
+  const index = join(h.project, '.git', 'index')
+  const before = readFileSync(index)
+  const asked = await attempt.commit()
+  assert.equal(asked.reason, 'hooks-need-approval')
+  assert.ok(asked.hooksHash)
+  assert.deepEqual(readFileSync(index), before, 'waiting for approval changes no staged entries')
+  assert.equal(existsSync(join(h.project, 'c.txt')), false)
+  const result = await attempt.commit(asked.hooksHash)
+  assert.equal(result.ok, true, result.message)
+  assert.match(result.warning ?? '', /overlap/)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  assert.equal(git('show', 'HEAD:a.txt'), 'formatted a')
+  assert.equal(git('show', ':a.txt'), 'formatted a')
+  assert.equal(git('show', 'HEAD:b.txt'), 'hook b')
+  assert.equal(git('show', ':b.txt'), 'excluded b')
+  assert.equal(git('show', ':c.txt'), 'hook c')
+  assert.equal(git('show', ':after.txt'), 'later hook')
+  assert.equal(git('diff', '--cached', '--name-only'), 'after.txt\nb.txt')
+})
+
+shardedTest('selected commit preserves hook edits that revert and unstage selected paths', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'original a\n', 'b.txt': 'original b\n' })
+    writeFileSync(join(project, 'a.txt'), 'original a   \n')
+    writeFileSync(join(project, 'b.txt'), 'meaningful b\n')
+    writeFileSync(join(project, 'added.txt'), 'untracked after the hook\n')
+    f.plain(project, 'add', '.')
+    hookFile(project, 'pre-commit', "printf 'original a\\n' > a.txt; git add a.txt; git rm --cached added.txt")
+  })
+  const attempt = await selectCommit(h, ['a.txt', 'b.txt', 'added.txt'])
+  const asked = await attempt.commit()
+  assert.ok(asked.hooksHash)
+  const result = await attempt.commit(asked.hooksHash)
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  assert.equal(git('show', '--format=', '--name-only', 'HEAD'), 'b.txt')
+  assert.equal(git('show', ':a.txt'), 'original a')
+  assert.equal(git('diff', '--cached', '--name-only'), '')
+  assert.equal(git('ls-files', 'added.txt'), '')
+  assert.equal(readFileSync(join(h.project, 'added.txt'), 'utf8').trim(), 'untracked after the hook')
+})
+
+for (const disruption of ['later staging', 'index lock', 'new HEAD'] as const) {
+  shardedTest('selected commit reports the actual commit and preserves the index on ' + disruption, { skip }, async t => {
+    const h = await harness(t, (f, project) => {
+      committed(f, project, { 'a.txt': 'initial a\n', 'b.txt': 'initial b\n' })
+      writeFileSync(join(project, 'a.txt'), 'selected a\n'); writeFileSync(join(project, 'b.txt'), 'excluded b\n'); f.plain(project, 'add', '.')
+      hookFile(project, 'pre-commit', "printf 'formatted a\\n' > a.txt; git add a.txt")
+    })
+    const attempt = await selectCommit(h, ['a.txt'])
+    const asked = await attempt.commit()
+    assert.ok(asked.hooksHash)
+    const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+    const lockPath = join(h.project, '.git', 'index.lock')
+    let landed = ''
+    h.afterCommand(options => options.kind === 'write' && options.args.includes('commit'), () => {
+      landed = git('rev-parse', 'HEAD')
+      if (disruption === 'index lock') writeFileSync(lockPath, 'a different Git process owns this')
+      if (disruption === 'later staging') {
+        writeFileSync(join(h.project, 'a.txt'), 'external stage\n')
+        git('add', 'a.txt')
+      }
+      if (disruption === 'new HEAD') {
+        const tree = git('rev-parse', 'HEAD^{tree}')
+        const next = git('commit-tree', tree, '-p', landed, '-m', 'later commit')
+        git('update-ref', 'HEAD', next, landed)
+      }
+    })
+    const result = await attempt.commit(asked.hooksHash)
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.commit?.hash, landed)
+    assert.ok(result.warning)
+    assert.equal(git('show', ':b.txt'), 'excluded b')
+    assert.equal(git('show', ':a.txt'), disruption === 'later staging' ? 'external stage' : 'selected a')
+    if (disruption === 'index lock') assert.equal(readFileSync(lockPath, 'utf8'), 'a different Git process owns this')
+  })
+}
+
+for (const indexKind of ['sparse', 'split'] as const) {
+  shardedTest('selected commit can preserve entries in a ' + indexKind + ' index', { skip }, async t => {
+    const h = await harness(t, (f, project) => {
+      mkdirSync(join(project, 'in')); mkdirSync(join(project, 'out'))
+      committed(f, project, { 'in/a.txt': 'initial a\n', 'in/b.txt': 'initial b\n', 'out/keep.txt': 'outside cone\n' })
+      if (indexKind === 'sparse') {
+        f.plain(project, 'sparse-checkout', 'init', '--cone', '--sparse-index')
+        f.plain(project, 'sparse-checkout', 'set', 'in')
+      } else {
+        f.plain(project, 'config', 'core.splitIndex', 'true')
+        f.plain(project, 'config', 'splitIndex.sharedIndexExpire', 'now')
+      }
+      writeFileSync(join(project, 'in', 'a.txt'), 'a selected\n'); writeFileSync(join(project, 'in', 'b.txt'), 'b excluded\n')
+      f.plain(project, 'add', 'in')
+    })
+    const result = await (await selectCommit(h, ['in/a.txt'])).commit()
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.warning, undefined)
+    const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+    assert.equal(git('show', 'HEAD:in/a.txt'), 'a selected')
+    assert.equal(git('show', ':in/b.txt'), 'b excluded')
+    assert.equal(git('show', 'HEAD:out/keep.txt'), 'outside cone')
+    if (indexKind === 'sparse') assert.match(git('ls-files', '-t', '--sparse'), /S out\//)
+  })
+}
+
+shardedTest('selected commit still reports success when cancelled during its post-commit hook', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'initial a\n', 'b.txt': 'initial b\n' })
+    writeFileSync(join(project, 'a.txt'), 'selected a\n'); writeFileSync(join(project, 'b.txt'), 'excluded b\n')
+    f.plain(project, 'add', '.')
+    hookFile(project, 'post-commit', 'touch .git/hook-started; sleep 30')
+  })
+  const attempt = await selectCommit(h, ['a.txt'])
+  const asked = await attempt.commit()
+  assert.ok(asked.hooksHash)
+  const running = attempt.commit(asked.hooksHash)
+  await waitFor(() => existsSync(join(h.project, '.git', 'hook-started')))
+  const landed = h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
+  h.service.cancel(SUBSCRIBER, PROFILE, attempt.repoId)
+  const result = await running
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.commit?.hash, landed)
+  assert.match(result.warning ?? '', /interrupted/)
+  assert.equal(h.fixture.plain(h.project, 'show', ':b.txt').trim(), 'excluded b')
+})
+
+shardedTest('selected commit keeps a hidden staged gitlink out of the commit', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'one\n' })
+    f.plain(project, 'update-index', '--add', '--cacheinfo', '160000,' + '1'.repeat(40) + ',sub')
+    f.plain(project, 'commit', '-qm', 'add submodule pointer')
+    f.plain(project, 'update-index', '--cacheinfo', '160000,' + '2'.repeat(40) + ',sub')
+    writeFileSync(join(project, 'a.txt'), 'selected\n'); f.plain(project, 'add', 'a.txt')
+  })
+  const result = await (await selectCommit(h, ['a.txt'])).commit()
+  assert.equal(result.ok, true, result.message)
+  assert.match(h.fixture.plain(h.project, 'ls-tree', 'HEAD', 'sub'), /1111111111111111111111111111111111111111/)
+  assert.match(h.fixture.plain(h.project, 'ls-files', '--stage', 'sub'), /2222222222222222222222222222222222222222/)
 })
 
 // ---- fetch, pull and push ---------------------------------------------------------------------------------------------------
@@ -2660,6 +2944,7 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   const h = await harness(t, (f, project) => {
     f.plain(project, 'init', '-q')
     writeFileSync(join(project, 'a.txt'), 'one\n')
+    writeFileSync(join(project, '.gitignore'), '.env\n')
     f.plain(project, 'add', '.')
     f.plain(project, 'commit', '-q', '-m', 'init')
   }, { liveSessionFolders: () => liveFn(), confirm: async (_profile, request) => { asked.push(request); return answer } })
@@ -2671,6 +2956,7 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   writeFileSync(join(wip, 'w.txt'), 'work\n')
   h.fixture.plain(wip, 'add', '.')
   h.fixture.plain(wip, 'commit', '-q', '-m', 'unmerged work')
+  writeFileSync(join(wip, '.env'), 'do not delete')
   const locked = add('desktop-locked-cccccc')
   h.fixture.plain(h.project, 'worktree', 'lock', locked)
   const dirty = add('desktop-dirty-dddddd')
@@ -2680,6 +2966,7 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   const list = await h.service.getWorktrees(SUBSCRIBER, PROFILE, main.id)
   // Git lists the main worktree first, then the linked ones by path.
   assert.deepEqual(list.map(entry => [entry.branch, entry.merged, entry.locked !== null]), [['main', null, false], ['desktop-dirty-dddddd', true, false], ['desktop-done-aaaaaa', true, false], ['desktop-locked-cccccc', true, true], ['desktop-wip-bbbbbb', false, false]])
+  assert.match(list.find(entry => entry.branch === 'desktop-wip-bbbbbb')?.eligibility?.reason ?? '', /not merged/)
   const remove = (path: string) => h.service.removeWorktree(SUBSCRIBER, PROFILE, main.id, path)
   // Refusals, each leaving the folder in place and asking nothing.
   for (const [path, pattern] of [[realpathSync.native(h.project), /main worktree/], [wip, /not merged/], [locked, /locked/], [join(trees, 'never-existed'), /no longer listed/]] as const) {
@@ -2715,12 +3002,13 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.match(asked[0]!.title, /Remove worktree "desktop-done-aaaaaa"\?/)
   assert.match(asked[0]!.detail, /files Git ignores there/)
   assert.match(asked[0]!.detail, /branch "desktop-done-aaaaaa" is merged and is kept/)
-  // Dirty: git itself refuses, and the panel never forces.
+  // Dirty: the preview and the removal check refuse before asking.
   answer = true
   const refusedDirty = await remove(dirty)
   assert.equal(refusedDirty.ok, false)
   assert.equal(refusedDirty.reason, 'local-changes', refusedDirty.message)
   assert.ok(existsSync(join(dirty, 'untracked.txt')), 'nothing was deleted')
+  assert.equal(asked.length, 1)
   assert.ok(h.runs.every(run => !(run.args[0] === 'worktree' && run.args[1] === 'remove' && run.args.includes('--force'))), 'never forced')
   // A session starts in the worktree after the window was answered: the attempt is refused and nothing is deleted.
   const racer = new GitService({
@@ -2735,16 +3023,16 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.equal(raced.reason, 'agent-working', raced.message)
   assert.ok(existsSync(done), 'the folder survived the race')
   // A session appears while the final attempt is resolving folders: the first snapshot of that attempt is clean, the
-  // re-read after the awaited path reads is not. Calls: pre-confirm check (snapshot, re-read), attempt check (snapshot,
-  // re-read); only the fourth read sees the new, not-yet-located session.
+  // re-read after the awaited path reads is not. The pre-confirmation check makes three reads, including the
+  // final session snapshot after checking files. The first read of the next check still sees only the known session.
   let reads = 0
-  liveFn = () => { reads += 1; return reads >= 4 ? [join(trees, 'elsewhere'), null] : [join(trees, 'elsewhere')] }
+  liveFn = () => { reads += 1; return reads >= 5 ? [join(trees, 'elsewhere'), null] : [join(trees, 'elsewhere')] }
   const racedLate = await remove(done)
   assert.equal(racedLate.ok, false)
   assert.equal(racedLate.reason, 'agent-working', racedLate.message)
   assert.match(racedLate.message, /has not reported where it runs/)
   assert.ok(existsSync(done), 'the folder survived the late arrival')
-  assert.ok(reads >= 4, `the set was re-read after the path reads (${reads} reads)`)
+  assert.ok(reads >= 5, `the set was re-read after the path reads (${reads} reads)`)
   liveFn = () => live
   // Finally: removed, folder gone, list shorter, branch kept.
   live = []
@@ -2753,6 +3041,269 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.ok(!existsSync(done))
   assert.deepEqual((await h.service.getWorktrees(SUBSCRIBER, PROFILE, main.id)).map(entry => entry.branch), ['main', 'desktop-dirty-dddddd', 'desktop-locked-cccccc', 'desktop-wip-bbbbbb'])
   assert.ok((await h.service.getBranches(SUBSCRIBER, PROFILE, main.id)).some(branch => branch.name === 'desktop-done-aaaaaa'), 'the branch is kept')
+})
+
+shardedTest('ancestry removal recognizes a separate common Git directory from another linked checkout', { skip }, async t => {
+  let selected = '', current = '', target = ''
+  const h = await harness(t, (f, root) => {
+    selected = root
+    current = join(realpathSync.native(f.root), 'current')
+    target = join(realpathSync.native(f.root), 'target')
+    f.plain(root, 'init', '-q', '--separate-git-dir', join(f.root, 'git-storage'))
+    writeFileSync(join(root, 'tracked.txt'), 'tracked\n')
+    f.plain(root, 'add', '.')
+    f.plain(root, 'commit', '-qm', 'initial')
+    f.plain(root, 'config', 'core.sshCommand', 'ssh -o BatchMode=yes')
+    f.plain(root, 'worktree', 'add', '--detach', '-q', current)
+    f.plain(root, 'worktree', 'add', '--detach', '-q', target)
+  }, { resolveProject: () => selected, confirm: async () => true })
+  selected = current
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  assert.equal(repo.state, 'needs-review')
+  await h.service.trust(SUBSCRIBER, PROFILE, repo.id, repo.configHash!)
+  const view = (await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id)).find(worktree => worktree.path === target)!
+  assert.equal(view.eligibility?.kind, 'ancestry', view.eligibility?.reason ?? '')
+  const removed = await h.service.removeWorktree(SUBSCRIBER, PROFILE, repo.id, target, { branch: null, headOid: view.head })
+  assert.equal(removed.ok, true, removed.message)
+  assert.ok(existsSync(current))
+  assert.ok(!existsSync(target))
+})
+
+shardedTest('squash worktree removal requires exact GitHub proof and a still-clean, unused checkout', { skip }, async t => {
+  const repository = 'fixture/worktrees'
+  const repoIdentity = { id: 43, full_name: repository }
+  const branch = 'topic/verified'
+  let folder = '', tip = '', baseOid = '', mergeOid = '', liveBase = ''
+  let live: Array<string | null> = []
+  let pullOverride: Record<string, unknown> = {}
+  let associations: 'normal' | 'full' | 'unavailable' = 'normal'
+  let successfulLookupsBeforeFailure: number | undefined
+  let pauseLookup: (() => Promise<void>) | undefined
+  let onTrackingRead: (() => void) | undefined
+  let duringConfirm: (() => void) | undefined
+  let duringFreshEvidence: (() => void) | undefined
+  let duringSessionCheck: (() => void) | undefined
+  let lockRemoval = false
+  let confirmationCount = 0
+  let requested = 0
+  const removeArgs: Array<readonly string[]> = []
+  let fixture: GitFixture
+  const h = await harness(t, (f, root) => {
+    fixture = f
+    folder = join(realpathSync.native(f.root), 'linked-checkout')
+    f.plain(root, 'init', '-q')
+    writeFileSync(join(root, '.gitignore'), '.env\nnode_modules/\n')
+    writeFileSync(join(root, 'tracked.txt'), 'original\n')
+    f.plain(root, 'add', '.')
+    f.plain(root, 'commit', '-qm', 'initial')
+    f.plain(root, 'remote', 'add', 'origin', `https://github.com/${repository}.git`)
+    f.plain(root, 'worktree', 'add', '-qb', branch, folder)
+    for (const [content, label] of [['intermediate', 'first'], ['finished', 'second']]) {
+      writeFileSync(join(folder, 'tracked.txt'), content + '\n')
+      f.plain(folder, 'commit', '-qam', label!)
+    }
+    tip = f.plain(folder, 'rev-parse', 'HEAD').trim()
+    f.plain(root, 'merge', '--squash', branch)
+    f.plain(root, 'commit', '-qm', 'squashed topic')
+    mergeOid = baseOid = liveBase = f.plain(root, 'rev-parse', 'HEAD').trim()
+    f.plain(root, 'update-ref', 'refs/remotes/origin/main', baseOid)
+  }, {
+    getRuntime: async () => ({
+      executable: fixture.git,
+      runner: { run: async (options: GitRunOptions) => {
+        if (options.args[0] === 'worktree' && options.args[1] === 'remove') {
+          removeArgs.push(options.args)
+          if (lockRemoval) return {
+            exitCode: 128, stdout: Buffer.alloc(0), stderr: "fatal: Unable to create 'index.lock': File exists.",
+            stdoutTruncated: false, timedOut: false, cancelled: false, durationMs: 0,
+          }
+        }
+        const result = await fixture.runner.run(options)
+        if (options.args[0] === 'for-each-ref' && options.args.includes('refs/remotes/origin')) onTrackingRead?.()
+        return result
+      } } as GitRunner,
+    }),
+    liveSessionFolders: () => {
+      const action = duringSessionCheck
+      duringSessionCheck = undefined
+      action?.()
+      return live
+    },
+    confirm: async (_profile, request) => {
+      confirmationCount++
+      assert.match(request.detail, /PR #21 into main/)
+      assert.match(request.detail, /no untracked or ignored files/)
+      duringConfirm?.()
+      return true
+    },
+    worktreeGithubApi: async () => async route => {
+      requested++
+      const pull = {
+        number: 21, state: 'closed', merged: true, merged_at: '2025-01-01T00:00:00Z', merge_commit_sha: mergeOid,
+        base: { ref: 'main', repo: repoIdentity }, head: { ref: branch, sha: tip, repo: repoIdentity },
+      }
+      if (route === `repos/${repository}`) return { ...repoIdentity, default_branch: 'main' }
+      if (route === `repos/${repository}/branches/main`) return { name: 'main', commit: { sha: liveBase } }
+      if (route === `repos/${repository}/commits/${tip}/pulls?per_page=100`) {
+        const pause = pauseLookup
+        pauseLookup = undefined
+        await pause?.()
+        if (associations === 'unavailable') throw new Error('GitHub unavailable')
+        if (successfulLookupsBeforeFailure !== undefined && successfulLookupsBeforeFailure-- === 0) throw new Error('Unrelated lookup timed out')
+        return associations === 'full' ? Array.from({ length: 100 }, () => pull) : [pull]
+      }
+      if (route === `repos/${repository}/pulls/21`) {
+        if (confirmationCount > 0 && duringFreshEvidence) {
+          const action = duringFreshEvidence
+          duringFreshEvidence = undefined
+          await Promise.resolve()
+          action()
+        }
+        return { ...pull, ...pullOverride }
+      }
+      throw new Error(`Unexpected GitHub route: ${route}`)
+    },
+  })
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  const expected = { branch, headOid: tip }
+  const remove = () => h.service.removeWorktree(SUBSCRIBER, PROFILE, repo.id, folder, expected)
+  const preview = async () => (await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id)).find(view => view.branch === branch)!
+  const [first, second] = await Promise.all([preview(), preview()])
+  assert.equal(first.merged, false, 'the original head is outside the default branch ancestry after the squash')
+  assert.equal(first.eligibility?.kind, 'github')
+  assert.deepEqual(first, second)
+  assert.equal(requested, 6, 'two simultaneous previews coalesce into one repo, tip and PR lookup')
+  await preview()
+  assert.equal(requested, 6, 'an ordinary refresh reuses the preview proof')
+  const earlierRows = Array.from({ length: 12 }, (_, index) => join(realpathSync.native(h.fixture.root), `first-${index}`))
+  for (const [index, row] of earlierRows.entries()) h.fixture.plain(h.project, 'worktree', 'add', '-qb', `other-${index}`, row, tip)
+  assert.equal((await preview()).eligibility?.kind, 'unverified', 'the worktree beyond the automatic lookup limit is not guessed')
+  successfulLookupsBeforeFailure = 1
+  const prioritized = await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder)
+  assert.equal(prioritized.find(item => item.branch === branch)?.eligibility?.kind, 'github', 'an unrelated timeout does not discard the prioritized proof')
+  successfulLookupsBeforeFailure = undefined
+  for (const row of earlierRows.slice(2)) h.fixture.plain(h.project, 'worktree', 'remove', row)
+  let enteredLookup!: () => void
+  let releaseLookup!: () => void
+  const entered = new Promise<void>(resolve => { enteredLookup = resolve })
+  const held = new Promise<void>(resolve => { releaseLookup = resolve })
+  pauseLookup = async () => { enteredLookup(); await held }
+  const automatic = preview()
+  await entered
+  let trackingReads = 0
+  let twoQueued!: () => void
+  const queued = new Promise<void>(resolve => { twoQueued = resolve })
+  onTrackingRead = () => { if (++trackingReads === 2) twoQueued() }
+  const earlier = h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, earlierRows[1])
+  const latest = h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder)
+  await queued
+  onTrackingRead = undefined
+  releaseLookup()
+  const [, , latestRows] = await Promise.all([automatic, earlier, latest])
+  assert.equal(latestRows.find(item => item.branch === branch)?.eligibility?.kind, 'github', 'the latest selection still gets a turn after both requests wait for a preview')
+  for (const row of earlierRows.slice(0, 2)) h.fixture.plain(h.project, 'worktree', 'remove', row)
+  associations = 'unavailable'
+  const temporaryFailure = await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder, 'first-check')
+  assert.equal(temporaryFailure.find(item => item.branch === branch)?.eligibility?.kind, 'unverified')
+  associations = 'normal'
+  const retried = await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder, 'second-check')
+  assert.equal(retried.find(item => item.branch === branch)?.eligibility?.kind, 'github', 'a new explicit request retries a completed failure')
+
+  const blocked = async (pattern: RegExp) => {
+    const result = await remove()
+    assert.equal(result.ok, false, result.message)
+    assert.match(result.message, pattern)
+    assert.ok(existsSync(folder), 'a refused removal leaves the checkout in place')
+  }
+  for (const evidence of [
+    { head: { ref: branch, sha: mergeOid, repo: repoIdentity } },
+    { head: { ref: branch, sha: tip, repo: { id: 88, full_name: 'fork/worktrees' } } },
+    { base: { ref: 'another-branch', repo: repoIdentity } },
+    { merge_commit_sha: tip },
+  ]) {
+    pullOverride = evidence
+    await blocked(/Could not verify/)
+  }
+  pullOverride = {}
+  for (const state of ['full', 'unavailable'] as const) {
+    associations = state
+    await blocked(/Could not verify/)
+  }
+  associations = 'normal'
+  liveBase = tip
+  await blocked(/Fetch origin/)
+  assert.equal((await preview()).eligibility?.kind, 'unverified', 'a fresh refusal invalidates cached preview evidence')
+  liveBase = baseOid
+
+  const beforeLocalRefusals = requested
+  live = [null]
+  await blocked(/has not reported/)
+  mkdirSync(join(folder, 'nested'))
+  live = [join(folder, 'nested')]
+  await blocked(/running in this worktree/)
+  live = []
+  for (const path of ['untracked.txt', 'tracked.txt']) {
+    writeFileSync(join(folder, path), 'local changes\n')
+    await blocked(/ignored files|uncommitted changes/)
+    if (path === 'tracked.txt') h.fixture.plain(folder, 'restore', '--', path)
+    else rmSync(join(folder, path))
+  }
+  h.fixture.plain(h.project, 'config', 'extensions.worktreeConfig', 'true')
+  h.fixture.plain(folder, 'config', '--worktree', 'core.fsmonitor', 'must-not-run')
+  await blocked(/Git settings need review/)
+  h.fixture.plain(folder, 'config', '--worktree', '--unset', 'core.fsmonitor')
+  assert.equal(requested, beforeLocalRefusals, 'local blockers do not query GitHub')
+  h.fixture.plain(folder, 'update-index', '--assume-unchanged', 'tracked.txt')
+  writeFileSync(join(folder, 'tracked.txt'), 'hidden local edit\n')
+  await blocked(/unchecked paths/)
+  h.fixture.plain(folder, 'update-index', '--no-assume-unchanged', 'tracked.txt')
+  h.fixture.plain(folder, 'restore', '--', 'tracked.txt')
+  writeFileSync(join(folder, '.env'), 'local ignored contents')
+  await blocked(/ignored files/)
+  rmSync(join(folder, '.env'))
+  writeFileSync(join(folder, 'later.txt'), 'new work\n')
+  h.fixture.plain(folder, 'add', 'later.txt')
+  h.fixture.plain(folder, 'commit', '-qm', 'later local commit')
+  await blocked(/changed after it was checked/)
+  h.fixture.plain(folder, 'reset', '--keep', tip)
+
+  h.fixture.plain(h.project, 'revert', '--no-edit', mergeOid)
+  liveBase = h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
+  h.fixture.plain(h.project, 'update-ref', 'refs/remotes/origin/main', liveBase)
+  await blocked(/reverted/)
+  h.fixture.plain(h.project, 'reset', '--keep', baseOid)
+  liveBase = baseOid
+  h.fixture.plain(h.project, 'update-ref', 'refs/remotes/origin/main', liveBase)
+
+  duringConfirm = () => { duringFreshEvidence = () => writeFileSync(join(folder, '.env'), 'late ignored contents') }
+  await blocked(/ignored files/)
+  rmSync(join(folder, '.env'))
+  duringConfirm = () => { duringSessionCheck = () => writeFileSync(join(folder, '.env'), 'created while checking live sessions') }
+  await blocked(/ignored files/)
+  assert.equal(readFileSync(join(folder, '.env'), 'utf8'), 'created while checking live sessions')
+  rmSync(join(folder, '.env'))
+  duringConfirm = () => { duringFreshEvidence = () => { live = [folder] } }
+  await blocked(/running in this worktree/)
+  live = []
+  duringConfirm = () => {
+    duringSessionCheck = () => {
+      h.fixture.plain(h.project, 'worktree', 'remove', folder)
+      h.fixture.plain(h.project, 'worktree', 'add', '-q', folder, branch)
+    }
+  }
+  await blocked(/changed after it was checked/)
+  duringConfirm = undefined
+  lockRemoval = true
+  const locked = await remove()
+  assert.equal(locked.ok, false)
+  assert.equal(removeArgs.length, 1, 'a GitHub-backed removal does not retry an index lock')
+  assert.ok(existsSync(folder))
+  lockRemoval = false
+  const removed = await remove()
+  assert.equal(removed.ok, true, removed.message)
+  assert.ok(!existsSync(folder))
+  assert.ok(removeArgs.every(args => !args.includes('--force')))
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', `refs/heads/${branch}`).trim(), tip)
 })
 
 shardedTest('rescan and trust wait for an in-flight refresh to finish instead of joining a pre-mutation refresh', { skip }, async (t) => {
@@ -2830,4 +3381,118 @@ shardedTest('rescan and trust wait for an in-flight refresh to finish instead of
   ;(releaseSlowStatus as (() => void) | null)?.()
   const trustedView = await pendingTrust
   assert.equal(trustedView.repos.find(repo => repo.id === betaRepo.id)?.state, 'ready', 'trust runs a fresh refresh after persisting trust')
+})
+
+shardedTest('multi-repo summaries expose category counts, linked worktree identity, unavailable isolation, and stale flag on failed refresh', { skip }, async (t) => {
+  const h = await harness(t, (f, project) => {
+    const alpha = join(project, 'alpha')
+    const beta = join(project, 'beta')
+    const broken = join(project, 'broken')
+    mkdirSync(alpha, { recursive: true })
+    mkdirSync(beta, { recursive: true })
+    mkdirSync(broken, { recursive: true })
+    committed(f, alpha, { 'shared.txt': 'alpha base\n' })
+    committed(f, beta, { 'shared.txt': 'beta base\n' })
+    // Broken repo: `.git` file does not name a git directory -> unavailable, must not suppress alpha or beta.
+    writeFileSync(join(broken, '.git'), 'not a gitdir pointer\n')
+    // Linked worktree of alpha inside the workspace.
+    const alphaWt = join(project, 'alpha-wt')
+    f.plain(alpha, 'worktree', 'add', '-q', alphaWt, '-b', 'wt-branch')
+    // Make alpha have staged + unstaged (MM) + untracked changes.
+    writeFileSync(join(alpha, 'shared.txt'), 'alpha staged\n')
+    f.plain(alpha, 'add', 'shared.txt')
+    writeFileSync(join(alpha, 'shared.txt'), 'alpha staged + unstaged\n')
+    writeFileSync(join(alpha, 'untracked.txt'), 'new\n')
+    // Make alpha-wt have a real merge conflict on shared.txt.
+    f.plain(alphaWt, 'branch', 'wt-other')
+    writeFileSync(join(alphaWt, 'shared.txt'), 'ours\n')
+    f.plain(alphaWt, 'commit', '-qam', 'ours')
+    f.plain(alphaWt, 'switch', '-q', 'wt-other')
+    writeFileSync(join(alphaWt, 'shared.txt'), 'theirs\n')
+    f.plain(alphaWt, 'commit', '-qam', 'theirs')
+    f.plain(alphaWt, 'switch', '-q', 'wt-branch')
+    assert.throws(() => f.plain(alphaWt, 'merge', 'wt-other'))
+    // Two linked worktrees of an unlisted external repo share an opaque worktreeGroup.
+    const outside = join(f.root, 'external-mono')
+    mkdirSync(outside, { recursive: true })
+    committed(f, outside, { 'ext.txt': 'ext\n' })
+    f.plain(outside, 'worktree', 'add', '-q', join(project, 'ext-wt-1'), '-b', 'ext-1')
+    f.plain(outside, 'worktree', 'add', '-q', join(project, 'ext-wt-2'), '-b', 'ext-2')
+  })
+
+  let failDiscovery = false
+  const published: GitProjectView[] = []
+  const service = new GitService({
+    getRuntime: async () => ({ runner: h.fixture.runner, executable: h.fixture.git }),
+    trustStore: h.trustStore,
+    resolveProject: profileId => profileId === PROFILE ? h.project : null,
+    discover: async root => {
+      if (failDiscovery) throw new Error('disk temporarily unavailable')
+      return discoverRepos(root)
+    },
+    onChanged: (_sub, _prof, next) => { published.push(next) },
+    debounceMs: 20,
+    fallbackMs: 60_000,
+  })
+  t.after(() => service.dispose())
+
+  const view = await service.subscribe(SUBSCRIBER, PROFILE)
+  assert.equal(view.stale, false)
+  const alpha = repoAt(view, 'alpha')!
+  const alphaWt = repoAt(view, 'alpha-wt')!
+  const beta = repoAt(view, 'beta')!
+  const broken = repoAt(view, 'broken')!
+  const ext1 = repoAt(view, 'ext-wt-1')!
+  const ext2 = repoAt(view, 'ext-wt-2')!
+
+  assert.equal(alpha.state, 'ready')
+  assert.equal(alpha.statusLoaded, true)
+  assert.equal(alpha.stagedCount, 1)
+  assert.equal(alpha.unstagedCount, 1)
+  assert.equal(alpha.untrackedCount, 1)
+  assert.equal(alpha.conflictCount, 0)
+  assert.equal(alpha.changeCount, 2)
+  assert.equal(alpha.linkedWorktree, false)
+
+  assert.equal(alphaWt.state, 'ready')
+  assert.equal(alphaWt.statusLoaded, true)
+  assert.equal(alphaWt.worktreeOf, alpha.id)
+  assert.equal(alphaWt.linkedWorktree, true)
+  assert.equal(alphaWt.conflictCount, 1)
+  assert.equal(alphaWt.merging, true)
+
+  assert.equal(beta.state, 'ready')
+  assert.equal(beta.statusLoaded, true)
+  assert.equal(beta.changeCount, 0)
+  assert.equal(beta.conflictCount, 0)
+
+  assert.equal(broken.state, 'error')
+  assert.equal(broken.statusLoaded, false)
+  assert.ok(broken.error)
+
+  assert.equal(ext1.worktreeOf, null)
+  assert.equal(ext2.worktreeOf, null)
+  assert.equal(ext1.linkedWorktree, true)
+  assert.equal(ext2.linkedWorktree, true)
+  assert.ok(ext1.worktreeGroup && ext2.worktreeGroup)
+  assert.equal(ext1.worktreeGroup.id, ext2.worktreeGroup.id)
+  assert.equal(ext1.worktreeGroup.name, 'external-mono')
+
+  // A failed rescan preserves the last snapshot but marks the project view as stale.
+  failDiscovery = true
+  const staleView = await service.rescan(SUBSCRIBER, PROFILE)
+  assert.equal(staleView.stale, true)
+  assert.equal(staleView.repos.length, view.repos.length)
+  assert.match(staleView.notes.join(' '), /disk temporarily unavailable/)
+
+  // A subsequent non-rescan refresh while discovery is still failing keeps `stale: true` and the error note.
+  await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
+  assert.equal(published.at(-1)?.stale, true, 'non-rescan refresh keeps stale while discovery is still failing')
+  assert.match(published.at(-1)?.notes.join(' ') ?? '', /disk temporarily unavailable/)
+
+  // Once discovery recovers, a non-rescan refresh retries discovery and clears both `stale` and the error note.
+  failDiscovery = false
+  await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
+  assert.equal(published.at(-1)?.stale, false, 'non-rescan refresh clears stale once discovery succeeds')
+  assert.equal(published.at(-1)?.notes.length, 0, 'recovery clears the earlier discovery error note')
 })

@@ -1,4 +1,9 @@
-import { readFile } from 'node:fs/promises'
+import { isDeepStrictEqual } from 'node:util'
+import {
+  LEGACY_WORKSPACE_DEFAULTS, assertWorkspaceChanges, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
+  resolveWorkspace, validWorkspaceFields, workspacePins, type WorkspaceDefaults, type WorkspacePins,
+} from './workspace-defaults.js'
+import { lstat, readFile } from 'node:fs/promises'
 import { normalizeBrowserProfileId } from './browser-profile.js'
 import { createHash } from 'node:crypto'
 import { basename, resolve } from 'node:path'
@@ -6,20 +11,29 @@ import { writeFileAtomic, writeFileExclusive } from './atomic-file.js'
 import { isPermissionPreset, type PermissionPreset } from './permission-presets.js'
 import { isSessionPermissionMode } from './permission-modes.js'
 import { isOtherCli, DEFAULT_REVIEWER_CLIS, type OtherCli } from './session-cli.js'
-import { normalizeReviewerEntries, type ReviewerEntry } from './reviewer-settings.js'
-import { normalizeOtherCliConfig, normalizePerCliConfig } from './agent-cli-settings.js'
-import { isResumeMode, type ResumeMode } from './resume-args.js'
+import { normalizeReviewerEntries, workspaceReviewerFields, type ReviewerEntry } from './reviewer-settings.js'
+import { DEFAULT_TIERED_REVIEW, normalizeTieredReview, type TieredReviewSettings } from './tiered-review-settings.js'
+import { normalizePerCliConfig, otherCliModelSelection } from './agent-cli-settings.js'
+import { isSideChatOtherCli } from './side-chat.js'
+import type { ResumeMode } from './resume-args.js'
 import { DEFAULT_PROVIDER_CONFIG, normalizeProviderConfig, type CopilotProviderConfig } from './provider-config.js'
-import { DEFAULT_SESSION_LAUNCH_CONFIG, normalizeSessionLaunchConfig } from './session-launch.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { RestoredTab, WorkspaceProfile } from './types.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
+import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds } from './pr-review-limit.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
+import { normalizeCatalogId } from './desktop-session-catalog.js'
 
 export interface DesktopConfig extends CliUpdatePreferences {
+  workspaceDefaultsVersion: 1
+  workspaceDefaults: WorkspaceDefaults
   profiles: WorkspaceProfile[]
+  /** Validated by the session catalog when used. Preserve newer or damaged archives on unrelated config writes. */
+  sessionArchive?: unknown
   activeProfileId: string | null
   lastRunVersion: string | null
   rollbackVersion: string | null
@@ -55,14 +69,25 @@ export interface DesktopConfig extends CliUpdatePreferences {
   reviewerAllowAll: boolean
   /** Ask before hidden reviewers start for a meeting or a pull request. Off (the default): they start at once, unless the pull request is not verified as the person's own, its repository has repo-local CLI/MCP configuration, or its changes could not be read. */
   reviewerStartPrompt: boolean
+  prReviewRoundLimit: boolean
+  prReviewMaxRounds: number
+  tieredReview: TieredReviewSettings
+  /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
+  minorFindingDeferral: boolean
+  minorFindingDeferralRounds: number
   /** Automatically collect live CLI usage/quotas, color close-to-limit session titles, and show details in the session three-dot menu. */
   showCliUsage: boolean
   provider: CopilotProviderConfig
 }
 
+function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSettings } {
+  const tieredReview = normalizeTieredReview(value)
+  return tieredReview ? { tieredReview } : {}
+}
+
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -140,6 +165,8 @@ export function isBrowserOverridesMode(value: unknown): value is BrowserOverride
 }
 
 export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
+  workspaceDefaultsVersion: 1,
+  workspaceDefaults: structuredClone(LEGACY_WORKSPACE_DEFAULTS),
   profiles: [],
   activeProfileId: null,
   lastRunVersion: null,
@@ -167,6 +194,11 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
   reviewerAllowAll: true,
   reviewerStartPrompt: false,
+  prReviewRoundLimit: true,
+  prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
+  tieredReview: DEFAULT_TIERED_REVIEW,
+  minorFindingDeferral: false,
+  minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
   showCliUsage: true,
   provider: { ...DEFAULT_PROVIDER_CONFIG },
 }
@@ -176,21 +208,43 @@ export const MAX_PROFILES = 20
 const MAX_RESTORED_TABS = MAX_MAX_SESSION_TABS
 
 export function workspaceProfileId(path: string): string {
-  return createHash('sha256').update(resolve(path).toLowerCase()).digest('hex').slice(0, 16)
+  return createHash('sha256').update(profilePathKey(path)).digest('hex').slice(0, 16)
+}
+
+/** One spelling of a workspace folder for telling profiles apart, the way profile ids have always compared folders. */
+export function profilePathKey(path: string): string {
+  return resolve(path).toLowerCase()
+}
+
+const STORED_PROFILE_ID = /^[0-9a-f]{16}$/
+
+/**
+ * A profile's id is made from its folder when the profile is created, and kept when the folder is later repaired, so
+ * everything keyed by the id (its tabs, browser partitions, tools) stays with it. A folder whose own id is already
+ * taken (by a profile repaired away from that folder) gets the next free id derived from it.
+ */
+export function newWorkspaceProfileId(path: string, taken: ReadonlySet<string>): string {
+  let id = workspaceProfileId(path)
+  for (let n = 1; taken.has(id); n += 1) {
+    id = createHash('sha256').update(`${profilePathKey(path)}\n${n}`).digest('hex').slice(0, 16)
+  }
+  return id
 }
 
 export function createWorkspaceProfile(
   path: string,
   permissionPreset: PermissionPreset = 'default',
   defaultResumeMode: ResumeMode = 'auto-resume',
+  takenIds: ReadonlySet<string> = new Set(),
 ): WorkspaceProfile {
   const normalized = resolve(path)
   return {
-    id: workspaceProfileId(normalized),
+    id: newWorkspaceProfileId(normalized, takenIds),
     name: basename(normalized) || normalized,
     path: normalized,
     permissionPreset,
     defaultResumeMode,
+    overriddenFields: changedWorkspaceFields({ permissionPreset, defaultResumeMode, launch: DEFAULT_SESSION_LAUNCH_CONFIG }, LEGACY_WORKSPACE_DEFAULTS),
     launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG },
     tabs: [],
   }
@@ -200,13 +254,18 @@ export function activateWorkspaceProfile(
   config: DesktopConfig,
   path: string,
   protectedProfileIds: ReadonlySet<string> = new Set(),
-  options: { general?: boolean; onEvicted?: ((profile: WorkspaceProfile) => void) | undefined } = {},
+  options: { general?: boolean; manualSessionStart?: boolean; onEvicted?: ((profile: WorkspaceProfile) => void) | undefined } = {},
 ): WorkspaceProfile {
   const normalized = resolve(path)
-  const id = workspaceProfileId(normalized)
-  const existing = config.profiles.find((profile) => profile.id === id)
-  const profile = existing ?? { ...createWorkspaceProfile(normalized), ...(options.general ? { general: true as const } : {}) }
-  const ordered = [profile, ...config.profiles.filter((candidate) => candidate.id !== id)]
+  // The folder finds the profile: a repaired profile keeps the id of the folder it was created for.
+  const existing = config.profiles.find((profile) => profilePathKey(profile.path) === profilePathKey(normalized))
+  const profile: WorkspaceProfile = existing ?? {
+    ...createWorkspaceProfile(normalized, 'default', 'auto-resume', new Set(config.profiles.map((candidate) => candidate.id))),
+    ...structuredClone(config.workspaceDefaults),
+    ...(options.general ? { general: true } : {}),
+    ...(options.manualSessionStart ? { manualSessionStart: true } : {}),
+  }
+  const ordered = [profile, ...config.profiles.filter((candidate) => candidate.id !== profile.id)]
   if (ordered.length > MAX_PROFILES) {
     const evictable = (candidate: WorkspaceProfile, index: number): boolean => index > 0 && !protectedProfileIds.has(candidate.id)
     // Quick investigations must not push a project out: general workspaces go first, and a new one can only replace another.
@@ -282,24 +341,13 @@ function isMissingPath(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
-/** Omit the profile's otherCli field entirely when no non-Copilot CLI has any configured setting. */
-function otherCliProfileField(value: unknown): Pick<WorkspaceProfile, 'otherCli'> {
-  const otherCli = normalizeOtherCliConfig(value)
-  return Object.keys(otherCli).length > 0 ? { otherCli } : {}
-}
-
-function reviewerEntriesProfileField(value: unknown, legacy: unknown): Pick<WorkspaceProfile, 'reviewerEntries'> {
-  const entries = normalizeReviewerEntries(value, legacy, [])
-  return entries.length > 0 ? { reviewerEntries: entries } : {}
-}
-
 /** A restored non-Copilot tab keeps its CLI and, when it had a saved permission/model snapshot, that snapshot. */
 function otherCliTabFields(cli: OtherCli, config: unknown): Pick<RestoredTab, 'cli' | 'otherCliConfig'> {
   const otherCliConfig = normalizePerCliConfig(cli, config)
   return { cli, ...(Object.keys(otherCliConfig).length > 0 ? { otherCliConfig } : {}) }
 }
 
-function readRestoredTabs(value: unknown): RestoredTab[] {
+export function readRestoredTabs(value: unknown): RestoredTab[] {
   if (!Array.isArray(value)) return []
   const tabs: RestoredTab[] = []
   for (const candidate of value) {
@@ -310,10 +358,25 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
       ? tab.lastSessionId
       : null
     const browserProfileId = normalizeBrowserProfileId(tab.browserProfileId)
+    const sideParentBrowserProfileId = normalizeBrowserProfileId(tab.sideParentBrowserProfileId)
+    const catalogId = normalizeCatalogId(tab.catalogId)
+    const sideChat = tab.sideChat === true
+    // A side chat of a CLI that cannot run one restricted is left out: restored as a regular tab it would get that
+    // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
+    if (sideChat && isOtherCli(tab.cli) && !isSideChatOtherCli(tab.cli)) continue
+    const cliFields: Pick<RestoredTab, 'cli' | 'otherCliConfig'> = isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}
+    if (sideChat && cliFields.otherCliConfig) {
+      const selection = otherCliModelSelection(cliFields.otherCliConfig)
+      if (selection) cliFields.otherCliConfig = selection
+      else delete cliFields.otherCliConfig
+    }
     tabs.push({
       title: tab.title,
       lastSessionId,
-      ...(isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}),
+      ...(catalogId ? { catalogId } : {}),
+      ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(new Date(tab.lastActivityAt).getTime()) && tab.lastActivityAt > 0
+        ? { lastActivityAt: tab.lastActivityAt } : {}),
+      ...cliFields,
       ...(browserProfileId ? { browserProfileId } : {}),
       ...(isPermissionPreset(tab.sessionPermissionPreset)
         ? { sessionPermissionPreset: tab.sessionPermissionPreset }
@@ -323,16 +386,20 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
         : {}),
       ...(typeof tab.autoTitle === 'boolean' ? { autoTitle: tab.autoTitle } : {}),
       ...(tab.renamePending === true ? { renamePending: true as const } : {}),
-      ...(!isOtherCli(tab.cli) && tab.withholdAutoStart === true ? { withholdAutoStart: true as const } : {}),
+      ...((!isOtherCli(tab.cli) || sideChat) && tab.withholdAutoStart === true ? { withholdAutoStart: true as const } : {}),
+      ...(!isOtherCli(tab.cli) && tab.moveOnResume === true ? { moveOnResume: true as const } : {}),
       ...(typeof tab.launchWorktree === 'boolean' ? { launchWorktree: tab.launchWorktree } : {}),
       ...(typeof tab.launchWorktreePath === 'string' && tab.launchWorktreePath.length > 0 && tab.launchWorktreePath.length <= 4_096
         ? { launchWorktreePath: tab.launchWorktreePath } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
-      ...(tab.sideChat === true ? {
+      ...(sideChat ? {
         sideChat: true as const,
         ...(typeof tab.sideParentSessionId === 'string' && tab.sideParentSessionId.length <= 128
           ? { sideParentSessionId: tab.sideParentSessionId } : {}),
+        ...(sideParentBrowserProfileId ? { sideParentBrowserProfileId } : {}),
+        ...(typeof tab.sideForkSourceId === 'string' && tab.sideForkSourceId.length <= 128
+          ? { sideForkSourceId: tab.sideForkSourceId } : {}),
       } : {}),
     })
     if (tabs.length >= MAX_RESTORED_TABS) break
@@ -346,6 +413,8 @@ export interface DesktopConfigReadSnapshot {
   config: DesktopConfig
   migrations: string[]
   unparseable: boolean
+  upgradeWorkspaceDefaults?: true
+  readOnlyReason?: string
 }
 
 export async function readDesktopConfigSnapshot(filename: string): Promise<DesktopConfigReadSnapshot> {
@@ -366,10 +435,16 @@ export async function readDesktopConfigSnapshot(filename: string): Promise<Deskt
     if (!(error instanceof SyntaxError)) throw error
     return { rawBytes, raw, config: normalizeDesktopConfig(null), migrations, unparseable: true }
   }
+  const config = normalizeDesktopConfig(parsed, (message) => { migrations.push(message) })
+  const readOnlyReason = workspaceConfigProblem(parsed, config)
+  const upgrade = !readOnlyReason && !Object.hasOwn(parsed as object, 'workspaceDefaultsVersion')
+  if (upgrade) migrations.push('Migrating workspace launch settings to Desktop defaults.')
   return {
     rawBytes,
     raw,
-    config: normalizeDesktopConfig(parsed, (message) => { migrations.push(message) }),
+    config,
+    ...(upgrade ? { upgradeWorkspaceDefaults: true } : {}),
+    ...(readOnlyReason ? { readOnlyReason } : {}),
     migrations,
     unparseable: false,
   }
@@ -386,13 +461,25 @@ export async function readDesktopConfig(
   return snapshot.config
 }
 
+function readInactivePins(raw: unknown): WorkspacePins | undefined {
+  if (raw === undefined) return undefined
+  try { assertWorkspaceChanges(raw, false) }
+  catch { return undefined }
+  const saved = resolveWorkspace(LEGACY_WORKSPACE_DEFAULTS, LEGACY_WORKSPACE_DEFAULTS, raw)
+  const canonical = workspacePins({ ...normalizeWorkspaceDefaults(saved), overriddenFields: saved.overriddenFields })
+  return isDeepStrictEqual(raw, canonical) ? canonical : undefined
+}
+
 /** Shared, side-effect-free normalization for startup and migration previews. */
 export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (message: string) => void): DesktopConfig {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return structuredClone(DEFAULT_DESKTOP_CONFIG)
   }
   const value = parsed as Record<string, unknown>
+  const workspaceDefaults = value.workspaceDefaultsVersion === 1
+    ? normalizeWorkspaceDefaults(value.workspaceDefaults) : structuredClone(LEGACY_WORKSPACE_DEFAULTS)
   const profiles: WorkspaceProfile[] = []
+  const catalogIds = new Set<string>()
   if (Array.isArray(value.profiles)) {
     for (const candidate of value.profiles) {
       if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue
@@ -402,22 +489,36 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       // surface availability when the user next activates the profile.
       if (typeof profile.path !== 'string' || profile.path.trim().length === 0) continue
       const normalized = resolve(profile.path)
-      const permissionPreset = isPermissionPreset(profile.permissionPreset) ? profile.permissionPreset : 'default'
-      const defaultResumeMode = isResumeMode(profile.defaultResumeMode) ? profile.defaultResumeMode : 'auto-resume'
-      const id = workspaceProfileId(normalized)
-      if (profiles.some((entry) => entry.id === id)) continue
+      if (profiles.some((entry) => profilePathKey(entry.path) === profilePathKey(normalized))) continue
+      // A repaired profile keeps the id it was created with; older files and malformed or repeated ids get one from the folder.
+      const taken = new Set(profiles.map((entry) => entry.id))
+      const id = typeof profile.id === 'string' && STORED_PROFILE_ID.test(profile.id) && !taken.has(profile.id)
+        ? profile.id
+        : newWorkspaceProfileId(normalized, taken)
+      const tabs = readRestoredTabs(profile.tabs)
+      for (const tab of tabs) {
+        if (!tab.catalogId) continue
+        if (catalogIds.has(tab.catalogId)) delete tab.catalogId
+        else catalogIds.add(tab.catalogId)
+      }
+      const concrete = normalizeWorkspaceDefaults(profile)
+      const inactive = readInactivePins(profile.inactiveLaunchPins)
       profiles.push({
+        ...concrete,
+        ...(typeof profile.useDesktopDefaults === 'boolean' ? { useDesktopDefaults: profile.useDesktopDefaults } : {}),
+        ...(inactive ? { inactiveLaunchPins: inactive } : {}),
+        overriddenFields: value.workspaceDefaultsVersion === undefined
+          ? changedWorkspaceFields(concrete, LEGACY_WORKSPACE_DEFAULTS)
+          : validWorkspaceFields(profile.overriddenFields) ? [...profile.overriddenFields] : [],
         id,
         name: typeof profile.name === 'string' && profile.name.trim().length > 0
           ? profile.name.trim().slice(0, 100)
           : basename(normalized) || normalized,
         path: normalized,
-        permissionPreset,
-        defaultResumeMode,
-        launch: normalizeSessionLaunchConfig(profile.launch),
-        ...otherCliProfileField(profile.otherCli),
-        ...reviewerEntriesProfileField(profile.reviewerEntries, profile.reviewerClis),
-        tabs: readRestoredTabs(profile.tabs),
+        ...workspaceReviewerFields(profile),
+        ...tieredProfileFields(profile.tieredReview),
+        tabs,
+        ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
         ...(profile.general === true ? { general: true as const } : {}),
       })
       if (profiles.length >= MAX_PROFILES) break
@@ -426,7 +527,10 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
   const requestedActiveId = typeof value.activeProfileId === 'string' ? value.activeProfileId : null
   const activeProfile = profiles.find((profile) => profile.id === requestedActiveId) ?? profiles[0] ?? null
   return {
+    workspaceDefaultsVersion: 1,
+    workspaceDefaults,
     profiles,
+    ...(Object.hasOwn(value, 'sessionArchive') ? { sessionArchive: value.sessionArchive } : {}),
     activeProfileId: activeProfile?.id ?? null,
     lastRunVersion: typeof value.lastRunVersion === 'string' && /^[0-9A-Za-z.+-]{1,50}$/.test(value.lastRunVersion)
       ? value.lastRunVersion
@@ -460,15 +564,78 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     openFilesOutsideWorkspace: value.openFilesOutsideWorkspace === true,
     turnCheckpoints: value.turnCheckpoints !== false,
     reviewerEntries: normalizeReviewerEntries(value.reviewerEntries, value.reviewerClis, DEFAULT_REVIEWER_CLIS),
+    minorFindingDeferral: value.minorFindingDeferral === true,
+    minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
     reviewerStartPrompt: value.reviewerStartPrompt === true,
+    prReviewRoundLimit: value.prReviewRoundLimit !== false,
+    prReviewMaxRounds: isPrReviewMaxRounds(value.prReviewMaxRounds) ? value.prReviewMaxRounds : DEFAULT_PR_REVIEW_ROUNDS,
+    tieredReview: normalizeTieredReview(value.tieredReview) ?? DEFAULT_TIERED_REVIEW,
     showCliUsage: value.showCliUsage !== false,
     provider: normalizeProviderConfig(value.provider, reportMigration),
   }
 }
 
-export async function writeDesktopConfig(filename: string, config: DesktopConfig): Promise<void> {
-  await writeFileAtomic(filename, `${JSON.stringify(config, null, 2)}\n`)
+/** Never let damaged metadata replace a concrete permission with a more permissive default. */
+export function workspaceConfigProblem(raw: unknown, config: DesktopConfig): string | undefined {
+  const invalid = 'Desktop settings are inconsistent. Restore desktop.json or open it with a compatible version.'
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid
+  const data = raw as Record<string, unknown>
+  const legacy = !Object.hasOwn(data, 'workspaceDefaultsVersion')
+  if (!legacy && data.workspaceDefaultsVersion !== 1) return 'These settings require a newer version of Desktop.'
+  if (data.profiles !== undefined && !Array.isArray(data.profiles)) return invalid
+  const originals = data.profiles ?? []
+  if (legacy) {
+    // Old versions ignored blank, duplicate and excess profiles. Preserve those repairs and
+    // check only the retained, normalized settings below. A partial versioned file is unsafe.
+    if (Object.hasOwn(data, 'workspaceDefaults') || originals.some(entry =>
+      entry && typeof entry === 'object' && ['overriddenFields', 'useDesktopDefaults', 'inactiveLaunchPins'].some(key => Object.hasOwn(entry, key)))) return invalid
+  } else {
+    if (!isDeepStrictEqual(data.workspaceDefaults, config.workspaceDefaults) || originals.length !== config.profiles.length) return invalid
+    for (const [index, profile] of config.profiles.entries()) {
+      // Equal lengths mean normalization kept every entry in order.
+      const original = originals[index] as WorkspaceProfile
+      if (original.useDesktopDefaults !== profile.useDesktopDefaults
+        || (profile.useDesktopDefaults && profile.overriddenFields?.length)
+        || (original.inactiveLaunchPins !== undefined && (!profile.useDesktopDefaults || !profile.inactiveLaunchPins))) return invalid
+      if (!validWorkspaceFields(original.overriddenFields) || !isDeepStrictEqual(launchSettings(original), launchSettings(profile))) return invalid
+    }
+  }
+  for (const profile of config.profiles) {
+    const effective = resolveWorkspace(config.workspaceDefaults, profile)
+    if (changedWorkspaceFields(profile, effective).length) return invalid
+  }
+  return undefined
+}
+
+export class WorkspaceSourceChangedError extends Error {}
+
+/** Keep previous upgrades for manual recovery. A partial copy or a downgrade never consumes the only name. */
+export async function backupWorkspaceSettings(filename: string, bytes: Buffer): Promise<string> {
+  const prefix = filename + '.pre-defaults-' + createHash('sha256').update(bytes).digest('hex').slice(0, 16)
+  for (let suffix = 0; suffix < 100; suffix++) {
+    const backup = suffix ? prefix + '-' + suffix : prefix
+    try {
+      await writeFileExclusive(backup, bytes)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    // Never rely on a link back to the file we're about to replace.
+    const metadata = await lstat(backup)
+    if (metadata.isFile() && metadata.size === bytes.length && (await readFile(backup)).equals(bytes)) return backup
+  }
+  throw new Error('Could not verify the workspace settings backup')
+}
+
+export async function writeDesktopConfig(filename: string, config: DesktopConfig, upgradeSource?: Buffer): Promise<void> {
+  if (upgradeSource) await backupWorkspaceSettings(filename, upgradeSource)
+  await writeFileAtomic(filename, `${JSON.stringify(config, null, 2)}\n`, 0o600, upgradeSource && (async () => {
+    const current = await readFile(filename).catch(error => {
+      if (isMissingPath(error)) return null
+      throw error
+    })
+    if (!current?.equals(upgradeSource)) throw new WorkspaceSourceChangedError('Settings changed while upgrading. Reload the latest settings.')
+  }))
 }
 
 export async function writeDesktopConfigExclusive(filename: string, config: DesktopConfig): Promise<void> {

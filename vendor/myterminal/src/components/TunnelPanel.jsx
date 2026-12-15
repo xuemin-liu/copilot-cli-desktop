@@ -17,14 +17,24 @@ export default function TunnelPanel({ host, channelId, sessionId, onClose }) {
 
   useEffect(() => {
     if (!sessionId) return
-    Promise.all([
-      api.tunnel.getConfigs(sessionId),
-      api.tunnel.list(),
-    ]).then(([configs, activeTunnels]) => {
-      const activeIds = new Set(activeTunnels.map((t) => t.id))
-      setTunnels((configs || []).map((c) => ({ ...c, running: activeIds.has(c.id) })))
-    })
-  }, [sessionId])
+    let current = true, revision = 0
+    const report = cause => { if (current) setError(cause.message || String(cause)) }
+    const refresh = () => {
+      const request = ++revision
+      api.tunnel.list().then(active => {
+        if (!current || request !== revision) return
+        const activeIds = new Set(active.map(tunnel => tunnel.id))
+        setTunnels(previous => previous.map(tunnel => ({ ...tunnel, running: activeIds.has(tunnel.id) })))
+      }).catch(report)
+    }
+    const unsubscribe = api.tunnel.onChanged?.(refresh)
+    api.tunnel.getConfigs(sessionId).then(configs => {
+      if (!current) return
+      setTunnels((configs || []).map(config => ({ ...config, running: false })))
+      refresh()
+    }).catch(report)
+    return () => { current = false; unsubscribe?.() }
+  }, [sessionId, channelId])
 
   const saveConfigs = (list) => {
     if (sessionId) {

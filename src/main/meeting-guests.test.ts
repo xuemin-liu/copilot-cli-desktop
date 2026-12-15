@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
+import { CO_WORK_GRACE_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_PAGE_CHARS, GUEST_UNUSED_SEAT_MS, GuestMailbox, MANAGED_SEAT_RESTARTED, guestHelperCommand,
   guestDeliveryText, guestHostInvitation, guestInvitation, guestMessage, guestReplyPath, handleGuestRequest, type GuestChannel, type GuestDeps, type GuestSeat,
@@ -187,6 +187,23 @@ test('a short invitation, for an agent that has the meeting tools, names only th
   assert.ok(!guestHostInvitation({ token, helper, tools: true, toolsOnly: true, folder: null }).includes('changes: true'), 'no folder, no changes')
 })
 
+test('co-work invitations distinguish the work scope for tool and helper attendees', () => {
+  for (const toolsOnly of [true, false]) {
+    const invitation = guestInvitation({
+      meetingId: 'K7QF', role: 'fixtures', token: 'b'.repeat(64), helper: 'meeting-guest', tools: true, toolsOnly, coWork: true,
+    })
+    assert.match(invitation, /co-work meeting K7QF/)
+    assert.match(invitation, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+    assert.match(invitation, /your person must authorize edits/i)
+    assert.doesNotMatch(invitation, /review only/i)
+    if (!toolsOnly) assert.match(invitation, /meeting-guest reply -File/)
+  }
+  const reviewInvitation = guestInvitation({
+    meetingId: 'K7QF', role: 'fixtures', token: 'b'.repeat(64), helper: 'meeting-guest', tools: true, toolsOnly: true, coWork: false,
+  })
+  assert.doesNotMatch(reviewInvitation, /Make changes only in your own workspace/)
+})
+
 /** The patch a host seat's folder gives, in these tests. */
 const FOLDER_PATCH = 'diff --git a/login.cfg b/login.cfg\n--- a/login.cfg\n+++ b/login.cfg\n-retry = 1\n+retry = 3\n'
 
@@ -234,6 +251,8 @@ function meeting(): {
     changed: () => mailbox?.closeEnded((id) => hub.isOpen(id)),
     notify: () => {},
     sessionIdOf: (tabId) => tabId === 'tab-host' ? HOST_SESSION : tabId,
+    undelivered: (tabId, _meetingId, item) => tabId !== 'tab-host' && item !== undefined && mailbox.given(tabId)?.id !== item.id,
+    canNudgePending: (tabId) => tabId !== 'tab-host',
   }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), timers, () => 'K7QF')
   mailbox = new GuestMailbox(timers, () => {}, (seat, item) => guestDeliveryText(seat, item, hub.folderOf(item.meetingId), GUESTS), (seatId, item) => !hub.awaits(seatId, item))
   const deps: GuestDeps = {
@@ -261,6 +280,58 @@ function meeting(): {
     },
   }
 }
+
+test('an unpolled co-work guest host keeps one readable receipt and can recover after the nudge budget is spent', async () => {
+  const { hub, mailbox, timers, call } = meeting()
+  const host = mailbox.invite('', 'Host', null, { kind: 'host' }).seat
+  const { id } = hub.start({ tabId: host.id, title: 'Host', folder: null }, { topic: 'fixtures', post: 'Edit the fixture.', changes: null, coWork: true })
+  mailbox.started(host, id)
+  const attendee = mailbox.invite(id, 'Attendee', null).seat
+  await call(attendee, 'next')
+  await call(attendee, 'reply', { text: 'Work is complete.' })
+  const digestId = hub.outstandingHostDeliveryId(id)
+  assert.ok(digestId)
+  for (let attempt = 0; attempt < 3; attempt++) timers.advance(10 * 60_000)
+  assert.equal(hub.views()[0]?.hostBlock, 'unanswered')
+  assert.equal(hub.outstandingHostDeliveryId(id), digestId)
+  hub.resume(id)
+  assert.equal(hub.views()[0]?.hostBlock, undefined)
+  assert.match(await call(host, 'next'), /Work is complete/)
+  assert.equal(mailbox.answer(host.id)?.id, digestId)
+  assert.equal(mailbox.take(host.id), null, 'the automatic and manual nudges reused the original receipt')
+  assert.match(await call(host, 'round', { text: 'Continue with the next fixture.' }), /^Sent round 2/)
+})
+
+test('a co-work guest can answer its held original or its follow-up without replaying work', async () => {
+  const { hub, mailbox, timers, call, toHost } = meeting()
+  const { id } = hub.start({ tabId: 'tab-host', title: 'host', folder: null }, { topic: 'fixtures', post: 'Edit the fixture.', changes: null, coWork: true })
+  const a = mailbox.invite(id, 'A', null).seat
+  const b = mailbox.invite(id, 'B', null).seat
+  const c = mailbox.invite(id, 'C', null).seat
+  assert.match(await call(a, 'next', {}, 'mcp'), /Edit the fixture/)
+  assert.match(await call(b, 'next', {}, 'mcp'), /Edit the fixture/)
+  hub.join({ tabId: c.id, title: 'C', folder: null }, id)
+  mailbox.joined(c)
+  timers.advance(10 * 60_000)
+
+  await call(a, 'reply', { text: 'A answered the original.' }, 'mcp')
+  assert.match(await call(a, 'next', { wait: 1 }, 'mcp'), /^Nothing yet/)
+  const retry = await call(b, 'next', {}, 'mcp')
+  assert.match(retry, /follow-up.*[\s\S]*current status/)
+  assert.doesNotMatch(retry, /Edit the fixture/)
+  await call(b, 'reply', { text: 'B answered the follow-up.' }, 'mcp')
+  assert.match(await call(c, 'next', {}, 'mcp'), /Edit the fixture/)
+  assert.match(await call(c, 'next', {}, 'mcp'), /Edit the fixture/, 'the assignment had not been polled at the deadline')
+
+  timers.advance(CO_WORK_GRACE_MS)
+  assert.match(await call(a, 'next', {}, 'mcp'), /B answered the follow-up/)
+  assert.match(await call(b, 'next', {}, 'mcp'), /A answered the original/)
+  await call(a, 'reply', { text: 'A answered discussion.' }, 'mcp')
+  await call(b, 'reply', { text: 'B answered discussion.' }, 'mcp')
+  assert.match(toHost.at(-1)!.text, /No reply in time from: "C"/)
+  assert.match(toHost.at(-1)!.text, /A answered the original\.[\s\S]*B answered the follow-up/)
+  assert.doesNotMatch(toHost.at(-1)!.text, /No discussion reply in time/)
+})
 
 test('a guest joins with its first next, reviews, pages a long patch, votes, and hears that the meeting closed', async () => {
   const { hub, mailbox, call, toHost } = meeting()
@@ -365,6 +436,7 @@ function endpoint(mailbox: GuestMailbox, onListening?: (port: number) => void, r
   const deps: GuestDeps = {
     ready: () => true, isOpen: () => true, join: () => null, leave: () => {}, turnCompleted: (_seat, _delivery, text) => replied(text),
     material: async (_id, name) => name === 'post' ? 'the post' : null, ...NO_HOST,
+    retryReviewer: (_seat, id) => ({ ok: true, message: `Retrying ${id}` }),
   }
   return new MeetingControlServer(() => ({ ok: true, message: 'host command' }), {
     handle: async (token, command, fields, signal) => {
@@ -470,6 +542,12 @@ test('the guest helper polls, pages and replies through the real endpoint', asyn
     await server.port()
     await new Promise((resolveSoon) => setTimeout(resolveSoon, 100))
     assert.equal((await run('next', '-Token', 'nope')).err, 'Meeting command failed: Pass -Token with the token from your invitation.')
+    const host = mailbox.invite('', 'Host', null, { kind: 'host' })
+    mailbox.started(host.seat, 'K7QF')
+    const retry = await run('retry-reviewer', '-Token', host.token, '-SeatId', 'agent_2-a')
+    assert.equal(retry.out, 'Retrying agent_2-a', retry.err)
+    assert.equal((await run('retry-reviewer', '-Token', token, '-SeatId', 'agent_2-a')).code, 1)
+    assert.equal((await run('retry-reviewer', '-Token', host.token, '-SeatId', 'bad id')).code, 1)
     assert.equal((await run('next', '-Token', token, '-Wait', '1')).out, 'Nothing yet. Run next again; do not end your turn until the meeting is closed, unless the person tells you to.')
     mailbox.enqueue(seat.id, delivery(1, '[meeting K7QF · round 1 · from the desktop]\nReview "this" — café'))
     assert.equal((await run('next', '-Token', token)).out, '[meeting K7QF · round 1 · from the desktop]\nReview "this" — café')

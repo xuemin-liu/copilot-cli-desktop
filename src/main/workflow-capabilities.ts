@@ -11,6 +11,16 @@ export function isWorkflowCliVersion(version: string | null | undefined): boolea
   return version === WORKFLOW_CLI_VERSION
 }
 
+/** Compatibility of Keep going and scheduled prompts with the CLI selected at session launch. */
+export function desktopSendVersionRefusal(version: string | null, reportedVersion: string | null = null): string | null {
+  if (version && reportedVersion && version !== reportedVersion) {
+    return `This session reports Copilot CLI ${reportedVersion}. The launch check found ${version}, so Desktop could not verify compatibility for Keep going or scheduled prompts.`
+  }
+  if (isWorkflowCliVersion(version)) return null
+  const running = version ? `This session runs Copilot CLI ${version}.` : 'This session’s Copilot CLI version is unknown.'
+  return `${running} Keep going and scheduled prompts are verified with Copilot CLI ${WORKFLOW_CLI_VERSION} only.`
+}
+
 /**
  * What to tell the person when the installed CLI is not the verified one; null when it is, or is not known yet.
  * The installed version decides what a new session and automatic work can do. A session that was started on the
