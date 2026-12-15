@@ -133,6 +133,8 @@ if (!process.versions.electron) {
         const { x, y, width, height } = document.querySelector('.input-dialog').getBoundingClientRect()
         return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(width), height: Math.ceil(height) }
       })()`)
+      // Decoding the images can finish before Chromium paints the open picker.
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       await writeFile(join(out, 'run-picker.png'), (await win.webContents.capturePage(bounds)).toPNG())
       key('Escape')
       await until('document.querySelector("#new-session-cli:not(:open)")', 'Escape closes only the picker')
