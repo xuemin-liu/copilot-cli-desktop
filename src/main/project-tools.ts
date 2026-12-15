@@ -1409,9 +1409,10 @@ export class ProjectToolService {
         }) }
         this.terminalLifecycles.set(id, lifecycle)
       }
-      if (target && tab.kind !== 'ssh') {
-        if (tab.kind !== 'wsl' || tab.terminal?.distro !== target.name) throw new Error('WSL terminal target changed.')
-        return this.terminals.start(profileId, id, 'wsl', tab.terminal, null, {}, target)
+      if (target) {
+        if (tab.kind !== 'ssh' && (tab.kind !== 'wsl' || tab.terminal?.distro !== target.name)) throw new Error('WSL terminal target changed.')
+        // The terminal manager chooses the native SSH or WSL environment. Neither gets a host helper bridge.
+        return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, null, {}, target)
       }
       const terminalEnv = tab.kind === 'wsl' ? { ...env, COPILOT_DESKTOP_TERMINAL_HELPER: env.COPILOT_DESKTOP_TERMINAL_WSL_HELPER } : env
       return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, tab.localCwd ?? this.options.project(profileId)?.path ?? null, terminalEnv)

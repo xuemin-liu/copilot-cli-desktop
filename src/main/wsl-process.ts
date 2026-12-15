@@ -9,7 +9,7 @@ const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
 /** In particular, never inherit WSLENV, a Windows PATH, provider credentials or Desktop's own session helpers. */
 export function wslEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: windowsSystemDirectory(source) }
-  for (const key of ['SystemRoot', 'windir', 'USERPROFILE', 'LOCALAPPDATA', 'TEMP', 'TMP']) {
+  for (const key of ['SystemRoot', 'windir', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'ProgramData', 'LOCALAPPDATA', 'TEMP', 'TMP']) {
     if (source[key]) env[key] = source[key]
   }
   return env
@@ -48,20 +48,21 @@ export async function checkDistribution(target: WslDistribution): Promise<void> 
 
 // A fixed script, never a command line assembled from a folder, CLI setting or IPC argument. Use the
 // physical directory so a replaced symlink or a failed --cd cannot silently start a session elsewhere.
-const launch = String.raw`
+const launch = `
 set -eu
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
 shift
 if [ "$1" = shell ]; then
-  exec "$SHELL" -i
+  set -- "\${SHELL:-/bin/sh}" -i
 fi
 program=$(command -v "$1") || { echo "Install Linux $1 in ~/.local/bin, /usr/local/bin or /usr/bin in this distribution." >&2; exit 1; }
-physical=$(/usr/bin/readlink -f -- "$program")
+physical=$(PATH=/usr/bin:/bin readlink -f -- "$program")
 case "$physical" in /*) ;; *) exit 1 ;; esac
 case "$physical" in /mnt/[a-zA-Z]/*|*.exe|*.cmd|*.bat) echo 'A native Linux executable is required.' >&2; exit 1 ;; esac
-case "$(/usr/bin/stat -f -c %T -- "$physical")" in v9fs|9p|drvfs) echo 'Install the program in Linux storage.' >&2; exit 1 ;; esac
+filesystem=$(PATH=/usr/bin:/bin stat -f -c %T -- "$physical")
+case "$filesystem" in v9fs|9p|drvfs) echo 'Install the program in Linux storage.' >&2; exit 1 ;; esac
 shift
 exec "$program" "$@"
 `

@@ -1,5 +1,5 @@
 import type { WslLocation } from './wsl-location.js'
-import { wslLaunch } from './wsl-process.js'
+import { wslEnvironment, wslLaunch } from './wsl-process.js'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -103,8 +103,12 @@ export class ToolTerminals {
   async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv, target?: WslLocation): Promise<TerminalSnapshot> {
     if (this.runtimes.has(id)) return this.read(profileId, id)
     if (this.runtimes.size >= 32) throw new Error('Close a terminal tab before opening more (32 maximum)')
-    const launch = target ? wslLaunch(target, 'shell') : terminalLaunch(kind, config, cwd ?? homedir())
+    if (target && kind === 'local') throw new Error('Open a Linux shell in this WSL workspace.')
+    const launch = target && kind === 'wsl' ? wslLaunch(target, 'shell') : terminalLaunch(kind, config, cwd ?? homedir())
     if ('env' in launch) env = launch.env
+    // Native OpenSSH still runs on Windows in a WSL project. Supply system and profile paths
+    // without inheriting credentials or Desktop's terminal helper from the host.
+    else if (target && kind === 'ssh') env = wslEnvironment()
     const runtime: Runtime = { profileId, kind, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {

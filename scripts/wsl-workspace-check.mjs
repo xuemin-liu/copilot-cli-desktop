@@ -112,8 +112,11 @@ if (!process.versions.electron) {
       const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => child.kill(), 180_000)
       try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0) }
-      finally { clearTimeout(timer) }
-      await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
+      finally {
+        clearTimeout(timer)
+        // A failing renderer check can exit while Copilot is still flushing its last log.
+        await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
+      }
     }
     console.log('PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
   } finally { linux('cleanup', base) }
@@ -196,6 +199,7 @@ if (!process.versions.electron) {
     const live = async () => (await ipc('getState')).tabs.find(tab => tab.workspaceProfileId === id && tab.status === 'running')
     if (phase === 'open') {
       assert.equal((await ipc('getState')).tabs.length, 0)
+      await assert.rejects(ipc('pauseAutomatic', true, id), /Invalid pause control/)
       const clis = await ipc('listSessionClis', id)
       assert.ok(clis.find(row => row.cli === 'copilot')?.version)
       assert.ok(processes().some(p => p.worker && p.isolated), 'The guest store must be isolated before starting Copilot.')
@@ -350,6 +354,7 @@ if (!process.versions.electron) {
     await term({ action: 'write', id: tab.id, text: 'exit\r' })
     await until(async () => (await term({ action: 'read', id: tab.id })).status === 'exited', 'shell exit notification')
     await until(() => processes().every(p => p.pid !== pid), 'Linux shell exit')
+    await until(() => ui('document.querySelector(".tool-terminal-footer")?.textContent.includes("Exited")'), 'rendered exit')
     await term({ action: 'close', id: tab.id })
     console.log('Verified Linux terminal, working folder and cleanup.')
   }

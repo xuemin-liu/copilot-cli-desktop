@@ -364,7 +364,7 @@ import { recoverMigrationReport } from './migration-import.js'
 import { assertMigrationWritersStopped } from './migration-writers.js'
 import type { MigrationChoices, MigrationSelection } from './migration-types.js'
 import { CliQuotaService } from './cli-quota-service.js'
-import { emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
+import { emptyCliQuotasState, usesHostCliQuota, type CliQuotasState } from './cli-quota-types.js'
 import type { PreparedStatusLineSpawn, StatusLineBridgeSkipReason } from './cli-statusline-bridge.js'
 
 let migrationService: MigrationService | null = null
@@ -414,9 +414,9 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
       }
     },
     getOtherCliResolution: (cli, fresh) => otherCliResolution(cli, fresh),
-    hasOpenRegularTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli ?? 'copilot') === cli),
+    hasOpenRegularTab: (cli) => tabsState.tabs.some(tab => usesHostCliQuota(tab) && (tab.cli ?? 'copilot') === cli),
     getRunningStatusLineTabs: () => tabsState.tabs
-      .filter((tab): tab is DesktopSessionTab & { cli: 'claude' | 'antigravity' } => !tab.remote && !tab.tempReviewer && !tab.reviewer
+      .filter((tab): tab is DesktopSessionTab & { cli: 'claude' | 'antigravity' } => usesHostCliQuota(tab)
         && (tab.cli === 'claude' || tab.cli === 'antigravity')
         && (tab.status === 'starting' || tab.status === 'running' || tab.status === 'approval-needed')
         && managedTabs.has(tab.id))
@@ -3149,7 +3149,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   followUpConfirmations.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
-  if (wiredTab && !wiredTab.wslDistro && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
+  if (wiredTab && usesHostCliQuota(wiredTab)) {
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
   // Each new process of another CLI starts with an empty prompt and no trust screen seen yet.
@@ -3193,7 +3193,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
       promptDrafts.get(id)?.approvalEnded()
       onMeetingIdle(id)
       noteTurn((turns) => turns.idle(id))
-      if (activeTab && !activeTab.remote && !activeTab.tempReviewer && !activeTab.reviewer
+      if (activeTab && usesHostCliQuota(activeTab)
         && (activeTab.cli === 'claude' || activeTab.cli === 'antigravity')) {
         cliQuotaService?.noteTabActivityCompleted(id, activeTab.cli)
       }
@@ -3307,7 +3307,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     }
     if (usageService && !preparingUpdate) observe(usageService.collect(), 'Could not collect final session usage')
     const exitedTab = tabsState.tabs.find((candidate) => candidate.id === id)
-    if (managedTabs.get(id)?.session === session && exitedTab && !exitedTab.wslDistro && !exitedTab.remote && !exitedTab.tempReviewer && !exitedTab.reviewer) {
+    if (managedTabs.get(id)?.session === session && exitedTab && usesHostCliQuota(exitedTab)) {
       cliQuotaService?.noteRegularTabExited(exitedTab.cli ?? 'copilot', id)
     }
     syncTabState()
@@ -9868,7 +9868,7 @@ async function unloadSessionTab(tabId: string, update?: {
         noteTurn((turns) => turns.tabClosed(tabId))
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
-        if (!tab.wslDistro && !tab.remote && !tab.tempReviewer && !tab.reviewer) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
+        if (usesHostCliQuota(tab)) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
         if (managed.session.lastSessionId) tabsState = setTabSessionId(tabsState, tabId, managed.session.lastSessionId)
       }
       forgetSessionName(tabId)
@@ -9937,7 +9937,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
         noteTurn((turns) => turns.tabClosed(tabId))
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
-        if (closingBeforeStop && !closingBeforeStop.wslDistro && !closingBeforeStop.remote && !closingBeforeStop.tempReviewer && !closingBeforeStop.reviewer) {
+        if (closingBeforeStop && usesHostCliQuota(closingBeforeStop)) {
           cliQuotaService?.noteRegularTabExited(closingBeforeStop.cli ?? 'copilot', tabId)
         }
       }
@@ -12992,7 +12992,7 @@ function settleTabsStoppedForShutdown(): void {
       : candidate) }
     void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
     void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
-    if (regular && !tab.wslDistro) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', id)
+    if (usesHostCliQuota(tab)) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', id)
     settled = true
     // One tab's cleanup failing leaves the others to settle: the set they were in is already cleared.
     try {
@@ -14414,7 +14414,7 @@ ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown
 })
 ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
-  if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId))))throw new Error('Invalid pause control')
+  if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId&&!p.wsl))))throw new Error('Invalid pause control')
   const request=++automaticPauseRequest,controller=openAutomations(),project=projectId as string|undefined
   if(paused)followups?.hold(project)
   else await followups?.rebaseline(project)

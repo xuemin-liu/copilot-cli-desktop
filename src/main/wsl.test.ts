@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { activateWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, normalizeDesktopConfig, readDesktopConfigSnapshot,
   workspaceConfigProblem, workspaceProfileId, writeDesktopConfig } from './desktop-config.js'
+import { usesHostCliQuota } from './cli-quota-types.js'
 import { isCatalogTab } from './desktop-session-catalog.js'
 import { fileTabKey } from './file-view.js'
 import { GitTrustStore, heldIncludesHash } from './git-trust.js'
@@ -25,7 +27,8 @@ const otherCase = { ...guest, root: guest.root.toLowerCase() }
 const profileId = workspaceProfileId(guest)
 
 test('a WSL workspace is distinct by registration and case. Local profiles and portable exports remain local', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'desktop-wsl-config-'))
+  // The migration reader checks every parent directory. macOS normally aliases /var to /private/var.
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'desktop-wsl-config-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const file = join(dir, 'desktop.json')
   const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
@@ -101,6 +104,16 @@ test('wsl.exe gets a fixed script, an explicit distro and separate arguments, wi
   assert.deepEqual(env, { SystemRoot: 'C:\\Windows', PATH: 'C:\\Windows\\System32' })
 })
 
+test('the WSL shell uses /bin/sh when SHELL is unset', { skip: process.platform !== 'linux' }, () => {
+  const launch = wslLaunch({ ...guest, root: '/' }, 'shell')
+  // Bash can fill in SHELL from /etc/passwd at startup, even with an empty environment.
+  const output = execFileSync('/bin/sh', ['-c', 'unset SHELL\n' + launch.args[7], ...launch.args.slice(8)], {
+    env: { HOME: '/' }, input: 'printf "%s" "$0"; exit 0\n', encoding: 'utf8', timeout: 5000,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  assert.equal(output, '/bin/sh')
+})
+
 test('framed WSL messages handle split headers, multiple packets, binary sizes and invalid input', () => {
   const messages = [{ data: 'a\0🌎', n: 1 }, { nested: [true, false, null] }]
   const wire = Buffer.concat(messages.map(encodeFrame))
@@ -154,6 +167,8 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   client.close()
   await assert.rejects(client.call({ op: 'clis' }), /disconnected/)
   const tab = { wslDistro: distro.name, remote: false, lastSessionId: 'native-id' }
+  assert.equal(usesHostCliQuota({ remote: false }), true)
+  assert.equal(usesHostCliQuota(tab), false)
   assert.equal(isCatalogTab(tab, new Set()), false)
   assert.equal(bundledSkillsPickerShown(tab), false)
   assert.equal(sessionBrowserAllowed(tab), false)

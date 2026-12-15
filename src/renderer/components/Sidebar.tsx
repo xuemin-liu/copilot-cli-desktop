@@ -10,7 +10,7 @@ import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
 import { describeSessionPermission, SESSION_PERMISSION_MODE_INFO } from '../../main/permission-modes.js'
 import { isCliVersionChanged, isCopilotVersionOutdated } from '../../main/copilot-version.js'
 import { sessionCliLabel, type OtherCli, type SessionCli } from '../../main/session-cli.js'
-import { CLI_QUOTA_WARN_PERCENT, applyTabQuotaDiagnostic, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
+import { CLI_QUOTA_WARN_PERCENT, applyTabQuotaDiagnostic, evaluateCliQuotaSeverity, formatQuotaReset, usesHostCliQuota, type CliQuotasState } from '../../main/cli-quota-types.js'
 import { formatActivityLabel, formatElapsed } from '../../main/activity-label.js'
 import { SessionQuotaDetails } from './SessionQuotaDetails.js'
 import { RemoveIcon, WorkspaceChevronIcon } from './Icons.js'
@@ -453,7 +453,7 @@ export function Sidebar({
       ? `Meeting ${meeting.id} · ${hosting ? 'host' : seat && meeting.waitingFor.includes(seat.tabId) ? 'reviewing' : 'reviewer'}${seat?.role ? ` as ${seat.role}` : ''} · round ${meeting.round}${meeting.stage === 'paused' ? ' · paused' : ''}`
       : null
     const cliLabel = tab.cli ? sessionCliLabel(tab.cli) : null
-    const quotaEligible = Boolean(cliQuotas?.enabled && !tab.wslDistro && !tab.remote && !tab.tempReviewer && !tab.reviewer)
+    const quotaEligible = Boolean(cliQuotas?.enabled && usesHostCliQuota(tab))
     const tabCli: SessionCli = tab.cli ?? 'copilot'
     const quotaSnapshot = quotaEligible ? cliQuotas?.snapshots[tabCli] : undefined
     const quotaNow = Math.max(now, Date.now())
@@ -673,7 +673,7 @@ export function Sidebar({
         profiles={profiles.filter(p => !p.wsl)} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
       {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
         paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
-      {!collapsed && <WorkflowAutomations profiles={profiles} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
+      {!collapsed && <WorkflowAutomations profiles={profiles.filter(p => !p.wsl)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
       {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
       {searchOpen && (
         <input

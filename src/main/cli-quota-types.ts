@@ -1,6 +1,12 @@
 // No Node imports: the renderer bundles this file for Sidebar and UsageSettings.
 
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import type { DesktopSessionTab } from './types.js'
+
+/** Host usage probes and status-line hooks only describe sessions using the host CLI installation. */
+export function usesHostCliQuota(tab: Pick<DesktopSessionTab, 'remote' | 'reviewer' | 'tempReviewer' | 'wslDistro'>): boolean {
+  return !tab.wslDistro && !tab.remote && !tab.tempReviewer && !tab.reviewer
+}
 
 export const CLI_QUOTA_WARN_PERCENT = 80
 export const CLI_QUOTA_CRITICAL_PERCENT = 95
