@@ -511,13 +511,36 @@ class AgyStub {
       // Peek closed the details: the seat's own Hide is reached by opening them again.
       await until('Hide in the reviewer run\'s details', () => ui(clickStripButton('Hide')))
 
+      // Keep a competing tool in each session so a project-wide selection stamp would displace the other Chat.
+      const selectFolder = async () => {
+        await toolsAction({ type: 'add', kind: 'folder' })
+        await until('Folder to take over from Chat', () => ui(`document.querySelector(${JSON.stringify(chatTab)})?.getAttribute('aria-selected') === 'false'
+          && Boolean(document.querySelector('.workspace-folder-panel:not([hidden]) [title="service.ts"]'))`))
+      }
+      const returnToChat = async tab => {
+        await ui(`window.copilotDesktop.activateTab(${JSON.stringify(tab.id)})`)
+        await until(`Chat to return with ${tab.title}`, () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)
+          && document.querySelector('.session-chat-header h2')?.textContent === ${JSON.stringify(tab.title)}
+          && document.querySelector(${JSON.stringify(chatTab)})?.getAttribute('aria-selected') === 'true'`))
+        assert.equal(await ui(`document.activeElement?.matches(${JSON.stringify(composer)}) ?? false`), false, 'returning does not focus the composer')
+      }
+      await selectFolder()
+      await openChat(ui)
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Another session', { cli: 'antigravity' })`)
       const other = await until('another active session', async () => (await getState()).tabs.find(tab => tab.title === 'Another session' && tab.status === 'running'))
       await until('the host Chat tab to leave the strip when switching sessions', () => ui(`!document.querySelector(${JSON.stringify(chatTab)})`))
       await openChat(ui)
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0, 'another session gets its own chat')
+      await selectFolder()
+      await openChat(ui)
+      await returnToChat(chatHost)
+      assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 2, 'the host shows its own conversation again')
+      await selectFolder()
+      await openChat(ui)
+      await returnToChat(other)
+      assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0)
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(other.id)})`)
-      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(chatHost.id)})`)
+      await returnToChat(chatHost)
       await openChat(ui)
       await ui(`window.copilotDesktop.popOutTab(${JSON.stringify(chatHost.id)})`)
       const detached = await until('the detached chat host', () => BrowserWindow.getAllWindows().find(window => window !== main && window.getTitle().startsWith('Chat host')))

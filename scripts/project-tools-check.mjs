@@ -78,12 +78,46 @@ if (!process.versions.electron) {
     currentSession = null
     await action({ type: 'add', kind: 'folder' })
     const sharedFolderId = state().activeId
+    tools.showProject('p1')
+    const workspaceSelection = state().selectionRevision
     currentSession = 's1'
     await action({ type: 'select', id: sharedFolderId })
+    const beforeSwitch = tools.workspaceFolderSelection('p1', sharedFolderId)
     currentSession = 's2'
+    tools.refreshConnections()
     await action({ type: 'select', id: sharedFolderId })
+    const otherSelection = state().selectionRevision
+    assert.ok(otherSelection > beforeSwitch.selectionRevision)
     currentSession = 's1'
-    assert.equal(tools.workspaceFolderSelection('p1', sharedFolderId).owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    const afterSwitch = tools.workspaceFolderSelection('p1', sharedFolderId)
+    assert.equal(afterSwitch.owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    assert.equal(afterSwitch.selectionRevision, beforeSwitch.selectionRevision, 'a tool selection in s2 leaves Chat selected in s1')
+    assert.notEqual(afterSwitch.openRevision, beforeSwitch.openRevision, 'the round trip still invalidates pending file opens')
+    assert.equal(Object.hasOwn(state(), 'revisions'), false, 'other owners’ stamps stay in main')
+
+    await tools.action('p1', { type: 'add', kind: 'folder' }, { sessionId: 's2', ownerId: sessions.get('s2').browserProfileId })
+    assert.equal(state().selectionRevision, beforeSwitch.selectionRevision)
+    currentSession = 's2'
+    tools.refreshConnections()
+    const backgroundSelection = state().selectionRevision
+    assert.ok(backgroundSelection > otherSelection, 'the background tool takes over from s2’s Chat')
+    const finishUnload = await tools.releaseSession('s2', true)
+    currentSession = 's1'
+    finishUnload()
+    assert.equal(state().selectionRevision, beforeSwitch.selectionRevision)
+    currentSession = 's2'
+    tools.refreshConnections()
+    assert.equal(state().selectionRevision, backgroundSelection, 'unloading preserves the selection')
+    const finishClose = await tools.releaseSession('s2', false)
+    currentSession = null
+    finishClose()
+    assert.equal(state().selectionRevision, workspaceSelection)
+    currentSession = 's2'
+    tools.refreshConnections()
+    assert.equal(state().selectionRevision, 0, 'closing forgets the old selection')
+    currentSession = 's1'
+    tools.refreshConnections()
+    tools.showProject(null)
     const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
     tools.openFile('p1', outerLocation, { dock: true, originFolderId: sharedFolderId })
     const savedFileId = state().activeId
