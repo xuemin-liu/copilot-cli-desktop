@@ -936,6 +936,50 @@ button:disabled {
   font: inherit;
 }
 
+/* Keep the native select and its text labels. Only Run needs a customizable picker. */
+#new-session-cli,
+#new-session-cli::picker(select) {
+  appearance: base-select;
+}
+
+#new-session-cli::picker(select) {
+  margin-block: 4px;
+  padding: 4px;
+  border: 1px solid #414957;
+  border-radius: 7px;
+  background: #171b23;
+  color: #f2f5fa;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 35%);
+}
+
+#new-session-cli option {
+  padding: 6px 10px;
+  border-radius: 4px;
+}
+
+#new-session-cli option::checkmark { order: 1; margin-left: auto; }
+#new-session-cli option:checked { background-color: #263653; }
+#new-session-cli option:is(:hover, :focus-visible) { background-color: #354971; }
+#new-session-cli:disabled { opacity: .55; }
+
+#new-session-cli,
+#new-session-cli option {
+  align-items: center;
+  padding-left: calc(1em + 18px);
+  background-position: 10px center;
+  background-repeat: no-repeat;
+  background-size: 1em 1em;
+}
+
+#new-session-cli:has(option[value="copilot"]:checked),
+#new-session-cli option[value="copilot"] { background-image: url('./cli-icons/copilot.svg'); }
+#new-session-cli:has(option[value="claude"]:checked),
+#new-session-cli option[value="claude"] { background-image: url('./cli-icons/claude.svg'); }
+#new-session-cli:has(option[value="codex"]:checked),
+#new-session-cli option[value="codex"] { background-image: url('./cli-icons/codex.png'); }
+#new-session-cli:has(option[value="antigravity"]:checked),
+#new-session-cli option[value="antigravity"] { background-image: url('./cli-icons/antigravity.svg'); }
+
 .input-dialog input:focus, .input-dialog select:focus {
   border-color: #537de8;
   box-shadow: 0 0 0 2px rgb(83 125 232 / 18%);

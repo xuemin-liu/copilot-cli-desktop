@@ -691,6 +691,8 @@ export function App(): JSX.Element {
     if (!dialogOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
+      // The customizable Run picker receives Escape in the page, before the dialog should close.
+      if (document.querySelector('#new-session-cli:open')) return
       event.preventDefault()
       event.stopPropagation()
       if (!dialogPending && !pickingImport.current) setInputDialog(null)
