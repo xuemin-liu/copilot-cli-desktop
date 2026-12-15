@@ -217,7 +217,7 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(one.id)})`)
     await until(`[...document.querySelectorAll('.bundled-skills-toggle')].some(button => button.getClientRects().length > 0)`, 'Skills button visible')
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue']
+    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue', 'create-desktop-skill-pack']
     const menuListed = `document.querySelectorAll('.bundled-skills-item').length === ${skillNames.length}`
     await until(menuListed, 'all bundled skills listed')
     const listed = await ui(`[...document.querySelectorAll('.bundled-skills-item')].map(item => item.innerText)`)
@@ -364,6 +364,57 @@ function startRepl() {
     main.webContents.setZoomFactor(1)
     await writeFile(join(out, 'menu-narrow.png'), (await main.webContents.capturePage()).toPNG())
     results.narrowMenu = bounds
+    // Exercise the real manager and IPC in a narrow window with isolated CLI homes. Only native dialogs are stubbed.
+    const { dialog } = await import('electron')
+    const source = join(directory, 'exa.skill-pack.json')
+    const installed = join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'skills', 'exa-review', 'SKILL.md')
+    const original = { schemaVersion: 1, id: 'exa', version: '1.0.0',
+      skills: [{ name: 'exa-review', description: 'Review Exa.', instructions: 'Look for untested code.' }] }
+    await writeFile(source, JSON.stringify(original))
+    const open = dialog.showOpenDialog
+    const confirm = dialog.showMessageBox
+    const confirmations = []
+    let answer = 0
+    try {
+      dialog.showOpenDialog = async window => {
+        assert.equal(window, main)
+        return { canceled: false, filePaths: [source] }
+      }
+      dialog.showMessageBox = async (window, options) => {
+        assert.equal(window, main)
+        assert.equal(options.defaultId, 0)
+        confirmations.push(options)
+        return { response: answer }
+      }
+      const clickPack = async text => {
+        const button = `[...document.querySelectorAll('.skill-packs button:enabled')].find(b => b.textContent.startsWith(${JSON.stringify(text)}))`
+        await until(`!!${button}`, text)
+        await ui(button + '.click()')
+      }
+      await ui("document.querySelector('.manage-skill-packs').click()")
+      await clickPack('Choose pack')
+      await until("document.querySelector('.skill-packs pre')?.textContent.includes('Look for untested code.')", 'full preview')
+      await writeFile(join(out, 'pack.png'), (await main.webContents.capturePage()).toPNG())
+      await writeFile(source, '{}')
+      await clickPack('Install pack')
+      await until("!!document.querySelector('.skill-packs .primary:enabled')", 'cancelled')
+      await assert.rejects(readFile(installed), { code: 'ENOENT' })
+      assert.match(confirmations[0].detail, /\/exa-review/)
+      assert.ok(confirmations[0].detail.includes(source))
+      answer = 1
+      await clickPack('Install pack')
+      await until("document.querySelector('.skill-packs section code')?.textContent === '/exa-review'", 'installed pack')
+      assert.match(await readFile(installed, 'utf8'), /Look for untested code/)
+      await clickPack('Remove')
+      await until("document.querySelector('.skill-packs')?.innerText.includes('No packs installed')", 'removed pack')
+      await assert.rejects(readFile(installed), { code: 'ENOENT' })
+      await clickPack('Close')
+      await until("!document.querySelector('.skill-packs')", 'pack manager closed')
+      results.skillPacks = 'preview, cancel, install exact preview and remove'
+    } finally {
+      dialog.showOpenDialog = open
+      dialog.showMessageBox = confirm
+    }
 
     // A stopped session gets nothing; its menu says why.
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(one.id)})`)

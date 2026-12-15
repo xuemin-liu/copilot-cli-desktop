@@ -3,7 +3,7 @@ import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
 /** The bundled skills the desktop installs for every CLI. The picker and the installer share this list. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue'] as const
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue', 'create-desktop-skill-pack'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -46,6 +46,10 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
   'deliver-pr': {
     summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',
     argument: { hint: 'the task to deliver', example: 'add a dark mode toggle to the settings page' },
+  },
+  'create-desktop-skill-pack': {
+    summary: 'Bundle standalone project skills into a Desktop skill pack to share with teammates.',
+    argument: { hint: 'the project and skills to include', example: 'package exa-search and exa-review for my team' },
   },
   'report-desktop-issue': {
     summary: 'Draft a Desktop bug report or feature request, or file it publicly on GitHub when you ask.',

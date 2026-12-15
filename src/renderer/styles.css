@@ -2821,3 +2821,17 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .project-schedules textarea { display: block; resize: vertical; width: 100%; margin-top: 4px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; color: inherit; background: #10141a; font: inherit; }
 .project-schedules summary { cursor: pointer; }
 .project-schedules .primary-button { padding: 7px 12px; }
+
+.manage-skill-packs { align-self: flex-start; margin: 4px 6px 8px; }
+.skill-packs { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; color: inherit; overflow-wrap: anywhere; line-height: 1.45; }
+.skill-packs::backdrop { background: rgb(4 6 10 / 72%); }
+.skill-packs p { margin: 6px 0; color: #bac4d2; }
+.skill-packs p[role="alert"] { color: #ff9898; }
+.skill-packs p[role="status"] { color: #98d8af; }
+.skill-packs code { color: #a8c6ff; }
+.skill-packs section { margin-top: 12px; border-top: 1px solid #343842; padding: 12px 0 0; }
+.skill-packs section button { margin: 4px 8px 0 0; }
+.skill-packs .input-dialog-actions { margin-top: 18px; flex-wrap: wrap; }
+.skill-pack-files { max-height: 42vh; overflow: auto; padding: 0 12px; background: #10141b; border-radius: 6px; }
+.skill-pack-files section:first-child { margin-top: 0; border: none; }
+.skill-pack-files pre { white-space: pre-wrap; user-select: text; }

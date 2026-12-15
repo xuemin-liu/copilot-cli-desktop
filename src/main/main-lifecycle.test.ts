@@ -409,7 +409,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           return codexSideChatFixture.fork(source);
         }
       `,
-      './pr-workflow-skills.js': 'export function cliHasExplicitEnvOverride() { return false; } export async function provisionPrWorkflowSkillsForCli() {} export async function provisionExistingCliPrWorkflowSkills() {}',
+      './pr-workflow-skills.js': `
+        export { cliSkillsLocations, withSkillsLock } from ${JSON.stringify(join(dirname(mainPath), 'pr-workflow-skills.js'))};
+        export function cliHasExplicitEnvOverride() { return false; }
+        export async function provisionPrWorkflowSkillsForCli() {}
+        export async function provisionExistingCliPrWorkflowSkills() {}
+      `,
       './copilot-maintenance.js': `
         export const maintenanceCalls = [];
         export const DEFAULT_COPILOT_MAINTENANCE_STATE = { status: 'idle', operation: null, message: '' };
