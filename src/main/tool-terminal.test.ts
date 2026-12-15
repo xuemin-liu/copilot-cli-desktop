@@ -17,6 +17,30 @@ test('SSH uses argument boundaries, native config, and validates host/options', 
   assert.deepEqual(terminalLaunch('wsl', { distro: 'Ubuntu-24.04' }, 'D:\\work', 'win32').args, ['--distribution', 'Ubuntu-24.04', '--cd', 'D:\\work'])
 })
 
+test('a WSL project uses Windows OpenSSH with system and profile paths but no helper bridge', { skip: process.platform !== 'win32' }, async t => {
+  const launches: { file: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string }[] = []
+  const manager = new ToolTerminals((file, args, { env, cwd }) => {
+    launches.push({ file, args, env, cwd })
+    return mockPty()
+  })
+  t.after(() => manager.dispose())
+  const target = { name: 'Test', guid: '11111111-2222-3333-4444-555555555555', root: '/home/sam/test' }
+  const host = { COPILOT_DESKTOP_TERMINAL_STATE: 'private', WSLENV: 'SECRET', SECRET: 'host-only' }
+  const status = await manager.start('p', 'ssh', 'ssh', { host: 'my-server' }, null, host, target)
+  assert.equal(status.status, 'running')
+  const launch = launches[0]!
+  assert.match(launch.file, /OpenSSH\\ssh\.exe$/i)
+  assert.deepEqual(launch.args, ['--', 'my-server'])
+  assert.notEqual(launch.cwd, target.root)
+  assert.ok(launch.env.SystemRoot && launch.env.USERPROFILE)
+  assert.equal(launch.env.SystemRoot, process.env.SystemRoot)
+  assert.equal(launch.env.USERPROFILE, process.env.USERPROFILE)
+  assert.match(launch.env.PATH!, /\\System32$/i)
+  for (const key of Object.keys(host)) assert.equal(launch.env[key], undefined)
+  await assert.rejects(manager.start('p', 'local', 'local', {}, null, host, target), /Linux shell/)
+  assert.equal(launches.length, 1)
+})
+
 function mockPty(): PtyLike & { data(text: string): void; exit(): void; writes: string[]; kills: number; disposed: number } {
   let onData = (_data: string): void => {}, onExit = (_event: { exitCode: number }): void => {}
   return { pid: 123, writes: [], kills: 0, disposed: 0,

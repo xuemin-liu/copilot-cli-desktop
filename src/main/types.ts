@@ -68,7 +68,7 @@ export interface RestoredTab {
   active?: true
 }
 
-export interface WorkspaceProfile {
+export type WorkspaceProfile = import('./wsl-location.js').WorkspaceLocation & {
   /** Concrete launch values remain readable by older clients. Only these fields override Desktop. */
   overriddenFields?: WorkspaceField[]
   /** Older profiles infer this from the absence of pins. An individual profile can also have zero pins. */
@@ -77,7 +77,6 @@ export interface WorkspaceProfile {
   inactiveLaunchPins?: WorkspacePins
   id: string
   name: string
-  path: string
   permissionPreset: PermissionPreset
   defaultResumeMode: ResumeMode
   launch: SessionLaunchConfig
@@ -104,6 +103,10 @@ export interface WorkspaceProfile {
 export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'restart' | 'ineligible'
 
 export interface DesktopSessionTab {
+  /** Set from the owning profile, never from a saved session or renderer. */
+  wslDistro?: string
+  /** Last failed WSL launch. Never persisted with the saved session. */
+  wslLaunchProblem?: string
   /** Derived for renderer snapshots only. */
   terminalAccess?: CodexTerminalAccess
   id: string

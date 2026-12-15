@@ -92,6 +92,7 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
     makeTab('tab-codex-crashed', 'Codex Crashed', { cli: 'codex', status: 'crashed' }),
     makeTab('tab-agy', 'Agy Provisional', { cli: 'antigravity' }),
     makeTab('tab-remote', 'Copilot Remote', { remote: true }),
+    makeTab('tab-wsl', 'Claude Linux', { cli: 'claude', wslDistro: 'Test' }),
     makeTab('tab-reviewer', 'Copilot Reviewer', { reviewer: true }),
   ]
 
@@ -133,6 +134,7 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
   assert.match(html, /sidebar-session-title">Codex Crashed/)
   assert.match(html, /sidebar-session-title">Agy Provisional/)
   assert.match(html, /sidebar-session-title">Copilot Remote/)
+  assert.match(html, /sidebar-session-title">Claude Linux/)
   assert.match(html, /sidebar-session-title">Copilot Reviewer/)
 })
 

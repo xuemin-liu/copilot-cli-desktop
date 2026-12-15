@@ -207,7 +207,8 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     }).join('') + '</div>' + note
   }, [text, showCode, viewer, target])
   const sourceMarkup = useMemo(() => ({ __html: codeHtml }), [codeHtml])
-  const quotable = active && quoteTarget !== undefined && showCode && (text?.kind === 'text' || text?.kind === 'markdown')
+  const wsl = tab.file?.root.startsWith('wsl:')
+  const quotable = !wsl && active && quoteTarget !== undefined && showCode && (text?.kind === 'text' || text?.kind === 'markdown')
     && lastReadLocation.current === fileLocation && !failure
   const [selected, setSelected] = useState(false)
   const [quoting, setQuoting] = useState(false)
@@ -419,7 +420,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
         {findable && <button type="button" title="Find in this file (Ctrl+F)" onClick={openFind}>Find</button>}
         <button type="button" title="Read the file again" onClick={() => { setNotice(null); void load(true) }}>Reload</button>
         {file && <button type="button" title={file.path} onClick={() => command('copy-path')}>Copy path</button>}
-        {file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
+        {!wsl && file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {file?.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}
       </div>
     </div>
@@ -441,14 +442,14 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
       <strong>{file.name}</strong>
       <dl><dt>Size</dt><dd>{formatFileSize(file.size)}</dd><dt>Changed</dt><dd>{new Date(file.mtimeMs).toLocaleString()}</dd></dl>
       <p>{CARD_REASON[file.reason]}</p>
-      <div><button type="button" onClick={() => command('reveal')}>Reveal in folder</button>
+      <div>{!wsl && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {file.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}</div>
     </div>}
     {binary && office === null && <div className="file-panel-status" role="status">Opening…</div>}
     {binary && office && 'problem' in office && <div className="file-card">
       <strong>{binary.name}</strong>
       <p>{OFFICE_PROBLEM[office.problem]}</p>
-      <div><button type="button" onClick={() => command('reveal')}>Reveal in folder</button>
+      <div>{!wsl && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {binary.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}</div>
     </div>}
     {sheets && sheets.length > 1 && <div className="file-sheet-tabs" role="tablist" aria-label="Sheets">
@@ -460,7 +461,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     {pdf && pdfProblem && <div className="file-card">
       <strong>{pdf.name}</strong>
       <p>{PDF_PROBLEM[pdfProblem]}</p>
-      <div><button type="button" onClick={() => command('reveal')}>Reveal in folder</button>
+      <div>{!wsl && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {pdf.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}</div>
     </div>}
     {pdf && <div className="file-pdf" hidden={pdfProblem !== null}>

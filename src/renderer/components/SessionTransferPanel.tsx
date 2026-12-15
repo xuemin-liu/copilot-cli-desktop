@@ -37,7 +37,7 @@ export function SessionTransferPanel({ preview, desktop, dialogProfileId, close 
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [confirmed, setConfirmed] = useState<string | null>(null)
-  const profile = desktop.profiles.find(item => item.id === destination)
+  const profile = desktop.profiles.find(item => !item.wsl && item.id === destination)
   const access = profile && permissions(profile, cli)
   const review = JSON.stringify([destination, profile?.path, cli, access])
   const ready = confirmed === review && !!text.trim() && !pending
@@ -108,7 +108,7 @@ export function SessionTransferPanel({ preview, desktop, dialogProfileId, close 
       <label>Destination workspace
         <select value={profile?.id ?? ''} disabled={pending} onChange={event => setDestination(event.target.value)}>
           <option value="">Choose a workspace</option>
-          {desktop.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {desktop.profiles.filter(item => !item.wsl).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
       <label>Run

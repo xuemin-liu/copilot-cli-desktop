@@ -71,8 +71,8 @@ export function skillUsageExample(cli: SessionCli | undefined, name: PrWorkflowS
 }
 
 /** Where the picker shows for a tab: not at all for sessions that never run these skills here. */
-export function bundledSkillsPickerShown(tab: { remote: boolean; sideChat?: boolean | undefined; tempReviewer?: unknown; reviewer?: unknown }): boolean {
-  return !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+export function bundledSkillsPickerShown(tab: { wslDistro?: string; remote: boolean; sideChat?: boolean | undefined; tempReviewer?: unknown; reviewer?: unknown }): boolean {
+  return !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
 }
 
 /** Why the picker's items are disabled, from what the renderer knows, or null. Main checks everything again on insert. */

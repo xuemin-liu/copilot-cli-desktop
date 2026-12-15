@@ -29,6 +29,7 @@
     "paste:check": "npm run build && node --test scripts/check-helpers.test.mjs && node scripts/terminal-paste-check.mjs && node scripts/electron-side-chat-check.mjs --native-paste",
     "clipboard:smoke": "npm run build && node scripts/electron-side-chat-check.mjs --clipboard-switch",
     "links:check": "node scripts/terminal-links-check.mjs",
+    "wsl:check": "npm run build && node scripts/wsl-workspace-check.mjs",
     "dialog:check": "npm run build && node scripts/add-workspace-dialog-check.mjs",
     "close-confirm:check": "npm run build && node scripts/session-close-confirm-check.mjs",
     "window-recovery:check": "npm run build && node scripts/window-recovery-check.mjs",

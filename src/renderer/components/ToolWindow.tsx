@@ -61,7 +61,7 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
     {notice && <OperationError message={notice} onDismiss={() => setNotice(null)} />}
     {error && <OperationError message={error} onDismiss={() => setError(null)} />}
     <div className="tool-window-body">
-      {tab.kind === 'git' && <GitPanel embedded active detached profileId={profileId} folder={state.folder ?? undefined}
+      {tab.kind === 'git' && <GitPanel embedded active detached profileId={profileId} folder={state.folder ?? undefined} wsl={!!state.wsl}
         selectionKey={tab.gitSelectionKey ?? profileId} promptTarget={state.promptTarget} promptUnavailable={TOOL_WINDOW_PROMPT_UNAVAILABLE}
         insert={insert} sendTask={async (repoId, tabId, text) => {
           const result = await window.copilotDesktop.insertToolPrompt({ repoId, tabId, text, resolve: true })

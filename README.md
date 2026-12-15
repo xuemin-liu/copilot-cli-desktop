@@ -17,6 +17,8 @@ handle, only input/output/resize events.
 
 ## Features
 
+- **[WSL workspaces](#wsl-workspaces)** on Windows open a Linux folder in a local distribution and run sessions,
+  terminals, file previews and Git there.
 - **Task outcomes** (Copilot CLI 1.0.105) track submitted work locally and accept structured ready/blocked/question reports
   through the session helper. The Tasks section shows recorded outcomes; Mark complete is a person action. End tracking
   leaves the CLI running. Existing conversation history is not adopted automatically. Reporting is optional, is requested
@@ -79,7 +81,7 @@ handle, only input/output/resize events.
   running. Local shells start in the session’s working folder or worktree. WSL shells start in the project folder. MyTerminal's saved SSH connections support jump hosts,
   SFTP and remote editing, and local/remote/SOCKS forwarding; native OpenSSH remains available for config aliases.
   Terminal tabs also reuse MyTerminal's snippets, split panes, settings, backup/import and disk logging. The current Copilot
-  session and local/WSL shells can list terminals, read output, and send input through the project terminal helper.
+  session and shells in host workspaces can list terminals, read output, and send input through the project terminal helper.
   In eligible Codex sessions, choose **Allow terminal** in the session header to grant access to its local terminals
   outside Codex’s sandbox. Use **Revoke terminal** to stop access. Codex `/permissions` is separate.
   **Add to prompt** always targets the current session. See [workspace terminals](docs/workspace-terminals.md).
@@ -860,6 +862,7 @@ The features are the same on all three platforms, except:
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
+| Native local WSL workspaces | [Available](#wsl-workspaces) | — | — |
 | Copilot's browser and meeting helpers | `browser.ps1`, `meeting.ps1` (Windows PowerShell) | `browser.sh`, `meeting.sh` (`sh` and `curl`) | same as macOS |
 | Shortcut key | Ctrl | Cmd; Ctrl keys go to the terminal | Ctrl |
 | Saved secrets | DPAPI | Keychain | libsecret or KWallet; without one, saving is refused |
@@ -889,6 +892,11 @@ corepack pnpm start
 binary on PATH they log that and exit successfully.
 With `copilot` installed locally, `pnpm smoke` resolves it and spawns a real,
 short-lived pty session end to end.
+
+On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project.
+Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
+It tests folder selection, file previews, Git approvals and commits, terminal and CLI working folders,
+restart, restoration and process cleanup. It uses temporary session storage and submits no prompts.
 
 ## First run and the credential vault
 
@@ -926,13 +934,48 @@ startup permission, default resume mode, launch profile, and the last set of
 open tabs (title + deterministic session id + session-owned permission on
 current Copilot versions) to restore next time that profile is activated.
 
-**Add workspace** offers a project folder or a **General** workspace, for work
-with no project behind it, such as investigating this computer. A general
+**Add workspace** offers a project folder, a **General** workspace and, on Windows, a [WSL workspace](#wsl-workspaces).
+Choose **General** for work with no project behind it, such as investigating this computer. A general
 workspace needs only a name: the app makes its folder in
 `Documents\Copilot Workspaces`, and you can have as many as the workspace limit
 allows. Git features are hidden for them. When the limit of 20 is reached,
 general workspaces are dropped before projects, and a new general workspace
 never replaces a project.
+
+## WSL workspaces
+
+On Windows, choose **Add workspace → WSL**, select the distribution, and browse from your Linux home folder.
+You can also enter an absolute path such as `/home/sam/src/app`. Choose **Open WSL folder**, then **Start a session**.
+Desktop remembers the distribution and folder. Opening a folder alone starts no agent.
+
+Install **Node.js 24 or later** as `node` inside the distribution. For sessions, install and sign in to Linux Copilot CLI,
+Claude Code, Codex, or Antigravity CLI there. Copilot needs support for `--session-id` and `--name`. Install Linux Git
+2.30 or later for the Git panel. Desktop looks in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`. If a program
+is available only after your shell reads a startup file, link its Linux executable into `~/.local/bin`. You can use
+a WSL workspace without installing Copilot on Windows.
+
+- **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
+  uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
+  The Windows credential vault, provider overrides and Desktop helper commands stay on Windows.
+- **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
+  WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
+- **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
+  limited to 2 MiB. Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
+  email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
+- **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
+  files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
+  distribution and folder. Use the WSL terminal to sync, amend, discard or change branches.
+- **Desktop integrations** that depend on host files or helper processes are unavailable for WSL sessions, including
+  attachments, side chats, agent switching, worktree launches, automation, schedules, meetings, PR reviewers,
+  skill installation, desktop control, turn checkpoints and the Windows session catalog.
+
+Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
+If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall
+a distribution, add it again, even if it has the same name. Desktop checks the Windows registration before reuse.
+
+WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
+read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
+in a supporting version. Portable exports omit WSL profiles.
 
 ## Background CLI
 

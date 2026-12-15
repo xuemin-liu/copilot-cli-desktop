@@ -1,0 +1,366 @@
+// Opt in with a registered distribution name. No prompts are submitted and nothing is installed.
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { stripVTControlCharacters as stripScreen } from 'node:util'
+import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
+
+const [name, phase, workdir, temporary] = process.argv.slice(2)
+assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
+assert.ok(name, 'Pass the distribution name, for example Rocky10.')
+const distro = (await listWslDistributions()).find(d => d.name === name)
+assert.ok(distro, 'Choose an installed WSL distribution.')
+const projectName = "Project $x & 'one' \"two\" 世界"
+const location = folder => folder + '/' + projectName
+
+// This function runs in Linux Node. Keep all writes, hooks and Git configuration under the private fixture.
+function fixture() {
+  const fs = require('node:fs')
+  const { execFileSync } = require('node:child_process')
+  const [, action, name, path] = process.argv
+  const base = action === 'create' ? fs.mkdtempSync('/tmp/desktop-wsl-') : path
+  if (!/^\/tmp\/desktop-wsl-[a-zA-Z0-9]{6}$/.test(base) || fs.realpathSync(base) !== base || name.includes('/')) throw Error('Invalid test directory.')
+  const root = base + '/' + name
+  if (action === 'cleanup') {
+    fs.rmSync(base, { recursive: true })
+    return
+  }
+  if (action === 'create') {
+    try {
+      fs.mkdirSync(root)
+      fs.mkdirSync(root + '/Nested')
+      fs.writeFileSync(root + '/A.txt', 'Upper\n')
+      fs.writeFileSync(root + '/a.txt', 'lower\n')
+      fs.writeFileSync(root + '/large.txt', Buffer.alloc(2 * 1024 * 1024 + 1, 'a'))
+      fs.writeFileSync(base + '/private', 'outside')
+      fs.symlinkSync('../private', root + '/outside.txt')
+      const git = (...args) => execFileSync('git', args, { cwd: root, env: { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1' } })
+      git('init', '-q', '-b', 'main')
+      git('config', 'user.name', 'Desktop check')
+      git('config', 'user.email', 'check@example.invalid')
+      git('config', 'commit.gpgSign', 'false')
+      git('config', 'core.hooksPath', '.git/hooks')
+      fs.mkdirSync(root + '/.git/hooks', { recursive: true })
+      fs.writeFileSync(root + '/.git/hooks/pre-commit', '#!/bin/sh\nprintf ok > .git/ran-hook\n', { mode: 0o700 })
+      process.stdout.write(base)
+    } catch (error) { fs.rmSync(base, { recursive: true }); throw error }
+    return
+  }
+  if (action === 'move') {
+    // An empty tab may have no event log until the first prompt. Exercise --resume without
+    // submitting one. Seed just the start event in that tab's isolated store while Desktop is closed.
+    const id = process.argv[4]
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw Error('Invalid test session ID')
+    const folder = base + '/copilot-home/session-state/' + id
+    if (fs.realpathSync(folder) !== folder) throw Error('Invalid session fixture directory')
+    if (!fs.existsSync(folder + '/events.jsonl')) {
+      const timestamp = new Date().toISOString()
+      const event = { id: require('node:crypto').randomUUID(), timestamp, parentId: null, type: 'session.start',
+        data: { sessionId: id, startTime: timestamp, version: 1, copilotVersion: '1.0.104', producer: 'copilot-agent', context: { cwd: root } } }
+      fs.writeFileSync(folder + '/events.jsonl', JSON.stringify(event) + '\n', { flag: 'wx' })
+    }
+    return fs.renameSync(root, root + '.moved')
+  }
+  if (action === 'recover') return fs.renameSync(root + '.moved', root)
+  if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
+  if (action !== 'processes') throw Error('Unknown test operation')
+  const processes = []
+  for (const pid of fs.readdirSync('/proc').filter(p => /^\d+$/.test(p))) {
+    try {
+      const args = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0')
+      const cwd = fs.readlinkSync('/proc/' + pid + '/cwd')
+      const worker = args.includes(root) && args.includes('--input-type=module')
+      if (cwd !== root && !worker) continue
+      const env = fs.readFileSync('/proc/' + pid + '/environ', 'utf8')
+      const session = args.find(arg => /^--(session-id|resume)=[0-9a-f-]+$/.test(arg))
+      const directory = session && base + '/copilot-home/session-state/' + session.split('=')[1]
+      const stored = !!directory && fs.existsSync(directory + '/workspace.yaml')
+      processes.push({ pid, worker, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored,
+        leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || env.includes('COPILOT_DESKTOP_PR_TOOLS=') })
+    } catch { /* short-lived process */ }
+  }
+  process.stdout.write(JSON.stringify(processes))
+}
+
+function linux(action, path = '', id = '') {
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + fixture.toString() + ')()', action, projectName, path, id])
+  return execFileSync(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, encoding: 'utf8', timeout: 20_000, windowsHide: true })
+}
+async function until(check, label, timeout = 30_000) {
+  const end = Date.now() + timeout
+  do {
+    const value = await check()
+    if (value) return value
+    await delay(150)
+  } while (Date.now() < end)
+  throw new Error('Timed out waiting for ' + label)
+}
+if (!process.versions.electron) {
+  const directory = resolve('test-results/wsl-workspace/run-' + Date.now())
+  await mkdir(directory, { recursive: true })
+  const env = { ...process.env, DESKTOP_WSL_SMOKE_SECRET: 'should-never-cross', WSLENV: 'DESKTOP_WSL_SMOKE_SECRET/u' }
+  delete env.ELECTRON_RUN_AS_NODE
+  const electron = (await import('electron')).default
+  const base = linux('create')
+  try {
+    for (const step of ['open', 'restore', 'unavailable']) {
+      if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
+      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base], { env, stdio: 'inherit', windowsHide: true })
+      const timer = setTimeout(() => child.kill(), 180_000)
+      try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0) }
+      finally {
+        clearTimeout(timer)
+        // A failing renderer check can exit while Copilot is still flushing its last log.
+        await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
+      }
+    }
+    console.log('PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
+  } finally { linux('cleanup', base) }
+} else {
+  const { app, BrowserWindow, dialog } = await import('electron')
+  // Run the real CLI with a disposable Linux home for its session state. Insert /usr/bin/env
+  // after --exec in this test process only. Keep the production executable, argv, cwd and Windows env.
+  assert.match(temporary, /^\/tmp\/desktop-wsl-\w{6}$/)
+  const { registerHooks } = await import('node:module')
+  const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
+  const isolated = `
+    import * as real from ${JSON.stringify(moduleUrl)}
+    export * from ${JSON.stringify(moduleUrl)}
+    export function wslLaunch(...args) {
+      const actual = real.wslLaunch(...args)
+      const index = actual.args.indexOf('--exec')
+      if (index < 0) throw Error('Expected a native WSL launch.')
+      actual.args.splice(index + 1, 0, '/usr/bin/env', 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')})
+      return actual
+    }`
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === './wsl-process.js') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(isolated) }
+      return nextResolve(specifier, context)
+    },
+  })
+  const data = join(workdir, 'userdata')
+  await mkdir(data, { recursive: true })
+  app.setPath('userData', data)
+  app.setPath('documents', workdir)
+  // Simulate a Windows host with no Copilot. Keep the actual distro and its native tools.
+  process.env.COPILOT_HOME = join(workdir, 'copilot-home')
+  process.env.COPILOT_DISABLE_KEYTAR = '1'
+  process.env.PATH = join(process.env.SystemRoot, 'System32')
+  for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
+  await mkdir(process.env.COPILOT_HOME, { recursive: true })
+  const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+  if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+    closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
+  dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
+  let win
+  const ui = code => win.webContents.executeJavaScript(code)
+  const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
+  const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
+  const element = selector => until(() => ui('Boolean(' + select(selector) + ')'), selector)
+  const click = async selector => { await element(selector); await ui(select(selector) + '.click()') }
+  const set = (selector, value) => ui(`(() => {
+    const e = ${select(selector)}
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), 'value').set.call(e, ${JSON.stringify(value)})
+    e.dispatchEvent(new Event(e.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+  })()`)
+  const processes = () => JSON.parse(linux('processes', temporary))
+  const root = location(temporary)
+  const capture = async file => writeFile(join(workdir, file + '.png'), (await win.webContents.capturePage()).toPNG())
+  async function run() {
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+    win = await until(() => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('index.html')), 'main window')
+    win.setContentSize(1360, 900)
+    await element('[aria-label="Add workspace"]')
+    if (phase === 'open') {
+      await click('[aria-label="Add workspace"]')
+      await ui('document.querySelectorAll("input[name=workspace-type]")[2].click()')
+      await element('#wsl-distro option[value="' + distro.guid + '"]')
+      await set('#wsl-distro', distro.guid)
+      await element('#wsl-folder:enabled')
+      await set('#wsl-folder', temporary)
+      await click('.wsl-path button:last-child')
+      await element('.wsl-folders button')
+      await capture('picker')
+      await click('.wsl-folders button')
+      await element('#wsl-folder:enabled')
+      assert.equal(await ui('document.querySelector("#wsl-folder").value'), root)
+      await click('.input-dialog-actions button[type=submit]')
+    }
+    const profile = await until(async () => (await ipc('getState')).profiles.find(p => p.wsl?.root === root), 'WSL profile')
+    const id = profile.id
+    assert.deepEqual(profile.wsl, { ...distro, root })
+    assert.equal(profile.path, null)
+    const live = async () => (await ipc('getState')).tabs.find(tab => tab.workspaceProfileId === id && tab.status === 'running')
+    if (phase === 'open') {
+      assert.equal((await ipc('getState')).tabs.length, 0)
+      await assert.rejects(ipc('pauseAutomatic', true, id), /Invalid pause control/)
+      const clis = await ipc('listSessionClis', id)
+      assert.ok(clis.find(row => row.cli === 'copilot')?.version)
+      assert.ok(processes().some(p => p.worker && p.isolated), 'The guest store must be isolated before starting Copilot.')
+      console.log('Linux Copilot found. Checking files and Git.')
+      await checkFiles(id)
+      await checkGit(id)
+      await checkTerminal(id)
+      await click('.workspace-new-session:enabled')
+      await element('.input-dialog-actions button[type=submit]:enabled')
+      await capture('new-session')
+      await click('.input-dialog-actions button[type=submit]')
+    }
+    if (phase === 'unavailable') {
+      await element('.session-stopped-notice')
+      const failure = await until(async () => (await ipc('getState')).tabs.find(t => t.wslLaunchProblem), 'specific WSL restore error')
+      assert.match(failure.wslLaunchProblem, /folder is missing or changed/)
+      assert.equal(failure.status, 'crashed')
+      assert.ok(!processes().some(p => p.session))
+      await element('.session-stopped-notice .primary-button')
+      await capture('missing')
+      linux('recover', temporary)
+      await click('.session-stopped-notice .primary-button')
+    }
+    const tab = await until(live, 'running WSL session')
+    assert.equal(tab.wslLaunchProblem, undefined)
+    assert.equal(tab.wslDistro, name)
+    assert.ok(tab.lastSessionId)
+    const proc = await until(() => processes().find(p => p.session), 'Linux CLI in project')
+    assert.ok(proc.isolated)
+    assert.ok(processes().every(p => !p.leaked))
+    if (phase === 'open') {
+      assert.equal(proc.session, '--session-id=' + tab.lastSessionId)
+      // The CLI can defer writing its event log until shutdown. Wait for its workspace record first.
+      await until(() => processes().some(p => p.session === proc.session && p.stored), 'Linux CLI workspace record')
+      await writeFile(join(workdir, 'session-id'), tab.lastSessionId)
+      await ipc('restartTab', tab.id)
+      const replacement = await until(live, 'restarted WSL session')
+      assert.equal(replacement.lastSessionId, tab.lastSessionId)
+      const next = await until(() => {
+        const list = processes()
+        if (!list.some(p => p.pid === proc.pid)) return list.find(p => p.session && p.stored && p.pid !== proc.pid)
+      }, 'replacement Linux CLI with the same conversation')
+      assert.ok(['--resume=', '--session-id='].some(flag => next.session === flag + tab.lastSessionId))
+    } else {
+      assert.equal(tab.lastSessionId, await readFile(join(workdir, 'session-id'), 'utf8'))
+      if (phase === 'unavailable') assert.equal(proc.session, '--resume=' + tab.lastSessionId)
+      else assert.ok(['--resume=', '--session-id='].some(flag => proc.session === flag + tab.lastSessionId))
+      const view = await ipc('gitOpen', id)
+      assert.equal(view.repos[0]?.state, 'ready', 'Trust survives reopening this exact distribution and folder')
+      await ipc('gitClose', id)
+    }
+    await until(async () => {
+      const screen = stripScreen((await ipc('getTabSnapshot', tab.id)).data)
+      assert.ok(await live(), 'The Linux CLI stopped unexpectedly. ' + screen.trim().slice(-320))
+      return screen.includes('Confirm folder trust') || /Copilot v?\d+\.\d+/.test(screen)
+    }, 'interactive Linux CLI')
+    console.log('Verified WSL session ' + phase)
+    app.quit()
+  }
+  async function checkFiles(id) {
+    const tools = action => ipc('toolsAction', id, action)
+    const project = state => state.projects.find(p => p.profileId === id)
+    const folder = project(await tools({ type: 'add', kind: 'folder' })).tabs.find(t => t.kind === 'folder')
+    const visibleFolder = () => element('.workspace-folder-panel:not([hidden]) .workspace-folder-entries')
+    await visibleFolder()
+    const listing = await ipc('listWorkspaceFolder', id, folder.id, '')
+    assert.ok(listing.entries.some(e => e.name === 'Nested' && e.kind === 'folder'))
+    assert.ok(!listing.entries.some(e => e.name === 'outside.txt'))
+    const open = path => ipc('openWorkspaceFolderFile', id, folder.id, path)
+    assert.equal((await open('outside.txt')).reason, 'outside-workspace')
+    assert.equal((await open('../private')).reason, 'outside-workspace')
+    const tabs = new Set()
+    for (const [path, text] of [['A.txt', 'Upper\n'], ['a.txt', 'lower\n'], ['large.txt', null]]) {
+      await tools({ type: 'select', id: folder.id })
+      await visibleFolder()
+      assert.equal((await open(path)).ok, true)
+      const tab = project(await ipc('toolsState')).tabs.find(t => t.file?.path === path)
+      tabs.add(tab.id)
+      const view = await ipc('fileRead', id, tab.id)
+      assert.equal(view.status, 'ok')
+      assert.equal(view.openable, false)
+      if (text === null) assert.equal(view.kind, 'other')
+      else assert.equal(view.text, text)
+    }
+    assert.equal(tabs.size, 3)
+    for (const tab of [folder.id, ...tabs]) await tools({ type: 'close', id: tab })
+  }
+  async function checkGit(id) {
+    const view = await ipc('gitOpen', id)
+    assert.equal(view.repos.length, 1, JSON.stringify(view.git))
+    const repo = view.repos[0]
+    assert.equal(repo.folder, root)
+    assert.equal(repo.state, 'needs-review')
+    const call = (method, ...args) => ipc(method, id, repo.id, ...args)
+    const trusted = await call('gitTrust', repo.configHash)
+    assert.equal(trusted.repos[0].state, 'ready', trusted.repos[0].error)
+    let status = await call('gitStatus')
+    const stage = async () => {
+      const file = status.untracked.find(e => e.path === 'A.txt')
+      const result = await call('gitStage', [file.id], status.generation)
+      assert.ok(result.ok, result.message)
+      status = result.status
+      assert.equal(status.staged[0].path, 'A.txt')
+    }
+    await stage()
+    assert.ok(await call('gitDiff', status.staged[0].id, true))
+    const unstaged = await call('gitUnstage', [status.staged[0].id], status.generation)
+    assert.ok(unstaged.ok, unstaged.message)
+    status = unstaged.status
+    await stage()
+    const commit = hash => call('gitCommit', 'Check WSL', status.generation, hash,
+      ...(hash ? [{ branch: status.summary.branch, headOid: status.summary.headOid }] : []))
+    const prompt = await commit(null)
+    assert.equal(prompt.reason, 'hooks-need-approval', prompt.message)
+    assert.equal(linux('hook', temporary), 'false')
+    status = prompt.status ?? status
+    const committed = await commit(prompt.hooksHash)
+    assert.ok(committed.ok, committed.message)
+    assert.equal(linux('hook', temporary), 'true')
+    assert.ok(await call('gitCommitDetails', committed.status.summary.headOid))
+    status = committed.status
+    const files = status.untracked.filter(e => ['a.txt', 'large.txt'].includes(e.path))
+    assert.equal(files.length, 2)
+    const both = await call('gitStage', files.map(e => e.id), status.generation)
+    assert.ok(both.ok, both.message)
+    status = both.status
+    const selected = status.staged.find(e => e.path === 'a.txt')
+    const next = await call('gitCommitSelected', [selected.id], 'Only the selected file', status.generation, null,
+      { branch: status.summary.branch, headOid: status.summary.headOid })
+    assert.ok(next.ok, next.message)
+    assert.deepEqual(next.status.staged.map(e => e.path), ['large.txt'])
+    await assert.rejects(call('gitSync', 'fetch'), /unavailable in WSL/)
+    await ipc('gitClose', id)
+    const tools = await ipc('toolsAction', id, { type: 'add', kind: 'git' })
+    await element('.git-tabs')
+    assert.equal(await ui('document.querySelector(".git-tabs").textContent.includes("Turns")'), false)
+    await capture('git')
+    const tool = tools.projects.find(p => p.profileId === id).tabs.find(t => t.kind === 'git')
+    await ipc('toolsAction', id, { type: 'close', id: tool.id })
+    console.log('Verified Linux Git config and hook approvals, diff, stage, unstage and commit.')
+  }
+  async function checkTerminal(id) {
+    const term = request => ipc('toolTerminal', id, request)
+    const tab = await term({ action: 'create', kind: 'wsl' })
+    assert.equal(tab.kind, 'wsl')
+    await term({ action: 'write', id: tab.id, text: 'printf "WSL-%s %s %s\\n" "$$" "$PWD" "$WSL_DISTRO_NAME"\r' })
+    const pid = await until(async () => {
+      const { output } = await term({ action: 'read', id: tab.id })
+      if (output.includes(root + ' ' + name)) return output.match(/WSL-(\d+)/)?.[1]
+    }, 'native shell and working folder')
+    assert.ok(processes().some(p => p.pid === pid && !p.leaked))
+    await term({ action: 'write', id: tab.id, text: 'exit\r' })
+    await until(async () => (await term({ action: 'read', id: tab.id })).status === 'exited', 'shell exit notification')
+    await until(() => processes().every(p => p.pid !== pid), 'Linux shell exit')
+    await until(() => ui('document.querySelector(".tool-terminal-footer")?.textContent.includes("Exited")'), 'rendered exit')
+    await term({ action: 'close', id: tab.id })
+    console.log('Verified Linux terminal, working folder and cleanup.')
+  }
+  void run().catch(async error => {
+    console.error(error)
+    if (win) await capture('failure').catch(() => {})
+    app.exit(1)
+  })
+}

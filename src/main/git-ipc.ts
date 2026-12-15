@@ -18,6 +18,9 @@ export interface GitIpcDeps {
   ipcMain: { handle(channel: string, listener: (event: never, ...args: unknown[]) => unknown): void }
   /** The service, or null once shutdown has begun. */
   service(): GitService | null
+  /** WSL runs this same handler table on Linux after the trusted window and profile checks here. */
+  workspaceGit?(profileId: string, sender: number, channel: string, args: unknown[]): Promise<unknown> | undefined
+  releaseWorkspaceGit?(sender: number): void
   /** Throws unless the frame is the app shell and no exclusive operation (migration) is running. */
   assertTrustedSender(event: GitIpcEvent): void
   isMainWindowSender(event: GitIpcEvent): boolean
@@ -110,14 +113,23 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     const id = event.sender.id
     if (watched.has(id)) return
     watched.add(id)
-    const release = (): void => { deps.service()?.unsubscribeAll(id) }
+    const release = (): void => { deps.service()?.unsubscribeAll(id); deps.releaseWorkspaceGit?.(id) }
     event.sender.on('render-process-gone', release)
     // Child-frame loads and vetoed navigations also start the loading spinner. Only a committed main navigation replaces the shell.
     event.sender.on('did-navigate', release)
     event.sender.on('destroyed', () => { release(); watched.delete(id) })
   }
   const handle = (channel: string, run: (service: GitService, event: GitIpcEvent, ...args: unknown[]) => unknown): void => {
-    deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => run(guard(event, args[0]), event, ...args))
+    deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => {
+      const service = guard(event, args[0])
+      if (deps.workspaceGit) {
+        const id = profileIdArg(args[0])
+        if (channel === 'desktop:git-open') watch(event)
+        const remote = deps.workspaceGit(id, event.sender.id, channel.slice('desktop:git-'.length), args)
+        if (remote) return remote
+      }
+      return run(service, event, ...args)
+    })
   }
 
   handle('desktop:git-open', (service, event, profileId: unknown) => {

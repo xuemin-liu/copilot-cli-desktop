@@ -75,6 +75,9 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
+if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === '/dist/src/main/wsl-worker.bundle.mjs')) {
+  throw new Error('Packaged application is missing the native WSL workspace helper')
+}
 if (!archiveEntries.some(entry => entry.replaceAll('\\', '/').endsWith('/@xterm/headless/lib-headless/xterm-headless.js'))) {
   throw new Error('Packaged application is missing the main process terminal parser')
 }

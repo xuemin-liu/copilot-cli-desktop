@@ -40,7 +40,8 @@ export interface GitRuntime {
 
 export interface GitServiceOptions {
   getRuntime(): Promise<GitRuntime | null>
-  trustStore: GitTrustStore
+  trustStore: Pick<GitTrustStore, keyof GitTrustStore>
+  unavailableMessage?: string
   /** Folder of a workspace profile, or null when the profile is unknown. */
   resolveProject(profileId: string): string | null
   /** One call per subscription whose project view changed. */
@@ -694,7 +695,7 @@ export class GitService {
     return {
       git: runtime
         ? { available: true, version: runtime.executable.version.text, supported: runtime.executable.supported, error: runtime.executable.supported ? null : `${runtime.executable.version.text} is older than the supported minimum (2.30)` }
-        : { available: false, version: null, supported: false, error: UNAVAILABLE_MESSAGE },
+        : { available: false, version: null, supported: false, error: this.options.unavailableMessage ?? UNAVAILABLE_MESSAGE },
       repos: [], truncated: false, notes: [], stale: false,
     }
   }

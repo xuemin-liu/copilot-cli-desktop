@@ -5012,7 +5012,7 @@ test('a stored session is listed in History by its prompts and reopens in its pr
   const added = await harness.request('desktop:open-session-history', FORK)
   const other = added.tabs.find((candidate) => candidate.lastSessionId === FORK)!
   const otherProfile = added.profiles.find((candidate) => candidate.id === other.workspaceProfileId)!
-  assert.ok(sameFolderText(otherProfile.path, elsewhere), otherProfile.path)
+  assert.ok(sameFolderText(otherProfile.path, elsewhere), otherProfile.path ?? 'missing folder')
   assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, elsewhere), harness.spawns.at(-1)!.cwd)
   await assert.rejects(async () => harness.request('desktop:open-session-history', 'not-a-session'), /Invalid session id/)
 }))
@@ -6886,7 +6886,7 @@ async function linkedWorktree(directory: string, name: string, branch: string): 
   return realPathNative(root)
 }
 
-const sameFolderText = (left: string, right: string): boolean => left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
+const sameFolderText = (left: string | null, right: string): boolean => left !== null && left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
 
 test('a new session can start in an existing worktree of the project, and restarts and restores there', async () => {
   await fixture(async (harness, directory) => {
@@ -7500,10 +7500,10 @@ test('a repaired folder that is gone by the time the settings are written leaves
   }
   await refused
   const state = await harness.request('desktop:get-state')
-  assert.ok(sameFolderText(state.profiles[0]!.path, project), state.profiles[0]!.path)
+  assert.ok(sameFolderText(state.profiles[0]!.path, project), state.profiles[0]!.path ?? 'missing folder')
   await harness.flushConfig()
   const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
-  assert.ok(sameFolderText(saved.profiles[0]!.path, project), saved.profiles[0]!.path)
+  assert.ok(sameFolderText(saved.profiles[0]!.path, project), saved.profiles[0]!.path ?? 'missing folder')
   assert.equal(harness.spawns.length, 0)
 }))
 

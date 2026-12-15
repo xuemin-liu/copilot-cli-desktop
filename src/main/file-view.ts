@@ -163,7 +163,7 @@ export function normalizeRelativePath(value: unknown): string | null {
  * names differ only by case, where the file system allows that, get two.
  */
 export function fileTabKey(root: string, path: string): string {
-  return JSON.stringify([hostPath.resolve(root), path])
+  return JSON.stringify([root.startsWith('wsl:') ? root : hostPath.resolve(root), path])
 }
 
 /** Whether two paths are the same folder on disk, told by device and file number, not by how the names are spelled. */
@@ -279,7 +279,7 @@ export async function readOpened(file: OpenedFile, limit: number): Promise<Uint8
 }
 
 /** Read a file for its tab. `known` is the copy the tab already shows: an unchanged file is not read again. */
-export async function readFileView(root: string, relative: string, known?: string | null, hooks?: OpenHooks): Promise<FileViewResult> {
+export async function readFileView(root: string, relative: string, known?: string | null, hooks?: OpenHooks, remoteLimit?: number): Promise<FileViewResult> {
   const opened = await openInRoot(root, relative, hooks)
   if (!opened.ok) return { status: opened.reason }
   const file = opened.file
@@ -292,7 +292,9 @@ export async function readFileView(root: string, relative: string, known?: strin
     // only ever revealed.
     const facts: FileFacts = { path: file.absolute, name, size: file.size, mtimeMs: file.mtimeMs, revision: file.revision, openable: type.kind !== 'other' && canOpenWithDefaultApp(name) }
     if (type.kind === 'other') return { ...facts, status: 'ok', kind: 'other', reason: type.reason ?? 'unsupported' }
-    const limit = LIMITS[type.kind]
+    // The WSL helper runs from memory with a bounded pipe and has no email worker on disk.
+    if (remoteLimit !== undefined && type.kind === 'eml') return { ...facts, status: 'ok', kind: 'other', reason: 'unsupported' }
+    const limit = Math.min(LIMITS[type.kind], remoteLimit ?? Infinity)
     if (file.size > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }
     const bytes = head.length < SNIFF_BYTES ? head : await readOpened(file, limit)
     if (bytes.length > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }

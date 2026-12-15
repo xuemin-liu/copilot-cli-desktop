@@ -167,7 +167,7 @@ export class MigrationService {
     await optionalRead(join(this.deps.roots.desktop, 'desktop.json'))
     const config = await readDesktopConfig(join(this.deps.roots.desktop, 'desktop.json'))
     return { version: 1, createdAt: new Date().toISOString(), platform: process.platform, appVersion: this.deps.appVersion,
-      cliVersion: this.deps.cliVersion(), projects: config.profiles.map((p) => ({ id: p.id, name: p.name, sourcePath: p.path })), entries: [],
+      cliVersion: this.deps.cliVersion(), projects: config.profiles.filter(p => !p.wsl).map((p) => ({ id: p.id, name: p.name, sourcePath: p.path })), entries: [],
       warnings: ['ZIP archives can contain private instructions, source material, and scripts. Review the file list before sharing.', 'History migration is unavailable until CLI restore formats are verified. Credentials, cached plugins, approvals, and account-level state are excluded.'] }
   }
   async inventory(selection: MigrationSelection): Promise<MigrationInventory> {

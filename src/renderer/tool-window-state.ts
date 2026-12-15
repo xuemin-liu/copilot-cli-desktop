@@ -6,6 +6,7 @@ export interface ToolWindowState {
   profileId: string
   tab: ToolTab
   folder: string | null
+  wsl?: boolean
   general: boolean
   worktreeSessions: WorktreeSession[]
   /** The owning session's worktree, for a session's own Git tab. */

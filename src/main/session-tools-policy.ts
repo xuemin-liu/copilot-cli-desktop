@@ -1,10 +1,10 @@
 import type { DesktopSessionTab } from './types.js'
 
 export type SessionToolsPolicy = Partial<Pick<DesktopSessionTab,
-  'cli' | 'otherCliConfig' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset'>>
+  'cli' | 'otherCliConfig' | 'wslDistro' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset'>>
 
 export function sessionBrowserAllowed(session: SessionToolsPolicy | undefined): boolean {
-  if (!session || session.remote || session.sideChat || session.reviewer || session.tempReviewer
+  if (!session || session.wslDistro || session.remote || session.sideChat || session.reviewer || session.tempReviewer
     || session.sessionPermissionPreset === 'read-only') return false
   if (session.cli === 'codex') return session.otherCliConfig?.sandbox !== 'read-only'
   return session.otherCliConfig?.approval !== 'plan'

@@ -158,6 +158,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
                 {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              {tab.wslDistro && <span className="side-chat-badge">WSL · {tab.wslDistro}</span>}
               {tab.id === main?.id && chatControl}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
@@ -168,7 +169,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
               )}
               {onOpenBrowser && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-browser-toggle" aria-expanded={browserOpenId === tab.id} aria-label="Open browser"
                 title="Browser" onClick={() => onOpenBrowser(tab.id)}><BrowserIcon /></button>}
-              {(desktopControlAllowed || desktopControl[tab.id]?.enabled) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (
+              {!tab.wslDistro && (desktopControlAllowed || desktopControl[tab.id]?.enabled) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (
                 <DesktopControlToggle view={desktopControl[tab.id]} open={desktopPanels.has(tab.id)} onToggle={() => toggleDesktopPanel(tab.id)} />
               )}
               {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown(tab)}
@@ -186,7 +187,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
                 <span className="side-chat-badge" title="Sandboxed pull request review session">PR reviewer</span>
               ) : tab.sideChat ? (
                 <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>{tab.cli === 'codex' ? 'Read-only sandbox' : 'Read/search only'}</span>
-              ) : !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
+              ) : !tab.wslDistro && !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
                 <button type="button" className="icon-button session-fork" aria-label="Fork into side chat"
                   disabled={busy || !canOpenTab || side !== null || !tab.canFork || tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed'}
                   title={!tab.canFork
