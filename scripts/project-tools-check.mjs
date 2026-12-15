@@ -80,10 +80,31 @@ if (!process.versions.electron) {
     const sharedFolderId = state().activeId
     currentSession = 's1'
     await action({ type: 'select', id: sharedFolderId })
+    tools.showProject('p1')
+    const sharedSelection = () => tools.workspaceFolderSelection('p1', sharedFolderId)
+    const beforeSwitch = sharedSelection()
     currentSession = 's2'
     await action({ type: 'select', id: sharedFolderId })
+    const secondSelection = sharedSelection()
     currentSession = 's1'
-    assert.equal(tools.workspaceFolderSelection('p1', sharedFolderId).owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    const restoredSelection = sharedSelection()
+    assert.equal(restoredSelection.owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    assert.equal(restoredSelection.selectionRevision, beforeSwitch.selectionRevision, 'the first session keeps its Chat selection stamp')
+    assert.notEqual(restoredSelection.openRevision, beforeSwitch.openRevision, 'returning to the same Folder still cancels old file opens')
+    const cancelOpen = expectedOwnerId => action({ type: 'cancel-folder-open', id: sharedFolderId, expectedOwnerId })
+    await assert.rejects(cancelOpen(secondSelection.owner), /active session changed/)
+    assert.equal(sharedSelection().openRevision, restoredSelection.openRevision)
+    await cancelOpen(restoredSelection.owner)
+    assert.notEqual(sharedSelection().openRevision, restoredSelection.openRevision, 'Chat cancels the current owner’s pending open')
+    await tools.action('p1', { type: 'add', kind: 'folder' }, { sessionId: 's2', ownerId: secondSelection.owner })
+    assert.equal(sharedSelection().selectionRevision, restoredSelection.selectionRevision, 'adding a background tool leaves the foreground stamp alone')
+    currentSession = 's2'
+    tools.showProject('p1')
+    assert.ok(state().selectionRevision > secondSelection.selectionRevision, 'the background tool takes over from its own Chat')
+    assert.notEqual(state().activeId, sharedFolderId)
+    await action({ type: 'close', id: state().activeId })
+    currentSession = 's1'
+    tools.showProject(null)
     const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
     tools.openFile('p1', outerLocation, { dock: true, originFolderId: sharedFolderId })
     const savedFileId = state().activeId

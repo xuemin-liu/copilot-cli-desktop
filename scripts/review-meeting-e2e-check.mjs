@@ -381,30 +381,33 @@ class AgyStub {
       const toolsAction = action => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(project.id)}, ${JSON.stringify(action)})`)
       const folderId = await toolsAction({ type: 'add', kind: 'folder' }).then(state => state.projects.find(entry => entry.profileId === project.id).activeId)
       await until('the workspace folder to list its files', () => ui(`Boolean(document.querySelector('.workspace-folder-panel:not([hidden]) [title="service.ts"]'))`))
-      const originalRealpath = fileSystem.realpath
-      let entered, resume
-      const started = new Promise(done => { entered = done })
-      const pause = new Promise(done => { resume = done })
-      fileSystem.realpath = async (path, ...args) => {
-        if (path === repo) {
+      const checkCanceledOpen = async (id, whilePaused, message) => {
+        const originalRealpath = fileSystem.realpath
+        let entered, resume
+        const started = new Promise(done => { entered = done })
+        const pause = new Promise(done => { resume = done })
+        fileSystem.realpath = async (path, ...args) => {
+          if (path === repo) {
+            fileSystem.realpath = originalRealpath
+            syncBuiltinESMExports()
+            entered()
+            await pause
+          }
+          return originalRealpath(path, ...args)
+        }
+        syncBuiltinESMExports()
+        const opening = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(project.id)}, ${JSON.stringify(id)}, 'service.ts')`)
+        try {
+          await Promise.race([started, opening.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
+          await whilePaused()
+        } finally {
           fileSystem.realpath = originalRealpath
           syncBuiltinESMExports()
-          entered()
-          await pause
+          resume()
         }
-        return originalRealpath(path, ...args)
+        assert.deepEqual(await opening, { ok: false, reason: 'canceled' }, message)
       }
-      syncBuiltinESMExports()
-      const opening = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(project.id)}, ${JSON.stringify(folderId)}, 'service.ts')`)
-      try {
-        await Promise.race([started, opening.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
-        await openChat(ui)
-      } finally {
-        fileSystem.realpath = originalRealpath
-        syncBuiltinESMExports()
-        resume()
-      }
-      assert.deepEqual(await opening, { ok: false, reason: 'canceled' }, 'choosing Chat cancels an open from the selected folder')
+      await checkCanceledOpen(folderId, () => openChat(ui), 'choosing Chat cancels an open from the selected folder')
       assert.equal(await ui(`document.querySelector(${JSON.stringify(chatTab)}).getAttribute('aria-selected')`), 'true')
       await toolsAction({ type: 'close', id: folderId })
       const toolsProject = await toolsAction({ type: 'add', kind: 'browser' }).then(state => state.projects.find(entry => entry.profileId === project.id))
@@ -511,13 +514,37 @@ class AgyStub {
       // Peek closed the details: the seat's own Hide is reached by opening them again.
       await until('Hide in the reviewer run\'s details', () => ui(clickStripButton('Hide')))
 
+      const addFolder = async () => {
+        const result = await toolsAction({ type: 'add', kind: 'folder' })
+        return result.projects.find(entry => entry.profileId === project.id).activeId
+      }
+      const activate = id => ui(`window.copilotDesktop.activateTab(${JSON.stringify(id)})`)
+      const folderSelected = id => ui(`Boolean(document.querySelector('[role="tab"][data-tab-id="${id}"][aria-selected="true"]'))`)
+      const hostFolder = await addFolder()
+      await until('the host Folder to be selected', () => folderSelected(hostFolder))
+      await openChat(ui)
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Another session', { cli: 'antigravity' })`)
       const other = await until('another active session', async () => (await getState()).tabs.find(tab => tab.title === 'Another session' && tab.status === 'running'))
       await until('the host Chat tab to leave the strip when switching sessions', () => ui(`!document.querySelector(${JSON.stringify(chatTab)})`))
       await openChat(ui)
       assert.equal(await ui(`document.querySelectorAll('.session-chat-message-answer').length`), 0, 'another session gets its own chat')
+      const otherFolder = await addFolder()
+      await until('the other session to select Folder over Chat', () => folderSelected(otherFolder))
+      await activate(chatHost.id)
+      await until('the host Chat tab to come back with its session', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)
+        && document.querySelector('.session-chat-header h2')?.textContent === 'Chat host'`))
+      assert.ok(await ui(`document.querySelectorAll('.session-chat-message-answer').length`) > 0, 'the host Chat shows its own conversation again')
+      assert.equal(await ui(`document.activeElement?.matches(${JSON.stringify(composer)}) ?? false`), false, 'coming back to a session does not move focus into its Chat')
+      await toolsAction({ type: 'select', id: hostFolder })
+      await until('the host Folder to reopen', () => folderSelected(hostFolder))
+      await checkCanceledOpen(hostFolder, async () => {
+        await activate(other.id)
+        await until('the other session to keep Folder selected over Chat', () => folderSelected(otherFolder))
+        await activate(chatHost.id)
+        await until('the host Folder to remain selected', () => folderSelected(hostFolder))
+      }, 'returning to the same Folder does not revive a pending file open')
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(other.id)})`)
-      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(chatHost.id)})`)
+      await toolsAction({ type: 'close', id: hostFolder })
       await openChat(ui)
       await ui(`window.copilotDesktop.popOutTab(${JSON.stringify(chatHost.id)})`)
       const detached = await until('the detached chat host', () => BrowserWindow.getAllWindows().find(window => window !== main && window.getTitle().startsWith('Chat host')))
