@@ -6,13 +6,15 @@ font zoom, context-menu paste, and focus handling, plus **Add to prompt** for th
 selection or recent output. No destination session needs to be selected.
 
 Local terminals open PowerShell on Windows or the configured shell on macOS/Linux in the owning session’s working folder or worktree. Workspace shells default to the project folder. Splits and reconnects reuse the tab’s starting folder.
-WSL opens the default distribution or the distribution you enter. **SSH** offers saved MyTerminal connections
+In a Windows project, WSL opens the default distribution or the distribution you enter. In a
+[WSL workspace](../README.md#wsl-workspaces), **WSL terminal** opens the selected Linux folder in that
+workspace’s distribution. Splits and restarts use the same folder and distribution. **SSH** offers saved MyTerminal connections
 with password/private-key authentication and optional jump hosts. Credentials use the OS credential store;
 the renderer receives presence flags, not saved passwords. New or changed host fingerprints require verification.
 The **OpenSSH (native)** form remains available for existing config aliases and native authentication prompts.
 WSL and native OpenSSH must be installed to use those options.
 
-WSL offers the installed distributions as suggestions, with manual entry still available. Saved SSH connections
+Standalone WSL terminals offer the installed distributions as suggestions, with manual entry still available. Saved SSH connections
 reuse MyTerminal's searchable, collapsible groups and right-click Edit, Save a copy and Delete actions.
 The connection toolbar exports connections without credentials; Settings & backup provides the full backup.
 In the SSH dialog, **Connect** opens a temporary connection without saving it. Its credentials stay in memory
@@ -88,8 +90,9 @@ sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID
 sh "$COPILOT_DESKTOP_TERMINAL_HELPER" request /path/request.json
 ```
 
-WSL uses a small wrapper around Windows PowerShell to reach the Windows listener under both NAT and mirrored
-networking. Local/WSL terminal shells receive the helper automatically. Remote SSH shells do not receive the
+In a Windows project, standalone WSL terminals use a small wrapper around Windows PowerShell to reach the Windows listener
+under both NAT and mirrored networking. Local and standalone WSL terminal shells receive the helper automatically.
+Native WSL workspaces and remote SSH shells do not receive the
 desktop's local helper/token; the CLI can still read and write their SSH terminal by ID from the desktop.
 The same commands are available through `copilot-desktop terminal` when that executable is on PATH.
 

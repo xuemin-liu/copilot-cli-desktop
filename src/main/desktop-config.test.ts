@@ -128,7 +128,7 @@ test('the workspace reviewer override is its own setting: upgraded, kept off wit
     Object.assign(empty, { reviewerOverride: true, reviewerEntries: [] })
     await writeDesktopConfig(filename, config)
     const loaded = await readDesktopConfig(filename)
-    const byPath = (path: string) => loaded.profiles.find((profile) => profile.path.endsWith(path))!
+    const byPath = (path: string) => loaded.profiles.find((profile) => profile.path?.endsWith(path))!
     assert.equal(byPath('off').reviewerOverride, false)
     assert.deepEqual(byPath('off').inactiveReviewerEntries, own, 'the same entries, order, models and efforts come back')
     assert.equal(byPath('off').reviewerEntries, undefined, 'an older build sees no list to run')

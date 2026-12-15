@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { antigravityDataRoot, claudeConfigRoot, codexSessionsRoot } from './agent-cli.js'
+import { copilotSessionRoot } from './session-fork.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
+import type { WslSession } from './wsl-protocol.js'
+
+// Runs in the Linux CI job as well as in a local distro. Only --version and --help reach these fixtures.
+test('Linux CLI launch and resume use native settings and verified guest stores', { skip: process.platform !== 'linux' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'wsl-native-cli-'))
+  const original = process.env
+  const bin = join(home, '.local', 'bin')
+  // os.homedir() can still consult the real user when process.env is replaced. Specify every CLI store.
+  process.env = { HOME: home, PATH: bin, COPILOT_HOME: join(home, '.copilot'), CLAUDE_CONFIG_DIR: join(home, '.claude'),
+    CODEX_HOME: join(home, '.codex'), ANTIGRAVITY_GEMINI_DIR: join(home, '.gemini') }
+  t.after(async () => { process.env = original; await rm(home, { recursive: true, force: true }) })
+  for (const folder of [copilotSessionRoot(process.env), claudeConfigRoot(), codexSessionsRoot(), antigravityDataRoot()]) {
+    assert.ok(folder.startsWith(home + '/'), 'Session stores must be in the disposable fixture')
+  }
+  const cwd = join(home, 'Project with spaces')
+  const write = async (path: string, text: string) => {
+    assert.ok(path.startsWith(home + '/'))
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, text, { mode: 0o700 })
+  }
+  await mkdir(cwd)
+  for (const name of ['copilot', 'claude', 'codex', 'agy']) await write(join(bin, name), [
+    '#!/bin/sh', 'case "$1" in', '  --version) echo 1.2.3 ;;',
+    '  --help) echo "--session-id --name --model --no-alt-screen --available-tools"; echo "-C <directory>" ;;',
+    '  *) exit 1 ;;', 'esac', '',
+  ].join('\n'))
+  await write(join(bin, 'windows.exe'), '#!/bin/sh\nexit 1\n')
+  await symlink(join(bin, 'windows.exe'), join(bin, 'shim'))
+  assert.equal(await nativeProgram('shim', process.env), null)
+  const choices = await linuxClis()
+  assert.equal(choices.length, 4)
+  assert.ok(choices.every(choice => choice.version === '1.2.3'))
+  const request: WslSession = { cli: 'copilot', title: 'Linux $project', preset: 'default',
+    launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG, model: 'test-model' }, resumeMode: 'new', id: null }
+  const copilot = await linuxSession(cwd, request)
+  const id = copilot.sessionId!
+  assert.equal(copilot.program, join(bin, 'copilot'))
+  assert.ok(copilot.args.includes('--name=Linux $project'))
+  assert.ok(copilot.args.includes('--session-id=' + id))
+  assert.ok(copilot.args.includes('test-model'))
+  const empty = await linuxSession(cwd, { ...request, id, title: 'Project "two"' })
+  assert.ok(empty.args.includes('--session-id=' + id))
+  assert.ok(!empty.args.some(arg => arg.startsWith('--name=')))
+  await assert.rejects(linuxSession(cwd, { ...request, resumeMode: 'picker' }), /picker/)
+  await assert.rejects(linuxSession(cwd, { ...request, launch: { ...request.launch, worktree: true } }), /Worktrees/)
+  await write(join(copilotSessionRoot(process.env), id, 'events.jsonl'),
+    JSON.stringify({ type: 'session.start', data: { startTime: '2026-01-01T00:00:00Z', context: { cwd } } }) + '\n')
+  const resumed = await linuxSession(cwd, { ...request, id })
+  assert.ok(resumed.args.includes('--resume=' + id) && resumed.args.includes(cwd))
+  assert.ok(!resumed.args.includes('test-model'))
+  await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, id }), /no longer belongs/)
+
+  const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })
+  assert.deepEqual(claude.args, ['--model', 'test-model', '--session-id', claude.sessionId])
+  await write(join(claudeConfigRoot(), 'projects', 'folder', claude.sessionId + '.jsonl'), JSON.stringify({ cwd }) + '\n')
+  assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--resume', claude.sessionId])
+  await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', config: { approval: 'plan' } }), /settings/)
+
+  const scans = new LinuxDiscoveries()
+  for (const cli of ['codex', 'antigravity'] as const) {
+    const scan = { op: 'discovery', cli, key: randomUUID() } as const
+    const id = randomUUID()
+    assert.equal((await linuxSession(cwd, { ...request, cli })).sessionId, null)
+    await scans.run(cwd, { ...scan, action: 'start' })
+    assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), null)
+    if (cli === 'codex') {
+      const day = new Date()
+      const dir = join(codexSessionsRoot(), String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'))
+      await write(join(dir, 'rollout-now-' + id + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n')
+    } else {
+      const root = antigravityDataRoot()
+      await write(join(root, 'conversations', id + '.pb'), 'payload')
+      const db = new DatabaseSync(join(root, 'conversation_summaries.db'))
+      try {
+        db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)')
+        db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run(id, JSON.stringify([pathToFileURL(cwd).href]))
+      } finally { db.close() }
+    }
+    assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), id)
+    await scans.run(cwd, { ...scan, action: 'cancel' })
+    await assert.rejects(scans.run(cwd, { ...scan, action: 'check' }), /disconnected/)
+    const saved = await linuxSession(cwd, { ...request, cli, id })
+    assert.deepEqual(saved.args, cli === 'codex' ? ['--no-alt-screen', 'resume', id] : ['--conversation', id])
+    await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, cli, id }), /could not verify/i)
+  }
+})

@@ -1,0 +1,161 @@
+// Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { realpathSync } from 'node:fs'
+import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readFileView } from './file-view.js'
+import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
+import { discoverRepos } from './git-discovery.js'
+import { registerGitIpc } from './git-ipc.js'
+import { GitService, type GitServiceOptions } from './git-service.js'
+import { GitRunner, resolveGitExecutable } from './git-runner.js'
+import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
+import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslRequest } from './wsl-protocol.js'
+
+const profileId = process.argv[2]!
+const root = process.argv[3]!
+const picker = profileId === 'picker'
+if (process.platform !== 'linux' || (!picker && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+  throw new Error('Invalid Linux workspace.')
+}
+
+function send(message: unknown): void {
+  if (!stopping) process.stdout.write(encodeFrame(message))
+}
+
+async function browse(path: string | null): Promise<WslDirectory> {
+  const requested = path ?? homedir()
+  if (!validLinuxRoot(requested)) throw new Error('Enter an absolute Linux folder such as /home/user/project.')
+  const folder = await realpath(requested)
+  if (!validLinuxRoot(folder)) throw new Error('Invalid Linux folder.')
+  const folders: string[] = []
+  let count = 0
+  for await (const entry of await opendir(folder)) {
+    if (++count > 5000 || folders.length === 500) break
+    if (entry.isDirectory() && validLinuxRoot(join(folder, entry.name))) folders.push(entry.name)
+  }
+  return { path: folder, folders: folders.sort((a, b) => a.localeCompare(b)), truncated: count > 5000 || folders.length === 500 }
+}
+
+async function verifyRoot(): Promise<void> {
+  if (await realpath(root).catch(() => null) !== root || !(await stat(root)).isDirectory()) {
+    throw new Error('The Linux workspace folder is missing or changed. Restore it or open a new WSL workspace.')
+  }
+}
+
+// The only host callback is a namespaced trust lookup/update. All Git commands, checks and files stay on Linux.
+let approvalId = 0
+const approvals = new Map<number, (value: boolean | null) => void>()
+function approval(action: TrustAction, folder: string, hash: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const id = ++approvalId
+    const timer = setTimeout(() => { approvals.delete(id); reject(new Error('WSL Git approval timed out.')) }, 10_000)
+    approvals.set(id, value => {
+      clearTimeout(timer)
+      approvals.delete(id)
+      if (value === null) reject(new Error('Could not access WSL Git approvals.'))
+      else resolve(value)
+    })
+    send({ event: 'approval', id, action, folder, hash })
+  })
+}
+const trustStore: GitServiceOptions['trustStore'] = {
+  isTrusted: (folder, hash) => approval('isTrusted', folder, hash),
+  areIncludesApproved: (folder, hash) => approval('areIncludesApproved', folder, hash),
+  areHooksApproved: (folder, hash) => approval('areHooksApproved', folder, hash),
+  trust: async (folder, hash) => { await approval('trust', folder, hash) },
+  approveIncludes: async (folder, hash) => { await approval('approveIncludes', folder, hash) },
+  approveHooks: async (folder, hash) => { await approval('approveHooks', folder, hash) },
+}
+
+let hooks: string | undefined
+const git = new GitService({
+  trustStore,
+  unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
+  resolveProject: id => id === profileId && !picker ? root : null,
+  getRuntime: async () => {
+    const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
+    if (!executable) return null
+    hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
+    return { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: hooks }) }
+  },
+  discover: async (folder, options) => {
+    const result = await discoverRepos(folder, options)
+    result.repos = result.repos.filter(repo => repo.root === root || repo.root.startsWith(root === '/' ? '/' : root + '/'))
+    return result
+  },
+  onChanged: (sender, _profileId, view) => send({ event: 'changed', sender, view }),
+  onProgress: (sender, _profileId, progress) => send({ event: 'progress', sender, progress }),
+})
+
+// Reuse the exact same argument validators, subscription ownership and stale-write checks as local Git.
+const handlers = new Map<string, (event: never, ...args: unknown[]) => unknown>()
+registerGitIpc({
+  ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+  service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
+})
+
+const discoveries = new LinuxDiscoveries()
+
+async function handle(request: WslRequest): Promise<unknown> {
+  if (picker && request.op === 'browse') return browse(request.path)
+  if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
+  if (request.op === 'pause') return git.setPaused(request.paused)
+  if (request.op === 'git') {
+    const { channel, sender, args } = request
+    if (!wslGitCommands.has(channel) || args[0] !== profileId) throw new Error('Unsupported WSL Git operation.')
+    const handler = handlers.get('desktop:git-' + channel)
+    if (!handler) throw new Error('Unknown Git action.')
+    // Register open synchronously so a close arriving during resolution cancels that exact subscription.
+    if (channel === 'open') {
+      if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
+    } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
+    return handler({ sender: { id: sender, on() {} } } as never, ...args)
+  }
+  await verifyRoot()
+  switch (request.op) {
+    case 'clis': return linuxClis()
+    case 'launch': return linuxSession(root, request.session)
+    case 'discovery': return discoveries.run(root, request)
+    case 'list': return listWorkspaceFolder(root, request.path)
+    case 'open': {
+      const file = await workspaceFolderEntry(root, request.path, 'file')
+      return file.ok ? { ok: true, path: file.canonical } : file
+    }
+    case 'read': {
+      const entry = await workspaceFolderEntry(root, request.path, 'file')
+      if (!entry.ok) return { status: entry.reason === 'outside-workspace' ? 'outside' : 'missing' }
+      const result = await readFileView(root, entry.canonical, request.known, undefined, 2 * 1024 * 1024)
+      if (result.status !== 'ok') return result
+      return { ...result, openable: false, ...('bytes' in result ? { bytes: Buffer.from(result.bytes).toString('base64') } : {}) }
+    }
+    default: throw new Error('Unknown WSL operation.')
+  }
+}
+
+let stopping = false
+async function stop(): Promise<void> {
+  if (stopping) return
+  stopping = true
+  for (const done of approvals.values()) done(null)
+  await git.dispose().catch(() => {})
+  if (hooks) await rmdir(hooks).catch(() => {})
+  process.exit()
+}
+
+const reader = new FrameReader(({ id, request, approvalResult }) => {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
+  if (approvalResult !== undefined) {
+    approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
+    return
+  }
+  void handle(request as WslRequest).then(result => send({ id, result })).catch(error => {
+    send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
+  })
+})
+process.stdin.on('data', (chunk: Buffer) => { try { reader.push(chunk) } catch { void stop() } })
+process.stdin.on('end', stop).on('error', stop)
+process.stdout.on('error', stop)
+process.on('SIGHUP', stop).on('SIGTERM', stop)
+send({ event: 'ready' })

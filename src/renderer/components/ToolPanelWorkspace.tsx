@@ -76,7 +76,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
   const nextViews = reconcileGitViews(gitViews, project, sessions)
   if (nextViews !== gitViews) setGitViews(nextViews)
-  const prompt = resolveToolPanelPromptTarget({
+  const prompt = profile?.wsl ? null : resolveToolPanelPromptTarget({
     projectProfileId: project.profileId,
     activeProfileId: desktop.activeProfileId,
     activeTabId: desktop.activeTabId,
@@ -194,7 +194,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       <button type="button" onClick={() => action({ type: 'add', kind: 'new' })}>New tab</button>
     </div>}
     {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} tabId={tab.id}
-      profileId={project.profileId} folder={profile?.path} general={Boolean(profile?.general)} recent={tools.recent ?? []}
+      profileId={project.profileId} folder={profile?.path ?? undefined} wsl={profile?.wsl?.name} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
     {selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
@@ -214,7 +214,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       const owner = sessions.find(session => view.ownerId && session.browserProfileId === view.ownerId)
       const active = shown && view.tabId !== null && view.tabId === selected?.id
       return <div key={view.key} className="tool-git-host" hidden={!active} role="tabpanel" id={view.tabId ? `tool-content-${view.tabId}` : undefined}>
-        <GitPanel embedded active={active} profileId={project.profileId} folder={profile?.path} selectionKey={view.selectionKey} promptTarget={promptTarget} toolTabId={view.tabId ?? undefined}
+        <GitPanel embedded active={active} profileId={project.profileId} folder={profile?.wsl?.root ?? profile?.path ?? undefined} wsl={!!profile?.wsl} selectionKey={view.selectionKey} promptTarget={promptTarget} toolTabId={view.tabId ?? undefined}
           sessionWorktreePath={owner?.worktree?.path ?? owner?.launchWorktreePath}
           worktreeSessions={sessions.flatMap(tab => tab.worktree ? [{ path: tab.worktree.path, title: tab.title }] : [])}
           onClose={() => { if (view.tabId) action({ type: 'close', id: view.tabId }) }} />
@@ -241,8 +241,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   </aside>
 }
 
-function ToolLauncher({ tabId, profileId, folder, general, recent, shown, action }: {
-  tabId: string; profileId: string; folder: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
+function ToolLauncher({ tabId, profileId, folder, wsl, general, recent, shown, action }: {
+  tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
 }): JSX.Element | null {
   const terminalProject = useMemo(() => projectTerminal(profileId), [profileId])
   const [distros, setDistros] = useState<string[]>([])
@@ -256,23 +256,23 @@ function ToolLauncher({ tabId, profileId, folder, general, recent, shown, action
   }, [terminalProject, shown, connection])
   const [host, setHost] = useState(''), [username, setUsername] = useState(''), [port, setPort] = useState(''), [identityFile, setIdentityFile] = useState(''), [distro, setDistro] = useState('')
   if (!shown) return null
-  const hasLocalFolder = Boolean(folder && (isWindows ? /^[A-Za-z]:[\\/]/.test(folder) : folder.startsWith('/')))
+  const hasLocalFolder = !!wsl || Boolean(folder && (isWindows ? /^[A-Za-z]:[\\/]/.test(folder) : folder.startsWith('/')))
   return <div id={`tool-content-${tabId}`} role="tabpanel" className="tool-launcher">
     <h2>New tab</h2>
     <form onSubmit={event => { event.preventDefault(); action({ type: 'add', kind: 'browser', replaceId: tabId, ...(address.trim() ? { url: address.trim() } : {}) }); setAddress('') }}>
       <input aria-label="New browser URL" placeholder="localhost:3000 or example.com" value={address} onChange={event => setAddress(event.target.value)} />
       <button type="submit">Open browser</button>
     </form>
-    <div className="tool-launcher-types">{TOOL_TYPES.map(type => <button type="button" key={type.kind}
+    <div className="tool-launcher-types">{TOOL_TYPES.filter(type => !wsl || type.kind !== 'local').map(type => <button type="button" key={type.kind}
       disabled={(type.kind === 'git' && general) || (type.kind === 'folder' && !hasLocalFolder)}
       title={type.kind === 'git' && general ? 'Git requires a project folder' : type.kind === 'folder' && !hasLocalFolder ? 'Workspace Folder requires a local workspace folder' : type.description}
       onClick={() => {
-        if (type.kind === 'ssh' || type.kind === 'wsl') setConnection(type.kind)
+        if (type.kind === 'ssh' || (type.kind === 'wsl' && !wsl)) setConnection(type.kind)
         else action({ type: 'add', kind: type.kind, replaceId: tabId })
       }}>
         <type.icon size={16} strokeWidth={1.5} aria-hidden="true" focusable="false" />
         <strong>{type.label}</strong>
-        <span>{type.description}</span>
+        <span>{wsl && type.kind === 'wsl' ? 'Open a shell here in ' + wsl : wsl && type.kind === 'git' ? 'Linux changes, staging and commits' : type.description}</span>
       </button>)}</div>
     {connection === 'ssh' && <MyTerminalConnections profileId={profileId} connect={terminal => action({ type: 'add', kind: 'ssh', replaceId: tabId, terminal })} />}
     {connection && <form className="tool-connection-form" aria-label={connection === 'ssh' ? 'SSH connection' : 'WSL connection'} onSubmit={event => {

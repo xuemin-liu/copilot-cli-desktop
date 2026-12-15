@@ -1,0 +1,75 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
+import { validDistribution, validDistroName, validLinuxRoot, type WslDistribution, type WslLocation } from './wsl-location.js'
+
+const run = promisify(execFile)
+const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
+
+/** In particular, never inherit WSLENV, a Windows PATH, provider credentials or Desktop's own session helpers. */
+export function wslEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PATH: windowsSystemDirectory(source) }
+  for (const key of ['SystemRoot', 'windir', 'USERPROFILE', 'LOCALAPPDATA', 'TEMP', 'TMP']) {
+    if (source[key]) env[key] = source[key]
+  }
+  return env
+}
+
+export function registeredDistributions(list: Buffer, registry: string): WslDistribution[] {
+  const names = list.toString(list.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').replaceAll('\0', '').split(/\r?\n/)
+  const ids = new Map<string, string>()
+  for (const match of registry.matchAll(/\\Lxss\\\{([a-f0-9-]+)\}\r?\n[ \t]+DistributionName[ \t]+REG_SZ[ \t]+([^\r\n]+)/gi)) {
+    const guid = match[1]!.toLowerCase(), name = match[2]!
+    if (validDistribution({ name, guid })) ids.set(name, ids.has(name) ? '' : guid)
+  }
+  return [...new Set(names)].flatMap(name => {
+    const guid = ids.get(name)
+    return guid && validDistroName(name) ? [{ name, guid }] : []
+  })
+}
+
+export async function listWslDistributions(): Promise<WslDistribution[]> {
+  if (process.platform !== 'win32') throw new Error('WSL workspaces require Windows.')
+  const options = { cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true }
+  const [list, registry] = await Promise.all([
+    run(windowsSystemExecutable('wsl.exe'), ['--list', '--quiet'], { ...options, encoding: 'buffer' }),
+    run(windowsSystemExecutable('reg.exe'), ['query', registrations, '/s', '/v', 'DistributionName'], options),
+  ]).catch(() => { throw new Error('Could not list WSL distributions. Check that WSL and a Linux distribution are installed for your account.') })
+  return registeredDistributions(list.stdout, registry.stdout)
+}
+
+export async function checkDistribution(target: WslDistribution): Promise<void> {
+  if (!validDistribution(target)) throw new Error('Invalid WSL distribution.')
+  const installed = await listWslDistributions()
+  if (!installed.some(d => d.name === target.name && d.guid === target.guid)) {
+    throw new Error('The saved WSL distribution is missing or was replaced. Use Add workspace > WSL to choose it again.')
+  }
+}
+
+// A fixed script, never a command line assembled from a folder, CLI setting or IPC argument. Use the
+// physical directory so a replaced symlink or a failed --cd cannot silently start a session elsewhere.
+const launch = String.raw`
+set -eu
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+unset WSLENV NODE_OPTIONS NODE_PATH
+cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
+shift
+if [ "$1" = shell ]; then
+  exec "$SHELL" -i
+fi
+program=$(command -v "$1") || { echo "Install Linux $1 in ~/.local/bin, /usr/local/bin or /usr/bin in this distribution." >&2; exit 1; }
+physical=$(/usr/bin/readlink -f -- "$program")
+case "$physical" in /*) ;; *) exit 1 ;; esac
+case "$physical" in /mnt/[a-zA-Z]/*|*.exe|*.cmd|*.bat) echo 'A native Linux executable is required.' >&2; exit 1 ;; esac
+case "$(/usr/bin/stat -f -c %T -- "$physical")" in v9fs|9p|drvfs) echo 'Install the program in Linux storage.' >&2; exit 1 ;; esac
+shift
+exec "$program" "$@"
+`
+
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = []) {
+  if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
+  return {
+    file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
+    args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root, program, ...args],
+  }
+}

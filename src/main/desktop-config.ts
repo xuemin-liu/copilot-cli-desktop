@@ -19,6 +19,7 @@ import type { ResumeMode } from './resume-args.js'
 import { DEFAULT_PROVIDER_CONFIG, normalizeProviderConfig, type CopilotProviderConfig } from './provider-config.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { RestoredTab, WorkspaceProfile } from './types.js'
+import { readWslLocation, wslKey, type WslLocation, type WorkspaceLocation } from './wsl-location.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
@@ -207,13 +208,13 @@ export const MAX_PROFILES = 20
 // A workspace may hold every tab the highest session limit allows.
 const MAX_RESTORED_TABS = MAX_MAX_SESSION_TABS
 
-export function workspaceProfileId(path: string): string {
+export function workspaceProfileId(path: string | WslLocation): string {
   return createHash('sha256').update(profilePathKey(path)).digest('hex').slice(0, 16)
 }
 
 /** One spelling of a workspace folder for telling profiles apart, the way profile ids have always compared folders. */
-export function profilePathKey(path: string): string {
-  return resolve(path).toLowerCase()
+export function profilePathKey(path: string | WslLocation): string {
+  return typeof path === 'string' ? resolve(path).toLowerCase() : wslKey(path)
 }
 
 const STORED_PROFILE_ID = /^[0-9a-f]{16}$/
@@ -223,7 +224,7 @@ const STORED_PROFILE_ID = /^[0-9a-f]{16}$/
  * everything keyed by the id (its tabs, browser partitions, tools) stays with it. A folder whose own id is already
  * taken (by a profile repaired away from that folder) gets the next free id derived from it.
  */
-export function newWorkspaceProfileId(path: string, taken: ReadonlySet<string>): string {
+export function newWorkspaceProfileId(path: string | WslLocation, taken: ReadonlySet<string>): string {
   let id = workspaceProfileId(path)
   for (let n = 1; taken.has(id); n += 1) {
     id = createHash('sha256').update(`${profilePathKey(path)}\n${n}`).digest('hex').slice(0, 16)
@@ -231,17 +232,29 @@ export function newWorkspaceProfileId(path: string, taken: ReadonlySet<string>):
   return id
 }
 
+function profileLocation(folder: string | WslLocation): WorkspaceLocation {
+  return typeof folder === 'string' ? { path: resolve(folder) } : { path: null, wsl: folder }
+}
+
+function profileName(folder: string | WslLocation): string {
+  return typeof folder === 'string' ? basename(folder) || folder : folder.root.split('/').at(-1) || folder.name
+}
+
+export function createWorkspaceProfile(path: string, permissionPreset?: PermissionPreset,
+  defaultResumeMode?: ResumeMode, takenIds?: ReadonlySet<string>): WorkspaceProfile & { path: string }
+export function createWorkspaceProfile(path: string | WslLocation, permissionPreset?: PermissionPreset,
+  defaultResumeMode?: ResumeMode, takenIds?: ReadonlySet<string>): WorkspaceProfile
 export function createWorkspaceProfile(
-  path: string,
+  path: string | WslLocation,
   permissionPreset: PermissionPreset = 'default',
   defaultResumeMode: ResumeMode = 'auto-resume',
   takenIds: ReadonlySet<string> = new Set(),
 ): WorkspaceProfile {
-  const normalized = resolve(path)
+  const normalized = typeof path === 'string' ? resolve(path) : path
   return {
     id: newWorkspaceProfileId(normalized, takenIds),
-    name: basename(normalized) || normalized,
-    path: normalized,
+    name: profileName(normalized),
+    ...profileLocation(normalized),
     permissionPreset,
     defaultResumeMode,
     overriddenFields: changedWorkspaceFields({ permissionPreset, defaultResumeMode, launch: DEFAULT_SESSION_LAUNCH_CONFIG }, LEGACY_WORKSPACE_DEFAULTS),
@@ -252,13 +265,15 @@ export function createWorkspaceProfile(
 
 export function activateWorkspaceProfile(
   config: DesktopConfig,
-  path: string,
+  path: string | WslLocation,
   protectedProfileIds: ReadonlySet<string> = new Set(),
   options: { general?: boolean; manualSessionStart?: boolean; onEvicted?: ((profile: WorkspaceProfile) => void) | undefined } = {},
 ): WorkspaceProfile {
-  const normalized = resolve(path)
+  const normalized = typeof path === 'string' ? resolve(path) : path
   // The folder finds the profile: a repaired profile keeps the id of the folder it was created for.
-  const existing = config.profiles.find((profile) => profilePathKey(profile.path) === profilePathKey(normalized))
+  const existing = config.profiles.find((profile) => profilePathKey(profile.wsl ?? profile.path) === profilePathKey(normalized))
+  // An explicitly opened distribution may have a new name but the same registration.
+  if (existing?.wsl && typeof normalized !== 'string') existing.wsl = normalized
   const profile: WorkspaceProfile = existing ?? {
     ...createWorkspaceProfile(normalized, 'default', 'auto-resume', new Set(config.profiles.map((candidate) => candidate.id))),
     ...structuredClone(config.workspaceDefaults),
@@ -487,9 +502,12 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       // A profile can legitimately point at a temporarily disconnected drive
       // or network share. Keep syntactically valid paths and let the launcher
       // surface availability when the user next activates the profile.
-      if (typeof profile.path !== 'string' || profile.path.trim().length === 0) continue
-      const normalized = resolve(profile.path)
-      if (profiles.some((entry) => profilePathKey(entry.path) === profilePathKey(normalized))) continue
+      // An older version skips a null path and refuses to overwrite the inconsistent file. Never let it
+      // reinterpret a Linux root as a Windows directory, even when a profile is malformed.
+      const normalized = profile.path === null ? readWslLocation(profile.wsl)
+        : profile.wsl === undefined && typeof profile.path === 'string' && profile.path.trim() ? resolve(profile.path) : null
+      if (!normalized || (typeof normalized !== 'string' && profile.general === true)) continue
+      if (profiles.some((entry) => profilePathKey(entry.wsl ?? entry.path) === profilePathKey(normalized))) continue
       // A repaired profile keeps the id it was created with; older files and malformed or repeated ids get one from the folder.
       const taken = new Set(profiles.map((entry) => entry.id))
       const id = typeof profile.id === 'string' && STORED_PROFILE_ID.test(profile.id) && !taken.has(profile.id)
@@ -513,8 +531,8 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
         id,
         name: typeof profile.name === 'string' && profile.name.trim().length > 0
           ? profile.name.trim().slice(0, 100)
-          : basename(normalized) || normalized,
-        path: normalized,
+          : profileName(normalized),
+        ...profileLocation(normalized),
         ...workspaceReviewerFields(profile),
         ...tieredProfileFields(profile.tieredReview),
         tabs,

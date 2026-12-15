@@ -142,13 +142,16 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
     ipcRenderer.on('desktop:git-changed', handler)
     return () => ipcRenderer.removeListener('desktop:git-changed', handler)
   },
+  wslDistributions: () => ipcRenderer.invoke('desktop:wsl-distributions'),
+  browseWsl: (distro, path) => ipcRenderer.invoke('desktop:wsl-browse', distro, path),
+  openWsl: (distro, path) => ipcRenderer.invoke('desktop:wsl-open', distro, path),
   selectWorkspace: () => ipcRenderer.invoke('desktop:select-workspace'),
   createGeneralWorkspace: (name) => ipcRenderer.invoke('desktop:create-general-workspace', name),
   activateProfile: (profileId) => ipcRenderer.invoke('desktop:activate-profile', profileId),
   removeProfile: (profileId) => ipcRenderer.invoke('desktop:remove-profile', profileId),
   createTab: (resumeMode, profileId, title, options) => ipcRenderer.invoke('desktop:create-tab', resumeMode ?? null, profileId, title ?? null, options ?? null),
   listSessionWorktrees: (profileId) => ipcRenderer.invoke('desktop:list-session-worktrees', profileId),
-  listSessionClis: () => ipcRenderer.invoke('desktop:list-session-clis'),
+  listSessionClis: profileId => ipcRenderer.invoke('desktop:list-session-clis', profileId),
   createTabWithAttachments: (title, options) => ipcRenderer.invoke('desktop:create-tab-with-attachments', title ?? null, options ?? null),
   onNewSessionRequest: (listener) => {
     const handler = (_event, attachments) => listener(attachments === true)

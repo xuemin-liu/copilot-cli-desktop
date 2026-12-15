@@ -1,3 +1,5 @@
+import type { WslLocation } from './wsl-location.js'
+import { wslLaunch } from './wsl-process.js'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -98,10 +100,11 @@ export class ToolTerminals {
     return { mode, targets, check, verify: () => verifyShells(identities) } as const
   }
 
-  async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv): Promise<TerminalSnapshot> {
+  async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv, target?: WslLocation): Promise<TerminalSnapshot> {
     if (this.runtimes.has(id)) return this.read(profileId, id)
     if (this.runtimes.size >= 32) throw new Error('Close a terminal tab before opening more (32 maximum)')
-    const launch = terminalLaunch(kind, config, cwd ?? homedir())
+    const launch = target ? wslLaunch(target, 'shell') : terminalLaunch(kind, config, cwd ?? homedir())
+    if ('env' in launch) env = launch.env
     const runtime: Runtime = { profileId, kind, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {

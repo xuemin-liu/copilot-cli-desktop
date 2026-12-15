@@ -1,0 +1,51 @@
+// Shared with the renderer. A Linux root is never a path to resolve on the Windows host.
+export interface WslDistribution {
+  name: string
+  /** Registration identity changes when a distribution is deleted and re-imported with the same name. */
+  guid: string
+}
+
+export interface WslLocation extends WslDistribution { root: string }
+export type WorkspaceLocation = { path: string; wsl?: never } | { path: null; wsl: WslLocation }
+export interface WslDirectory { path: string; folders: string[]; truncated: boolean }
+
+export function validDistroName(name: unknown): name is string {
+  return typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(name)
+}
+
+export function validDistribution(value: unknown): value is WslDistribution {
+  const d = value as Partial<WslDistribution> | null
+  return !!d && typeof d === 'object' && !Array.isArray(d) && validDistroName(d.name) &&
+    typeof d.guid === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(d.guid)
+}
+
+export function validLinuxRoot(path: unknown): path is string {
+  return typeof path === 'string' && path.startsWith('/') && path.length <= 4096 &&
+    !/[\x00-\x1f\x7f\\]/.test(path) && !/[\uD800-\uDFFF]/u.test(path) &&
+    (path === '/' || path.slice(1).split('/').every(part => part !== '' && part !== '.' && part !== '..'))
+}
+
+export function readWslLocation(value: unknown): WslLocation | null {
+  if (!validDistribution(value)) return null
+  const root = (value as WslLocation).root
+  return validLinuxRoot(root) ? { name: value.name, guid: value.guid, root } : null
+}
+
+export function wslKey(target: WslLocation): string {
+  return 'wsl:' + target.guid + ':' + target.root
+}
+
+export function workspaceLabel(location: WorkspaceLocation): string {
+  return location.wsl ? 'WSL · ' + location.wsl.name + ' · ' + location.wsl.root : location.path
+}
+
+/** A Windows file-picker result is not a verified WSL distribution or a native project path. */
+export function isWslShare(value: string): boolean {
+  const network = value.replaceAll('\\', '/').replace(/^\/\/\?\/UNC\//i, '//')
+  return /^\/\/(?:wsl\$|wsl\.localhost)(?:\/|$)/i.test(network)
+}
+
+export function localFolder(location: WorkspaceLocation): string {
+  if (location.wsl) throw new Error('This action requires a local workspace. Use the Linux terminal in this WSL workspace instead.')
+  return location.path
+}

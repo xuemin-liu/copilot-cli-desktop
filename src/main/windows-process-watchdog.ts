@@ -6,7 +6,6 @@ export interface ProcessWatchdogLease {
   terminate?(): boolean
 }
 
-const require = createRequire(import.meta.url)
 let failureReported = false
 let failureReporter: (message: string) => void = message => console.error(message)
 
@@ -21,7 +20,7 @@ function reportFailure(error: unknown): void {
 }
 
 function loadJobApi() {
-  const koffi = require('koffi') as typeof import('koffi').default
+  const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
   const kernel = koffi.load('kernel32.dll')
   const basic = koffi.struct({
     PerProcessUserTimeLimit: 'int64', PerJobUserTimeLimit: 'int64', LimitFlags: 'uint32',

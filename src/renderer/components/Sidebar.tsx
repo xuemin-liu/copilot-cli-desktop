@@ -1,3 +1,4 @@
+import { workspaceLabel } from '../../main/wsl-location.js'
 import { ProjectSchedules } from './ProjectSchedules.js'
 import { sessionStatus } from './SessionStatus.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
@@ -115,6 +116,7 @@ export interface SidebarProps {
   cliQuotas?: CliQuotasState
   onRefreshCliQuota?: (cli: SessionCli) => void
   canOpenTab: boolean
+  canOpenWslTab?: boolean
   collapsed: boolean
   sessionNavigation?: ReactNode
   onProjectsOpenChange?: (open: boolean) => void
@@ -156,6 +158,7 @@ export function Sidebar({
   cliQuotas,
   onRefreshCliQuota,
   canOpenTab,
+  canOpenWslTab = canOpenTab,
   collapsed,
   sessionNavigation,
   onProjectsOpenChange,
@@ -359,7 +362,7 @@ export function Sidebar({
     ? [...items].sort((left, right) => right.lastActivityAt - left.lastActivityAt)
     : items
   // The header keeps only Search, Add workspace and this menu, so new actions belong here and can never push it wider.
-  const noProject = activeProfileId === null || !canOpenTab
+  const noProject = activeProfileId === null || !!activeProfile?.wsl || !canOpenTab
   const moreActions: HeaderAction[] = [
     { label: 'New session with attachments', icon: '＋⃞', disabled: noProject, run: onCreateTabWithAttachments },
     { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
@@ -381,16 +384,16 @@ export function Sidebar({
     <div key={profile.id} className={`workspace-heading${grouped ? ' workspace-heading-grouped' : ''}`}>
       {disclosure}
       <button type="button" className="workspace-row"
-        aria-label={profile.general ? `${profile.name}, general workspace` : profile.name}
-        title={`${profile.name}${profile.general ? ' (general workspace)' : ''} — ${profile.path}`}
+        aria-label={profile.wsl ? profile.name + ', WSL ' + profile.wsl.name : profile.general ? `${profile.name}, general workspace` : profile.name}
+        title={`${profile.name}${profile.general ? ' (general workspace)' : ''} — ${workspaceLabel(profile)}`}
         aria-current={profile.id === activeProfileId ? 'true' : undefined}
         onClick={() => onActivateProfile(profile.id)}>
         {(!grouped || profile.general) && <span className={profile.general ? 'folder-icon folder-icon-general' : 'folder-icon'} aria-hidden="true">{profile.general ? '◇' : '▱'}</span>}
-        <span className="workspace-name">{profile.name}</span>
+        <span className="workspace-name">{profile.wsl && <small className="workspace-wsl">WSL · {profile.wsl.name}</small>}{profile.name}</span>
       </button>
       <button type="button" className="icon-button workspace-new-session"
         aria-label={`New session in ${profile.name}`} title={`New session in ${profile.name}${profile.id === activeProfileId ? ' (Ctrl+T)' : ''}`}
-        disabled={!canOpenTab} onClick={() => onCreateTab(profile.id)}>+</button>
+        disabled={!(profile.wsl ? canOpenWslTab : canOpenTab)} onClick={() => onCreateTab(profile.id)}>+</button>
       {removeProfileButton(profile, 'icon-button workspace-remove')}
     </div>
   )
@@ -430,11 +433,11 @@ export function Sidebar({
   const sessionButton = (tab: DesktopSessionTab, workspaceName?: string, compactIndex?: number): JSX.Element => {
     const { kind: statusClass, label: statusLabel, detail } = sessionStatus(tab)
     const secondary = detail ? `${formatActivityLabel(detail)} · ${formatElapsed(detail.since, now)}` : ''
-    const outdatedCli = !tab.cli && isCopilotVersionOutdated(tab.cliVersion, installedCliVersion)
+    const outdatedCli = !tab.wslDistro && !tab.cli && isCopilotVersionOutdated(tab.cliVersion, installedCliVersion)
     // Another CLI's tab that runs a different version than a launch would now: updated, or moved to another release
     // channel, since it started. Only a tab with a process; one not running starts the installed version anyway.
     const installedOther = tab.cli ? installedOtherCliVersions[tab.cli] ?? null : null
-    const changedCli = tab.cli !== undefined && LIVE_STATUSES.has(tab.status) && isCliVersionChanged(tab.cliVersion, installedOther)
+    const changedCli = !tab.wslDistro && tab.cli !== undefined && LIVE_STATUSES.has(tab.status) && isCliVersionChanged(tab.cliVersion, installedOther)
     const versionLabel = outdatedCli
       ? `Old CLI ${tab.cliVersion ?? ''}; ${tab.remote ? 'close and reconnect' : 'restart this session'} to use ${installedCliVersion ?? 'the installed version'}`
       : changedCli ? `${sessionCliLabel(tab.cli)} ${tab.cliVersion} runs here; restart this session to use ${installedOther}` : null
@@ -450,7 +453,7 @@ export function Sidebar({
       ? `Meeting ${meeting.id} · ${hosting ? 'host' : seat && meeting.waitingFor.includes(seat.tabId) ? 'reviewing' : 'reviewer'}${seat?.role ? ` as ${seat.role}` : ''} · round ${meeting.round}${meeting.stage === 'paused' ? ' · paused' : ''}`
       : null
     const cliLabel = tab.cli ? sessionCliLabel(tab.cli) : null
-    const quotaEligible = Boolean(cliQuotas?.enabled && !tab.remote && !tab.tempReviewer && !tab.reviewer)
+    const quotaEligible = Boolean(cliQuotas?.enabled && !tab.wslDistro && !tab.remote && !tab.tempReviewer && !tab.reviewer)
     const tabCli: SessionCli = tab.cli ?? 'copilot'
     const quotaSnapshot = quotaEligible ? cliQuotas?.snapshots[tabCli] : undefined
     const quotaNow = Math.max(now, Date.now())
@@ -470,7 +473,7 @@ export function Sidebar({
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
-        {onSwitchAgent && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
+        {onSwitchAgent && !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
           <button type="button" className="session-switch-agent" aria-haspopup="dialog"
             disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
             title={`Switch AI agent for ${tab.title}`}
@@ -666,8 +669,8 @@ export function Sidebar({
       </div>, document.body)}
 
       <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
-      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
-        profiles={profiles} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
+      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs.filter(tab => !tab.wslDistro)} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
+        profiles={profiles.filter(p => !p.wsl)} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
       {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
         paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
       {!collapsed && <WorkflowAutomations profiles={profiles} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
@@ -707,12 +710,12 @@ export function Sidebar({
           <nav className="sidebar-projects-list" aria-label="Projects">
             {profiles.map((profile) => <div key={profile.id} className="sidebar-project-row">
               <button type="button" className="sidebar-project-choice" aria-label={profile.name}
-                title={`${profile.name} — ${profile.path}`} aria-current={profile.id === activeProfileId ? 'true' : undefined}
+                title={`${profile.name} — ${workspaceLabel(profile)}`} aria-current={profile.id === activeProfileId ? 'true' : undefined}
                 onClick={() => { closeProjects(); onActivateProfile(profile.id) }}>
                 <span className="sidebar-project-name">{profile.name}</span>
-                <span className="sidebar-project-path">{profile.path}</span>
+                <span className="sidebar-project-path">{workspaceLabel(profile)}</span>
               </button>
-              <button type="button" className="icon-button" disabled={!canOpenTab}
+              <button type="button" className="icon-button" disabled={!(profile.wsl ? canOpenWslTab : canOpenTab)}
                 aria-label={`New session in ${profile.name}`} title={`New session in ${profile.name}`}
                 onClick={() => { closeProjects(); onCreateTab(profile.id) }}>+</button>
               {removeProfileButton(profile)}
@@ -753,7 +756,7 @@ export function Sidebar({
                 {orderTabs(regularTabs.filter((tab) => {
                   if (!normalizedQuery) return true
                   const profile = profiles.find((item) => item.id === tab.workspaceProfileId)
-                  return `${tab.title}\n${profile?.name ?? ''}\n${profile?.path ?? ''}`.toLowerCase().includes(normalizedQuery)
+                  return `${tab.title}\n${profile?.name ?? ''}\n${profile ? workspaceLabel(profile) : ''}`.toLowerCase().includes(normalizedQuery)
                 })).map((tab) => renderSessionWithReviewers(tab, workspaceName(tab)))}
                 {orphanReviewers.length > 0 && renderReviewerDisclosure(orphanReviewers, 'orphan-reviewers')}
               </div>
@@ -767,7 +770,7 @@ export function Sidebar({
             && tab.workspaceProfileId === profile.id
             && (allProfileTabs.length === 0 || (tab.tempReviewer.hostTabId !== null && !allProfileTabs.some((regular) => regular.id === tab.tempReviewer!.hostTabId)))
           ))
-          const profileMatches = `${profile.name}\n${profile.path}`.toLowerCase().includes(normalizedQuery)
+          const profileMatches = `${profile.name}\n${workspaceLabel(profile)}`.toLowerCase().includes(normalizedQuery)
           const filteredProfileTabs = normalizedQuery && !profileMatches
             ? allProfileTabs.filter((tab) => tab.title.toLowerCase().includes(normalizedQuery))
             : allProfileTabs

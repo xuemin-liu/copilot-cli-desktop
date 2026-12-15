@@ -70,10 +70,10 @@ export function catalogNativeKey(tab: Pick<RestoredTab, 'cli' | 'lastSessionId'>
 }
 
 type CatalogCandidate = Pick<DesktopSessionTab, 'sideChat' | 'lastSessionId'>
-  & Partial<Pick<DesktopSessionTab, 'remote' | 'reviewer' | 'tempReviewer'>>
+  & Partial<Pick<DesktopSessionTab, 'wslDistro' | 'remote' | 'reviewer' | 'tempReviewer'>>
 
 export function isCatalogTab(tab: CatalogCandidate, knownReviewerIds: ReadonlySet<string>): boolean {
-  return !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
+  return !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
     && !(tab.lastSessionId && knownReviewerIds.has(tab.lastSessionId))
 }
 

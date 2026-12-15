@@ -39,6 +39,7 @@ import { GitRequestContext } from '../git-request.js'
 
 export interface GitPanelProps {
   profileId: string
+  wsl?: boolean
   /** The workspace's folder: when a repair moves it, the panel opens the new folder. */
   folder?: string | undefined
   selectionKey?: string | undefined
@@ -744,7 +745,7 @@ function EntryGroup({ title, entries, codeOf, staged, selection, marked, multipl
   onSelect(entry: GitEntryView, staged: boolean, mode: MarkMode, list: readonly string[]): void
   rowAction?: RowAction; groupAction?: GroupAction
   /** A second, destructive action (Discard): on the rows that can be discarded, and on the group. */
-  extraRowAction?: RowAction & { applies(entry: GitEntryView): boolean }; extraGroupAction?: GroupAction
+  extraRowAction?: (RowAction & { applies(entry: GitEntryView): boolean }) | undefined; extraGroupAction?: GroupAction | undefined
 }): JSX.Element | null {
   if (entries.length === 0) return null
   const paths = entries.map(entry => entry.path)
@@ -764,7 +765,7 @@ function EntryGroup({ title, entries, codeOf, staged, selection, marked, multipl
   )
 }
 
-export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [], toolTabId, promptUnavailable, detached = false }: GitPanelProps): JSX.Element {
+export function GitPanel({ profileId, wsl = false, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [], toolTabId, promptUnavailable, detached = false }: GitPanelProps): JSX.Element {
   const noPromptTarget = promptUnavailable ?? 'Open a session in this window first'
   const currentPromptTarget = useRef(promptTarget)
   useLayoutEffect(() => {
@@ -858,7 +859,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const visibleRepo = useRef(repoId)
   useLayoutEffect(() => { visibleRepo.current = repoId }, [repoId])
   const selection = picked?.repoId === repoId ? picked : null
-  const amending = repoId !== null && amendRepoId === repoId
+  const amending = !wsl && repoId !== null && amendRepoId === repoId
   const visibleOperation = operation?.repoId === repoId ? operation : null
   const feedback = repoId ? feedbackByRepo.get(repoId) : undefined
   const canShowOverview = Boolean(view && view.repos.length > 1)
@@ -1051,14 +1052,14 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   // Worktrees: reloaded with the branches, and whenever the project view changes (a session's worktree may have appeared).
   useEffect(() => {
-    if (tab !== 'branches' || !repo || repo.state !== 'ready') return
+    if (wsl || tab !== 'branches' || !repo || repo.state !== 'ready') return
     let stale = false
     const priority = worktreePriority?.repoId === repo.id ? worktreePriority : null
     window.copilotDesktop.gitWorktrees(profileId, repo.id, priority?.path, priority?.request)
       .then(items => { if (!stale && requests.readSucceeded()) { setWorktrees({ repoId: repo.id, items }); setWorktreeError(null) } })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, worktreePriority, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [wsl, profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, worktreePriority, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   const interruptAction = (relativePath: string): void => { setInterruptedAction({ profileId, relativePath }) }
   const reportActionError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
     const handled = requests.reportError(cause)
@@ -1314,7 +1315,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     updateFeedback(repo.id, { area: 'commit', error: amendLostMessage(lost) })
   }, [amending, repo?.id, repo?.headOid, repo?.branch, repo?.detached, operation]) // eslint-disable-line react-hooks/exhaustive-deps
   const amendInfo = headCommit && headCommit.repoId === repoId && headCommit.headOid === repo?.headOid ? headCommit.info : null
-  const amendState: AmendState | null = repo && repo.headOid !== null ? {
+  const amendState: AmendState | null = !wsl && repo && repo.headOid !== null ? {
     on: amending,
     loading: amending && amendInfo === null,
     lastMessage: amendInfo?.message ?? null,
@@ -1498,7 +1499,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
             </div>
           )}
 
-          {ready && (
+          {ready && !wsl && (
             <GitSyncBar upstream={repo.upstream} ahead={repo.ahead ?? 0} behind={repo.behind ?? 0}
               noBranch={repo.detached || repo.branch === null || repo.headOid === null}
               locked={writesLocked} running={visibleOperation && (visibleOperation.kind === 'fetch' || visibleOperation.kind === 'pull' || visibleOperation.kind === 'push') ? visibleOperation.kind : null}
@@ -1509,7 +1510,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
           )}
 
           {feedbackAt('sync')}
-          {ready && situation && repo.branch && !copilotWriting && (
+          {ready && !wsl && situation && repo.branch && !copilotWriting && (
             <GitResolveBar situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
               outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd) : false}
               blocker={!promptTarget && promptUnavailable ? `${promptUnavailable}.` : resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
@@ -1522,7 +1523,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
 
           {/* Turns come from the app's own store, not from Git in the project, so they stay readable while the
               repository's settings wait for review: the reason a new turn has no snapshot is shown there. */}
-          {repo.state === 'needs-review' && (
+          {!wsl && repo.state === 'needs-review' && (
             <section className="git-turns-held" aria-label="Turns">
               <h3 className="git-section-title">Turns</h3>
               <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={repo.generation} />
@@ -1532,7 +1533,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
           {ready && (
             <>
               <div className="git-tabs" role="tablist" aria-label="Repository views">
-                {(['changes', 'turns', 'history', 'branches'] as const).map((viewTab, index, tabs) => (
+                {(['changes', 'turns', 'history', 'branches'] as const).filter(name => !wsl || name !== 'turns').map((viewTab, index, tabs) => (
                   <button key={viewTab} type="button" role="tab" aria-selected={tab === viewTab} tabIndex={tab === viewTab ? 0 : -1}
                     onClick={() => setTab(viewTab)} onKeyDown={event => {
                       let next: number
@@ -1583,7 +1584,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                       {query && currentStatus.totalEntries > 0 && ![stagedFiles, changedFiles, newFiles, conflictFiles].some(files => files.length) &&
                         <p className="git-note" role="status">No matching files.</p>}
                       {several.length > 0 && marks && (
-                        <GitMarkedBar count={several.length} side={marks.side} discardable={marks.side === 'working' ? discardableOf(several).length : 0} disabled={writesLocked}
+                        <GitMarkedBar count={several.length} side={marks.side} discardable={!wsl && marks.side === 'working' ? discardableOf(several).length : 0} disabled={writesLocked}
                           onChangeIndex={() => changeIndex(marks.side === 'staged' ? 'unstage' : 'stage', several)} onDiscard={() => discard(discardableOf(several))}
                           onClear={() => setMarks(selection ? { side: selection.staged ? 'staged' : 'working', paths: [selection.path], anchor: selection.path } : null)} />
                       )}
@@ -1594,13 +1595,13 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                         groupAction={{ label: query ? 'Unstage shown' : 'Unstage all', title: query ? 'Unstage matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only unstage the files shown' : 'Unstage every staged file', disabled: writesLocked || currentStatus.truncated, run: () => changeIndex('unstage', stagedFiles) }} />
                       <EntryGroup title="Changes" entries={changedFiles} codeOf={entry => entry.worktree} staged={false} selection={selection} marked={groupMarks('working')} onSelect={pickEntry}
                         rowAction={{ symbol: '+', verb: 'Stage', disabled: writesLocked, run: entry => changeIndex('stage', forRow(entry, 'working')), labelOf: rowLabel('Stage', 'working') }}
-                        extraRowAction={{ symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
-                        extraGroupAction={{ label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : 'Discard every changed file. You will be asked first, and a copy of each is saved.', disabled: writesLocked || currentStatus.truncated, run: () => discard(changedFiles.filter(canDiscard)) }}
+                        extraRowAction={wsl ? undefined : { symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
+                        extraGroupAction={wsl ? undefined : { label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : 'Discard every changed file. You will be asked first, and a copy of each is saved.', disabled: writesLocked || currentStatus.truncated, run: () => discard(changedFiles.filter(canDiscard)) }}
                         groupAction={{ label: query ? 'Stage shown' : 'Stage all', title: query ? 'Stage matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only stage the files shown' : 'Stage every changed file (not untracked ones)', disabled: writesLocked || currentStatus.truncated, run: () => changeIndex('stage', changedFiles) }} />
                       <EntryGroup title="Untracked" entries={newFiles} codeOf={() => '?'} staged={false} selection={selection} marked={groupMarks('working')} onSelect={pickEntry}
                         rowAction={{ symbol: '+', verb: 'Stage', disabled: writesLocked, run: entry => changeIndex('stage', forRow(entry, 'working')), labelOf: rowLabel('Stage', 'working') }}
-                        extraRowAction={{ symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
-                        extraGroupAction={{ label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : `Move every untracked file to the ${TRASH_LABEL}. You will be asked first.`, disabled: writesLocked || currentStatus.truncated, run: () => discard(newFiles) }}
+                        extraRowAction={wsl ? undefined : { symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
+                        extraGroupAction={wsl ? undefined : { label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : `Move every untracked file to the ${TRASH_LABEL}. You will be asked first.`, disabled: writesLocked || currentStatus.truncated, run: () => discard(newFiles) }}
                         groupAction={{ label: query ? 'Stage shown' : 'Stage all', title: query ? 'Stage matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only stage the files shown' : 'Stage every untracked file', disabled: writesLocked || currentStatus.truncated, run: () => changeIndex('stage', newFiles) }} />
                       {currentStatus.truncated && <p className="git-note" role="status">Showing the first {currentStatus.staged.length + currentStatus.unstaged.length + currentStatus.untracked.length} of {currentStatus.totalEntries.toLocaleString()} changed files.</p>}
                     </div>
@@ -1689,19 +1690,19 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
               {tab === 'branches' && (
                 <>
                   <GitBranchList key={repo.id} feedback={feedbackAt('branch')} branches={currentBranches?.items ?? null} error={currentBranches?.error ?? null}
-                    locked={writesLocked || repo.headOid === null}
-                    lockedReason={repo.headOid === null ? 'There are no commits yet. Make the first commit before creating or switching branches.' : null}
+                    locked={wsl || writesLocked || repo.headOid === null}
+                    lockedReason={wsl ? 'Create or switch branches in the WSL terminal.' : repo.headOid === null ? 'There are no commits yet. Make the first commit before creating or switching branches.' : null}
                     newName={newBranch} commitDraft={suggestionDraft}
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />
-                  <GitWorktreeList feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
+                  {!wsl && <GitWorktreeList feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
                     locked={writesLocked} onRemove={removeWorktree}
-                    onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />
+                    onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />}
                 </>
               )}
 
               {/* The list is read again when the repository's files change: a turn that just ended shows up. */}
-              {tab === 'turns' && <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={`${repo.generation}:${repo.contentStamp ?? ""}`} />}
+              {!wsl && tab === 'turns' && <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={`${repo.generation}:${repo.contentStamp ?? ""}`} />}
 
               {tab === 'history' && <GitHistory key={JSON.stringify([profileId, repo.id, repo.headOid])}
                 profileId={profileId} repoId={repo.id} headOid={repo.headOid} />}

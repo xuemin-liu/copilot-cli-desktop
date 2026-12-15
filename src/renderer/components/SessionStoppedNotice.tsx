@@ -13,7 +13,7 @@ export interface StoppedNoticeContent {
 }
 
 type NoticeTab = Pick<DesktopSessionTab, 'status' | 'remote' | 'tempReviewer' | 'reviewer'>
-  & Partial<Pick<DesktopSessionTab, 'folderMissing' | 'lastSessionId' | 'sideChat' | 'withholdAutoStart'>>
+  & Partial<Pick<DesktopSessionTab, 'folderMissing' | 'wslDistro' | 'wslLaunchProblem' | 'lastSessionId' | 'sideChat' | 'withholdAutoStart'>>
 
 /** What a tab says when the folder it would start in is missing: Check again once it is back, or replace it, and what a
  * replacement changes. The session is never started in another folder by itself. */
@@ -68,6 +68,14 @@ export function stoppedNoticeContent(tab: NoticeTab): StoppedNoticeContent | nul
       text: 'Close this tab and start a new review to continue.',
       action: null,
       showLog: tab.status === 'crashed',
+    }
+  }
+  if (tab.wslDistro && tab.wslLaunchProblem) {
+    return {
+      heading: 'Could not start the session in WSL (' + tab.wslDistro + ')',
+      text: tab.wslLaunchProblem,
+      action: 'Try again',
+      showLog: true,
     }
   }
   if (tab.folderMissing) return folderMissingContent(tab.folderMissing)

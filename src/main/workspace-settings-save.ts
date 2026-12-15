@@ -15,7 +15,7 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli } from './session-cli.js
  * Exclude turn activity, window focus and other frequent, unrelated writes. */
 export function workspaceRevision(config: DesktopConfig): string {
   const scopes = config.profiles.map(profile => [
-    profile.id, profile.name, profile.general, profile.path, launchSettings(profile), profile.overriddenFields,
+    profile.id, profile.name, profile.general, profile.wsl ?? profile.path, launchSettings(profile), profile.overriddenFields,
     profile.useDesktopDefaults, profile.inactiveLaunchPins,
     profile.tabs.map(tab => [tab.title, tab.cli, tab.sideChat, tab.lastSessionId, tab.sessionPermissionPreset, tab.launchWorktree]),
   ])
@@ -29,6 +29,8 @@ export function launchChecks(
   // Validate before inspecting model strings or asking a CLI for its catalog.
   // The write queue calls this again with the latest effective settings.
   validateLaunchSettings(next, savedSelectors)
+  // Host catalogs and reviewers have no bearing on models installed in a Linux distribution.
+  if ('wsl' in previous && previous.wsl) return { required: [] as SessionCli[], validate() {} }
   const draft = (cli: SessionCli) => cli === 'copilot' ? next.launch : next.otherCli?.[cli]
   const saved = (cli: SessionCli) => cli === 'copilot' ? previous.launch : previous.otherCli?.[cli]
   const models = reviewerWorkspaceModels(next.launch, next.otherCli)

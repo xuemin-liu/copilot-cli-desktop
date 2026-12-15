@@ -124,7 +124,7 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
   const pending = meeting.invited ?? []
   // Only a session whose CLI is running can take the material; a stopped one has to be resumed first.
   // A tab running another CLI joins as an outside agent, by the meeting's id, not from this list.
-  const candidates = tabs.filter((tab) => !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && !busy.has(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed'))
+  const candidates = tabs.filter((tab) => !tab.wslDistro && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && !busy.has(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed'))
   const isHost = (tabId: string): boolean => meeting.hostTabId === tabId || meeting.hostDesktopTabId === tabId
   const isParticipant = (tabId: string): boolean => meeting.participants.some((participant) => participant.tabId === tabId || participant.desktopTabId === tabId)
   const roleFor = (tabId: string | null): 'Host' | 'Reviewer' | 'Attendee' | null => (

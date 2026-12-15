@@ -143,7 +143,7 @@ export async function scanRepoConfig(runner: GitRunner, repoRoot: string, signal
   const ownHash = configItemsHash(own)
   if (!own.some(isInclude)) return { items: own, hash: ownHash, includes: 'none', ownHash }
   if (!approvals || !(await approvals.areIncludesApproved(repoRoot, ownHash))) {
-    return { items: own, hash: createHash('sha256').update(`includes-held\0${ownHash}`).digest('hex'), includes: 'held', ownHash }
+    return { items: own, hash: heldIncludesHash(ownHash), includes: 'held', ownHash }
   }
   // The include lines are accepted, so Git may open what they name. Run in the repository, so that conditions such as
   // `includeIf "gitdir:..."` are decided as they are for every other command there.
@@ -153,6 +153,10 @@ export async function scanRepoConfig(runner: GitRunner, repoRoot: string, signal
   }
   const items = reviewable(followed)
   return { items, hash: configItemsHash(items), includes: 'followed', ownHash }
+}
+
+export function heldIncludesHash(ownHash: string): string {
+  return createHash('sha256').update(`includes-held\0${ownHash}`).digest('hex')
 }
 
 /** Canonical map key for a repository root. */
@@ -183,7 +187,7 @@ export class GitTrustStore {
   private loaded: Promise<void> | null = null
   private writes: Promise<void> = Promise.resolve()
 
-  constructor(private readonly file: string) {}
+  constructor(private readonly file: string, private readonly keyFor: (root: string) => string = repoTrustKey) {}
 
   private load(): Promise<void> {
     this.loaded ??= readFile(this.file, 'utf8').then(text => {
@@ -204,7 +208,7 @@ export class GitTrustStore {
   }
 
   private remember(map: Map<string, string>, root: string, hash: string): void {
-    const key = repoTrustKey(root)
+    const key = this.keyFor(root)
     map.delete(key)
     map.set(key, hash)
     while (map.size > MAX_TRUSTED_REPOS) map.delete(map.keys().next().value as string)
@@ -212,7 +216,7 @@ export class GitTrustStore {
 
   async isTrusted(root: string, hash: string): Promise<boolean> {
     await this.load()
-    return this.repos.get(repoTrustKey(root)) === hash
+    return this.repos.get(this.keyFor(root)) === hash
   }
 
   async trust(root: string, hash: string): Promise<void> {
@@ -223,7 +227,7 @@ export class GitTrustStore {
 
   async areIncludesApproved(root: string, ownHash: string): Promise<boolean> {
     await this.load()
-    return this.includes.get(repoTrustKey(root)) === ownHash
+    return this.includes.get(this.keyFor(root)) === ownHash
   }
 
   async approveIncludes(root: string, ownHash: string): Promise<void> {
@@ -234,7 +238,7 @@ export class GitTrustStore {
 
   async areHooksApproved(root: string, hash: string): Promise<boolean> {
     await this.load()
-    return this.hooks.get(repoTrustKey(root)) === hash
+    return this.hooks.get(this.keyFor(root)) === hash
   }
 
   async approveHooks(root: string, hash: string): Promise<void> {

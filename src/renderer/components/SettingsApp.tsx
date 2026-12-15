@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
+import { workspaceLabel } from '../../main/wsl-location.js'
 import type { CredentialName } from '../../main/secure-credentials.js'
 import { PERMISSION_PRESET_INFO, PERMISSION_PRESETS, type PermissionPreset } from '../../main/permission-presets.js'
 import type { ResumeMode } from '../../main/resume-args.js'
@@ -235,7 +236,7 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
   const [draft, setDraft] = useState<TieredReviewSettings | null>(null)
   const [saving, setSaving] = useState(false)
   const global = snapshot.tieredReview ?? DEFAULT_TIERED_REVIEW
-  const profile = snapshot.profiles.find(profile => !profile.general && profile.id === scope)
+  const profile = snapshot.profiles.find(profile => !profile.wsl && !profile.general && profile.id === scope)
   const current = draft ?? profile?.tieredReview ?? global
   const inherited = Boolean(profile && !profile.tieredReview && !draft)
   const defaults = tierDefaults(current.tier)
@@ -255,7 +256,7 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
     <legend>Manual PR review</legend>
     <label>Settings for<select value={profile?.id ?? ''} onChange={event => { setScope(event.target.value); setDraft(null) }}>
       <option value="">Desktop default</option>
-      {snapshot.profiles.filter(profile => !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+      {snapshot.profiles.filter(profile => !profile.wsl && !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
     </select></label>
     <label>Review tier<select value={current.tier} onChange={event => update({ tier: event.target.value as ReviewTier })}>
       {REVIEW_TIERS.map(tier => <option key={tier} value={tier}>{REVIEW_TIER_LABEL[tier]}</option>)}
@@ -280,7 +281,8 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
   </fieldset>
 }
 
-function LaunchFields({ settings, modelCatalogs, update }: {
+function LaunchFields({ settings, modelCatalogs, update, wsl = false }: {
+  wsl?: boolean
   settings: LaunchSettings
   modelCatalogs: ModelCatalogs
   update: (changes: WorkspaceChanges) => void
@@ -313,7 +315,7 @@ function LaunchFields({ settings, modelCatalogs, update }: {
         </label>
         {scope('permissionPreset')}
       </div>
-      <div className="launch-field">
+      {!wsl && <div className="launch-field">
         <label>
           Session restoration
           <select value={defaultResumeMode} onChange={(event) => pin('defaultResumeMode', event.target.value)}>
@@ -321,7 +323,7 @@ function LaunchFields({ settings, modelCatalogs, update }: {
           </select>
         </label>
         {scope('defaultResumeMode')}
-      </div>
+      </div>}
       <ModelFields
         label="Initial model"
         scope={key => scope(`launch.${key}`)}
@@ -431,7 +433,7 @@ function LaunchFields({ settings, modelCatalogs, update }: {
         {scope('launch.remoteExport')}
       </div>
     </div>
-    <div className="launch-field">
+    {!wsl && <div className="launch-field">
       <label className="settings-row">
         <input
           type="checkbox"
@@ -441,7 +443,7 @@ function LaunchFields({ settings, modelCatalogs, update }: {
         New sessions work in an isolated Git worktree by default (each new session can choose)
       </label>
       {scope('launch.worktree')}
-    </div>
+    </div>}
     <div className="launch-field">
       <label className="settings-row">
         <input
@@ -549,7 +551,7 @@ function DefaultsPreview({ snapshot, changes, follow }: {
     const usesFallback = copilot.filter(tab => (fields.includes('permissionPreset') && !tab.sessionPermissionPreset)
       || (fields.includes('launch.worktree') && tab.launchWorktree === undefined))
     return [<li key={profile.id}>
-      <strong>{profile.name}{profile.general ? ' (General)' : ''}</strong> · {profile.path}
+      <strong>{profile.name}{profile.general ? ' (General)' : ''}</strong> · {workspaceLabel(profile)}
       {fields.length > 0 && <div>{fields.map(field => WORKSPACE_FIELD_LABELS[field]).join(', ')}</div>}
       {following.length > 0 && <div>Remove overrides for {following.map(field => WORKSPACE_FIELD_LABELS[field]).join(', ')}</div>}
       {profile.tabs.length > 0 && <div>{profile.tabs.length} saved tabs</div>}
@@ -632,7 +634,7 @@ function DesktopDefaultsEditor({ snapshot, modelCatalogs, onSave, refresh }: {
           setSelected(WORKSPACE_FIELDS.filter(field => field.endsWith('.model') || field.endsWith('.reasoningEffort')))
         }}>
           <option value="">Select workspace…</option>
-          {sources.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.path}</option>)}
+          {sources.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {workspaceLabel(profile)}</option>)}
         </select></label>
         {source && <>
           <div className="settings-form-grid">
@@ -698,7 +700,7 @@ function WorkspaceProfileEditor({
     return own ? [...own] : null
   })
   const workspaceModels = reviewerWorkspaceModels(launch, otherCli)
-  const effortErrors = [
+  const effortErrors = profile.wsl ? [] : [
     profileModelEffortError(sessionCliLabel('copilot'), modelCatalogs.copilot, launch, profile.launch),
     ...OTHER_CLIS.map(cli => profileModelEffortError(sessionCliLabel(cli), modelCatalogs[cli], otherCli[cli], profile.otherCli?.[cli])),
   ].filter(Boolean)
@@ -709,7 +711,9 @@ function WorkspaceProfileEditor({
         <strong>{profile.name}</strong>
         <span>{active ? 'Active' : 'Recent'}</span>
       </div>
-      <div className="profile-path">{profile.path}</div>
+      <div className="profile-path">{workspaceLabel(profile)}</div>
+      {profile.wsl && <p className="settings-disclaimer">Sessions use the Linux CLI’s sign-in and settings. Use a custom model ID to override its default.
+        Start a new conversation or reopen a saved tab in this folder. Worktrees and desktop reviewers are unavailable.</p>}
       <div className="settings-form-grid">
         <label>Profile name
           <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />
@@ -740,9 +744,10 @@ function WorkspaceProfileEditor({
           Review access before saving. These changes can grant broader permissions or enable unattended or remote access.
         </p>}
       </div>}
-      {!follow && <LaunchFields settings={settings} modelCatalogs={modelCatalogs}
+      {!follow && <LaunchFields settings={settings} wsl={!!profile.wsl}
+        modelCatalogs={profile.wsl ? { copilot: [], claude: [], codex: [], antigravity: [] } : modelCatalogs}
         update={patch => setChanges(current => ({ ...current, ...patch }))} />}
-      <div className="other-cli-settings">
+      {!profile.wsl && <div className="other-cli-settings">
         <div className="other-cli-heading">
           <strong>Reviewers</strong>
           <span>Hidden reviewers for <code>review-meeting</code> and <code>review-and-fix-pr</code> in this workspace.</span>
@@ -783,7 +788,7 @@ function WorkspaceProfileEditor({
           />
         </>}
         </>}
-      </div>
+      </div>}
       {effortErrors.map(error => <p key={error} className="reviewer-settings-error" role="alert">{error}</p>)}
       <div className="settings-actions">
         <button
@@ -801,9 +806,9 @@ function WorkspaceProfileEditor({
                 defaultResumeMode,
                 launch,
                 Object.keys(otherCli).length > 0 ? otherCli : undefined,
-                // General has no reviewer controls, so its saved reviewer fields are left as they are.
-                profile.general ? undefined : savedOwnReviewers ?? undefined,
-                profile.general ? undefined : reviewerOverride,
+                // Leave reviewer settings alone on workspaces without reviewer controls.
+                profile.general || profile.wsl ? undefined : savedOwnReviewers ?? undefined,
+                profile.general || profile.wsl ? undefined : reviewerOverride,
                 follow ? {} : changes,
                 follow,
               ).then((next) => {
@@ -1771,7 +1776,7 @@ export function SettingsApp(): JSX.Element | null {
         {snapshot.profiles.map((profile) => snapshot.settingsReadOnly ? (
           <div key={profile.id} className="settings-card">
             <strong>{profile.name} · Saved launch settings</strong>
-            <div className="profile-path">{profile.path}</div>
+            <div className="profile-path">{workspaceLabel(profile)}</div>
             <dl className="settings-definition-list">
               {WORKSPACE_FIELDS.map(field => <div key={field}>
                 <dt>{WORKSPACE_FIELD_LABELS[field]}</dt><dd>{displayValue(profile, field)}</dd>

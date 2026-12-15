@@ -18,6 +18,7 @@ export interface TabsState {
 export const EMPTY_TABS_STATE: TabsState = { tabs: [], activeTabId: null }
 
 export interface NewTabInput {
+  wslDistro?: string
   id: string
   title: string
   cli?: OtherCli
@@ -96,6 +97,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
   return {
     id: input.id,
     title: input.title,
+    ...(input.wslDistro ? { wslDistro: input.wslDistro } : {}),
     ...(input.cli ? { cli: input.cli } : {}),
     ...(input.otherCliConfig ? { otherCliConfig: input.otherCliConfig } : {}),
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),

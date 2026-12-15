@@ -875,6 +875,31 @@ button:disabled {
   box-shadow: 0 20px 70px rgb(0 0 0 / 55%);
 }
 
+.input-dialog:has(.wsl-picker) {
+  width: min(540px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+.workspace-wsl { display: block; color: #93bfef; font-size: 11px; line-height: 14px; overflow: hidden; text-overflow: ellipsis; }
+.wsl-picker { margin-top: 16px; }
+.wsl-path { display: flex; gap: 6px; }
+.wsl-path input { min-width: 0; font-family: var(--font-mono, monospace); }
+.wsl-path button { display: flex; align-items: center; padding: 0 9px; }
+.wsl-folders {
+  margin-top: 8px;
+  max-height: min(26vh, 220px);
+  overflow: auto;
+  border: 1px solid #353e4d;
+  border-radius: 7px;
+  background: #10151e;
+  padding: 4px;
+}
+.wsl-folders button { display: flex; width: 100%; align-items: center; gap: 9px; padding: 6px 8px; background: transparent; border: none; }
+.wsl-folders button:hover, .wsl-folders button:focus-visible { background: #283346; }
+.wsl-folders button svg { flex: none; color: #93bfef; }
+.wsl-folders button span { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.wsl-folders small { display: block; padding: 9px; color: #aab8ce; }
+
 .input-dialog h2 {
   margin: 0 0 18px;
   font-size: 18px;

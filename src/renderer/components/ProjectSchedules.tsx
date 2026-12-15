@@ -35,7 +35,7 @@ function suggestedTime(): string {
 
 export function ScheduleDialog({ rows, profiles, activeProfileId, paused, pausedProjects, error, close }: Props & { close(): void }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
-  const projects = profiles.filter(p => !p.general)
+  const projects = profiles.filter(p => !p.general && !p.wsl)
   const [projectId, setProject] = useState(projects.find(p => p.id === activeProfileId)?.id ?? projects[0]?.id ?? '')
   const [cli, setCli] = useState<SessionCli>('copilot')
   const [choices, setChoices] = useState<SessionCliChoice[]>([])

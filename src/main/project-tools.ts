@@ -19,6 +19,8 @@ import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, swapSelectionRevision, WORKSPACE_LAYOUT_KEY, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
+import { checkDistribution } from './wsl-process.js'
+import { wslKey, type WslLocation } from './wsl-location.js'
 import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
@@ -80,7 +82,7 @@ interface Options {
   shuttingDown?(): boolean
   userData: string
   owner(): BrowserWindow | null
-  project(id: string): { name: string; path: string | null } | undefined
+  project(id: string): { name: string; path: string | null; wsl?: WslLocation } | undefined
   session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string }) | undefined
   currentSession(): string | null
   currentProject?(): string | null
@@ -175,6 +177,7 @@ export class ProjectToolService {
           if (!entry || typeof entry.id !== 'string' || !/^[a-f0-9-]{36}$/.test(entry.id) || seenIds.has(entry.id)) continue
           const ownerId = normalizeBrowserProfileId(entry.ownerId)
           if (entry.ownerId !== undefined && !ownerId) continue
+          const target = options.project(candidate.profileId)?.wsl
           const count = tabs.length
           if (entry.kind === 'git') {
             const tab: ToolTab = { id: entry.id, kind: 'git', title: 'Git' }
@@ -184,6 +187,8 @@ export class ProjectToolService {
           }
           if (isTerminalKind(entry.kind) && !entry.terminal?.temporary) {
             try {
+              if (target && entry.kind === 'local') continue
+              if (target && entry.kind === 'wsl' && entry.terminal?.distro !== target.name) continue
               const config = terminalLaunch(entry.kind, entry.terminal ?? {}, undefined, entry.kind === 'wsl' ? 'win32' : process.platform).config
               tabs.push({ id: entry.id, kind: entry.kind, title: this.terminalTitle(entry.kind, config), terminal: config })
             } catch { /* Ignore invalid saved terminal settings. Never restore live connections automatically. */ }
@@ -197,10 +202,10 @@ export class ProjectToolService {
             // Only the root and the path are saved. The root is checked against the project again before every read.
             const path = normalizeRelativePath(entry.file?.path)
             const root = entry.file?.root
-            if (path && typeof root === 'string' && root.length <= 4_096 && isAbsolute(root) && !ownerId
+            if (path && typeof root === 'string' && (target ? root === wslKey(target) : root.length <= 4_096 && isAbsolute(root)) && !ownerId
               && tabs.filter(tab => tab.kind === 'file').length < FILE_TAB_LIMIT) tabs.push({ id: entry.id, kind: 'file', title: basename(path), file: { root, path } })
           }
-          if (entry.kind === 'folder' && isWorkspaceFolderRoot(options.project(candidate.profileId)?.path)
+          if (entry.kind === 'folder' && (target || isWorkspaceFolderRoot(options.project(candidate.profileId)?.path))
             && !tabs.some(tab => tab.kind === 'folder' && tab.ownerId === (ownerId ?? undefined))) {
             tabs.push({ id: entry.id, kind: 'folder', title: 'Folder' })
           }
@@ -961,9 +966,17 @@ export class ProjectToolService {
     if (bounds && (!resource.project.visible || resource.project.activeId !== resource.tab.id || this.shownProject !== resource.project.profileId)) return
     resource.browser.setBounds(bounds)
   }
-  async action(profileId: string, action: ToolsAction, actor?: ToolActor): Promise<ToolsState> {
+  private workspaceAction(action: ToolsAction, target?: WslLocation): ToolsAction {
+    if (!target || action.type !== 'add' || (action.kind !== 'local' && action.kind !== 'wsl')) return action
+    if (action.terminal?.distro && action.terminal.distro !== target.name) throw new Error('Use this workspace’s WSL distribution.')
+    return { ...action, kind: 'wsl', terminal: { distro: target.name } }
+  }
+
+  async action(profileId: string, request: ToolsAction, actor?: ToolActor): Promise<ToolsState> {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
+    const target = this.options.project(profileId)?.wsl
+    const action = this.workspaceAction(request, target)
     const windowTab = actor?.windowTabId !== undefined ? project.tabs.find(tab => tab.id === actor.windowTabId) : undefined
     if (actor?.windowTabId !== undefined) {
       // A tab's own window acts on that tab only: it can rename, close or return it.
@@ -981,8 +994,8 @@ export class ProjectToolService {
     if (action.type === 'add') {
       if (isTerminalKind(action.kind) && this.options.shuttingDown?.()) throw new Error('Desktop is closing.')
       if (!['new', 'browser', 'git', 'folder', 'sessions'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
-      if (action.kind === 'git' && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
-      if (action.kind === 'folder' && !isWorkspaceFolderRoot(this.options.project(profileId)?.path)) throw new Error('Workspace Folder requires a local workspace folder')
+      if (action.kind === 'git' && !target && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
+      if (action.kind === 'folder' && !target && !isWorkspaceFolderRoot(this.options.project(profileId)?.path)) throw new Error('Workspace Folder requires a local workspace folder')
       const replacing = action.replaceId ? project.tabs.find(tab => tab.id === action.replaceId && tab.kind === 'new' && this.canAccess(tab, owner, profileId)) : undefined
       if (action.replaceId && !replacing) throw new Error('Launcher is no longer available')
       const currentId = actor ? actor.sessionId : this.options.currentSession()
@@ -1175,7 +1188,8 @@ export class ProjectToolService {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
     const path = normalizeRelativePath(file.path)
-    if (!path || !isAbsolute(file.root)) throw new Error('Invalid file path')
+    const target = this.options.project(profileId)?.wsl
+    if (!path || (target ? file.root !== wslKey(target) : !isAbsolute(file.root))) throw new Error('Invalid file path')
     const key = fileTabKey(file.root, path)
     const find = (key: string): ToolTab | undefined => project.tabs.find(entry => entry.kind === 'file' && entry.file && fileTabKey(entry.file.root, entry.file.path) === key)
     // A verified containing root can name the same file without requiring another tab.
@@ -1368,7 +1382,9 @@ export class ProjectToolService {
     if (this.releasing.has(this.terminalTab(profileId, id)?.ownerId ?? '')) throw new Error('Session tools are closing')
     const running = this.terminalStarts.get(id); if (running) return running
     const pending = (async () => {
-      const env = await this.terminalEnvironment(profileId, id)
+      const target = this.options.project(profileId)?.wsl
+      if (target && this.terminalTab(profileId, id)?.kind !== 'ssh') await checkDistribution(target)
+      const env = target ? {} : await this.terminalEnvironment(profileId, id)
       const tab = this.terminalTab(profileId, id)
       if (this.stopping || this.cancelledStarts.has(id) || !tab || !isTerminalKind(tab.kind)) throw new Error('Terminal tab closed')
       if (tab.terminal?.transport === 'managed') {
@@ -1392,6 +1408,10 @@ export class ProjectToolService {
           notify: (title, body) => { void this.terminalServices.get(profileId)?.invoke('notify:send', [title, body], () => false).catch(this.options.error) },
         }) }
         this.terminalLifecycles.set(id, lifecycle)
+      }
+      if (target && tab.kind !== 'ssh') {
+        if (tab.kind !== 'wsl' || tab.terminal?.distro !== target.name) throw new Error('WSL terminal target changed.')
+        return this.terminals.start(profileId, id, 'wsl', tab.terminal, null, {}, target)
       }
       const terminalEnv = tab.kind === 'wsl' ? { ...env, COPILOT_DESKTOP_TERMINAL_HELPER: env.COPILOT_DESKTOP_TERMINAL_WSL_HELPER } : env
       return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, tab.localCwd ?? this.options.project(profileId)?.path ?? null, terminalEnv)

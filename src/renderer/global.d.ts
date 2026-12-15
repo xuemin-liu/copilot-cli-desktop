@@ -9,6 +9,7 @@ import type { ResumeMode } from '../main/resume-args.js'
 import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
 import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
+import type { WslDirectory, WslDistribution } from '../main/wsl-location.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
 import type { DesktopSessionQuery, DesktopSessionsPage } from '../main/desktop-session-catalog.js'
 import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
@@ -119,6 +120,9 @@ export interface CopilotDesktopBridge {
   onGitToggle(listener: () => void): () => void
   onGitChanged(listener: (payload: { profileId: string; view: GitProjectView }) => void): () => void
   getState(): Promise<DesktopState>
+  wslDistributions(): Promise<WslDistribution[]>
+  browseWsl(distro: WslDistribution, path: string | null): Promise<WslDirectory>
+  openWsl(distro: WslDistribution, path: string): Promise<DesktopState>
   selectWorkspace(): Promise<DesktopState>
   createGeneralWorkspace(name: string): Promise<DesktopState>
   activateProfile(profileId: string): Promise<DesktopState>
@@ -130,7 +134,7 @@ export interface CopilotDesktopBridge {
   /** The project's existing linked worktrees a new session can start in, read from the filesystem. */
   listSessionWorktrees(profileId: string): Promise<SessionWorktreeInfo[]>
   /** The CLIs a new session tab can run, and whether each was found on this computer. */
-  listSessionClis(): Promise<SessionCliChoice[]>
+  listSessionClis(profileId?: string): Promise<SessionCliChoice[]>
   /** The menu or tray asked for a new session; the renderer names it in its dialog first. */
   onNewSessionRequest(listener: (attachments: boolean) => void): () => void
   /** Ctrl/Cmd+W or Ctrl/Cmd+T arrived as a menu accelerator; the page decides what has focus. */

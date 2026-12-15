@@ -1,0 +1,98 @@
+import type { WslDirectory } from './wsl-location.js'
+import type { FileViewResult, OpenFileResult } from './file-view.js'
+import type { WorkspaceFolderListing } from './workspace-folder.js'
+import type { SessionCli, SessionCliChoice } from './session-cli.js'
+import type { PerCliConfig } from './agent-cli-settings.js'
+import type { SessionLaunchConfig } from './session-launch.js'
+import type { PermissionPreset } from './permission-presets.js'
+import type { ResumeMode } from './resume-args.js'
+import type { GitTrustStore } from './git-trust.js'
+
+export interface WslSession {
+  cli: SessionCli
+  title: string | null
+  preset: PermissionPreset
+  launch: SessionLaunchConfig
+  config?: PerCliConfig | undefined
+  resumeMode: ResumeMode
+  id: string | null
+}
+
+export interface LinuxCommand {
+  program: string
+  args: string[]
+  version: string
+  sessionId: string | null
+  warning: string | null
+}
+
+export type WslRequest =
+  | { op: 'browse'; path: string | null }
+  | { op: 'clis' }
+  | { op: 'launch'; session: WslSession }
+  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
+  | { op: 'list' | 'open'; path: unknown }
+  | { op: 'read'; path: string; known: string | null }
+  | { op: 'git'; channel: string; sender: number; args: unknown[] }
+  | { op: 'pause'; paused: boolean }
+
+interface Responses {
+  browse: WslDirectory
+  clis: SessionCliChoice[]
+  launch: LinuxCommand
+  discovery: string | null
+  list: WorkspaceFolderListing
+  open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
+  read: FileViewResult
+  git: unknown
+  pause: void
+}
+export type WslResponse<T extends WslRequest> = Responses[T['op']]
+export type TrustAction = keyof GitTrustStore
+export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
+export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected'])
+export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
+  'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
+
+export const MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+/** One stream in each direction. No terminal data, shell prompts, console output or unrestricted function calls. */
+export function encodeFrame(message: unknown): Buffer {
+  const json = JSON.stringify(message)
+  const length = Buffer.byteLength(json)
+  if (length > MAX_FRAME_BYTES) throw new Error('WSL result is too large to transfer.')
+  const frame = Buffer.allocUnsafe(length + 4)
+  frame.writeUInt32BE(length)
+  frame.write(json, 4)
+  return frame
+}
+
+export class FrameReader {
+  private buffer = Buffer.alloc(4)
+  private offset = 0
+  private header = true
+
+  constructor(private readonly receive: (message: Record<string, unknown>) => void) {}
+
+  push(chunk: Buffer): void {
+    while (chunk.length) {
+      const count = chunk.copy(this.buffer, this.offset)
+      this.offset += count
+      chunk = chunk.subarray(count)
+      if (this.offset < this.buffer.length) return
+      this.offset = 0
+      if (this.header) {
+        const length = this.buffer.readUInt32BE()
+        if (length < 2 || length > MAX_FRAME_BYTES) throw new Error('Invalid WSL frame length.')
+        this.buffer = Buffer.allocUnsafe(length)
+        this.header = false
+      } else {
+        const message = JSON.parse(this.buffer.toString('utf8'))
+        if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid WSL message.')
+        this.buffer = Buffer.alloc(4)
+        this.header = true
+        this.receive(message)
+      }
+    }
+  }
+}
