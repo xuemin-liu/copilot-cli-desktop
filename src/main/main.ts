@@ -257,7 +257,9 @@ import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './se
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
-import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
+import { readSkillPack, skillPacks } from './skill-packs.js'
+import type { SkillPackPreview } from './skill-pack-format.js'
+import { bundledSkillsPickerShown, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
@@ -13665,6 +13667,83 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
   session.write(data)
   return decision
 }
+
+// Keep one exact preview per window. A renderer can request a picker, never supply a path or file contents.
+const packPreviews = new WeakMap<BrowserWindow, { tabId: string; cli: SessionCli; target: string; preview: SkillPackPreview }>()
+
+function packContext(event: IpcMainInvokeEvent, tabId: unknown) {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string') throw new Error('Invalid session.')
+  const owner = sessionWindows.get(tabId) ?? mainWindow
+  const cli: SessionCli = tabsState.tabs.find(tab => tab.id === tabId)?.cli ?? 'copilot'
+  const check = () => {
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (shuttingDown() || !owner || owner.isDestroyed() || !ownsSessionTerminal(event, tabId)
+      || !tab || !bundledSkillsPickerShown(tab) || (tab.cli ?? 'copilot') !== cli) {
+      throw new Error('Open skill packs from a local session in this window.')
+    }
+  }
+  check()
+  if (!owner) throw new Error('Session window closed.')
+  const store = skillPacks(cli)
+  if (/[\p{Cc}\p{Cf}]/u.test(store.target)) throw new Error('Invalid skills directory.')
+  return { owner, cli, store, check, tabId }
+}
+
+ipcMain.handle('desktop:skill-packs', (event, tabId: unknown) => packContext(event, tabId).store.list())
+
+ipcMain.handle('desktop:preview-skill-pack', async (event, id: unknown) => {
+  const { owner, cli, store, check, tabId } = packContext(event, id)
+  packPreviews.delete(owner)
+  const { canceled, filePaths } = await dialog.showOpenDialog(owner, {
+    title: 'Open a Desktop skill pack', properties: ['openFile'], filters: [{ name: 'Skill pack', extensions: ['json'] }],
+  })
+  const source = filePaths[0]
+  if (canceled || !source) return null
+  if (/[\p{Cc}\p{Cf}]/u.test(source)) throw new Error('Invalid skill pack path.')
+  const preview = { ...await readSkillPack(source), source, token: randomUUID() }
+  check()
+  packPreviews.set(owner, { tabId, cli, target: store.target, preview })
+  return preview
+})
+
+ipcMain.handle('desktop:change-skill-pack', async (event, tabId: unknown, action: unknown, token: unknown) => {
+  const { owner, cli, store, check } = packContext(event, tabId)
+  if (typeof token !== 'string' || (action !== 'install' && action !== 'remove' && action !== 'forget')) throw new Error('Invalid skill pack action.')
+  const label = sessionCliLabel(cli)
+  const prefix = cli === 'codex' ? '$' : '/'
+  const confirm = async (button: string, message: string, detail: string) => {
+    check()
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'warning', title: 'Desktop skill packs', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
+      message, detail: detail + '\n\n' + store.target,
+    })
+    check()
+    return response === 1
+  }
+  if (action === 'install') {
+    const pending = packPreviews.get(owner)
+    if (!pending || pending.tabId !== tabId || pending.cli !== cli || pending.target !== store.target || pending.preview.token !== token) {
+      throw new Error('Preview expired. Choose the file again.')
+    }
+    const pack = pending.preview
+    const names = pack.skills.map(skill => prefix + skill.name).join(', ')
+    if (!await confirm('Trust and install', 'Install ' + pack.id + ' ' + pack.version + ' for all ' + label + ' projects?',
+      'Only install instructions you trust. The agent may use them automatically, even in running sessions. They can influence commands and shadow existing skills or commands.\n\n'
+      + names + '\n\nFrom ' + pack.source)) return false
+    await store.install(pack, check)
+    if (packPreviews.get(owner) === pending) packPreviews.delete(owner)
+  } else {
+    const pack = (await store.list()).packs.find(item => item.token === token)
+    if (!pack) throw new Error('Pack changed. Reopen the skill packs list.')
+    const forget = action === 'forget'
+    if (!await confirm(forget ? 'Forget' : 'Remove', (forget ? 'Forget ' : 'Remove ') + pack.id + ' ' + pack.version + ' for ' + label + '?',
+      (forget ? 'Keep all files. Skills will remain active and Desktop will no longer manage them.'
+        : 'Remove these skills from all projects for this CLI.') + '\n\n' + pack.names.map(name => prefix + name).join(', '))) return false
+    await store.remove(pack.id, token, forget, check)
+  }
+  return true
+})
 
 ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown, promptConfirmed: unknown) => {
   assertTrustedIpcSender(event)

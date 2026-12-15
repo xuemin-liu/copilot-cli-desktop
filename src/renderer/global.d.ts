@@ -1,3 +1,4 @@
+import type { SkillPackList, SkillPackPreview } from '../main/skill-pack-format.js'
 import type { DefaultsEdit, WorkspaceChanges, WorkspaceDefaults } from '../main/workspace-defaults.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from '../main/session-agent-switch.js'
@@ -187,6 +188,9 @@ export interface CopilotDesktopBridge {
   writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
   /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
   /** `promptConfirmed`: the person saw the CLI's prompt showing, so a refusal that is `overridable` is set aside. */
+  skillPacks(tabId: string): Promise<SkillPackList>
+  previewSkillPack(tabId: string): Promise<SkillPackPreview | null>
+  changeSkillPack(tabId: string, action: 'install' | 'remove' | 'forget', token: string): Promise<boolean>
   insertSkill(tabId: string, skill: PrWorkflowSkillName, promptConfirmed?: boolean): Promise<SkillInsertDecision>
   /** Give the session the task of resolving a pull in the repository, and claim the repository for it until it has finished.
    * Typed and sent when that is safe; otherwise `busy`, and the caller pastes it. */

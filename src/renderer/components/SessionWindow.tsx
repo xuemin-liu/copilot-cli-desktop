@@ -13,7 +13,7 @@ import { keepGoingAvailable } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
+export function SessionWindow({ onManageSkillPacks, tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
   scheduleError?: string | null
   keepGoing?: KeepGoingView | undefined
@@ -21,6 +21,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
   schedules?: readonly ScheduleView[]
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
+  onManageSkillPacks?: (tab: DesktopSessionTab) => void
   chatControl?: ReactNode
   onReturn: () => void
   onRestart: () => void
@@ -39,7 +40,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
       <CodexTerminalControl tab={tab} onError={setToolError} />
-      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
+      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}

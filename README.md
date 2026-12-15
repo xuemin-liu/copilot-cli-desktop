@@ -296,8 +296,8 @@ newly discovered live Codex and Antigravity conversations on Windows, where Desk
 ## Bundled skills picker
 
 Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr` and
-`report-desktop-issue`. For each skill it shows what the skill does, an example and the input you add, such as a pull
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr`,
+`report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
 request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
 `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
@@ -318,6 +318,58 @@ or prepare a draft. For example, “File an issue about the Skills menu closing 
 without a second approval. The skill removes sensitive details, checks the GitHub account, and returns the verified issue
 number and link. If it finds a close match, it asks whether to open a separate issue. Ask for a draft or preview to keep
 the report unpublished.
+
+## Share project skills with Desktop skill packs
+
+A **skill pack** is a skills-only Desktop plugin. One JSON file can carry several standalone project skills.
+Use the **Skills** menu for these files. The **Plugin source** field in Settings handles Copilot CLI's native plugins separately.
+
+1. **Create.** Choose **Skills → create-desktop-skill-pack**. For example, ask it to “Package exa-search and
+   exa-review from my Exa project as exa.skill-pack.json”. Check the file for private instructions, paths and secrets,
+   then share it with your team or commit it to your project. You can also write the JSON by hand.
+2. **Install.** In a local session for the intended CLI, choose **Skills → Manage skill packs → Choose pack**.
+   Review the generated files and destination. Only install packs you trust. Agents can use instructions automatically
+   and run commands. A skill can shadow commands or project skills. Installation applies to **all projects for that CLI**,
+   including potentially running sessions. Repeat for another CLI if needed.
+3. **Use.** Type `$exa-review` in Codex CLI or `/exa-review` in Copilot CLI, Claude Code or Antigravity CLI.
+   Add your request and send it. Reload skills or start a new session if changes do not appear.
+4. **Update or remove.** Use **Manage skill packs → Remove** before installing another version. Desktop skips missing
+   folders and refuses removal if it finds edits or extra files. **Forget and keep files** leaves skills active and
+   drops tracking. Back up and move conflicting folders yourself before reinstalling.
+
+Save this example as `exa.skill-pack.json`. These skills use local project files and need no API key.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "exa",
+  "version": "1.0.0",
+  "skills": [
+    {
+      "name": "exa-search",
+      "description": "Find how the Exa project handles a given feature.",
+      "instructions": "Search this checkout for the requested feature. Trace it from the entry point to its tests and cite file paths."
+    },
+    {
+      "name": "exa-review",
+      "description": "Review an Exa project change for missing tests.",
+      "instructions": "Read the diff and nearby tests. List uncovered behavior and suggest a test for each gap."
+    }
+  ]
+}
+```
+
+Use exactly the fields above, UTF-8 JSON up to 256 KiB, a three-part numeric version (up to nine digits per part)
+and 1–20 distinct skills. IDs and skill names use up to 64 lowercase ASCII letters and digits with single hyphens
+between groups. Avoid device names, bundled skill names and `crew`. Use a nonblank single-line description
+(up to 1024 characters, no tabs) and Markdown instructions (up to 64 KiB per skill). Desktop generates the
+`SKILL.md` frontmatter. Version 1 excludes custom frontmatter, hooks, shell interpolation, command fences,
+invisible format characters and supporting files. Nothing installs automatically from a checkout.
+
+Desktop uses the same user skills directory as its bundled skills. It refuses linked CLI homes and linked skills
+directories and needs hard link support for publishing files. Ownership receipts live in
+`.copilot-desktop-skill-packs` under the CLI home, outside the skills directory. Migrating skills alone leaves
+ordinary untracked files. Keep the JSON to reinstall on another machine.
 
 ## Session windows
 

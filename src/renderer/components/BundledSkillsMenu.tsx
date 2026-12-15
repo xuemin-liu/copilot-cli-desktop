@@ -17,7 +17,7 @@ const MENU_WIDTH = 440
  * The session header's list of Desktop's bundled skills. Choosing one puts its invocation in this session's own prompt box
  * through main, which checks the session again and never presses Enter; anything already typed stays.
  */
-export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Element {
+export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; onManage?: ((tab: DesktopSessionTab) => void) | undefined }): JSX.Element {
   const [open, setOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   // A refusal that rests only on what Desktop cannot see: the skill the person may insert anyway once they have looked.
@@ -65,7 +65,8 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   useEffect(() => {
     if (!open || !placed) return
     const root = rootRef.current
-    const target = root?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+    const target = root?.querySelector<HTMLButtonElement>('.bundled-skills-item:enabled')
+      ?? root?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
       ?? root?.querySelector<HTMLDivElement>('[role="menu"]')
     target?.focus()
   }, [open, placed])
@@ -108,11 +109,13 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   return (
     <div className="bundled-skills" ref={rootRef} onKeyDown={onMenuKeyDown}>
       <button type="button" ref={buttonRef} className="bundled-skills-toggle" aria-haspopup="menu" aria-expanded={open}
-        aria-controls={open ? menuId : undefined} title="Desktop's bundled skills: insert one into this session's prompt"
+        aria-controls={open ? menuId : undefined} title="Insert a bundled skill or manage skill packs"
         onClick={() => { setNotice(null); setOverridable(null); setOpen(value => !value) }}>Skills ▾</button>
       {open && (
         <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} tabIndex={-1}
           style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
+          {onManage && <button type="button" role="menuitem" className="manage-skill-packs" disabled={pending} aria-haspopup="dialog"
+            onClick={() => { setOpen(false); buttonRef.current?.focus(); onManage(tab) }}>Manage skill packs…</button>}
           <p className="bundled-skills-intro">
             Inserts the skill into this {cliLabel} prompt without sending it. Add your input, then press Enter.
           </p>
