@@ -392,12 +392,23 @@ function startRepl() {
         await ui(button + '.click()')
       }
       await ui("document.querySelector('.manage-skill-packs').click()")
+      await until("!!document.querySelector('.skill-packs[open]')", 'pack manager open')
+      const modifier = process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'
+      for (const key of ['t', 'w']) {
+        await ui(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+          key: '${key}', ${modifier}: true, bubbles: true, cancelable: true
+        }))`)
+        await delay(250)
+        assert.ok(await ui("!!document.querySelector('.skill-packs[open]') && !document.querySelector('.dialog-backdrop')"),
+          'session shortcuts stay blocked behind the pack manager')
+        assert.ok((await tabs()).some(tab => tab.id === two.id && tab.status === 'running'))
+      }
       await clickPack('Choose pack')
       await until("document.querySelector('.skill-packs pre')?.textContent.includes('Look for untested code.')", 'full preview')
       await writeFile(join(out, 'pack.png'), (await main.webContents.capturePage()).toPNG())
       await writeFile(source, '{}')
       await clickPack('Install pack')
-      await until("!!document.querySelector('.skill-packs .primary:enabled')", 'cancelled')
+      await until("!!document.querySelector('.skill-packs .primary-button:enabled')", 'cancelled')
       await assert.rejects(readFile(installed), { code: 'ENOENT' })
       assert.match(confirmations[0].detail, /\/exa-review/)
       assert.ok(confirmations[0].detail.includes(source))

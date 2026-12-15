@@ -12,6 +12,7 @@ import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
+import { SkillPacksDialog } from './components/SkillPacksDialog.js'
 import { SwitchAgentDialog } from './components/SwitchAgentDialog.js'
 import type { AgentSwitchResult } from '../main/session-agent-switch.js'
 import { DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from './components/SessionChatPanel.js'
@@ -216,8 +217,13 @@ export function App(): JSX.Element {
     setChatTabs(current => pruneChatTabs(current, live))
     for (const id of Object.keys(lastChatTools.current)) if (!live.has(id)) delete lastChatTools.current[id]
   }, [state.tabs, state.poppedOutTabIds, state.windowSessionId])
+  const [packSource, setPackSource] = useState<DesktopSessionTab | null>(null)
+  const packTab = packSource && state.tabs.find(tab => tab.id === packSource.id && tab.cli === packSource.cli
+    && (state.windowSessionId ? tab.id === state.windowSessionId : !state.poppedOutTabIds?.includes(tab.id)))
+  useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
+  const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />
   const anyModalOpenRef = useRef(false)
-  const anyModalOpen = inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
+  const anyModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
   anyModalOpenRef.current = anyModalOpen
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
@@ -734,10 +740,10 @@ export function App(): JSX.Element {
   }, [closeChat, state.windowSessionId])
   // The same keys as a menu accelerator, which reaches the page as a request, not a key event.
   useEffect(() => window.copilotDesktop.onTabShortcutRequest((key) => {
-    if (closeConfirmRef.current !== null) return
+    if (shortcutsBlocked()) return
     if (state.windowSessionId) {
       if (key === 'w') closeDetachedShortcut(document.activeElement)
-    } else if (!shortcutsBlocked() && tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
+    } else if (tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
   }), [closeDetachedShortcut, sessionShortcut, shortcutsBlocked, state.windowSessionId])
   useEffect(() => window.copilotDesktop.onSettingsShortcutRequest(() => {
     if (shortcutsBlocked()) return
@@ -748,18 +754,18 @@ export function App(): JSX.Element {
     const handleKeyDown = (event: KeyboardEvent): void => {
       const modifier = isShortcutModifier(event)
       if (!modifier) return
-      if (state.windowSessionId) {
-        if (event.key.toLowerCase() === 'w') {
-          event.preventDefault()
-          event.stopPropagation()
-          closeDetachedShortcut(event.target)
-        }
-        return
-      }
       const key = event.key.toLowerCase()
       if (shortcutsBlocked() && (key === 't' || key === 'w' || event.key === ',')) {
         event.preventDefault()
         event.stopPropagation()
+        return
+      }
+      if (state.windowSessionId) {
+        if (key === 'w') {
+          event.preventDefault()
+          event.stopPropagation()
+          closeDetachedShortcut(event.target)
+        }
         return
       }
       // The workspace tools answer these two keys themselves (ToolPanelWorkspace).
@@ -782,7 +788,7 @@ export function App(): JSX.Element {
 
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
-    return tab ? <DetachedSessionChatDock chat={chatPanel} onClose={closeChat}><SessionWindow tab={tab} error={operationError} chatControl={chatControl}
+    return tab ? <>{packDialog}<DetachedSessionChatDock chat={chatPanel} onClose={closeChat}><SessionWindow onManageSkillPacks={setPackSource} tab={tab} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
@@ -790,7 +796,7 @@ export function App(): JSX.Element {
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
       onRestart={() => handleOperation(window.copilotDesktop.restartTab(tab.id))}
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
-      onShowLog={() => showLog(tab.id)} /></DetachedSessionChatDock> : <div className="loading-screen">Returning session…</div>
+      onShowLog={() => showLog(tab.id)} /></DetachedSessionChatDock></> : <div className="loading-screen">Returning session…</div>
   }
 
   const activeProfile = state.profiles.find((profile) => profile.id === state.activeProfileId) ?? null
@@ -953,7 +959,7 @@ export function App(): JSX.Element {
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen} onDockLayout={updateStripDock}
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
             obscured={anyModalOpen || sidebarProjectsOpen || fanOutNotice !== null}>
-          <SessionWorkspace tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
+          <SessionWorkspace onManageSkillPacks={setPackSource} tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
             peekTabId={activePeekTabId}
             focusedPeekTabId={effectiveFocusedPeekTabId}
             onFocusPeek={setFocusedPeekTabId}
@@ -993,6 +999,7 @@ export function App(): JSX.Element {
           <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setFanOutNotice(null)}>×</button>
         </div>
       )}
+      {packDialog}
       {switchSourceId && <SwitchAgentDialog key={switchSourceId} tabId={switchSourceId}
         atLimit={openRegularTabCount >= state.maxSessionTabs} onClose={result => {
           setSwitchSourceId(null)

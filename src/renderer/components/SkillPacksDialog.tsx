@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react'
-import { createPortal } from 'react-dom'
 import type { SkillPackList, SkillPackPreview } from '../../main/skill-pack-format.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import type { DesktopSessionTab } from '../../main/types.js'
@@ -45,12 +44,13 @@ export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close
     })
   }
 
-  return createPortal(
+  return (
     <dialog ref={dialog} className="input-dialog skill-packs" aria-label="Desktop skill packs"
       onCancel={event => { event.preventDefault(); if (!pending) close() }}>
       <h2>Skill packs · {label}</h2>
       <p>Skills apply to all projects for this CLI and may become active immediately.</p>
       {list && <p><code>{list.target}</code></p>}
+      {list?.unreadable.map(file => <p key={file} role="alert">Cannot read pack record <bdi>{file}</bdi>. Check the file in .copilot-desktop-skill-packs.</p>)}
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {preview ? <>
@@ -66,7 +66,7 @@ export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close
         </div>
         <div className="input-dialog-actions">
           <button disabled={pending} onClick={() => { setPreview(null); setError('') }}>Back</button>
-          <button className="primary" disabled={pending} onClick={() => change('install', preview.token)}>Install pack…</button>
+          <button className="primary-button" disabled={pending} onClick={() => change('install', preview.token)}>Install pack…</button>
         </div>
       </> : <>
         {list?.packs.map(pack => <section key={pack.id}>
@@ -76,12 +76,12 @@ export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close
           <button disabled={pending || !pack.canRemove} onClick={() => change('remove', pack.token)}>Remove…</button>
           <button disabled={pending} onClick={() => change('forget', pack.token)}>Forget and keep files…</button>
         </section>)}
-        {list && !list.packs.length && <p>No packs installed. To share your own skills, use <code>{prefix}create-desktop-skill-pack</code>.</p>}
+        {list && !list.packs.length && !list.unreadable.length && <p>No packs installed. To share your own skills, use <code>{prefix}create-desktop-skill-pack</code>.</p>}
         <div className="input-dialog-actions">
           <button disabled={pending} onClick={close}>Close</button>
-          <button className="primary" disabled={pending || !list}
+          <button className="primary-button" disabled={pending || !list}
             onClick={() => void run(async () => setPreview(await api.previewSkillPack(tab.id)))}>Choose pack…</button>
         </div>
       </>}
-    </dialog>, document.body)
+    </dialog>)
 }

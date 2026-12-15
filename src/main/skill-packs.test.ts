@@ -41,7 +41,7 @@ test('only structured standalone skills can generate frontmatter', () => {
 test('README and bundled generator examples import as written, bounded by UTF-8 file size', async t => {
   const file = join(await fixture(t), 'pack.json')
   for (const path of ['README.md', 'resources/pr-workflows/skills/create-desktop-skill-pack/SKILL.md']) {
-    const example = (await readFile(path, 'utf8')).match(/\x60{3}json\n(\{\s*"schemaVersion": 1,\s*"id": "exa",[\s\S]*?)\n\x60{3}/)
+    const example = (await readFile(path, 'utf8')).match(/\x60{3}json\r?\n(\{\s*"schemaVersion": 1,\s*"id": "exa",[\s\S]*?)\r?\n\x60{3}/)
     assert.ok(example)
     await writeFile(file, example[1]!)
     const parsed = await readSkillPack(file)
@@ -153,4 +153,19 @@ test('links at input, intermediate directory and installed skill boundaries are 
     await assert.rejects(store.remove(pack.id, item.token, false), /changed/)
     assert.ok((await readdir(store.target)).includes(first.name))
   }
+})
+
+test('damaged receipts are named without hiding healthy packs or blocking removal', async t => {
+  const home = await fixture(t)
+  const store = skillPacks('claude', {}, home)
+  await store.install(pack)
+  const registry = join(home, '.claude', '.copilot-desktop-skill-packs')
+  for (const file of ['empty.json', 'exa (1).json']) await writeFile(join(registry, file), '')
+  const { packs, unreadable } = await store.list()
+  assert.deepEqual(unreadable, ['empty.json', 'exa (1).json'])
+  assert.equal(packs[0]?.id, pack.id)
+  await store.remove(pack.id, packs[0]!.token, false)
+  assert.deepEqual((await readdir(registry)).sort(), unreadable)
+  await store.install(pack)
+  assert.equal((await store.list()).packs.length, 1)
 })

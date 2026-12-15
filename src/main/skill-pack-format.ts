@@ -23,6 +23,7 @@ export interface InstalledPack {
 export interface SkillPackList {
   target: string
   packs: InstalledPack[]
+  unreadable: string[]
 }
 
 export const MAX_PACK_BYTES = 256 * 1024

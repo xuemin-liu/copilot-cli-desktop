@@ -99,13 +99,19 @@ export function skillPacks(cli: SessionCli, env: NodeJS.ProcessEnv = process.env
   function list(): Promise<SkillPackList> {
     return withSkillsLock(skillsDir, async () => {
       const packs: InstalledPack[] = []
+      const unreadable: string[] = []
       for (const folder of folders) await directory(folder)
       for (const file of (await readdir(registry).catch(absent) ?? []).sort()) {
         if (!file.endsWith('.json')) continue
-        const id = packName(file.slice(0, -5))
-        packs.push(await inspect(await readReceipt(receiptPath(id), id)))
+        try {
+          const id = packName(file.slice(0, -5))
+          packs.push(await inspect(await readReceipt(receiptPath(id), id)))
+        } catch {
+          // A damaged or sync-conflict copy must not hide other packs. Never act on an unreadable receipt.
+          unreadable.push(file.replace(/[\p{Cc}\p{Cf}]/gu, '�'))
+        }
       }
-      return { target: skillsDir, packs }
+      return { target: skillsDir, packs, unreadable }
     })
   }
 
