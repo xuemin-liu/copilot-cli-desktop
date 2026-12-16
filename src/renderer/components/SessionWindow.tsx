@@ -39,7 +39,7 @@ export function SessionWindow({ onManageSkillPacks, tab, error, onReturn, onRest
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
-      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} cli={tab.cli ?? 'copilot'} detached />}
+      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} detached />}
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
       <CodexTerminalControl tab={tab} onError={setToolError} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}

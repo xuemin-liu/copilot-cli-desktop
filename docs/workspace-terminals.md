@@ -71,6 +71,29 @@ from revision `3de4e4a`, plus its SSH/tunnel managers, service handlers, dialogs
 The imported source, original tests, history notes and explicit adapter patch are
 tracked in [vendor/myterminal](../vendor/myterminal/UPSTREAM.md).
 
+## Copilot in a native WSL workspace
+
+Open a **WSL terminal** in a shell-enabled Copilot session. Ask Copilot to run a command in that terminal
+and read back the result. The agent uses its own Linux shell tool to run the following commands.
+The interactive terminal itself does not need a helper or a Windows token.
+
+```sh
+cat "$COPILOT_DESKTOP_TERMINAL_GUIDE"
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" list
+# Replace TERMINAL_ID with the id of the intended terminal or split pane.
+request=$(mktemp /tmp/terminal-XXXXXX.json)
+printf '%s\n' '{"action":"write","id":"TERMINAL_ID","text":"pwd\r"}' > "$request"
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" request "$request"
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID
+```
+
+The JSON escape `\r` sends Enter. Input goes immediately to the program running in that pane, outside the
+CLI's own shell environment. Check output before retrying. Use `interrupt TERMINAL_ID` for Ctrl+C.
+Only this session's terminals in its distribution are eligible. Moving a tab to the workspace removes
+access to both panes. Shared, SSH and Windows terminals, creation, broadcast and closing are excluded.
+Use an absolute Linux path for the request. Restart the session if the helper disconnected.
+The commands below for managing other kinds of terminal apply to local projects.
+
 ## CLI and shell access
 
 New/resumed Copilot sessions receive terminal instructions and `COPILOT_DESKTOP_TERMINAL_HELPER`.
@@ -92,8 +115,7 @@ sh "$COPILOT_DESKTOP_TERMINAL_HELPER" request /path/request.json
 
 In a Windows project, standalone WSL terminals use a small wrapper around Windows PowerShell to reach the Windows listener
 under both NAT and mirrored networking. Local and standalone WSL terminal shells receive the helper automatically.
-Native WSL workspaces and remote SSH shells do not receive the
-desktop's local helper/token; the CLI can still read and write their SSH terminal by ID from the desktop.
+A local project's CLI can read and write its SSH terminal by ID. Remote SSH shells do not receive the local helper.
 The same commands are available through `copilot-desktop terminal` when that executable is on PATH.
 
 Example request files:

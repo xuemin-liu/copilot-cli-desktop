@@ -11,7 +11,7 @@ import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
-import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
+import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
 import type { WslMeetingRequest } from './wsl-protocol.js'
 
@@ -113,7 +113,7 @@ test('other Linux CLIs use their own process tree and require Desktop confirmati
   const root = await directory(t)
   for (const cli of ['claude', 'codex', 'antigravity'] as const) {
     const seen: WslMeetingRequest[] = []
-    const relay = new LinuxMeetingRelay(root, cli === 'claude' ? randomUUID() : null, (value) => {
+    const relay = new LinuxSessionRelay(root, cli === 'claude' ? randomUUID() : null, (value) => {
       const { id, request } = value as { id: number; request: WslMeetingRequest }
       seen.push(request)
       relay.answer(id, { ok: true, message: 'received' })
@@ -183,7 +183,7 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
     await mkdir(dir, { recursive: true })
     const requests: WslMeetingRequest[] = []
     const events = new EventEmitter()
-    const relay = new LinuxMeetingRelay(home, id, value => {
+    const relay = new LinuxSessionRelay(home, id, value => {
       const { id: seq, event, request } = value as { id: number; event: string; request: WslMeetingRequest }
       if (event === 'cancel') { events.emit('cancel'); return }
       requests.push(request)

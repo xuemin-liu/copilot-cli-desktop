@@ -1,13 +1,15 @@
 import { Info } from 'lucide-react'
 import { useId, useState, type JSX } from 'react'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
+import type { DesktopSessionTab } from '../../main/types.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 
 /** Explain the local counterpart of this CLI's toolbar, without offering actions the Linux session can't use. */
-export function WslSessionInfo({ distro, cli, detached = false }: {
+export function WslSessionInfo({ distro, cli, tools, detached = false }: {
   distro: string
   cli: SessionCli
+  tools?: DesktopSessionTab['wslSessionTools']
   detached?: boolean
 }): JSX.Element {
   const id = useId()
@@ -33,6 +35,12 @@ export function WslSessionInfo({ distro, cli, detached = false }: {
       {cli === 'copilot'
         ? <p>To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
         : <p>To join, ask the CLI to run <code>sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF</code> with the host’s ID. Confirm in Desktop.</p>}
+      <h4>Browser and terminal helpers</h4>
+      {cli !== 'copilot' ? <p>These helpers require Copilot CLI with shell access in WSL.</p>
+        : tools === 'restricted' ? <p>This session is restricted. Start a regular Copilot session with shell access to enable the helpers.</p>
+        : tools !== 'ready' ? <p>Helpers disconnected. Restart this session and check the launch log.</p>
+        : <p>Open the web app in Browser, then ask Copilot to inspect the page or run a UI test.
+          Open a WSL terminal in this session to let Copilot send commands. Shared and SSH terminals are excluded.</p>}
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>

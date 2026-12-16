@@ -11,7 +11,7 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
-import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
+import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -21,8 +21,8 @@ import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslMee
 const profileId = process.argv[2]!
 const root = process.argv[3]!
 const picker = profileId === 'picker'
-const meeting = profileId === 'meeting'
-if (process.platform !== 'linux' || (!picker && !meeting && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+const isRelay = profileId === 'meeting' || profileId === 'tools'
+if (process.platform !== 'linux' || (!picker && !isRelay && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -104,13 +104,17 @@ registerGitIpc({
 })
 
 const discoveries = new LinuxDiscoveries()
-let relay: LinuxMeetingRelay | undefined
+let relay: LinuxSessionRelay | undefined
 let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest): Promise<unknown> {
-  if (meeting) {
-    if (request.op !== 'meeting' || relay) throw new Error('Only one meeting helper can run on this connection.')
-    const helper = new LinuxMeetingRelay(root, request.sessionId, send, request.cli)
+  if (isRelay) {
+    if ((request.op !== 'meeting' && request.op !== 'tools') || request.op !== profileId || relay) {
+      throw new Error('Only one matching helper can run on this connection.')
+    }
+    const helper = request.op === 'tools'
+      ? new LinuxSessionRelay(root, request.sessionId, send, 'copilot', request.bundle)
+      : new LinuxSessionRelay(root, request.sessionId, send, request.cli)
     relay = helper
     opening = verifyRoot().then(() => helper.open())
     return opening
@@ -190,10 +194,14 @@ async function stop(): Promise<void> {
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, approvalResult, meetingResult }) => {
+const reader = new FrameReader(({ id, request, approvalResult, relayResult, toolChunk }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
-  if (meeting && meetingResult !== undefined) {
-    relay?.answer(id, meetingResult as WslMeetingResponse)
+  if (profileId === 'tools' && typeof toolChunk === 'string') {
+    relay?.chunk(id, toolChunk)
+    return
+  }
+  if (isRelay && relayResult !== undefined) {
+    relay?.answer(id, relayResult as WslMeetingResponse)
     return
   }
   if (approvalResult !== undefined) {

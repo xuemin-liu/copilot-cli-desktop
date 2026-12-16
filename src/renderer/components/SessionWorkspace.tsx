@@ -163,7 +163,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
               {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
-                : <WslSessionInfo distro={tab.wslDistro} cli={tab.cli ?? 'copilot'} />)}
+                : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} />)}
               {tab.id === main?.id && chatControl}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}

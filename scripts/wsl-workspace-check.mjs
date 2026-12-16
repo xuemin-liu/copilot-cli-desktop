@@ -12,8 +12,10 @@ import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
 import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
 import { installMeetingReviewerStub } from './review-meeting-stub.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
+import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
+const toolsOnly = phase === '--tools' || process.argv[7] === '--tools'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(name, 'Pass the distribution name, for example Rocky10.')
 const distro = (await listWslDistributions()).find(d => d.name === name)
@@ -34,6 +36,19 @@ function fixture() {
   if (action === 'cleanup') {
     fs.rmSync(base, { recursive: true })
     return
+  }
+  if (action === 'tools-home') {
+    const bin = base + '/.local/bin'
+    fs.mkdirSync(bin, { recursive: true })
+    fs.symlinkSync(process.execPath, bin + '/node')
+    const cli = process.argv[4] || execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim()
+    if (!cli.startsWith('/')) throw Error('Pass an absolute Linux Copilot CLI path')
+    fs.symlinkSync(cli, bin + '/copilot')
+    return
+  }
+  if (action === 'tools-result') {
+    const file = base + '/copilot-home/' + process.argv[4] + '.json'
+    return process.stdout.write(fs.existsSync(file) ? fs.readFileSync(file) : '')
   }
   if (action === 'create') {
     try {
@@ -96,7 +111,7 @@ function fixture() {
   if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'review-cancelled'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'removed') {
     const helper = process.argv[4]
-    if (!/^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/.test(helper)) throw Error('Invalid test helper path')
+    if (!/^\/tmp\/copilot-(?:meeting-\w{6}\/meeting|tools-\w{6}\/browser)\.sh$/.test(helper)) throw Error('Invalid test helper path')
     return process.stdout.write(String(!fs.existsSync(require('node:path').dirname(helper))))
   }
   if (action !== 'processes') throw Error('Unknown test operation')
@@ -117,7 +132,8 @@ function fixture() {
       const workflows = base + '/copilot-home/.copilot-desktop-workflows/'
       const native = !!tools && tools.startsWith(workflows) && /^[a-f0-9]{64}$/.test(tools.slice(workflows.length))
         && state === workflows + 'state' && fs.existsSync(tools + '/pr-poll.mjs')
-      processes.push({ pid, worker, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored, helper,
+      const sessionTools = env.split('\0').filter(v => /^COPILOT_DESKTOP_(BROWSER|TERMINAL)_/.test(v)).length
+      processes.push({ pid, worker, sessionTools, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored, helper,
         native, leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || (!!(tools || state) && (worker || !native)) })
     } catch { /* short-lived process */ }
   }
@@ -146,33 +162,47 @@ if (!process.versions.electron) {
   const base = linux('create')
   let model
   try {
+    if (toolsOnly) {
+      linux('tools-home', base, process.env.WSL_CHECK_COPILOT ?? '')
+      model = await startToolsModel(distro)
+    }
     if (phase === '--meetings') {
       await installMeetingReviewerStub(directory)
       model = await startMeetingModel(distro)
     }
-    for (const step of ['open', 'restore', 'unavailable']) {
+    for (const step of toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
-      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? ''], { env, stdio: 'inherit', windowsHide: true })
+      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? ''], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => child.kill(), model ? 300_000 : 180_000)
       try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0) }
       finally {
         clearTimeout(timer)
         // A failing renderer check can exit while Copilot is still flushing its last log.
+        if (toolsOnly && step !== 'restricted') {
+          const key = step === 'open' ? 'restart' : 'restore'
+          const data = linux('tools-result', base, 'wsl-tools-' + key)
+          if (data) {
+            const { helper } = JSON.parse(data)
+            await until(() => linux('removed', base, helper) === 'true', 'session tools directory cleanup')
+          }
+        }
         await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
       }
     }
-    console.log('PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
+    console.log(toolsOnly ? 'PASS: WSL Copilot session tools in ' + name : 'PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
   } finally { await model?.close(); linux('cleanup', base) }
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
   // Run the real CLI with a disposable Linux home for its session state. Insert /usr/bin/env
   // after --exec in this test process only. Keep the production executable, argv, cwd and Windows env.
   assert.match(temporary, /^\/tmp\/desktop-wsl-\w{6}$/)
+  const restricted = phase === 'restricted'
   const port = process.argv[6]
   if (port) assert.match(port, /^\d{1,5}$/)
   const provider = port ? ['COPILOT_OFFLINE=true', 'COPILOT_AUTO_UPDATE=false', 'COPILOT_PROVIDER_TYPE=openai',
     'COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:' + port + '/v1', 'OPENAI_API_KEY=local-check-only', 'COPILOT_MODEL=ui-check-model'] : []
   const { registerHooks } = await import('node:module')
+  if (toolsOnly) provider.push('HOME=' + temporary)
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const isolated = `
     import * as real from ${JSON.stringify(moduleUrl)}
@@ -191,7 +221,7 @@ if (!process.versions.electron) {
       if (index < 0) throw Error('Expected a native WSL launch.')
       if (args[1] === 'worker' && args[2].at(-2) === 'picker') picker.inject?.(actual.args, index)
       actual.args.splice(index + 1, 0, '/usr/bin/env', 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
-      if (${Boolean(port)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
+      if (${Boolean(port) && !restricted} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
@@ -202,7 +232,7 @@ if (!process.versions.electron) {
       return nextResolve(specifier, context)
     },
   })
-  const data = join(workdir, 'userdata')
+  const data = join(workdir, restricted ? 'restricted' : 'userdata')
   await mkdir(data, { recursive: true })
   app.setPath('userData', data)
   app.setPath('documents', workdir)
@@ -222,10 +252,11 @@ if (!process.versions.electron) {
   for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
-  const forge = port && phase === 'open' ? await startReviewForge(workdir, linux, temporary) : null
-  if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+  const forge = !toolsOnly && port && phase === 'open' ? await startReviewForge(workdir, linux, temporary) : null
+  if (phase === 'open' || restricted) await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     ...(forge ? { profiles: [{ ...createWorkspaceProfile(forge.project), manualSessionStart: true }] } : {}),
-    ...(port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: !process.env.WSL_CHECK_NO_START_PROMPT } : {}),
+    ...(toolsOnly ? { profiles: [{ ...createWorkspaceProfile({ ...distro, root: location(temporary) }), manualSessionStart: true, permissionPreset: restricted ? 'read-only' : 'default' }] }
+      : port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: !process.env.WSL_CHECK_NO_START_PROMPT } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
@@ -365,7 +396,7 @@ if (!process.versions.electron) {
     win.setContentSize(1360, 900)
     await element('[aria-label="Add workspace"]')
     if (phase === 'open') {
-      await checkPicker()
+      if (!toolsOnly) await checkPicker()
       if (port) linux('trust', temporary)
     }
     const profile = await until(async () => (await ipc('getState')).profiles.find(p => p.wsl?.root === root), 'WSL profile')
@@ -373,6 +404,25 @@ if (!process.versions.electron) {
     assert.deepEqual(profile.wsl, { ...distro, root })
     assert.equal(profile.path, null)
     const live = async () => (await ipc('getState')).tabs.find(tab => tab.workspaceProfileId === id && tab.status === 'running')
+    if (toolsOnly) {
+      if (restricted) {
+        await click('.workspace-new-session:enabled')
+        await click('.input-dialog-actions button[type=submit]:enabled')
+        const tab = await until(live, 'read-only WSL session')
+        assert.equal(tab.wslSessionTools, 'restricted')
+        const proc = await until(() => processes().find(p => p.session), 'read-only CLI process')
+        assert.equal(proc.sessionTools, 0)
+        console.log('Read-only session received no terminal or browser helpers')
+        app.quit()
+        return
+      }
+      if (win.isMinimized()) win.restore()
+      if (!win.isVisible()) win.showInactive()
+      console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
+      await checkSessionTools({ ipc, until, phase, click, id, live, name, linux, temporary, processes, capture })
+      app.quit()
+      return
+    }
     if (phase === 'open') {
       assert.equal((await ipc('getState')).tabs.length, 0)
       await assert.rejects(ipc('pauseAutomatic', true, id), /Invalid pause control/)

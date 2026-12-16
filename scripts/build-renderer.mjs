@@ -5,11 +5,13 @@ import { cp, readFile, rm, writeFile } from 'node:fs/promises'
 // Keep local builds debuggable. Packaged windows use React's production build.
 const release = process.argv.includes('--release')
 // The Linux side runs from the app's bytes over wsl.exe stdin, without a project install or guest files.
-await esbuild.build({
-  entryPoints: ['src/main/wsl-worker.ts'],
-  outfile: 'dist/src/main/wsl-worker.bundle.mjs',
-  bundle: true, platform: 'node', format: 'esm', target: 'node24', minify: release, logLevel: 'info',
-})
+for (const name of ['wsl-worker', 'wsl-tool-helper']) {
+  await esbuild.build({
+    entryPoints: [`src/main/${name}.ts`],
+    outfile: `dist/src/main/${name}.bundle.mjs`,
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', minify: release, logLevel: 'info',
+  })
+}
 
 const entries = [
   { in: 'src/renderer/renderer.tsx', out: 'dist/src/renderer/app.js' },

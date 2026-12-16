@@ -1,7 +1,7 @@
 import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MAX_MEETING_ROLE_CHARS, MAX_MEETING_TOPIC_CHARS } from './meeting-messages.js'
-import type { WslMeetingEndpoint } from './wsl-client.js'
+import type { WslRelayEndpoint } from './wsl-client.js'
 import type { WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
 import { matchesWslPlan, validWslPr } from './wsl-pr-review.js'
 import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
@@ -48,7 +48,7 @@ export interface WslHost {
 }
 
 /** A launch owns one seat at a time. Only Desktop knows the seat and tab behind it. */
-export class WslMeeting implements WslMeetingEndpoint {
+export class WslMeeting implements WslRelayEndpoint {
   private seat: GuestSeat | undefined
   private consumed = -1
   private plan: DeliveryTarget | null = null

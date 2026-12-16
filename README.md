@@ -994,6 +994,10 @@ the same folder again.
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
   skills. The menu identifies entries it could not install. Restart existing tabs after updating Desktop.
+- **Copilot CLI with shell access** can [inspect and test a Browser tab](docs/browser-debug.md#copilot-in-a-native-wsl-workspace)
+  and [send commands to a WSL terminal](docs/workspace-terminals.md#copilot-in-a-native-wsl-workspace). Open the tool in
+  the same session and ask Copilot to use it. Select **WSL · distribution** to check availability. Restart the session
+  after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Desktop integrations** still unavailable include attachments, agent switching, worktree launches,

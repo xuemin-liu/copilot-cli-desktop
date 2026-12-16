@@ -25,7 +25,9 @@ import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+import type { WslRelayEndpoint } from './wsl-client.js'
+import { parseSessionCommand } from './wsl-session-command.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
 import { createBellNotifier, createReconnectController } from '../../vendor/myterminal/lifecycle.cjs'
@@ -33,6 +35,7 @@ import type { CodexTerminalAccess } from './types.js'
 
 interface ToolActor {
   ownLocalOnly?: boolean
+  ownWslDistro?: string
   ownerId: string | undefined
   sessionId?: string
   workspaceAccess?: boolean
@@ -63,7 +66,8 @@ const liveSession = (status: string | undefined): boolean => status === 'running
 interface Bridge {
   terminalHelperReady: boolean
   terminalGranted?: boolean
-  server: Server
+  server: Server | null
+  wsl?: { distro: string; current(): boolean }
   token: string
   endpoint: string
   directory?: string
@@ -249,7 +253,9 @@ export class ProjectToolService {
     if (!session || session.sideChat || session.remote || session.tempReviewer || session.reviewer || session.workspaceProfileId !== profileId) return undefined
     return session.browserProfileId ?? sessionId
   }
-  private bridgeAllowed(session: ReturnType<Options['session']>): boolean {
+  private bridgeAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
+    if (bridge?.wsl) return wslSessionToolsAllowed(session) && session?.wslDistro === bridge.wsl.distro
+      && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl.distro && bridge.wsl.current()
     return sessionBrowserAllowed(session)
   }
   private foreground(profileId: string): string | undefined {
@@ -442,7 +448,7 @@ export class ProjectToolService {
     for (const [id, bridge] of this.bridges) {
       const session = this.options.session(id)
       const owner = this.ownerFor(id, bridge.profileId)
-      const connected = Boolean(owner && session && this.bridgeAllowed(session) && liveSession(session.status) && !this.releasing.has(owner))
+      const connected = Boolean(owner && session && this.bridgeAllowed(session, bridge) && liveSession(session.status) && !this.releasing.has(owner))
       const project = this.projects.get(bridge.profileId), group = this.groups.get(bridge.profileId)
       const focused = this.focusPages.get(owner ?? bridge.profileId) ?? this.focusPages.get(bridge.profileId)
       const pages = project?.tabs.filter(tab => tab.pageId !== undefined && this.canAccess(tab, owner, bridge.profileId)) ?? []
@@ -507,7 +513,7 @@ export class ProjectToolService {
     const owner = this.ownerFor(sessionId, profileId)
     const project = this.projects.get(profileId)
     const tab = project?.tabs.find(entry => entry.pageId === pageId)
-    if (this.stopping || this.bridges.get(sessionId) !== bridge || !bridge.connected || !this.bridgeAllowed(session) || !liveSession(session?.status)
+    if (this.stopping || this.bridges.get(sessionId) !== bridge || !bridge.connected || !this.bridgeAllowed(session, bridge) || !liveSession(session?.status)
       || this.options.currentSession() !== sessionId || this.shownProject !== profileId || this.groups.get(profileId) !== group
       || !owner || project?.ownerId !== owner || this.releasing.has(owner) || this.options.ownerPanelShown?.(profileId, owner) === false
       || bridge.pageId !== pageId || tab?.ownerId !== owner || tab.kind !== 'browser' || !tab.resource) {
@@ -1425,7 +1431,7 @@ export class ProjectToolService {
     if (this.stopping || !this.options.project(profileId)) throw new Error('Workspace no longer exists')
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid terminal request')
     const value = request as Record<string, unknown>, project = this.project(profileId)
-    if (actor?.ownLocalOnly && !['list', 'read', 'write', 'interrupt'].includes(String(value.action))) {
+    if ((actor?.ownLocalOnly || actor?.ownWslDistro) && !['list', 'read', 'write', 'interrupt'].includes(String(value.action))) {
       throw new Error('Session terminal access permits only list, read, write and interrupt.')
     }
     const windowTabId = actor?.windowTabId
@@ -1443,7 +1449,9 @@ export class ProjectToolService {
     // Retained terminal components keep their buffers and sizes across panel switches.
     const layoutResize = (!actor || windowTab !== undefined) && value.action === 'resize'
     const backgroundRead = (!actor && value.action === 'read') || layoutResize
-    const allowed = (tab: ToolTab): boolean => actor?.ownLocalOnly
+    const allowed = (tab: ToolTab): boolean => actor?.ownWslDistro
+      ? Boolean(owner && tab.ownerId === owner && tab.kind === 'wsl' && tab.terminal?.distro === actor.ownWslDistro)
+      : actor?.ownLocalOnly
       ? Boolean(owner && tab.ownerId === owner && tab.kind === 'local')
       : windowTab !== undefined || backgroundRead || (tab.ownerId ? tab.ownerId === owner
       : !actor || (actor.workspaceAccess ?? (owner !== undefined && owner === this.foreground(profileId))))
@@ -1566,6 +1574,61 @@ export class ProjectToolService {
     bridge.terminalGranted = enabled
   }
 
+  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean): WslRelayEndpoint | undefined {
+    if (this.stopping || this.bridges.has(sessionId) || !distro || !wslSessionToolsAllowed(this.options.session(sessionId))) return
+    const bridge: Bridge = {
+      wsl: { distro, current }, terminalHelperReady: true, server: null, token: '', endpoint: '',
+      profileId, connected: false, pageId: null, uiPageId: null, revision: 0,
+    }
+    this.bridges.set(sessionId, bridge)
+    const run = async (value: unknown, signal: AbortSignal) => {
+      signal.throwIfAborted()
+      this.syncConnections()
+      const ownerId = this.ownerFor(sessionId, profileId)
+      if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected) {
+        throw new Error('Use the original running WSL Copilot session. Restart it if disconnected.')
+      }
+      const tool = parseSessionCommand(value)
+      if (tool.kind === 'terminal') {
+        return this.terminalAction(profileId, tool.request, { sessionId, ownerId, ownWslDistro: distro })
+      }
+      const group = this.groups.get(profileId)
+      if (!group) throw new Error('Open a Browser tab in this session, then run tabs and select a page ID.')
+      if (tool.command === 'window') {
+        return this.moveSessionPage(sessionId, bridge, group, Number(tool.args[0]), tool.args[1] as 'pop-out' | 'return')
+      }
+      return group.browser.wslCommand(this.browserCursor(sessionId, bridge, group), tool.command, tool.args, tool.plan, signal)
+    }
+    return {
+      request: async (value, signal) => {
+        try { return { ok: true, message: JSON.stringify(await run(value, signal)) } }
+        catch (error) { return { ok: false, message: error instanceof Error ? error.message : 'Session tool unavailable.' } }
+      },
+      close: () => { if (this.bridges.get(sessionId) === bridge) void this.stopBridge(sessionId).catch(this.options.error) },
+    }
+  }
+
+  private browserCursor(sessionId: string, bridge: Bridge, group: Group): BrowserCursor {
+    const { profileId, revision } = bridge
+    const allowsPage = (id: number): boolean => {
+      const tab = this.projects.get(profileId)?.tabs.find(tab => tab.pageId === id)
+      const owner = this.ownerFor(sessionId, profileId)
+      return Boolean(owner && tab && this.canAccess(tab, owner, profileId))
+    }
+    return {
+      allowsPage,
+      active: () => bridge.pageId ?? 0,
+      select: id => { if (!allowsPage(id) || !group.browser.hasPage(id)) throw new Error('Browser page closed'); bridge.pageId = id; this.options.changed() },
+      validate: () => {
+        this.syncConnections()
+        const currentSession = this.options.session(sessionId)
+        if (!this.bridgeAllowed(currentSession, bridge) || !liveSession(currentSession?.status) || this.bridges.get(sessionId) !== bridge || !bridge.connected || bridge.revision !== revision || this.groups.get(profileId) !== group) {
+          throw new Error('Current session or browser page changed; retry from the active session.')
+        }
+      },
+    }
+  }
+
   async startBridge(sessionId: string, profileId: string, endpoint: string): Promise<void> {
     await this.stopBridge(sessionId)
     const prepared = await this.prepareBridge(sessionId, profileId, endpoint)
@@ -1575,7 +1638,7 @@ export class ProjectToolService {
   /** Prepare the next endpoint without changing the running process's bridge. */
   async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
-    const bridge: Bridge = { terminalHelperReady, server: null as unknown as Server, token, endpoint, profileId, connected: false, pageId: null, uiPageId: null, revision: 0 }
+    const bridge: Bridge = { terminalHelperReady, server: null, token, endpoint, profileId, connected: false, pageId: null, uiPageId: null, revision: 0 }
     if (directory) bridge.directory = directory
     const server = createServer((request, response) => {
       const fail = (status: number, message: string): void => { if (!response.headersSent) response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify({ message })) }
@@ -1602,7 +1665,7 @@ export class ProjectToolService {
       const session = this.options.session(sessionId)
       if (!this.bridgeAllowed(session)) { fail(403, 'Browser control is unavailable to read-only, side-chat, remote, or reviewer sessions.'); return }
       if (!liveSession(session?.status)) { fail(409, 'CLI session is not running; resume it to use the browser.'); return }
-      const group = this.groups.get(profileId), revision = bridge.revision
+      const group = this.groups.get(profileId)
       if (!bridge.connected) { fail(409, 'Browser control requires a live session in its owning project.'); return }
       // Recordings the user added to this session's prompt stay readable after the project's last browser page closes.
       if (/^\/read\/recordings?(?:\?|$)/.test(request.url ?? '')) { this.serveRecordings(request, response, sessionId, profileId, port); return }
@@ -1619,23 +1682,7 @@ export class ProjectToolService {
         }, error => { if (!response.destroyed) fail(409, error instanceof Error ? error.message : 'Browser window unavailable.') })
         return
       }
-      const allowsPage = (id: number): boolean => {
-        const tab = this.projects.get(profileId)?.tabs.find(tab => tab.pageId === id)
-        const owner = this.ownerFor(sessionId, profileId)
-        return Boolean(owner && tab && this.canAccess(tab, owner, profileId))
-      }
-      const cursor: BrowserCursor = {
-        allowsPage,
-        active: () => bridge.pageId ?? 0,
-        select: id => { if (!allowsPage(id) || !group.browser.hasPage(id)) throw new Error('Browser page closed'); bridge.pageId = id; this.options.changed() },
-        validate: () => {
-          this.syncConnections()
-          const currentSession = this.options.session(sessionId)
-          if (!this.bridgeAllowed(currentSession) || !liveSession(currentSession?.status) || this.bridges.get(sessionId) !== bridge || !bridge.connected || bridge.revision !== revision || this.groups.get(profileId) !== group) {
-            throw new Error('Current session or browser page changed; retry from the active session.')
-          }
-        },
-      }
+      const cursor = this.browserCursor(sessionId, bridge, group)
       try { group.browser.serveControl(request, response, { port, token, cursor }) }
       catch (error) { fail(409, error instanceof Error ? error.message : 'Browser unavailable') }
     })
@@ -1680,6 +1727,7 @@ export class ProjectToolService {
     bridge.closing ??= (async () => {
       bridge.revision++
       bridge.connected = false
+      if (!bridge.server) return
       bridge.server.closeAllConnections()
       if (bridge.server.listening) bridge.server.close()
       if (bridge.directory) {

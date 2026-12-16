@@ -353,7 +353,7 @@ import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
 import { SHARED_BROWSER_PROFILE_ID, browserProfilePaths, selectBrowserProfileId } from './browser-profile.js'
@@ -2202,7 +2202,10 @@ function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempR
   return { tabs: state.tabs.map(tab => tab.cli === 'codex'
     ? { ...tab, terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
       ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
-    : { ...tab }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
+    : tab.wslDistro && !tab.cli
+      ? { ...tab, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
+        : projectToolService?.hasSessionBridge(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'ready' : 'restart' }
+      : { ...tab }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
 }
 
 /**
@@ -3456,7 +3459,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile, request.cli), wslWorkflows())
+    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile, request.cli), wslWorkflows(), wslToolsFor(profile))
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -6073,6 +6076,22 @@ async function readMeetingRevision(profile: WorkspaceProfile): Promise<WslRevisi
 async function readWslRevision(profile: WorkspaceProfile, deliveryBranch?: string) {
   const revision = await wsl.forProfile(profile.id).call({ op: 'review-revision', ...(deliveryBranch ? { deliveryBranch } : {}) }).catch(() => null)
   return validRevision(revision) ? revision : null
+}
+
+function wslToolsFor(profile: WorkspaceProfile) {
+  const target = profile.wsl!
+  return (session: PtySession) => {
+    const tab = tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
+    if (!tab || !wslSessionToolsAllowed(tab)) return
+    const conversation = session.lastSessionId
+    return projectTools().openWslBridge(tab.id, profile.id, target.name, () => {
+      const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
+      const live = tabsState.tabs.find(t => t.id === tab.id)
+      return Boolean(!shuttingDown() && current && current.name === target.name && wslKey(current) === wslKey(target)
+        && conversation && live?.lastSessionId === conversation && session.lastSessionId === conversation
+        && managedTabs.get(tab.id)?.session === session && (session.status === 'running' || session.status === 'approval-needed'))
+    })
+  }
 }
 
 function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli']): (session: PtySession) => WslMeeting {
@@ -10534,7 +10553,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot'), wslWorkflows())
+  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot'), wslWorkflows(), wslToolsFor(profile))
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
