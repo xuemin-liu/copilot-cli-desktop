@@ -75,6 +75,17 @@ if [ "$1" = meeting ]; then
   fi
   shift 2
 fi
+if [ "$1" = session-tools ]; then
+  if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
+    export COPILOT_DESKTOP_BROWSER_HELPER="$2/browser.sh" COPILOT_DESKTOP_TERMINAL_HELPER="$2/terminal.sh"
+    export COPILOT_DESKTOP_BROWSER_GUIDE="$2/browser.md" COPILOT_DESKTOP_TERMINAL_GUIDE="$2/terminal.md"
+    export COPILOT_DESKTOP_BROWSER_STATE="$2/state.json" COPILOT_DESKTOP_TERMINAL_STATE="$2/state.json"
+    export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
+  else
+    echo 'WSL session tools unavailable. Restart this session.' >&2
+  fi
+  shift 2
+fi
 if [ "$1" = worker ]; then
   program=$(command -v node) || { ${shellSignal('node-missing')}; exit 1; }
   ${shellSignal('node-found')}
@@ -93,10 +104,13 @@ shift
 exec "$program" "$@"
 `
 
-export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string) {
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string) {
   if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
   if (tools !== undefined && (!validLinuxRoot(tools) || !/\/\.copilot-desktop-workflows\/[a-f0-9]{64}$/.test(tools) || /^\/mnt\/[a-z]\//i.test(tools))) {
     throw new Error('Invalid Linux workflow directory.')
+  }
+  if (sessionDir !== undefined && (typeof sessionDir !== 'string' || !/^\/tmp\/copilot-tools-[a-zA-Z0-9]{6}$/.test(sessionDir))) {
+    throw new Error('Invalid Linux session tools directory.')
   }
   if (meetingDir !== undefined && (typeof meetingDir !== 'string' || !/^\/tmp\/copilot-meeting-[a-zA-Z0-9]{6}$/.test(meetingDir))) {
     throw new Error('Invalid Linux meeting directory.')
@@ -104,6 +118,7 @@ export function wslLaunch(target: WslLocation, program: string, args: readonly s
   return {
     file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
     args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
-      ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []), program, ...args],
+      ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []),
+      ...(sessionDir ? ['session-tools', sessionDir] : []), program, ...args],
   }
 }

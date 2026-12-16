@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { validLinuxRoot, type WslLocation } from './wsl-location.js'
-import { encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslMeetingResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -51,19 +51,19 @@ interface Pending {
   request: WslRequest
 }
 
-export interface WslMeetingEndpoint {
-  request(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse>
+export interface WslRelayEndpoint {
+  request(value: unknown, signal: AbortSignal): Promise<WslRelayResponse>
   close(): void
 }
 
 interface ClientOptions {
   trust?: GitTrustStore
-  meeting?: WslMeetingEndpoint
+  relay?: WslRelayEndpoint
   notify?(sender: number, event: 'changed' | 'progress', value: unknown): void
   disconnected?(): void
 }
 
-/** One private channel per workspace. Pickers and per-launch meeting relays have no project operations. */
+/** One private channel per workspace. Pickers and per-launch relays have no project operations. */
 export class WslClient {
   private child: ChildProcessWithoutNullStreams | undefined
   private nextId = 0
@@ -75,7 +75,7 @@ export class WslClient {
   private readonly repositories = new Map<string, string>()
   private readonly subscriptions = new Map<number, symbol>()
   private readonly discoveries = new Set<string>()
-  private meetingCall: { id: number; controller: AbortController } | undefined
+  private relayCall: { id: number; controller: AbortController } | undefined
 
   constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
 
@@ -184,16 +184,17 @@ export class WslClient {
 
   private receive(message: Record<string, unknown>): void {
     const { event, sender, id, result, error } = message
-    if (event === 'meeting' || event === 'cancel' || (this.profileId === 'meeting' && event !== undefined)) {
-      if (this.profileId !== 'meeting' || !this.options.meeting || typeof id !== 'number' || !Number.isSafeInteger(id)) {
-        throw new Error('Invalid WSL meeting event.')
+    const relay = this.profileId === 'meeting' || this.profileId === 'tools'
+    if (event === 'relay' || event === 'cancel' || (relay && event !== undefined)) {
+      if (!relay || !this.options.relay || typeof id !== 'number' || !Number.isSafeInteger(id)) {
+        throw new Error('Invalid WSL relay event.')
       }
       if (event === 'cancel') {
-        if (this.meetingCall?.id === id) this.cancelMeetingCall()
+        if (this.relayCall?.id === id) this.cancelRelayCall()
         return
       }
-      if (event !== 'meeting' || this.meetingCall) throw new Error('Unexpected WSL meeting request.')
-      void this.answerMeeting(this.options.meeting, id, message.request)
+      if (event !== 'relay' || this.relayCall) throw new Error('Unexpected WSL relay request.')
+      void this.answerRelay(this.options.relay, id, message.request)
       return
     }
     if (event === 'approval') { void this.approval(message); return }
@@ -218,21 +219,35 @@ export class WslClient {
     }
   }
 
-  private cancelMeetingCall(): void {
-    this.meetingCall?.controller.abort()
-    this.meetingCall = undefined
+  private cancelRelayCall(): void {
+    this.relayCall?.controller.abort()
+    this.relayCall = undefined
   }
 
   // A guest long poll belongs to this launch alone. On socket loss the mailbox must leave the post unread.
-  private async answerMeeting(endpoint: WslMeetingEndpoint, id: number, request: unknown): Promise<void> {
+  private async answerRelay(endpoint: WslRelayEndpoint, id: number, request: unknown): Promise<void> {
     const controller = new AbortController()
-    this.meetingCall = { id, controller }
-    let meetingResult: WslMeetingResponse
-    try { meetingResult = await endpoint.request(request, controller.signal) }
-    catch { meetingResult = { ok: false, message: 'The meeting request failed. Try again.' } }
+    this.relayCall = { id, controller }
+    let relayResult: WslRelayResponse
+    try { relayResult = await endpoint.request(request, controller.signal) }
+    catch { relayResult = { ok: false, message: this.profileId === 'tools'
+      ? 'Request failed. Check the result before repeating any actions.' : 'The meeting request failed. Try again.' } }
     if (controller.signal.aborted || this.stopped) return
-    this.meetingCall = undefined
-    this.child?.stdin.write(encodeFrame({ id, meetingResult }))
+    this.relayCall = undefined
+    if (this.profileId === 'tools') {
+      // PNGs in a single comparison report can exceed the worker's frame budget.
+      if (Buffer.byteLength(relayResult.message) > MAX_TOOL_REPLY) {
+        relayResult = { ok: false, message: 'Result too large. Check the page before repeating any actions.' }
+      }
+      const size = 1024 * 1024
+      let offset = 0
+      while (relayResult.message.length - offset > size) {
+        this.child?.stdin.write(encodeFrame({ id, toolChunk: relayResult.message.slice(offset, offset + size) }))
+        offset += size
+      }
+      relayResult = { ...relayResult, message: relayResult.message.slice(offset) }
+    }
+    this.child?.stdin.write(encodeFrame({ id, relayResult }))
   }
 
   private async approval(message: Record<string, unknown>): Promise<void> {
@@ -270,7 +285,7 @@ export class WslClient {
         this.child!.stdin.write(frame)
       })
     } finally {
-      if (!this.stopped && !this.options.meeting && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+      if (!this.stopped && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
         clearTimeout(this.idle)
         this.idle = setTimeout(() => this.close(), 30_000).unref()
       }
@@ -307,8 +322,8 @@ export class WslClient {
   close(reason = this.disconnected()): void {
     if (this.stopped) return
     this.stopped = reason
-    this.cancelMeetingCall()
-    this.options.meeting?.close()
+    this.cancelRelayCall()
+    this.options.relay?.close()
     this.cancelStart?.(reason)
     this.cancelStart = undefined
     clearTimeout(this.idle)

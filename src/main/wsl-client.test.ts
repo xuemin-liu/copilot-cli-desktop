@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { WslClient, type WslMeetingEndpoint } from './wsl-client.js'
+import { WslClient, type WslRelayEndpoint } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
-import { encodeFrame } from './wsl-protocol.js'
+import { encodeFrame, FrameReader } from './wsl-protocol.js'
 
 const target = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
 const bundle = Buffer.from('workspace helper')
@@ -34,7 +34,7 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-async function start(profile = 'picker', meeting?: WslMeetingEndpoint) {
+async function start(profile = 'picker', meeting?: WslRelayEndpoint) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
@@ -45,8 +45,9 @@ async function start(profile = 'picker', meeting?: WslMeetingEndpoint) {
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { ...(meeting ? { meeting } : {}), disconnected: () => { disconnects++ } })
-  const result = meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
+  const client = new Fixture(profile, target, { ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
+    : meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
     : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
   await Promise.resolve() // prepareWorker resolves before any child events.
   function exit(code: number) {
@@ -165,6 +166,37 @@ test('explicit close settles all waiting callers immediately and ignores late wo
   assert.equal(disconnects(), 1)
 })
 
+test('the session tools channel transmits large replies within the frame limit and cancels in-flight work', async () => {
+  const message = 'a'.repeat(1024 * 1024 - 1) + '🌎' + 'b'.repeat(16 * 1024 * 1024)
+  let active: AbortSignal | undefined
+  const { child, result, exit } = await start('tools', {
+    async request(_value, signal) { active = signal; return { ok: true, message } },
+    close() {},
+  })
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdin.read()
+  child.stdout.write(encodeFrame({ id: 1, result: '/tmp/copilot-tools-123abc' }))
+  await result
+  const parts: string[] = []
+  const reader = new FrameReader(({ id, toolChunk, relayResult }) => {
+    assert.equal(id, 1)
+    parts.push(typeof toolChunk === 'string' ? toolChunk : (relayResult as { message: string }).message)
+  })
+  // PassThrough can apply backpressure after a single chunk. Consume the stream like the worker.
+  child.stdin.on('data', (chunk: Buffer) => reader.push(chunk))
+  child.stdout.write(encodeFrame({ event: 'relay', id: 1, request: {} }))
+  await new Promise<void>(done => setImmediate(done))
+  assert.equal(parts.length, 18)
+  assert.equal(parts.join('') === message, true)
+  child.stdout.write(encodeFrame({ event: 'relay', id: 2, request: {} }))
+  child.stdout.write(encodeFrame({ event: 'cancel', id: 2 }))
+  await Promise.resolve()
+  assert.equal(active?.aborted, true)
+  assert.equal(parts.length, 18)
+  exit(0)
+})
+
 test('a dedicated meeting channel stays alive when idle, cancels one poll at a time and leaves on disconnect', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const signals: AbortSignal[] = []
@@ -184,14 +216,14 @@ test('a dedicated meeting channel stays alive when idle, cancels one poll at a t
   await result
   t.mock.timers.tick(120_000)
   assert.equal(closed, 0)
-  const poll = (id: number) => child.stdout.write(encodeFrame({ event: 'meeting', id, request: { command: 'next' } }))
+  const poll = (id: number) => child.stdout.write(encodeFrame({ event: 'relay', id, request: { command: 'next' } }))
   poll(1)
   child.stdout.write(encodeFrame({ event: 'cancel', id: 1 }))
-  child.stdout.write(encodeFrame({ event: 'meeting', id: 2, request: { command: 'status' } }))
+  child.stdout.write(encodeFrame({ event: 'relay', id: 2, request: { command: 'status' } }))
   await Promise.resolve()
   await Promise.resolve()
   assert.equal(signals[0]?.aborted, true)
-  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, meetingResult: { ok: true, message: 'answer' } }))
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, relayResult: { ok: true, message: 'answer' } }))
   poll(3)
   child.stdout.write(encodeFrame({ event: 'cancel', id: 1 }))
   assert.equal(signals[2]?.aborted, false)

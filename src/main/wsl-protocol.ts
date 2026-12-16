@@ -56,10 +56,15 @@ export type WslMeetingRequest =
   | { command: 'round' | 'propose-close'; text: string; changes: boolean }
   | { command: 'retry-reviewer'; seatId: string }
 
+export interface WslToolBundle { program: string; browserGuide: string }
+export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export interface WslMeetingResponse { ok: boolean; message: string }
+/** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
+export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
 
 export type WslRequest =
   | { op: 'browse'; path: string | null }
+  | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
@@ -73,6 +78,7 @@ export type WslRequest =
 
 interface Responses {
   browse: WslDirectory
+  tools: string
   meeting: string
   'meeting-changes': string
   'review-revision': WslRevision | { problem: ReviewProblem }

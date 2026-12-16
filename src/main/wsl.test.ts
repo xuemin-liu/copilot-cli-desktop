@@ -11,7 +11,8 @@ import { isCatalogTab } from './desktop-session-catalog.js'
 import { fileTabKey } from './file-view.js'
 import { GitTrustStore, heldIncludesHash } from './git-trust.js'
 import { portableDesktop } from './migration-inventory.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed } from './session-tools-policy.js'
+import { parseSessionCommand } from './wsl-session-command.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { bundledSkillsPickerShown } from './bundled-skills.js'
 import { permitsWslApproval, WslClient } from './wsl-client.js'
 import { isWslShare, localFolder, readWslLocation, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
@@ -109,6 +110,13 @@ test('wsl.exe gets a fixed script, an explicit distro and separate arguments, wi
   assert.equal(workflows.args[7], launch.args[7])
   assert.deepEqual(workflows.args.slice(8), ['desktop', guest.root, 'workflows', tools, 'meeting', dir, '/usr/bin/copilot', ...args])
   assert.deepEqual(workflows.env, launch.env)
+  const sessionDir = '/tmp/copilot-tools-Aa1234'
+  const both = wslLaunch(guest, '/usr/bin/copilot', args, dir, tools, sessionDir)
+  assert.deepEqual(both.args.slice(8), ['desktop', guest.root, 'workflows', tools, 'meeting', dir, 'session-tools', sessionDir, '/usr/bin/copilot', ...args])
+  assert.deepEqual(both.env, launch.env)
+  for (const bad of [dir, tools, sessionDir + '/..', '/mnt/c' + sessionDir, sessionDir + '\n']) {
+    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, dir, tools, bad), /session tools directory/)
+  }
   for (const invalid of [tools + '/..', '/mnt/c' + tools, '/work/..' + tools, 'C:' + tools, tools.slice(0, -1)]) {
     assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, undefined, invalid), /workflow directory/)
   }
@@ -189,6 +197,33 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   assert.equal(bundledSkillsPickerShown(tab), true)
   assert.equal(sessionBrowserAllowed(tab), false)
   assert.equal(sessionTerminalAllowed(tab), false)
+})
+
+test('Linux session tools require a shell-enabled WSL Copilot session, separate from Windows helpers', () => {
+  const wsl = { wslDistro: 'Rocky10', sessionPermissionPreset: 'default' } as const
+  for (const sessionPermissionPreset of ['default', 'trusted-directory', 'full-auto', 'full-access'] as const) {
+    assert.equal(wslSessionToolsAllowed({ ...wsl, sessionPermissionPreset }), true)
+  }
+  for (const extra of [{ cli: 'codex' }, { cli: 'claude' }, { cli: 'antigravity' }, { wslDistro: '' }, { remote: true },
+    { sideChat: true }, { reviewer: true }, { tempReviewer: true }, { sessionPermissionPreset: 'read-only' }]) {
+    assert.equal(wslSessionToolsAllowed(Object.assign({}, wsl, extra)), false)
+  }
+  assert.equal(wslSessionToolsAllowed({ wslDistro: 'Rocky10' }), false)
+  assert.equal(wslSessionToolsAllowed(undefined), false)
+})
+
+test('WSL command boundary rejects file routes, extra authority and malformed input', () => {
+  const browser = { kind: 'browser', command: 'snapshot', args: [] }
+  const terminal = (request: unknown) => ({ kind: 'terminal', request })
+  const write = { action: 'write', id: 'pane', text: 'pwd\r' }
+  for (const tool of [browser, terminal(write), terminal({ action: 'list' }), terminal({ action: 'read', id: 'pane', cursor: 0 }),
+    terminal({ action: 'interrupt', id: 'pane' })]) assert.deepEqual(parseSessionCommand({ tool }), tool)
+  for (const tool of [null, { ...browser, save: 'C:/file' }, { ...browser, command: 'test', plan: {}, output: 'C:/result.json' },
+    { ...browser, command: 'recording' }, { ...browser, command: 'constructor' }, { ...browser, command: 'request', args: ['../secret'] },
+    terminal({ ...write, ownerId: 'other' }), terminal({ ...write, text: 'x'.repeat(64001) }),
+    terminal({ action: 'read', id: 'pane', cursor: -1 }), ...['broadcast', 'split', 'create', 'close', 'restart', 'resize'].map(action => terminal({ action }))]) {
+    assert.throws(() => parseSessionCommand({ tool }))
+  }
 })
 
 test('refuse worktree flags, Windows executables and invalid conversation IDs before PTY launch', async () => {

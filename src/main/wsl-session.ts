@@ -1,10 +1,12 @@
+import { readFile } from 'node:fs/promises'
+import { browserInstructions } from './browser-session.js'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { SessionIdDiscovery } from './agent-cli.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { PtySession } from './pty-session.js'
 import { sessionCliLabel } from './session-cli.js'
-import { WslClient, type WslMeetingEndpoint } from './wsl-client.js'
+import { WslClient, type WslRelayEndpoint } from './wsl-client.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
@@ -58,7 +60,8 @@ export function wslSessionDiscovery(client: WslClient, cli: 'codex' | 'antigravi
 }
 
 export async function prepareWslSession(client: WslClient, request: WslSession, taken: string[], dimensions?: { cols: number; rows: number },
-  meeting?: (session: PtySession) => WslMeetingEndpoint, bundle?: { tools: string; explicitOnly: boolean }) {
+  meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
+  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined) {
   const { cli } = request
   const restricted = cli === 'copilot' && request.preset === 'read-only'
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
@@ -84,25 +87,42 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     // Replace the merged host env at the final boundary, including for restarts.
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
-      if (!meeting || restricted || (cli === 'copilot' && !command.sessionId)) return spawnNodePty(file, args, isolated)
+      if (restricted || (cli === 'copilot' && !command.sessionId)) return spawnNodePty(file, args, isolated)
       // Restart prepares twice. Only here has the previous process finished flushing its session log.
+      const relays: WslClient[] = []
       let stopping = false
-      const warn = () => session.emit('log', '\r\nWSL meetings are unavailable. Restart this tab to reconnect.\r\n')
-      const relay = new WslClient('meeting', client.target, { meeting: meeting(session), disconnected: () => { if (!stopping) warn() } })
-      const stop = () => { stopping = true; relay.close() }
+      const stop = () => { stopping = true; for (const relay of relays) relay.close() }
       options.signal?.addEventListener('abort', stop, { once: true })
-      const timeout = setTimeout(() => relay.close(), 15_000)
+      const connect = async (kind: 'meeting' | 'tools', endpoint?: WslRelayEndpoint) => {
+        if (!endpoint) return
+        const label = kind === 'meeting' ? 'meetings' : 'browser and terminal helpers'
+        const relay = new WslClient(kind, client.target, { relay: endpoint, disconnected: () => {
+          if (!stopping) session.emit('log', '\r\nWSL ' + label + ' are unavailable. Restart this tab to reconnect.\r\n')
+        } })
+        relays.push(relay)
+        const timeout = setTimeout(() => relay.close(), 15_000)
+        try {
+          options.signal?.throwIfAborted()
+          return kind === 'meeting'
+            ? await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
+            : await relay.call({ op: 'tools', sessionId: command.sessionId!, bundle: {
+              program: await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8'),
+              browserGuide: 'Use absolute paths on Linux storage. Recording sharing is unavailable in WSL.\n\n'
+                + browserInstructions('linux').split('## Workflow recordings')[0],
+            } })
+        } catch {
+          relay.close()
+          options.signal?.throwIfAborted()
+          await checkDistribution(client.target)
+        } finally { clearTimeout(timeout) }
+      }
       try {
         options.signal?.throwIfAborted()
-        const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
-        args = wslLaunch(client.target, command.program, command.args, dir, tools).args
-      } catch {
-        if (!stopping) relay.close()
+        const dir = await connect('meeting', meeting?.(session))
         options.signal?.throwIfAborted()
-        // A relay setup failure may also mean the registered distribution changed.
-        await checkDistribution(client.target)
-      } finally { clearTimeout(timeout) }
-      try {
+        const sessionDir = cli === 'copilot' ? await connect('tools', sessionTools?.(session)) : undefined
+        options.signal?.throwIfAborted()
+        args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir).args
         const pty = await spawnNodePty(file, args, isolated)
         pty.onExit(stop)
         return pty

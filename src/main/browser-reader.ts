@@ -337,8 +337,8 @@ export class BrowserReader {
   private frameDocumentMark = 0
   private resourceSamples = new Map<number, { epoch: number; source: string; values: Record<string, number>; definitions: NonNullable<BrowserTestStep['samples']> }>()
 
-  async test(value: unknown, signal: AbortSignal): Promise<unknown> {
-    const plan = validateBrowserTestPlan(value)
+  async test(value: unknown, signal: AbortSignal, baselinePlatform: NodeJS.Platform = process.platform): Promise<unknown> {
+    const plan = validateBrowserTestPlan(value, baselinePlatform)
     const page = this.page()
     if (this.recorder?.recording(page.contents.id)) throw new Error(RECORDING_REFUSAL)
     const origin = this.httpOrigin(page.contents.getURL())

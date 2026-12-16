@@ -2100,25 +2100,58 @@ export class BrowserDebug {
       const pageId = cursor ? cursor.active() : this.activePageId
       if (cursor && (!this.pages.has(pageId) || cursor.allowsPage?.(pageId) === false)) { send(409, { message: 'Page closed; run tabs, then select a page ID.' }); return }
       if (request.method !== 'GET') { send(405, { message: 'Read-only browser API' }); return }
-      if (request.url === '/status') {
-        this.refreshState()
-        const scoped = cursor ? this.controlState(pageId) : this.snapshot
-        const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
-        send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
-          // Chromium can synthesize titles from URLs without a scheme. Omit titles
-          // from CLI metadata rather than exposing credentials in those strings.
-          pages: pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) })),
-          consoleCount: console.filter(entry => entry.pageId === pageId).length,
-          networkCount: network.filter(entry => entry.pageId === pageId).length })
-      } else if (request.url === '/console') send(200, this.state.console.filter(entry => entry.pageId === pageId))
-      else if (request.url === '/network') send(200, this.state.network.filter(entry => entry.pageId === pageId))
-      else if (/^\/request\/\d+$/.test(request.url ?? '')) {
-        const entry = this.state.network.find(entry => entry.id === request.url!.slice(9) && (!cursor || entry.pageId === pageId))
-        send(entry ? 200 : 404, entry ?? { message: 'Request not found; activity retains the latest 300 requests.' })
-      } else send(404, { message: 'Unknown browser route' })
+      this.sendActivity(request.url, pageId, cursor, send)
     }
     if (context.cursor) this.reader.withCursor(context.cursor, dispatch)
     else dispatch()
+  }
+
+  /** The guest can supply a parsed test or a validated command, never a host file or HTTP route. */
+  async wslCommand(cursor: BrowserCursor, command: string, args: string[], plan: unknown, signal: AbortSignal): Promise<unknown> {
+    return this.reader.withCursor(cursor, async () => {
+      if (command === 'test') {
+        try {
+          cursor.validate()
+          signal.throwIfAborted()
+          return await this.reader.test(plan, signal, 'linux')
+        } catch (error) { return { testFailure: this.testFailure(error) } }
+      }
+      cursor.validate()
+      signal.throwIfAborted()
+      if (BROWSER_READ_COMMANDS.some(value => value === command)) {
+        validateBrowserReadCommand(command, args)
+        try { return await this.reader.read(command, args, signal) }
+        catch (error) { throw new Error(sanitizedText(error instanceof Error ? error.message : 'Browser content unavailable')) }
+      }
+      const pageId = cursor.active()
+      if (!this.pages.has(pageId) || cursor.allowsPage?.(pageId) === false) throw new Error('Page closed. Run tabs and select a page ID.')
+      let result: unknown
+      this.sendActivity('/' + [command, ...args].join('/'), pageId, cursor, (status, body) => {
+        if (status !== 200) throw new Error('Browser activity unavailable. Check the command and request ID.')
+        result = body
+      })
+      return result
+    })
+  }
+
+  private sendActivity(url: string | undefined, pageId: number, cursor: BrowserCursor | undefined,
+    send: (status: number, value: unknown) => void): void {
+    if (url === '/status') {
+      this.refreshState()
+      const scoped = cursor ? this.controlState(pageId) : this.snapshot
+      const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
+      send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
+        // Chromium can synthesize titles from URLs without a scheme. Omit titles
+        // from CLI metadata rather than exposing credentials in those strings.
+        pages: pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) })),
+        consoleCount: console.filter(entry => entry.pageId === pageId).length,
+        networkCount: network.filter(entry => entry.pageId === pageId).length })
+    } else if (url === '/console') send(200, this.state.console.filter(entry => entry.pageId === pageId))
+    else if (url === '/network') send(200, this.state.network.filter(entry => entry.pageId === pageId))
+    else if (/^\/request\/\d+$/.test(url ?? '')) {
+      const entry = this.state.network.find(entry => entry.id === url!.slice(9) && (!cursor || entry.pageId === pageId))
+      send(entry ? 200 : 404, entry ?? { message: 'Request not found; activity retains the latest 300 requests.' })
+    } else send(404, { message: 'Unknown browser route' })
   }
 
   private async listen(): Promise<void> {

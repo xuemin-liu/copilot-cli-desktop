@@ -3,6 +3,13 @@ import type { DesktopSessionTab } from './types.js'
 export type SessionToolsPolicy = Partial<Pick<DesktopSessionTab,
   'cli' | 'otherCliConfig' | 'wslDistro' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset'>>
 
+/** Separate from the host's HTTP helpers. Only native Copilot launches have the required Linux binding. */
+export function wslSessionToolsAllowed(session: SessionToolsPolicy | undefined): boolean {
+  return Boolean(session?.wslDistro && !session.cli && !session.remote && !session.sideChat && !session.reviewer
+    && !session.tempReviewer && !session.otherCliConfig
+    && ['default', 'trusted-directory', 'full-auto', 'full-access'].includes(session.sessionPermissionPreset ?? ''))
+}
+
 export function sessionBrowserAllowed(session: SessionToolsPolicy | undefined): boolean {
   if (!session || session.wslDistro || session.remote || session.sideChat || session.reviewer || session.tempReviewer
     || session.sessionPermissionPreset === 'read-only') return false
