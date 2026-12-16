@@ -6,6 +6,8 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters as stripScreen } from 'node:util'
+import { taskPasteSequence } from '../dist/src/main/session-task.js'
 import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
 // Runs in the actual shell tool. Never submit expected output or a browser URL to the CLI.
@@ -144,7 +146,8 @@ function serve() {
       const marker = JSON.stringify(result.content).match(/Listing contains (\.(?:open|restart|restore)-[a-f0-9]{8})/)?.[1]
       return { role: 'assistant', content: marker ? 'The main pane listed ' + marker : 'No directory listing received.' }
     }
-    if (!key || result || !request.tools?.some(t => t.function?.name === 'bash')) {
+    if (key && result) return { role: 'assistant', content: 'Checks returned for ' + key }
+    if (!key || !request.tools?.some(t => t.function?.name === 'bash')) {
       return { role: 'assistant', content: 'Check the captured browser and terminal results.' }
     }
     const shared = JSON.stringify(messages[index].content).match(/shared=([a-f0-9-]{36})/)?.[1]
@@ -198,6 +201,14 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       assert.equal(tab.wslSessionTools, 'ready')
       assert.ok(processes().some(p => p.session && p.isolated && p.sessionTools === 6 && p.native && !p.leaked))
       await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'Linux Copilot prompt')
+      const submit = async (prompt, key) => {
+        // A restored CLI may still be processing its paste when Enter arrives. Wait for the
+        // unique suffix to appear in the prompt, then submit once. Never retry the command.
+        await ipc('writeTab', tab.id, taskPasteSequence(prompt + ' ' + key))
+        await until(async () => stripScreen((await ipc('getTabSnapshot', tab.id)).data).replace(/\s/g, '').includes(key), 'CLI prompt echo for ' + key)
+        await delay(450)
+        await ipc('writeTab', tab.id, '\r')
+      }
       const shared = await ipc('toolTerminal', id, { action: 'create', kind: 'wsl' })
       await ipc('toolsAction', id, { type: 'promote', id: shared.id })
       const terminal = await ipc('toolTerminal', id, { action: 'create', kind: 'wsl' })
@@ -207,9 +218,7 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       const read = (target, cursor = 0) => ipc('toolTerminal', id, { action: 'read', id: target.id, cursor })
       const before = await read(terminal)
       await delay(1200)
-      await ipc('writeTab', tab.id, paneKey + ' Run ls -A in the main pane of my Desktop session terminal and read back its output.')
-      await delay(450)
-      await ipc('writeTab', tab.id, '\r')
+      await submit('Run ls -A in the main pane of my Desktop session terminal and read back its output.', paneKey)
       const listing = JSON.parse(await until(() => linux('tools-result', temporary, paneKey), 'CLI terminal listing', 60000))
       assert.equal(listing.error, undefined)
       assert.deepEqual(listing.discovered, Array(8).fill(true), 'CLI received the terminal instructions before the first tool request')
@@ -241,9 +250,7 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       const key = 'wsl-tools-' + step
       await delay(1200)
       if (step === 'open') win.hide()
-      await ipc('writeTab', tab.id, key + ' shared=' + shared.id)
-      await delay(450)
-      await ipc('writeTab', tab.id, '\r')
+      await submit('shared=' + shared.id, key)
       if (step === 'open') {
         await until(() => linux('tools-result', temporary, key + '-hidden'), 'hidden browser screenshot response')
         win.showInactive()
@@ -277,6 +284,7 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       assert.ok(!observed.output.includes('split-' + name) && !pane.output.includes(result.answer))
       assert.notEqual(result.helper, old)
       old = result.helper
+      await until(async () => (await ipc('getTabBacklog', tab.id)).includes('Checks returned for ' + key), 'completed CLI tool turn')
       await capture('tools-' + step)
       await ipc('toolTerminal', id, { action: 'close', id: shared.id })
       await ipc('toolTerminal', id, { action: 'close', id: terminal.id })
