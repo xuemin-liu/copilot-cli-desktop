@@ -3,6 +3,7 @@ import { lstat, opendir, realpath } from 'node:fs/promises'
 import { FAILSAFE_SCHEMA, load } from 'js-yaml'
 import { isPrWorkflowSkillName } from './bundled-skills.js'
 import { readRegularFile, readSlice } from './session-transfer-file.js'
+import { samePath } from './host-path.js'
 import { packName } from './skill-pack-format.js'
 
 export interface PersonalSkill {
@@ -87,8 +88,12 @@ export function validateSkills(skills: PersonalSkill[]): { bytes: number; files:
   return { bytes, files, listing }
 }
 
-async function canonical(path: string): Promise<void> {
-  if (await realpath(path) !== path) throw new Error('Choose original folders and files without links or aliases.')
+async function canonical(path: string): Promise<string> {
+  const actual = await realpath(path)
+  if (actual !== path && (process.platform !== 'win32' || !samePath(actual, path) || (await lstat(path)).isSymbolicLink())) {
+    throw new Error('Choose original folders and files without links or aliases.')
+  }
+  return actual
 }
 
 /** Host only. Paths come from the native picker. The renderer never supplies paths or receives file contents. */
@@ -96,12 +101,15 @@ export async function snapshotSkills(skillsDir: string, selected: string[]) {
   if (!selected.length || selected.length > MAX_SKILLS) throw new Error('Choose 1 to 12 personal skills.')
   if (process.platform === 'win32' && !/^[a-z]:\\/i.test(skillsDir)) throw new Error('Choose a local Windows skills folder.')
   await canonical(dirname(skillsDir))
-  await canonical(skillsDir)
+  const root = await canonical(skillsDir)
   const skills: PersonalSkill[] = []
   let count = 0
   let bytes = 0
-  for (const path of selected) {
-    if (resolve(path) !== path || dirname(path) !== skillsDir) throw new Error('Select skill folders directly inside ' + skillsDir)
+  for (const selection of selected) {
+    // Match the picker's spelling, then compare exact resolved parents even on case-sensitive NTFS directories.
+    if (resolve(selection) !== selection || !samePath(dirname(selection), root)) throw new Error('Select skill folders directly inside ' + skillsDir)
+    const path = await canonical(selection)
+    if (dirname(path) !== root) throw new Error('Select skill folders directly inside ' + skillsDir)
     const name = personalName(basename(path))
     const entries: PersonalSkill['entries'] = []
     async function visit(dir: string, prefix: string): Promise<void> {

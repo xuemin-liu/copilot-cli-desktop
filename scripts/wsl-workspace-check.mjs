@@ -212,7 +212,7 @@ if (!process.versions.electron) {
     for (const step of toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
       const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? ''], { env, stdio: 'inherit', windowsHide: true })
-      const timer = setTimeout(() => child.kill(), model ? 300_000 : 180_000)
+      const timer = setTimeout(() => child.kill(), model || step === 'open' ? 300_000 : 180_000)
       try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0) }
       finally {
         clearTimeout(timer)
@@ -675,7 +675,8 @@ if (!process.versions.electron) {
       await until(() => ui('document.body.textContent.includes("A WSL session may be working")'), 'busy-session refusal')
       assert.deepEqual(JSON.parse(linux('discard-state', temporary)).untracked, ['keep-3'])
       console.log('Verified busy WSL session refused Discard.')
-      await until(async () => !await busy(), 'idle Linux CLI', 75_000)
+      // Copilot 1.0.125 can emit startup output for over a minute before the 60-second quiet period begins.
+      await until(async () => !await busy(), 'idle Linux CLI', 210_000)
     }
     discardAnswer = options => { assert.match(options.detail, /keep-3/); return 0 }
     await click(last)

@@ -34,6 +34,13 @@ test('personal copies include exact approved bytes only and fit the worker frame
   assert.ok(encodeFrame({ id: 1, request: { op: 'import-skills', skills, explicitOnly: true } }))
 })
 
+test('Windows picker accepts the same directory with different environment and dialog casing', { skip: process.platform !== 'win32' }, async t => {
+  const { source, selected } = await fixture(t)
+  const configured = source[0]!.toLowerCase() + source.slice(1).toUpperCase()
+  assert.equal((await snapshotSkills(configured, [selected])).skills[0]?.name, 'my-skill')
+  assert.equal((await snapshotSkills(source, [selected.toUpperCase()])).skills[0]?.name, 'my-skill')
+})
+
 test('picker rejects outside and nested selections, links, oversized files and managed folders', async t => {
   const { source, selected, home } = await fixture(t)
   await assert.rejects(snapshotSkills(source, [join(selected, 'assets')]), /directly/)
