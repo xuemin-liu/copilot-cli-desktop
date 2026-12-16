@@ -5,6 +5,7 @@ import test from 'node:test'
 import { CodexSessionDiscovery } from './agent-cli.js'
 import { PtySession } from './pty-session.js'
 import { SessionPermissionMonitor } from './session-permission-monitor.js'
+import { meetingTerminalProblem } from './meeting-session.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 import { SessionBindingReader } from './session-binding.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
@@ -384,6 +385,24 @@ test('start() transitions to running and spawns with the given file/args/cwd', a
   await session.start()
   assert.equal(session.status, 'running')
   assert.equal(session.processId, 4242)
+})
+
+test('ordinary approval text does not make a live meeting caller look stopped', async t => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: '.', spawnPty: fakeSpawnPty(pty) })
+  await session.start()
+  t.after(() => session.stop())
+  assert.equal(meetingTerminalProblem(session, session), null)
+  pty.emit('data', 'The previous pull request is waiting for approval.')
+  assert.equal(session.status, 'approval-needed')
+  assert.equal(meetingTerminalProblem(session, session), null)
+  assert.deepEqual(pty.written, [])
+  assert.ok(meetingTerminalProblem(session, { status: 'running', acceptsInput: true }))
+  assert.ok(meetingTerminalProblem())
+  for (const status of ['starting', 'stopping', 'crashed', 'completed', 'dormant', 'running', 'approval-needed'] as const) {
+    const terminal = { status, acceptsInput: false }
+    assert.ok(meetingTerminalProblem(terminal, terminal))
+  }
 })
 
 test('approval-heuristic output flips status to approval-needed, and write() clears it', async () => {

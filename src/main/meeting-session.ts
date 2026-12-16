@@ -10,6 +10,18 @@ import { HELPER_SHELL_FENCE, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, MAX_ME
 import { MEETING_ID_PATTERN, type MeetingDelivery } from './meeting.js'
 import { GUEST_COMMANDS, type GuestCommand } from './meeting-guests.js'
 import type { PrReviewerFinishOptions } from './pr-review-limit.js'
+import type { SessionLifecycleStatus } from './types.js'
+
+interface MeetingTerminal { status: SessionLifecycleStatus; acceptsInput: boolean }
+
+/** The approval badge is inferred from output and can appear mid-turn. It grants no meeting permissions. */
+export function meetingTerminalProblem(caller?: MeetingTerminal, current?: MeetingTerminal): string | null {
+  if (caller !== current) return 'This session changed. Ask again from the current session.'
+  if (caller?.status === 'starting') return 'This session is starting. Wait for it to finish starting and try again.'
+  if (caller?.status === 'stopping') return 'This session is stopping. Resume it before trying again.'
+  if (caller?.acceptsInput && (caller.status === 'running' || caller.status === 'approval-needed')) return null
+  return 'This session is not running. Resume it from the desktop.'
+}
 
 /**
  * What a session needs to host a meeting: a PowerShell helper (no Node or desktop CLI needed, like `browser.ps1`), the
