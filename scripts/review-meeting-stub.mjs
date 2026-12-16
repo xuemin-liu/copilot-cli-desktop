@@ -4,6 +4,7 @@ import { join } from 'node:path'
 
 // The stub reviewer. `--print <prompt>` names its brief; the brief holds the seat credential.
 const STUB = String.raw`
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const args = process.argv.slice(2)
@@ -21,6 +22,27 @@ const prompt = args[args.indexOf('--print') + 1] ?? ''
 const dump = (extra) => { mkdirSync(dumpDir, { recursive: true }); writeFileSync(join(dumpDir, 'agy-' + pid + '.json'), JSON.stringify({ pid: Number(pid), cwd: process.cwd(), args, mode: behavior.mode, ...extra }, null, 2)) }
 dump({ stage: 'started' })
 if (!args.includes('--print')) { setInterval(() => {}, 10_000) }
+else if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT && /^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.GITEA_URL)) {
+  const brief = readFileSync(/"([^"]+reviewer-brief\.md)"/.exec(prompt)[1], 'utf8')
+  const tag = brief.match(/\[Antigravity CLI[^\]]*\]/)[0]
+  const cfg = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, 'utf8'))
+  const number = brief.includes('/pulls/13') ? 13 : 12
+  const gitHead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  if (cfg.head !== gitHead) throw Error('Wrong PR checkout')
+  const tool = (file, ...args) => execFileSync(process.execPath, [join(process.env.COPILOT_DESKTOP_PR_TOOLS, file), ...args], { encoding: 'utf8' })
+  if (number === 12 && readFileSync('version.txt', 'utf8') === 'one') {
+    const posted = await fetch(process.env.GITEA_URL + '/api/v1/repos/org/repo/issues/12/comments', {
+      method: 'POST', body: JSON.stringify({ body: 'Blocking: update version.txt\n' + tag }),
+    }).then(res => res.json())
+    tool('pr-seat-receipt.mjs', '--kind', 'findings', '--id', String(posted.id), '--kind-type', 'issue')
+  } else {
+    const note = join(dumpDir, 'approval-' + pid + '.md')
+    writeFileSync(note, tag + '\nVerified the exact checkout.\n')
+    const approval = JSON.parse(tool('pr-approve.mjs', process.env.GITEA_URL + '/org/repo/pulls/' + number, String(number), cfg.head, cfg.base, note))
+    tool('pr-seat-receipt.mjs', '--kind', 'approved', '--id', String(approval.id), '--kind-type', approval.kind)
+  }
+  dump({ stage: 'done', gitHead })
+}
 else {
   const briefPath = /"([^"]+meeting-reviewer\.md)"/.exec(prompt)?.[1]
   const brief = briefPath ? readFileSync(briefPath, 'utf8') : ''

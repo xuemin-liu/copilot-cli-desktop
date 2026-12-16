@@ -14,11 +14,28 @@ function mockProvider() {
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
     const reviewing = latest.includes('wsl-review-check')
-    if (!hosting && !reviewing && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
+    const delivery = latest.includes('wsl-deliver-check')
+    const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
+    if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
     if (messages.slice(user + 1).some(m => m.role === 'tool')) return
     if (!request.tools?.some(t => t.function?.name === 'bash') || !JSON.stringify(messages).includes('Joining a Desktop meeting from WSL')) return
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
-    const command = reviewing ? [
+    const action = run + 'pr-reviewers -Action '
+    const command = delivery || pull ? [
+      'set -o pipefail', 'read -r url base head fixed delivery < "$COPILOT_HOME/targets"',
+      ...(delivery ? [
+        run + 'start -Topic wsl-deliver-check -Reviewers -File "$COPILOT_HOME/plan"',
+        run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/plan"',
+        run + 'next | grep -i agreed',
+        action + 'start -Pr "$url/pulls/13" -Head "$delivery" -Base "$base"',
+      ] : [
+        action + 'start -Pr "$url/pulls/12" -Head "$head" -Base "$base"',
+        action + 'wait -Wait 30 | grep -F findings', 'touch found',
+        action + 'round -Head "$fixed" -Base "$base" -File "$COPILOT_HOME/wsl-answer"',
+      ]),
+      action + 'wait -Wait 30 | grep -F \'"allApprovedCurrentHead":true\'',
+      action + 'finish | grep -F \'"outcome":"approved"\'', delivery ? 'touch delivered' : 'touch pr-reviewed',
+    ].join(' && ') : reviewing ? [
       run + 'start -Topic wsl-review-check -Reviewers -File "$COPILOT_HOME/wsl-opening"',
       run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
       run + 'next | grep -i agreed', 'touch reviewed',
