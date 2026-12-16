@@ -290,7 +290,7 @@ import {
 import { DEFAULT_GUEST_MCP_PORT, GuestMcpServer } from './meeting-guest-mcp.js'
 import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
-import { MeetingControlServer, meetingTerminalProblem, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
+import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
 import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
@@ -9814,13 +9814,6 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
   const validated = await validateMeetingCallerBinding(tabId, command, request)
   if (!validated.ok) return validated.response
   const { currentTab, callerSession } = validated
-  if (command === 'start' || command === 'join') {
-    const problem = meetingTerminalProblem(callerSession, managedTabs.get(tabId)?.session)
-    if (problem) {
-      void writeAppLog(`Meeting ${command} refused for tab ${tabId}, status ${callerSession?.status ?? 'missing'}`).catch(() => {})
-      return { ok: false, message: problem }
-    }
-  }
   try {
     switch (command) {
       case 'pr-reviewers': {
@@ -9976,7 +9969,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       }
       case 'join': {
         const session = callerSession
-        if (!session || currentTab.cli) return { ok: false, message: 'Join from a running Copilot session.' }
+        if (!session || currentTab.cli || session.status !== 'running') return { ok: false, message: 'This Copilot session is not running. Resume it from the desktop.' }
         if (request.sessionId === undefined && !session.sessionBindingReady) {
           return { ok: false, message: meetingRecipientPause(session) === 'retained'
             ? 'The helper could not identify this Copilot conversation. Close the other running conversations in the Copilot CLI sidebar, then ask to join again.'
@@ -10003,7 +9996,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       }
       case 'start': {
         const session = callerSession
-        if (!session) return { ok: false, message: 'Start from a running session.' }
+        if (!session || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return { ok: false, message: 'This session is not running. Resume it from the desktop.' }
         if (request.sessionId === undefined && !session.sessionBindingReady) {
           return { ok: false, message: meetingRecipientPause(session) === 'retained'
             ? 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.'
