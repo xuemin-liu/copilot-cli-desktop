@@ -12,6 +12,8 @@ import { isValidSessionId } from './session-id.js'
  * --help` / the CLI's actual prompt copy against these patterns if this stops
  * matching in practice.
  */
+// Look for a question or an action, not status phrases such as "needs your approval".
+// The CLI can repaint earlier prose after every keystroke, rearming a sticky approval badge.
 const APPROVAL_PATTERNS: readonly RegExp[] = [
   /\ballow\b[^\n]{0,80}\?\s*$/im,
   /\bapprove\b[^\n]{0,80}\?\s*$/im,
@@ -19,9 +21,6 @@ const APPROVAL_PATTERNS: readonly RegExp[] = [
   /\[y\/n\]\s*$/im,
   /\(y\/n\)\s*$/im,
   /press\s+enter\s+to\s+(approve|allow|continue)/i,
-  /requesting permission/i,
-  /needs your approval/i,
-  /waiting for approval/i,
 ]
 
 export function detectApprovalPrompt(chunk: string): boolean {
