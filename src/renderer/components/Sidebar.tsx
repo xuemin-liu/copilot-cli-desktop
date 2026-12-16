@@ -474,10 +474,10 @@ export function Sidebar({
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
         {onSwitchAgent && !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
-          <button type="button" className="session-switch-agent" aria-haspopup="dialog"
+          <button type="button" className="icon-button session-switch-agent" aria-haspopup="dialog"
             disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
-            title={`Switch AI agent for ${tab.title}`}
-            onClick={() => { setOpenActionsTabId(null); onSwitchAgent(tab.id) }}>Switch AI agent…</button>
+            aria-label={`Switch AI agent for ${tab.title}`} title={`Switch AI agent for ${tab.title}`}
+            onClick={() => { setOpenActionsTabId(null); onSwitchAgent(tab.id) }}>↔</button>
         )}
         {!tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
           onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}

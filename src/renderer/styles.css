@@ -353,8 +353,6 @@ button:disabled {
 .sidebar-session-actions-toggle[aria-expanded="true"] { opacity: 1; }
 @media (hover: none) { .sidebar-session-actions-toggle { opacity: 1; } }
 .sidebar-session-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
-.session-switch-agent { margin-right: auto; padding: 2px 7px; font-size: 12px; }
-.sidebar-session-actions:has(.session-switch-agent) { flex-wrap: wrap; }
 .sidebar-collapsed .sidebar-session-actions { flex-direction: column; align-items: center; }
 .workspace-row[aria-current="true"] { background: #2b2e35; }
 .workspace-heading { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; align-items: center; }
