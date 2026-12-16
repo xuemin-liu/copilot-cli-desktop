@@ -973,6 +973,32 @@ button:disabled {
   color: #ff858d;
 }
 
+.recent-sessions {
+  width: min(560px, calc(100vw - 32px));
+  color: inherit;
+}
+.recent-sessions::backdrop { background: rgb(4 6 10 / 72%); }
+.recent-sessions [role="listbox"] {
+  max-height: 55vh;
+  overflow-y: auto;
+  outline: none;
+}
+.recent-sessions [role="option"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.recent-sessions [role="option"]:hover { background: #292f3b; }
+.recent-sessions [aria-selected="true"] { background: #203451; border-color: #60a5fa; }
+.recent-sessions small { grid-column: 1 / -1; }
+.recent-sessions span, .recent-sessions small { font-size: 12px; color: #bac4d2; }
+.recent-sessions footer { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+
 .switch-agent-dialog {
   width: min(590px, calc(100vw - 32px));
   max-height: calc(100vh - 32px);

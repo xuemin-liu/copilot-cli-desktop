@@ -34,13 +34,16 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatPanel({ tabId, title, chat, group, canStart, active, focusRequest }: {
+export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, group, canStart, active, focusRequest }: {
   tabId: string
   title: string
   chat: SessionChatView | undefined
   group: TempReviewerGroupView | undefined
   canStart: boolean
   active: boolean
+  draft: string
+  setDraft: (text: string) => void
+  onSent: () => void
   focusRequest: number
 }): JSX.Element {
   const composer = useRef<HTMLTextAreaElement>(null)
@@ -52,7 +55,6 @@ export function SessionChatPanel({ tabId, title, chat, group, canStart, active, 
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [seatBusy, setSeatBusy] = useState<string | null>(null)
-  const [draft, setDraft] = useState('')
   const [error, setError] = useState<string | null>(null)
   const open = chat !== undefined && chat.stage !== 'closed'
   const canSend = open ? chat.stage === 'ready' : canStart
@@ -94,7 +96,7 @@ export function SessionChatPanel({ tabId, title, chat, group, canStart, active, 
     followLatest.current = true
     try {
       await act(open ? { type: 'send', chatId: chat.id, round: chat.round, text } : { type: 'start', text })
-      setDraft('')
+      onSent()
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {

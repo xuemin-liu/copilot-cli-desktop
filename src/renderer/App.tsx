@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { FormEvent, JSX } from 'react'
 import type { DesktopSessionTab, DesktopState, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo } from '../main/types.js'
 import { DiagnosticsView } from './components/DiagnosticsView.js'
+import { useRecentSessions } from './components/RecentSessionsDialog.js'
 import { Sidebar } from './components/Sidebar.js'
 import { SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
@@ -33,7 +34,7 @@ import { isShortcutModifier, isWindows } from './platform.js'
 import { WslPicker } from './components/WslPicker.js'
 import { workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
@@ -201,7 +202,10 @@ export function App(): JSX.Element {
   ) : null
   const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
   const chatPanel = currentChatTab && chatOwner ? (
-    <SessionChatPanel key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
+    <SessionChatPanel draft={currentChatTab.draft?.text ?? ''}
+      setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
+      onSent={() => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, '', currentChatTab.draft))}
+      key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
       group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
       canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.ownerId === chatOwnerId ? chatFocus.count : 0} />
   ) : null
@@ -225,8 +229,7 @@ export function App(): JSX.Element {
   useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
   const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />
   const anyModalOpenRef = useRef(false)
-  const anyModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
-  anyModalOpenRef.current = anyModalOpen
+  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
@@ -349,8 +352,17 @@ export function App(): JSX.Element {
       setPeekReviewerByHost((prev) => clearPeekForActivatedTab(prev, state.tabs, tabId))
     }
     setOperationError(null)
-    void window.copilotDesktop.activateTab(tabId).catch((error: unknown) => setOperationError(errorMessage(error)))
+    void window.copilotDesktop.activateTab(tabId).catch((error: unknown) => {
+      // Closing a session can race selection from the sidebar or the recent list.
+      const message = errorMessage(error)
+      if (message !== `Session tab ${tabId} does not exist`) setOperationError(message)
+    })
   }, [state.tabs])
+  const viewMode = desktopViewMode(loading, state.resolution, state.tabs.length > 0 || isWindows)
+  const recent = useRecentSessions(state, activeWorkspaceTabId,
+    !state.windowSessionId && viewMode === 'desktop' && !otherModalOpen, handleActivateTab)
+  const anyModalOpen = otherModalOpen || Boolean(recent.dialog)
+  anyModalOpenRef.current = anyModalOpen
   const newSessionProfile = inputDialog?.kind === 'new-session'
     ? state.profiles.find((profile) => profile.id === (inputDialog.profileId ?? state.activeProfileId)) ?? null
     : null
@@ -815,7 +827,6 @@ export function App(): JSX.Element {
   }
 
 
-  const viewMode = desktopViewMode(loading, state.resolution, state.tabs.length > 0 || isWindows)
   const generalActive = activeProfile?.general === true
   gitPanelAvailable.current = viewMode === 'desktop' && state.activeProfileId !== null && !generalActive
 
@@ -919,6 +930,7 @@ export function App(): JSX.Element {
         onFanOut={() => setInputDialog({ kind: 'fan-out', value: '', count: 3, pending: false, error: null })}
         onOpenSettings={() => void window.copilotDesktop.openSettings()}
         onResumePicker={() => handleOperation(window.copilotDesktop.createTab('picker'))}
+        onOpenRecent={recent.open}
         onOpenHistory={openHistory}
         onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
       />
@@ -1026,6 +1038,7 @@ export function App(): JSX.Element {
           setAgentSwitch({ ...result, sourceId: switchSourceId })
           requestAnimationFrame(() => document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')?.focus())
         }} />}
+      {recent.dialog}
       {history && (
         <SessionHistoryDialog entries={history.entries} loadError={history.loadError} pendingSessionId={history.pendingSessionId}
           openError={history.openError} onOpen={openFromHistory} onClose={closeHistory} />

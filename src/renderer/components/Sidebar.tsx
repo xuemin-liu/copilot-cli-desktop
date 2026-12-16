@@ -135,6 +135,7 @@ export interface SidebarProps {
   onCreateTabWithAttachments: () => void
   onFanOut: () => void
   onResumePicker: () => void
+  onOpenRecent?: (opener: HTMLElement | null) => void
   onOpenHistory: () => void
   onConnectRemote: () => void
   onOpenSettings: () => void
@@ -177,6 +178,7 @@ export function Sidebar({
   onCreateTabWithAttachments,
   onFanOut,
   onResumePicker,
+  onOpenRecent,
   onOpenHistory,
   onConnectRemote,
   onOpenSettings,
@@ -367,6 +369,7 @@ export function Sidebar({
     { label: 'New session with attachments', icon: '＋⃞', disabled: noProject, run: onCreateTabWithAttachments },
     { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
     { label: 'Resume a session', icon: '☰', title: 'Resume a Copilot session', disabled: noProject, run: onResumePicker },
+    ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),
     { label: 'Session history', icon: '◷', title: 'Find a closed session by its prompts and reopen it (Ctrl+Shift+H)', run: onOpenHistory },
     { label: 'Connect to remote', icon: '⇄', title: 'Connect to a remote Copilot session', disabled: noProject, run: onConnectRemote },
   ]

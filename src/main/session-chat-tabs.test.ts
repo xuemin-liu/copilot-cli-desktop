@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
 test('a Chat tab opened in one session is still there after switching to another session and back', () => {
@@ -123,4 +123,18 @@ test("a Show tabs click that waited for the session's tools is replayed as a Cha
   // outcome. Only a docked tool opens the dock; a workspace whose only tool is in its own window stays closed.
   assert.equal(replayPendingDockShow('A', 'A', tools(true)), true)
   assert.equal(replayPendingDockShow('A', 'A', tools(false)), false)
+})
+
+test('each Chat tab keeps its draft until sent or closed, even if a previous send finishes late', () => {
+  let tabs = editChatDraft(openChatTab({}, 'A', 1), 'A', 'first')
+  const submitted = tabs.A?.draft
+  tabs = editChatDraft(openChatTab(tabs, 'B', 2), 'B', 'second')
+  tabs = openChatTab(tabs, 'A', 3)
+  assert.equal(tabs.A?.draft?.text, 'first')
+  assert.equal(tabs.B?.draft?.text, 'second')
+  assert.equal(editChatDraft(tabs, 'A', '', submitted).A?.draft?.text, '')
+  tabs = editChatDraft(tabs, 'A', 'edited')
+  assert.equal(editChatDraft(tabs, 'A', '', submitted), tabs)
+  tabs = closeChatTab(tabs, 'A')
+  assert.equal(editChatDraft(tabs, 'A', '', submitted), tabs)
 })

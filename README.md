@@ -131,6 +131,13 @@ handle, only input/output/resize events.
   or narrow it by workspace, CLI or status. **Pin** keeps it at the top of the panel. Removing a member or
   deleting a collection keeps the sessions and their permissions intact. Collections are stored locally.
   Older versions may discard collections when saving the session archive after a downgrade.
+- **Recent open sessions** (sidebar **⋯** menu or **Ctrl+Tab**, including on macOS) selects the previous session
+  across workspaces. Use **Ctrl+Tab**, **Ctrl+Shift+Tab** or the arrow keys to cycle, **Enter** to switch or
+  **Esc** to cancel. Previewing a dormant session leaves it asleep.
+  Each open Chat tab keeps its own unsent draft when you switch. The list follows changes to the foreground tab,
+  including when closing a tab brings another forward. Background output never moves a session up.
+  Unvisited tabs come last. Reloading the window resets the order. Popped-out tabs and hidden reviewers are excluded.
+  Tool terminals and embedded web pages keep their own keys.
 - **Session history** (◷ in the sidebar, or Ctrl+Shift+H) lists the sessions Copilot has stored, newest first, by their
   first and latest prompt, project, branch and last use, with a search box. Opening one shows its tab when it is open, or
   resumes it in a new tab in its project (or that project's worktree), adding the project when it is not open yet.
@@ -872,7 +879,7 @@ The features are the same on all three platforms, except:
 |---|---|---|---|
 | Native local WSL workspaces | [Available](#wsl-workspaces) | — | — |
 | Copilot's browser and meeting helpers | `browser.ps1`, `meeting.ps1` (Windows PowerShell) | `browser.sh`, `meeting.sh` (`sh` and `curl`) | same as macOS |
-| Shortcut key | Ctrl | Cmd; Ctrl keys go to the terminal | Ctrl |
+| Shortcut key | Ctrl | Cmd. Ctrl keys go to the terminal except Ctrl+Tab and Ctrl+Shift+Tab, which switch sessions. | Ctrl |
 | Saved secrets | DPAPI | Keychain | libsecret or KWallet; without one, saving is refused |
 | Launch at login | login item | login item | `~/.config/autostart` entry |
 | In-app updates | installer | not available unsigned: download from Releases | AppImage restart or .deb handoff to the system installer |

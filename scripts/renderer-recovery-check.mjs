@@ -139,6 +139,8 @@ async function check(BrowserWindow, directory) {
   await page('app', true)
   await ui('window.onStateChanged(detached)')
   await until('document.querySelector(".session-window")')
+  await ui("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Tab', ctrlKey: true, bubbles: true}))")
+  assert.equal(await ui("!!document.querySelector('.recent-sessions')"), false)
   await ui('const recovered = document.querySelector(".session-window"); window.rejectInitial()')
   // Hidden windows may never receive animation frames. Observe a later React
   // render and verify the original session stayed mounted through the rejection.
@@ -154,6 +156,7 @@ async function check(BrowserWindow, directory) {
   await ui('window.deliverInitial()')
   await ui('window.onSessionHistoryRequest()')
   await until('document.querySelector(".session-history")')
+  assert.ok(await ui("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Tab', ctrlKey:true, bubbles:true, cancelable:true}))"), 'History retains its shortcuts')
   assert.ok(await ui(`Boolean(${updated})`), 'The late initial read overwrote the broadcast')
   assert.deepEqual(await ui('errors'), [])
 
@@ -227,5 +230,63 @@ async function check(BrowserWindow, directory) {
   escape()
   await until('!document.querySelector(".switch-agent-dialog")')
   assert.deepEqual(await ui('errors'), [])
-  console.log('Desktop and Settings retry, state recovery, Session history ordering and pending agent switch checks passed.')
+  // Run the real picker and xterm against a bridge that records activation and terminal input.
+  await page('app', true)
+  await ui(`
+    const writes = [], activations = []
+    window.copilotDesktop.writeTab = async (...args) => { writes.push(args); return {} }
+    window.copilotDesktop.activateTab = async id => { activations.push(id) }
+    const profiles = ['one','two'].map(id => ({ ...settings.workspaceDefaults, id, name: id, path: '/' + id, tabs: [] }))
+    const tabs = ['A','B','C'].map(id => ({ id, title: 'Task', cli: 'codex', workspaceProfileId: id === 'C' ? 'two' : 'one',
+      status: id === 'A' ? 'dormant' : 'running', launchWorktreePath: '/work/' + id }))
+    const visit = (id, rows = tabs) => window.onStateChanged({ ...state, profiles, tabs: rows, activeTabId: id,
+      activeProfileId: tabs.find(tab => tab.id === id).workspaceProfileId })
+    const press = (key, options = {}, type = 'keydown') => document.activeElement.dispatchEvent(
+      new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...options }))
+    const chosen = () => document.querySelector('.recent-sessions [aria-selected=true] small')?.textContent
+    undefined
+  `)
+  for (const id of ['A', 'B', 'A', 'C']) {
+    await ui(`visit('${id}')`)
+    await until(`document.querySelector('.session-pane-focused [data-close-session-id="${id}"]')`)
+  }
+  await ui(`visit('C', tabs.map(tab => tab.id === 'B' ? { ...tab, lastActivityAt: Date.now() } : tab))
+    const terminal = document.querySelector('.session-pane-focused .xterm-helper-textarea')
+    terminal.focus()`)
+  assert.equal(await ui("press('Tab', {ctrlKey: true})"), false)
+  await until("chosen()?.includes('/work/A')")
+  assert.deepEqual(await ui(`[...document.querySelectorAll('.recent-sessions small')].map(el => el.textContent)`),
+    ['two · /work/C', 'one · /work/A', 'one · /work/B'])
+  assert.ok(await ui("document.querySelector('.recent-sessions').innerText.includes('Codex CLI')"))
+  await ui("terminal.focus(); press('Tab', {ctrlKey: true})")
+  await until("chosen()?.includes('/work/B')")
+  await ui("press('Tab', {ctrlKey: true, shiftKey: true})")
+  await until("chosen()?.includes('/work/A')")
+  await ui("press('Escape')")
+  await until('document.activeElement === terminal')
+  assert.equal(await ui("press('Escape', {repeat: true})"), false)
+  await ui("press('Escape', {}, 'keyup')")
+  await click('[aria-label="More workspace actions"]')
+  await ui(`[...document.querySelectorAll('.sidebar-more-item')].find(el => el.textContent.includes('Recent open sessions')).click()`)
+  await until("chosen()?.includes('/work/A')")
+  assert.equal(await ui("press('Enter', {repeat: true})"), false)
+  await ui("document.querySelector('.recent-sessions footer button').focus()")
+  for (const type of ['keyDown', 'char', 'keyUp']) window.webContents.sendInputEvent({ type, keyCode: 'Enter' })
+  await until('document.activeElement.getAttribute("aria-label") === "More workspace actions"')
+  await ui("press('Tab', {ctrlKey: true});")
+  await until("chosen()?.includes('/work/A')")
+  await ui("visit('C', tabs.slice(1))")
+  await until("chosen()?.includes('/work/B')")
+  assert.deepEqual(await ui('activations'), [])
+  // Clicking the heading leaves focus on the dialog itself. Enter still confirms the highlighted row.
+  await ui("document.querySelector('.recent-sessions').focus()")
+  assert.ok(await ui("document.activeElement.matches('dialog.recent-sessions')"))
+  await ui("press('Enter')")
+  await until('activations.length === 1')
+  assert.equal(await ui("press('Enter', {repeat: true})"), false)
+  await ui("press('Enter', {}, 'keyup')")
+  assert.deepEqual(await ui('activations'), ['B'])
+  assert.deepEqual(await ui('writes'), [])
+  assert.deepEqual(await ui('errors'), [])
+  console.log('Desktop and Settings retry, state recovery, Session history ordering and pending agent switch and recent session checks passed.')
 }

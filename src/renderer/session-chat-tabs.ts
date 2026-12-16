@@ -5,6 +5,8 @@ export interface ChatTabState {
   selectedAfter: number | null
   /** Whether the dock shows while Chat is the selected tab. */
   visible: boolean
+  /** Renderer only. A completed send can clear its own draft, never a newer edit. */
+  draft?: { text: string }
 }
 export type ChatTabs = Readonly<Record<string, ChatTabState>>
 /** What the Chat selection needs from the owner's project tools; null where there is no tools panel to compete with. */
@@ -14,7 +16,13 @@ export interface ChatToolsInfo { selection: number; hasDockedTools: boolean }
 export function openChatTab(tabs: ChatTabs, ownerId: string, selectedAfter: number | null): ChatTabs {
   const current = tabs[ownerId]
   if (current?.selectedAfter === selectedAfter && current.visible) return tabs
-  return { ...tabs, [ownerId]: { selectedAfter, visible: true } }
+  return { ...tabs, [ownerId]: { ...current, selectedAfter, visible: true } }
+}
+
+export function editChatDraft(tabs: ChatTabs, ownerId: string, text: string, submitted?: ChatTabState['draft']): ChatTabs {
+  const current = tabs[ownerId]
+  if (!current || (submitted && submitted !== current.draft)) return tabs
+  return { ...tabs, [ownerId]: { ...current, draft: { text } } }
 }
 
 export function closeChatTab(tabs: ChatTabs, ownerId: string): ChatTabs {
