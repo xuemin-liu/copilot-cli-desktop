@@ -208,10 +208,11 @@ export class WslMeeting implements WslMeetingEndpoint {
     }
     if (!this.seat) return refuse('You are not in a meeting. Ask to join by meeting ID in a new message.')
     if (this.seat.kind === 'host' && value.command === 'leave') return refuse('Use end to stop the meeting you host.')
-    if (value.command === 'propose-close' && this.plan && !matchesWslPlan(this.plan, value.text)) {
+    const openHost = this.seat.kind === 'host' && this.seat.closed === null && this.deps.isOpen(this.seat.meetingId)
+    if (openHost && value.command === 'propose-close' && this.plan && !matchesWslPlan(this.plan, value.text)) {
       return refuse('Repeat the original delivery repository and branch header in the closing proposal.')
     }
-    if (this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
+    if (openHost && this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
       const denied = await this.permission(value, signal)
       if (denied) return denied
     }

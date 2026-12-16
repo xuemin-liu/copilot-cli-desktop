@@ -1092,7 +1092,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         }
         if (got.kind === 'later') return later(got.waitingFor)
         // Its time ran out on the way here after all: the read stays for the retry, and nothing goes out from this call.
-        if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${seat.folder}`)
+        if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${hostChangesFolder(seat)}`)
         changes = got.changes
       }
       if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
@@ -1162,14 +1162,18 @@ function postKey(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 32)
 }
 
+// The WSL endpoint supplies its own bound Linux changes reader. Never give its seat a host path.
+function hostChangesFolder(seat: GuestSeat): string | null {
+  return seat.wsl ? 'the WSL workspace' : seat.folder
+}
+
 /**
  * The host's changes when it asked for them, from the folder the person picked. The person's answer and the read are shared
  * by the seat's calls, so a retry joins them; a call stops waiting at its deadline, and the work goes on for its retry.
  */
 async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, call: ChangesCall): Promise<ChangesOutcome> {
   if (!wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
-  // The WSL endpoint supplies its own bound Linux changes reader. Never give its seat a host path.
-  const folder = seat.wsl ? 'the WSL workspace' : seat.folder
+  const folder = hostChangesFolder(seat)
   if (folder === null) return { kind: 'refused', response: { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' } }
   // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
   if (!seat.granted) {
@@ -1227,7 +1231,7 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     // Its time ran out on the way here after all: the read stays for the retry, and nothing is started from this call.
     if (deadline !== null && got.changes !== null && mailbox.now() >= deadline) {
-      return { ok: false, message: `Nothing was started yet: the desktop is waiting for Git to read the uncommitted changes of ${seat.folder}. Run start again now with the same post: it picks up where this one stopped.` }
+      return { ok: false, message: `Nothing was started yet: the desktop is waiting for Git to read the uncommitted changes of ${hostChangesFolder(seat)}. Run start again now with the same post: it picks up where this one stopped.` }
     }
     const started = coWork ? deps.start(seat, topic, text, got.changes, true) : deps.start(seat, topic, text, got.changes)
     if ('error' in started) return { ok: false, message: started.error }

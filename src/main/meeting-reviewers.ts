@@ -256,7 +256,7 @@ export class MeetingReviewerRegistry {
       id: group.id,
       hostTabId: group.hostTabId,
       profileId: group.profileId,
-      repository: group.projectPath,
+      repository: group.projectPath || 'Meeting posts and patches',
       prLabel: `${group.chat ? 'Chat' : 'Meeting'} ${group.meetingId}`,
       prNumber: null,
       prUrl: null,
@@ -409,7 +409,9 @@ export function meetingReviewerConsentDetail(input: {
     input.chat ? 'Each runs in a hidden background tab and closes when the chat ends.' : 'Each runs in a hidden background tab and joins this meeting with a seat of its own. They are closed when the meeting closes.',
     input.commit
       ? `Each gets a detached checkout of ${input.projectPath} at commit ${input.commit.slice(0, 12)}. ${input.chat ? 'The checkout contains committed files.' : 'Uncommitted changes are not in the checkout; they reach reviewers only when the host attaches them to a round.'}`
-      : `There is no Git commit to check out in ${input.projectPath}, so ${input.chat ? 'participants start in an empty folder and use the chat messages for context.' : 'reviewers start in an empty folder and see only what the meeting shares.'}`,
+      : input.projectPath
+        ? `There is no Git commit to check out in ${input.projectPath}, so ${input.chat ? 'participants start in an empty folder and use the chat messages for context.' : 'reviewers start in an empty folder and see only what the meeting shares.'}`
+        : 'Each reviewer starts in an empty folder without a project checkout. Reviewers see the meeting posts and any patches the host shares.',
     input.chat ? 'Participants read the messages you post and the other participants’ answers.' : `Reviewers read the host's post${input.hasChanges ? ', the attached changes' : ''} and every later round, including changes the host attaches later in this meeting. You are not asked again for those.`,
     ...(outside.length ? [`${outside.map((cli) => sessionCliLabel(cli)).join(', ')} send what they read to their own providers, under your accounts with them.`] : []),
     ...(clis.includes('copilot') ? [`${sessionCliLabel('copilot')} sends what it reads to the model provider this workspace's Copilot sessions use, including a custom provider if one is set.`] : []),

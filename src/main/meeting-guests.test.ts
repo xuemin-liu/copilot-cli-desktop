@@ -393,6 +393,54 @@ test('WSL permissions belong to the actual CLI and expire on disconnect, cancell
   assert.equal((await send({ command: 'pr-reviewers', action: 'status' })).ok, false)
 })
 
+test('WSL start and round deadlines name the Linux workspace when a patch finishes too late', async () => {
+  for (const command of ['start', 'round'] as const) {
+    const { mailbox, deps, call } = meeting()
+    const { seat } = mailbox.invite('', 'Linux', null, { kind: 'host', wsl: true, granted: true })
+    if (command === 'round') assert.match(await call(seat, 'start', { topic: 'Plan', text: 'Opening' }), /is open/)
+    const now = mailbox.now.bind(mailbox)
+    // The asynchronous read settled in time, but the caller was suspended before posting it.
+    deps.changes = async () => {
+      mailbox.now = () => now() + 120_000
+      return 'Linux patch'
+    }
+    const result = await call(seat, command, { topic: 'Plan', text: 'Changes', changes: true })
+    assert.match(result, /Git to read the uncommitted changes of the WSL workspace/)
+    assert.match(result, new RegExp('Run ' + command + ' again'))
+    assert.equal(seat.folder, null)
+  }
+})
+
+test('invalid guest commands and closed WSL hosts skip the external CLI confirmation', async () => {
+  for (const role of ['guest', 'closed host']) {
+    const { mailbox, deps, hub, start } = wslHost()
+    const approvals: string[] = []
+    const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+      external: true,
+      approve: async request => { approvals.push(request.command); return approvals.length === 1 },
+      changes: async () => '',
+    })
+    const send = (request: unknown) => endpoint.request(request, new AbortController().signal)
+    if (role === 'guest') {
+      const { id } = hub.start({ tabId: 'tab-host', title: 'Host', folder: null }, { topic: 'Test', post: 'Plan', changes: null })
+      assert.equal((await send({ command: 'join', id, role: null, offset: 0 })).ok, true)
+    } else {
+      assert.equal((await send({ ...start, prompt: { intent: 'confirm', offset: 0 } })).ok, true)
+      const seat = mailbox.seatsOf('K7QF')[0]!
+      mailbox.close(seat.id, 'Closed')
+      seat.farewell = 'Agreed on the plan'
+    }
+    assert.equal((await send({ command: 'retry-reviewer', seatId: 'one' })).ok, false)
+    const round = await send({ command: 'round', text: 'Post', changes: false })
+    if (role === 'guest') assert.match(round.message, /for reviewing/)
+    else assert.equal(round.message, 'Agreed on the plan')
+    await send({ command: 'propose-close', text: 'Vote', changes: false })
+    await send({ command: 'end' })
+    assert.deepEqual(approvals, [role === 'guest' ? 'join' : 'start'])
+    endpoint.close()
+  }
+})
+
 function wslMeeting(coWork = true) {
   const fixture = meeting()
   const { deps, mailbox, hub } = fixture
