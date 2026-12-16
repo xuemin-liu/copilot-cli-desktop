@@ -974,6 +974,7 @@ export function App(): JSX.Element {
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
             obscured={anyModalOpen || sidebarProjectsOpen || fanOutNotice !== null}>
           <SessionWorkspace onManageSkillPacks={setPackSource} tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
+            toolbarObscured={anyModalOpen || stripDock.takeover}
             peekTabId={activePeekTabId}
             focusedPeekTabId={effectiveFocusedPeekTabId}
             onFocusPeek={setFocusedPeekTabId}
@@ -1187,7 +1188,7 @@ export function App(): JSX.Element {
             )}
             {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && <p className="fork-hint">
               {workspaceLabel(newSessionProfile)}<br />{sessionClis === null ? 'Checking Linux CLIs…'
-                : 'Uses Linux sign-in and CLI settings. Desktop helpers, worktrees and attachments are unavailable.'}
+                : 'Uses Linux sign-in and CLI settings. Desktop worktree launches and attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
             </p>}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>

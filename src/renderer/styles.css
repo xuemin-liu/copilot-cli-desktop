@@ -1546,6 +1546,52 @@ button:disabled {
 .bundled-skills-example, .bundled-skills-input { color: #97a3b6; font-size: 11px; overflow-wrap: anywhere; }
 .bundled-skills-example code { color: #9db9f5; }
 .side-chat-badge { min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; color: #91c8bc; font-size: 11px; white-space: nowrap; }
+.session-pane-header .wsl-info-toggle {
+  display: inline-flex;
+  align-items: center;
+  min-width: 64px;
+  max-width: min(40%, 200px);
+  padding: 4px 7px;
+  color: #a1ddcf;
+  border-color: #365650;
+  background: #182c2c;
+  white-space: nowrap;
+}
+.wsl-info-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.wsl-info-toggle svg { flex: none; margin-left: 5px; }
+.session-pane-header .wsl-info-toggle:is(:hover, [aria-expanded="true"]) { background: #22403d; border-color: #59968b; }
+/* Keep the top-layer disclosure inside the session column. A docked browser draws above the renderer. */
+.session-pane-header:has(> .wsl-info-toggle) { anchor-name: --wsl-header; anchor-scope: --wsl-header; }
+.wsl-toolbar-info {
+  position: fixed;
+  position-anchor: --wsl-header;
+  position-area: bottom center;
+  place-self: start end;
+  inset: auto;
+  margin: 6px 10px;
+  width: min(368px, 100% - 20px);
+  max-height: calc(100% - 12px);
+  padding: 14px 16px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid #3b485a;
+  border-radius: 10px;
+  background: #1a1e27;
+  color: #c8d0dc;
+  box-shadow: 0 8px 24px #0006;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.wsl-toolbar-info h3 { margin: 0; font-size: 14px; color: #a1ddcf; }
+.wsl-toolbar-info h4 { margin: 12px 0 0; padding-top: 10px; border-top: 1px solid #343d4c; }
+.wsl-toolbar-info p, .wsl-toolbar-info ul { margin: 7px 0 0; }
+.wsl-toolbar-info ul { padding-left: 18px; }
+.wsl-toolbar-info li + li { margin-top: 3px; }
+.wsl-toolbar-info h4, .wsl-toolbar-info strong { color: #eef2f8; }
+.wsl-toolbar-info .button-icon { vertical-align: text-bottom; }
+.wsl-toolbar-info span[aria-hidden] { font-size: 17px; line-height: 1; }
+.wsl-toolbar-actions { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; color: #dbe8f4; }
+.wsl-toolbar-actions > span { display: flex; align-items: center; gap: 5px; }
 .session-terminal { flex: 1; position: relative; min-height: 0; }
 .session-window { display: flex; flex-direction: column; height: 100vh; min-width: 0; }
 .detached-session-workspace { height: 100vh; }
