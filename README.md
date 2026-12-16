@@ -879,7 +879,7 @@ The features are the same on all three platforms, except:
 |---|---|---|---|
 | Native local WSL workspaces | [Available](#wsl-workspaces) | — | — |
 | Copilot's browser and meeting helpers | `browser.ps1`, `meeting.ps1` (Windows PowerShell) | `browser.sh`, `meeting.sh` (`sh` and `curl`) | same as macOS |
-| Shortcut key | Ctrl | Cmd (Ctrl+Tab and Ctrl+Shift+Tab switch sessions) | Ctrl |
+| Shortcut key | Ctrl | Cmd. Ctrl keys go to the terminal except Ctrl+Tab and Ctrl+Shift+Tab, which switch sessions. | Ctrl |
 | Saved secrets | DPAPI | Keychain | libsecret or KWallet; without one, saving is refused |
 | Launch at login | login item | login item | `~/.config/autostart` entry |
 | In-app updates | installer | not available unsigned: download from Releases | AppImage restart or .deb handoff to the system installer |

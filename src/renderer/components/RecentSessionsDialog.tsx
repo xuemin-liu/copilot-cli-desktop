@@ -123,7 +123,7 @@ function RecentSessionsDialog({ state, picker, current, finish, choose }: {
         list.current?.focus()
         const backwards = event.key === 'ArrowUp' || (event.key === 'Tab' && event.shiftKey)
         if (ids.length) choose(ids[(index + (backwards ? -1 : 1) + ids.length) % ids.length]!)
-      } else if (event.key === 'Escape' || (event.key === 'Enter' && event.target === list.current)) {
+      } else if (event.key === 'Escape' || (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement))) {
         event.preventDefault()
         event.stopPropagation()
         if (event.key === 'Escape') close()
