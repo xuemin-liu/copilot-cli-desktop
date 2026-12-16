@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { validLinuxRoot, type WslLocation } from './wsl-location.js'
-import { MAX_TOOL_REPLY, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslMeetingResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -52,7 +52,7 @@ interface Pending {
 }
 
 export interface WslRelayEndpoint {
-  request(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse>
+  request(value: unknown, signal: AbortSignal): Promise<WslRelayResponse>
   close(): void
 }
 
@@ -228,7 +228,7 @@ export class WslClient {
   private async answerRelay(endpoint: WslRelayEndpoint, id: number, request: unknown): Promise<void> {
     const controller = new AbortController()
     this.relayCall = { id, controller }
-    let relayResult: WslMeetingResponse
+    let relayResult: WslRelayResponse
     try { relayResult = await endpoint.request(request, controller.signal) }
     catch { relayResult = { ok: false, message: this.profileId === 'tools'
       ? 'Request failed. Check the result before repeating any actions.' : 'The meeting request failed. Try again.' } }

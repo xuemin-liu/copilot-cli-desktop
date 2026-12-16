@@ -1581,7 +1581,7 @@ export class ProjectToolService {
       profileId, connected: false, pageId: null, uiPageId: null, revision: 0,
     }
     this.bridges.set(sessionId, bridge)
-    const run = async (value: unknown, signal: AbortSignal) => {
+    const run = async (value: unknown, signal: AbortSignal, dispatch: () => void) => {
       signal.throwIfAborted()
       this.syncConnections()
       const ownerId = this.ownerFor(sessionId, profileId)
@@ -1590,10 +1590,12 @@ export class ProjectToolService {
       }
       const tool = parseSessionCommand(value)
       if (tool.kind === 'terminal') {
+        dispatch()
         return this.terminalAction(profileId, tool.request, { sessionId, ownerId, ownWslDistro: distro })
       }
       const group = this.groups.get(profileId)
       if (!group) throw new Error('Open a Browser tab in this session, then run tabs and select a page ID.')
+      dispatch()
       if (tool.command === 'window') {
         return this.moveSessionPage(sessionId, bridge, group, Number(tool.args[0]), tool.args[1] as 'pop-out' | 'return')
       }
@@ -1601,8 +1603,14 @@ export class ProjectToolService {
     }
     return {
       request: async (value, signal) => {
-        try { return { ok: true, message: JSON.stringify(await run(value, signal)) } }
-        catch (error) { return { ok: false, message: error instanceof Error ? error.message : 'Session tool unavailable.' } }
+        let dispatched = false
+        try {
+          const result = await run(value, signal, () => { dispatched = true })
+          return { ok: true, message: JSON.stringify(result) }
+        } catch (error) {
+          return { ok: false, message: error instanceof Error ? error.message : 'Session tool unavailable.',
+            ...(!dispatched ? { rejected: true as const } : {}) }
+        }
       },
       close: () => { if (this.bridges.get(sessionId) === bridge) void this.stopBridge(sessionId).catch(this.options.error) },
     }

@@ -36,9 +36,11 @@ async function input(path: string, extension: string, limit: number): Promise<Bu
 }
 
 async function send(tool: unknown) {
-  const { secret } = JSON.parse(await readFile(import.meta.dirname + '/state.json', 'utf8'))
+  let secret: string
+  try { secret = JSON.parse(await readFile(import.meta.dirname + '/state.json', 'utf8')).secret }
+  catch { throw new BrowserTestRejectedError('Missing WSL helper state. Restart the session to reconnect.') }
   const line = JSON.stringify({ secret, pid: process.pid, sessionId: process.env.COPILOT_AGENT_SESSION_ID, args: [], tool }) + '\n'
-  if (Buffer.byteLength(line) > 15 * 1024 * 1024) throw new Error('Session request too large.')
+  if (Buffer.byteLength(line) > 15 * 1024 * 1024) throw new BrowserTestRejectedError('Session request too large.')
   const socket = connect(import.meta.dirname + '/socket')
   const chunks: Buffer[] = []
   let bytes = 0
@@ -55,6 +57,7 @@ async function send(tool: unknown) {
   } catch {
     throw new Error('WSL helper disconnected. Check the outcome before repeating any input. Restart the session to reconnect.')
   } finally { socket.destroy() }
+  if (!result.ok && result.rejected === true) throw new BrowserTestRejectedError(result.message)
   if (!result.ok) throw new Error(result.message)
   return JSON.parse(result.message)
 }
@@ -93,7 +96,7 @@ async function run(kind: string, command: string, args: string[]) {
     })
   }
   const value = await send({ kind, command, args })
-  if (!output) return value
+  if (!output || typeof value?.imageBase64 !== 'string') return value
   const { imageBase64, ...metadata } = value
   await writeFile(output, Buffer.from(imageBase64, 'base64'), { flag: 'wx', mode: 0o600 })
   return { ...metadata, path: output }

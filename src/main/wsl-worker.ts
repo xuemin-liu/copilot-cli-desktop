@@ -16,7 +16,7 @@ import { installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
-import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslMeetingResponse, type WslRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
@@ -201,7 +201,7 @@ const reader = new FrameReader(({ id, request, approvalResult, relayResult, tool
     return
   }
   if (isRelay && relayResult !== undefined) {
-    relay?.answer(id, relayResult as WslMeetingResponse)
+    relay?.answer(id, relayResult as WslRelayResponse)
     return
   }
   if (approvalResult !== undefined) {

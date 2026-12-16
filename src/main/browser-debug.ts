@@ -2109,12 +2109,15 @@ export class BrowserDebug {
   /** The guest can supply a parsed test or a validated command, never a host file or HTTP route. */
   async wslCommand(cursor: BrowserCursor, command: string, args: string[], plan: unknown, signal: AbortSignal): Promise<unknown> {
     return this.reader.withCursor(cursor, async () => {
+      if (command === 'test') {
+        try {
+          cursor.validate()
+          signal.throwIfAborted()
+          return await this.reader.test(plan, signal, 'linux')
+        } catch (error) { return { testFailure: this.testFailure(error) } }
+      }
       cursor.validate()
       signal.throwIfAborted()
-      if (command === 'test') {
-        try { return await this.reader.test(plan, signal, 'linux') }
-        catch (error) { return { testFailure: this.testFailure(error) } }
-      }
       if (BROWSER_READ_COMMANDS.some(value => value === command)) {
         validateBrowserReadCommand(command, args)
         try { return await this.reader.read(command, args, signal) }

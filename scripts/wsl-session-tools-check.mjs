@@ -32,6 +32,14 @@ async function probe(key, discovered, shared) {
         if (!page) throw Error('Test page missing from tabs')
         run('select', String(page.id))
         log.page = JSON.stringify(run('snapshot')).match(/proof-[a-f0-9-]{36}/)?.[0]
+        if (key === 'wsl-tools-open') {
+          const hidden = home + '/hidden.png'
+          try {
+            const result = run('screenshot', '-OutputPath', hidden)
+            log.hiddenReason = result.state === 'unavailable' && /show/i.test(result.reason) && !fs.existsSync(hidden)
+          } finally { save('hidden', true) }
+          for (let n = 0; n < 30 && !run('status').testing.enabled; n++) await new Promise(resolve => setTimeout(resolve, 150))
+        }
         const testing = run('status').testing
         log.ready = [testing?.enabled, testing?.backgroundReady]
         log.frames = !!run('frames')
@@ -49,7 +57,15 @@ async function probe(key, discovered, shared) {
             { action: 'assert', label: 'Check result', selector: '#success', condition: 'visible' },
             { action: 'screenshot', label: 'Save evidence' }],
         })
-        const report = run('test', plan)
+        const output = home + '/' + key + '-retry.json'
+        try {
+          execFileSync('sh', [env('HELPER'), 'test', plan, '-OutputPath', output], {
+            env: { ...process.env, COPILOT_AGENT_SESSION_ID: '11111111-2222-4333-8444-555555555555' }, timeout: 10000,
+          })
+        } catch (e) {
+          log.rejectionClean = /original live/.test(e.message) && !fs.readdirSync(home).some(name => name.startsWith(key + '-retry'))
+        }
+        const report = run('test', plan, '-OutputPath', output)
         log.test = report.status
         if (report.status !== 'passed') log.failure = JSON.stringify(report.steps).slice(0, 350)
         log.report = fs.existsSync(report.path) && fs.existsSync(report.screenshots[0].path)
@@ -90,7 +106,9 @@ function serve() {
     const messages = request.messages ?? []
     const index = messages.findLastIndex(m => m.role === 'user')
     const key = JSON.stringify(messages[index]?.content ?? '').match(/wsl-tools-(?:open|restart|restore)/)?.[0]
-    if (!key || messages.slice(index + 1).some(m => m.role === 'tool') || !request.tools?.some(t => t.function?.name === 'bash')) return
+    if (!key || messages.slice(index + 1).some(m => m.role === 'tool') || !request.tools?.some(t => t.function?.name === 'bash')) {
+      return { role: 'assistant', content: 'Check the captured browser and terminal results.' }
+    }
     const shared = JSON.stringify(messages[index].content).match(/shared=([a-f0-9-]{36})/)?.[1]
     if (!shared) throw Error('Missing shared terminal ID')
     const context = JSON.stringify(messages.slice(0, index))
@@ -114,7 +132,7 @@ export async function startToolsModel(distro) {
   } catch (e) { child.kill(); throw e }
 }
 
-export async function checkSessionTools({ ipc, until, phase, click, id, live, name, linux, temporary, processes, capture }) {
+export async function checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture }) {
   const { webContents } = await import('electron')
   const site = createServer((_req, res) => {
     res.setHeader('Content-Type', 'text/html')
@@ -149,15 +167,22 @@ export async function checkSessionTools({ ipc, until, phase, click, id, live, na
       assert.match(expected, /^proof-/)
       const key = 'wsl-tools-' + step
       await delay(1200)
+      if (step === 'open') win.hide()
       await ipc('writeTab', tab.id, key + ' shared=' + shared.id)
       await delay(450)
       await ipc('writeTab', tab.id, '\r')
+      if (step === 'open') {
+        await until(() => linux('tools-result', temporary, key + '-hidden'), 'hidden browser screenshot response')
+        win.showInactive()
+      }
       const result = JSON.parse(await until(() => linux('tools-result', temporary, key), 'Copilot bash tool results', 75000))
       console.log(step, result)
       assert.deepEqual([result.BROWSER, result.TERMINAL], [undefined, undefined])
       assert.equal(result.session, true)
       assert.deepEqual(result.discovered, [true, true, true])
       assert.equal(result.page, expected)
+      if (step === 'open') assert.equal(result.hiddenReason, true)
+      assert.equal(result.rejectionClean, true)
       assert.equal(result.test, 'passed')
       assert.equal(result.report, true)
       assert.equal(await page.executeJavaScript('Boolean(document.querySelector("#success"))'), true)

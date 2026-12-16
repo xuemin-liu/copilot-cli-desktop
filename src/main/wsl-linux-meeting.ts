@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { CO_WORK_SCOPE, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { LinuxMeetingBinding } from './wsl-meeting-binding.js'
 import { parseWslMeetingCommand, WslCommandError } from './wsl-meeting-commands.js'
-import { MAX_TOOL_REPLY, type WslMeetingRequest, type WslMeetingResponse, type WslToolBundle } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, type WslMeetingRequest, type WslRelayResponse, type WslToolBundle } from './wsl-protocol.js'
 import type { SessionCli } from './session-cli.js'
 
 const instructions = (cli: SessionCli) => `# Joining a Desktop meeting from WSL
@@ -184,7 +184,7 @@ export class LinuxSessionRelay {
           const message = error instanceof WslCommandError ? error.message
             : this.tools ? 'Use the original live WSL Copilot shell. Restart this session if disconnected.'
             : 'Use the original live WSL session. Ask to host or join by ID in a new message.'
-          if (!socket.destroyed) socket.end(JSON.stringify({ ok: false, message }))
+          if (!socket.destroyed) socket.end(JSON.stringify({ ok: false, message, ...(this.tools ? { rejected: true } : {}) }))
         }).finally(() => { this.checking = false })
       }
     })
@@ -217,7 +217,7 @@ export class LinuxSessionRelay {
     else this.parts.push(part)
   }
 
-  answer(id: number, result: WslMeetingResponse): void {
+  answer(id: number, result: WslRelayResponse): void {
     if (this.pending !== id) return
     this.pending = undefined
     if (this.parts.length) result = { ...result, message: this.parts.join('') + result.message }

@@ -419,7 +419,7 @@ if (!process.versions.electron) {
       if (win.isMinimized()) win.restore()
       if (!win.isVisible()) win.showInactive()
       console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
-      await checkSessionTools({ ipc, until, phase, click, id, live, name, linux, temporary, processes, capture })
+      await checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture })
       app.quit()
       return
     }
