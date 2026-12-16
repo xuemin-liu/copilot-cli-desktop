@@ -77,9 +77,12 @@ function fixture() {
     return fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root] }), { flag: 'wx' })
   }
   if (action === 'origin') return git('remote', 'add', 'origin', process.argv[4])
+  if (action === 'review-origin') return git('remote', 'set-url', 'origin', process.argv[4])
+  if (action === 'history') return process.stdout.write(git('rev-list', '-7', 'HEAD'))
   if (action === 'bundle') {
     git('mv', 'a.txt', 'lower.txt')
     git('commit', '-q', '-m', 'Windows-compatible test tree', '--only', 'a.txt', 'lower.txt')
+    for (let i = 1; i <= 6; i++) git('commit', '--allow-empty', '-q', '-m', 'review history ' + i)
     git('bundle', 'create', base + '/test.bundle', 'main')
     return process.stdout.write(fs.readFileSync(base + '/test.bundle').toString('base64'))
   }
@@ -90,7 +93,7 @@ function fixture() {
   if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
-  if (action === 'reviewed') return process.stdout.write(String(fs.existsSync(root + '/reviewed')))
+  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'review-cancelled'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -211,6 +214,7 @@ if (!process.versions.electron) {
   if (port) {
     process.env.PATH = join(workdir, 'bin') + ';' + gitBin + ';' + process.env.PATH
     process.env.E2E_STUB_DUMP_DIR = join(workdir, 'stub-dumps')
+    process.env.E2E_STUB_BEHAVIOR_FILE = join(workdir, 'review-mode.json')
     process.env.ANTIGRAVITY_GEMINI_DIR = join(workdir, 'gemini-home')
     process.env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
     await mkdir(process.env.ANTIGRAVITY_GEMINI_DIR, { recursive: true })
@@ -221,12 +225,14 @@ if (!process.versions.electron) {
   const forge = port && phase === 'open' ? await startReviewForge(workdir, linux, temporary) : null
   if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     ...(forge ? { profiles: [{ ...createWorkspaceProfile(forge.project), manualSessionStart: true }] } : {}),
-    ...(port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: true } : {}),
+    ...(port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: !process.env.WSL_CHECK_NO_START_PROMPT } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
   const approvals = []
+  let cancelFallback = false
   dialog.showMessageBox = async (owner, options) => {
+    if (forge) assert.doesNotMatch(options.detail ?? '', /fixture-user/)
     if (forge && options?.title === 'Temporary PR reviewers' && options.message.includes('org/repo')) {
       approvals.push(options.title)
       return { response: 1, checkboxChecked: false }
@@ -238,6 +244,22 @@ if (!process.versions.electron) {
     if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
       if (options.message.includes('another review round')) forge?.approveRound(options.detail)
       approvals.push(options.message)
+      if (/Host a meeting with Desktop reviewers|Review the posts and patches without|Use this Windows checkout for (this review meeting|a delivery plan)/.test(options.message)) {
+        assert.match(options.detail, /Reviewers: Antigravity CLI/)
+        assert.match(options.detail, /Allow all permissions/)
+        assert.equal(options.cancelId, 0)
+        assert.equal(options.defaultId, 0)
+      }
+      if (options.detail.includes('Topic: wsl-review-check-')) return { response: 2, checkboxChecked: false }
+      if (options.message.startsWith('Review the posts and patches without')) {
+        assert.match(options.detail, /No Windows project matched the WSL origin/)
+        assert.match(options.detail, /empty folders/)
+        if (cancelFallback) return { response: 0, checkboxChecked: false }
+      }
+      if (options.message === 'Use this Windows checkout for this review meeting?') {
+        assert.match(options.detail, /https:\/\/bitbucket.org\/org\/repo/)
+        assert.match(options.detail, /private repository/)
+      }
       return { response: 1, checkboxChecked: false }
     }
     return question(owner, options)
@@ -554,12 +576,25 @@ if (!process.versions.electron) {
       await until(() => linux('voted', temporary) === 'true', 'Linux CLI received positive close')
       await checkReviewHosting(ipc, tab, until)
       await until(() => linux('reviewed', temporary) === 'true', 'Linux CLI received hidden reviewer vote')
-      assert.deepEqual(approvals.slice(2), ['Host a meeting with Desktop reviewers?', 'Hidden meeting reviewers'])
+      assert.deepEqual(approvals.slice(2), ['Host a meeting with Desktop reviewers?'])
       await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'WSL reviewer area cleanup')
       await forge.check(ipc, tab, until)
       assert.equal(approvals.filter(a => a === 'Temporary PR reviewers').length, 2)
       assert.equal(approvals.filter(a => a.startsWith('Use this Windows checkout')).length, 4)
       await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'PR worktree cleanup')
+      await forge.checkBitbucket(async mode => {
+        const before = approvals.length
+        cancelFallback = mode === 'cancel'
+        await checkReviewHosting(ipc, tab, until, mode)
+        if (cancelFallback) {
+          await until(() => linux('review-cancelled', temporary) === 'true', 'Linux host received cancellation')
+          assert.ok(!(await ipc('getState')).meetings.some(m => m.topic === 'wsl-review-check-cancel'))
+          assert.ok(!(await ipc('getState')).tabs.some(t => t.tempReviewer))
+        } else await until(() => linux('reviewed-' + mode, temporary) === 'true', 'Linux host received the closing vote')
+        assert.deepEqual(approvals.slice(before), ['Host a meeting with Desktop reviewers?', mode === 'code'
+          ? 'Use this Windows checkout for this review meeting?' : 'Review the posts and patches without a checkout?'])
+        await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'Bitbucket reviewer cleanup')
+      })
     }
     const project = (await ipc('toolsState')).projects.find(p => p.profileId === tab.workspaceProfileId)
     const git = project.tabs.find(t => t.kind === 'git')

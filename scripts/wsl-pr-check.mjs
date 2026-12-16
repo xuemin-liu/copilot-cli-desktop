@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -13,6 +13,9 @@ export async function startReviewForge(workdir, linux, temporary) {
   Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(workdir, 'test.gitconfig'), GIT_TERMINAL_PROMPT: '0' })
   const git = (...args) => execFileSync('git', args, { cwd: project, windowsHide: true, encoding: 'utf8' }).trim()
   git('init', '-q', '-b', 'main')
+  // Even if matching or pinning regresses, this disposable fixture must never contact Bitbucket.
+  git('config', '--global', 'protocol.https.allow', 'never')
+  git('config', '--global', 'protocol.ssh.allow', 'never')
   git('config', 'user.name', 'Review check')
   git('config', 'user.email', 'check@example.invalid')
   let base, head, fixed, delivery
@@ -99,6 +102,29 @@ export async function startReviewForge(workdir, linux, temporary) {
       delivery = await commit('feat/task', 'three')
       git('switch', '-q', 'main')
       linux('review-input', temporary, [url, base, head, fixed, delivery].join(' '))
+    },
+    async checkBitbucket(review) {
+      const history = linux('history', temporary).trim().split(/\r?\n/)
+      assert.equal(history.length, 7)
+      assert.equal(history[0], base)
+      const windowsOrigin = 'https://fixture-user@bitbucket.org/org/repo.git'
+      git('remote', 'set-url', 'origin', windowsOrigin)
+      try {
+        for (const mode of ['cancel', 'mismatch', 'code']) {
+          const slug = mode === 'code' ? 'repo' : 'other'
+          linux('review-origin', temporary, 'ssh://git@altssh.bitbucket.org:443/org/' + slug + '.git')
+          await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, JSON.stringify({ inspectHistory: mode }))
+          await review(mode)
+          if (mode === 'cancel') continue
+          const actual = await readFile(join(process.env.E2E_STUB_DUMP_DIR, mode + '.json'), 'utf8')
+          assert.deepEqual(JSON.parse(actual), mode === 'code' ? history : [])
+          assert.equal(git('remote', 'get-url', 'origin'), windowsOrigin)
+        }
+        console.log('Verified Bitbucket mismatch guidance, explicit fallback, and all seven WSL commits in a private Windows checkout.')
+      } finally {
+        git('remote', 'set-url', 'origin', url + '.git')
+        linux('review-origin', temporary, url + '.git')
+      }
     },
     async check(ipc, tab, until) {
       const submit = async text => {

@@ -540,6 +540,12 @@ the review-and-fix approval workflow continue to use their existing settings.
 
 ### Hidden reviewers the desktop starts
 
+If Copilot asks for folder trust, Desktop shows the reviewer, meeting ID and exact temporary folder.
+Choose **Trust once** to continue for this session, or **Cancel reviewer** to stop that seat and report
+the decision to the host. Each new folder may need approval, including on Retry. Allow-all does not
+grant folder trust. If Desktop cannot verify Copilot’s one-time choice, **Open Peek** lets you check
+the prompt yourself. Retry if the session cannot join.
+
 Instead of asking each reviewer to join, have the desktop start them. Ask the host session for it: **"review this plan
 in a meeting"** or `/review-meeting`. The bundled `review-meeting` skill starts the meeting with reviewers, and the
 desktop starts one hidden session for each row under **Settings → Reviewers**. A workspace can choose its own list.
@@ -1043,11 +1049,30 @@ the attendee needs a new join message. Windows meeting credentials stay on the h
 
 ### Reviewing code and PRs from WSL
 
+WSL always asks what to share. The question lists the reviewers, their access and what they receive.
+Your decision starts those reviewers without a second start confirmation, even when **Ask before
+starting hidden reviewers** is on. Sharing uncommitted changes still requires separate approval.
+
 For a plan or patch review, choose **Review posts and patches** to give reviewers empty working folders.
 For a code review, choose **Include code…**. Open the same repository as a local Windows project in Desktop
-and review Git settings in both workspaces. Use the repository roots and a matching, credential-free
-`origin`. Desktop asks before using the Windows clone and fetching origin branches. Reviewers use isolated
-worktrees at the exact Linux commit. If it is unavailable, you can explicitly choose a posts-only review.
+and review Git settings in both workspaces. Open the repository roots and use matching origins. Desktop
+asks before using the Windows clone and fetching origin branches. Reviewers use detached worktrees at
+the exact Linux commit. Push that commit to an origin branch first. If Desktop cannot match a clone
+or verify the commit, it explains what to check. Choose **Cancel** to stop and fix the problem.
+Continuing without a checkout lets reviewers see only posts and shared patches.
+
+For Bitbucket Cloud meetings, the following origins match the same repository.
+
+- `git@bitbucket.org:workspace/repo.git` or `git@ssh.bitbucket.org:workspace/repo.git`
+- `ssh://git@altssh.bitbucket.org:443/workspace/repo.git`
+- `https://bitbucket.org/workspace/repo.git` or `https://username@bitbucket.org/workspace/repo.git`
+
+Keep the workspace and repository names consistent, including case. Keep passwords and tokens out
+of Git URLs. If the Windows HTTPS origin includes a Bitbucket username, Desktop copies the approved
+commit and its history into a private repository per reviewer. This keeps the original Git configuration
+out of the checkout and uses additional time and disk space. Use an origin without a username to avoid
+that copy. See [Bitbucket clone URLs](https://support.atlassian.com/bitbucket-cloud/docs/change-the-remote-url-to-your-repository/)
+and [SSH over port 443](https://support.atlassian.com/bitbucket-cloud/kb/port-22-is-blocked-on-local-network/).
 
 **review-and-fix-pr** and **deliver-pr** require the matching Windows clone and an open, same-repository PR
 whose head and base Desktop can verify on the forge. Use a canonical PR URL and sign in separately on both

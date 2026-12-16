@@ -14,6 +14,7 @@ function mockProvider() {
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
     const reviewing = latest.includes('wsl-review-check')
+    const variant = /wsl-review-check(-(?:code|mismatch|cancel))/.exec(latest)?.[1] ?? ''
     const delivery = latest.includes('wsl-deliver-check')
     const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
     if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
@@ -35,10 +36,12 @@ function mockProvider() {
       ]),
       action + 'wait -Wait 30 | grep -F \'"allApprovedCurrentHead":true\'',
       action + 'finish | grep -F \'"outcome":"approved"\'', delivery ? 'touch delivered' : 'touch pr-reviewed',
-    ].join(' && ') : reviewing ? [
-      run + 'start -Topic wsl-review-check -Reviewers -File "$COPILOT_HOME/wsl-opening"',
+    ].join(' && ') : reviewing && variant === '-cancel'
+      ? run + 'start -Topic wsl-review-check-cancel -Reviewers -File "$COPILOT_HOME/wsl-opening" || touch review-cancelled'
+      : reviewing ? [
+      run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"',
       run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
-      run + 'next | grep -i agreed', 'touch reviewed',
+      run + 'next | grep -i agreed', 'touch reviewed' + variant,
     ].join(' && ') : hosting ? [
       run + 'start -Topic wsl-host-check -File "$COPILOT_HOME/wsl-opening" -Changes',
       run + 'next | grep -F first-reply', run + 'round -File "$COPILOT_HOME/wsl-answer"',
@@ -101,12 +104,14 @@ export async function checkHosting(ipc, tab, until) {
   console.log('Verified WSL-hosted meeting, two replies, proposal and agreed close.')
 }
 
-export async function checkReviewHosting(ipc, tab, until) {
+export async function checkReviewHosting(ipc, tab, until, mode) {
+  const topic = 'wsl-review-check' + (mode ? '-' + mode : '')
   await delay(1600)
-  await ipc('writeTab', tab.id, '/review-meeting wsl-review-check')
+  await ipc('writeTab', tab.id, '/review-meeting ' + topic)
   await delay(400)
   await ipc('writeTab', tab.id, '\r')
-  const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === 'wsl-review-check')
+  const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
+  if (mode === 'cancel') return
   const host = await until(view, 'WSL review-meeting skill')
   assert.equal(host.hostDesktopTabId, tab.id)
   await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 45_000)

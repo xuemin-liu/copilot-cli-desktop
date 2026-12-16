@@ -116,6 +116,13 @@ export class TerminalActivity {
 
   get activity(): ScreenActivity | null { return this.value }
 
+  /** Only a complete, current frame can identify the selected option in a startup dialog. */
+  currentRows(): string[] | null {
+    if (this.disposed || this.writing || this.queue.length || this.term.modes.synchronizedOutputMode) return null
+    const screen = this.term.buffer.active
+    return Array.from({ length: this.term.rows }, (_, i) => screen.getLine(screen.baseY + i)?.translateToString(true) ?? '')
+  }
+
   private publish(value: ScreenActivity | null): void {
     if (this.value === value) return
     this.value = value

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { ReviewerArea } from './pr-review-launch.js'
+import type { WslCheckout } from './wsl-review-checkout.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import type { TempReviewerGroupView, TempReviewerSeatVerdict, TempReviewerSeatView } from './types.js'
@@ -41,6 +42,8 @@ export interface MeetingReviewerGroup {
   hostTabId: string | null
   profileId: string
   projectPath: string
+  /** Private to the host. Every replacement seat must reuse the approved checkout mode. */
+  wslCheckout?: WslCheckout
   /** The commit the reviewers' checkouts are pinned to; null for a plan-only meeting (no repository, or no commit yet). */
   commit: string | null
   /**
