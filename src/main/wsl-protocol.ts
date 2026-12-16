@@ -60,7 +60,7 @@ export interface WslMeetingResponse { ok: boolean; message: string }
 
 export type WslRequest =
   | { op: 'browse'; path: string | null }
-  | { op: 'meeting'; sessionId: string }
+  | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes' }
   | { op: 'review-revision'; deliveryBranch?: string }
   | { op: 'clis' }

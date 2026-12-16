@@ -3456,7 +3456,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile), wslWorkflows())
+    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile, request.cli), wslWorkflows())
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -6027,16 +6027,16 @@ async function readWslRevision(profile: WorkspaceProfile, deliveryBranch?: strin
   return validRevision(revision) ? revision : null
 }
 
-function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslMeeting {
+function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli']): (session: PtySession) => WslMeeting {
   const target = profile.wsl!
   return session => {
     const tabForLaunch = () => tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
-    const host = wslHostFor(profile, tabForLaunch)
+    const host = wslHostFor(profile, tabForLaunch, cli !== 'copilot')
     return new WslMeeting(guestMailbox, guestDeps, () => {
       const tab = tabForLaunch()
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
-        || !tab || tab.wslDistro !== target.name || tab.cli || tab.remote || tab.lastSessionId !== session.lastSessionId
+        || !tab || tab.wslDistro !== target.name || (tab.cli ?? 'copilot') !== cli || tab.remote || tab.lastSessionId !== session.lastSessionId
         || (session.status !== 'running' && session.status !== 'approval-needed')) return null
       return { title: 'WSL · ' + tab.title, tag: meetingTabTag(tab.id) }
     }, host)
@@ -6133,12 +6133,13 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
   }
 }
 
-function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined): WslHost {
+function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, external: boolean): WslHost {
   let pin: WslReviewPin = { project: '', commit: null }
   const delivery = new WslDelivery(deliveryGrants)
   let prepared: { grant: NativeDelivery; checkout: WslCheckout } | null = null
   const pr = wslPrFor(profile, tabForLaunch, delivery, () => prepared?.checkout)
   return {
+    external,
     prReviewers: pr.run,
     disconnect: () => {
       delivery.clear()
@@ -6148,7 +6149,13 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (request.command === 'pr-reviewers') return pr.approve(request, current)
       if (request.command === 'share-changes') return confirmWslAction(profile, 'Share uncommitted Linux changes with this meeting?',
         'Allow the host to share the Git patch, including new files, with participants for this meeting only.', current)
-      if (request.command !== 'start') return false
+      if (request.command === 'join' && external) return confirmWslAction(profile, 'Join meeting ' + request.id + ' from WSL?',
+        'This session will receive meeting posts and can reply to the participants.' + (request.role ? '\nRole: ' + request.role : ''), current)
+      if (request.command !== 'start') {
+        if (!external || !['round', 'propose-close', 'end', 'retry-reviewer'].includes(request.command)) return false
+        return confirmWslAction(profile, 'Allow this WSL session to update its meeting?',
+          'Action: ' + request.command + ('text' in request ? '\n\n' + request.text.slice(0, 1200) : ''), current)
+      }
       pin = { project: '', commit: null }
       prepared = null
       delivery.clear()
@@ -10381,7 +10388,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile), wslWorkflows())
+  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot'), wslWorkflows())
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')

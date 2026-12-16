@@ -110,7 +110,7 @@ let opening: Promise<string> | undefined
 async function handle(request: WslRequest): Promise<unknown> {
   if (meeting) {
     if (request.op !== 'meeting' || relay) throw new Error('Only one meeting helper can run on this connection.')
-    const helper = new LinuxMeetingRelay(root, request.sessionId, send)
+    const helper = new LinuxMeetingRelay(root, request.sessionId, send, request.cli)
     relay = helper
     opening = verifyRoot().then(() => helper.open())
     return opening

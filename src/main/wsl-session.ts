@@ -84,7 +84,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     // Replace the merged host env at the final boundary, including for restarts.
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
-      if (!meeting || cli !== 'copilot' || request.preset === 'read-only' || !command.sessionId) return spawnNodePty(file, args, isolated)
+      if (!meeting || restricted || (cli === 'copilot' && !command.sessionId)) return spawnNodePty(file, args, isolated)
       // Restart prepares twice. Only here has the previous process finished flushing its session log.
       let stopping = false
       const warn = () => session.emit('log', '\r\nWSL meetings are unavailable. Restart this tab to reconnect.\r\n')
@@ -94,7 +94,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       const timeout = setTimeout(() => relay.close(), 15_000)
       try {
         options.signal?.throwIfAborted()
-        const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId })
+        const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
         args = wslLaunch(client.target, command.program, command.args, dir, tools).args
       } catch {
         if (!stopping) relay.close()

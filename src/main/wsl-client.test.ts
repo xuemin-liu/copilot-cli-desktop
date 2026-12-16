@@ -46,7 +46,7 @@ async function start(profile = 'picker', meeting?: WslMeetingEndpoint) {
     }
   }
   const client = new Fixture(profile, target, { ...(meeting ? { meeting } : {}), disconnected: () => { disconnects++ } })
-  const result = meeting ? client.call({ op: 'meeting', sessionId: '11111111-2222-4333-8444-555555555555' })
+  const result = meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
     : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
   await Promise.resolve() // prepareWorker resolves before any child events.
   function exit(code: number) {

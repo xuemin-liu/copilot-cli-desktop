@@ -7,6 +7,7 @@ import { CO_WORK_SCOPE, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { LinuxMeetingBinding } from './wsl-meeting-binding.js'
 import { parseWslMeetingCommand, WslCommandError } from './wsl-meeting-commands.js'
 import type { WslMeetingRequest, WslMeetingResponse } from './wsl-protocol.js'
+import type { SessionCli } from './session-cli.js'
 
 const instructions = `# Joining a Desktop meeting from WSL
 When the person asks you to join a meeting by ID, use your Linux shell tool to run
@@ -86,8 +87,8 @@ export class LinuxMeetingRelay {
   private requestId = 0
   private pending: number | undefined
 
-  constructor(private readonly cwd: string, sessionId: string, private readonly send: (message: unknown) => void) {
-    this.binding = new LinuxMeetingBinding(cwd, sessionId)
+  constructor(private readonly cwd: string, sessionId: string | null, private readonly send: (message: unknown) => void, private readonly cli: SessionCli = 'copilot') {
+    this.binding = new LinuxMeetingBinding(cwd, sessionId, cli)
   }
 
   async open(): Promise<string> {
@@ -164,7 +165,7 @@ export class LinuxMeetingRelay {
       if (!info.isFile() || info.size > 12) throw new Error('Invalid WSL session PID.')
       this.launchPid = Number(await readFile(path, 'utf8'))
     }
-    const joining = args.length === 1 && args[0] === 'join'
+    const joining = args[0] === 'join' && (this.cli !== 'copilot' || args.length === 1)
     const starting = args[0] === 'start' || (args[0] === 'pr-reviewers' && args[1] === '-Action' && args[2] === 'start')
     const prompt = await this.binding.verify(this.launchPid, pid, sessionId, joining ? 'join' : starting ? 'host' : null)
     if (prompt && 'command' in prompt) return prompt

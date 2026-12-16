@@ -355,6 +355,44 @@ test('WSL hosting requires live permission, one matching request, and a fresh ho
   assert.deepEqual(interrupted.hub.views(), [])
 })
 
+test('WSL permissions belong to the actual CLI and expire on disconnect, cancellation and reuse', async () => {
+  const { mailbox, deps, start } = wslHost()
+  let allowed = true
+  const approvals: string[] = []
+  let disconnects = 0
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    external: true,
+    approve: async request => { approvals.push(request.command); return allowed },
+    changes: async () => '',
+    disconnect: () => { disconnects++ },
+    prReviewers: async () => ({ ok: true, message: 'checked' }),
+  })
+  const send = (request: unknown, signal = new AbortController().signal) => endpoint.request(request, signal)
+  const prompt = { intent: 'confirm', offset: 0 }
+  const host = { ...start, prompt }
+  assert.equal((await send(start)).ok, false)
+  const pr = { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40) }
+  assert.equal((await send({ ...pr, prompt: { intent: 'deliver-pr', offset: 10 } })).ok, false)
+  assert.deepEqual(approvals, [])
+  const abort = new AbortController()
+  const pending = send(host, abort.signal)
+  abort.abort()
+  assert.equal((await pending).ok, false)
+  allowed = false
+  assert.equal((await send(host)).ok, false)
+  assert.equal((await send({ ...pr, prompt })).ok, false)
+  allowed = true
+  assert.equal((await send({ ...pr, prompt })).ok, true)
+  assert.equal((await send(host)).ok, true)
+  allowed = false
+  assert.equal((await send({ command: 'end' })).ok, false)
+  assert.equal(approvals.at(-1), 'end')
+  endpoint.close()
+  endpoint.close()
+  assert.equal(disconnects, 1)
+  assert.equal((await send({ command: 'pr-reviewers', action: 'status' })).ok, false)
+})
+
 function wslMeeting(coWork = true) {
   const fixture = meeting()
   const { deps, mailbox, hub } = fixture

@@ -109,6 +109,34 @@ test('WSL host files stay on Linux and argument parsing refuses links, oversized
   await assert.rejects(parse(...start, path))
 })
 
+test('other Linux CLIs use their own process tree and require Desktop confirmation, including launches without a discovered id', { skip: process.platform !== 'linux' }, async t => {
+  const root = await directory(t)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    const seen: WslMeetingRequest[] = []
+    const relay = new LinuxMeetingRelay(root, cli === 'claude' ? randomUUID() : null, (value) => {
+      const { id, request } = value as { id: number; request: WslMeetingRequest }
+      seen.push(request)
+      relay.answer(id, { ok: true, message: 'received' })
+    }, cli)
+    const dir = await relay.open()
+    try {
+      await writeFile(join(dir, 'pid'), String(process.pid))
+      await writeFile(join(root, 'meeting.md'), 'Review the plan')
+      const run = (...args: string[]) => promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root, env: { PATH: process.env.PATH } })
+      await run('join', 'k7qf', '-Role', 'reviewer')
+      await run('start', '-File', 'meeting.md', '-Topic', 'Plan', '-Reviewers')
+      await run('pr-reviewers', '-Action', 'start', '-Pr', 'https://github.com/org/repo/pull/1', '-Head', 'a'.repeat(40), '-Base', 'b'.repeat(40))
+      const prompt = { intent: 'confirm', offset: 0 }
+      assert.deepEqual(seen, [
+        { command: 'join', id: 'K7QF', role: 'reviewer', offset: 0 },
+        { command: 'start', topic: 'Plan', text: 'Review the plan', changes: false, coWork: false, reviewers: true, prompt },
+        { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40), prompt },
+      ])
+      await assert.rejects(run('join'))
+    } finally { await relay.close() }
+  }
+})
+
 test('a replaced, truncated or malformed Linux log cannot reuse a live request', async t => {
   const dir = await directory(t)
   for (const kind of ['replaced', 'truncated', 'malformed']) {

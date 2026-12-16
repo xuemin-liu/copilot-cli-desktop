@@ -16,7 +16,7 @@ function validRequest(value: unknown): value is WslMeetingRequest {
     case 'pr-reviewers': return validWslPr(request, validPost)
     case 'join':
       return typeof request.id === 'string' && MEETING_ID_PATTERN.test(request.id)
-        && (request.role === null || (typeof request.role === 'string' && request.role.length <= MAX_MEETING_ROLE_CHARS))
+        && (request.role === null || (typeof request.role === 'string' && request.role.length <= MAX_MEETING_ROLE_CHARS && !/[\p{Cc}\p{Cf}]/u.test(request.role)))
         && Number.isSafeInteger(request.offset) && request.offset >= 0
     case 'show':
       return GUEST_MATERIAL.some(name => name === request.name) && Number.isSafeInteger(request.round)

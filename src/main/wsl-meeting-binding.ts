@@ -9,6 +9,7 @@ import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
 import { ownedProcessIds } from './process-tree.js'
 import { SessionActivityTracker } from './session-activity.js'
 import { SessionBindingReader } from './session-binding.js'
+import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { storedSessionCwd } from './session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
@@ -91,21 +92,32 @@ export class WslJoinLog {
 
 export class LinuxMeetingBinding {
   private readonly store = copilotSessionRoot(process.env)
-  private readonly log: WslJoinLog
+  private readonly log: WslJoinLog | null
   private owner: SessionBindingReader | undefined
 
-  constructor(private readonly cwd: string, private readonly id: string) {
-    if (!isForkSessionId(id)) throw new Error('Invalid Copilot session ID.')
-    this.log = new WslJoinLog(join(this.store, id, 'events.jsonl'))
+  constructor(private readonly cwd: string, private readonly id: string | null, cli: SessionCli = 'copilot') {
+    if (!SESSION_CLIS.includes(cli) || (id !== null && !isForkSessionId(id)) || (cli === 'copilot' && !id)) {
+      throw new Error('Invalid WSL launch identity.')
+    }
+    this.log = cli === 'copilot' && id ? new WslJoinLog(join(this.store, id, 'events.jsonl')) : null
   }
 
-  snapshot(): Promise<void> { return this.log.snapshot() }
+  async snapshot(): Promise<void> { await this.log?.snapshot() }
 
   async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | null): Promise<Join | WslHostPrompt | null> {
-    if (sessionId !== this.id || !Number.isSafeInteger(launchPid) || launchPid <= 1
+    if (!Number.isSafeInteger(launchPid) || launchPid <= 1
       || !Number.isSafeInteger(callerPid) || callerPid <= 1 || await realpath(this.cwd) !== this.cwd) {
       throw new Error('This is not the launched WSL conversation.')
     }
+    if (!this.log) {
+      // Other CLIs can discover their id after launch. Never consult Copilot logs for them or
+      // authorize a user intent on their behalf. Desktop confirms privileged actions separately.
+      if (callerPid === launchPid || !(await ownedProcessIds(launchPid)).has(callerPid)) {
+        throw new Error('The WSL meeting caller does not belong to this session.')
+      }
+      return need ? { intent: 'confirm', offset: 0 } : null
+    }
+    if (!this.id || sessionId !== this.id) throw new Error('This is not the launched Copilot session.')
     // A fast shell tool can run just before the CLI flushes the first log and in-use lock.
     const deadline = Date.now() + 2500
     do {
