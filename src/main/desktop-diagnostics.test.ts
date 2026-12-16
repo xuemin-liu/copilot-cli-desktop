@@ -28,6 +28,11 @@ test('redacts token families, JSON secrets, URL credentials, and cookies', () =>
   assert.doesNotMatch(text, /hidden|another-hidden-value|bare-|user:pass|github_pat_|ghs_|sk-|AKIA|eyJ/)
 })
 
+test('a large single-line Git addition is scanned once and remote credentials are still removed', () => {
+  const line = '+' + 'a'.repeat(2 * 1024 * 1024)
+  assert.ok(redactDiagnosticText(line + '\n+12.git+ssh://user:password@host/repo') === line + '\n+12.git+ssh://[REDACTED]@host/repo')
+})
+
 test('redactDiagnosticText leaves ordinary text untouched', () => {
   assert.equal(redactDiagnosticText('Session started successfully.'), 'Session started successfully.')
 })
