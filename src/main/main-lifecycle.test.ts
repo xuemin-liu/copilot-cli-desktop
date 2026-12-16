@@ -238,6 +238,7 @@ interface Harness {
   updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   mockSessionTerminals(profileId: string, tabId: string): string[]
+  savedWslTerminals(profileId: string): (ownerId: string, request: object) => Promise<unknown>
   mockToolTerminalPids(): void
   updateTerminals(): {
     probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
@@ -1290,6 +1291,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               session.activityValue = mode === 'idle' ? 'idle' : 'working'
               sessionLastOutputAt.delete(id)
             }
+          },
+          savedWslTerminals(profileId) {
+            const tools = projectTools()
+            const tab = { kind: 'wsl', terminal: { distro: 'Rocky10' } }
+            tools.project(profileId).tabs.push(
+              { ...tab, id: 'shared' },
+              { ...tab, id: 'other', ownerId: 'second' },
+              { ...tab, id: 'different', ownerId: 'first', terminal: { distro: 'Ubuntu' } })
+            return (ownerId, request) => tools.terminalAction(profileId, request, { ownerId, ownWslDistro: 'Rocky10' })
           },
           mockSessionTerminals(profileId, tabId) {
             const tools = projectTools(), ownerId = tools.ownerFor(tabId, profileId), writes = []
@@ -4195,6 +4205,24 @@ test('browser profile identity persists with restored tabs, CLI restarts, and le
   await harness.flushConfig()
   const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.browserProfileId), opened.tabs.map(tab => tab.browserProfileId))
+}))
+
+test('WSL terminal helper scopes saved panes to one session and distribution and cannot reconnect them', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const request = h.savedWslTerminals(profile.id)
+  assert.deepEqual(await request('first', { action: 'list' }), [])
+  for (const id of ['shared', 'other', 'different']) {
+    for (const action of ['read', 'write', 'interrupt']) {
+      await assert.rejects(request('first', action === 'write' ? { action, id, text: 'ls -A\r' } : { action, id }), /does not belong/)
+    }
+  }
+  const list = await request('second', { action: 'list' })
+  assert.ok(Array.isArray(list))
+  assert.deepEqual(list.map(t => [t.id, t.status]), [['other', 'disconnected']])
+  assert.deepEqual(await request('second', { action: 'read', id: 'other' }),
+    { id: 'other', status: 'disconnected', generation: '', cursor: 0, start: 0, output: '' })
+  await assert.rejects(request('second', { action: 'write', id: 'other', text: 'ls -A\r' }), /not connected/)
+  await assert.rejects(request('second', { action: 'restart', id: 'other' }), /permits only/)
 }))
 
 test('Codex terminal grants apply only to the confirmed process and its own local terminals', async () => fixture(async (h, directory) => {

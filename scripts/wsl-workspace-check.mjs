@@ -58,6 +58,13 @@ function fixture() {
       guide: fs.readFileSync(path + '/SKILL.md', 'utf8'), bytes: [...fs.readFileSync(path + '/assets/example.bin')],
     }))
   }
+  if (action === 'pane-marker') {
+    const step = process.argv[4]
+    if (!['open', 'restart', 'restore'].includes(step)) throw Error('Unexpected terminal check')
+    const marker = '.' + step + '-' + require('node:crypto').randomUUID().slice(0, 8)
+    fs.writeFileSync(root + '/' + marker, '', { flag: 'wx' })
+    return process.stdout.write(marker)
+  }
   if (action === 'tools-result') {
     const file = base + '/copilot-home/' + process.argv[4] + '.json'
     return process.stdout.write(fs.existsSync(file) ? fs.readFileSync(file) : '')
@@ -487,6 +494,10 @@ if (!process.versions.electron) {
         await assert.rejects(ipc('copyWslSkills', tab.id), /shell access/)
         const proc = await until(() => processes().find(p => p.session), 'read-only CLI process')
         assert.equal(proc.sessionTools, 0)
+        await click('.wsl-info-toggle')
+        await element('.wsl-toolbar-info:popover-open')
+        assert.match(await ui("document.querySelector('.wsl-toolbar-info:popover-open').innerText"), /restricted.*shell access/)
+        await capture('tools-restricted')
         console.log('Read-only session received no terminal or browser helpers')
         app.quit()
         return
@@ -572,7 +583,9 @@ if (!process.versions.electron) {
     await until(async () => {
       const screen = stripScreen((await ipc('getTabSnapshot', tab.id)).data)
       assert.ok(await live(), 'The Linux CLI stopped unexpectedly. ' + screen.trim().slice(-320))
-      return screen.includes('Confirm folder trust') || /Copilot v?\d+\.\d+/.test(screen)
+      // Long resumed conversations can push the version banner out of recent output.
+      const prompt = screen.includes('open sidebar') && screen.includes('Interactive')
+      return prompt || screen.includes('Confirm folder trust') || /Copilot v?\d+\.\d+/.test(screen)
     }, 'interactive Linux CLI')
     console.log('Verified WSL session ' + phase)
     app.quit()
