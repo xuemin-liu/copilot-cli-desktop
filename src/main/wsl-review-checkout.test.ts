@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { createReviewerArea, planReviewerArea, prepareMeetingReviewWorktree, privateMeetingProject, projectCredentialSettings, removeReviewerAreaDetailed } from './pr-review-launch.js'
 import { ReviewReservations } from './pr-review-reservations.js'
@@ -183,8 +183,10 @@ test('private meeting worktrees preserve exact non-tip history, isolate metadata
     const saved = await reserve(area)
     await prepareMeetingReviewWorktree(f.runner, project, area, commit, { privateHistory: true })
     assert.equal(area.project, saved.project)
-    assert.equal(realpathSync(area.commonDir), realpathSync(join(area.project, '.git')))
-    assert.ok(realpathSync(area.gitdir).startsWith(realpathSync(area.commonDir)))
+    // Git expands Windows 8.3 names in TEMP. Resolve both sides through the OS, as cleanup does.
+    const common = realpathSync.native(area.commonDir)
+    assert.equal(common, realpathSync.native(join(area.project, '.git')))
+    assert.equal(dirname(realpathSync.native(area.gitdir)), join(common, 'worktrees'))
     const read = (...args: string[]): string => f.plain(area.checkout, ...args).trim()
     assert.equal(read('rev-parse', 'HEAD'), commit)
     assert.equal(read('rev-list', '--count', 'HEAD'), '7')
