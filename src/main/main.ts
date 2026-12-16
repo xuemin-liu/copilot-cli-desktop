@@ -6211,6 +6211,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       approved = undefined
       delivery.clear()
       let approval: WslReviewerApproval | undefined
+      const authorize = (decision: WslReviewerApproval) => {
+        if (!current()) return false
+        if (!decision.current()) return 'Reviewer settings changed during approval. Start again.'
+        approved = decision
+        return true
+      }
       if (request.reviewers) {
         const workspace = () => desktopConfig.profiles.find(p => p.id === profile.id && p.wsl)
         const live = workspace()
@@ -6242,26 +6248,23 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (!grant || grant.origin !== checkout.origin) return 'Check the Windows forge sign-in, origin, existing target and unused task branch.'
         const live = await readWslRevision(profile, target.head)
         if (!current() || live?.head !== revision.head || live.repository !== revision.repository) return 'The Linux repository changed. Start again.'
+        const allowed = authorize(approval)
+        if (allowed !== true) return allowed
         prepared = { checkout, grant }
         pin = { project: checkout.project, commit: revision.head }
-        approved = approval
         return true
       }
       if (approval) {
-        const posts = wslReviewerDetail(approval)
-        const allowPosts = () => {
-          if (!current()) return false
-          approved = approval
-          return true
-        }
+        const decision = approval
+        const posts = wslReviewerDetail(decision)
         const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
           'For code, choose Include code… and approve the matching Windows checkout and commit. Restarting this tab ends the meeting.\n\n'
           + 'If you choose Review posts and patches\n' + posts + '\n\nTopic: ' + request.topic,
           current, ['Don’t allow', 'Review posts and patches', 'Include code…'])
-        if (mode !== 2) return mode === 1 && allowPosts()
+        if (mode !== 2) return mode === 1 && authorize(decision)
         const fallback = async (reason: string) => current() && await wslQuestion(profile, 'Review the posts and patches without a checkout?',
           reason + '\n\nReviewers will start in empty folders and cannot inspect the repository.\n\n' + posts,
-          current, ['Cancel', 'Review posts and patches']) === 1 && allowPosts()
+          current, ['Cancel', 'Review posts and patches']) === 1 && authorize(decision)
         const revision = await readMeetingRevision(profile)
         if (typeof revision === 'string') return fallback(revision)
         const checkout = await approveWslCheckout(profile, revision, [revision.head], 'this review meeting', current, { meeting: true, approval })
@@ -6273,8 +6276,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (typeof live === 'string') return live
         if (live.head !== revision.head || live.repository !== revision.repository) return 'The Linux revision changed. Start again.'
         pin = { project: checkout.project, commit: revision.head, checkout }
-        approved = approval
-        return true
+        return authorize(decision)
       }
       return confirmWslAction(profile, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
         'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
@@ -6285,7 +6287,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       const hostTab = tabForLaunch()
       if (!hostTab || !current()) return 'This WSL session ended.'
       if (!approval || approval.request !== JSON.stringify(request) || !approval.current()) {
-        return 'The reviewer settings or meeting request changed. No reviewers started. Start again.'
+        return 'The reviewer settings or meeting request changed. No reviewers started. End this meeting and ask again in a new message.'
       }
       if (prepared && request.prompt.intent === 'deliver-pr') {
         delivery.arm({ ...prepared.grant, meetingId: seat.meetingId, expiresAt: Date.now() + DELIVERY_GRANT_MS }, seat.id, request.prompt.offset)
@@ -8711,7 +8713,8 @@ function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewe
     if (!current()) return
     const owner = (group.chat && group.hostTabId ? sessionWindows.get(group.hostTabId) : undefined) ?? mainWindow
     if (!owner || owner.isDestroyed()) throw new MeetingTrustDeclined('Desktop could not ask for folder trust. Retry this reviewer.')
-    const prompt = session.meetingFolderTrust
+    const prompt = await session.settledMeetingFolderTrust()
+    if (!current()) return
     if (!prompt) return
     const once = prompt === 'once'
     if (!owner.isVisible()) owner.show()
@@ -8747,20 +8750,19 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
     if (!tab || managedTabs.get(tabId)?.session !== session || tab.status === 'crashed' || tab.status === 'completed') return
     const reader = meetingReader(tabId)
     if (!primed) {
-      if (session.meetingFolderTrust) {
-        const since = Date.now()
-        const current = () => !cancelled() && seat.tabId === tabId && managedTabs.get(tabId)?.session === session && session.acceptsInput
-          && (launchSessionId === null || session.lastSessionId === launchSessionId)
-        if (!current()) return
-        await askMeetingFolderTrust(group, seat, tabId, session, area, current)
-        // Neither waiting behind another seat nor reading the question spends the CLI's join allowance.
-        deadline += Date.now() - since
-        continue
-      }
       // The conversation this launch was started with, when the CLI takes an id for it: no other one is primed. (A
       // change the tab has published already failed the seat; this is the one it has not published yet.)
       if (launchSessionId !== null && ((tab.lastSessionId !== null && tab.lastSessionId !== launchSessionId) || (session.lastSessionId !== null && session.lastSessionId !== launchSessionId))) {
         throw new Error('Its tab changed to another conversation before it joined. Retry starts a new session, or Dismiss.')
+      }
+      if (session.meetingFolderTrust) {
+        const since = Date.now()
+        const current = () => !cancelled() && seat.tabId === tabId && managedTabs.get(tabId)?.session === session && session.acceptsInput
+          && (launchSessionId === null || session.lastSessionId === launchSessionId)
+        await askMeetingFolderTrust(group, seat, tabId, session, area, current)
+        // Neither waiting behind another seat nor reading the question spends the CLI's join allowance.
+        deadline += Date.now() - since
+        continue
       }
       if (tab.lastSessionId && sameSessionRecipient(tabId, session, tab.lastSessionId) && meetingPromptSettled(tabId)) {
         const text = meetingCopilotPrimer({ meetingId: group.meetingId, checkout: area.checkout, commit: group.commit, chat: group.chat === true })

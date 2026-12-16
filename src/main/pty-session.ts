@@ -152,6 +152,13 @@ export class PtySession extends EventEmitter {
       && /^╰─+╯$/.test(dialog.at(-1)!) ? 'once' : 'peek'
   }
 
+  async settledMeetingFolderTrust(): Promise<'once' | 'peek' | null> {
+    // ConPTY can deliver the title first and the choices in a later write, even without
+    // synchronized output. Give an incomplete frame a chance to finish before offering Peek.
+    if (this.meetingFolderTrust === 'peek') await new Promise(resolve => setTimeout(resolve, 300))
+    return this.meetingFolderTrust
+  }
+
   stopWatchingMeetingTrust(): void {
     this.trustScreen?.dispose()
     this.trustScreen = undefined

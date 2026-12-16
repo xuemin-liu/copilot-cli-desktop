@@ -71,6 +71,12 @@ test('interactive reviewer trust requires the live exact folder and one-time cho
     return { pty, session, paint }
   }
   const { pty, session, paint } = await open()
+  const [title, ...rest] = frame(cwd).split('\r\n')
+  await paint(title!)
+  assert.equal(session.meetingFolderTrust, 'peek')
+  const decision = session.settledMeetingFolderTrust()
+  pty.emit('data', '\r\n' + rest.join('\r\n'))
+  assert.equal(await decision, 'once')
   await paint(frame(cwd + '-other'))
   assert.equal(session.meetingFolderTrust, 'peek')
   assert.equal(session.acceptMeetingFolderOnce(), false)
