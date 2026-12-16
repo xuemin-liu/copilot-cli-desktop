@@ -297,7 +297,7 @@ newly discovered live Codex and Antigravity conversations on Windows, where Desk
 
 ## Bundled skills picker
 
-In a local project session, the **Skills** menu lists the bundled skills for your CLI, including
+In a local or WSL project session, the **Skills** menu lists the bundled skills for your CLI, including
 `review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr`,
 `report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
 request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
@@ -899,8 +899,9 @@ On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a
 Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
 It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
 commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
-session storage and submits no prompts by default. Add `--meetings` to exercise joining and answering a
-disposable Windows meeting with the real Linux CLI and a mock model on Linux loopback.
+session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
+and PR workflows with the real Linux CLI, a mock model, a disposable Windows clone and a loopback forge.
+This option also needs Windows Git and a .NET Framework C# compiler for the reviewer fixture.
 
 ## First run and the credential vault
 
@@ -976,9 +977,14 @@ the same folder again.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
   files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
   distribution and folder. Use the WSL terminal to sync, amend, discard or change branches.
-- **Desktop integrations** that depend on Windows files or helpers are unavailable in WSL. Besides the
-  [toolbar differences](#wsl-session-toolbar), these include attachments, agent switching, worktree launches,
-  automation, meeting hosting, PR reviewers, skill installation, turn checkpoints and the Windows session catalog.
+- **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
+  directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
+  the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
+  skills. The menu identifies entries it could not install. Restart existing tabs after updating Desktop.
+- **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
+  run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
+- **Desktop integrations** still unavailable include attachments, agent switching, worktree launches,
+  automation, turn checkpoints and the Windows session catalog.
 
 Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
 If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall
@@ -996,14 +1002,15 @@ Neither window width nor tab visibility changes which features the session suppo
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
 You can also open the session in a separate window or close it. The separate window has **Show browser**,
-**Restart** and **Return to main window**.
+**Restart** and **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
+the prompt is visible, add your request and press Enter when ready.
 
 The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
 
 | Control | What it does |
 | --- | --- |
-| **Chat** | Starts a chat with Desktop reviewers. A shell-enabled WSL Copilot session can still [join a meeting](#joining-meetings-from-wsl). |
-| **Skills** | Opens the Desktop skills menu. Skills you install inside Linux are managed by the Linux CLI. |
+| **Chat** | Starts a separate chat with Desktop reviewers. Use **Skills → review-meeting** for a review meeting in WSL. |
+| **Manage skill packs** | Manages extra skills installed on Windows. |
 | Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
@@ -1011,20 +1018,42 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 
 ### Joining meetings from WSL
 
+To host, choose **Skills → host-meeting** to invite people by ID, **co-work** to coordinate work, or
+**review-meeting** to start the reviewers configured in Desktop. Describe the goal and send the prompt.
+Approve the meeting and any request to share uncommitted Linux changes in Desktop. Share the ID the host
+returns. The meeting strip shows participants, reviewer status and the closing vote.
+
 In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
 host on this Desktop. Approve the shell command if prompted. The tab appears as a guest in the meeting strip.
 For co-work, tell the attendee what you authorize it to change. In review meetings, it reviews only.
 Reading an attached patch requires the host user's approval.
 
-Desktop starts a temporary Linux helper for each eligible tab. It uses Linux Node.js, `/bin/ps`, and the
-session ID supplied by Copilot's shell tool. The helper asks for posts and sends replies during the same turn.
+For Claude Code, Codex or Antigravity, ask the agent to run
+`sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with the host’s ID, optionally adding `-Role tester`.
+Confirm the request in Desktop. Desktop checks the Linux process tree for each launch using `/bin/ps`.
+For Copilot, it also verifies the session ID and current user request in Linux.
+The temporary Linux helper asks for posts and sends replies during the same turn.
 If the agent stops checking in, ask it to continue with `sh "$COPILOT_DESKTOP_MEETING_HELPER" next`.
-Restricted sessions disable the shell. **Add session…** and hosting are unavailable for WSL tabs.
+Restricted Copilot sessions disable the shell. WSL guests join from their tab instead of **Add session…**.
 
 Restart a tab that was open before the update or whose helper disconnected, then ask to join again.
 The helper is tied to the conversation launched by Desktop. Switching conversations inside Copilot does
 not transfer the seat. Closing or restarting the tab leaves the meeting. After leaving or being removed,
 the attendee needs a new join message. Windows meeting credentials stay on the host.
+
+### Reviewing code and PRs from WSL
+
+For a plan or patch review, choose **Review posts and patches** to give reviewers empty working folders.
+For a code review, choose **Include code…**. Open the same repository as a local Windows project in Desktop
+and review Git settings in both workspaces. Use the repository roots and a matching, credential-free
+`origin`. Desktop asks before using the Windows clone and fetching origin branches. Reviewers use isolated
+worktrees at the exact Linux commit. If it is unavailable, you can explicitly choose a posts-only review.
+
+**review-and-fix-pr** and **deliver-pr** require the matching Windows clone and an open, same-repository PR
+whose head and base Desktop can verify on the forge. Use a canonical PR URL and sign in separately on both
+sides. On GitHub, install and authenticate `gh` in Linux as well. For Copilot, start the first line with
+`/review-and-fix-pr` or `/deliver-pr`. Keep the same session running through the delivery vote and PR review.
+Closing or restarting the host tab stops its reviewers.
 
 ## Background CLI
 

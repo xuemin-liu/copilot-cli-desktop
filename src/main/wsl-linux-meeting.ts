@@ -9,10 +9,11 @@ import { parseWslMeetingCommand, WslCommandError } from './wsl-meeting-commands.
 import type { WslMeetingRequest, WslMeetingResponse } from './wsl-protocol.js'
 import type { SessionCli } from './session-cli.js'
 
-const instructions = `# Joining a Desktop meeting from WSL
+const instructions = (cli: SessionCli) => `# Joining a Desktop meeting from WSL
 When the person asks you to join a meeting by ID, use your Linux shell tool to run
-sh "$COPILOT_DESKTOP_MEETING_HELPER" join
-The helper reads the ID and role from the person's message. Do not use PowerShell or look for Windows files.
+sh "$COPILOT_DESKTOP_MEETING_HELPER" join${cli === 'copilot' ? '' : ' <ID> [-Role "<role>"]'}
+${cli === 'copilot' ? "The helper reads the ID and role from the person's message." : 'Use the requested meeting ID and wait for Desktop confirmation.'}
+Do not use PowerShell or look for Windows files.
 To host when asked, use the bundled host-meeting, co-work, review-meeting or deliver-pr skill.
 Read any missing skill with node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide <name>.
 Write posts as regular UTF-8 files in /tmp. The person approves a start and any sharing in Desktop.
@@ -99,7 +100,7 @@ export class LinuxMeetingRelay {
       const node = process.execPath.replaceAll("'", "'\\''")
       await writeFile(join(dir, 'meeting.sh'), `exec '${node}' "$0.mjs" "$@"\n`, { mode: 0o600 })
       await writeFile(join(dir, 'meeting.sh.mjs'), helper(this.secret), { mode: 0o600 })
-      await writeFile(join(docs, 'meeting.instructions.md'), instructions, { mode: 0o600 })
+      await writeFile(join(docs, 'meeting.instructions.md'), instructions(this.cli), { mode: 0o600 })
       await this.binding.snapshot()
       this.server.maxConnections = 1
       await new Promise<void>((resolve, reject) => {

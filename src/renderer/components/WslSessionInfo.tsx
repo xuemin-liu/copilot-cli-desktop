@@ -29,6 +29,10 @@ export function WslSessionInfo({ distro, cli, detached = false }: {
         <span>Skills</span>
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
+      <p>With shell access, choose <strong>host-meeting</strong>, <strong>review-meeting</strong> or <strong>co-work</strong> in Skills.</p>
+      {cli === 'copilot'
+        ? <p>To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
+        : <p>To join, ask the CLI to run <code>sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF</code> with the host’s ID. Confirm in Desktop.</p>}
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
@@ -41,8 +45,6 @@ export function WslSessionInfo({ distro, cli, detached = false }: {
         {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
         {cli === 'codex' && <li><strong>Allow terminal</strong> gives Codex access to local terminals. In WSL it shows <strong>Terminal off</strong>.</li>}
       </ul>
-      {cli === 'copilot' && <p>With shell access, choose <strong>host-meeting</strong> or <strong>co-work</strong> in Skills.
-        To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>}
     </div>
   </>
 }

@@ -29,6 +29,14 @@ Never spawn CLI processes manually or self-approve your own PR — Desktop creat
 
 **Shell and state file**: the `pr-poll.mjs` commands below are written for a POSIX shell. In PowerShell write `$env:COPILOT_DESKTOP_PR_TOOLS` and `$env:COPILOT_DESKTOP_PR_STATE` (a bare `$COPILOT_DESKTOP_PR_TOOLS` is empty there), and keep the paths quoted. `$COPILOT_DESKTOP_PR_STATE` is a directory that the desktop's sessions share: `<author-state.json>` below is a file of your own inside it, named once when you start and reused for this run only (for example `"$COPILOT_DESKTOP_PR_STATE/<host>-<owner>-<repo>-pr<number>-author-<random>.json"`, with a random part of your own). Another session working on the same PR, in the same role or not, must not get the same file: it would move your watermark past feedback you have not handled.
 
+## WSL sessions
+
+When the helper is under `/tmp/copilot-meeting-*`, use the Linux shell helper above even if other tools are available. In Copilot start with the person's active `/review-and-fix-pr` request or the agreed `/deliver-pr` turn. Other CLIs require explicit Desktop confirmations. Work from the Linux repository root with Linux Git and forge access. On GitHub verify that Linux `gh` is installed and authenticated. Use the canonical PR URL without credentials or query parameters.
+
+Desktop launches the configured Windows reviewers from an approved local Windows project with the same origin. Both projects need trusted Git settings. The forge must verify an open same-repository pull request and both exact commits. If the clone is missing, ask the person to open it as a local Desktop project. If access fails, check the two sign-ins independently. Use `status` after interruptions. Closing or restarting this tab stops its reviewers.
+
+Keep command calls serial. Allow at least 60 seconds per call and repeat the exact command if the helper reports a pending approval. Keep round files in the project or `/tmp`, owned by you, without links. Omit the manual verification flags below in WSL. Wait for Desktop to verify the evidence on the forge.
+
 ## Workflow
 
 ### 1. Inspect the PR on Its Host and Start Hidden Reviewers

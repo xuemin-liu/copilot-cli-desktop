@@ -25,6 +25,8 @@ Keep the MCP seat key private. After reconnecting, pass that key as `invitation`
 
 ### WSL sessions
 
+Prefer the Linux shell helper in WSL. In a Copilot attendee tab, ask to join by ID. For a Claude Code, Codex or Antigravity attendee in WSL, ask the agent to run `sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with your ID and optional `-Role "<role>"`, then follow `next` and pipe its replies to `reply`. Desktop confirms the join with the person.
+
 Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` when it points into `/tmp/copilot-meeting-*`. Put regular UTF-8 post files in the project or `/tmp`. Desktop asks the person to allow the start and any patch sharing. If it asks you to retry a pending operation, repeat that exact command.
 
 **Stay in this turn.** After sharing the ID, run `next` one command at a time with at least 40 seconds for each call. Repeat when nothing has arrived. Answer the replies with `round -File <answer.md>` or `propose-close -File <agreed-items.md>`, then run `next` again through the vote. Use `status` to check progress after an interruption and `end` to stop. Restarting or closing the tab ends its meeting.
