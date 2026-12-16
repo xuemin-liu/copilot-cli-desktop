@@ -7,11 +7,14 @@ test('detectApprovalPrompt matches common approval-prompt phrasings', () => {
   assert.equal(detectApprovalPrompt('Do you want to proceed with this edit?'), true)
   assert.equal(detectApprovalPrompt('Apply this change? [y/n]'), true)
   assert.equal(detectApprovalPrompt('Continue? (y/n)'), true)
-  assert.equal(detectApprovalPrompt('This tool call is requesting permission to fetch a URL.'), true)
+  assert.equal(detectApprovalPrompt('Do you want to allow this tool call?'), true)
   assert.equal(detectApprovalPrompt('Press Enter to approve, or Esc to cancel.'), true)
 })
 
 test('detectApprovalPrompt ignores ordinary streamed output', () => {
+  assert.equal(detectApprovalPrompt('The release needs your approval before publication.'), false)
+  assert.equal(detectApprovalPrompt('If Desktop is waiting for approval, repeat the same command.'), false)
+  assert.equal(detectApprovalPrompt('The deployment was requesting permission earlier.'), false)
   assert.equal(detectApprovalPrompt('Reading package.json...'), false)
   assert.equal(detectApprovalPrompt('Applied 3 edits to src/index.ts'), false)
   assert.equal(detectApprovalPrompt(''), false)

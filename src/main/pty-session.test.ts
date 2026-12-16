@@ -405,6 +405,26 @@ test('approval-heuristic output flips status to approval-needed, and write() cle
   assert.deepEqual(pty.written, ['y\n'])
 })
 
+test('redrawing approval prose after each input never raises a badge or notification', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: tmpdir(), spawnPty: fakeSpawnPty(pty) })
+  const notifications: string[] = []
+  session.on('desktop-event', event => notifications.push(event.type))
+  await session.start()
+  for (const input of ['start a meeting\r', 'try again\r']) {
+    session.write(input)
+    pty.emit('data', '\x1b[2K\rThis draft needs your appro')
+    pty.emit('data', 'val before publication.\r\n\x1b[?25h')
+    assert.equal(session.status, 'running')
+  }
+  assert.deepEqual(notifications, [])
+  pty.emit('data', 'Do you want to all')
+  pty.emit('data', 'ow this tool call?\r\n')
+  pty.emit('data', '\x1b[?25h')
+  assert.equal(session.status, 'approval-needed')
+  assert.deepEqual(notifications, ['approval-needed'])
+})
+
 test('empty input and empty bracketed paste preserve the approval badge', async () => {
   const pty = new FakePty()
   const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
