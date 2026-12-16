@@ -23,6 +23,12 @@ If this session has neither, the meeting cannot be started from here: tell the p
 
 Never start reviewer CLIs yourself, and never answer for a reviewer.
 
+## WSL sessions
+
+If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Desktop asks the person to allow the meeting. Configured reviewers run on Windows. For a plan, they can work in empty folders with the posts and approved patches. To include code, Desktop requires a trusted matching local project with the exact Linux commit reachable from its origin branches. Tell the person which mode was selected.
+
+Stay in this turn. If an approval or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
+
 ## 1. Start the meeting
 
 1. Write what is to be reviewed: the plan, or a short summary of your changes and what you want checked. Say what you are unsure about. Reviewers get a checkout of the project's last commit, not your working files, so attach uncommitted changes when they matter.
@@ -49,7 +55,7 @@ The first round opens only when each hidden reviewer has joined or failed to, so
 ## 3. Run the rounds
 
 - **Tools**: call `meeting_next` for the replies; they arrive together, once per round. Answer the round first, then call `meeting_next` again. Do not end your turn until the meeting is closed, unless the person tells you to. Messages reach you only through that call.
-- **Helper** (Copilot): end your turn after each command; the replies arrive as your next message.
+- **Helper outside WSL** (Copilot) delivers replies in the next message. End your turn after each command.
 
 For each round's replies:
 

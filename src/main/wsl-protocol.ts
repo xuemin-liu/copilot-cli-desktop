@@ -9,6 +9,7 @@ import type { ResumeMode } from './resume-args.js'
 import type { GitTrustStore } from './git-trust.js'
 import type { PrWorkflowSkillName } from './bundled-skills.js'
 import type { WslSkillBundle } from './wsl-skills.js'
+import type { WslRevision } from './wsl-review-repo.js'
 
 export interface WslSession {
   cli: SessionCli
@@ -51,6 +52,7 @@ export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'meeting'; sessionId: string }
   | { op: 'meeting-changes' }
+  | { op: 'review-revision'; deliveryBranch?: string }
   | { op: 'clis' }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
@@ -63,6 +65,7 @@ interface Responses {
   browse: WslDirectory
   meeting: string
   'meeting-changes': string
+  'review-revision': WslRevision
   clis: SessionCliChoice[]
   launch: LinuxCommand
   discovery: string | null

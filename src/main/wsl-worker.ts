@@ -13,6 +13,7 @@ import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
 import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
 import { installWslSkills } from './wsl-skills.js'
+import { readReviewRepo } from './wsl-review-repo.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
 import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslMeetingResponse, type WslRequest } from './wsl-protocol.js'
@@ -131,6 +132,11 @@ async function handle(request: WslRequest): Promise<unknown> {
   await verifyRoot()
   switch (request.op) {
     case 'clis': return linuxClis()
+    case 'review-revision': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution to review code.')
+      return (await readReviewRepo(root, runtime.runner, trustStore, request.deliveryBranch)).revision
+    }
     case 'meeting-changes': {
       const runtime = await gitRuntime()
       if (!runtime) throw new Error('Install Git in this WSL distribution to attach changes.')

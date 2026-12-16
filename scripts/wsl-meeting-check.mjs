@@ -13,11 +13,16 @@ function mockProvider() {
     if (user < 0) return
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
-    if (!hosting && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
+    const reviewing = latest.includes('wsl-review-check')
+    if (!hosting && !reviewing && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
     if (messages.slice(user + 1).some(m => m.role === 'tool')) return
     if (!request.tools?.some(t => t.function?.name === 'bash') || !JSON.stringify(messages).includes('Joining a Desktop meeting from WSL')) return
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
-    const command = hosting ? [
+    const command = reviewing ? [
+      run + 'start -Topic wsl-review-check -Reviewers -File "$COPILOT_HOME/wsl-opening"',
+      run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
+      run + 'next | grep -i agreed', 'touch reviewed',
+    ].join(' && ') : hosting ? [
       run + 'start -Topic wsl-host-check -File "$COPILOT_HOME/wsl-opening" -Changes',
       run + 'next | grep -F first-reply', run + 'round -File "$COPILOT_HOME/wsl-answer"',
       run + 'next | grep -F second-reply', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
@@ -77,6 +82,18 @@ export async function checkHosting(ipc, tab, until) {
   await call('meeting_reply', { text: 'AGREE' })
   await until(async () => (await view())?.outcome === 'agreed', 'closing vote')
   console.log('Verified WSL-hosted meeting, two replies, proposal and agreed close.')
+}
+
+export async function checkReviewHosting(ipc, tab, until) {
+  await delay(1600)
+  await ipc('writeTab', tab.id, '/review-meeting wsl-review-check')
+  await delay(400)
+  await ipc('writeTab', tab.id, '\r')
+  const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === 'wsl-review-check')
+  const host = await until(view, 'WSL review-meeting skill')
+  assert.equal(host.hostDesktopTabId, tab.id)
+  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 45_000)
+  console.log('Verified an isolated Windows reviewer joined and agreed to a meeting hosted in WSL.')
 }
 
 export async function checkMeeting(ipc, tab, until, workdir, coWork) {

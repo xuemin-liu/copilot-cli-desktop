@@ -36,7 +36,7 @@ function validRequest(value: unknown): value is WslMeetingRequest {
 const refuse = (message: string): WslMeetingResponse => ({ ok: false, message })
 
 export interface WslHost {
-  approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string }, current: () => boolean): Promise<boolean>
+  approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string }, current: () => boolean): Promise<boolean | string>
   changes(signal?: AbortSignal): Promise<string>
   reviewers?(seat: GuestSeat, request: Start, current: () => boolean): Promise<string>
 }
@@ -46,7 +46,7 @@ export class WslMeeting implements WslMeetingEndpoint {
   private seat: GuestSeat | undefined
   private consumed = -1
   private disposed = false
-  private question: { key: string; result: Promise<boolean> } | undefined
+  private question: { key: string; result: Promise<boolean | string> } | undefined
   private starting: { key: string; seat: GuestSeat } | undefined
 
   constructor(private readonly mailbox: GuestMailbox, private readonly deps: GuestDeps,
@@ -70,7 +70,7 @@ export class WslMeeting implements WslMeetingEndpoint {
     }
     if (answer === null) return refuse('Waiting for the person in Desktop. Repeat the same command to finish. Do not run next yet.')
     this.question = undefined
-    return answer ? null : refuse('The person did not allow this action in Desktop.')
+    return answer === true ? null : refuse(typeof answer === 'string' ? answer : 'The person did not allow this action in Desktop.')
   }
 
   private hostDeps(): GuestDeps {
@@ -82,7 +82,7 @@ export class WslMeeting implements WslMeetingEndpoint {
       // Never fall through to Desktop's local changes reader or its persistent folder grants.
       approveChanges: async (seat, wanted) => {
         const current = () => this.live() && (wanted?.() ?? true)
-        return current() && await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId }, current)
+        return current() && await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId }, current) === true
           && current() ? 'allowed' : 'denied'
       },
       changes: async (_seat, signal) => {

@@ -713,7 +713,8 @@ function WorkspaceProfileEditor({
       </div>
       <div className="profile-path">{workspaceLabel(profile)}</div>
       {profile.wsl && <p className="settings-disclaimer">Sessions use the Linux CLI’s sign-in and settings. Use a custom model ID to override its default.
-        Start a new conversation or reopen a saved tab in this folder. Worktrees and desktop reviewers are unavailable.</p>}
+        Worktrees are unavailable for Linux sessions. Reviewers run on Windows with their own sign-in.
+        They can review meeting posts and shared patches, or use an approved matching Windows clone for code and pull requests.</p>}
       <div className="settings-form-grid">
         <label>Profile name
           <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />
@@ -747,7 +748,7 @@ function WorkspaceProfileEditor({
       {!follow && <LaunchFields settings={settings} wsl={!!profile.wsl}
         modelCatalogs={profile.wsl ? { copilot: [], claude: [], codex: [], antigravity: [] } : modelCatalogs}
         update={patch => setChanges(current => ({ ...current, ...patch }))} />}
-      {!profile.wsl && <div className="other-cli-settings">
+      <div className="other-cli-settings">
         <div className="other-cli-heading">
           <strong>Reviewers</strong>
           <span>Hidden reviewers for <code>review-meeting</code> and <code>review-and-fix-pr</code> in this workspace.</span>
@@ -788,7 +789,7 @@ function WorkspaceProfileEditor({
           />
         </>}
         </>}
-      </div>}
+      </div>
       {effortErrors.map(error => <p key={error} className="reviewer-settings-error" role="alert">{error}</p>)}
       <div className="settings-actions">
         <button
@@ -807,8 +808,8 @@ function WorkspaceProfileEditor({
                 launch,
                 Object.keys(otherCli).length > 0 ? otherCli : undefined,
                 // Leave reviewer settings alone on workspaces without reviewer controls.
-                profile.general || profile.wsl ? undefined : savedOwnReviewers ?? undefined,
-                profile.general || profile.wsl ? undefined : reviewerOverride,
+                profile.general ? undefined : savedOwnReviewers ?? undefined,
+                profile.general ? undefined : reviewerOverride,
                 follow ? {} : changes,
                 follow,
               ).then((next) => {

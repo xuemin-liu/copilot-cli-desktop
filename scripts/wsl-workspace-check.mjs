@@ -2,14 +2,15 @@
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
-import { checkHosting, checkMeeting, startMeetingModel } from './wsl-meeting-check.mjs'
+import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
+import { installMeetingReviewerStub } from './review-meeting-stub.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
@@ -76,6 +77,7 @@ function fixture() {
   }
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
+  if (action === 'reviewed') return process.stdout.write(String(fs.existsSync(root + '/reviewed')))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -128,7 +130,10 @@ if (!process.versions.electron) {
   const base = linux('create')
   let model
   try {
-    if (phase === '--meetings') model = await startMeetingModel(distro)
+    if (phase === '--meetings') {
+      await installMeetingReviewerStub(directory)
+      model = await startMeetingModel(distro)
+    }
     for (const step of ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
       const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? ''], { env, stdio: 'inherit', windowsHide: true })
@@ -189,15 +194,27 @@ if (!process.versions.electron) {
   process.env.COPILOT_HOME = join(workdir, 'copilot-home')
   process.env.COPILOT_DISABLE_KEYTAR = '1'
   process.env.PATH = join(process.env.SystemRoot, 'System32')
+  if (port) {
+    process.env.PATH = join(workdir, 'bin') + ';' + process.env.PATH
+    process.env.E2E_STUB_DUMP_DIR = join(workdir, 'stub-dumps')
+    process.env.ANTIGRAVITY_GEMINI_DIR = join(workdir, 'gemini-home')
+    process.env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
+    await mkdir(process.env.ANTIGRAVITY_GEMINI_DIR, { recursive: true })
+  }
   for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
   if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+    ...(port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: true } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
   const approvals = []
   dialog.showMessageBox = async (owner, options) => {
+    if (port && options?.title === 'Hidden meeting reviewers' && options.detail.includes('Antigravity CLI')) {
+      approvals.push(options.title)
+      return { response: 1, checkboxChecked: false }
+    }
     if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
       approvals.push(options.message)
       return { response: 1, checkboxChecked: false }
@@ -513,6 +530,10 @@ if (!process.versions.electron) {
       await checkHosting(ipc, tab, until)
       assert.deepEqual(approvals, ['Host a review meeting from WSL?', 'Share uncommitted Linux changes with this meeting?'])
       await until(() => linux('voted', temporary) === 'true', 'Linux CLI received positive close')
+      await checkReviewHosting(ipc, tab, until)
+      await until(() => linux('reviewed', temporary) === 'true', 'Linux CLI received hidden reviewer vote')
+      assert.deepEqual(approvals.slice(2), ['Host a meeting with Desktop reviewers?', 'Hidden meeting reviewers'])
+      await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'WSL reviewer area cleanup')
     }
     const project = (await ipc('toolsState')).projects.find(p => p.profileId === tab.workspaceProfileId)
     const git = project.tabs.find(t => t.kind === 'git')

@@ -479,7 +479,7 @@ async function isOnOriginBranch(
  * Never fetches `refs/pull/*`, `refs/merge-requests/*`, or unreferenced SHAs, blocking external-fork PR
  * commits and unpushed local-only commits across all Git hosts.
  */
-async function ensureOriginBranchCommit(
+export async function ensureOriginBranchCommit(
   runner: GitRunner,
   cwd: string,
   prefix: readonly string[],

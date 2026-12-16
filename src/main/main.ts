@@ -17,7 +17,9 @@ import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sand
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { prepareWslSession } from './wsl-session.js'
-import { WslMeeting } from './wsl-meeting.js'
+import { WslMeeting, type WslHost } from './wsl-meeting.js'
+import { chooseWslCheckout, pinWslReview, type WslCheckout } from './wsl-review-checkout.js'
+import { validRevision } from './wsl-review-repo.js'
 import type { WslSession } from './wsl-protocol.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { listWslDistributions } from './wsl-process.js'
@@ -2905,6 +2907,7 @@ async function buildSessionSpawnPlan(
   attachmentPaths: string[],
   connectSessionId: string | null,
   sessionTitle: string,
+  reviewerCheckout?: string,
 ): Promise<SessionSpawnPlan> {
   // The program is being replaced: a session started now would run a half-written install, or keep its files in use.
   if (copilotBeingReplaced) throw new Error(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
@@ -2955,7 +2958,7 @@ async function buildSessionSpawnPlan(
   return {
     file: resolution.command,
     cliVersion: resolution.version,
-    cwd: localFolder(profile),
+    cwd: reviewerCheckout ?? localFolder(profile),
     env: environment as NodeJS.ProcessEnv,
     prefixArgs: resolution.prefixArgs,
     attachmentPaths,
@@ -5977,34 +5980,97 @@ const meetingHub = new MeetingHub(meetingRoot, {
 // each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
 function guestRoot(): string { return join(app.getPath('userData'), 'meeting-guest') }
 
-async function confirmWslAction(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean): Promise<boolean> {
+async function wslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[]): Promise<number> {
   const owner = mainWindow
-  if (!owner || owner.isDestroyed() || !current()) return false
+  if (!owner || owner.isDestroyed() || !current()) return 0
   if (!owner.isVisible()) owner.show()
   owner.focus()
   const { response } = await dialog.showMessageBox(owner, {
     type: 'question', title: 'WSL meeting', message, detail: workspaceLabel(profile) + '\n\n' + detail,
-    buttons: ['Don’t allow', 'Allow'], defaultId: 0, cancelId: 0, noLink: true,
+    buttons, defaultId: 0, cancelId: 0, noLink: true,
   })
-  return response === 1 && current()
+  return current() ? response : 0
+}
+
+async function confirmWslAction(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean): Promise<boolean> {
+  return await wslQuestion(profile, message, detail, current, ['Don’t allow', 'Allow']) === 1
+}
+
+function wslCheckoutOptions(runner: GitRunner, current: () => boolean) {
+  return {
+    runner, current, trust: gitTrustStore(),
+    projects: () => desktopConfig.profiles.flatMap(p => !p.wsl && !p.general ? [{ id: p.id, path: p.path }] : []),
+  }
+}
+
+const WSL_CHECKOUT_REQUIRED = 'Open a trusted Windows clone of the same origin as a local Desktop workspace. Check both Git panels and keep credentials outside the project configuration.'
+
+interface WslReviewPin { project: string; commit: string | null }
+
+async function approveWslCheckout(profile: WorkspaceProfile, revision: Awaited<ReturnType<typeof readWslRevision>>,
+  commits: string[], purpose: string, current: () => boolean): Promise<WslCheckout | null> {
+  const runner = await meetingGitRunner()
+  if (!runner || !revision || !current()) return null
+  const options = wslCheckoutOptions(runner, current)
+  const approved = await chooseWslCheckout(options, revision, candidate => confirmWslAction(profile,
+    'Use this Windows checkout for ' + purpose + '?',
+    'Allow Desktop to read this repository and fetch its origin branches if needed. Windows reviewers run in isolated worktrees at the specified revisions.'
+    + '\n\n' + candidate.project + '\n' + candidate.origin + '\n' + commits.join('\n'), current))
+  return approved && await pinWslReview(options, approved, commits) ? approved : null
+}
+
+async function readWslRevision(profile: WorkspaceProfile, deliveryBranch?: string) {
+  const revision = await wsl.forProfile(profile.id).call({ op: 'review-revision', ...(deliveryBranch ? { deliveryBranch } : {}) }).catch(() => null)
+  return validRevision(revision) ? revision : null
 }
 
 function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslMeeting {
   const target = profile.wsl!
-  return session => new WslMeeting(guestMailbox, guestDeps, () => {
-    const tab = tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
-    const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
-    if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
-      || !tab || tab.wslDistro !== target.name || tab.cli || tab.remote || tab.lastSessionId !== session.lastSessionId
-      || (session.status !== 'running' && session.status !== 'approval-needed')) return null
-    return { title: `WSL · ${tab.title}`, tag: meetingTabTag(tab.id) }
-  }, {
-    approve: (request, current) => {
+  return session => {
+    const tabForLaunch = () => tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
+    const host = wslHostFor(profile, tabForLaunch)
+    return new WslMeeting(guestMailbox, guestDeps, () => {
+      const tab = tabForLaunch()
+      const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
+      if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
+        || !tab || tab.wslDistro !== target.name || tab.cli || tab.remote || tab.lastSessionId !== session.lastSessionId
+        || (session.status !== 'running' && session.status !== 'approval-needed')) return null
+      return { title: 'WSL · ' + tab.title, tag: meetingTabTag(tab.id) }
+    }, host)
+  }
+}
+
+function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined): WslHost {
+  let pin: WslReviewPin = { project: '', commit: null }
+  return {
+    approve: async (request, current) => {
       if (request.command === 'share-changes') return confirmWslAction(profile, 'Share uncommitted Linux changes with this meeting?',
         'Allow the host to share the Git patch, including new files, with participants for this meeting only.', current)
-      if (request.command !== 'start') return Promise.resolve(false)
+      if (request.command !== 'start') return false
+      pin = { project: '', commit: null }
+      if (request.reviewers) {
+        const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
+          'Reviewers can read the posts and approved patches. For code, choose a matching local project and approve the exact commit. Restarting this tab ends the meeting.\n\nTopic: ' + request.topic,
+          current, ['Don’t allow', 'Review posts and patches', 'Include code…'])
+        if (mode !== 2) return mode === 1
+        const revision = await readWslRevision(profile)
+        const checkout = revision && await approveWslCheckout(profile, revision, [revision.head], 'review meeting', current)
+        if (!checkout || !revision) return confirmWslAction(profile, 'Review the posts and patches without a checkout?',
+          'The exact Linux commit was not approved or is unavailable on the matching origin. Reviewers will use empty folders.', current)
+        const live = await readWslRevision(profile)
+        if (live?.head !== revision.head || live.repository !== revision.repository) return 'The Linux revision changed. Start again.'
+        pin = { project: checkout.project, commit: revision.head }
+        return true
+      }
       return confirmWslAction(profile, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
-        (request.reviewers ? 'Start configured Desktop reviewers. ' : '') + 'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
+        'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
+    },
+    reviewers: async (seat, request, current) => {
+      const hostTab = tabForLaunch()
+      if (!hostTab || !current()) return 'This WSL session ended.'
+      const message = await startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null,
+        hasChanges: request.changes, hostTabId: hostTab.id, wsl: { profile, hostTab, pin } })
+      return (pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. ' : 'Reviewers use the meeting material in empty folders. ') + message
     },
     changes: async signal => {
       signal?.throwIfAborted()
@@ -6013,7 +6079,7 @@ function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslM
       if (typeof patch !== 'string') throw new Error('Invalid Linux Git patch.')
       return patch
     },
-  })
+  }
 }
 
 /** Guests are answered once saved meetings are restored; before that a guest's meeting may only look closed. */
@@ -6748,10 +6814,9 @@ async function launchTempReviewerSeatNow(
       pendingSessionCreations++
       let plan: SessionSpawnPlan
       try {
-        plan = await buildSessionSpawnPlan(launchProfile, copilotResumeMode, copilotResumeId, [], null, title)
+        plan = await buildSessionSpawnPlan(launchProfile, copilotResumeMode, copilotResumeId, [], null, title, area.checkout)
         plan.nameSession = true
         if (!canResumeCopilot) plan.sessionId = seat.generation
-        plan.cwd = area.checkout
         plan.env = await prepareMeetingSessionEnvironment(
           area.helper,
           await meetingControl.register(id),
@@ -7994,7 +8059,9 @@ function meetingReviewerPlacesUsed(meetingId: string): number {
  * Hold the first round before resolving the reviewer entries so nobody sees it alone while Desktop starts the group.
  * The host gets the result while the consent dialog and launches continue.
  */
-async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hasChanges: boolean; hostTabId?: string }): Promise<string> {
+async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hasChanges: boolean; hostTabId?: string
+  wsl?: { profile: WorkspaceProfile; hostTab: DesktopSessionTab; pin: WslReviewPin }
+}): Promise<string> {
   const { meetingId } = options
   const chat = meetingHub.isChat(meetingId)
   if (meetingHub.isCoWork(meetingId)) return 'Invite co-work attendees manually.'
@@ -8007,7 +8074,8 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
     meetingHub.release(meetingId)
     return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
   }
-  const resolved = options.hostTabId !== undefined
+  const resolved = options.wsl ? { ok: true as const, profile: options.wsl.profile, hostTab: options.wsl.hostTab, checkoutFolder: options.wsl.pin.project }
+    : options.hostTabId !== undefined
     ? resolveMeetingHostTab(options.hostTabId)
     : await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder ?? undefined).catch((error) => ({ ok: false as const, message: String(error) }))
   if (!resolved.ok) return refuse(`${resolved.message.replace(/ when calling pr_reviewers_start\.?$/, '.').replace(/, then call pr_reviewers_start\.?$/, '.')}`)
@@ -8029,14 +8097,14 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   if (meetingReviewerPlacesUsed(meetingId) + reviewers.length > MAX_MEETING_PARTICIPANTS) return refuse(`a meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
   let group: MeetingReviewerGroup
   try {
-    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: desktopConfig.reviewerStartPrompt, chat })
+    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: !!options.wsl || desktopConfig.reviewerStartPrompt, chat })
   } catch (error) {
     if (error instanceof MeetingReviewerError) return refuse(error.message)
     meetingHub.release(meetingId)
     throw error
   }
   broadcastState()
-  void runMeetingReviewers(group, profile, options.hasChanges).catch((error) => {
+  void runMeetingReviewers(group, profile, options.hasChanges, options.wsl?.pin).catch((error) => {
     const reason = error instanceof Error ? error.message : String(error)
     if (chat) { meetingHub.closeChat(meetingId, `Background sessions could not start. ${reason}`); return }
     const seats = meetingReviewers.end(group.id, 'stopped', `Hidden reviewers could not be started: ${reason}`)
@@ -8047,9 +8115,9 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   return `Hidden reviewer sessions for meeting ${meetingId}: ${reviewers.map((reviewer) => reviewer.label).join(', ')}. ${group.ask ? 'The person is being asked to allow them. ' : ''}Round 1 opens when each has joined or failed, so your first replies take a few minutes; ${options.hostTabId !== undefined ? 'the helper\'s status command' : 'meeting_status'} shows the seats.`
 }
 
-async function runMeetingReviewers(group: MeetingReviewerGroup, profile: WorkspaceProfile, hasChanges: boolean): Promise<void> {
+async function runMeetingReviewers(group: MeetingReviewerGroup, profile: WorkspaceProfile, hasChanges: boolean, wslPin?: WslReviewPin): Promise<void> {
   const over = (): boolean => shuttingDown() || group.stage === 'ended' || !meetingHub.isOpen(group.meetingId)
-  const pinned = await meetingReviewCommit(group.projectPath)
+  const pinned = wslPin ?? await meetingReviewCommit(group.projectPath)
   if (over()) return
   group.projectPath = pinned.project
   group.commit = pinned.commit
@@ -8313,10 +8381,9 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   pendingSessionCreations++
   let plan: SessionSpawnPlan
   try {
-    plan = await buildSessionSpawnPlan(launchProfile, 'new', null, [], null, title)
+    plan = await buildSessionSpawnPlan(launchProfile, 'new', null, [], null, title, area.checkout)
     plan.nameSession = true
     plan.sessionId = generation
-    plan.cwd = area.checkout
     plan.env = await prepareMeetingSessionEnvironment(area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset })
   } catch (error) {
     meetingControl.forget(id)
@@ -12093,7 +12160,6 @@ async function updateWorkspaceProfile(
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
-  if (profile.wsl && (reviewerEntries !== undefined || reviewerOverride !== undefined)) throw new Error('WSL workspaces cannot use desktop reviewers.')
   const normalizedName = name.trim()
   if (!normalizedName || normalizedName.length > 100) throw new Error('Workspace name must contain 1–100 characters')
   if (!isPermissionPreset(permissionPreset)) throw new Error('Invalid permission preset')
