@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
+import { toolInstructions } from './wsl-linux-meeting.js'
 import { browserInstructions, browserSessionPaths, prepareBrowserSessionEnvironment } from './browser-session.js'
 import { isFormType, parseFormFields } from './form-body.js'
 import { testBaselinePaths } from '../cli/browser-test-client.js'
 
 test('Windows and the WSL browser guide require verified rollback even after a failed test', () => {
-  for (const guide of [browserInstructions('win32'), browserInstructions('linux').split('## Workflow recordings')[0]!]) {
+  for (const guide of [toolInstructions, browserInstructions('win32'), browserInstructions('linux').split('## Workflow recordings')[0]!]) {
     assert.match(guide, /record their original values/)
     assert.match(guide, /Unless the user explicitly asks to keep/)
     assert.match(guide, /restore each setting after the test, even on failure or cancellation/)

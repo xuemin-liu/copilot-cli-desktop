@@ -136,6 +136,11 @@ inside cross-origin frames are not supported.
 
 ## Session CLI access
 
+The browser guide asks Copilot to record application settings before changing them in a test, restore
+and verify them even on failure unless you asked to keep the changes, and report rollback separately.
+Desktop restores viewport geometry automatically. Application settings require the agent to undo the changes.
+After an interrupted run, check for unverified settings.
+
 ### Copilot in a native WSL workspace
 
 Open the web app in **Browser**. In the same Copilot session, ask “Inspect this page and run a UI test.”

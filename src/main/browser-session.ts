@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { writeFileAtomic } from './atomic-file.js'
 import { isSessionTabId } from './external-targets.js'
+import { BROWSER_TEST_ROLLBACK } from './browser-test-rollback.js'
 import { BROWSER_TEST_HELPER } from './browser-test-helper.js'
 import { TERMINAL_HELPER_PS, TERMINAL_HELPER_SH, TERMINAL_HELPER_WSL, terminalInstructions } from './terminal-helper.js'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
@@ -371,12 +372,7 @@ temporarily interrupt capture; report unavailable bodies and retry page reading.
 
 ## General web-app automation tests
 
-Before changing application settings for a test, record their original values without exposing secrets.
-If you cannot safely restore a setting, ask before changing it. Unless the user explicitly asks to keep
-a change, restore each setting after the test, even on failure or cancellation. Reopen or reload the
-settings and verify the saved values against the originals. Restoring the viewport does not undo changes
-to the application. Report rollback separately from the test result. Name any changes kept by request,
-left in place or unverified, and explain how to finish restoring them.
+${BROWSER_TEST_ROLLBACK}
 
 When testing.backgroundReady is true, run functional plans directly even while hidden or minimized.
 Eligible steps include navigate, reload, discover, capture, simple click/doubleClick, hover, fill, select,

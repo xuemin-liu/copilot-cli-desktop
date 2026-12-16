@@ -112,7 +112,8 @@ function serve() {
     const shared = JSON.stringify(messages[index].content).match(/shared=([a-f0-9-]{36})/)?.[1]
     if (!shared) throw Error('Missing shared terminal ID')
     const context = JSON.stringify(messages.slice(0, index))
-    const discovered = ['COPILOT_DESKTOP_BROWSER_HELPER', 'COPILOT_DESKTOP_TERMINAL_HELPER', 'Joining a Desktop meeting from WSL'].map(x => context.includes(x))
+    const discovered = ['COPILOT_DESKTOP_BROWSER_HELPER', 'COPILOT_DESKTOP_TERMINAL_HELPER', 'Joining a Desktop meeting from WSL',
+      'restore each setting after the test', 'Report rollback separately from the test result'].map(x => context.includes(x))
     const command = "node --input-type=module <<'NODE'\nawait (" + probe.toString() + ')(' + JSON.stringify(key) + ',' + JSON.stringify(discovered) + ',' + JSON.stringify(shared) + ')\nNODE'
     return { role: 'assistant', content: null, tool_calls: [{ id: key, type: 'function',
       function: { name: 'bash', arguments: JSON.stringify({ command, description: 'Check this disposable session’s browser and terminal' }) } }] }
@@ -179,7 +180,7 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       console.log(step, result)
       assert.deepEqual([result.BROWSER, result.TERMINAL], [undefined, undefined])
       assert.equal(result.session, true)
-      assert.deepEqual(result.discovered, [true, true, true])
+      assert.deepEqual(result.discovered, [true, true, true, true, true], 'Linux CLI received the session helpers and rollback instructions')
       assert.equal(result.page, expected)
       if (step === 'open') assert.equal(result.hiddenReason, true)
       assert.equal(result.rejectionClean, true)
