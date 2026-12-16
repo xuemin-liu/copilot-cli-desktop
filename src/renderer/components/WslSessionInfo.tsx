@@ -1,5 +1,5 @@
 import { Info } from 'lucide-react'
-import { useId, useLayoutEffect, useRef, useState, type JSX } from 'react'
+import { useId, useState, type JSX } from 'react'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
@@ -11,26 +11,14 @@ export function WslSessionInfo({ distro, cli, detached = false }: {
   detached?: boolean
 }): JSX.Element {
   const id = useId()
-  const button = useRef<HTMLButtonElement>(null)
-  const panel = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
-  useLayoutEffect(() => {
-    const trigger = button.current
-    if (!open || !trigger) return
-    // ProjectDock can hide the entire session column without unmounting it. Close the top-layer popover too.
-    const observer = new ResizeObserver(([entry]) => {
-      if (!entry?.contentRect.width || !entry.contentRect.height) panel.current?.hidePopover()
-    })
-    observer.observe(trigger)
-    return () => observer.disconnect()
-  }, [open])
 
   return <>
-    <button type="button" ref={button} className="wsl-info-toggle" popoverTarget={id}
+    <button type="button" className="wsl-info-toggle" popoverTarget={id}
       aria-label={`WSL · ${distro} toolbar features`} aria-expanded={open} title={`Toolbar features in WSL · ${distro}`}>
       WSL<span> · {distro}</span><Info aria-hidden="true" size={14} />
     </button>
-    <div ref={panel} id={id} className="wsl-toolbar-info" popover="auto" role="region" tabIndex={0}
+    <div id={id} className="wsl-toolbar-info" popover="auto" role="region" tabIndex={0}
       aria-labelledby={id + '-heading'} onToggle={event => setOpen(event.newState === 'open')}>
       <h3 id={id + '-heading'}>{sessionCliLabel(cli)} in {distro}</h3>
       {!detached && <p><strong>Show tabs</strong> and <strong>Hide tabs</strong> affect only the tools panel.

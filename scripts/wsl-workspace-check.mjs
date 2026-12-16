@@ -375,9 +375,9 @@ if (!process.versions.electron) {
     const trigger = header + ' .wsl-info-toggle'
     const open = '.wsl-toolbar-info:popover-open'
     const tabs = header + ' .session-tools-toggle'
-    const key = code => {
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: code })
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: code })
+    const key = (code, modifiers = []) => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: code, modifiers })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: code, modifiers })
     }
     const bounds = async (target, selector) => {
       const result = await target.webContents.executeJavaScript(`(() => {
@@ -415,6 +415,20 @@ if (!process.versions.electron) {
     await until(() => ui(`document.activeElement === ${select(open)}`), 'keyboard access to the scrollable panel')
     key('Escape')
     await until(() => ui(`!${select(open)} && document.activeElement === ${select(trigger)}`), 'Escape returns to WSL details button')
+    key('Space')
+    await element(open)
+    key('T', ['control'])
+    await element('form.input-dialog')
+    assert.ok(await ui(`!${select(open)}`), 'New Session dismisses WSL details')
+    key('Escape')
+    await until(() => ui(`!${select('.input-dialog')} && !!${select(trigger)} && !${select(open)}`), 'Escape dismisses New Session without restoring WSL details')
+    await click(trigger)
+    await element(open)
+    win.webContents.send('desktop:session-history-request')
+    await element('.session-history')
+    assert.ok(await ui(`!${select(open)}`), 'Session History dismisses WSL details')
+    key('Escape')
+    await until(() => ui(`!${select('.session-history')} && !!${select(trigger)} && !${select(open)}`), 'Escape dismisses Session History without restoring WSL details')
     await click(header + ' .session-git-toggle')
     await element(tabs + '[aria-expanded=true]')
     await element('.workspace-tools .git-tabs')

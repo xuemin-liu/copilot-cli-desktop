@@ -41,6 +41,8 @@ interface SessionWorkspaceProps {
   onManageSkillPacks?: (tab: DesktopSessionTab) => void
   chatControl?: ReactNode
   poppedOutTabIds?: string[]
+  /** Native popovers paint above the app's overlays. Unmount them while a dialog or tools cover the session. */
+  toolbarObscured?: boolean
   onPopOut?: (tabId: string) => void
   /** Browser controls select a session in the shared tools dock. */
   browserOpenId?: string | null
@@ -72,7 +74,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const [terminalError, setTerminalError] = useState<{ id: string; message: string } | null>(null)
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
@@ -159,7 +161,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
                 {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
-              {tab.wslDistro && visible && (poppedOutTabIds.includes(tab.id)
+              {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo distro={tab.wslDistro} cli={tab.cli ?? 'copilot'} />)}
               {tab.id === main?.id && chatControl}
