@@ -10,11 +10,19 @@ function mockProvider() {
   const model = createCheckModelServer({ reply(request) {
     const messages = request.messages ?? []
     const user = messages.findLastIndex(m => m.role === 'user')
-    if (user < 0 || !/join meeting [A-Z0-9]{4} as tester/.test(JSON.stringify(messages[user].content))) return
+    if (user < 0) return
+    const latest = JSON.stringify(messages[user].content)
+    const hosting = latest.includes('wsl-host-check')
+    if (!hosting && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
     if (messages.slice(user + 1).some(m => m.role === 'tool')) return
     if (!request.tools?.some(t => t.function?.name === 'bash') || !JSON.stringify(messages).includes('Joining a Desktop meeting from WSL')) return
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
-    const command = ['node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide deliver-pr | grep -F "name: deliver-pr"',
+    const command = hosting ? [
+      run + 'start -Topic wsl-host-check -File "$COPILOT_HOME/wsl-opening" -Changes',
+      run + 'next | grep -F first-reply', run + 'round -File "$COPILOT_HOME/wsl-answer"',
+      run + 'next | grep -F second-reply', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
+      run + 'next | grep -i agreed', 'touch vote',
+    ].join(' && ') : ['node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide deliver-pr | grep -F "name: deliver-pr"',
       run + 'join', run + 'join', run + 'status', run + 'next | grep -F wsl-meeting-post',
       run + 'show -Name post -Round 1 | grep -F wsl-meeting-post', 'printf "%s\\n" wsl-meeting-reply | ' + run + 'reply'].join(' && ')
     return { role: 'assistant', content: null, tool_calls: [{ id: 'wsl-' + Date.now(), type: 'function',
@@ -36,7 +44,7 @@ export async function startMeetingModel(distro) {
   } catch (error) { child.kill(); throw error }
 }
 
-export async function checkMeeting(ipc, tab, until, workdir, coWork) {
+async function meetingClient(ipc, until) {
   const url = await until(async () => (await ipc('getState')).meetingToolsUrl, 'isolated Desktop meeting server')
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
   let session, seq = 0
@@ -48,6 +56,31 @@ export async function checkMeeting(ipc, tab, until, workdir, coWork) {
   }
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'WSL test host', version: '1' } })
   const call = async (name, args = {}) => (await rpc('tools/call', { name, arguments: args })).content[0].text
+  return call
+}
+
+export async function checkHosting(ipc, tab, until) {
+  const call = await meetingClient(ipc, until)
+  await ipc('writeTab', tab.id, 'wsl-host-check')
+  await delay(400)
+  await ipc('writeTab', tab.id, '\r')
+  const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === 'wsl-host-check')
+  const host = await until(view, 'Linux host-meeting skill to open the meeting')
+  assert.equal(host.hostDesktopTabId, tab.id)
+  assert.match(await call('meeting_join', { meeting: host.id }), /joined/i)
+  const next = async expected => until(async () => (await call('meeting_next', { wait_seconds: 1 })).includes(expected), expected)
+  await next('wsl-opening')
+  await call('meeting_reply', { text: 'first-reply' })
+  await next('wsl-answer')
+  await call('meeting_reply', { text: 'second-reply' })
+  await next('wsl-agreed')
+  await call('meeting_reply', { text: 'AGREE' })
+  await until(async () => (await view())?.outcome === 'agreed', 'closing vote')
+  console.log('Verified WSL-hosted meeting, two replies, proposal and agreed close.')
+}
+
+export async function checkMeeting(ipc, tab, until, workdir, coWork) {
+  const call = await meetingClient(ipc, until)
   const opened = await call('meeting_start', { coWork, topic: 'WSL check', post: 'wsl-meeting-post', folder: workdir })
   const id = /^(?:Co-work meeting|Meeting) ([0-9A-Z]{4}) is open/.exec(opened)?.[1]
   assert.ok(id, 'The disposable Windows host could not start a meeting.')

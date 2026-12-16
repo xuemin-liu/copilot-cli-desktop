@@ -220,7 +220,7 @@ export class GuestMailbox {
       name: cleanGuestName(name) || 'Outside agent', role: kind === 'host' ? null : role ? cleanRole(role) || null : null,
       tokenHash: hashGuestToken(token), createdAt: this.timers.now(), joined: false, lastSeenAt: null, closed: null, closedAt: null, via: null, codexThread: null, desktopTag: null,
       ...(options.managed === true && kind === 'reviewer' ? { managed: true } : {}),
-      ...(options.wsl && kind === 'reviewer' ? { wsl: true } : {}),
+      ...(options.wsl ? { wsl: true } : {}),
     }
     this.seats.set(id, seat)
     this.changed()
@@ -1168,7 +1168,8 @@ function postKey(text: string): string {
  */
 async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, call: ChangesCall): Promise<ChangesOutcome> {
   if (!wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
-  const folder = seat.folder
+  // The WSL endpoint supplies its own bound Linux changes reader. Never give its seat a host path.
+  const folder = seat.wsl ? 'the WSL workspace' : seat.folder
   if (folder === null) return { kind: 'refused', response: { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' } }
   // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
   if (!seat.granted) {
@@ -1208,7 +1209,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
  */
 async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, via: GuestChannel, signal?: AbortSignal): Promise<GuestResponse> {
   const coWork = fields.coWork === true
-  if (coWork && via !== 'mcp') return { ok: false, message: 'Start co-work directly with the meeting tools and invite attendees manually.' }
+  if (coWork && via !== 'mcp' && !seat.wsl) return { ok: false, message: 'Start co-work directly with the meeting tools and invite attendees manually.' }
   const text = postText(fields)
   if (typeof text !== 'string') return text
   const owner = mailbox.beginStartRun(seat.id)
@@ -1275,10 +1276,10 @@ export function startOutcome(mailbox: GuestMailbox, seat: GuestSeat, via: GuestC
 }
 
 /** Where a guest's answer goes: a file the helper sends, or the argument of `meeting_reply`. A host answers with its commands. */
-export type GuestReplyTarget = { via: 'helper'; path: string } | { via: 'helper'; stdin: true } | { via: 'mcp' } | { via: GuestChannel; host: true }
+export type GuestReplyTarget = { via: 'helper'; path: string } | { via: 'helper'; stdin: true } | { via: 'mcp' } | { via: GuestChannel; host: true; wsl?: true }
 
 /** The host's commands as a Copilot host's messages name them, and as an outside host runs them. */
-function hostCommandSwaps(via: GuestChannel): Array<[string, string]> {
+function hostCommandSwaps(via: GuestChannel, wsl: boolean): Array<[string, string]> {
   const mcp = via === 'mcp'
   return [
     [`${MEETING_HELPER_COMMAND} round -File <your answer.md> [-Changes]`, mcp ? 'meeting_round(post: "<your answer>", changes: true if you changed code)' : 'round -File <your answer.md> [-Changes]'],
@@ -1286,6 +1287,7 @@ function hostCommandSwaps(via: GuestChannel): Array<[string, string]> {
     [`${MEETING_HELPER_COMMAND} end`, mcp ? 'meeting_end()' : 'end'],
     ['Then end your turn: the next replies arrive as your next message.', mcp
       ? 'Then call meeting_next: the next replies arrive there. Calling it before you answer counts as not answering.'
+      : wsl ? 'Use sh "$COPILOT_DESKTOP_MEETING_HELPER" for these commands. After answering, stay in this turn and run next again.'
       : 'Run them with the helper and token from your invitation, then run next: the next replies arrive there. Running it before you answer counts as not answering.'],
   ]
 }
@@ -1305,7 +1307,7 @@ export function guestMessage(text: string, folder: string, round: number, reply:
     const paths = roundPaths(folder, index)
     for (const name of ['post', 'changes', 'replies'] as const) swaps.push([paths[name], guestMaterialRef(via, name, index)])
   }
-  swaps.push(...hostCommandSwaps(via))
+  swaps.push(...hostCommandSwaps(via, !!reply && 'host' in reply && !!reply.wsl))
   for (const [path, command] of swaps) header = header.split(path).join(command)
   if (reply === null || 'host' in reply) return header + body
   return [
@@ -1333,7 +1335,7 @@ export function guestReplyPath(root: string, seatId: string, delivery: MeetingDe
 export function guestDeliveryText(seat: GuestSeat, delivery: MeetingDelivery, folder: string | null, replyRoot: string): string {
   if (folder === null) return delivery.text
   const via: GuestChannel = seat.via === 'mcp' ? 'mcp' : 'helper'
-  const reply: GuestReplyTarget = seat.kind === 'host' ? { via, host: true }
+  const reply: GuestReplyTarget = seat.kind === 'host' ? { via, host: true, ...(seat.wsl ? { wsl: true } : {}) }
     : seat.wsl ? { via: 'helper', stdin: true }
     : via === 'mcp' ? { via } : { via, path: guestReplyPath(replyRoot, seat.id, delivery) }
   return guestMessage(delivery.text, folder, delivery.round, reply)

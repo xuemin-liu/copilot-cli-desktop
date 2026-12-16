@@ -11,9 +11,18 @@ import { SessionBindingReader } from './session-binding.js'
 import { storedSessionCwd } from './session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import type { WslMeetingRequest } from './wsl-protocol.js'
+import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
+
+function hostPrompt(content: string, offset: number): WslHostPrompt {
+  const first = content.trimStart().split(/\r?\n/, 1)[0]!
+  if (/^\/deliver-pr(?=\s|$)/i.test(first)) return { intent: 'deliver-pr', offset }
+  if (/^(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(first)) return { intent: 'co-work', offset }
+  if (/^\/review-meeting(?=\s|$)/i.test(first)) return { intent: 'review-meeting', offset }
+  if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
+  return { intent: 'other', offset }
+}
 
 async function logIdentity(path: string) {
   const info = await lstat(path)
@@ -26,7 +35,7 @@ export class WslJoinLog {
   private file: Awaited<ReturnType<typeof logIdentity>> | undefined
   private offset = 0
   private readonly activity = new SessionActivityTracker()
-  private prompt: Join | null = null
+  private prompt: { join: Join | null; host: WslHostPrompt } | null = null
 
   constructor(private readonly path: string) {}
 
@@ -48,6 +57,10 @@ export class WslJoinLog {
   }
 
   async latest(): Promise<Join | null> {
+    return (await this.active())?.join ?? null
+  }
+
+  async active() {
     await this.checkIdentity()
     const snapshot = await visitSessionHistoryLines(this.path, (line, offset) => {
       const event = JSON.parse(line)
@@ -55,8 +68,11 @@ export class WslJoinLog {
       if (event.agentId || event.data?.parentToolCallId) return
       if (event.type === 'user.message') {
         const content = event.data?.content
-        const request = typeof content === 'string' && !content.startsWith(MEETING_MARKER_PREFIX) && joinRequest(content)
-        this.prompt = request ? { command: 'join', ...request, offset } : null
+        this.prompt = null
+        if (typeof content === 'string' && content.trim() && !content.trimStart().startsWith(MEETING_MARKER_PREFIX)) {
+          const request = joinRequest(content)
+          this.prompt = { join: request ? { command: 'join', ...request, offset } : null, host: hostPrompt(content, offset) }
+        }
         this.activity.reset()
       }
       if (this.activity.consume(line) === 'idle' || event.type === 'session.error' || event.type === 'abort'
@@ -82,7 +98,7 @@ export class LinuxMeetingBinding {
 
   snapshot(): Promise<void> { return this.log.snapshot() }
 
-  async verify(launchPid: number, callerPid: number, sessionId: unknown, joining: boolean): Promise<Join | null> {
+  async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | null): Promise<Join | WslHostPrompt | null> {
     if (sessionId !== this.id || !Number.isSafeInteger(launchPid) || launchPid <= 1
       || !Number.isSafeInteger(callerPid) || callerPid <= 1 || await realpath(this.cwd) !== this.cwd) {
       throw new Error('This is not the launched WSL conversation.')
@@ -97,15 +113,15 @@ export class LinuxMeetingBinding {
         if (!(await ownedProcessIds(binding.ownerPid)).has(callerPid) || await storedSessionCwd(this.store, this.id) !== this.cwd) {
           throw new Error('The WSL meeting caller does not belong to this session.')
         }
-        if (!joining) {
+        if (!need) {
           await this.log.checkIdentity()
           return null
         }
-        const prompt = await this.log.latest()
+        const prompt = (await this.log.active())?.[need]
         if (prompt) return prompt
       }
       await delay(100)
     } while (Date.now() < deadline)
-    throw new Error('Ask to join in a new message in the launched WSL conversation.')
+    throw new Error('Ask for this action in a new message in the launched WSL conversation.')
   }
 }

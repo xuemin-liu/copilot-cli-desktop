@@ -23,6 +23,14 @@ Keep the MCP seat key private. After reconnecting, pass that key as `invitation`
 
 ## Run the meeting
 
+### WSL sessions
+
+Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` when it points into `/tmp/copilot-meeting-*`. Put regular UTF-8 post files in the project or `/tmp`. Desktop asks the person to allow the start and any patch sharing. If it asks you to retry a pending operation, repeat that exact command.
+
+**Stay in this turn.** After sharing the ID, run `next` one command at a time with at least 40 seconds for each call. Repeat when nothing has arrived. Answer the replies with `round -File <answer.md>` or `propose-close -File <agreed-items.md>`, then run `next` again through the vote. Use `status` to check progress after an interruption and `end` to stop. Restarting or closing the tab ends its meeting.
+
+### Other sessions
+
 - **With meeting tools:** Share the ID while keeping your turn open. Call `meeting_next` for replies. If no one has joined, check `meeting_status` and tell the person the meeting is waiting for attendees. After each round, use `meeting_round` to continue or `meeting_propose_close` to request the close vote, then return to `meeting_next`. Use `meeting_end` if the person wants to stop early.
 - **With the shell helper:** End your turn after sharing the ID and after each subsequent command. Desktop delivers replies as the next message. Use `round -File <answer.md>` to continue, `propose-close -File <agreed-items.md>` to request the close vote, or `end` to stop early.
 

@@ -1,0 +1,73 @@
+// Runs in the per-launch Linux relay. Never send a filename to the Desktop command handler.
+import { realpath, statfs } from 'node:fs/promises'
+import { resolve, sep } from 'node:path'
+import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
+import { readRegularFile, readSlice } from './session-transfer-file.js'
+import { validLinuxRoot } from './wsl-location.js'
+import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
+
+export class WslCommandError extends Error {}
+
+async function post(root: string, file: string | undefined): Promise<string> {
+  if (!file) throw new WslCommandError('Pass -File with a Markdown file in your project or /tmp.')
+  const path = resolve(root, file)
+  if (!validLinuxRoot(path) || /^\/mnt\/[a-z]\//i.test(path)
+    || (!path.startsWith('/tmp/') && !path.startsWith(root === '/' ? '/' : root + sep))) {
+    throw new WslCommandError('Use a regular Linux file in this project or /tmp.')
+  }
+  try {
+    if (await realpath(path) !== path || (await statfs(path)).type === 0x01021997) throw new Error()
+    return await readRegularFile(path, async (handle, size) => {
+      const info = await handle.stat()
+      if (info.uid !== process.getuid?.() || info.nlink !== 1 || size > MAX_MEETING_POST_CHARS * 4) throw new Error()
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(await readSlice(handle, 0, size))
+      if (!text.trim() || text.length > MAX_MEETING_POST_CHARS || text.includes('\0')) throw new Error()
+      return text
+    })
+  } catch {
+    throw new WslCommandError('Use a regular UTF-8 file you own, without links, up to ' + MAX_MEETING_POST_CHARS + ' characters.')
+  }
+}
+
+// The grammar is the same as the native helper. Reject duplicates, extra operands and flags for a different command.
+function flags(args: string[], values: string[], switches: string[] = []) {
+  const result = new Map<string, string>()
+  for (let i = 1; i < args.length; i++) {
+    const key = args[i]!
+    if (result.has(key)) throw new WslCommandError('Repeated meeting option.')
+    if (switches.includes(key)) result.set(key, '1')
+    else if (values.includes(key) && args[i + 1]) result.set(key, args[++i]!)
+    else throw new WslCommandError('Unexpected meeting option or missing value.')
+  }
+  return result
+}
+
+export async function parseWslMeetingCommand(root: string, args: string[], text: unknown, prompt: WslHostPrompt | null): Promise<WslMeetingRequest> {
+  const [command] = args
+  if (args.length === 1) {
+    if (command === 'next' || command === 'status' || command === 'leave' || command === 'end') return { command }
+    if (command === 'reply' && typeof text === 'string' && text.trim() && text.length <= MAX_MEETING_REPLY_CHARS) return { command, text }
+  }
+  if (command === 'show') {
+    const options = flags(args, ['-Name', '-Round', '-Offset'])
+    const number = (key: string, fallback: string) => {
+      const value = options.get(key) ?? fallback
+      if (!/^\d{1,10}$/.test(value)) throw new WslCommandError('Expected a number.')
+      return Number(value)
+    }
+    return { command, name: options.get('-Name') ?? '', round: number('-Round', '1'), offset: number('-Offset', '0') }
+  }
+  if (command === 'start' && prompt) {
+    const options = flags(args, ['-File', '-Topic'], ['-Changes', '-Reviewers', '-CoWork'])
+    return { command, topic: options.get('-Topic') ?? '', text: await post(root, options.get('-File')),
+      reviewers: options.has('-Reviewers'), changes: options.has('-Changes'), coWork: options.has('-CoWork'), prompt }
+  }
+  if (command === 'round' || command === 'propose-close') {
+    const options = flags(args, ['-File'], command === 'round' ? ['-Changes'] : [])
+    return { command, text: await post(root, options.get('-File')), changes: options.has('-Changes') }
+  }
+  if (command === 'retry-reviewer' && args.length === 3 && args[1] === '-SeatId' && args[2]) {
+    return { command, seatId: args[2] }
+  }
+  throw new WslCommandError('Check the meeting command and its arguments.')
+}

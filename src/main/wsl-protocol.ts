@@ -29,18 +29,28 @@ export interface LinuxCommand {
   workflows?: { tools: string; installed: PrWorkflowSkillName[] }
 }
 
-/** Only the private relay for a live Copilot launch can send these messages. */
+/** Only relay the classification and position of a Linux user prompt, never the session log. */
+export interface WslHostPrompt {
+  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'other' | 'confirm'
+  offset: number
+}
+
+/** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
   | { command: 'join'; id: string; role: string | null; offset: number }
-  | { command: 'status' | 'next' | 'leave' }
+  | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
   | { command: 'show'; name: string; round: number; offset: number }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; prompt: WslHostPrompt }
+  | { command: 'round' | 'propose-close'; text: string; changes: boolean }
+  | { command: 'retry-reviewer'; seatId: string }
 
 export interface WslMeetingResponse { ok: boolean; message: string }
 
 export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'meeting'; sessionId: string }
+  | { op: 'meeting-changes' }
   | { op: 'clis' }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
@@ -52,6 +62,7 @@ export type WslRequest =
 interface Responses {
   browse: WslDirectory
   meeting: string
+  'meeting-changes': string
   clis: SessionCliChoice[]
   launch: LinuxCommand
   discovery: string | null

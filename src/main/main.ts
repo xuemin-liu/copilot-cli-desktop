@@ -5977,6 +5977,18 @@ const meetingHub = new MeetingHub(meetingRoot, {
 // each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
 function guestRoot(): string { return join(app.getPath('userData'), 'meeting-guest') }
 
+async function confirmWslAction(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean): Promise<boolean> {
+  const owner = mainWindow
+  if (!owner || owner.isDestroyed() || !current()) return false
+  if (!owner.isVisible()) owner.show()
+  owner.focus()
+  const { response } = await dialog.showMessageBox(owner, {
+    type: 'question', title: 'WSL meeting', message, detail: workspaceLabel(profile) + '\n\n' + detail,
+    buttons: ['Don’t allow', 'Allow'], defaultId: 0, cancelId: 0, noLink: true,
+  })
+  return response === 1 && current()
+}
+
 function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslMeeting {
   const target = profile.wsl!
   return session => new WslMeeting(guestMailbox, guestDeps, () => {
@@ -5986,6 +5998,21 @@ function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslM
       || !tab || tab.wslDistro !== target.name || tab.cli || tab.remote || tab.lastSessionId !== session.lastSessionId
       || (session.status !== 'running' && session.status !== 'approval-needed')) return null
     return { title: `WSL · ${tab.title}`, tag: meetingTabTag(tab.id) }
+  }, {
+    approve: (request, current) => {
+      if (request.command === 'share-changes') return confirmWslAction(profile, 'Share uncommitted Linux changes with this meeting?',
+        'Allow the host to share the Git patch, including new files, with participants for this meeting only.', current)
+      if (request.command !== 'start') return Promise.resolve(false)
+      return confirmWslAction(profile, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
+        (request.reviewers ? 'Start configured Desktop reviewers. ' : '') + 'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
+    },
+    changes: async signal => {
+      signal?.throwIfAborted()
+      const patch = await wsl.forProfile(profile.id).call({ op: 'meeting-changes' })
+      signal?.throwIfAborted()
+      if (typeof patch !== 'string') throw new Error('Invalid Linux Git patch.')
+      return patch
+    },
   })
 }
 

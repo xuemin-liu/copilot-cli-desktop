@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
-import { checkMeeting, startMeetingModel } from './wsl-meeting-check.mjs'
+import { checkHosting, checkMeeting, startMeetingModel } from './wsl-meeting-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
@@ -71,9 +71,11 @@ function fixture() {
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
   if (action === 'trust') {
     fs.mkdirSync(base + '/copilot-home')
+    for (const text of ['wsl-opening', 'wsl-answer', 'wsl-agreed']) fs.writeFileSync(base + '/copilot-home/' + text, text)
     return fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root] }), { flag: 'wx' })
   }
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
+  if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -193,6 +195,15 @@ if (!process.versions.electron) {
   if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
+  const question = dialog.showMessageBox.bind(dialog)
+  const approvals = []
+  dialog.showMessageBox = async (owner, options) => {
+    if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
+      approvals.push(options.message)
+      return { response: 1, checkboxChecked: false }
+    }
+    return question(owner, options)
+  }
   let win
   const ui = code => win.webContents.executeJavaScript(code)
   const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
@@ -498,9 +509,10 @@ if (!process.versions.electron) {
       await click('.bundled-skills-override')
       await until(async () => stripScreen((await ipc('getTabSnapshot', tab.id)).data).includes('/host-meeting'), 'invocation in the Linux prompt')
       await capture('skill-inserted')
-      await ipc('writeTab', tab.id, '\x15')
-      // The snapshot also contains scrollback. The next meeting request verifies the prompt is clear.
-      await delay(400)
+      assert.deepEqual(approvals, [], 'Inserting a skill never submits it')
+      await checkHosting(ipc, tab, until)
+      assert.deepEqual(approvals, ['Host a review meeting from WSL?', 'Share uncommitted Linux changes with this meeting?'])
+      await until(() => linux('voted', temporary) === 'true', 'Linux CLI received positive close')
     }
     const project = (await ipc('toolsState')).projects.find(p => p.profileId === tab.workspaceProfileId)
     const git = project.tabs.find(t => t.kind === 'git')
