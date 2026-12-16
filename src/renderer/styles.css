@@ -882,6 +882,10 @@ button:disabled {
 }
 .workspace-wsl { display: block; color: #93bfef; font-size: 11px; line-height: 14px; overflow: hidden; text-overflow: ellipsis; }
 .wsl-picker { margin-top: 16px; }
+.wsl-failure { display: flex; gap: 12px; align-items: baseline; margin-top: 10px; }
+.wsl-failure .input-dialog-error { margin: 0; }
+.wsl-failure button { flex: none; padding: 6px 12px; }
+.input-dialog:has(.wsl-picker) .input-dialog-error { overflow-wrap: anywhere; line-height: 1.45; }
 .wsl-path { display: flex; gap: 6px; }
 .wsl-path input { min-width: 0; font-family: var(--font-mono, monospace); }
 .wsl-path button { display: flex; align-items: center; padding: 0 9px; }

@@ -895,8 +895,9 @@ short-lived pty session end to end.
 
 On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project.
 Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
-It tests folder selection, file previews, Git approvals and commits, terminal and CLI working folders,
-restart, restoration and process cleanup. It uses temporary session storage and submits no prompts.
+It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
+commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
+session storage and submits no prompts.
 
 ## First run and the credential vault
 
@@ -950,9 +951,15 @@ Desktop remembers the distribution and folder. Opening a folder alone starts no 
 
 Install **Node.js 24 or later** as `node` inside the distribution. For sessions, install and sign in to Linux Copilot CLI,
 Claude Code, Codex, or Antigravity CLI there. Copilot needs support for `--session-id` and `--name`. Install Linux Git
-2.30 or later for the Git panel. Desktop looks in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`. If a program
-is available only after your shell reads a startup file, link its Linux executable into `~/.local/bin`. You can use
-a WSL workspace without installing Copilot on Windows.
+2.30 or later for the Git panel. Browsing folders requires no agent CLI. You can use a WSL workspace without
+installing Copilot on Windows.
+
+**If the picker cannot connect**, check that you can open the selected distribution in WSL. Desktop looks for
+Node.js, Git and the agent CLIs in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin` in order, without reading
+your shell profile. A login shell can find a different version. If the picker reports missing or outdated Node.js,
+link the native Linux executable for Node.js 24 or later as `~/.local/bin/node` for the distribution's default user.
+You can also link a CLI that's only available in your login shell into `~/.local/bin`. Choose **Retry** to browse
+the same folder again.
 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.

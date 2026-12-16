@@ -585,7 +585,7 @@ export function App(): JSX.Element {
           setInputDialog((current) => current ? {
             ...current,
             pending: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessage(error),
           } : current)
         })
     }
@@ -1116,7 +1116,9 @@ export function App(): JSX.Element {
             )}
             {inputDialog.kind === 'add-workspace' && inputDialog.mode === 'wsl' && (
               <WslPicker disabled={inputDialog.pending} distro={inputDialog.distro} path={inputDialog.value}
-                change={(distro, value) => setInputDialog({ ...inputDialog, distro, value, error: null })} />
+                change={(distro, value) => setInputDialog(current =>
+                  current?.kind === 'add-workspace' && current.mode === 'wsl' && !current.pending
+                    ? { ...current, distro, value, error: null } : current)} />
             )}
             {inputDialog.kind === 'new-session' && newSessionDefault !== null && !inputDialog.attachments && (
               <>
@@ -1204,7 +1206,9 @@ export function App(): JSX.Element {
                 || (inputDialog.kind === 'add-workspace' && inputDialog.mode === 'wsl' && (!inputDialog.distro || !inputDialog.value))
                 || (inputDialog.kind === 'new-session' && !!newSessionProfile?.wsl && !sessionClis?.length)
                 || (inputDialog.kind === 'new-session' && (newSessionOther || !!newSessionProfile?.wsl) && newSessionCliMissing !== null)}>
-                {inputDialog.pending ? (inputDialog.kind === 'fan-out' ? 'Starting sessions…' : 'Working…') : inputDialog.kind === 'add-workspace' ? (inputDialog.mode === 'wsl' ? 'Open WSL folder' : inputDialog.mode === 'general' ? 'Create workspace' : 'Choose folder…') : inputDialog.kind === 'remote' ? 'Connect' : inputDialog.kind === 'fork' ? 'Fork side chat' : inputDialog.kind === 'fan-out' ? `Start ${inputDialog.count} sessions` : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'Choose files…' : 'Start session') : 'Rename'}
+                {inputDialog.pending ? (inputDialog.kind === 'fan-out' ? 'Starting sessions…' : 'Working…') : inputDialog.kind === 'add-workspace'
+                  ? (inputDialog.mode === 'wsl' ? (inputDialog.error ? 'Retry opening WSL folder' : 'Open WSL folder') : inputDialog.mode === 'general' ? 'Create workspace' : 'Choose folder…')
+                  : inputDialog.kind === 'remote' ? 'Connect' : inputDialog.kind === 'fork' ? 'Fork side chat' : inputDialog.kind === 'fan-out' ? `Start ${inputDialog.count} sessions` : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'Choose files…' : 'Start session') : 'Rename'}
               </button>
             </div>
           </form>
