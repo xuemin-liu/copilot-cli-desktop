@@ -51,6 +51,56 @@ function fakeSpawnPty(pty: FakePty): SpawnPtyFn {
   return () => pty
 }
 
+test('interactive reviewer trust requires the live exact folder and one-time choice before any other input', async t => {
+  const cwd = join(tmpdir(), 'private review', 'checkout')
+  const frame = (path: string, selected = true) => [
+    '│ Confirm folder trust │', '│ ───── │', '│ ╭─────╮ │', '│ │ ' + path + ' │ │', '│ ╰─────╯ │',
+    '│ Do you trust the files in this folder? │', (selected ? '│ ❯ ' : '│ ') + '1. Yes │',
+    (selected ? '│ ' : '│ ❯ ') + '2. Yes, and remember this folder for future sessions │',
+    '│ 3. No (Esc) │', '│ ↑/↓ to navigate · enter to select · esc to cancel │', '╰─────╯',
+  ].join('\r\n')
+  const open = async () => {
+    const pty = new FakePty()
+    const session = new PtySession({ cwd, cols: 200, rows: 42, file: 'copilot', args: [], spawnPty: fakeSpawnPty(pty), watchMeetingTrust: true })
+    await session.start()
+    t.after(() => session.stop())
+    const paint = async (text: string) => {
+      pty.emit('data', '\x1b[2J\x1b[H' + text)
+      for (let i = 0; !session.meetingFolderTrust && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    return { pty, session, paint }
+  }
+  const { pty, session, paint } = await open()
+  const [title, ...rest] = frame(cwd).split('\r\n')
+  await paint(title!)
+  assert.equal(session.meetingFolderTrust, 'peek')
+  const decision = session.settledMeetingFolderTrust()
+  pty.emit('data', '\r\n' + rest.join('\r\n'))
+  assert.equal(await decision, 'once')
+  await paint(frame(cwd + '-other'))
+  assert.equal(session.meetingFolderTrust, 'peek')
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  await paint(frame(cwd, false))
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  await paint(frame(cwd))
+  assert.equal(session.meetingFolderTrust, 'once')
+  pty.emit('data', '\x1b[2J') // A repaint in flight invalidates a pending decision.
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  await paint(frame(cwd))
+  assert.equal(session.acceptMeetingFolderOnce(), true)
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  assert.deepEqual(pty.written, ['\r'])
+  for (const event of ['input', 'exit']) {
+    const next = await open()
+    await next.paint(frame(cwd))
+    assert.equal(next.session.meetingFolderTrust, 'once')
+    if (event === 'input') next.session.write('\x1b[B')
+    else next.pty.emit('exit', { exitCode: 0 })
+    assert.equal(next.session.acceptMeetingFolderOnce(), false)
+    assert.ok(!next.pty.written.includes('\r'))
+  }
+})
+
 test('one PTY rebinds A to B to A from verified caller IDs without borrowing history, Desktop turns or an old monitor', async () => {
   const { appendFile, mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')

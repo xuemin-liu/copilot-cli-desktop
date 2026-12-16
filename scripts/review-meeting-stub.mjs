@@ -5,7 +5,7 @@ import { join } from 'node:path'
 // The stub reviewer. `--print <prompt>` names its brief; the brief holds the seat credential.
 const STUB = String.raw`
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const args = process.argv.slice(2)
 if (args[0] === 'models') process.exit(0)
@@ -46,6 +46,14 @@ else if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT && /^http:\/\/127\.0\.0\.1:\d+
 else {
   const briefPath = /"([^"]+meeting-reviewer\.md)"/.exec(prompt)?.[1]
   const brief = briefPath ? readFileSync(briefPath, 'utf8') : ''
+  if (behavior.inspectHistory === 'code' || behavior.inspectHistory === 'mismatch') {
+    const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim()
+    const commits = existsSync('.git') ? git('rev-list', '-7', 'HEAD').split(/\r?\n/) : []
+    if (brief.includes('fixture-user') || (commits.length && (git('remote') || git('config', '--local', '--list').includes('fixture-user')))) {
+      throw Error('Meeting reviewer received source configuration')
+    }
+    writeFileSync(join(dumpDir, behavior.inspectHistory + '.json'), JSON.stringify(commits))
+  }
   const token = /invitation: "([0-9a-f]{64})"/.exec(brief)?.[1]
   const config = JSON.parse(readFileSync(join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'mcp_config.json'), 'utf8'))
   const url = config.mcpServers['copilot-meeting'].serverUrl

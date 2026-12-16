@@ -56,6 +56,8 @@ export interface PtySessionOptions {
   /** Watch the session store for the new session's directory (a worktree launch cannot be given an id). */
   discoverSessionIdFromStore?: StoreDiscoveryOptions
   monitorSessionPermissions?: boolean
+  /** Only new interactive Copilot seats, until their first input. */
+  watchMeetingTrust?: boolean
   /** Opt in only interactive other-CLI and remote Copilot tabs. */
   screenCli?: SessionCli
   /** Another CLI's own way to find the id of the session it started; used instead of the Copilot store watch. */
@@ -128,6 +130,46 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+
+  private trustScreen: TerminalActivity | undefined
+  get meetingFolderTrust(): 'once' | 'peek' | null {
+    if (!this.acceptsInput) return null
+    const rows = this.trustScreen?.currentRows()
+    if (!rows) return null
+    const lines = rows.map(row => row.trim().replace(/^│\s*|\s*│$/g, '')).filter(Boolean)
+    const start = lines.indexOf('Confirm folder trust')
+    if (start < 0) return null
+    const dialog = lines.slice(start)
+    const folder = dialog[3]?.match(/^│ (.+?) +│$/)?.[1]
+    // Require the full path on one line and the one-time option selected. Do not guess
+    // about wrapped, truncated or redesigned dialogs, or text left above the composer.
+    return folder === this.options.cwd && /^╭─+╮$/.test(dialog[2]!) && /^╰─+╯$/.test(dialog[4]!)
+      && dialog.at(-6) === 'Do you trust the files in this folder?'
+      && dialog.at(-5) === '❯ 1. Yes'
+      && dialog.at(-4) === '2. Yes, and remember this folder for future sessions'
+      && dialog.at(-3) === '3. No (Esc)'
+      && dialog.at(-2) === '↑/↓ to navigate · enter to select · esc to cancel'
+      && /^╰─+╯$/.test(dialog.at(-1)!) ? 'once' : 'peek'
+  }
+
+  async settledMeetingFolderTrust(): Promise<'once' | 'peek' | null> {
+    // ConPTY can deliver the title first and the choices in a later write, even without
+    // synchronized output. Give an incomplete frame a chance to finish before offering Peek.
+    if (this.meetingFolderTrust === 'peek') await new Promise(resolve => setTimeout(resolve, 300))
+    return this.meetingFolderTrust
+  }
+
+  stopWatchingMeetingTrust(): void {
+    this.trustScreen?.dispose()
+    this.trustScreen = undefined
+  }
+
+  /** Called only on an explicit user decision. This one key cannot switch conversations. */
+  acceptMeetingFolderOnce(): boolean {
+    if (this.meetingFolderTrust !== 'once') return false
+    this.writeInput('\r', true)
+    return true
+  }
 
   // Display hint for the first local Copilot prompt only. Once submitted, only
   // structured activity can establish idle, even if the footer is redrawn.
@@ -586,7 +628,9 @@ export class PtySession extends EventEmitter {
       pty.resize(this.options.cols, this.options.rows)
     }
 
+    if (this.options.watchMeetingTrust) this.trustScreen = new TerminalActivity('copilot', this.dimensions, () => {})
     pty.onData((data: string) => {
+      this.trustScreen?.output(data)
       this.screen?.output(data)
       this.recordOutput(data)
       const hadBracketedPaste = this.bracketedPaste
@@ -624,6 +668,7 @@ export class PtySession extends EventEmitter {
     pty.onExit(({ exitCode, signal }) => {
       if (this.exitHandled) return
       this.screen?.dispose()
+      this.stopWatchingMeetingTrust()
       this.endStartupPrompt()
       this.exitHandled = true
       this.stopBindingWatch()
@@ -655,9 +700,16 @@ export class PtySession extends EventEmitter {
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
   write(data: string, source?: 'add-dir' | 'rename'): void {
+    this.writeInput(data, source !== undefined)
+  }
+
+  private writeInput(data: string, preserveRecipient: boolean): void {
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
-    if (source === undefined && !isTerminalReply(data)) this.initialDeliverySessionId = null
+    if (!isTerminalReply(data)) {
+      this.stopWatchingMeetingTrust()
+      if (!preserveRecipient) this.initialDeliverySessionId = null
+    }
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
       if (/[\r\n]/.test(data)) this.endStartupPrompt()
@@ -675,11 +727,13 @@ export class PtySession extends EventEmitter {
     this.options.cols = cols
     this.options.rows = rows
     this.screen?.resize({ cols, rows })
+    this.trustScreen?.resize({ cols, rows })
     this.pty?.resize(cols, rows)
   }
 
   async stop(options?: { skipDiscovery: boolean }): Promise<void> {
     this.stopping = true
+    this.stopWatchingMeetingTrust()
     this.screen?.dispose()
     this.stopBindingWatch()
     this.startupAbort.abort()

@@ -7,6 +7,7 @@ import type { GitRunner } from './git-runner.js'
 import { githubRemoteRepository, type GithubSnapshot } from './workflow-github.js'
 import { reviewerDeniedPaths, writeReviewerHome, verifyReviewerHome, type ReviewerPathRoots } from './pr-reviewer-sandbox.js'
 import { plainFs } from './plain-fs.js'
+import { bitbucketUsernameOrigin, fullCommit } from './wsl-review-repo.js'
 
 /**
  * Where a review loop reads a pull request (docs/pr-loops-plan.md, decision 5): a detached `git worktree` of the
@@ -128,7 +129,17 @@ export async function removeReviewerAreaDetailed(
   const startedAt = Date.now()
   const detachedAt = options?.detachedAt
   let detached = detachedAt !== undefined
-  if (area.project) {
+  // A private history belongs entirely to this area. A crash between reservation and
+  // init can leave no repository at all. Never run Git there and discover an enclosing repo.
+  const privateProject = area.project && samePath(area.project, privateMeetingProject(area))
+  const unstarted = privateProject && await lstat(area.checkout).then(() => false, (e: NodeJS.ErrnoException) => e.code === 'ENOENT')
+  if (privateProject && !unstarted) {
+    const expected = join(await realPath(area.root), 'history')
+    const metadata = join(expected, '.git')
+    if (!samePath(await realPath(area.project), expected) || !samePath(await realPath(metadata), metadata)
+      || !await lstat(metadata).then(s => s.isDirectory(), () => false)) return { outcome: 'kept', reason: 'unregistered' }
+  }
+  if (area.project && !unstarted) {
     if (!runner) return { outcome: 'kept', reason: 'no-runner' }
     let listed: string
     try {
@@ -217,7 +228,10 @@ export async function removeReviewerAreaDetailed(
   }
   try {
     // `plainFs`: the checkout holds `.asar` files, which Electron's own `rm` cannot delete and then locks for good.
-    await plainFs.promises.rm(area.root, { recursive: true, force: true, maxRetries: options?.folderRetries ?? 6, retryDelay: 200 })
+    const removal = { recursive: true, force: true, maxRetries: options?.folderRetries ?? 6, retryDelay: 200 }
+    // Keep the private Git metadata for a later sweep if a locked checkout survives removal.
+    if (privateProject && !unstarted) await plainFs.promises.rm(area.checkout, removal)
+    await plainFs.promises.rm(area.root, removal)
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     return detached ? { outcome: 'kept', reason: 'detached', detail, detachedAt: detachedAt ?? startedAt } : { outcome: 'kept', reason: 'git-failed', detail }
@@ -347,7 +361,7 @@ async function git(
     maxStdoutBytes: 1_000_000,
     ...(signal ? { signal } : {}),
   })
-  if (result.exitCode !== 0 || result.timedOut || result.cancelled) {
+  if (result.exitCode !== 0 || result.timedOut || result.cancelled || (args[0] === 'config' && result.stdoutTruncated)) {
     throw new Error(`Git could not ${args[0]}: ${result.stderr.trim().split('\n').at(-1) ?? (result.cancelled ? 'cancelled' : 'failed')}`)
   }
   return result.stdout.toString('utf8').trim()
@@ -369,20 +383,30 @@ export async function projectOrigin(runner: GitRunner, project: string, reposito
  * (its `.git/config`, a worktree's config, and files they include) count; the person's global and system config are not
  * in that folder. Returns the kinds found, never a key or a value: a URL key can be the token itself.
  */
-export async function projectCredentialSettings(runner: GitRunner, project: string): Promise<string[]> {
+export async function projectCredentialSettings(runner: GitRunner, project: string,
+  isolatedMeeting?: { origin: string }): Promise<string[]> {
   const listed = await git(runner, project, ['config', '--list', '--show-scope', '-z'], 'read')
   const kinds = new Set<string>()
+  let matchedOrigin = false
   // -z with --show-scope: "<scope>\0<key>\n<value>\0" for each entry.
   const parts = listed.split('\0')
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const scope = parts[i]!, item = parts[i + 1]!
     if (scope !== 'local' && scope !== 'worktree') continue
     const newline = item.indexOf('\n'), name = (newline < 0 ? item : item.slice(0, newline)).toLowerCase(), value = newline < 0 ? '' : item.slice(newline + 1)
+    // This one value stays in the original clone. The meeting checkout must have its own Git
+    // directory. Never exempt a category, another remote, a push URL or a rewritten URL.
+    if (isolatedMeeting && !matchedOrigin && item.slice(0, newline) === 'remote.origin.url'
+      && value === isolatedMeeting.origin && bitbucketUsernameOrigin(value)) {
+      matchedOrigin = true
+      continue
+    }
     if (name === 'http.extraheader' || /^http\..+\.extraheader$/.test(name)) kinds.add('an http extraHeader')
     else if ((name === 'credential.helper' || /^credential\..+\.helper$/.test(name)) && value.trim()) kinds.add('a credential helper')
     else if (/^remote\..+\.(?:url|pushurl)$/.test(name) && secretInUrl(value)) kinds.add('a remote URL with a user name or token')
     else if (/^url\..+\.(?:insteadof|pushinsteadof)$/.test(name) && (secretInUrl(name.slice(4, name.lastIndexOf('.'))) || secretInUrl(value))) kinds.add('a URL rewrite with a user name or token')
   }
+  if (isolatedMeeting && !matchedOrigin) kinds.add('an unverified origin')
   return [...kinds]
 }
 /** An http(s) URL with any user info (a token is often the user name), or any URL with a password. */
@@ -603,25 +627,48 @@ export async function prepareAgnosticReviewWorktree(
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)
 }
 
-/**
- * A detached worktree of the project at one commit, for a reviewer of a meeting: nothing is fetched, since the commit
- * is the project's own HEAD. Like every reviewer checkout it shares the project's Git directory, so it keeps a
- * reviewer out of the person's working files by convention only.
- */
+/** The private repo is the registered worktree owner even on recovery after a crash. */
+export function privateMeetingProject(area: Pick<ReviewerArea, 'root'>): string {
+  return join(area.root, 'history')
+}
+
+// Transfer only the verified commit and its ancestry. Never share the source config,
+// object alternates, hardlinks or a remote with a username-bearing Windows clone.
+async function copyMeetingHistory(runner: GitRunner, area: ReviewerArea, source: string, commit: string, options: ReviewLaunchAbortOptions) {
+  const project = privateMeetingProject(area)
+  try {
+    await mkdir(project, { mode: 0o700 })
+    await git(runner, project, ['init', '--quiet', '--template=', '--object-format=' + (commit.length === 64 ? 'sha256' : 'sha1')], 'write', options.signal)
+    throwIfLaunchCancelled(options)
+    // Protocol v2 also permits an ancestor that is no longer an advertised branch tip.
+    const result = await runner.run({
+      cwd: project, kind: 'write', disableHooks: true, timeoutMs: 10 * 60_000, signal: options.signal,
+      environment: { extra: { GIT_ALLOW_PROTOCOL: 'file' } },
+      args: ['-c', 'protocol.version=2', 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', source, commit],
+    })
+    if (result.exitCode !== 0 || result.cancelled || result.timedOut) throw new Error('Local transfer failed')
+    return project
+  } catch {
+    throwIfLaunchCancelled(options)
+    throw new Error('Could not copy the approved commit history. Check disk space and fetch the full history in the Windows clone.')
+  }
+}
+
+/** Register a detached worktree against either the original project or this seat's private history. */
 export async function prepareMeetingReviewWorktree(
   runner: GitRunner,
   project: string,
   area: ReviewerArea,
   commit: string,
-  options?: ReviewLaunchAbortOptions,
+  options: ReviewLaunchAbortOptions & { privateHistory?: boolean } = {},
 ): Promise<void> {
-  if (!SHA.test(commit)) throw new Error('Invalid commit')
+  if (!fullCommit(commit)) throw new Error('Invalid commit')
   throwIfLaunchCancelled(options)
-  area.project = resolve(project)
+  area.project = options.privateHistory ? await copyMeetingHistory(runner, area, resolve(project), commit, options) : resolve(project)
   await withLocalGitWorktreeLock(runner, area.project, async () => {
     await git(runner, area.project, ['update-ref', area.ref, commit], 'write', options?.signal)
     throwIfLaunchCancelled(options)
-    await git(runner, area.project, ['worktree', 'add', '--quiet', '--detach', '--', area.checkout, commit], 'write', options?.signal)
+    await git(runner, area.project, ['-c', 'submodule.recurse=false', 'worktree', 'add', '--quiet', '--detach', '--', area.checkout, commit], 'write', options.signal)
   }, options)
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read', options?.signal)
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)

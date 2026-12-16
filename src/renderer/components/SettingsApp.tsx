@@ -1571,7 +1571,9 @@ export function SettingsApp(): JSX.Element | null {
         <p className="settings-disclaimer">
           Even when this is off, Desktop asks if it cannot verify the PR as yours on GitHub (including PRs on other
           hosts), cannot verify a new GitHub revision, finds repo-local CLI or MCP configuration such as hooks, or
-          cannot scan the changes. Sharing uncommitted changes in a meeting requires separate permission.
+          cannot scan the changes. WSL meetings always ask what to share. That decision also starts the listed
+          reviewers. Sharing uncommitted changes requires separate permission. If Copilot asks to trust a temporary
+          folder, Desktop asks you once for that reviewer and session.
         </p>
         <div className="settings-row settings-deferral-row">
           <label className="settings-row-label">
