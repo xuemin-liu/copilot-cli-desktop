@@ -583,7 +583,9 @@ if (!process.versions.electron) {
     await until(async () => {
       const screen = stripScreen((await ipc('getTabSnapshot', tab.id)).data)
       assert.ok(await live(), 'The Linux CLI stopped unexpectedly. ' + screen.trim().slice(-320))
-      return screen.includes('Confirm folder trust') || /Copilot v?\d+\.\d+/.test(screen)
+      // Long resumed conversations can push the version banner out of recent output.
+      const prompt = screen.includes('open sidebar') && screen.includes('Interactive')
+      return prompt || screen.includes('Confirm folder trust') || /Copilot v?\d+\.\d+/.test(screen)
     }, 'interactive Linux CLI')
     console.log('Verified WSL session ' + phase)
     app.quit()
