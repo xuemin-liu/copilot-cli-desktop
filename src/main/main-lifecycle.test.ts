@@ -1375,7 +1375,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
-        builder.onResolve({ filter: /^@xterm\/headless$/ }, () => ({ path: import.meta.resolve('@xterm/headless'), external: true }))
+        builder.onResolve({ filter: /^(@xterm\/headless|js-yaml)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
@@ -1723,6 +1723,8 @@ test('only the bound native host can retry a hidden seat and see a background la
   const start = await h.meetingCommand(tabId, 'start', sessionId)
   assert.equal(start.ok, true, start.message)
   h.seedFailedReviewer(tabId, profile.id, directory)
+  h.spawns[0]!.emitData('The previous pull request is waiting for approval.')
+  assert.equal((await h.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)?.status, 'running')
   const retry = (id: string) => h.meetingCommand(tabId, 'retry-reviewer', id, '', { seatId: 'seat-a' })
   assert.equal((await retry(FORK)).ok, false, 'a different conversation cannot borrow the host seat')
   assert.match((await h.meetingCommand(tabId, 'status', sessionId)).message, /failed \(Did not join\.\) \[seat_id: seat-a\]/)
@@ -8744,6 +8746,10 @@ for (const [label, request, outcome] of [
     assert.match(invalid.message, /A meeting needs something to discuss/)
     assert.equal(boxes.length, 0, 'an invalid request never opens the dialog or spends the attempt')
 
+    if (outcome === 'approved') {
+      hostSpawn.emitData('The previous pull request is waiting for approval.')
+      assert.equal((await h.request('desktop:get-state')).tabs.find(tab => tab.id === hostId)?.status, 'running')
+    }
     const connection = new AbortController()
     const start = h.meetingCommand(hostId, 'start', hostSessionId, 'Review the tested patch', {
       topic: 'Patch review\nfor the agreed plan', changes: 'Test patch', signal: connection.signal,

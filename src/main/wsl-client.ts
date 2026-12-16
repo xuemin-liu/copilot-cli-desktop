@@ -108,7 +108,7 @@ export class WslClient {
   constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
 
   get busy(): boolean {
-    return [...this.pending.values()].some(({ request }) => request.op === 'git' && wslGitWrites.has(request.channel))
+    return [...this.pending.values()].some(({ request }) => request.op === 'import-skills' || (request.op === 'git' && wslGitWrites.has(request.channel)))
   }
 
   private disconnected(status = ''): Error {
@@ -337,7 +337,7 @@ export class WslClient {
       : 'WSL timed out. Check the Linux workspace and reopen the tab.')), writing ? 660_000 : 90_000)
   }
 
-  async call<T extends WslRequest>(request: T): Promise<WslResponse<T>> {
+  async call<T extends WslRequest>(request: T, beforeSend?: () => void): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
     const subscription = request.op === 'git' && request.channel === 'discard' && request.args[0] === this.profileId
       ? this.subscriptions.get(request.sender) : undefined
@@ -348,6 +348,7 @@ export class WslClient {
       if (this.pending.size >= 128) throw new Error('WSL is busy. Try again.')
       const id = ++this.nextId
       const frame = encodeFrame({ id, request })
+      beforeSend?.()
       return await new Promise<WslResponse<T>>((resolve, reject) => {
         const timer = this.requestTimer(request)
         const state = subscription ? { discard: { subscription, controller: new AbortController(), prompted: false } } : {}

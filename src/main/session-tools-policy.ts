@@ -10,6 +10,10 @@ export function wslSessionToolsAllowed(session: SessionToolsPolicy | undefined):
     && ['default', 'trusted-directory', 'full-auto', 'full-access'].includes(session.sessionPermissionPreset ?? ''))
 }
 
+export function canCopyWslSkills(tab: SessionToolsPolicy & Pick<DesktopSessionTab, 'status'>): boolean {
+  return wslSessionToolsAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed')
+}
+
 export function sessionBrowserAllowed(session: SessionToolsPolicy | undefined): boolean {
   if (!session || session.wslDistro || session.remote || session.sideChat || session.reviewer || session.tempReviewer
     || session.sessionPermissionPreset === 'read-only') return false

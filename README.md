@@ -997,6 +997,11 @@ the same folder again.
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
   skills. The menu identifies entries it could not install. Restart existing tabs after updating Desktop.
+- **Skills → Copy Windows skills to WSL…** copies selected personal skills once. In a running WSL Copilot
+  session with shell access, select one or more skill folders directly under the Windows Copilot skills directory
+  (`%USERPROFILE%\\.copilot\\skills` by default). Review the distribution and files before you confirm.
+  Restart the tab, then run `copilot skill list` in a Linux terminal to check discovery and enablement.
+  A successful copy alone cannot guarantee the CLI will use a particular rule.
 - **Copilot CLI with shell access** can [inspect and test a Browser tab](docs/browser-debug.md#copilot-in-a-native-wsl-workspace)
   and [send commands to a WSL terminal](docs/workspace-terminals.md#copilot-in-a-native-wsl-workspace). Open the tool in
   the same session and ask Copilot to use it. Select **WSL · distribution** to check availability. Restart the session
@@ -1005,6 +1010,20 @@ the same folder again.
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Desktop integrations** still unavailable include attachments, agent switching, worktree launches,
   automation, turn checkpoints and the Windows session catalog.
+
+Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
+normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until
+you remove it. Changes on Windows do not sync. Desktop skips existing names in the Linux Copilot and
+`~/.agents/skills` folders. Review and back up local edits before manually updating or removing a copy.
+Keep both skills directories on their own filesystems. A link to the Windows folder can interfere with
+Linux provisioning. If you use `copilot skill add` or custom directories, avoid duplicate names across
+sources. Windows skill packs and Desktop-managed skills are excluded from the copy action.
+
+Choose trusted folders only. Each folder needs a UTF-8 `SKILL.md` whose declared name matches its folder
+(up to 64 lowercase letters and digits with single hyphen separators). Desktop copies supporting files
+byte for byte, with mode `0600`. Check Windows paths, commands, line endings and script permissions before
+using them on Linux. Links, hidden dotfiles, nested skills and reserved names are refused. Pick up to
+12 skills, 64 entries and 4 MiB per batch, with up to 256 KiB per guide and 1 MiB per resource.
 
 Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
 If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall

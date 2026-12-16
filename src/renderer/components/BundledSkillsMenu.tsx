@@ -9,6 +9,7 @@ import {
   skillUsageExample,
   type PrWorkflowSkillName,
 } from '../../main/bundled-skills.js'
+import { canCopyWslSkills } from '../../main/session-tools-policy.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { focusPrompt } from '../prompt-insert.js'
 
@@ -81,6 +82,18 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
     }
   }, [open, notice])
 
+  const copySkills = (): void => {
+    if (pending) return
+    // Keep keyboard navigation in the menu while its buttons are disabled for the native dialogs.
+    rootRef.current?.querySelector<HTMLElement>('[role="menu"]')?.focus()
+    setPending(true)
+    setNotice(null)
+    setOverridable(null)
+    void window.copilotDesktop.copyWslSkills(tab.id).then(setNotice,
+      error => setNotice(String(error).replace(/^Error: Error invoking remote method '[^']+': Error: /, '')))
+      .finally(() => setPending(false))
+  }
+
   const choose = (name: PrWorkflowSkillName, promptConfirmed = false): void => {
     if (pending) return
     setPending(true)
@@ -124,6 +137,11 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
       {open && (
         <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} tabIndex={-1}
           style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
+          {canCopyWslSkills(tab) && (
+            <button type="button" role="menuitem" className="copy-wsl-skills" disabled={pending} aria-haspopup="dialog"
+              onClick={copySkills}>Copy Windows skills to WSL…</button>
+          )}
+          {tab.wslDistro && !tab.cli && <p className="bundled-skills-intro">Copilot uses Linux skills in {tab.wslDistro}. Personal Windows skills are separate.</p>}
           {!tab.wslDistro && onManage && <button type="button" role="menuitem" className="manage-skill-packs" disabled={pending} aria-haspopup="dialog"
             onClick={() => { setOpen(false); buttonRef.current?.focus(); onManage(tab) }}>Manage skill packs…</button>}
           <p className="bundled-skills-intro">

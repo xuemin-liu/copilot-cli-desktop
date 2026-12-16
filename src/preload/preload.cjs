@@ -236,6 +236,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   unloadTab: (tabId) => ipcRenderer.invoke('desktop:unload-tab', tabId),
   forkSideChat: (tabId, sourceSessionId, title) => ipcRenderer.invoke('desktop:fork-side-chat', tabId, sourceSessionId, title),
   writeTab: (tabId, data, gitCursorContext) => ipcRenderer.invoke('desktop:write-tab', tabId, data, gitCursorContext),
+  copyWslSkills: tabId => ipcRenderer.invoke('desktop:copy-wsl-skills', tabId),
   skillPacks: tabId => ipcRenderer.invoke('desktop:skill-packs', tabId),
   previewSkillPack: tabId => ipcRenderer.invoke('desktop:preview-skill-pack', tabId),
   changeSkillPack: (tabId, action, token) => ipcRenderer.invoke('desktop:change-skill-pack', tabId, action, token),

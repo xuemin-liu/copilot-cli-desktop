@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { writeFileAtomic } from './atomic-file.js'
 import { isSessionTabId } from './external-targets.js'
+import { BROWSER_TEST_ROLLBACK } from './browser-test-rollback.js'
 import { BROWSER_TEST_HELPER } from './browser-test-helper.js'
 import { TERMINAL_HELPER_PS, TERMINAL_HELPER_SH, TERMINAL_HELPER_WSL, terminalInstructions } from './terminal-helper.js'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
@@ -370,6 +371,8 @@ oversized bodies are withheld. Native DevTools may
 temporarily interrupt capture; report unavailable bodies and retry page reading.
 
 ## General web-app automation tests
+
+${BROWSER_TEST_ROLLBACK}
 
 When testing.backgroundReady is true, run functional plans directly even while hidden or minimized.
 Eligible steps include navigate, reload, discover, capture, simple click/doubleClick, hover, fill, select,

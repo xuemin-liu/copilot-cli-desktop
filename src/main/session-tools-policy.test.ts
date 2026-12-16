@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+
+test('copying Windows skills requires a live, unrestricted Copilot session in WSL', () => {
+  const tab = { status: 'running', wslDistro: 'Rocky10', sessionPermissionPreset: 'default' } as const
+  assert.ok(canCopyWslSkills(tab))
+  assert.ok(canCopyWslSkills({ ...tab, status: 'approval-needed' }))
+  assert.ok(!canCopyWslSkills({ status: 'running', sessionPermissionPreset: 'default' }))
+  for (const status of ['starting', 'dormant', 'completed', 'crashed', 'stopping'] as const) {
+    assert.ok(!canCopyWslSkills({ ...tab, status }))
+  }
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) assert.ok(!canCopyWslSkills({ ...tab, cli }))
+  assert.ok(!canCopyWslSkills({ ...tab, sessionPermissionPreset: 'read-only' }))
+  assert.ok(!canCopyWslSkills({ ...tab, remote: true }))
+  assert.ok(!canCopyWslSkills({ ...tab, sideChat: true }))
+})
 
 test('browser and terminal eligibility respect the saved harness settings independently', () => {
   for (const cli of ['codex', 'claude', 'antigravity'] as const) {
