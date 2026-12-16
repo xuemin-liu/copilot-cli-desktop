@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { validLinuxRoot, type WslLocation } from './wsl-location.js'
-import { encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslMeetingResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -51,13 +51,19 @@ interface Pending {
   request: WslRequest
 }
 
+export interface WslMeetingEndpoint {
+  request(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse>
+  close(): void
+}
+
 interface ClientOptions {
   trust?: GitTrustStore
+  meeting?: WslMeetingEndpoint
   notify?(sender: number, event: 'changed' | 'progress', value: unknown): void
   disconnected?(): void
 }
 
-/** One private channel per workspace. A picker channel cannot execute any project operation. */
+/** One private channel per workspace. Pickers and per-launch meeting relays have no project operations. */
 export class WslClient {
   private child: ChildProcessWithoutNullStreams | undefined
   private nextId = 0
@@ -69,6 +75,7 @@ export class WslClient {
   private readonly repositories = new Map<string, string>()
   private readonly subscriptions = new Map<number, symbol>()
   private readonly discoveries = new Set<string>()
+  private meetingCall: { id: number; controller: AbortController } | undefined
 
   constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
 
@@ -177,6 +184,18 @@ export class WslClient {
 
   private receive(message: Record<string, unknown>): void {
     const { event, sender, id, result, error } = message
+    if (event === 'meeting' || event === 'cancel' || (this.profileId === 'meeting' && event !== undefined)) {
+      if (this.profileId !== 'meeting' || !this.options.meeting || typeof id !== 'number' || !Number.isSafeInteger(id)) {
+        throw new Error('Invalid WSL meeting event.')
+      }
+      if (event === 'cancel') {
+        if (this.meetingCall?.id === id) this.cancelMeetingCall()
+        return
+      }
+      if (event !== 'meeting' || this.meetingCall) throw new Error('Unexpected WSL meeting request.')
+      void this.answerMeeting(this.options.meeting, id, message.request)
+      return
+    }
     if (event === 'approval') { void this.approval(message); return }
     if (event === 'changed' || event === 'progress') {
       if (typeof sender === 'number' && this.subscriptions.has(sender)) {
@@ -197,6 +216,23 @@ export class WslClient {
       }
       pending.resolve(result)
     }
+  }
+
+  private cancelMeetingCall(): void {
+    this.meetingCall?.controller.abort()
+    this.meetingCall = undefined
+  }
+
+  // A guest long poll belongs to this launch alone. On socket loss the mailbox must leave the post unread.
+  private async answerMeeting(endpoint: WslMeetingEndpoint, id: number, request: unknown): Promise<void> {
+    const controller = new AbortController()
+    this.meetingCall = { id, controller }
+    let meetingResult: WslMeetingResponse
+    try { meetingResult = await endpoint.request(request, controller.signal) }
+    catch { meetingResult = { ok: false, message: 'The meeting request failed. Try again.' } }
+    if (controller.signal.aborted || this.stopped) return
+    this.meetingCall = undefined
+    this.child?.stdin.write(encodeFrame({ id, meetingResult }))
   }
 
   private async approval(message: Record<string, unknown>): Promise<void> {
@@ -234,7 +270,7 @@ export class WslClient {
         this.child!.stdin.write(frame)
       })
     } finally {
-      if (!this.stopped && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+      if (!this.stopped && !this.options.meeting && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
         clearTimeout(this.idle)
         this.idle = setTimeout(() => this.close(), 30_000).unref()
       }
@@ -271,6 +307,8 @@ export class WslClient {
   close(reason = this.disconnected()): void {
     if (this.stopped) return
     this.stopped = reason
+    this.cancelMeetingCall()
+    this.options.meeting?.close()
     this.cancelStart?.(reason)
     this.cancelStart = undefined
     clearTimeout(this.idle)

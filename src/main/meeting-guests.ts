@@ -116,6 +116,8 @@ export interface GuestSeat {
    * after a restart, so neither does its seat (see `restore`).
    */
   managed?: boolean
+  /** A WSL helper and its seat both expire with a single Linux process tree. */
+  wsl?: true
 }
 
 export type GuestChannel = 'helper' | 'mcp'
@@ -208,7 +210,7 @@ export class GuestMailbox {
   ) {}
 
   /** A reviewer seat for a meeting, or (`kind: 'host'`, no meeting id) a seat whose agent may start one. */
-  invite(meetingId: string, name: string, role: string | null, options: { kind?: GuestKind; folder?: string | null; granted?: boolean; managed?: boolean } = {}): { seat: GuestSeat; token: string } {
+  invite(meetingId: string, name: string, role: string | null, options: { kind?: GuestKind; folder?: string | null; granted?: boolean; managed?: boolean; wsl?: boolean } = {}): { seat: GuestSeat; token: string } {
     const token = randomBytes(32).toString('hex')
     let id: string
     do id = `guest:${randomBytes(8).toString('hex')}`; while (this.seats.has(id))
@@ -218,6 +220,7 @@ export class GuestMailbox {
       name: cleanGuestName(name) || 'Outside agent', role: kind === 'host' ? null : role ? cleanRole(role) || null : null,
       tokenHash: hashGuestToken(token), createdAt: this.timers.now(), joined: false, lastSeenAt: null, closed: null, closedAt: null, via: null, codexThread: null, desktopTag: null,
       ...(options.managed === true && kind === 'reviewer' ? { managed: true } : {}),
+      ...(options.wsl && kind === 'reviewer' ? { wsl: true } : {}),
     }
     this.seats.set(id, seat)
     this.changed()
@@ -810,7 +813,7 @@ export class GuestMailbox {
 
   /** The seats as saved: tokens only as hashes, and nothing a reviewer could read (they live outside the meeting folder). */
   serialize(): string {
-    return JSON.stringify({ version: 1, seats: [...this.seats.values()] })
+    return JSON.stringify({ version: 1, seats: [...this.seats.values()].filter(seat => !seat.wsl) })
   }
 
   /** Seats saved before the app closed. Their queues are not saved: the hub sends again what each had not answered. */
@@ -1272,7 +1275,7 @@ export function startOutcome(mailbox: GuestMailbox, seat: GuestSeat, via: GuestC
 }
 
 /** Where a guest's answer goes: a file the helper sends, or the argument of `meeting_reply`. A host answers with its commands. */
-export type GuestReplyTarget = { via: 'helper'; path: string } | { via: 'mcp' } | { via: GuestChannel; host: true }
+export type GuestReplyTarget = { via: 'helper'; path: string } | { via: 'helper'; stdin: true } | { via: 'mcp' } | { via: GuestChannel; host: true }
 
 /** The host's commands as a Copilot host's messages name them, and as an outside host runs them. */
 function hostCommandSwaps(via: GuestChannel): Array<[string, string]> {
@@ -1311,6 +1314,8 @@ export function guestMessage(text: string, folder: string, round: number, reply:
     '-----',
     reply.via === 'mcp'
       ? 'To answer, call meeting_reply with your whole reply.'
+      : 'stdin' in reply
+      ? 'To answer, send your whole reply on standard input to sh "$COPILOT_DESKTOP_MEETING_HELPER" reply using a quoted here-document. Then run next again.'
       : `To answer, write your whole reply to ${reply.path} and run the reply command from your invitation with -File "${reply.path}".`,
   ].join('\n')
 }
@@ -1329,6 +1334,7 @@ export function guestDeliveryText(seat: GuestSeat, delivery: MeetingDelivery, fo
   if (folder === null) return delivery.text
   const via: GuestChannel = seat.via === 'mcp' ? 'mcp' : 'helper'
   const reply: GuestReplyTarget = seat.kind === 'host' ? { via, host: true }
+    : seat.wsl ? { via: 'helper', stdin: true }
     : via === 'mcp' ? { via } : { via, path: guestReplyPath(replyRoot, seat.id, delivery) }
   return guestMessage(delivery.text, folder, delivery.round, reply)
 }

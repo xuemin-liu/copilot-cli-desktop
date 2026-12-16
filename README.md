@@ -465,6 +465,7 @@ and measurements are saved under `test-results/clipboard-status/`.
 
 Choose **Skills → co-work** in a running session and give it the shared goal. That session hosts the meeting and gives you an ID.
 Use **Add session…**, **Invite outside agent…**, or tell an attendee **"join meeting K7QF"** using the ID you received.
+For a [WSL Copilot tab](#joining-meetings-from-wsl), type the request in that tab and allow the Linux helper to run.
 Give each attendee its own work scope. By default, every session makes changes only in its own workspace unless you explicitly specify and authorize another workspace. For example, ask one tab to implement a change in its workspace and another to update tests in a separate worktree.
 
 Attendees report progress and ask each other for specific handoffs in rounds. The host relays requests that come up during discussion in the next round. Each session works within the permissions you gave it. **Transcript** shows decisions and results, and **Stop** ends the meeting.
@@ -476,12 +477,13 @@ A meeting lets several sessions review one session's plan or local changes witho
 1. In the session that wrote the plan or made the changes, choose **Skills → host-meeting**, add the topic and press
    Enter. You can also ask **"start a meeting to review your plan"**. The host starts the meeting and gives you an ID
    to share, such as **K7QF**.
-2. In each session that should review it (any project, any model, read-only sessions too), type **"join meeting K7QF"**,
+2. In each session that should review it (including read-only local sessions), type **"join meeting K7QF"**,
    or give it a role: **"join meeting K7QF as security reviewer"**. **Add session…** in the meeting's details (click its chip
    in the strip above the terminal) does the same, with an optional role in the box beside it. A reviewer with a role is asked to look at the material from that angle first.
    Every reviewer is asked to back each finding with a check it ran or the source that shows it, to mark the rest as
    untested, to do the same for each point when reviewers answer each other, and to name what supports each open item
    when it objects to closing.
+   [WSL Copilot tabs](#joining-meetings-from-wsl) join by message and need shell access.
 3. The desktop does the rest, in rounds. It types the host's post (and its uncommitted changes, as a patch) into every
    reviewer, collects their replies, and gives them all to the host in one message. The host answers or revises, and the
    next round goes out, with what the other reviewers said. When the open items are settled the host proposes to close;
@@ -897,7 +899,8 @@ On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a
 Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
 It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
 commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
-session storage and submits no prompts.
+session storage and submits no prompts by default. Add `--meetings` to exercise joining and answering a
+disposable Windows meeting with the real Linux CLI and a mock model on Linux loopback.
 
 ## First run and the credential vault
 
@@ -963,7 +966,8 @@ the same folder again.
 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
-  The Windows credential vault, provider overrides and Desktop helper commands stay on Windows.
+  The Windows credential vault, provider overrides and Windows helpers stay on Windows.
+- **[Joining meetings](#joining-meetings-from-wsl)** is available in shell-enabled Copilot CLI tabs.
 - **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
   WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
 - **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
@@ -973,7 +977,7 @@ the same folder again.
   files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
   distribution and folder. Use the WSL terminal to sync, amend, discard or change branches.
 - **Desktop integrations** that depend on host files or helper processes are unavailable for WSL sessions, including
-  attachments, side chats, agent switching, worktree launches, automation, schedules, meetings, PR reviewers,
+  attachments, side chats, agent switching, worktree launches, automation, schedules, meeting hosting, PR reviewers,
   skill installation, desktop control, turn checkpoints and the Windows session catalog.
 
 Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
@@ -983,6 +987,23 @@ a distribution, add it again, even if it has the same name. Desktop checks the W
 WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
 read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
 in a supporting version. Portable exports omit WSL profiles.
+
+### Joining meetings from WSL
+
+In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
+host on this Desktop. Approve the shell command if prompted. The tab appears as a guest in the meeting strip.
+For co-work, tell the attendee what you authorize it to change. In review meetings, it reviews only.
+Reading an attached patch requires the host user's approval.
+
+Desktop starts a temporary Linux helper for each eligible tab. It uses Linux Node.js, `/bin/ps`, and the
+session ID supplied by Copilot's shell tool. The helper asks for posts and sends replies during the same turn.
+If the agent stops checking in, ask it to continue with `sh "$COPILOT_DESKTOP_MEETING_HELPER" next`.
+Restricted sessions disable the shell. **Add session…** and hosting are unavailable for WSL tabs.
+
+Restart a tab that was open before the update or whose helper disconnected, then ask to join again.
+The helper is tied to the conversation launched by Desktop. Switching conversations inside Copilot does
+not transfer the seat. Closing or restarting the tab leaves the meeting. After leaving or being removed,
+the attendee needs a new join message. Windows meeting credentials stay on the host.
 
 ## Background CLI
 

@@ -17,6 +17,7 @@ import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sand
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { prepareWslSession } from './wsl-session.js'
+import { WslMeeting } from './wsl-meeting.js'
 import type { WslSession } from './wsl-protocol.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { listWslDistributions } from './wsl-process.js'
@@ -3445,7 +3446,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id))
+    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile))
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -5968,6 +5969,19 @@ const meetingHub = new MeetingHub(meetingRoot, {
 // Outside agents as reviewers (docs/meeting-guests-plan.md): seats, tokens and messages live in the mailbox; the hub sees
 // each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
 function guestRoot(): string { return join(app.getPath('userData'), 'meeting-guest') }
+
+function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslMeeting {
+  const target = profile.wsl!
+  return session => new WslMeeting(guestMailbox, guestDeps, () => {
+    const tab = tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
+    const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
+    if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
+      || !tab || tab.wslDistro !== target.name || tab.cli || tab.remote || tab.lastSessionId !== session.lastSessionId
+      || (session.status !== 'running' && session.status !== 'approval-needed')) return null
+    return { title: `WSL · ${tab.title}`, tag: meetingTabTag(tab.id) }
+  })
+}
+
 /** Guests are answered once saved meetings are restored; before that a guest's meeting may only look closed. */
 let guestsReady = false
 let guestsReadyAt = 0
@@ -9104,7 +9118,8 @@ const guestContactTimer = setInterval(() => {
   for (const stall of guestStallNotices.take(meetingStalls(meetingViews(), Date.now(), guestsReadyAt))) {
     const who = stall.host ? `${stall.title}, its host,` : stall.title
     void writeAppLog(`Meeting ${stall.meetingId}: ${who} stopped checking in.`).catch(() => {})
-    showNotification('Copilot CLI Desktop', `Meeting ${stall.meetingId}: ${who} stopped checking in. Tell it to call meeting_next until the meeting is closed.`)
+    const next = guestMailbox.seat(stall.seatId)?.wsl ? 'run sh "$COPILOT_DESKTOP_MEETING_HELPER" next' : 'call meeting_next'
+    showNotification('Copilot CLI Desktop', `Meeting ${stall.meetingId}: ${who} stopped checking in. Tell it to ${next} until the meeting is closed.`)
   }
   reportBlockedDeliveries()
   const contact = guestContactKey(guestMailbox.views())
@@ -10118,7 +10133,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslConversationIds(profile.id), previous?.dimensions)
+  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile))
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
