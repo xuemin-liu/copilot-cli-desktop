@@ -101,29 +101,70 @@ async function probe(key, discovered, shared) {
   console.log('Finished ' + key)
 }
 
+// A separate CLI turn before opening any browser. Only the Desktop side knows the filename.
+async function probePane(key, discovered) {
+  const { execFileSync } = await import('node:child_process')
+  const fs = await import('node:fs')
+  const helper = process.env.COPILOT_DESKTOP_TERMINAL_HELPER
+  const run = (args, input) => JSON.parse(execFileSync('sh', [helper, ...args], { input, encoding: 'utf8', timeout: 15000 }))
+  const log = { discovered }
+  try {
+    const guide = fs.readFileSync(process.env.COPILOT_DESKTOP_TERMINAL_GUIDE, 'utf8')
+    log.guide = guide.includes('send-line ID') && guide.includes('read ID CURSOR')
+    const targets = run(['list']).filter(t => !t.parentId && t.kind === 'wsl' && t.status === 'running')
+    if (targets.length !== 1) throw Error('Expected one eligible main pane')
+    log.id = targets[0].id
+    const before = run(['read', log.id])
+    if (before.status !== 'running' || before.generation !== targets[0].generation) throw Error('Unstable terminal')
+    log.cursor = before.cursor
+    log.generation = before.generation
+    run(['send-line', log.id], 'ls -A\n')
+    const marker = new RegExp('\\.' + key.slice('wsl-pane-'.length) + '-[a-f0-9]{8}')
+    for (let n = 0; n < 20 && !log.marker; n++) {
+      const after = run(['read', log.id, String(before.cursor)])
+      if (after.generation !== before.generation || after.start !== before.cursor) throw Error('Stale terminal output')
+      log.marker = after.output.match(marker)?.[0]
+      log.command = after.output.includes('ls -A')
+      if (!log.marker) await new Promise(resolve => setTimeout(resolve, 150))
+    }
+  } catch (error) { log.error = error.message.slice(-350) }
+  const path = process.env.COPILOT_HOME + '/' + key
+  fs.writeFileSync(path + '.tmp', JSON.stringify(log))
+  fs.renameSync(path + '.tmp', path + '.json')
+  if (log.marker) console.log('Listing contains ' + log.marker)
+}
+
 function serve() {
   const model = createCheckModelServer({ reply(request) {
     const messages = request.messages ?? []
     const index = messages.findLastIndex(m => m.role === 'user')
-    const key = JSON.stringify(messages[index]?.content ?? '').match(/wsl-tools-(?:open|restart|restore)/)?.[0]
-    if (!key || messages.slice(index + 1).some(m => m.role === 'tool') || !request.tools?.some(t => t.function?.name === 'bash')) {
+    const key = JSON.stringify(messages[index]?.content ?? '').match(/wsl-(?:tools|pane)-(?:open|restart|restore)/)?.[0]
+    const result = messages.slice(index + 1).find(m => m.role === 'tool')
+    if (key?.startsWith('wsl-pane-') && result) {
+      const marker = JSON.stringify(result.content).match(/Listing contains (\.(?:open|restart|restore)-[a-f0-9]{8})/)?.[1]
+      return { role: 'assistant', content: marker ? 'The main pane listed ' + marker : 'No directory listing received.' }
+    }
+    if (!key || result || !request.tools?.some(t => t.function?.name === 'bash')) {
       return { role: 'assistant', content: 'Check the captured browser and terminal results.' }
     }
     const shared = JSON.stringify(messages[index].content).match(/shared=([a-f0-9-]{36})/)?.[1]
-    if (!shared) throw Error('Missing shared terminal ID')
+    const pane = key.startsWith('wsl-pane-')
+    if (!pane && !shared) throw Error('Missing shared terminal ID')
     const context = JSON.stringify(messages.slice(0, index))
     const discovered = ['COPILOT_DESKTOP_BROWSER_HELPER', 'COPILOT_DESKTOP_TERMINAL_HELPER', 'Joining a Desktop meeting from WSL',
-      'restore each setting after the test', 'Report rollback separately from the test result'].map(x => context.includes(x))
-    const command = "node --input-type=module <<'NODE'\nawait (" + probe.toString() + ')(' + JSON.stringify(key) + ',' + JSON.stringify(discovered) + ',' + JSON.stringify(shared) + ')\nNODE'
+      'restore each setting after the test', 'Report rollback separately from the test result',
+      'send-line ID', 'read ID CURSOR', 'Ask which pane if ambiguous'].map(x => context.includes(x))
+    const args = JSON.stringify(pane ? [key, discovered] : [key, discovered, shared])
+    const command = "node --input-type=module <<'NODE'\nawait (" + (pane ? probePane : probe) + ')(...' + args + ')\nNODE'
     return { role: 'assistant', content: null, tool_calls: [{ id: key, type: 'function',
-      function: { name: 'bash', arguments: JSON.stringify({ command, description: 'Check this disposable session’s browser and terminal' }) } }] }
+      function: { name: 'bash', arguments: JSON.stringify({ command, description: pane ? 'Run ls -A in the requested main WSL terminal pane' : 'Check this disposable session’s browser and terminal' }) } }] }
   } })
   model.listen(0, '127.0.0.1', () => console.log(model.address().port))
   process.stdin.resume().once('end', () => { model.closeAllConnections(); model.close() })
 }
 export async function startToolsModel(distro) {
   const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
-  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n' + probe + '\n;(' + serve + ')()'])
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n' + probe + '\n' + probePane + '\n;(' + serve + ')()'])
   const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
   const exited = once(child, 'exit')
   try {
@@ -161,6 +202,37 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       await ipc('toolsAction', id, { type: 'promote', id: shared.id })
       const terminal = await ipc('toolTerminal', id, { action: 'create', kind: 'wsl' })
       const split = await ipc('toolTerminal', id, { action: 'split', id: terminal.id })
+      const marker = linux('pane-marker', temporary, step)
+      const paneKey = 'wsl-pane-' + step
+      const read = (target, cursor = 0) => ipc('toolTerminal', id, { action: 'read', id: target.id, cursor })
+      const before = await read(terminal)
+      await delay(1200)
+      await ipc('writeTab', tab.id, paneKey + ' Run ls -A in the main pane of my Desktop session terminal and read back its output.')
+      await delay(450)
+      await ipc('writeTab', tab.id, '\r')
+      const listing = JSON.parse(await until(() => linux('tools-result', temporary, paneKey), 'CLI terminal listing', 60000))
+      assert.equal(listing.error, undefined)
+      assert.deepEqual(listing.discovered, Array(8).fill(true), 'CLI received the terminal instructions before the first tool request')
+      assert.equal(listing.guide, true)
+      assert.equal(listing.id, terminal.id)
+      assert.equal(listing.generation, before.generation)
+      assert.ok(listing.cursor >= before.cursor)
+      assert.equal(listing.marker, marker)
+      assert.equal(listing.command, true)
+      const fresh = await read(terminal, listing.cursor)
+      assert.equal(fresh.generation, before.generation)
+      assert.equal(fresh.start, listing.cursor)
+      assert.ok(fresh.output.includes(marker))
+      assert.equal(fresh.output.match(/ls -A/g)?.length, 1)
+      for (const sibling of [split, shared]) {
+        const { output } = await read(sibling)
+        assert.ok(!output.includes(marker) && !output.includes('ls -A'))
+      }
+      await until(async () => (await ipc('getTabBacklog', tab.id)).includes('The main pane listed ' + marker), 'CLI readback from the tool response')
+      console.log('Verified CLI sent ls -A once to the main pane and read it back, isolated from split and shared panes:', step, marker)
+      // The main-process backlog reaches us before the visible terminal repaints.
+      await delay(450)
+      await capture('terminal-' + step)
       const url = 'http://127.0.0.1:' + site.address().port + '/wsl-check-' + step
       await ipc('toolsAction', id, { type: 'add', kind: 'browser', url })
       const page = await until(() => webContents.getAllWebContents().find(c => c.getURL() === url && !c.isLoading()), 'real session browser')
@@ -180,7 +252,7 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       console.log(step, result)
       assert.deepEqual([result.BROWSER, result.TERMINAL], [undefined, undefined])
       assert.equal(result.session, true)
-      assert.deepEqual(result.discovered, [true, true, true, true, true], 'Linux CLI received the session helpers and rollback instructions')
+      assert.deepEqual(result.discovered, Array(8).fill(true), 'Linux CLI received the session helpers and rollback instructions')
       assert.equal(result.page, expected)
       if (step === 'open') assert.equal(result.hiddenReason, true)
       assert.equal(result.rejectionClean, true)
@@ -202,6 +274,7 @@ export async function checkSessionTools({ win, ipc, until, phase, click, id, liv
       assert.ok(result.answer?.startsWith('answer-' + name + '-'))
       const observed = await ipc('toolTerminal', id, { action: 'read', id: terminal.id })
       assert.ok(observed.output.includes(result.answer))
+      assert.ok(!observed.output.includes('split-' + name) && !pane.output.includes(result.answer))
       assert.notEqual(result.helper, old)
       old = result.helper
       await capture('tools-' + step)

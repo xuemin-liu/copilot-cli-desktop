@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path'
 import { BrowserTestRejectedError, executeBrowserTest, parseBrowserTest, testBaselinePaths, validateTestPath } from '../cli/browser-test-client.js'
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES } from './browser-test-plan.js'
 import { MAX_TOOL_REPLY } from './wsl-protocol.js'
+import { terminalLineRequest } from './wsl-terminal-line.js'
 
 async function linuxPath(path: string, extension: string): Promise<string> {
   if (!path.startsWith('/') || path !== resolve(path) || /[\\\x00-\x1f]/.test(path) || /^\/mnt\/[a-z]\//i.test(path)
@@ -67,11 +68,12 @@ async function run(kind: string, command: string, args: string[]) {
     let request
     if (command === 'request' && args.length === 1) {
       request = JSON.parse((await input(args[0]!, '.json', 512 * 1024)).toString('utf8').replace(/^\uFEFF/, ''))
-    } else if (command === 'list' && !args.length) request = { action: command }
+    } else if (command === 'send-line') request = await terminalLineRequest(args, process.stdin)
+    else if (command === 'list' && !args.length) request = { action: command }
     else if (command === 'interrupt' && args.length === 1) request = { action: command, id: args[0] }
     else if (command === 'read' && (args.length === 1 || args.length === 2 && /^\d+$/.test(args[1]!))) {
       request = { action: command, id: args[0], cursor: args.length === 2 ? Number(args[1]) : undefined }
-    } else throw new Error('Use list, read ID [cursor], request /tmp/input.json or interrupt ID.')
+    } else throw new Error('Use list, read ID [cursor], send-line ID (one line on stdin), request /tmp/input.json or interrupt ID.')
     return send({ kind, request })
   }
   if (kind !== 'browser') throw new Error('Unknown session helper.')

@@ -38,9 +38,13 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
       <h4>Browser and terminal helpers</h4>
       {cli !== 'copilot' ? <p>These helpers require Copilot CLI with shell access in WSL.</p>
         : tools === 'restricted' ? <p>This session is restricted. Start a regular Copilot session with shell access to enable the helpers.</p>
-        : tools !== 'ready' ? <p>Helpers disconnected. Restart this session and check the launch log.</p>
-        : <p>Open the web app in Browser, then ask Copilot to inspect the page or run a UI test.
-          Open a WSL terminal in this session to let Copilot send commands. Shared and SSH terminals are excluded.</p>}
+        : tools !== 'ready' ? <p>Helpers disconnected. Restart this Copilot session to reconnect. If that fails, check the launch log.</p>
+        : <>
+          <p>Open a <strong>WSL terminal</strong> in this session. Choose <strong>Connect</strong> or <strong>Reconnect</strong> if shown.
+            Ask Copilot to “Run <code>ls -A</code> in my session terminal and read back the result.”</p>
+          <p>If several panes are open, name the tab or split. Shared workspace and SSH terminals are excluded.</p>
+          <p>Open the web app in Browser, then ask Copilot to inspect the page or run a UI test.</p>
+        </>}
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>

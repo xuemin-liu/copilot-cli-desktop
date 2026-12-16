@@ -73,25 +73,42 @@ tracked in [vendor/myterminal](../vendor/myterminal/UPSTREAM.md).
 
 ## Copilot in a native WSL workspace
 
-Open a **WSL terminal** in a shell-enabled Copilot session. Ask Copilot to run a command in that terminal
-and read back the result. The agent uses its own Linux shell tool to run the following commands.
-The interactive terminal itself does not need a helper or a Windows token.
+Open a **WSL terminal** in a Copilot session with shell access. Try asking “Run `ls -A` in my
+session terminal and read back the result.” If more than one pane is open, name the tab and say
+whether to use the main pane or its split. The helper lists eligible panes without reporting focus.
+
+Select **WSL · distribution** in the session header to check helper availability. For a restricted
+session, start a regular Copilot session with shell access. If the helpers are disconnected, restart
+the Copilot session. If the terminal itself is disconnected, click **Connect** on its tab. After
+an exit or error, click **Reconnect**. A shared workspace terminal (including one moved out of the
+session), another session’s pane, an SSH connection or a Windows shell is outside this helper’s scope.
+
+Copilot calls the helper from its Linux shell tool. The command runs in the chosen Desktop pane.
+The pane itself needs no helper or Windows token. The following example applies only to native WSL
+Copilot sessions. Substitute the intended pane ID from `list` and the cursor from the pre-send `read`.
 
 ```sh
 cat "$COPILOT_DESKTOP_TERMINAL_GUIDE"
 sh "$COPILOT_DESKTOP_TERMINAL_HELPER" list
-# Replace TERMINAL_ID with the id of the intended terminal or split pane.
-request=$(mktemp /tmp/terminal-XXXXXX.json)
-printf '%s\n' '{"action":"write","id":"TERMINAL_ID","text":"pwd\r"}' > "$request"
-sh "$COPILOT_DESKTOP_TERMINAL_HELPER" request "$request"
 sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID
+# Continue only at a clear, idle shell prompt in the requested running pane.
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" send-line TERMINAL_ID <<'COMMAND'
+ls -A
+COMMAND
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID CURSOR
 ```
 
-The JSON escape `\r` sends Enter. Input goes immediately to the program running in that pane, outside the
-CLI's own shell environment. Check output before retrying. Use `interrupt TERMINAL_ID` for Ctrl+C.
-Only this session's terminals in its distribution are eligible. Moving a tab to the workspace removes
-access to both panes. Shared, SSH and Windows terminals, creation, broadcast and closing are excluded.
-Use an absolute Linux path for the request. Restart the session if the helper disconnected.
+`send-line` accepts a single nonblank UTF-8 line of up to 63,999 bytes without control characters
+and adds one Enter. The quoted delimiter keeps expansion in the target shell. Input goes directly
+to the running program. Stop if the target is unclear, busy, or waiting for credentials or confirmation.
+
+A write receipt confirms delivery. Read again for completion. If the generation changes, the cursor
+is invalid or output has been dropped (`start` exceeds the cursor), inspect the pane again without
+a cursor. Never automatically resend a command after a timeout or reconnect.
+
+For raw input, `request` still accepts an absolute path to a private JSON file on Linux storage,
+for example `{"action":"write","id":"TERMINAL_ID","text":"pwd\r"}`. Here `\r` sends Enter.
+Use `interrupt TERMINAL_ID` for Ctrl+C. The helper cannot create, reconnect, broadcast to or close terminals.
 The commands below for managing other kinds of terminal apply to local projects.
 
 ## CLI and shell access

@@ -4,6 +4,23 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { WslSessionInfo } from '../renderer/components/WslSessionInfo.js'
 import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
 
+test('WSL helper guidance distinguishes a missing bridge, a restricted session and a disconnected pane', () => {
+  for (const detached of [false, true]) {
+    const render = (tools: 'ready' | 'restricted' | 'restart', cli: 'copilot' | 'codex' = 'copilot') =>
+      renderToStaticMarkup(<WslSessionInfo distro="Rocky10" cli={cli} tools={tools} detached={detached} />)
+        .replace(/<[^>]*>/g, '')
+    const ready = render('ready')
+    assert.match(ready, /WSL terminal.*Connect.*Reconnect.*ls -A.*session terminal/)
+    assert.match(ready, /tab or split.*Shared workspace and SSH/)
+    assert.match(render('restricted'), /restricted.*shell access/)
+    assert.match(render('restart'), /Restart this Copilot session.*launch log/)
+    assert.match(render('ready', 'codex'), /require Copilot CLI with shell access/)
+    for (const unavailable of [render('restart'), render('restricted'), render('ready', 'codex')]) {
+      assert.doesNotMatch(unavailable, /ls -A/)
+    }
+  }
+})
+
 test('WSL toolbar help describes the controls for this CLI and window without offering unavailable actions', () => {
   for (const cli of SESSION_CLIS) {
     for (const detached of [false, true]) {
