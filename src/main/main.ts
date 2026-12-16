@@ -9576,13 +9576,42 @@ function scheduleMeetingPump(delayMs = 1_000): void {
   meetingPumpTimer.unref()
 }
 
+const stoppedMeetingSession = 'This session is stopped. Resume it from the desktop, then ask to start the meeting again.'
+const meetingStartFailures = {
+  'missing-tab': 'This session is not open in the desktop.',
+  'missing-session': 'Desktop cannot find the process for this tab. Check the tab and ask again.',
+  replaced: 'The session in this tab was replaced. Ask to start the meeting again in the current conversation.',
+  'approval-needed': 'This session has a pending approval. Answer the prompt in the session tab, then ask to start the meeting again.',
+  starting: 'This session is still starting. Wait for it to start, then ask again.',
+  stopping: 'This session is stopping. Wait for it to finish before trying again.',
+  dormant: stoppedMeetingSession,
+  completed: stoppedMeetingSession,
+  crashed: stoppedMeetingSession,
+}
+
+function rejectMeetingStart(reason: keyof typeof meetingStartFailures): MeetingResponse {
+  // Only fixed reason codes belong here. Neither the request nor terminal output is safe to log.
+  void writeAppLog(`Meeting start rejected: ${reason}`).catch(() => {})
+  return { ok: false, message: meetingStartFailures[reason] }
+}
+
+function rejectMissingMeetingSession(tab: DesktopSessionTab | undefined): MeetingResponse {
+  if (!tab || tab.remote || tab.wslDistro) return rejectMeetingStart('missing-tab')
+  const { status } = tab
+  return rejectMeetingStart(status === 'running' || status === 'approval-needed' ? 'missing-session' : status)
+}
+
 async function validateMeetingCallerBinding(
   tabId: string,
   command: MeetingCommand,
   request: MeetingRequest,
 ): Promise<{ ok: true; currentTab: DesktopSessionTab; callerSession: PtySession | undefined } | { ok: false; response: MeetingResponse }> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  if (!tab || tab.wslDistro || tab.remote) return { ok: false, response: { ok: false, message: 'This session is not open in the desktop.' } }
+  const unavailable = (reason: 'missing-tab' | 'replaced') => ({
+    ok: false as const,
+    response: command === 'start' ? rejectMeetingStart(reason) : { ok: false, message: meetingStartFailures['missing-tab'] },
+  })
+  if (!tab || tab.wslDistro || tab.remote) return unavailable('missing-tab')
   const committedSessionId = tab.lastSessionId
   const canRebind = command === 'start' || command === 'join'
   try {
@@ -9592,8 +9621,17 @@ async function validateMeetingCallerBinding(
     const callerSession = managedTabs.get(tabId)?.session
     if (canRebind || command === 'retry-reviewer' || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
     const currentTab = tabsState.tabs.find(candidate => candidate.id === tabId)
-    if (!currentTab || currentTab.remote || managedTabs.get(tabId)?.session !== callerSession) {
-      return { ok: false, response: { ok: false, message: 'This session is not open in the desktop.' } }
+    if (!currentTab || currentTab.remote || (command === 'start' && currentTab.wslDistro)) return unavailable('missing-tab')
+    const currentSession = managedTabs.get(tabId)?.session
+    if (command === 'start' && !currentSession) return { ok: false, response: rejectMissingMeetingSession(currentTab) }
+    if (currentSession !== callerSession) return unavailable('replaced')
+    if (command === 'start') {
+      // A stopped tab may no longer have a process or binding. For live sessions, verify
+      // the caller's identity below before reporting any pending approval or transition.
+      const status = callerSession?.status
+      if (status === 'dormant' || status === 'completed' || status === 'crashed') {
+        return { ok: false, response: rejectMeetingStart(status) }
+      }
     }
     if (!canRebind && (currentTab.lastSessionId !== committedSessionId ||
       (request.sessionId !== undefined && request.sessionId !== currentTab.lastSessionId))) {
@@ -9996,7 +10034,10 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       }
       case 'start': {
         const session = callerSession
-        if (!session || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return { ok: false, message: 'This session is not running. Resume it from the desktop.' }
+        const currentSession = managedTabs.get(tabId)?.session
+        if (!currentSession) return rejectMissingMeetingSession(tabsState.tabs.find(tab => tab.id === tabId))
+        if (!session || currentSession !== session) return rejectMeetingStart('replaced')
+        if (session.status !== 'running') return rejectMeetingStart(session.status)
         if (request.sessionId === undefined && !session.sessionBindingReady) {
           return { ok: false, message: meetingRecipientPause(session) === 'retained'
             ? 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.'

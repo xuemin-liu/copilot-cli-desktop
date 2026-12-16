@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { build } from 'esbuild'
+import { detectApprovalPrompt } from './approval-heuristic.js'
 import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
 import type { DesktopState, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
@@ -184,6 +185,7 @@ interface Harness {
   makeBindingUnreadable(tabId:string):void
   corruptHandoff(tabId:string,corrupt?:boolean):void
   followupReadyFor(tabId:string):boolean
+  meetingStartFailures: Record<string, string>
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
     options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
   seedFailedReviewer(tabId: string, profileId: string, projectPath: string): void
@@ -1056,6 +1058,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const seat = group.seats.get('seat-a');
             meetingReviewers.failSeat(seat, seat.generation, 'Did not join.');
           },
+          meetingStartFailures,
           meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
             const { signal, startReceipt, ...details } = options;
             return handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null, ...details,
@@ -1599,6 +1602,109 @@ test('meeting start reads pending explicit requests after resume and repeated re
   assert.equal(desktop.ok, false)
   assert.match(desktop.message, /Desktop-generated turn/)
   assert.doesNotMatch(desktop.message, /PRIVATE/)
+}))
+
+test('meeting start after closing a meeting ignores repeated prose redraws but blocks a real approval', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const host = await h.createMain()
+  const tabId = host.activeTabId!
+  const sessionId = host.tabs[0]!.lastSessionId!
+  const path = join(directory, 'session-state', sessionId, 'events.jsonl')
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, line('session.start', { sessionId, startTime: new Date().toISOString() }))
+  await writeFile(join(dirname(path), 'inuse.11.lock'), '')
+  h.configureBinding(tabId, 10, [10, 11])
+  // The CLI may display a helper rejection in the same terminal we scan.
+  for (const [reason, message] of Object.entries(h.meetingStartFailures)) {
+    assert.equal(detectApprovalPrompt(message), false, reason)
+    assert.equal(/resume/i.test(message), ['dormant', 'completed', 'crashed'].includes(reason), reason)
+  }
+  const start = (hint?: string) => h.meetingCommand(tabId, 'start', hint, 'PRIVATE post', { topic: 'PRIVATE topic' })
+  const pty = h.spawns[0]!
+  for (const turn of ['control', 'redraw', 'retry', 'approval']) {
+    await h.request('desktop:write-tab', tabId, 'start a meeting\r')
+    await appendFile(path, line('user.message', { content: 'start a meeting', interactionId: turn }))
+    await h.refreshRecords(tabId)
+    if (turn === 'approval') {
+      pty.emitData('PRIVATE output\r\nDo you want to allow this tool call?\r\n')
+      for (const hint of [undefined, sessionId]) {
+        const response = await start(hint)
+        assert.equal(response.ok, false)
+        assert.match(response.message, /approval/i)
+        assert.doesNotMatch(response.message, /resume|PRIVATE/i)
+      }
+      assert.ok(!(await h.request('desktop:get-state')).meetings?.some(meeting => meeting.stage !== 'closed'))
+      await h.request('desktop:write-tab', tabId, 'n\r')
+    } else if (turn !== 'control') {
+      // No input or idle transition between the redraw and start to clear a false badge.
+      for (let i = 0; i < 2; i++) {
+        pty.emitData('\x1b[2K\rPRIVATE draft needs your app')
+        pty.emitData('roval before publication.\r\n\x1b[?25h')
+      }
+    }
+    const opened = await start(turn === 'retry' ? undefined : sessionId)
+    assert.equal(opened.ok, true, opened.message)
+    assert.equal((await h.meetingCommand(tabId, 'end')).ok, true)
+  }
+  // A foreign hint invalidates the current binding. Check it only after the positive control.
+  pty.emitData('Do you want to allow this tool call?')
+  assert.match((await start(FORK)).message, /could not be bound/)
+  await h.flushAppLog()
+  const log = await readFile(join(directory, 'logs', 'app.log'), 'utf8')
+  assert.match(log, /Meeting start rejected: approval-needed/)
+  assert.doesNotMatch(log, /PRIVATE/)
+}))
+
+test('meeting start distinguishes a replaced process, a dormant tab and a closed tab', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const host = await h.createMain()
+  const tabId = host.activeTabId!
+  const sessionId = host.tabs[0]!.lastSessionId!
+  const startDuring = (transition: 'desktop:restart-tab' | 'desktop:unload-tab') => {
+    h.configureBinding(tabId, 10, [10, 11])
+    const reader = h.bindingReader(tabId)
+    const read = reader.read.bind(reader)
+    reader.read = async (current, requested) => {
+      if (requested === sessionId) {
+        reader.read = read
+        await h.request(transition, tabId)
+      }
+      return read(current, requested)
+    }
+    return h.meetingCommand(tabId, 'start', sessionId)
+  }
+  const replaced = await startDuring('desktop:restart-tab')
+  assert.equal(replaced.ok, false)
+  assert.match(replaced.message, /replaced/i)
+  assert.doesNotMatch(replaced.message, /resume/i)
+  const checkStopped = async () => {
+    for (const hint of [undefined, sessionId]) {
+      const stopped = await h.meetingCommand(tabId, 'start', hint)
+      assert.equal(stopped.ok, false)
+      assert.match(stopped.message, /resume/i)
+    }
+  }
+  h.spawns.at(-1)!.emitExit()
+  await waitFor(() => h.request('desktop:get-state'), state => state.tabs[0]?.status === 'completed', 'session exit')
+  await checkStopped()
+  await h.request('desktop:restart-tab', tabId)
+  const unloaded = await startDuring('desktop:unload-tab')
+  assert.equal(unloaded.ok, false)
+  assert.match(unloaded.message, /resume/i)
+  await checkStopped()
+  await h.request('desktop:close-tab', tabId)
+  const missing = await h.meetingCommand(tabId, 'start')
+  assert.equal(missing.ok, false)
+  assert.match(missing.message, /not open/i)
+  assert.doesNotMatch(missing.message, /resume/i)
+  await h.flushAppLog()
+  const log = await readFile(join(directory, 'logs', 'app.log'), 'utf8')
+  for (const reason of ['replaced', 'completed', 'dormant', 'missing-tab']) {
+    assert.ok(log.includes('Meeting start rejected: ' + reason), reason)
+  }
 }))
 
 test('only the bound native host can retry a hidden seat and see a background launch failure', async () => fixture(async (h, directory) => {
