@@ -99,6 +99,11 @@ async function readManagedMarker(markerPath: string): Promise<ManagedSkillMarker
   return null
 }
 
+export function managedSkillMarker(skill: PrWorkflowSkillName, sha256: string): string {
+  const marker: ManagedSkillMarker = { managedBy: MANAGED_BY, skill, sha256 }
+  return JSON.stringify(marker, null, 2) + '\n'
+}
+
 async function writeManagedSkill(
   skillDir: string,
   skillName: PrWorkflowSkillName,
@@ -106,13 +111,8 @@ async function writeManagedSkill(
   sourceSha256: string,
 ): Promise<void> {
   await mkdir(skillDir, { recursive: true })
-  const marker: ManagedSkillMarker = {
-    managedBy: MANAGED_BY,
-    skill: skillName,
-    sha256: sourceSha256,
-  }
   await writeFileAtomic(join(skillDir, 'SKILL.md'), sourceContent)
-  await writeFileAtomic(join(skillDir, MANAGED_SKILL_MARKER_FILE), `${JSON.stringify(marker, null, 2)}\n`)
+  await writeFileAtomic(join(skillDir, MANAGED_SKILL_MARKER_FILE), managedSkillMarker(skillName, sourceSha256))
 }
 
 async function allocateBackupPath(backupsDir: string, baseName: string): Promise<string> {

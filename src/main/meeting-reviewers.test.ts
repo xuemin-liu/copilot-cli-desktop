@@ -262,6 +262,17 @@ test('what a hidden reviewer is told holds its credential, the rules, and what i
   assert.match(line, /meeting-reviewer\.md/)
 })
 
+test('a posts-only review labels the material without assigning a project path', () => {
+  const registry = new MeetingReviewerRegistry()
+  const options = { reviewers: resolvedReviewers(['copilot']), allowAll: false, projectPath: '' }
+  const group = registry.create({ ...options, meetingId: 'K7QF', hostTabId: 'tab', profileId: 'p1' })
+  assert.equal(group.projectPath, '')
+  assert.equal(registry.view(group).repository, 'Meeting posts and patches')
+  const detail = meetingReviewerConsentDetail({ ...options, allowAllFlags: {}, commit: null, hasChanges: false })
+  assert.match(detail, /empty folder without a project checkout/)
+  assert.doesNotMatch(detail, /check out in ,/)
+})
+
 test('the consent names the reviewers, what they are given, where it goes, and what full access means', () => {
   const flags = { claude: '--dangerously-skip-permissions', codex: '--dangerously-bypass-approvals-and-sandbox' }
   const on = meetingReviewerConsentDetail({ reviewers: resolvedReviewers(['claude', 'codex']), allowAll: true, allowAllFlags: flags, commit: 'abcdef0123456789'.padEnd(40, '0'), projectPath: 'D:\\api', hasChanges: true })

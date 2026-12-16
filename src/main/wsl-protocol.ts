@@ -7,6 +7,10 @@ import type { SessionLaunchConfig } from './session-launch.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { ResumeMode } from './resume-args.js'
 import type { GitTrustStore } from './git-trust.js'
+import type { PrWorkflowSkillName } from './bundled-skills.js'
+import type { WslSkillBundle } from './wsl-skills.js'
+import type { WslRevision } from './wsl-review-repo.js'
+import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 
 export interface WslSession {
   cli: SessionCli
@@ -24,22 +28,43 @@ export interface LinuxCommand {
   version: string
   sessionId: string | null
   warning: string | null
+  workflows?: { tools: string; installed: PrWorkflowSkillName[] }
 }
 
-/** Only the private relay for a live Copilot launch can send these messages. */
+/** Only relay the classification and position of a Linux user prompt, never the session log. */
+export interface WslHostPrompt {
+  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
+  offset: number
+  asked?: PrReviewAndFixRequest
+}
+
+export type WslPrAction =
+  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt }
+  | { action: 'round'; head: string; base: string; text: string }
+  | { action: 'status' | 'finish' | 'stop' }
+  | { action: 'wait'; seconds: number }
+  | { action: 'round-limit'; recordId: string }
+
+/** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
+  | ({ command: 'pr-reviewers' } & WslPrAction)
   | { command: 'join'; id: string; role: string | null; offset: number }
-  | { command: 'status' | 'next' | 'leave' }
+  | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
   | { command: 'show'; name: string; round: number; offset: number }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; prompt: WslHostPrompt }
+  | { command: 'round' | 'propose-close'; text: string; changes: boolean }
+  | { command: 'retry-reviewer'; seatId: string }
 
 export interface WslMeetingResponse { ok: boolean; message: string }
 
 export type WslRequest =
   | { op: 'browse'; path: string | null }
-  | { op: 'meeting'; sessionId: string }
+  | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
+  | { op: 'meeting-changes' }
+  | { op: 'review-revision'; deliveryBranch?: string }
   | { op: 'clis' }
-  | { op: 'launch'; session: WslSession }
+  | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }
@@ -49,6 +74,8 @@ export type WslRequest =
 interface Responses {
   browse: WslDirectory
   meeting: string
+  'meeting-changes': string
+  'review-revision': WslRevision
   clis: SessionCliChoice[]
   launch: LinuxCommand
   discovery: string | null

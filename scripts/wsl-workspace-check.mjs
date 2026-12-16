@@ -2,13 +2,16 @@
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
-import { checkMeeting, startMeetingModel } from './wsl-meeting-check.mjs'
+import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
+import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
+import { installMeetingReviewerStub } from './review-meeting-stub.mjs'
+import { startReviewForge } from './wsl-pr-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
@@ -26,6 +29,7 @@ function fixture() {
   const base = action === 'create' ? fs.mkdtempSync('/tmp/desktop-wsl-') : path
   if (!/^\/tmp\/desktop-wsl-[a-zA-Z0-9]{6}$/.test(base) || fs.realpathSync(base) !== base || name.includes('/')) throw Error('Invalid test directory.')
   const root = base + '/' + name
+  const git = (...args) => execFileSync('git', args, { cwd: root, env: { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1' } })
   if (action === 'home') return process.stdout.write(fs.realpathSync(require('node:os').homedir()))
   if (action === 'cleanup') {
     fs.rmSync(base, { recursive: true })
@@ -40,7 +44,6 @@ function fixture() {
       fs.writeFileSync(root + '/large.txt', Buffer.alloc(2 * 1024 * 1024 + 1, 'a'))
       fs.writeFileSync(base + '/private', 'outside')
       fs.symlinkSync('../private', root + '/outside.txt')
-      const git = (...args) => execFileSync('git', args, { cwd: root, env: { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1' } })
       git('init', '-q', '-b', 'main')
       git('config', 'user.name', 'Desktop check')
       git('config', 'user.email', 'check@example.invalid')
@@ -70,9 +73,24 @@ function fixture() {
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
   if (action === 'trust') {
     fs.mkdirSync(base + '/copilot-home')
+    for (const text of ['wsl-opening', 'wsl-answer', 'wsl-agreed']) fs.writeFileSync(base + '/copilot-home/' + text, text)
     return fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root] }), { flag: 'wx' })
   }
+  if (action === 'origin') return git('remote', 'add', 'origin', process.argv[4])
+  if (action === 'bundle') {
+    git('mv', 'a.txt', 'lower.txt')
+    git('commit', '-q', '-m', 'Windows-compatible test tree', '--only', 'a.txt', 'lower.txt')
+    git('bundle', 'create', base + '/test.bundle', 'main')
+    return process.stdout.write(fs.readFileSync(base + '/test.bundle').toString('base64'))
+  }
+  if (action === 'review-input') {
+    fs.writeFileSync(base + '/copilot-home/targets', process.argv[4] + '\n')
+    return fs.writeFileSync(base + '/copilot-home/plan', '<!-- deliver-pr {"repository":"org/repo","base":"main","head":"feat/task"} -->\nTest plan')
+  }
+  if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
+  if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
+  if (action === 'reviewed') return process.stdout.write(String(fs.existsSync(root + '/reviewed')))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -91,8 +109,13 @@ function fixture() {
       const directory = session && base + '/copilot-home/session-state/' + session.split('=')[1]
       const stored = !!directory && fs.existsSync(directory + '/workspace.yaml')
       const helper = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_MEETING_HELPER='))?.split('=')[1]
+      const tools = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_PR_TOOLS='))?.split('=')[1]
+      const state = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_PR_STATE='))?.split('=')[1]
+      const workflows = base + '/copilot-home/.copilot-desktop-workflows/'
+      const native = !!tools && tools.startsWith(workflows) && /^[a-f0-9]{64}$/.test(tools.slice(workflows.length))
+        && state === workflows + 'state' && fs.existsSync(tools + '/pr-poll.mjs')
       processes.push({ pid, worker, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored, helper,
-        leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || env.includes('COPILOT_DESKTOP_PR_TOOLS=') })
+        native, leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || (!!(tools || state) && (worker || !native)) })
     } catch { /* short-lived process */ }
   }
   process.stdout.write(JSON.stringify(processes))
@@ -120,11 +143,14 @@ if (!process.versions.electron) {
   const base = linux('create')
   let model
   try {
-    if (phase === '--meetings') model = await startMeetingModel(distro)
+    if (phase === '--meetings') {
+      await installMeetingReviewerStub(directory)
+      model = await startMeetingModel(distro)
+    }
     for (const step of ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
       const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? ''], { env, stdio: 'inherit', windowsHide: true })
-      const timer = setTimeout(() => child.kill(), 180_000)
+      const timer = setTimeout(() => child.kill(), model ? 300_000 : 180_000)
       try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0) }
       finally {
         clearTimeout(timer)
@@ -180,13 +206,42 @@ if (!process.versions.electron) {
   // Simulate a Windows host with no Copilot. Keep the actual distro and its native tools.
   process.env.COPILOT_HOME = join(workdir, 'copilot-home')
   process.env.COPILOT_DISABLE_KEYTAR = '1'
+  const gitBin = port ? dirname(execFileSync('where.exe', ['git.exe'], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)[0]) : ''
   process.env.PATH = join(process.env.SystemRoot, 'System32')
+  if (port) {
+    process.env.PATH = join(workdir, 'bin') + ';' + gitBin + ';' + process.env.PATH
+    process.env.E2E_STUB_DUMP_DIR = join(workdir, 'stub-dumps')
+    process.env.ANTIGRAVITY_GEMINI_DIR = join(workdir, 'gemini-home')
+    process.env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
+    await mkdir(process.env.ANTIGRAVITY_GEMINI_DIR, { recursive: true })
+  }
   for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
-  const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+  const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
+  const forge = port && phase === 'open' ? await startReviewForge(workdir, linux, temporary) : null
   if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+    ...(forge ? { profiles: [{ ...createWorkspaceProfile(forge.project), manualSessionStart: true }] } : {}),
+    ...(port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: true } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
+  const question = dialog.showMessageBox.bind(dialog)
+  const approvals = []
+  dialog.showMessageBox = async (owner, options) => {
+    if (forge && options?.title === 'Temporary PR reviewers' && options.message.includes('org/repo')) {
+      approvals.push(options.title)
+      return { response: 1, checkboxChecked: false }
+    }
+    if (port && options?.title === 'Hidden meeting reviewers' && options.detail.includes('Antigravity CLI')) {
+      approvals.push(options.title)
+      return { response: 1, checkboxChecked: false }
+    }
+    if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
+      if (options.message.includes('another review round')) forge?.approveRound(options.detail)
+      approvals.push(options.message)
+      return { response: 1, checkboxChecked: false }
+    }
+    return question(owner, options)
+  }
   let win
   const ui = code => win.webContents.executeJavaScript(code)
   const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
@@ -305,6 +360,7 @@ if (!process.versions.electron) {
       console.log('Linux Copilot found. Checking files and Git.')
       await checkFiles(id)
       await checkGit(id)
+      if (forge) await forge.prepare()
       await checkTerminal(id)
       await click('.workspace-new-session:enabled')
       await element('.input-dialog-actions button[type=submit]:enabled')
@@ -328,6 +384,8 @@ if (!process.versions.electron) {
     assert.ok(tab.lastSessionId)
     const proc = await until(() => processes().find(p => p.session), 'Linux CLI in project')
     assert.ok(proc.isolated)
+    assert.deepEqual(tab.wslSkills, PR_WORKFLOW_SKILL_NAMES)
+    assert.ok(proc.native)
     assert.match(proc.helper ?? '', /^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/)
     assert.ok(processes().every(p => !p.leaked))
     if (phase === 'open') {
@@ -398,12 +456,20 @@ if (!process.versions.electron) {
     }
     const expectButtons = async () => {
       await element(trigger)
-      for (const name of ['.session-git-toggle', '.session-browser-toggle', '[title="Open in new window"]', '.session-restart', '.session-close']) {
+      for (const name of ['.bundled-skills-toggle', '.session-git-toggle', '.session-browser-toggle', '[title="Open in new window"]', '.session-restart', '.session-close']) {
         assert.ok(await ui(`${select(header + ' ' + name)}?.getClientRects().length`), name)
       }
-      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .bundled-skills, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
     }
     await expectButtons()
+    await assert.rejects(ipc('skillPacks', tab.id), /local session/)
+    await click(header + ' .bundled-skills-toggle')
+    await element(header + ' .bundled-skills-menu')
+    assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES)
+    assert.ok(await ui("!document.querySelector('.manage-skill-packs')"))
+    await capture('skills')
+    key('Escape')
+    await until(() => ui("!document.querySelector('.bundled-skills-menu')"), 'close WSL skills')
     assert.ok((await ui(`${select(trigger)}.getAttribute('aria-label')`)).includes(name))
     await ui(`${select(trigger)}.focus()`)
     key('Space')
@@ -439,7 +505,7 @@ if (!process.versions.electron) {
     await bounds(win, header)
     win.setContentSize(860, 580)
     await until(() => ui(`!${select(open)} && !${select(header)}.getClientRects().length`), 'tools takeover closes WSL details')
-    await click('.workspace-tools [aria-label="Hide tabs"]')
+    await click('.workspace-tools:not([hidden]) [aria-label="Hide tabs"]')
     await element(tabs + '[aria-expanded=false]')
     await expectButtons()
     // Stress the label at a narrow width without requiring a second registered distribution.
@@ -467,8 +533,34 @@ if (!process.versions.electron) {
     await until(() => popup(`Boolean(${select(open)})`), 'detached WSL details')
     await writeFile(join(workdir, 'toolbar-detached.png'), (await detached.webContents.capturePage()).toPNG())
     await bounds(detached, '.session-window .session-pane-header')
+    await popup('document.querySelector(".wsl-info-toggle").click(); document.querySelector(".bundled-skills-toggle").click()')
+    await until(() => popup('document.querySelectorAll(".bundled-skills-item:enabled").length === 9 && !document.querySelector(".manage-skill-packs")'), 'detached WSL skills')
+    await writeFile(join(workdir, 'skills-detached.png'), (await detached.webContents.capturePage()).toPNG())
     await ipc('dockTab', tab.id)
     await expectButtons()
+    if (port) {
+      await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'Linux Copilot prompt')
+      await click(header + ' .bundled-skills-toggle')
+      await element('.bundled-skills-item')
+      await ui("[...document.querySelectorAll('.bundled-skills-item')].find(b => b.querySelector('.bundled-skills-name').textContent === 'host-meeting').click()")
+      await element('.bundled-skills-override')
+      await until(() => ui("document.querySelector('.bundled-skills-override').getBoundingClientRect().bottom <= innerHeight"), 'visible skill confirmation')
+      await click('.bundled-skills-override')
+      await until(async () => stripScreen((await ipc('getTabSnapshot', tab.id)).data).includes('/host-meeting'), 'invocation in the Linux prompt')
+      await capture('skill-inserted')
+      assert.deepEqual(approvals, [], 'Inserting a skill never submits it')
+      await checkHosting(ipc, tab, until)
+      assert.deepEqual(approvals, ['Host a review meeting from WSL?', 'Share uncommitted Linux changes with this meeting?'])
+      await until(() => linux('voted', temporary) === 'true', 'Linux CLI received positive close')
+      await checkReviewHosting(ipc, tab, until)
+      await until(() => linux('reviewed', temporary) === 'true', 'Linux CLI received hidden reviewer vote')
+      assert.deepEqual(approvals.slice(2), ['Host a meeting with Desktop reviewers?', 'Hidden meeting reviewers'])
+      await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'WSL reviewer area cleanup')
+      await forge.check(ipc, tab, until)
+      assert.equal(approvals.filter(a => a === 'Temporary PR reviewers').length, 2)
+      assert.equal(approvals.filter(a => a.startsWith('Use this Windows checkout')).length, 4)
+      await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'PR worktree cleanup')
+    }
     const project = (await ipc('toolsState')).projects.find(p => p.profileId === tab.workspaceProfileId)
     const git = project.tabs.find(t => t.kind === 'git')
     await ipc('toolsAction', project.profileId, { type: 'close', id: git.id })
@@ -575,6 +667,7 @@ if (!process.versions.electron) {
   }
   void run().catch(async error => {
     console.error(error)
+    if (forge) console.error(approvals)
     if (win) await capture('failure').catch(() => {})
     app.exit(1)
   })

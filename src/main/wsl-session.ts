@@ -9,6 +9,8 @@ import { isForkSessionId } from './copilot-rpc.js'
 import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import type { WslSession } from './wsl-protocol.js'
+import { readWslSkillBundle } from './wsl-skills.js'
+import { PR_WORKFLOW_SKILL_NAMES } from './bundled-skills.js'
 
 /** Snapshot the guest store before the PTY starts. Keep it on the same connection for the entire scan. */
 export function wslSessionDiscovery(client: WslClient, cli: 'codex' | 'antigravity', taken: string[]): SessionIdDiscovery {
@@ -56,15 +58,21 @@ export function wslSessionDiscovery(client: WslClient, cli: 'codex' | 'antigravi
 }
 
 export async function prepareWslSession(client: WslClient, request: WslSession, taken: string[], dimensions?: { cols: number; rows: number },
-  meeting?: (session: PtySession) => WslMeetingEndpoint) {
+  meeting?: (session: PtySession) => WslMeetingEndpoint, bundle?: { tools: string; explicitOnly: boolean }) {
   const { cli } = request
-  const command = await client.call({ op: 'launch', session: request })
+  const restricted = cli === 'copilot' && request.preset === 'read-only'
+  const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
+  const command = await client.call({ op: 'launch', session: request, ...(skills ? { skills } : {}) })
   // The PTY backend intercepts Desktop worktree flags on the host. A guest must never request one.
   if (!validLinuxRoot(command.program) || !Array.isArray(command.args)
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
     || (command.sessionId !== null && !isForkSessionId(command.sessionId))
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
-  const launch = wslLaunch(client.target, command.program, command.args)
+  const workflows = skills && command.workflows
+  const tools = workflows?.tools
+  const wslSkills = tools && Array.isArray(workflows.installed)
+    ? PR_WORKFLOW_SKILL_NAMES.filter(name => workflows.installed.includes(name)) : []
+  const launch = wslLaunch(client.target, command.program, command.args, undefined, tools)
   await checkDistribution(client.target)
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
@@ -76,7 +84,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     // Replace the merged host env at the final boundary, including for restarts.
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
-      if (!meeting || cli !== 'copilot' || request.preset === 'read-only' || !command.sessionId) return spawnNodePty(file, args, isolated)
+      if (!meeting || restricted || (cli === 'copilot' && !command.sessionId)) return spawnNodePty(file, args, isolated)
       // Restart prepares twice. Only here has the previous process finished flushing its session log.
       let stopping = false
       const warn = () => session.emit('log', '\r\nWSL meetings are unavailable. Restart this tab to reconnect.\r\n')
@@ -86,8 +94,8 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       const timeout = setTimeout(() => relay.close(), 15_000)
       try {
         options.signal?.throwIfAborted()
-        const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId })
-        args = wslLaunch(client.target, command.program, command.args, dir).args
+        const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
+        args = wslLaunch(client.target, command.program, command.args, dir, tools).args
       } catch {
         if (!stopping) relay.close()
         options.signal?.throwIfAborted()
@@ -105,7 +113,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     session,
     config: {
       cliVersion: command.version, sessionPermissionPreset: cli === 'copilot' ? request.preset : null,
-      sessionPermissionMode: null, permissionWarning: command.warning, canFork: false,
+      sessionPermissionMode: null, permissionWarning: command.warning, canFork: false, wslSkills,
     },
   }
 }

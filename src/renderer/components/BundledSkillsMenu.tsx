@@ -5,6 +5,7 @@ import {
   BUNDLED_SKILL_INFO,
   PR_WORKFLOW_SKILL_NAMES,
   bundledSkillsUnavailableReason,
+  linuxSkillProblem,
   skillUsageExample,
   type PrWorkflowSkillName,
 } from '../../main/bundled-skills.js'
@@ -28,6 +29,7 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuId = useId()
   const unavailable = bundledSkillsUnavailableReason(tab)
+    ?? (!tab.wslSkills?.length ? linuxSkillProblem(tab, PR_WORKFLOW_SKILL_NAMES[0]) : null)
   const cliLabel = sessionCliLabel(tab.cli)
 
   useEffect(() => {
@@ -71,6 +73,14 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
     target?.focus()
   }, [open, placed])
 
+  // The confirmation follows the whole list. Keep it visible even in a short detached window.
+  useLayoutEffect(() => {
+    if (open && notice) {
+      const menu = rootRef.current?.querySelector('.bundled-skills-menu')
+      if (menu) menu.scrollTop = menu.scrollHeight
+    }
+  }, [open, notice])
+
   const choose = (name: PrWorkflowSkillName, promptConfirmed = false): void => {
     if (pending) return
     setPending(true)
@@ -109,12 +119,12 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
   return (
     <div className="bundled-skills" ref={rootRef} onKeyDown={onMenuKeyDown}>
       <button type="button" ref={buttonRef} className="bundled-skills-toggle" aria-haspopup="menu" aria-expanded={open}
-        aria-controls={open ? menuId : undefined} title="Insert a bundled skill or manage skill packs"
+        aria-controls={open ? menuId : undefined} title={tab.wslDistro ? 'Insert a bundled skill in WSL' : 'Insert a bundled skill or manage skill packs'}
         onClick={() => { setNotice(null); setOverridable(null); setOpen(value => !value) }}>Skills ▾</button>
       {open && (
         <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} tabIndex={-1}
           style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
-          {onManage && <button type="button" role="menuitem" className="manage-skill-packs" disabled={pending} aria-haspopup="dialog"
+          {!tab.wslDistro && onManage && <button type="button" role="menuitem" className="manage-skill-packs" disabled={pending} aria-haspopup="dialog"
             onClick={() => { setOpen(false); buttonRef.current?.focus(); onManage(tab) }}>Manage skill packs…</button>}
           <p className="bundled-skills-intro">
             Inserts the skill into this {cliLabel} prompt without sending it. Add your input, then press Enter.
@@ -122,11 +132,12 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
           {unavailable && <p className="bundled-skills-notice" role="note">{unavailable}</p>}
           {PR_WORKFLOW_SKILL_NAMES.map((name) => {
             const info = BUNDLED_SKILL_INFO[name]
+            const problem = !unavailable && linuxSkillProblem(tab, name)
             return (
-              <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || pending}
+              <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || !!problem || pending}
                 onClick={() => choose(name)}>
                 <span className="bundled-skills-name">{name}</span>
-                <span className="bundled-skills-summary">{info.summary}</span>
+                <span className="bundled-skills-summary">{problem || info.summary}</span>
                 <span className="bundled-skills-example">Example: <code>{skillUsageExample(tab.cli, name)}</code></span>
                 <span className="bundled-skills-input">You supply: {info.argument.hint}</span>
               </button>

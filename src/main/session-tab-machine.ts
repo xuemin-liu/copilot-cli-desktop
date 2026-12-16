@@ -19,6 +19,7 @@ export const EMPTY_TABS_STATE: TabsState = { tabs: [], activeTabId: null }
 
 export interface NewTabInput {
   wslDistro?: string
+  wslSkills?: NonNullable<DesktopSessionTab['wslSkills']>
   id: string
   title: string
   cli?: OtherCli
@@ -98,6 +99,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     id: input.id,
     title: input.title,
     ...(input.wslDistro ? { wslDistro: input.wslDistro } : {}),
+    ...(input.wslDistro && input.wslSkills ? { wslSkills: input.wslSkills } : {}),
     ...(input.cli ? { cli: input.cli } : {}),
     ...(input.otherCliConfig ? { otherCliConfig: input.otherCliConfig } : {}),
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),
@@ -195,6 +197,7 @@ export function setTabLaunchConfig(
     sessionPermissionMode: SessionPermissionMode | null
     permissionWarning: string | null
     canFork?: boolean
+    wslSkills?: NonNullable<DesktopSessionTab['wslSkills']>
   },
 ): TabsState {
   return {

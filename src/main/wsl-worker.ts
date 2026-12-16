@@ -12,6 +12,10 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
 import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
+import { installWslSkills } from './wsl-skills.js'
+import { readReviewRepo } from './wsl-review-repo.js'
+import { folderChanges } from './meeting-folder-changes.js'
+import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
 import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslMeetingResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
@@ -72,16 +76,17 @@ const trustStore: GitServiceOptions['trustStore'] = {
 }
 
 let hooks: string | undefined
+async function gitRuntime() {
+  const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
+  if (!executable) return null
+  hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
+  return { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: hooks }) }
+}
 const git = new GitService({
   trustStore,
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
   resolveProject: id => id === profileId && !picker ? root : null,
-  getRuntime: async () => {
-    const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
-    if (!executable) return null
-    hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
-    return { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: hooks }) }
-  },
+  getRuntime: gitRuntime,
   discover: async (folder, options) => {
     const result = await discoverRepos(folder, options)
     result.repos = result.repos.filter(repo => repo.root === root || repo.root.startsWith(root === '/' ? '/' : root + '/'))
@@ -105,7 +110,7 @@ let opening: Promise<string> | undefined
 async function handle(request: WslRequest): Promise<unknown> {
   if (meeting) {
     if (request.op !== 'meeting' || relay) throw new Error('Only one meeting helper can run on this connection.')
-    const helper = new LinuxMeetingRelay(root, request.sessionId, send)
+    const helper = new LinuxMeetingRelay(root, request.sessionId, send, request.cli)
     relay = helper
     opening = verifyRoot().then(() => helper.open())
     return opening
@@ -127,7 +132,30 @@ async function handle(request: WslRequest): Promise<unknown> {
   await verifyRoot()
   switch (request.op) {
     case 'clis': return linuxClis()
-    case 'launch': return linuxSession(root, request.session)
+    case 'review-revision': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution to review code.')
+      return (await readReviewRepo(root, runtime.runner, trustStore, request.deliveryBranch)).revision
+    }
+    case 'meeting-changes': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution to attach changes.')
+      const patch = await folderChanges(root, { runner: runtime.runner, trust: trustStore, exactRoot: true })
+      const shared = shareablePatch(patch)
+      if (shared.length > MAX_MEETING_PATCH_CHARS || Buffer.byteLength(JSON.stringify(shared)) > 12 * 1024 * 1024) {
+        throw new Error('The WSL patch is too large to attach. Describe it in the post.')
+      }
+      return shared
+    }
+    case 'launch': {
+      const command = await linuxSession(root, request.session)
+      const { cli, preset } = request.session
+      if (request.skills && (cli !== 'copilot' || preset !== 'read-only')) {
+        const workflows = await installWslSkills(cli, request.skills).catch(() => undefined)
+        if (workflows) command.workflows = workflows
+      }
+      return command
+    }
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
     case 'open': {

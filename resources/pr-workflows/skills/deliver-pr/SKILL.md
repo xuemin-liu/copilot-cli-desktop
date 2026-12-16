@@ -8,6 +8,14 @@ user-invocable: true
 
 Deliver one task in one project workspace. State the current phase, the exact blocker when a gate fails, and the final PR status. Use the bundled `review-meeting` and `review-and-fix-pr` workflows and retain their consent and approval requirements. The packaged copies are available through `pr-poll.mjs --guide <skill>` in `COPILOT_DESKTOP_PR_TOOLS`.
 
+## WSL sessions
+
+When `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, run Git and forge commands in Linux with the person's Linux sign-in. On GitHub, verify that Linux `gh` is installed and signed in. Use the Linux repository root. Desktop also needs a trusted local Windows project at the same origin, with its own forge access and the exact starting commit on an origin branch. Ask the person to open that clone in Desktop if it is missing.
+
+Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` for the **review-meeting** and **review-and-fix-pr** commands. Use regular UTF-8 files you own in the project or `/tmp`. If Desktop is waiting for approval, repeat the same command when instructed. Keep the original turn active through the vote and review. Run `next` after the opening, replies and proposal until the helper reports the agreed outcome. WSL receives the result directly. The instructions about ending a turn and waiting for a wake apply only outside WSL.
+
+In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the PR review to this launch, the original request and the matching agreed plan. Use `pr-reviewers -Action start` in that same turn. Other WSL CLIs require the person's explicit Desktop confirmations. Verify the agreed result yourself before proceeding. Restarting or closing the tab ends the run.
+
 ## Preflight and agree on the plan
 
 1. From the repository root, resolve the fetch and push destinations of `origin`, the intended target branch, and a unique task branch that is unused locally and on the host. Both destinations must identify the same repository. Verify the host with repository configuration and read-only API evidence. Support GitHub, Gitee, and verified Gitea, including self-hosted Gitea. The shape of a PR URL alone does not identify a custom host. Check the authenticated user, repository and branch access, PR availability for the repo, and whether the workspace has Desktop reviewers. Stop if the target, provider, or authenticated PR capability cannot be established.

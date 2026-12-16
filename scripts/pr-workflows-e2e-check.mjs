@@ -66,6 +66,7 @@ if (!process.versions.electron) {
         "import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'",
         "import { join } from 'node:path'",
         'const args = process.argv.slice(2)',
+        "if (args[0] === 'models') process.exit(0)",
         "if (args.includes('--version')) { console.log('agy 2.0.99-e2e'); process.exit(0) }",
         "if (args.includes('--help')) {",
         "  console.log('Usage: agy [options]\\n  --dangerously-skip-permissions\\n  --add-dir <dir>\\n  --prompt-interactive <prompt>\\n  --print <prompt>\\n  --conversation <id>\\n  --mode <mode>\\n  --model <model>')",

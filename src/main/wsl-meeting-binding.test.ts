@@ -12,6 +12,7 @@ import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
 import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
+import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
 import type { WslMeetingRequest } from './wsl-protocol.js'
 
 async function directory(t: TestContext) {
@@ -51,6 +52,88 @@ test('WSL joins use the live root prompt after the resume baseline, including ac
     record('session.shutdown', {}), ask('ignore that')]) {
     await appendFile(path, ask() + end)
     assert.equal(await log.latest(), null)
+  }
+})
+
+test('WSL host authorization uses the active root request and keeps the user text in Linux', async t => {
+  const path = join(await directory(t), 'events.jsonl')
+  const log = new WslJoinLog(path)
+  await writeFile(path, ask('/deliver-pr before launch'))
+  await log.snapshot()
+  assert.equal(await log.active(), null)
+  for (const [content, intent] of [['/deliver-pr protected', 'deliver-pr'], ['unrelated\n/deliver-pr protected', 'other'],
+    ['/review-meeting test', 'review-meeting'], ['/co-work task', 'co-work'], ['/host-meeting test', 'host-meeting']]) {
+    const offset = (await lstat(path)).size
+    await appendFile(path, ask(content) + record('user.message', { content: '/deliver-pr stale' }, { agentId: 'sub' }))
+    assert.deepEqual((await log.active())?.host, { offset, intent })
+    await appendFile(path, record('abort', {}))
+    assert.equal(await log.active(), null)
+  }
+  const offset = (await lstat(path)).size
+  const prUrl = 'https://github.com/org/repo/pull/11'
+  await appendFile(path, ask('/review-and-fix-pr ' + prUrl))
+  assert.deepEqual((await log.active())?.host, { intent: 'review-and-fix-pr', offset, asked: { number: 11, repository: 'org/repo' } })
+  await appendFile(path, ask('do not review and fix PR 11'))
+  assert.equal((await log.active())?.host.intent, 'other')
+})
+
+test('WSL host files stay on Linux and argument parsing refuses links, oversized posts and unrelated flags', { skip: process.platform !== 'linux' }, async t => {
+  const dir = await directory(t)
+  const path = join(dir, 'opening.md')
+  const prompt = { offset: 120, intent: 'review-meeting' } as const
+  const parse = (...args: string[]) => parseWslMeetingCommand(dir, args, '', prompt)
+  await writeFile(path, 'Opening ✓')
+  await symlink(path, join(dir, 'linked'))
+  const start = ['start', '-Reviewers', '-Changes', '-Topic', 'Check', '-File']
+  assert.deepEqual(await parse(...start, path), {
+    command: 'start', topic: 'Check', text: 'Opening ✓', changes: true, coWork: false, reviewers: true, prompt,
+  })
+  assert.deepEqual(await parse('round', '-File', 'opening.md'), { command: 'round', text: 'Opening ✓', changes: false })
+  assert.deepEqual(await parse('retry-reviewer', '-SeatId', 'test'), { command: 'retry-reviewer', seatId: 'test' })
+  const command = 'pr-reviewers'
+  const head = 'a'.repeat(40), base = 'b'.repeat(40)
+  const pr = 'https://github.com/org/repo/pull/12'
+  const review = (...args: string[]) => parse(command, '-Action', ...args)
+  assert.deepEqual(await review('start', '-Pr', pr, '-Head', head, '-Base', base), { command, action: 'start', pr, head, base, prompt })
+  assert.deepEqual(await review('round', '-Head', head, '-Base', base, '-File', path), { command, action: 'round', head, base, text: 'Opening ✓' })
+  assert.deepEqual(await review('wait', '-Wait', '35'), { command, action: 'wait', seconds: 35 })
+  await assert.rejects(review('wait', '-Wait', '46'))
+  await assert.rejects(review('finish', '-ConfirmedRemoteTags'))
+  await assert.rejects(review('round', '-Force', '-File', path))
+  await assert.rejects(review('start', '-Pr', pr, '-Pr', pr))
+  for (const bad of ['linked', '/etc/passwd', '/mnt/c/windows', 'C:\\note.md', '.', 'missing']) await assert.rejects(parse(...start, bad))
+  await assert.rejects(parse(...start, path, '-Topic', 'other'))
+  await assert.rejects(parse('propose-close', '-File', path, '-Changes'))
+  await assert.rejects(parse('start', '-Token', 'forged', '-File', path))
+  await writeFile(path, 'a'.repeat(256 * 1024 + 1))
+  await assert.rejects(parse(...start, path))
+})
+
+test('other Linux CLIs use their own process tree and require Desktop confirmation, including launches without a discovered id', { skip: process.platform !== 'linux' }, async t => {
+  const root = await directory(t)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    const seen: WslMeetingRequest[] = []
+    const relay = new LinuxMeetingRelay(root, cli === 'claude' ? randomUUID() : null, (value) => {
+      const { id, request } = value as { id: number; request: WslMeetingRequest }
+      seen.push(request)
+      relay.answer(id, { ok: true, message: 'received' })
+    }, cli)
+    const dir = await relay.open()
+    try {
+      await writeFile(join(dir, 'pid'), String(process.pid))
+      await writeFile(join(root, 'meeting.md'), 'Review the plan')
+      const run = (...args: string[]) => promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root, env: { PATH: process.env.PATH } })
+      await run('join', 'k7qf', '-Role', 'reviewer')
+      await run('start', '-File', 'meeting.md', '-Topic', 'Plan', '-Reviewers')
+      await run('pr-reviewers', '-Action', 'start', '-Pr', 'https://github.com/org/repo/pull/1', '-Head', 'a'.repeat(40), '-Base', 'b'.repeat(40))
+      const prompt = { intent: 'confirm', offset: 0 }
+      assert.deepEqual(seen, [
+        { command: 'join', id: 'K7QF', role: 'reviewer', offset: 0 },
+        { command: 'start', topic: 'Plan', text: 'Review the plan', changes: false, coWork: false, reviewers: true, prompt },
+        { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40), prompt },
+      ])
+      await assert.rejects(run('join'))
+    } finally { await relay.close() }
   }
 })
 
@@ -132,10 +215,10 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
       socket.write(JSON.stringify({ secret: 'x', args: ['join'], pid: process.pid, sessionId: id }) + '\n')
     })
     assert.equal(JSON.parse(forged).ok, false)
-    assert.deepEqual(requests, [])
+    assert.equal(requests.length, 0)
     assert.equal((await run('join')).stdout.trim(), 'Received')
     await run('show', '-Name', 'post', '-Round', '2', '-Offset', '12')
-    assert.deepEqual(requests, [
+    assert.deepEqual([...requests], [
       { command: 'join', id: 'K7QF', role: 'tester', offset: Buffer.byteLength(start) },
       { command: 'show', name: 'post', round: 2, offset: 12 },
     ])
@@ -143,6 +226,15 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
     await once(events, 'poll')
     waiting.kill()
     await once(events, 'cancel')
+    await appendFile(file, ask('/review-meeting this plan'))
+    await writeFile(join(home, 'plan'), 'Linux host post')
+    await run('start', '-Topic', 'Plan', '-Reviewers', '-File', join(home, 'plan'))
+    const host = requests.at(-1)
+    assert.ok(host?.command === 'start')
+    assert.equal(host.text, 'Linux host post')
+    assert.equal(host.prompt.intent, 'review-meeting')
+    await appendFile(file, record('abort', {}))
+    await assert.rejects(run('start', '-Topic', 'Plan', '-File', join(home, 'plan')))
     await writeFile(join(dir, 'workspace.yaml'), 'cwd: /other\n')
     await assert.rejects(run('status'))
     await rm(join(dir, 'workspace.yaml'))

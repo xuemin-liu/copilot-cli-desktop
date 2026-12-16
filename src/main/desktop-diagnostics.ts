@@ -10,7 +10,9 @@ export function redactDiagnosticText(value: string): string {
     .replace(/\b((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]')
     .replace(/([?&](?:api[_-]?key|access[_-]?token|token)=)[^&#\s]*/gi, '$1[REDACTED]')
     .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/:]*:[^@\s/]*@/gi, '$1[REDACTED]@')
+    // A patch can contain megabytes on a single line. Scan a possible URI scheme once, instead
+    // of retrying its entire suffix at every letter. Preserve any punctuation preceding it.
+    .replace(/(?<![a-z0-9+.-])([0-9+.-]*[a-z][a-z0-9+.-]*:\/\/)[^@\s/:]*:[^@\s/]*@/gi, '$1[REDACTED]@')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
     .replace(/\bgh[opsur]_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED]')

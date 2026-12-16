@@ -27,8 +27,10 @@ const DIFF = ['-c', 'diff.external=', 'diff', '--no-ext-diff', '--no-textconv', 
 
 export interface FolderChangesDeps {
   runner: GitRunner
+  /** A Linux workspace never shares changes from an enclosing repository outside its root. */
+  exactRoot?: boolean
   /** The Git panel's trust store: what the person accepted there is accepted here. */
-  trust: GitTrustStore
+  trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>
   /** Largest output one Git command may give; tests make it small. */
   maxOutputBytes?: number
   /** The home folder, whose repository is never the one attached; tests name a stand-in. */
@@ -54,6 +56,7 @@ export async function folderChanges(folder: string, deps: FolderChangesDeps): Pr
     throw new FolderChangesError(`${folder} is not a Git repository itself; the repository around it, at ${repository.root}, is a home folder or drive root, so its changes are not attached.`)
   }
   const root = repository.root
+  if (deps.exactRoot && root !== folder) throw new FolderChangesError('Open the repository root as the WSL workspace to attach changes.')
   if (repository.issue) throw new FolderChangesError(`The repository in ${root} is not opened: ${repository.issue}.`)
 
   const maxOutputBytes = deps.maxOutputBytes ?? 16 * 1024 * 1024

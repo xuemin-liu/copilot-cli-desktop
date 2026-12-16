@@ -4,16 +4,29 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isForkSessionId } from './copilot-rpc.js'
 import { joinRequest } from './meeting.js'
+import { prReviewAndFixRequest } from './pr-temp-reviewers.js'
 import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
 import { ownedProcessIds } from './process-tree.js'
 import { SessionActivityTracker } from './session-activity.js'
 import { SessionBindingReader } from './session-binding.js'
+import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { storedSessionCwd } from './session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import type { WslMeetingRequest } from './wsl-protocol.js'
+import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
+
+function hostPrompt(content: string, offset: number): WslHostPrompt {
+  const first = content.trimStart().split(/\r?\n/, 1)[0]!
+  if (/^\/deliver-pr(?=\s|$)/i.test(first)) return { intent: 'deliver-pr', offset }
+  if (/^(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(first)) return { intent: 'co-work', offset }
+  if (/^\/review-meeting(?=\s|$)/i.test(first)) return { intent: 'review-meeting', offset }
+  if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
+  const asked = prReviewAndFixRequest(content)
+  if (asked && !/[?#%\\\s]/.test(asked.prUrl ?? '')) return { intent: 'review-and-fix-pr', offset, asked }
+  return { intent: 'other', offset }
+}
 
 async function logIdentity(path: string) {
   const info = await lstat(path)
@@ -26,7 +39,7 @@ export class WslJoinLog {
   private file: Awaited<ReturnType<typeof logIdentity>> | undefined
   private offset = 0
   private readonly activity = new SessionActivityTracker()
-  private prompt: Join | null = null
+  private prompt: { join: Join | null; host: WslHostPrompt } | null = null
 
   constructor(private readonly path: string) {}
 
@@ -48,6 +61,10 @@ export class WslJoinLog {
   }
 
   async latest(): Promise<Join | null> {
+    return (await this.active())?.join ?? null
+  }
+
+  async active() {
     await this.checkIdentity()
     const snapshot = await visitSessionHistoryLines(this.path, (line, offset) => {
       const event = JSON.parse(line)
@@ -55,8 +72,11 @@ export class WslJoinLog {
       if (event.agentId || event.data?.parentToolCallId) return
       if (event.type === 'user.message') {
         const content = event.data?.content
-        const request = typeof content === 'string' && !content.startsWith(MEETING_MARKER_PREFIX) && joinRequest(content)
-        this.prompt = request ? { command: 'join', ...request, offset } : null
+        this.prompt = null
+        if (typeof content === 'string' && content.trim() && !content.trimStart().startsWith(MEETING_MARKER_PREFIX)) {
+          const request = joinRequest(content)
+          this.prompt = { join: request ? { command: 'join', ...request, offset } : null, host: hostPrompt(content, offset) }
+        }
         this.activity.reset()
       }
       if (this.activity.consume(line) === 'idle' || event.type === 'session.error' || event.type === 'abort'
@@ -72,21 +92,32 @@ export class WslJoinLog {
 
 export class LinuxMeetingBinding {
   private readonly store = copilotSessionRoot(process.env)
-  private readonly log: WslJoinLog
+  private readonly log: WslJoinLog | null
   private owner: SessionBindingReader | undefined
 
-  constructor(private readonly cwd: string, private readonly id: string) {
-    if (!isForkSessionId(id)) throw new Error('Invalid Copilot session ID.')
-    this.log = new WslJoinLog(join(this.store, id, 'events.jsonl'))
+  constructor(private readonly cwd: string, private readonly id: string | null, cli: SessionCli = 'copilot') {
+    if (!SESSION_CLIS.includes(cli) || (id !== null && !isForkSessionId(id)) || (cli === 'copilot' && !id)) {
+      throw new Error('Invalid WSL launch identity.')
+    }
+    this.log = cli === 'copilot' && id ? new WslJoinLog(join(this.store, id, 'events.jsonl')) : null
   }
 
-  snapshot(): Promise<void> { return this.log.snapshot() }
+  async snapshot(): Promise<void> { await this.log?.snapshot() }
 
-  async verify(launchPid: number, callerPid: number, sessionId: unknown, joining: boolean): Promise<Join | null> {
-    if (sessionId !== this.id || !Number.isSafeInteger(launchPid) || launchPid <= 1
+  async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | null): Promise<Join | WslHostPrompt | null> {
+    if (!Number.isSafeInteger(launchPid) || launchPid <= 1
       || !Number.isSafeInteger(callerPid) || callerPid <= 1 || await realpath(this.cwd) !== this.cwd) {
       throw new Error('This is not the launched WSL conversation.')
     }
+    if (!this.log) {
+      // Other CLIs can discover their id after launch. Never consult Copilot logs for them or
+      // authorize a user intent on their behalf. Desktop confirms privileged actions separately.
+      if (callerPid === launchPid || !(await ownedProcessIds(launchPid)).has(callerPid)) {
+        throw new Error('The WSL meeting caller does not belong to this session.')
+      }
+      return need ? { intent: 'confirm', offset: 0 } : null
+    }
+    if (!this.id || sessionId !== this.id) throw new Error('This is not the launched Copilot session.')
     // A fast shell tool can run just before the CLI flushes the first log and in-use lock.
     const deadline = Date.now() + 2500
     do {
@@ -97,15 +128,15 @@ export class LinuxMeetingBinding {
         if (!(await ownedProcessIds(binding.ownerPid)).has(callerPid) || await storedSessionCwd(this.store, this.id) !== this.cwd) {
           throw new Error('The WSL meeting caller does not belong to this session.')
         }
-        if (!joining) {
+        if (!need) {
           await this.log.checkIdentity()
           return null
         }
-        const prompt = await this.log.latest()
+        const prompt = (await this.log.active())?.[need]
         if (prompt) return prompt
       }
       await delay(100)
     } while (Date.now() < deadline)
-    throw new Error('Ask to join in a new message in the launched WSL conversation.')
+    throw new Error('Ask for this action in a new message in the launched WSL conversation.')
   }
 }

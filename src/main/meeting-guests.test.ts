@@ -211,8 +211,8 @@ const FOLDER_PATCH = 'diff --git a/login.cfg b/login.cfg\n--- a/login.cfg\n+++ b
 /** The host's part of `GuestDeps`, wired to a hub as main wires it. */
 function hostDeps(hub: () => MeetingHub): Pick<GuestDeps, 'start' | 'post' | 'end' | 'status' | 'waitingOn' | 'changes' | 'checkFolder'> {
   return {
-    start: (seat, topic, post, changes) => {
-      try { return { meetingId: hub().start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes }).id } }
+    start: (seat, topic, post, changes, coWork = false) => {
+      try { return { meetingId: hub().start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes, coWork }).id } }
       catch (error) { return { error: (error as Error).message } }
     },
     post: (seat, kind, text, changes) => {
@@ -282,6 +282,164 @@ function meeting(): {
     },
   }
 }
+
+function wslHost() {
+  const fixture = meeting()
+  const { mailbox, deps } = fixture
+  const approvals: string[] = []
+  let live = true
+  let allowed = true
+  const endpoint = new WslMeeting(mailbox, deps, () => live ? { title: 'WSL host', tag: 'linux-tab' } : null, {
+    approve: async request => { approvals.push(request.command); return allowed },
+    changes: async () => 'Linux changes',
+  })
+  const call = (request: unknown, signal = new AbortController().signal) => endpoint.request(request, signal)
+  const start = { command: 'start', prompt: { intent: 'host-meeting', offset: 42 }, topic: 'Plan', text: 'Linux plan',
+    changes: false, coWork: false, reviewers: false }
+  return { ...fixture, send: call, endpoint, start, approvals, deny: () => { allowed = false }, replace: () => { live = false } }
+}
+
+test('a Linux host receives the replies and agreed post, without a reusable invitation or a host filesystem path', async () => {
+  const { send, call, start, mailbox, hub, approvals, endpoint } = wslHost()
+  assert.match((await send({ ...start, changes: true })).message, /Meeting K7QF is open/)
+  const host = mailbox.seatsOf('K7QF')[0]!
+  assert.equal(host.kind, 'host')
+  assert.equal(host.folder, null)
+  assert.equal(host.desktopTag, 'linux-tab')
+  assert.ok(!mailbox.serialize().includes(host.id))
+  assert.deepEqual(approvals, ['start', 'share-changes'])
+  assert.equal((await send(start)).ok, false)
+  assert.equal((await send({ command: 'reply', text: 'answer' })).ok, false)
+  assert.equal((await send({ command: 'leave' })).ok, false)
+  const reviewer = mailbox.invite('K7QF', 'Windows', null).seat
+  assert.match(await call(reviewer, 'next'), /Linux plan/)
+  assert.match(await call(reviewer, 'show', { name: 'changes', round: 1 }), /Linux changes/)
+  await call(reviewer, 'reply', { text: 'test the close' })
+  const digest = (await send({ command: 'next' })).message
+  assert.match(digest, /test the close/)
+  assert.match(digest, /sh "\$COPILOT_DESKTOP_MEETING_HELPER"/)
+  assert.doesNotMatch(digest, /invitation|C:[\\/]|end your turn/i)
+  assert.equal((await send({ command: 'round', text: 'second post', changes: false })).ok, true)
+  assert.match(await call(reviewer, 'next'), /second post/)
+  await call(reviewer, 'reply', { text: 'settled' })
+  assert.match((await send({ command: 'next' })).message, /settled/)
+  assert.equal((await send({ command: 'propose-close', text: 'proposal', changes: false })).ok, true)
+  assert.match(await call(reviewer, 'next'), /proposal/)
+  await call(reviewer, 'reply', { text: 'AGREE' })
+  assert.equal(hub.agreedPost('K7QF', host.id), 'proposal')
+  assert.match((await send({ command: 'next' })).message, /1 reviewer.*agreed/i)
+  assert.match((await send({ command: 'show', name: 'post', round: 3, offset: 0 })).message, /proposal/)
+  assert.equal((await send(start)).ok, false)
+  endpoint.close()
+})
+
+test('WSL hosting requires live permission, one matching request, and a fresh host on restart', async () => {
+  const { start, send, hub, approvals, endpoint } = wslHost()
+  const coWork = { ...start, coWork: true, prompt: { intent: 'co-work', offset: 1 } }
+  for (const invalid of [{ ...start, coWork: true }, { ...coWork, reviewers: true }, { ...start, prompt: {} },
+    { ...start, topic: 'two\nlines' }, { ...start, text: '' }, { ...start, text: 'x'.repeat(262145) },
+    { ...start, reviewers: true }, { ...start, changes: 1 }]) assert.equal((await send(invalid)).ok, false)
+  assert.deepEqual(approvals, [])
+  assert.equal((await send(coWork)).ok, true)
+  assert.equal(hub.isCoWork('K7QF'), true)
+  endpoint.close()
+  assert.equal(hub.isOpen('K7QF'), false)
+  const other = wslHost()
+  other.deny()
+  assert.equal((await other.send(start)).ok, false)
+  assert.deepEqual(other.hub.views(), [])
+  const interrupted = wslHost()
+  const opening = interrupted.send(start)
+  interrupted.replace()
+  assert.equal((await opening).ok, false)
+  assert.deepEqual(interrupted.hub.views(), [])
+})
+
+test('WSL permissions belong to the actual CLI and expire on disconnect, cancellation and reuse', async () => {
+  const { mailbox, deps, start } = wslHost()
+  let allowed = true
+  const approvals: string[] = []
+  let disconnects = 0
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    external: true,
+    approve: async request => { approvals.push(request.command); return allowed },
+    changes: async () => '',
+    disconnect: () => { disconnects++ },
+    prReviewers: async () => ({ ok: true, message: 'checked' }),
+  })
+  const send = (request: unknown, signal = new AbortController().signal) => endpoint.request(request, signal)
+  const prompt = { intent: 'confirm', offset: 0 }
+  const host = { ...start, prompt }
+  assert.equal((await send(start)).ok, false)
+  const pr = { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40) }
+  assert.equal((await send({ ...pr, prompt: { intent: 'deliver-pr', offset: 10 } })).ok, false)
+  assert.deepEqual(approvals, [])
+  const abort = new AbortController()
+  const pending = send(host, abort.signal)
+  abort.abort()
+  assert.equal((await pending).ok, false)
+  allowed = false
+  assert.equal((await send(host)).ok, false)
+  assert.equal((await send({ ...pr, prompt })).ok, false)
+  allowed = true
+  assert.equal((await send({ ...pr, prompt })).ok, true)
+  assert.equal((await send(host)).ok, true)
+  allowed = false
+  assert.equal((await send({ command: 'end' })).ok, false)
+  assert.equal(approvals.at(-1), 'end')
+  endpoint.close()
+  endpoint.close()
+  assert.equal(disconnects, 1)
+  assert.equal((await send({ command: 'pr-reviewers', action: 'status' })).ok, false)
+})
+
+test('WSL start and round deadlines name the Linux workspace when a patch finishes too late', async () => {
+  for (const command of ['start', 'round'] as const) {
+    const { mailbox, deps, call } = meeting()
+    const { seat } = mailbox.invite('', 'Linux', null, { kind: 'host', wsl: true, granted: true })
+    if (command === 'round') assert.match(await call(seat, 'start', { topic: 'Plan', text: 'Opening' }), /is open/)
+    const now = mailbox.now.bind(mailbox)
+    // The asynchronous read settled in time, but the caller was suspended before posting it.
+    deps.changes = async () => {
+      mailbox.now = () => now() + 120_000
+      return 'Linux patch'
+    }
+    const result = await call(seat, command, { topic: 'Plan', text: 'Changes', changes: true })
+    assert.match(result, /Git to read the uncommitted changes of the WSL workspace/)
+    assert.match(result, new RegExp('Run ' + command + ' again'))
+    assert.equal(seat.folder, null)
+  }
+})
+
+test('invalid guest commands and closed WSL hosts skip the external CLI confirmation', async () => {
+  for (const role of ['guest', 'closed host']) {
+    const { mailbox, deps, hub, start } = wslHost()
+    const approvals: string[] = []
+    const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+      external: true,
+      approve: async request => { approvals.push(request.command); return approvals.length === 1 },
+      changes: async () => '',
+    })
+    const send = (request: unknown) => endpoint.request(request, new AbortController().signal)
+    if (role === 'guest') {
+      const { id } = hub.start({ tabId: 'tab-host', title: 'Host', folder: null }, { topic: 'Test', post: 'Plan', changes: null })
+      assert.equal((await send({ command: 'join', id, role: null, offset: 0 })).ok, true)
+    } else {
+      assert.equal((await send({ ...start, prompt: { intent: 'confirm', offset: 0 } })).ok, true)
+      const seat = mailbox.seatsOf('K7QF')[0]!
+      mailbox.close(seat.id, 'Closed')
+      seat.farewell = 'Agreed on the plan'
+    }
+    assert.equal((await send({ command: 'retry-reviewer', seatId: 'one' })).ok, false)
+    const round = await send({ command: 'round', text: 'Post', changes: false })
+    if (role === 'guest') assert.match(round.message, /for reviewing/)
+    else assert.equal(round.message, 'Agreed on the plan')
+    await send({ command: 'propose-close', text: 'Vote', changes: false })
+    await send({ command: 'end' })
+    assert.deepEqual(approvals, [role === 'guest' ? 'join' : 'start'])
+    endpoint.close()
+  }
+})
 
 function wslMeeting(coWork = true) {
   const fixture = meeting()

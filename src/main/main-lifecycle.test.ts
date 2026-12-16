@@ -410,7 +410,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         }
       `,
       './pr-workflow-skills.js': `
-        export { cliSkillsLocations, withSkillsLock } from ${JSON.stringify(join(dirname(mainPath), 'pr-workflow-skills.js'))};
+        export { cliSkillsLocations, managedSkillMarker, MANAGED_SKILL_MARKER_FILE, withSkillsLock } from ${JSON.stringify(join(dirname(mainPath), 'pr-workflow-skills.js'))};
         export function cliHasExplicitEnvOverride() { return false; }
         export async function provisionPrWorkflowSkillsForCli() {}
         export async function provisionExistingCliPrWorkflowSkills() {}

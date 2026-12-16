@@ -62,6 +62,11 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
 shift
+if [ "$1" = workflows ]; then
+  export COPILOT_DESKTOP_PR_TOOLS="$2"
+  export COPILOT_DESKTOP_PR_STATE="\${2%/*}/state"
+  shift 2
+fi
 if [ "$1" = meeting ]; then
   # exec below preserves this Linux PID. The relay checks the CLI's in-use lock against its process tree.
   if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
@@ -88,14 +93,17 @@ shift
 exec "$program" "$@"
 `
 
-export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string) {
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string) {
   if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
+  if (tools !== undefined && (!validLinuxRoot(tools) || !/\/\.copilot-desktop-workflows\/[a-f0-9]{64}$/.test(tools) || /^\/mnt\/[a-z]\//i.test(tools))) {
+    throw new Error('Invalid Linux workflow directory.')
+  }
   if (meetingDir !== undefined && (typeof meetingDir !== 'string' || !/^\/tmp\/copilot-meeting-[a-zA-Z0-9]{6}$/.test(meetingDir))) {
     throw new Error('Invalid Linux meeting directory.')
   }
   return {
     file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
     args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
-      ...(meetingDir ? ['meeting', meetingDir] : []), program, ...args],
+      ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []), program, ...args],
   }
 }

@@ -104,6 +104,14 @@ test('wsl.exe gets a fixed script, an explicit distro and separate arguments, wi
   assert.equal(withHelper.args[7], launch.args[7])
   assert.deepEqual(withHelper.args.slice(8), ['desktop', guest.root, 'meeting', dir, '/usr/bin/copilot', ...args])
   assert.deepEqual(withHelper.env, launch.env)
+  const tools = '/home/test user/.copilot/.copilot-desktop-workflows/' + 'f'.repeat(64)
+  const workflows = wslLaunch(guest, '/usr/bin/copilot', args, dir, tools)
+  assert.equal(workflows.args[7], launch.args[7])
+  assert.deepEqual(workflows.args.slice(8), ['desktop', guest.root, 'workflows', tools, 'meeting', dir, '/usr/bin/copilot', ...args])
+  assert.deepEqual(workflows.env, launch.env)
+  for (const invalid of [tools + '/..', '/mnt/c' + tools, '/work/..' + tools, 'C:' + tools, tools.slice(0, -1)]) {
+    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, undefined, invalid), /workflow directory/)
+  }
   for (const invalid of [dir + '/../tmp', dir + ',other', dir + '\n', '/tmp/elsewhere', '/mnt/c/Users']) {
     assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, invalid), /meeting directory/)
   }
@@ -178,7 +186,7 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   assert.equal(usesHostCliQuota({ remote: false }), true)
   assert.equal(usesHostCliQuota(tab), false)
   assert.equal(isCatalogTab(tab, new Set()), false)
-  assert.equal(bundledSkillsPickerShown(tab), false)
+  assert.equal(bundledSkillsPickerShown(tab), true)
   assert.equal(sessionBrowserAllowed(tab), false)
   assert.equal(sessionTerminalAllowed(tab), false)
 })
