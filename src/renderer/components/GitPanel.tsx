@@ -30,6 +30,7 @@ import type { GitHandoff, GitHandoffBucket } from '../../main/tool-tabs.js'
 import { GitReviewCard } from './GitReviewCard.js'
 import { GitRepoOverview } from './GitRepoOverview.js'
 import { Splitter } from './Splitter.js'
+import { WSL_RECOVERY } from '../../main/wsl-location.js'
 import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
 import { markedEntries, nextMarks } from '../git-marks.js'
 import type { MarkMode, MarkSide, Marks } from '../git-marks.js'
@@ -703,6 +704,7 @@ function EntryRow({ entry, code, selected, marked, multiple, onSelect, action, e
 export interface GitMarkedBarProps {
   count: number
   side: MarkSide
+  trashLabel?: string
   /** How many of the selected files Discard applies to (none on the staged side). */
   discardable: number
   disabled: boolean
@@ -712,7 +714,7 @@ export interface GitMarkedBarProps {
 }
 
 /** What can be done with the selected files at once; shown while two or more are selected. */
-export function GitMarkedBar({ count, side, discardable, disabled, onChangeIndex, onDiscard, onClear }: GitMarkedBarProps): JSX.Element {
+export function GitMarkedBar({ trashLabel = TRASH_LABEL, count, side, discardable, disabled, onChangeIndex, onDiscard, onClear }: GitMarkedBarProps): JSX.Element {
   const verb = side === 'staged' ? 'Unstage' : 'Stage'
   return (
     <div className="git-marked" role="toolbar" aria-label="Selected files">
@@ -720,7 +722,7 @@ export function GitMarkedBar({ count, side, discardable, disabled, onChangeIndex
       <button type="button" className="git-group-action" disabled={disabled} onClick={onChangeIndex} title={`${verb} the ${count} selected files`}>{verb}</button>
       {side === 'working' && discardable > 0 && (
         <button type="button" className="git-group-action git-entry-danger" disabled={disabled} onClick={onDiscard}
-          title={`Discard ${discardable === count ? 'the selected files' : `the ${discardable} selected files that can be discarded`}. You will be asked first; a copy of each changed file is saved, and untracked files go to the ${TRASH_LABEL}.`}>
+          title={`Discard ${discardable === count ? 'the selected files' : `the ${discardable} selected files that can be discarded`}. You will be asked first; a copy of each changed file is saved, and untracked files go to the ${trashLabel}.`}>
           {discardable === count ? 'Discard' : `Discard ${discardable}`}
         </button>
       )}
@@ -1374,6 +1376,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const markedPaths = new Set(markedNow.map(entry => entry.path))
   const groupMarks = (side: MarkSide): ReadonlySet<string> | null => marks?.side === side ? markedPaths : null
   const forRow = (entry: GitEntryView, side: MarkSide): GitEntryView[] => several.length > 0 && groupMarks(side)?.has(entry.path) ? several : [entry]
+  const trashLabel = wsl ? `WSL recovery folder (~/${WSL_RECOVERY})` : TRASH_LABEL
   const discardableOf = (entries: readonly GitEntryView[]): GitEntryView[] => entries.filter(canDiscard)
   const rowLabel = (verb: string, side: MarkSide, pick: (entries: GitEntryView[]) => GitEntryView[] = entries => entries) => (entry: GitEntryView): string | null => {
     const entries = forRow(entry, side)
@@ -1584,7 +1587,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {query && currentStatus.totalEntries > 0 && ![stagedFiles, changedFiles, newFiles, conflictFiles].some(files => files.length) &&
                         <p className="git-note" role="status">No matching files.</p>}
                       {several.length > 0 && marks && (
-                        <GitMarkedBar count={several.length} side={marks.side} discardable={!wsl && marks.side === 'working' ? discardableOf(several).length : 0} disabled={writesLocked}
+                        <GitMarkedBar trashLabel={trashLabel} count={several.length} side={marks.side} discardable={marks.side === 'working' ? discardableOf(several).length : 0} disabled={writesLocked}
                           onChangeIndex={() => changeIndex(marks.side === 'staged' ? 'unstage' : 'stage', several)} onDiscard={() => discard(discardableOf(several))}
                           onClear={() => setMarks(selection ? { side: selection.staged ? 'staged' : 'working', paths: [selection.path], anchor: selection.path } : null)} />
                       )}
@@ -1595,13 +1598,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                         groupAction={{ label: query ? 'Unstage shown' : 'Unstage all', title: query ? 'Unstage matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only unstage the files shown' : 'Unstage every staged file', disabled: writesLocked || currentStatus.truncated, run: () => changeIndex('unstage', stagedFiles) }} />
                       <EntryGroup title="Changes" entries={changedFiles} codeOf={entry => entry.worktree} staged={false} selection={selection} marked={groupMarks('working')} onSelect={pickEntry}
                         rowAction={{ symbol: '+', verb: 'Stage', disabled: writesLocked, run: entry => changeIndex('stage', forRow(entry, 'working')), labelOf: rowLabel('Stage', 'working') }}
-                        extraRowAction={wsl ? undefined : { symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
-                        extraGroupAction={wsl ? undefined : { label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : 'Discard every changed file. You will be asked first, and a copy of each is saved.', disabled: writesLocked || currentStatus.truncated, run: () => discard(changedFiles.filter(canDiscard)) }}
+                        extraRowAction={{ symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
+                        extraGroupAction={{ label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : 'Discard every changed file. You will be asked first, and a copy of each is saved.', disabled: writesLocked || currentStatus.truncated, run: () => discard(changedFiles.filter(canDiscard)) }}
                         groupAction={{ label: query ? 'Stage shown' : 'Stage all', title: query ? 'Stage matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only stage the files shown' : 'Stage every changed file (not untracked ones)', disabled: writesLocked || currentStatus.truncated, run: () => changeIndex('stage', changedFiles) }} />
                       <EntryGroup title="Untracked" entries={newFiles} codeOf={() => '?'} staged={false} selection={selection} marked={groupMarks('working')} onSelect={pickEntry}
                         rowAction={{ symbol: '+', verb: 'Stage', disabled: writesLocked, run: entry => changeIndex('stage', forRow(entry, 'working')), labelOf: rowLabel('Stage', 'working') }}
-                        extraRowAction={wsl ? undefined : { symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
-                        extraGroupAction={wsl ? undefined : { label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : `Move every untracked file to the ${TRASH_LABEL}. You will be asked first.`, disabled: writesLocked || currentStatus.truncated, run: () => discard(newFiles) }}
+                        extraRowAction={{ symbol: '↶', verb: 'Discard', disabled: writesLocked, applies: canDiscard, run: entry => discard(discardableOf(forRow(entry, 'working'))), labelOf: rowLabel('Discard', 'working', discardableOf) }}
+                        extraGroupAction={{ label: query ? 'Discard shown' : 'Discard all', title: query ? 'Discard matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only discard the files shown' : `Move every untracked file to the ${trashLabel}. You will be asked first.`, disabled: writesLocked || currentStatus.truncated, run: () => discard(newFiles) }}
                         groupAction={{ label: query ? 'Stage shown' : 'Stage all', title: query ? 'Stage matching files in this group' : currentStatus.truncated ? 'The file list is cut off, so this would only stage the files shown' : 'Stage every untracked file', disabled: writesLocked || currentStatus.truncated, run: () => changeIndex('stage', newFiles) }} />
                       {currentStatus.truncated && <p className="git-note" role="status">Showing the first {currentStatus.staged.length + currentStatus.unstaged.length + currentStatus.untracked.length} of {currentStatus.totalEntries.toLocaleString()} changed files.</p>}
                     </div>

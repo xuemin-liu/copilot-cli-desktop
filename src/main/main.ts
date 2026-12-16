@@ -980,6 +980,18 @@ const SESSION_NAME_POLL_MS = 3_000
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
 const wsl = new WslWorkspaces({
+  discard: {
+    idle: id => !shuttingDown() && !projectActivity(tabsState.tabs, id, Date.now()).busy,
+    confirm: async (sender, message, detail, signal) => {
+      const owner = shellWindowByContentsId(sender)
+      if (!owner || owner.isDestroyed() || signal.aborted) return false
+      const answer = await dialog.showMessageBox(owner, {
+        type: 'warning', buttons: ['Discard', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
+        title: 'Discard WSL changes', message, detail, signal,
+      })
+      return answer.response === 0 && !signal.aborted && !owner.isDestroyed() && shellWindowByContentsId(sender) === owner
+    },
+  },
   userData: () => app.getPath('userData'),
   profile: id => desktopConfig.profiles.find(profile => profile.id === id),
   notify: (sender, profileId, event, value) => {

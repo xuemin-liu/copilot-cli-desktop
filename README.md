@@ -113,7 +113,7 @@ handle, only input/output/resize events.
   fetch, fast-forward pull and push (never forced, never prompting for credentials), and
   create or switch local branches (a switch is refused while a Copilot session is working
   and is confirmed first), and discard changes (a copy of each tracked file is saved first,
-  untracked files go to the Recycle Bin, and you confirm in a native window), and amend the last commit
+  untracked files go to the Recycle Bin or WSL recovery folder, and you confirm in a native window), and amend the last commit
   (only while it is not on any remote branch). Repositories whose own settings can run programs wait for
   your review before anything is read. A session that runs in a Git worktree shows its branch as a chip,
   and the panel lists that worktree as a repository of its own and follows it. See [the Git panel](docs/git-panel.md).
@@ -989,7 +989,10 @@ the same folder again.
   email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
   files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
-  distribution and folder. Use the WSL terminal to sync, amend, discard or change branches.
+  distribution and folder. **↶ Discard** restores tracked files to the index and moves untracked items into
+  [Linux recovery storage](docs/git-panel.md#discarding-changes). Find your copies under
+  `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them.
+  Use the WSL terminal to sync, amend or change branches.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed

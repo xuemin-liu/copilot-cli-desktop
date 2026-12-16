@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { WslClient, type WslRelayEndpoint } from './wsl-client.js'
+import { WslClient, type WslRelayEndpoint, type WslDiscardHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader } from './wsl-protocol.js'
 
@@ -34,7 +34,7 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-async function start(profile = 'picker', meeting?: WslRelayEndpoint) {
+async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
@@ -45,7 +45,7 @@ async function start(profile = 'picker', meeting?: WslRelayEndpoint) {
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  const client = new Fixture(profile, target, { ...(discard ? { discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
   const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
     : meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
     : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
@@ -57,6 +57,85 @@ async function start(profile = 'picker', meeting?: WslRelayEndpoint) {
   }
   return { client, child, result, exit, disconnects: () => disconnects }
 }
+
+test('WSL discard binds activity and one escaped confirmation to the current request and window', async t => {
+  const profile = 'ab'.repeat(8)
+  const sender = 12
+  let answer!: (value: boolean) => void
+  const pending = new Promise<boolean>(resolve => { answer = resolve })
+  let asked = 0
+  let observed: AbortSignal | undefined
+  let detail = ''
+  let idle = false
+  const { child, client, result } = await start(profile, undefined, {
+    idle: id => id === profile && idle,
+    confirm: async (owner, title, text, signal) => {
+      assert.equal(owner, sender)
+      assert.equal(title, 'Discard 1 change in Rocky10?')
+      asked++
+      observed = signal
+      detail = text
+      return pending
+    },
+  })
+  t.after(() => client.close())
+  const send = (frame: unknown) => child.stdout.write(encodeFrame(frame))
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  child.stdout.write(compatible)
+  child.stdin.read()
+  child.stdout.write(ready)
+  await flush()
+  send({ id: 1, result: [] })
+  await result
+  const opened = client.git(sender, 'open', [profile])
+  await flush()
+  send({ id: 2, result: { repos: [{ id: 'repo-1', folder: '/project' }] } })
+  await opened
+  const op = client.git(sender, 'discard', [profile, 'repo-1', ['e1-1'], 1])
+  await flush()
+  child.stdin.read()
+  assert.equal(client.busy, true)
+  const prompt = { repo: '/project', tracked: ['a\n\u202efile'], untracked: [] }
+  function probe(id: number, check: number, answer: boolean, fields = {}) {
+    send({ event: 'discard', id, check, ...fields })
+    assert.deepEqual(child.stdin.read(), encodeFrame({ id: check, discardResult: answer }))
+  }
+  probe(2, 10, false, { prompt })
+  probe(3, 11, false, { prompt: { ...prompt, repo: '/other' } })
+  probe(3, 12, false, { prompt: { ...prompt, tracked: ['../unsafe'] } })
+  probe(3, 13, false)
+  idle = true
+  probe(3, 14, true)
+  assert.equal(asked, 0)
+  send({ event: 'discard', id: 3, check: 15, prompt })
+  assert.ok(detail.includes('a\\u{a}\\u{202e}file'))
+  probe(3, 16, false, { prompt })
+  assert.equal(asked, 1)
+  client.unsubscribe(sender)
+  assert.ok(observed?.aborted)
+  await flush()
+  child.stdin.read()
+  answer(true)
+  await flush()
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 15, discardResult: false }))
+  send({ id: 3, result: false })
+  send({ id: 4, result: null })
+  assert.equal(await op, false)
+  assert.equal(client.busy, false)
+
+  const reopened = client.git(sender, 'open', [profile])
+  await flush()
+  send({ id: 5, result: { repos: [{ id: 'repo-1', folder: '/project' }] } })
+  await reopened
+  const next = client.git(sender, 'discard', [profile, 'repo-1', ['e2-1'], 2])
+  await flush()
+  send({ event: 'discard', id: 6, check: 17, prompt })
+  assert.equal(asked, 2)
+  assert.equal(observed?.aborted, false)
+  child.emit('close', 1)
+  await assert.rejects(next, /disconnected/)
+  assert.ok(observed?.aborted)
+})
 
 test('send the worker only after the native Node version, then wait for ready before browsing', async () => {
   const { child, result, client, exit, disconnects } = await start()

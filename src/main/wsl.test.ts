@@ -183,7 +183,7 @@ test('WSL trust is per distro and Linux folder. Writes need the specific outstan
 
 test('unsupported actions cannot start a helper. Closed or unsubscribed clients never silently reconnect', async () => {
   const client = new WslClient(profileId, guest)
-  for (const action of ['sync', 'branch', 'amend', 'discard', 'worktrees', 'worktree-remove', 'turn-files', 'turn-diff']) {
+  for (const action of ['sync', 'branch', 'amend', 'worktrees', 'worktree-remove', 'turn-files', 'turn-diff']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }
