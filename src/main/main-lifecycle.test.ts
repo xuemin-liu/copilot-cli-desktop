@@ -1663,17 +1663,20 @@ test('meeting start distinguishes a replaced process, a dormant tab and a closed
   const host = await h.createMain()
   const tabId = host.activeTabId!
   const sessionId = host.tabs[0]!.lastSessionId!
-  h.configureBinding(tabId, 10, [10, 11])
-  const reader = h.bindingReader(tabId)
-  const read = reader.read.bind(reader)
-  reader.read = async (current, requested) => {
-    if (requested === sessionId) {
-      reader.read = read
-      await h.request('desktop:restart-tab', tabId)
+  const startDuring = (transition: 'desktop:restart-tab' | 'desktop:unload-tab') => {
+    h.configureBinding(tabId, 10, [10, 11])
+    const reader = h.bindingReader(tabId)
+    const read = reader.read.bind(reader)
+    reader.read = async (current, requested) => {
+      if (requested === sessionId) {
+        reader.read = read
+        await h.request(transition, tabId)
+      }
+      return read(current, requested)
     }
-    return read(current, requested)
+    return h.meetingCommand(tabId, 'start', sessionId)
   }
-  const replaced = await h.meetingCommand(tabId, 'start', sessionId)
+  const replaced = await startDuring('desktop:restart-tab')
   assert.equal(replaced.ok, false)
   assert.match(replaced.message, /replaced/i)
   assert.doesNotMatch(replaced.message, /resume/i)
@@ -1688,7 +1691,9 @@ test('meeting start distinguishes a replaced process, a dormant tab and a closed
   await waitFor(() => h.request('desktop:get-state'), state => state.tabs[0]?.status === 'completed', 'session exit')
   await checkStopped()
   await h.request('desktop:restart-tab', tabId)
-  await h.request('desktop:unload-tab', tabId)
+  const unloaded = await startDuring('desktop:unload-tab')
+  assert.equal(unloaded.ok, false)
+  assert.match(unloaded.message, /resume/i)
   await checkStopped()
   await h.request('desktop:close-tab', tabId)
   const missing = await h.meetingCommand(tabId, 'start')

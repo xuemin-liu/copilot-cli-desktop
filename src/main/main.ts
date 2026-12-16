@@ -9594,6 +9594,12 @@ function rejectMeetingStart(reason: keyof typeof meetingStartFailures): MeetingR
   return { ok: false, message: meetingStartFailures[reason] }
 }
 
+function rejectMissingMeetingSession(tab: DesktopSessionTab | undefined): MeetingResponse {
+  if (!tab || tab.remote || tab.wslDistro) return rejectMeetingStart('missing-tab')
+  const { status } = tab
+  return rejectMeetingStart(status === 'running' || status === 'approval-needed' ? 'missing-session' : status)
+}
+
 async function validateMeetingCallerBinding(
   tabId: string,
   command: MeetingCommand,
@@ -9615,15 +9621,16 @@ async function validateMeetingCallerBinding(
     if (canRebind || command === 'retry-reviewer' || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
     const currentTab = tabsState.tabs.find(candidate => candidate.id === tabId)
     if (!currentTab || currentTab.remote || (command === 'start' && currentTab.wslDistro)) return unavailable('missing-tab')
-    if (managedTabs.get(tabId)?.session !== callerSession) return unavailable('replaced')
+    const currentSession = managedTabs.get(tabId)?.session
+    if (command === 'start' && !currentSession) return { ok: false, response: rejectMissingMeetingSession(currentTab) }
+    if (currentSession !== callerSession) return unavailable('replaced')
     if (command === 'start') {
       // A stopped tab may no longer have a process or binding. For live sessions, verify
       // the caller's identity below before reporting any pending approval or transition.
-      const status = callerSession?.status ?? currentTab.status
+      const status = callerSession?.status
       if (status === 'dormant' || status === 'completed' || status === 'crashed') {
         return { ok: false, response: rejectMeetingStart(status) }
       }
-      if (!callerSession) return { ok: false, response: rejectMeetingStart('missing-session') }
     }
     if (!canRebind && (currentTab.lastSessionId !== committedSessionId ||
       (request.sessionId !== undefined && request.sessionId !== currentTab.lastSessionId))) {
@@ -10026,8 +10033,9 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       }
       case 'start': {
         const session = callerSession
-        if (!session) return rejectMeetingStart('missing-session')
-        if (managedTabs.get(tabId)?.session !== session) return rejectMeetingStart('replaced')
+        const currentSession = managedTabs.get(tabId)?.session
+        if (!currentSession) return rejectMissingMeetingSession(tabsState.tabs.find(tab => tab.id === tabId))
+        if (!session || currentSession !== session) return rejectMeetingStart('replaced')
         if (session.status !== 'running') return rejectMeetingStart(session.status)
         if (request.sessionId === undefined && !session.sessionBindingReady) {
           return { ok: false, message: meetingRecipientPause(session) === 'retained'
