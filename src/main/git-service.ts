@@ -54,7 +54,7 @@ export interface GitServiceOptions {
   /** The largest hook that can be hashed for approval; a bigger one can never be approved. Tests lower it. */
   maxHookBytes?: number
   /** Whether a Copilot session is working in this project. A branch switch is refused while one is. */
-  sessionActivity?(profileId: string): ProjectActivity
+  sessionActivity?(profileId: string): ProjectActivity | Promise<ProjectActivity>
   /** The session asked to resolve a pull in the repository at `folder`, if any. While it is `working`, every write the panel
    * asks for in that repository is refused, so the two never race; it is shown on the repository's summary too. */
   resolverFor?(folder: string): GitResolverView | null
@@ -74,6 +74,14 @@ export interface GitServiceOptions {
   snapshotDirectory?: string
   /** Move a file or folder to the Recycle Bin. Without it no untracked item can be discarded. */
   trash?(absolutePath: string): Promise<void>
+  /** Private Linux storage and a host-owned prompt instead of local trash and retention. */
+  recovery?: {
+    directory: string
+    prepare(repo: string, sources: string[]): Promise<void>
+    verifyStorage(path: string): Promise<void>
+    move(repo: string, source: string, signal: AbortSignal): Promise<void>
+    confirm(repo: string, tracked: string[], untracked: string[]): Promise<boolean>
+  }
   /** Limits on the saved copies, and the clock; tests lower and fix them. */
   maxSnapshotFileBytes?: number
   maxSnapshotTotalBytes?: number
@@ -1524,7 +1532,7 @@ export class GitService {
         const target = branches.find(item => item.name === name)
         if (!target) return refused('failed', `There is no local branch "${name}".`)
         if (target.current) return refused('failed', `You are already on "${name}".`)
-        const working = this.options.sessionActivity?.(profileId)
+        const working = await this.options.sessionActivity?.(profileId)
         if (working?.busy) return refused('agent-working', `${working.detail}. Switching branches rewrites files under it. Wait for it to finish, then switch.`)
         if (!this.options.confirm) return refused('failed', 'Switching branches needs a confirmation window, which is not available.')
         const changes = repo.statusView?.totalEntries ?? 0
@@ -1549,7 +1557,7 @@ export class GitService {
           const headRef = await read(headRefArgs())
           const head = headRef === null ? null : headRef.startsWith('refs/heads/') ? headRef.slice('refs/heads/'.length) : headRef
           if (moved(head, await read(['rev-parse', 'HEAD']))) throw new GitStaleError('The branch changed while you were deciding. Nothing was switched. Check it, then try again.')
-          const working = kind === 'switch' ? this.options.sessionActivity?.(profileId) : undefined
+          const working = kind === 'switch' ? await this.options.sessionActivity?.(profileId) : undefined
           if (working?.busy) throw new WriteRefused(refused('agent-working', `${working.detail}. Switching branches rewrites files under it. Wait for it to finish, then switch.`))
         })
       } catch (error) {
@@ -1587,7 +1595,7 @@ export class GitService {
 
   /**
    * Throw away working-tree changes. Irreversible by nature, so: a copy of each tracked file is saved to a folder the app owns before
-   * it is restored; untracked files go to the Recycle Bin, never deleted outright, and a folder that holds a git repository is never
+   * it is restored; untracked files go to recoverable storage, never deleted outright, and a folder that holds a git repository is never
    * touched. The person confirms in a native window that lists the files, and it is refused while a Copilot session is working.
    * Everything is checked before the window opens (so nothing is offered that cannot be done safely) and again after it closes.
    */
@@ -1604,7 +1612,11 @@ export class GitService {
       const refused = (reason: GitOperationResult['reason'], text: string): GitOperationResult => this.outcome({ ok: false, reason, message: text, status: repo.statusView })
       const tracked = entries.filter(entry => entry.kind !== 'untracked').map(entry => entry.path)
       const untracked = entries.filter(entry => entry.kind === 'untracked').map(entry => entry.path)
+      const recovery = this.options.recovery
+      const snapshotDirectory = recovery?.directory ?? this.options.snapshotDirectory
+      const trashName = recovery ? `Linux recovery folder (${recovery.directory})` : TRASH_NAME
       const limits = {
+        ...(recovery ? { verifyStorage: (path: string) => recovery.verifyStorage(path) } : {}),
         ...(this.options.maxSnapshotFileBytes !== undefined ? { maxFileBytes: this.options.maxSnapshotFileBytes } : {}),
         ...(this.options.maxSnapshotTotalBytes !== undefined ? { maxTotalBytes: this.options.maxSnapshotTotalBytes } : {}),
       }
@@ -1617,38 +1629,43 @@ export class GitService {
           const verdict = await checkTrashable(root, path)
           if (verdict.ok) trash.push(verdict.absolute); else problems.push(verdict.reason)
         }
+        if (recovery && !problems.length) {
+          try { await recovery.prepare(root, trash) }
+          catch (error) { problems.push(error instanceof Error ? error.message : 'Cannot prepare Linux recovery storage') }
+        }
         return { problems, trash }
       }
       const blocked = (problems: string[]): GitOperationResult =>
         refused('failed', `${problems.slice(0, 3).join('. ')}${problems.length > 3 ? ` (and ${problems.length - 3} more problems)` : ''}. Nothing was discarded.`)
-      const working = (): GitOperationResult | null => {
-        const activity = this.options.sessionActivity?.(profileId)
+      const working = async (): Promise<GitOperationResult | null> => {
+        if (signal.aborted) return refused('cancelled', 'Discard cancelled.')
+        const activity = await this.options.sessionActivity?.(profileId)
         return activity?.busy ? refused('agent-working', `${activity.detail}. Discarding changes files under it. Wait for it to finish, then discard.`) : null
       }
 
-      if (!this.options.confirm) return refused('failed', 'Discarding needs a confirmation window, which is not available.')
-      if (tracked.length > 0 && !this.options.snapshotDirectory) return refused('failed', 'Discarding tracked changes saves a copy first, and there is no place to keep it.')
-      if (untracked.length > 0 && !this.options.trash) return refused('failed', `Discarding untracked files moves them to the ${TRASH_NAME}, which is not available.`)
-      const busy = working()
+      if (!recovery && !this.options.confirm) return refused('failed', 'Discarding needs a confirmation window, which is not available.')
+      if (tracked.length > 0 && !snapshotDirectory) return refused('failed', 'Discarding tracked changes saves a copy first, and there is no place to keep it.')
+      if (untracked.length > 0 && !recovery && !this.options.trash) return refused('failed', `Discarding untracked files moves them to the ${TRASH_NAME}, which is not available.`)
+      const busy = await working()
       if (busy) return busy
       const first = await prepare()
       if (first.problems.length > 0) return blocked(first.problems)
 
       const shown = [...tracked.map(path => `  ${path}`), ...untracked.map(path => `  ${path}  (untracked)`)]
-      const confirmed = await this.options.confirm(profileId, {
+      const confirmed = recovery ? await recovery.confirm(root, tracked, untracked) : await this.options.confirm!(profileId, {
         title: `Discard ${entries.length} change${entries.length === 1 ? '' : 's'}?`,
         detail: `${shown.slice(0, 12).join('\n')}${shown.length > 12 ? `\n  …and ${shown.length - 12} more` : ''}\n\n`
           + (tracked.length > 0 ? `Tracked files go back to their last committed or staged version. A copy of what is on disk now is saved first.\n` : '')
           + (untracked.length > 0 ? `Untracked items are moved to the ${TRASH_NAME}.` : ''),
         confirmLabel: 'Discard', danger: true,
       }, subscriberId)
-      if (!confirmed) return this.outcome({ ok: false, reason: 'cancelled', message: 'Nothing was discarded.', status: repo.statusView })
+      if (!confirmed || signal.aborted) return this.outcome({ ok: false, reason: 'cancelled', message: 'Nothing was discarded.', status: repo.statusView })
 
       // The window may have been open for a while: the list, the session and the files can all have moved.
       await this.requireGate(project, repo, runtime, signal)
       await this.freshenBeforeWrite(project, repo)
       if (repo.generation !== generation) throw new GitStaleError('The file list changed while you were deciding. Nothing was discarded. Check it, then try again.')
-      const later = working()
+      const later = await working()
       if (later) return later
       const second = await prepare()
       if (second.problems.length > 0) return blocked(second.problems)
@@ -1667,7 +1684,7 @@ export class GitService {
             onOutput: this.emitter(subscriberId, profileId, repoId, 'discard'),
           }, async () => {
             await this.requireGate(project, repo, runtime, signal)
-            const stillBusy = working()
+            const stillBusy = await working() // Includes the host activity check on WSL.
             if (stillBusy) throw new WriteRefused(stillBusy)
             const problems = await checkSnapshotable(root, tracked, limits)
             if (problems.length > 0) throw new WriteRefused(blocked(problems))
@@ -1675,18 +1692,29 @@ export class GitService {
             const current = kept as Snapshot | null
             if (current === null || tracked.some(path => current.stamps.get(path) !== stamps.get(path))) {
               try {
-                kept = await saveSnapshot(this.options.snapshotDirectory ?? '', root, tracked, this.options.now?.() ?? new Date(), limits)
+                await recovery?.prepare(root, second.trash)
+                signal.throwIfAborted()
+                kept = await saveSnapshot(snapshotDirectory!, root, tracked, this.options.now?.() ?? new Date(), limits)
               } catch (error) {
                 if (error instanceof DiscardRefused) throw new WriteRefused(refused('failed', error.message))
                 throw error
               }
+            }
+            if (recovery) {
+              // A large copy or a lock retry can outlive the sender or the files it backed up.
+              const saved = kept as Snapshot
+              await recovery.verifyStorage(saved.directory)
+              const latest = await stampFiles(root, tracked)
+              if (tracked.some(path => saved.stamps.get(path) !== latest.get(path))) throw new GitStaleError()
+              const busy = await working()
+              if (busy) throw new WriteRefused(busy)
             }
           })
         } catch (error) {
           if (error instanceof WriteRefused) return error.result
           throw error
         }
-        await pruneSnapshots(this.options.snapshotDirectory ?? '')
+        if (!recovery) await pruneSnapshots(snapshotDirectory!)
         const snapshot = kept as Snapshot | null
         if (!gitSucceeded(result)) {
           const status = await this.statusAfterWrite(project, repo)
@@ -1700,15 +1728,21 @@ export class GitService {
       const problems: string[] = []
       let moved = 0
       for (const path of untracked) {
-        const busyNow = working()
+        const busyNow = await working()
         if (busyNow) { problems.push(`${busyNow.message.split('.')[0]}`); break }
         const verdict = await checkTrashable(root, path)
         if (!verdict.ok) { problems.push(verdict.reason); continue }
-        try { await this.options.trash?.(verdict.absolute); moved++ } catch (error) { problems.push(`${path}: ${redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 200)}`) }
+        try {
+          signal.throwIfAborted()
+          if (recovery) await recovery.move(root, verdict.absolute, signal)
+          else await this.options.trash!(verdict.absolute)
+          moved++
+        } catch (error) { problems.push(`${path}: ${redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 200)}`) }
       }
+      if (recovery && moved) note += ` Moved ${moved} untracked ${moved === 1 ? 'item' : 'items'} to the ${trashName}. Recovery copies stay there until you remove them.`
       const status = await this.statusAfterWrite(project, repo)
       if (problems.length > 0) {
-        return this.outcome({ ok: false, reason: 'failed', message: `${untracked.length - moved} of ${untracked.length} untracked item${untracked.length === 1 ? '' : 's'} ${untracked.length - moved === 1 ? 'was' : 'were'} not moved to the ${TRASH_NAME}: ${problems[0]}.${note}`, status })
+        return this.outcome({ ok: false, reason: 'failed', message: `${untracked.length - moved} of ${untracked.length} untracked item${untracked.length === 1 ? '' : 's'} ${untracked.length - moved === 1 ? 'was' : 'were'} not moved to the ${trashName}: ${problems[0]}.${note}`, status })
       }
       return this.outcome({ ok: true, message: `Discarded ${entries.length} change${entries.length === 1 ? '' : 's'}.${note}`, status })
     })

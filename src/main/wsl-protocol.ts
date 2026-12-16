@@ -94,7 +94,7 @@ interface Responses {
 export type WslResponse<T extends WslRequest> = Responses[T['op']]
 export type TrustAction = keyof GitTrustStore
 export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
-export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected'])
+export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard'])
 export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 

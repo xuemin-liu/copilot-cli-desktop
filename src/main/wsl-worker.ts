@@ -1,4 +1,6 @@
 // Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { WslRecovery } from './wsl-recovery.js'
 import { realpathSync } from 'node:fs'
 import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -50,7 +52,7 @@ async function verifyRoot(): Promise<void> {
   }
 }
 
-// The only project worker callback is a namespaced trust lookup/update. All Git commands, checks and files stay on Linux.
+// All Git commands, checks and files stay on Linux.
 let approvalId = 0
 const approvals = new Map<number, (value: boolean | null) => void>()
 function approval(action: TrustAction, folder: string, hash: string): Promise<boolean> {
@@ -82,7 +84,33 @@ async function gitRuntime() {
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
   return { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: hooks }) }
 }
+// Preserve the originating request across GitService's per-repository write queue.
+const discardId = new AsyncLocalStorage<number>()
+const checks = new Map<number, (answer: boolean) => void>()
+function checkDiscard(prompt?: { repo: string; tracked: string[]; untracked: string[] }): Promise<boolean> {
+  const id = discardId.getStore()
+  if (stopping || id === undefined) return Promise.resolve(false)
+  return new Promise(resolve => {
+    const check = ++approvalId
+    const finish = (answer: boolean) => {
+      clearTimeout(timer)
+      checks.delete(check)
+      resolve(answer)
+    }
+    // A person may keep the dialog open. Only activity probes have a short timeout.
+    const timer = prompt ? undefined : setTimeout(() => finish(false), 10_000)
+    checks.set(check, finish)
+    send({ event: 'discard', id, check, prompt })
+  })
+}
+
 const git = new GitService({
+  recovery: Object.assign(new WslRecovery(root), {
+    confirm: (repo: string, tracked: string[], untracked: string[]) => checkDiscard({ repo, tracked, untracked }),
+  }),
+  sessionActivity: async () => ({
+    busy: !await checkDiscard(), detail: 'A WSL session may be working or Desktop could not verify its activity',
+  }),
   trustStore,
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
   resolveProject: id => id === profileId && !picker ? root : null,
@@ -189,12 +217,13 @@ async function stop(): Promise<void> {
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)
+  for (const done of checks.values()) done(false)
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, approvalResult, relayResult, toolChunk }) => {
+const reader = new FrameReader(({ id, request, approvalResult, discardResult, relayResult, toolChunk }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
   if (profileId === 'tools' && typeof toolChunk === 'string') {
     relay?.chunk(id, toolChunk)
@@ -204,11 +233,15 @@ const reader = new FrameReader(({ id, request, approvalResult, relayResult, tool
     relay?.answer(id, relayResult as WslRelayResponse)
     return
   }
+  if (discardResult !== undefined) {
+    checks.get(id)?.(discardResult === true)
+    return
+  }
   if (approvalResult !== undefined) {
     approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
     return
   }
-  void handle(request as WslRequest).then(result => send({ id, result })).catch(error => {
+  void discardId.run(id, handle, request as WslRequest).then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   })
 })

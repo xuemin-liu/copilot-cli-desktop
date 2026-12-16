@@ -150,7 +150,14 @@ panel that destroys work, so it is built around three promises:
 
 - **You are asked first, in a native window** that lists the files (up to twelve, then a count) and says what will happen. Cancel is
   the default. Nothing is discarded unless you press **Discard**.
-- **Nothing is lost for good.**
+- **Desktop keeps recoverable copies.** In a WSL workspace, look in `~/.copilot-desktop-git-discarded`
+  inside the distribution. Each folder has a `manifest.json` with the original location and a `files` folder
+  with the saved contents. Copy them back manually to recover your work. Both tracked copies and untracked
+  items stay there until you remove them. Desktop needs a private Linux home and a recovery folder outside
+  the workspace. Untracked moves require the same filesystem, so a selection containing an untracked file
+  on a Windows drive such as `/mnt/c` is refused before confirmation. The filename restrictions below
+  also apply in Linux, including names like `con.txt`, colons and trailing dots or spaces.
+- **In local workspaces** the recovery location depends on the file.
   - A tracked file goes back to its staged (or committed) version, and **a copy of what was on disk is saved first** under the app's
     data folder (`git-discarded`, in a folder named by the date and the repository, with a `manifest.json`). The message names the
     folder. The newest 30 copies are kept. The copy is taken from the file as it is when the discard runs, so work that was added
@@ -162,7 +169,7 @@ panel that destroys work, so it is built around three promises:
     stream, `..`), or a path that resolves outside the repository. A **link or junction in any folder above** a file counts too
     (Git does not notice a Windows junction, so a restore through one would overwrite a file outside the repository);
   - for an untracked **folder that contains a git repository** (that would delete a whole history), a folder with more than 20,000
-    items, and anything inside a `.git` folder. One refusal stops the whole request, so a mixed selection is all-or-nothing.
+    items, and anything inside a `.git` folder. One failed preflight check stops the whole request. If a later move fails, check the result message for items already moved.
 - **Waiting for another Git process does not weaken any of this.** A restore can wait for `index.lock` for seconds, so before every
   attempt the repository's settings, the session, and the paths are checked again, and the saved copy is renewed if a file changed
   (a copy made earlier is never trusted over newer work). Each untracked item is checked once more right before it is moved.

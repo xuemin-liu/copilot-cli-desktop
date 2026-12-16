@@ -1,4 +1,5 @@
-import { copyFile, lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { copyFile, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { hostPath } from './host-path.js'
 import { isPathWithinRoot } from './external-targets.js'
 import { safeRepoSegments } from './git-untracked.js'
@@ -6,7 +7,7 @@ import { realPathNative } from './real-path.js'
 
 /**
  * Discarding changes destroys work, so it is built around two promises: whatever is thrown away from a tracked file is first
- * copied to a folder the app owns, and whatever is thrown away from the untracked files goes to the Recycle Bin. This module is
+ * copied to a folder the app owns, and whatever is thrown away from the untracked files goes to recoverable storage. This module is
  * the file-system half: the copies, their retention, and the checks that decide whether an untracked item may be deleted at all.
  */
 
@@ -26,6 +27,8 @@ export class DiscardRefused extends Error {
 }
 
 export interface SnapshotLimits {
+  /** Private recovery storage (WSL). Check it again before writing through any existing directory. */
+  verifyStorage?(path: string): Promise<void>
   maxFileBytes?: number
   maxTotalBytes?: number
   /** For tests: runs right after a file has been copied, before it is measured again. */
@@ -123,9 +126,11 @@ export async function saveSnapshot(snapshotRoot: string, repoRoot: string, relat
   const problems = await checkSnapshotable(repoRoot, relativePaths, limits)
   if (problems.length > 0) throw new DiscardRefused(problems[0] ?? 'A copy cannot be saved')
   const repoName = repoRoot.split(/[\\/]/).filter(Boolean).at(-1) ?? 'repository'
-  const directory = hostPath.join(snapshotRoot, `${stamp(now)}-${repoName.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40)}`)
-  if (!isPathWithinRoot(snapshotRoot, directory)) throw new DiscardRefused('The place for saved copies is not usable')
-  await mkdir(directory, { recursive: true })
+  const prefix = hostPath.join(snapshotRoot, `${stamp(now)}-${repoName.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40)}`)
+  if (!isPathWithinRoot(snapshotRoot, prefix)) throw new DiscardRefused('The place for saved copies is not usable')
+  await limits.verifyStorage?.(snapshotRoot)
+  const directory = limits.verifyStorage ? await mkdtemp(prefix + '-') : prefix
+  if (!limits.verifyStorage) await mkdir(directory, { recursive: true })
   const saved: Array<{ path: string; bytes: number }> = []
   const stamps = new Map<string, string>()
   let bytes = 0
@@ -137,15 +142,29 @@ export async function saveSnapshot(snapshotRoot: string, repoRoot: string, relat
     if (before === null) continue
     const target = hostPath.join(directory, 'files', ...(safeRepoSegments(relativePath) ?? []))
     if (!isPathWithinRoot(directory, target)) throw new DiscardRefused(`"${relativePath}" cannot be saved safely`)
-    await mkdir(hostPath.dirname(target), { recursive: true })
-    await copyFile(file.absolute, target)
+    if (limits.verifyStorage) {
+      await limits.verifyStorage(directory)
+      let parent = directory
+      for (const part of ['files', ...relativePath.split('/').slice(0, -1)]) {
+        parent = hostPath.join(parent, part)
+        await mkdir(parent, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'EEXIST') throw error
+        })
+        await limits.verifyStorage(parent)
+      }
+      await copyFile(file.absolute, target, constants.COPYFILE_EXCL)
+    } else {
+      await mkdir(hostPath.dirname(target), { recursive: true })
+      await copyFile(file.absolute, target)
+    }
     await limits.afterCopy?.(relativePath)
     const after = await lstat(file.absolute).catch(() => null)
     if (after === null || after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw new DiscardRefused(`"${relativePath}" changed while its copy was being saved. Nothing was discarded; try again.`)
     saved.push({ path: relativePath, bytes: before.size })
     bytes += before.size
   }
-  await writeFile(hostPath.join(directory, 'manifest.json'), JSON.stringify({ repository: repoRoot, savedAt: now.toISOString(), files: saved }, null, 2), 'utf8')
+  await limits.verifyStorage?.(directory)
+  await writeFile(hostPath.join(directory, 'manifest.json'), JSON.stringify({ repository: repoRoot, savedAt: now.toISOString(), files: saved }, null, 2), limits.verifyStorage ? { flag: 'wx', mode: 0o600 } : 'utf8')
   return { directory, files: saved.length, bytes, stamps }
 }
 
@@ -190,8 +209,10 @@ export async function checkTrashable(repoRoot: string, relativePath: string): Pr
   const stack = [file.absolute]
   while (stack.length > 0) {
     const directory = stack.pop()!
-    for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
-      if (++seen > MAX_TRASH_ENTRIES) return { ok: false, reason: `"${relativePath}" has more than ${MAX_TRASH_ENTRIES.toLocaleString()} items, too many to check. Delete it in File Explorer.` }
+    const children = await readdir(directory, { withFileTypes: true }).catch(() => null)
+    if (!children) return { ok: false, reason: `"${relativePath}" contains a folder that could not be checked` }
+    for (const entry of children) {
+      if (++seen > MAX_TRASH_ENTRIES) return { ok: false, reason: `"${relativePath}" has more than ${MAX_TRASH_ENTRIES.toLocaleString()} items, too many to check.` }
       if (entry.name.toLowerCase() === '.git') return { ok: false, reason: `"${relativePath}" contains a git repository, so it is not deleted from the panel` }
       if (entry.isDirectory() && !entry.isSymbolicLink()) stack.push(hostPath.join(directory, entry.name))
     }

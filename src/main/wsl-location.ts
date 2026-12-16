@@ -1,4 +1,6 @@
 // Shared with the renderer. A Linux root is never a path to resolve on the Windows host.
+export const WSL_RECOVERY = '.copilot-desktop-git-discarded'
+
 export interface WslDistribution {
   name: string
   /** Registration identity changes when a distribution is deleted and re-imported with the same name. */

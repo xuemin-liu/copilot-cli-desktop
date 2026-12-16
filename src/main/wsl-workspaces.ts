@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
-import { WslClient } from './wsl-client.js'
+import { WslClient, type WslDiscardHost } from './wsl-client.js'
 import { validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 
 export class WslWorkspaces {
@@ -11,6 +11,7 @@ export class WslWorkspaces {
   private stopped = false
 
   constructor(private readonly options: {
+    discard: WslDiscardHost
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress', value: unknown): void
@@ -51,6 +52,7 @@ export class WslWorkspaces {
     existing?.close()
     const client = new WslClient(id, target, {
       trust: this.trust(target),
+      discard: this.options.discard,
       notify: (sender, event, value) => {
         if (this.projects.get(id) === client) this.options.notify(sender, id, event, value)
       },

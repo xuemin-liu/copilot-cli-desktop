@@ -91,6 +91,33 @@ function fixture() {
     for (const text of ['wsl-opening', 'wsl-answer', 'wsl-agreed']) fs.writeFileSync(base + '/copilot-home/' + text, text)
     return fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root] }), { flag: 'wx' })
   }
+  if (action === 'discard-setup') {
+    fs.writeFileSync(root + '/large.txt', 'unstaged over index')
+    fs.writeFileSync(root + '/A.txt', 'upper edit')
+    fs.unlinkSync(root + '/a.txt')
+    fs.writeFileSync(root + '/keep-1', 'one')
+    fs.writeFileSync(root + '/keep-2', 'two')
+    return
+  }
+  if (action === 'stale') return fs.writeFileSync(root + '/keep-3', 'three')
+  if (action === 'discard-state') {
+    const recovery = base + '/.copilot-desktop-git-discarded'
+    const copies = []
+    for (const dir of fs.existsSync(recovery) ? fs.readdirSync(recovery) : []) {
+      const path = recovery + '/' + dir
+      for (const folder of [recovery, path]) {
+        if (fs.realpathSync(folder) !== folder || (fs.statSync(folder).mode & 0o777) !== 0o700) throw Error('Unsafe backup')
+      }
+      if (JSON.parse(fs.readFileSync(path + '/manifest.json')).repository !== root) throw Error('Wrong backup repository')
+      for (const file of fs.readdirSync(path + '/files')) copies.push(fs.readFileSync(path + '/files/' + file, 'utf8'))
+    }
+    const size = fs.statSync(root + '/large.txt').size
+    return process.stdout.write(JSON.stringify({
+      copies: copies.sort(), size, index: Number(git('cat-file', '-s', ':large.txt')),
+      upper: fs.readFileSync(root + '/A.txt', 'utf8'), lower: fs.existsSync(root + '/a.txt') && fs.readFileSync(root + '/a.txt', 'utf8'),
+      untracked: fs.readdirSync(root).filter(file => file.startsWith('keep-')).sort(),
+    }))
+  }
   if (action === 'origin') return git('remote', 'add', 'origin', process.argv[4])
   if (action === 'review-origin') return git('remote', 'set-url', 'origin', process.argv[4])
   if (action === 'history') return process.stdout.write(git('rev-list', '-7', 'HEAD'))
@@ -162,8 +189,8 @@ if (!process.versions.electron) {
   const base = linux('create')
   let model
   try {
+    linux('tools-home', base, process.env.WSL_CHECK_COPILOT ?? '')
     if (toolsOnly) {
-      linux('tools-home', base, process.env.WSL_CHECK_COPILOT ?? '')
       model = await startToolsModel(distro)
     }
     if (phase === '--meetings') {
@@ -193,6 +220,7 @@ if (!process.versions.electron) {
   } finally { await model?.close(); linux('cleanup', base) }
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
   // Run the real CLI with a disposable Linux home for its session state. Insert /usr/bin/env
   // after --exec in this test process only. Keep the production executable, argv, cwd and Windows env.
   assert.match(temporary, /^\/tmp\/desktop-wsl-\w{6}$/)
@@ -220,7 +248,8 @@ if (!process.versions.electron) {
       const index = actual.args.indexOf('--exec')
       if (index < 0) throw Error('Expected a native WSL launch.')
       if (args[1] === 'worker' && args[2].at(-2) === 'picker') picker.inject?.(actual.args, index)
-      actual.args.splice(index + 1, 0, '/usr/bin/env', 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
+      const home = args[1] === 'worker' && args[2].at(-2) !== 'picker' ? [${JSON.stringify('HOME=' + temporary)}] : []
+      actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
       if (${Boolean(port) && !restricted} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
       return actual
     }`
@@ -261,8 +290,20 @@ if (!process.versions.electron) {
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
   const approvals = []
+  let discardAnswer
   let cancelFallback = false
   dialog.showMessageBox = async (owner, options) => {
+    if (options?.title === 'Discard WSL changes') {
+      assert.equal(owner, win)
+      assert.deepEqual(options.buttons, ['Discard', 'Cancel'])
+      assert.equal(options.defaultId, 1)
+      assert.equal(options.cancelId, 1)
+      assert.ok(options.detail.includes(root) && options.detail.includes('~/.copilot-desktop-git-discarded'))
+      assert.ok(discardAnswer, 'Unexpected discard dialog')
+      const answer = discardAnswer
+      discardAnswer = null
+      return { response: answer(options), checkboxChecked: false }
+    }
     if (forge) assert.doesNotMatch(options.detail ?? '', /fixture-user/)
     if (forge && options?.title === 'Temporary PR reviewers' && options.message.includes('org/repo')) {
       approvals.push(options.title)
@@ -373,7 +414,7 @@ if (!process.versions.electron) {
     await element('.wsl-folders button')
     assert.equal(await ui('document.querySelector("#wsl-folder").value'), temporary)
     await capture('picker')
-    await click('.wsl-folders button')
+    await ui(`Array.from(document.querySelectorAll('.wsl-folders button')).find(button => button.textContent.includes(${JSON.stringify(projectName)})).click()`)
     await element('#wsl-folder:enabled')
     assert.equal(await ui('document.querySelector("#wsl-folder").value'), root)
 
@@ -570,6 +611,25 @@ if (!process.versions.electron) {
     await click(header + ' .session-git-toggle')
     await element(tabs + '[aria-expanded=true]')
     await element('.workspace-tools .git-tabs')
+    const last = '[aria-label="Discard keep-3"]:enabled'
+    await element(last)
+    const { projectActivity } = await import('../dist/src/main/git-branch.js')
+    const busy = async () => projectActivity((await ipc('getState')).tabs, tab.workspaceProfileId, Date.now()).busy
+    if (await busy()) {
+      await click(last)
+      await until(() => ui('document.body.textContent.includes("A WSL session may be working")'), 'busy-session refusal')
+      assert.deepEqual(JSON.parse(linux('discard-state', temporary)).untracked, ['keep-3'])
+      console.log('Verified busy WSL session refused Discard.')
+      await until(async () => !await busy(), 'idle Linux CLI', 75_000)
+    }
+    discardAnswer = options => { assert.match(options.detail, /keep-3/); return 0 }
+    await click(last)
+    await until(() => ui('!' + select('[aria-label="Discard keep-3"]')), 'live session discard')
+    assert.ok(!discardAnswer)
+    const after = JSON.parse(linux('discard-state', temporary))
+    assert.deepEqual(after.untracked, [])
+    assert.ok(after.copies.includes('three'))
+    console.log('Verified single untracked Discard in the live Linux CLI session Git tab.')
     await expectButtons()
     await click(trigger)
     await element(open)
@@ -679,6 +739,44 @@ if (!process.versions.electron) {
     assert.equal(tabs.size, 3)
     for (const tab of [folder.id, ...tabs]) await tools({ type: 'close', id: tab })
   }
+  async function checkDiscard() {
+    const state = () => JSON.parse(linux('discard-state', temporary))
+    const row = '[aria-label="Discard large.txt"]:enabled'
+    const act = async (selector, filename, mode) => {
+      discardAnswer = options => {
+        assert.ok(options.detail.includes(filename), options.detail)
+        if (mode === 'stale') linux('stale', temporary)
+        return mode === 'cancel' ? 1 : 0
+      }
+      await click(selector)
+      await until(() => !discardAnswer, filename + ' confirmation')
+      await until(() => ui('!document.querySelector(".git-entry-danger:disabled")'), 'discard settled')
+    }
+    await element(row)
+    await capture('discard')
+    assert.equal(await ui('document.querySelector(\'.git-group[aria-label="Staged"] .git-entry-danger\')'), null)
+    const before = state()
+    await act(row, 'large.txt', 'cancel')
+    assert.deepEqual(state(), before)
+    await act(row, 'large.txt', 'stale')
+    await element('[aria-label="Discard keep-3"]')
+    assert.deepEqual(state(), { ...before, untracked: ['keep-1', 'keep-2', 'keep-3'] })
+    await act(row, 'large.txt')
+    assert.equal(state().size, before.index)
+    assert.equal(state().index, before.index)
+    assert.deepEqual(state().copies, ['unstaged over index'])
+    await act('.git-group[aria-label="Changes"] .git-group-action.git-entry-danger:enabled', 'A.txt')
+    assert.equal(state().upper, 'Upper\n')
+    assert.equal(state().lower, 'lower\n')
+    for (const file of ['keep-1', 'keep-2']) {
+      const entry = '.git-entry[title^="' + file + '"]'
+      await ui(select(entry) + '.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }))')
+    }
+    await act('.git-marked .git-entry-danger:enabled', 'keep-2')
+    assert.deepEqual(state().untracked, ['keep-3'])
+    assert.deepEqual(state().copies, ['one', 'two', 'unstaged over index', 'upper edit'])
+    console.log('Verified rendered WSL Discard, default cancel, stale refusal, staged preservation, group restore, selected moves and private recovery copies.')
+  }
   async function checkGit(id) {
     const view = await ipc('gitOpen', id)
     assert.equal(view.repos.length, 1, JSON.stringify(view.git))
@@ -725,10 +823,12 @@ if (!process.versions.electron) {
     assert.deepEqual(next.status.staged.map(e => e.path), ['large.txt'])
     await assert.rejects(call('gitSync', 'fetch'), /unavailable in WSL/)
     await ipc('gitClose', id)
+    linux('discard-setup', temporary)
     const tools = await ipc('toolsAction', id, { type: 'add', kind: 'git' })
     await element('.git-tabs')
     assert.equal(await ui('document.querySelector(".git-tabs").textContent.includes("Turns")'), false)
     await capture('git')
+    await checkDiscard()
     const tool = tools.projects.find(p => p.profileId === id).tabs.find(t => t.kind === 'git')
     await ipc('toolsAction', id, { type: 'close', id: tool.id })
     console.log('Verified Linux Git config and hook approvals, diff, stage, unstage and commit.')
