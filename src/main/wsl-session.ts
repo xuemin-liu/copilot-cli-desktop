@@ -4,7 +4,7 @@ import type { SessionIdDiscovery } from './agent-cli.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { PtySession } from './pty-session.js'
 import { sessionCliLabel } from './session-cli.js'
-import type { WslClient } from './wsl-client.js'
+import { WslClient, type WslMeetingEndpoint } from './wsl-client.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
@@ -55,7 +55,8 @@ export function wslSessionDiscovery(client: WslClient, cli: 'codex' | 'antigravi
   }
 }
 
-export async function prepareWslSession(client: WslClient, request: WslSession, taken: string[], dimensions?: { cols: number; rows: number }) {
+export async function prepareWslSession(client: WslClient, request: WslSession, taken: string[], dimensions?: { cols: number; rows: number },
+  meeting?: (session: PtySession) => WslMeetingEndpoint) {
   const { cli } = request
   const command = await client.call({ op: 'launch', session: request })
   // The PTY backend intercepts Desktop worktree flags on the host. A guest must never request one.
@@ -65,7 +66,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
   const launch = wslLaunch(client.target, command.program, command.args)
   await checkDistribution(client.target)
-  const session = new PtySession({
+  const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
@@ -73,7 +74,32 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',
     monitorSessionPermissions: false,
     // Replace the merged host env at the final boundary, including for restarts.
-    spawnPty: (file, args, options) => spawnNodePty(file, args, { ...options, env: launch.env }),
+    spawnPty: async (file, args, options) => {
+      const isolated = { ...options, env: launch.env }
+      if (!meeting || cli !== 'copilot' || request.preset === 'read-only' || !command.sessionId) return spawnNodePty(file, args, isolated)
+      // Restart prepares twice. Only here has the previous process finished flushing its session log.
+      let stopping = false
+      const warn = () => session.emit('log', '\r\nWSL meetings are unavailable. Restart this tab to reconnect.\r\n')
+      const relay = new WslClient('meeting', client.target, { meeting: meeting(session), disconnected: () => { if (!stopping) warn() } })
+      const stop = () => { stopping = true; relay.close() }
+      options.signal?.addEventListener('abort', stop, { once: true })
+      const timeout = setTimeout(() => relay.close(), 15_000)
+      try {
+        options.signal?.throwIfAborted()
+        const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId })
+        args = wslLaunch(client.target, command.program, command.args, dir).args
+      } catch {
+        if (!stopping) relay.close()
+        options.signal?.throwIfAborted()
+        // A relay setup failure may also mean the registered distribution changed.
+        await checkDistribution(client.target)
+      } finally { clearTimeout(timeout) }
+      try {
+        const pty = await spawnNodePty(file, args, isolated)
+        pty.onExit(stop)
+        return pty
+      } catch (error) { stop(); throw error }
+    },
   })
   return {
     session,

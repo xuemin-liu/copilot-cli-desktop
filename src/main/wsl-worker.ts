@@ -11,12 +11,14 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
-import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslRequest } from './wsl-protocol.js'
+import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
+import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslMeetingResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
 const picker = profileId === 'picker'
-if (process.platform !== 'linux' || (!picker && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+const meeting = profileId === 'meeting'
+if (process.platform !== 'linux' || (!picker && !meeting && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -44,7 +46,7 @@ async function verifyRoot(): Promise<void> {
   }
 }
 
-// The only host callback is a namespaced trust lookup/update. All Git commands, checks and files stay on Linux.
+// The only project worker callback is a namespaced trust lookup/update. All Git commands, checks and files stay on Linux.
 let approvalId = 0
 const approvals = new Map<number, (value: boolean | null) => void>()
 function approval(action: TrustAction, folder: string, hash: string): Promise<boolean> {
@@ -97,8 +99,17 @@ registerGitIpc({
 })
 
 const discoveries = new LinuxDiscoveries()
+let relay: LinuxMeetingRelay | undefined
+let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest): Promise<unknown> {
+  if (meeting) {
+    if (request.op !== 'meeting' || relay) throw new Error('Only one meeting helper can run on this connection.')
+    const helper = new LinuxMeetingRelay(root, request.sessionId, send)
+    relay = helper
+    opening = verifyRoot().then(() => helper.open())
+    return opening
+  }
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
   if (request.op === 'pause') return git.setPaused(request.paused)
@@ -138,14 +149,20 @@ let stopping = false
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  await opening?.catch(() => {})
+  await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, approvalResult }) => {
+const reader = new FrameReader(({ id, request, approvalResult, meetingResult }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
+  if (meeting && meetingResult !== undefined) {
+    relay?.answer(id, meetingResult as WslMeetingResponse)
+    return
+  }
   if (approvalResult !== undefined) {
     approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
     return

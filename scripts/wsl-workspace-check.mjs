@@ -1,4 +1,4 @@
-// Opt in with a registered distribution name. No prompts are submitted and nothing is installed.
+// Opt in with a registered distribution name. --meetings also exercises the CLI with a Linux loopback mock model.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
+import { checkMeeting, startMeetingModel } from './wsl-meeting-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
@@ -67,7 +68,16 @@ function fixture() {
     return fs.renameSync(root, root + '.moved')
   }
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
+  if (action === 'trust') {
+    fs.mkdirSync(base + '/copilot-home')
+    return fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root] }), { flag: 'wx' })
+  }
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
+  if (action === 'removed') {
+    const helper = process.argv[4]
+    if (!/^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/.test(helper)) throw Error('Invalid test helper path')
+    return process.stdout.write(String(!fs.existsSync(require('node:path').dirname(helper))))
+  }
   if (action !== 'processes') throw Error('Unknown test operation')
   const processes = []
   for (const pid of fs.readdirSync('/proc').filter(p => /^\d+$/.test(p))) {
@@ -80,7 +90,8 @@ function fixture() {
       const session = args.find(arg => /^--(session-id|resume)=[0-9a-f-]+$/.test(arg))
       const directory = session && base + '/copilot-home/session-state/' + session.split('=')[1]
       const stored = !!directory && fs.existsSync(directory + '/workspace.yaml')
-      processes.push({ pid, worker, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored,
+      const helper = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_MEETING_HELPER='))?.split('=')[1]
+      processes.push({ pid, worker, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored, helper,
         leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || env.includes('COPILOT_DESKTOP_PR_TOOLS=') })
     } catch { /* short-lived process */ }
   }
@@ -107,10 +118,12 @@ if (!process.versions.electron) {
   delete env.ELECTRON_RUN_AS_NODE
   const electron = (await import('electron')).default
   const base = linux('create')
+  let model
   try {
+    if (phase === '--meetings') model = await startMeetingModel(distro)
     for (const step of ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
-      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base], { env, stdio: 'inherit', windowsHide: true })
+      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? ''], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => child.kill(), 180_000)
       try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0) }
       finally {
@@ -120,12 +133,16 @@ if (!process.versions.electron) {
       }
     }
     console.log('PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
-  } finally { linux('cleanup', base) }
+  } finally { await model?.close(); linux('cleanup', base) }
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
   // Run the real CLI with a disposable Linux home for its session state. Insert /usr/bin/env
   // after --exec in this test process only. Keep the production executable, argv, cwd and Windows env.
   assert.match(temporary, /^\/tmp\/desktop-wsl-\w{6}$/)
+  const port = process.argv[6]
+  if (port) assert.match(port, /^\d{1,5}$/)
+  const provider = port ? ['COPILOT_OFFLINE=true', 'COPILOT_AUTO_UPDATE=false', 'COPILOT_PROVIDER_TYPE=openai',
+    'COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:' + port + '/v1', 'OPENAI_API_KEY=local-check-only', 'COPILOT_MODEL=ui-check-model'] : []
   const { registerHooks } = await import('node:module')
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const isolated = `
@@ -144,7 +161,8 @@ if (!process.versions.electron) {
       const index = actual.args.indexOf('--exec')
       if (index < 0) throw Error('Expected a native WSL launch.')
       if (args[1] === 'worker' && args[2].at(-2) === 'picker') picker.inject?.(actual.args, index)
-      actual.args.splice(index + 1, 0, '/usr/bin/env', 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')})
+      actual.args.splice(index + 1, 0, '/usr/bin/env', 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
+      if (${Boolean(port)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
@@ -266,9 +284,13 @@ if (!process.versions.electron) {
     await import('../dist/src/main/main.js')
     await app.whenReady()
     win = await until(() => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('index.html')), 'main window')
+    win.webContents.setBackgroundThrottling(false)
     win.setContentSize(1360, 900)
     await element('[aria-label="Add workspace"]')
-    if (phase === 'open') await checkPicker()
+    if (phase === 'open') {
+      await checkPicker()
+      if (port) linux('trust', temporary)
+    }
     const profile = await until(async () => (await ipc('getState')).profiles.find(p => p.wsl?.root === root), 'WSL profile')
     const id = profile.id
     assert.deepEqual(profile.wsl, { ...distro, root })
@@ -306,13 +328,17 @@ if (!process.versions.electron) {
     assert.ok(tab.lastSessionId)
     const proc = await until(() => processes().find(p => p.session), 'Linux CLI in project')
     assert.ok(proc.isolated)
+    assert.match(proc.helper ?? '', /^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/)
     assert.ok(processes().every(p => !p.leaked))
     if (phase === 'open') {
       assert.equal(proc.session, '--session-id=' + tab.lastSessionId)
       // The CLI can defer writing its event log until shutdown. Wait for its workspace record first.
       await until(() => processes().some(p => p.session === proc.session && p.stored), 'Linux CLI workspace record')
       await writeFile(join(workdir, 'session-id'), tab.lastSessionId)
+      const verifyLeft = port && await checkMeeting(ipc, tab, until, workdir, true)
       await ipc('restartTab', tab.id)
+      if (verifyLeft) await verifyLeft()
+      await until(() => linux('removed', temporary, proc.helper) === 'true', 'old Linux meeting socket directory cleanup')
       const replacement = await until(live, 'restarted WSL session')
       assert.equal(replacement.lastSessionId, tab.lastSessionId)
       const next = await until(() => {
@@ -320,6 +346,13 @@ if (!process.versions.electron) {
         if (!list.some(p => p.pid === proc.pid)) return list.find(p => p.session && p.stored && p.pid !== proc.pid)
       }, 'replacement Linux CLI with the same conversation')
       assert.ok(['--resume=', '--session-id='].some(flag => next.session === flag + tab.lastSessionId))
+      assert.ok(next.helper && next.helper !== proc.helper)
+      if (port) {
+        assert.equal(next.session, '--resume=' + tab.lastSessionId)
+        const verifyResume = await checkMeeting(ipc, replacement, until, workdir, false)
+        await ipc('restartTab', tab.id)
+        await verifyResume()
+      }
     } else {
       assert.equal(tab.lastSessionId, await readFile(join(workdir, 'session-id'), 'utf8'))
       if (phase === 'unavailable') assert.equal(proc.session, '--resume=' + tab.lastSessionId)

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { WslClient } from './wsl-client.js'
+import { WslClient, type WslMeetingEndpoint } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame } from './wsl-protocol.js'
 
@@ -34,7 +34,7 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-async function start(profile = 'picker') {
+async function start(profile = 'picker', meeting?: WslMeetingEndpoint) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
@@ -45,8 +45,9 @@ async function start(profile = 'picker') {
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { disconnected: () => { disconnects++ } })
-  const result = profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
+  const client = new Fixture(profile, target, { ...(meeting ? { meeting } : {}), disconnected: () => { disconnects++ } })
+  const result = meeting ? client.call({ op: 'meeting', sessionId: '11111111-2222-4333-8444-555555555555' })
+    : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
   await Promise.resolve() // prepareWorker resolves before any child events.
   function exit(code: number) {
     child.exitCode = code
@@ -162,4 +163,42 @@ test('explicit close settles all waiting callers immediately and ignores late wo
   assert.equal(child.stdin.read(), null)
   exit(0)
   assert.equal(disconnects(), 1)
+})
+
+test('a dedicated meeting channel stays alive when idle, cancels one poll at a time and leaves on disconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const signals: AbortSignal[] = []
+  let closed = 0
+  const { child, client, result, exit } = await start('meeting', {
+    async request(value, signal) {
+      signals.push(signal)
+      if ((value as { command: string }).command === 'next') await new Promise(done => signal.addEventListener('abort', done, { once: true }))
+      return { ok: true, message: 'answer' }
+    },
+    close() { closed++ },
+  })
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdin.read()
+  child.stdout.write(encodeFrame({ id: 1, result: '/tmp/copilot-meeting-123abc' }))
+  await result
+  t.mock.timers.tick(120_000)
+  assert.equal(closed, 0)
+  const poll = (id: number) => child.stdout.write(encodeFrame({ event: 'meeting', id, request: { command: 'next' } }))
+  poll(1)
+  child.stdout.write(encodeFrame({ event: 'cancel', id: 1 }))
+  child.stdout.write(encodeFrame({ event: 'meeting', id: 2, request: { command: 'status' } }))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(signals[0]?.aborted, true)
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, meetingResult: { ok: true, message: 'answer' } }))
+  poll(3)
+  child.stdout.write(encodeFrame({ event: 'cancel', id: 1 }))
+  assert.equal(signals[2]?.aborted, false)
+  exit(1)
+  client.close()
+  assert.equal(signals[2]?.aborted, true)
+  assert.equal(closed, 1)
+  await Promise.resolve()
+  assert.equal(child.stdin.read(), null)
 })

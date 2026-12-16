@@ -26,8 +26,18 @@ export interface LinuxCommand {
   warning: string | null
 }
 
+/** Only the private relay for a live Copilot launch can send these messages. */
+export type WslMeetingRequest =
+  | { command: 'join'; id: string; role: string | null; offset: number }
+  | { command: 'status' | 'next' | 'leave' }
+  | { command: 'reply'; text: string }
+  | { command: 'show'; name: string; round: number; offset: number }
+
+export interface WslMeetingResponse { ok: boolean; message: string }
+
 export type WslRequest =
   | { op: 'browse'; path: string | null }
+  | { op: 'meeting'; sessionId: string }
   | { op: 'clis' }
   | { op: 'launch'; session: WslSession }
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
@@ -38,6 +48,7 @@ export type WslRequest =
 
 interface Responses {
   browse: WslDirectory
+  meeting: string
   clis: SessionCliChoice[]
   launch: LinuxCommand
   discovery: string | null

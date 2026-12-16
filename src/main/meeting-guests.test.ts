@@ -12,6 +12,7 @@ import {
 } from './meeting-guests.js'
 import { MeetingControlServer } from './meeting-session.js'
 import { postMessage, roundPaths, voteMessage } from './meeting-messages.js'
+import { WslMeeting } from './wsl-meeting.js'
 
 const MEETINGS = join('C:', 'meetings')
 const GUESTS = join('C:', 'guests')
@@ -233,6 +234,7 @@ const NO_HOST: Pick<GuestDeps, 'start' | 'post' | 'end' | 'status' | 'waitingOn'
 
 /** A hub with a host, and a mailbox whose guests take part through `handleGuestRequest`, wired as main wires them. */
 function meeting(): {
+  deps: GuestDeps
   hub: MeetingHub; mailbox: GuestMailbox; timers: ReturnType<typeof clock>; files: Map<string, string>; toHost: MeetingDelivery[]
   call(seat: GuestSeat, command: Parameters<typeof handleGuestRequest>[3], fields?: Record<string, unknown>, via?: GuestChannel): Promise<string>
 } {
@@ -268,7 +270,7 @@ function meeting(): {
     ...hostDeps(() => hub),
   }
   return {
-    hub, mailbox, timers, files, toHost,
+    hub, mailbox, timers, files, toHost, deps,
     call: async (seat, command, fields = {}, via = 'helper') => {
       // A next with nothing to hand out waits on the fake clock: move it on by the wait, and only then.
       let settled = false
@@ -280,6 +282,99 @@ function meeting(): {
     },
   }
 }
+
+function wslMeeting(coWork = true) {
+  const fixture = meeting()
+  const { deps, mailbox, hub } = fixture
+  deps.isCoWork = id => hub.isCoWork(id)
+  const { id } = hub.start({ tabId: 'tab-host', title: 'host', folder: null }, {
+    topic: 'Check Linux support', post: 'Report the result.', changes: coWork ? null : 'private patch', coWork,
+  })
+  let live = true
+  const endpoint = new WslMeeting(mailbox, deps, () => live ? { title: 'WSL · App', tag: 'linux-tab' } : null)
+  const call = (request: unknown, signal = new AbortController().signal) => endpoint.request(request, signal)
+  const prompt = { command: 'join', id, role: 'tester', offset: 1024 }
+  return { ...fixture, call, prompt, endpoint, replace: () => { live = false } }
+}
+
+test('a WSL co-work seat belongs to one tab, delivers Linux instructions and sends answers to a native host', async () => {
+  const { call, prompt, mailbox, hub, toHost, endpoint, timers } = wslMeeting()
+  assert.match((await call(prompt)).message, /Joined co-work meeting K7QF as an attendee/)
+  assert.equal((await call(prompt)).ok, true)
+  const seats = mailbox.seatsOf(prompt.id)
+  assert.equal(seats.length, 1)
+  const seat = seats[0]!
+  assert.equal(seat.desktopTag, 'linux-tab')
+  assert.equal(seat.granted, false)
+  assert.equal(hub.views()[0]?.participants[0]?.role, 'tester')
+  assert.equal(hub.views()[0]?.participants.length, 1)
+  const restored = new GuestMailbox(timers)
+  restored.restore(JSON.parse(mailbox.serialize()))
+  assert.equal(restored.seat(seat.id), null, 'a restarted Desktop cannot revive the WSL seat')
+  const post = (await call({ command: 'next' })).message
+  assert.match(post, /Report the result/)
+  assert.match(post, /sh "\$COPILOT_DESKTOP_MEETING_HELPER" reply/)
+  assert.doesNotMatch(post, /reply command from your invitation|C:[\\/](guests|meetings)|-Token/)
+  assert.equal((await call({ command: 'reply', text: 'Linux reply ✓' })).ok, true)
+  assert.match(toHost.at(-1)!.text, /Linux reply ✓/)
+  assert.equal((await call({ command: 'reply', text: 'duplicate' })).ok, false)
+  const controller = new AbortController()
+  const poll = call({ command: 'next', wait: 999 }, controller.signal)
+  assert.equal(mailbox.waiting(seat.id), true)
+  controller.abort()
+  await poll
+  assert.equal(mailbox.waiting(seat.id), false)
+  hub.post('tab-host', 'round', 'Next step.', null)
+  assert.match((await call({ command: 'next' })).message, /Next step/)
+  endpoint.close()
+  endpoint.close()
+  assert.equal(hub.views()[0]?.participants.length, 0)
+  assert.equal(mailbox.seatsOf(prompt.id).length, 0)
+  assert.equal((await call({ ...prompt, offset: 2048 })).ok, false)
+})
+
+test('a WSL reviewer cannot grant patch access, reopen a removed seat, or answer from a replaced tab', async () => {
+  const { call, prompt, mailbox, hub, replace } = wslMeeting(false)
+  assert.match((await call(prompt)).message, /as a reviewer/)
+  const post = (await call({ command: 'next' })).message
+  assert.match(post, /show -Name changes -Round 1/)
+  assert.doesNotMatch(post, /private patch/)
+  const show = { command: 'show', name: 'changes', round: 1, offset: 0, granted: true }
+  assert.equal((await call(show)).ok, false)
+  const seat = mailbox.seatsOf(prompt.id)[0]!
+  mailbox.grant(seat)
+  assert.match((await call(show)).message, /private patch/)
+  hub.leave(seat.id)
+  mailbox.close(seat.id, 'Removed')
+  assert.equal((await call(prompt)).ok, false)
+  assert.equal((await call({ ...prompt, offset: 1 })).ok, false)
+  assert.doesNotMatch((await call(show)).message, /private patch/)
+  assert.equal((await call({ ...prompt, offset: 2048 })).ok, true)
+  assert.equal((await call({ command: 'leave' })).ok, true)
+  assert.equal((await call({ ...prompt, offset: 2048 })).ok, false)
+  assert.equal((await call({ ...prompt, offset: 3072 })).ok, true)
+  replace()
+  assert.equal((await call({ command: 'reply', text: 'late' })).ok, false)
+  assert.equal((await call({ command: 'next' })).ok, false)
+})
+
+test('the WSL endpoint rejects unrelated operations, drops failed invitations and honors closure', async () => {
+  const { call, prompt, deps, mailbox, hub } = wslMeeting()
+  for (const bad of [null, {}, { command: 'start' }, { command: 'pr-start' }, { command: 'retry-reviewer' },
+    { command: 'end' }, { ...prompt, id: '../X' }, { ...prompt, offset: -1 }, { ...prompt, role: 'x'.repeat(1000) },
+    { command: 'reply', text: 'x'.repeat(65537) }, { command: 'show', name: '../bad', round: 1, offset: 0 }]) {
+    assert.equal((await call(bad)).ok, false)
+  }
+  const join = deps.join
+  deps.join = () => 'Meeting full'
+  assert.equal((await call(prompt)).message, 'Meeting full')
+  assert.equal(mailbox.seatsOf(prompt.id).length, 0)
+  deps.join = join
+  assert.equal((await call(prompt)).ok, true)
+  hub.end('tab-host')
+  assert.match((await call({ command: 'next' })).message, /closed/i)
+  assert.equal((await call(prompt)).ok, false)
+})
 
 test('an unpolled co-work guest host keeps one readable receipt and can recover after the nudge budget is spent', async () => {
   const { hub, mailbox, timers, call } = meeting()

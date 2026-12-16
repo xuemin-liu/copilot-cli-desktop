@@ -99,6 +99,14 @@ test('wsl.exe gets a fixed script, an explicit distro and separate arguments, wi
   assert.deepEqual(launch.args.slice(0, 7), ['--distribution', distro.name, '--cd', '/', '--exec', '/bin/sh', '-c'])
   assert.equal(launch.args[7], wslLaunch(otherCase, 'shell').args[7])
   assert.deepEqual(launch.args.slice(8), ['desktop', guest.root, '/usr/local/bin/copilot', ...args])
+  const dir = '/tmp/copilot-meeting-Aa1234'
+  const withHelper = wslLaunch(guest, '/usr/bin/copilot', args, dir)
+  assert.equal(withHelper.args[7], launch.args[7])
+  assert.deepEqual(withHelper.args.slice(8), ['desktop', guest.root, 'meeting', dir, '/usr/bin/copilot', ...args])
+  assert.deepEqual(withHelper.env, launch.env)
+  for (const invalid of [dir + '/../tmp', dir + ',other', dir + '\n', '/tmp/elsewhere', '/mnt/c/Users']) {
+    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, invalid), /meeting directory/)
+  }
   const env = wslEnvironment({ SystemRoot: 'C:\\Windows', PATH: 'C:\\unsafe', WSLENV: 'TOKEN', TOKEN: 'secret',
     GITHUB_TOKEN: 'secret', COPILOT_HOME: 'Windows', COPILOT_DESKTOP_PR_TOOLS: 'secret', NODE_OPTIONS: 'bad' })
   assert.deepEqual(env, { SystemRoot: 'C:\\Windows', PATH: 'C:\\Windows\\System32' })

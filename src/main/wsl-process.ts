@@ -62,6 +62,14 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
 shift
+if [ "$1" = meeting ]; then
+  # exec below preserves this Linux PID. The relay checks the CLI's in-use lock against its process tree.
+  if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
+    export COPILOT_DESKTOP_MEETING_HELPER="$2/meeting.sh"
+    export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
+  fi
+  shift 2
+fi
 if [ "$1" = worker ]; then
   program=$(command -v node) || { ${shellSignal('node-missing')}; exit 1; }
   ${shellSignal('node-found')}
@@ -80,10 +88,14 @@ shift
 exec "$program" "$@"
 `
 
-export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = []) {
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string) {
   if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
+  if (meetingDir !== undefined && (typeof meetingDir !== 'string' || !/^\/tmp\/copilot-meeting-[a-zA-Z0-9]{6}$/.test(meetingDir))) {
+    throw new Error('Invalid Linux meeting directory.')
+  }
   return {
     file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
-    args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root, program, ...args],
+    args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
+      ...(meetingDir ? ['meeting', meetingDir] : []), program, ...args],
   }
 }
