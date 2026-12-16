@@ -23,7 +23,8 @@ import { validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
-import { listWslDistributions } from './wsl-process.js'
+import { snapshotSkills } from './wsl-personal-skills.js'
+import { checkDistribution, listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
@@ -188,7 +189,7 @@ import { createOtherCliCache } from './agent-cli-cache.js'
 import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
-import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
+import { cliHasExplicitEnvOverride, cliSkillsLocations, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
@@ -353,7 +354,7 @@ import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
 import { SHARED_BROWSER_PROFILE_ID, browserProfilePaths, selectBrowserProfileId } from './browser-profile.js'
@@ -14335,6 +14336,65 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
   session.write(data)
   return decision
 }
+
+// Only a native picker and confirmation can authorize copying Windows files to a distribution.
+const skillImports = new Set<string>()
+ipcMain.handle('desktop:copy-wsl-skills', async (event, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || skillImports.has(tabId)) throw new Error('Choose one active WSL session.')
+  const owner = sessionWindows.get(tabId) ?? mainWindow
+  const session = managedTabs.get(tabId)?.session
+  const profileId = tabsState.tabs.find(tab => tab.id === tabId)?.workspaceProfileId
+  const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+  if (!owner || !session || !profileId || !target || !shouldProvisionCliSkills('copilot')) throw new Error('Open a WSL Copilot session.')
+  const check = () => {
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const current = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+    if (!tab || !canCopyWslSkills(tab) || tab.workspaceProfileId !== profileId || tab.wslDistro !== target.name
+      || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
+      || managedTabs.get(tabId)?.session !== session || !session.acceptsInput
+      || !['running', 'approval-needed'].includes(session.status)
+      || owner.isDestroyed() || !ownsSessionTerminal(event, tabId) || shuttingDown() || migrationService?.exclusive) {
+      throw new Error('Copy skills from a live WSL Copilot session with shell access in this window.')
+    }
+  }
+  check()
+  const { skillsDir } = cliSkillsLocations('copilot')
+  if (!/^[a-z]:\\/i.test(skillsDir) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(skillsDir)) throw new Error('Use a local Windows Copilot home.')
+  skillImports.add(tabId)
+  try {
+    const choice = await dialog.showOpenDialog(owner, {
+      title: 'Select personal skill folders inside ' + skillsDir, defaultPath: skillsDir,
+      properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'],
+    })
+    if (choice.canceled || !choice.filePaths.length) return null
+    check()
+    const { skills, bytes, files, listing } = await snapshotSkills(skillsDir, choice.filePaths)
+    check()
+    const answer = await dialog.showMessageBox(owner, {
+      title: 'Copy Windows skills to WSL', type: 'warning', buttons: ['Copy skills', 'Cancel'],
+      defaultId: 1, cancelId: 1, noLink: true,
+      message: `Copy ${skills.length} personal ${skills.length === 1 ? 'skill' : 'skills'} to Copilot in ${target.name}?`,
+      detail: `From ${skillsDir} to the Linux Copilot skills folder in ${target.name}. All workspaces using that Linux home can use these skills.\n\n`
+        + 'Only copy trusted files. They may contain private data or executable instructions. Existing skills are skipped. '
+        + 'This is a one-time copy. Files stay until manually removed. Bytes and line endings are preserved. Files are non-executable (0600) and Windows commands are unchanged.\n\n'
+        + `${files} files, ${bytes} bytes\n${listing}`,
+    })
+    if (answer.response !== 0) return null
+    await checkDistribution(target)
+    check()
+    const results = await wsl.forProfile(profileId).call({ op: 'import-skills', skills, explicitOnly: isScriptedDevLaunch() }, check)
+      .catch(() => null)
+    if (!Array.isArray(results) || results.length !== skills.length || results.some(value => !['copied', 'exists', 'failed'].includes(value))) {
+      return 'Could not confirm the copy. Check your Linux Copilot skills folder before retrying.'
+    }
+    const labels = { copied: 'Copied', exists: 'Skipped existing skill', failed: 'Copy failed, check the destination' }
+    const summary = results.map((value, i) => labels[value] + ' — ' + skills[i]!.name).join('. ')
+    return summary + (results.includes('copied') ? '. Restart the session and verify with copilot skill list in WSL.' : '.')
+  } finally {
+    skillImports.delete(tabId)
+  }
+})
 
 // Keep one exact preview per window. A renderer can request a picker, never supply a path or file contents.
 const packPreviews = new WeakMap<BrowserWindow, { tabId: string; cli: SessionCli; target: string; preview: SkillPackPreview }>()

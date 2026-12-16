@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, statfs } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { link, lstat, mkdir, opendir, readFile, realpath, rmdir, statfs, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -9,6 +9,7 @@ import { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName } from './bundled-ski
 import { cliHasExplicitEnvOverride, cliSkillsLocations, managedSkillMarker, MANAGED_SKILL_MARKER_FILE, withSkillsLock } from './pr-workflow-skills.js'
 import { readRegularFile, readSlice } from './session-transfer-file.js'
 import type { SessionCli } from './session-cli.js'
+import { declaredName, validateSkills, type PersonalSkill, type CopyResult } from './wsl-personal-skills.js'
 import { validLinuxRoot } from './wsl-location.js'
 
 const helpers = ['pr-forge.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs'] as const
@@ -97,28 +98,113 @@ async function lockHome(skillsDir: string): Promise<() => void> {
   }
 }
 
-/** Guest side. Run after a successful CLI resolution and before its process starts discovery. */
-export async function installWslSkills(cli: SessionCli, bundle: WslSkillBundle, env = process.env, home = homedir()) {
-  if (process.platform !== 'linux' || (bundle.explicitOnly && !cliHasExplicitEnvOverride(cli, env))) return
-  const { baseDir, skillsDir } = cliSkillsLocations(cli, env, home)
+/** Coordinate personal imports and bundled provisioning, including across workspace workers. */
+export async function withWslSkillsHome<T>({ baseDir, skillsDir }: ReturnType<typeof cliSkillsLocations>, work: () => Promise<T>): Promise<T> {
+  if (process.platform !== 'linux') throw new Error('Use native Linux storage.')
   const parent = dirname(baseDir)
   if (!validLinuxRoot(baseDir) || baseDir === '/' || /^\/mnt\/[a-z](\/|$)/i.test(baseDir)
     || await realpath(parent) !== parent || (await statfs(parent)).type === 0x01021997) throw new Error('Invalid Linux CLI home.')
+  return withSkillsLock(skillsDir, async () => {
+    const release = await lockHome(skillsDir)
+    try {
+      for (const folder of new Set([baseDir, dirname(skillsDir), skillsDir])) await directory(folder)
+      return await work()
+    } finally { release() }
+  })
+}
+
+async function skillNames(root: string, names: Set<string>): Promise<void> {
+  const resolved = await realpath(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error
+  })
+  if (!resolved) return
+  if (resolved !== root || (await statfs(root)).type === 0x01021997) throw new Error('Use Linux skill folders without links.')
+  const listing = await opendir(root)
+  let count = 0
+  for await (const entry of listing) {
+    if (++count > 1000) throw new Error('Too many installed skills to check.')
+    names.add(entry.name.toLowerCase())
+    if (!entry.isDirectory()) continue
+    const path = join(root, entry.name, 'SKILL.md')
+    const name = await readRegularFile(path, async (file, size) =>
+      size <= 512 * 1024 ? declaredName(await readSlice(file, 0, size)) : undefined).catch(() => undefined)
+    if (name) names.add(name.toLowerCase())
+  }
+}
+
+/** Never replace a directory (even an empty one). Publish the discovery file last, in one exclusive link. */
+async function copyPersonalSkill(root: string, skill: PersonalSkill): Promise<void> {
+  const folder = join(root, skill.name)
+  const created: { path: string; inode: number; dir: boolean }[] = []
+  const create = async (path: string, data: string | null) => {
+    const parent = dirname(path)
+    if (await realpath(parent) !== parent) throw new Error('Linked destination.')
+    if (data === null) await mkdir(path, { mode: 0o700 })
+    else await writeFile(path, Buffer.from(data, 'base64'), { mode: 0o600, flag: 'wx' })
+    const info = await lstat(path)
+    if (await realpath(path) !== path || info.uid !== process.getuid?.() || (info.mode & 0o777) !== (data === null ? 0o700 : 0o600)
+      || (await statfs(path)).type === 0x01021997 || (data === null ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)) {
+      throw new Error('Unsafe destination.')
+    }
+    created.push({ path, inode: info.ino, dir: data === null })
+  }
+  try {
+    await create(folder, null)
+    for (const { path, data } of skill.entries) {
+      if (path !== 'SKILL.md') await create(join(folder, path), data)
+    }
+    const temp = join(folder, '.' + randomUUID())
+    await create(temp, skill.entries.find(entry => entry.path === 'SKILL.md')!.data)
+    await link(temp, join(folder, 'SKILL.md'))
+    await unlink(temp).catch(() => {})
+  } catch (error) {
+    // Clean only unchanged entries created by this request. Never remove a tree recursively.
+    for (const { path, inode, dir } of created.reverse()) {
+      if (await realpath(path).catch(() => null) === path && (await lstat(path).catch(() => null))?.ino === inode) {
+        await (dir ? rmdir(path) : unlink(path)).catch(() => {})
+      }
+    }
+    throw error
+  }
+}
+
+export async function importPersonalSkills(skills: PersonalSkill[], explicitOnly: boolean, env = process.env, home = homedir()) {
+  validateSkills(skills)
+  if (explicitOnly && !cliHasExplicitEnvOverride('copilot', env)) throw new Error('Choose a test Copilot home.')
+  const locations = cliSkillsLocations('copilot', env, home)
+  const root = locations.skillsDir
+  return withWslSkillsHome(locations, async () => {
+    const names = new Set<string>()
+    await skillNames(root, names)
+    await skillNames(join(home, '.agents', 'skills'), names)
+    const results: CopyResult[] = []
+    for (const skill of skills) {
+      if (names.has(skill.name)) { results.push('exists'); continue }
+      try {
+        await copyPersonalSkill(root, skill)
+        results.push('copied')
+      } catch { results.push('failed') }
+    }
+    return results
+  })
+}
+
+/** Guest side. Run after a successful CLI resolution and before its process starts discovery. */
+export async function installWslSkills(cli: SessionCli, bundle: WslSkillBundle, env = process.env, home = homedir()) {
+  if (process.platform !== 'linux' || (bundle.explicitOnly && !cliHasExplicitEnvOverride(cli, env))) return
+  const locations = cliSkillsLocations(cli, env, home)
+  const { baseDir, skillsDir } = locations
   const content = files.map(key => {
     const text = bundle.files[key]
     if (!text || typeof text !== 'string' || text.length > 256 * 1024) throw new Error('Incomplete bundled skills.')
     return text
   })
-  return withSkillsLock(skillsDir, async () => {
-    const release = await lockHome(skillsDir)
-    try { return await install() } finally { release() }
-  })
+  return withWslSkillsHome(locations, install)
 
   async function install() {
     const root = join(baseDir, '.copilot-desktop-workflows')
     // Different Desktop builds can run concurrently. Their helpers and --guide content stay together.
     const tools = join(root, hash(JSON.stringify(content)))
-    for (const folder of new Set([baseDir, dirname(skillsDir), skillsDir])) await directory(folder)
     for (const folder of [root, join(root, 'state'), tools, join(tools, 'skills')]) await directory(folder, true)
     for (const name of PR_WORKFLOW_SKILL_NAMES) await directory(join(tools, 'skills', name))
     for (const key of files) {

@@ -46,6 +46,18 @@ function fixture() {
     fs.symlinkSync(cli, bin + '/copilot')
     return
   }
+  if (action === 'personal-skill') {
+    const home = base + '/copilot-home'
+    const path = home + '/skills/browser-fixture'
+    if (!fs.existsSync(path)) return process.stdout.write('absent')
+    const list = JSON.parse(execFileSync(base + '/.local/bin/copilot', ['skill', 'list', '--json'], {
+      cwd: root, env: { PATH: base + '/.local/bin:/usr/bin:/bin', HOME: base, COPILOT_HOME: home, COPILOT_AUTO_UPDATE: 'false', COPILOT_DISABLE_KEYTAR: '1' },
+    }))
+    return process.stdout.write(JSON.stringify({
+      discovered: list.some(item => item.name === 'browser-fixture' && item.enabled && item.path === path),
+      guide: fs.readFileSync(path + '/SKILL.md', 'utf8'), bytes: [...fs.readFileSync(path + '/assets/example.bin')],
+    }))
+  }
   if (action === 'tools-result') {
     const file = base + '/copilot-home/' + process.argv[4] + '.json'
     return process.stdout.write(fs.existsSync(file) ? fs.readFileSync(file) : '')
@@ -290,9 +302,30 @@ if (!process.versions.electron) {
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
   const approvals = []
+  const source = join(process.env.COPILOT_HOME, 'skills', 'browser-fixture')
+  const guide = '---\r\nname: browser-fixture\r\ndescription: Disposable browser test rule\r\n---\r\nRestore and verify settings.'
+  let skillAnswer
+  const pickerDialog = dialog.showOpenDialog.bind(dialog)
+  dialog.showOpenDialog = async (owner, options) => {
+    if (!options?.title?.startsWith('Select personal skill folders')) return pickerDialog(owner, options)
+    assert.equal(owner, skillAnswer.owner)
+    assert.equal(options.defaultPath, dirname(source))
+    return { canceled: false, filePaths: [source] }
+  }
   let discardAnswer
   let cancelFallback = false
   dialog.showMessageBox = async (owner, options) => {
+    if (options?.title === 'Copy Windows skills to WSL') {
+      assert.equal(owner, skillAnswer.owner)
+      assert.equal(options.defaultId, 1)
+      assert.equal(options.cancelId, 1)
+      assert.ok(options.message.includes(name))
+      assert.ok(options.detail.includes('browser-fixture/assets/example.bin'))
+      if (!skillAnswer.cancel) await writeFile(join(source, 'SKILL.md'), guide + ' changed after preview')
+      const response = skillAnswer.cancel ? 1 : 0
+      skillAnswer = undefined
+      return { response, checkboxChecked: false }
+    }
     if (options?.title === 'Discard WSL changes') {
       assert.equal(owner, win)
       assert.deepEqual(options.buttons, ['Discard', 'Cancel'])
@@ -451,6 +484,7 @@ if (!process.versions.electron) {
         await click('.input-dialog-actions button[type=submit]:enabled')
         const tab = await until(live, 'read-only WSL session')
         assert.equal(tab.wslSessionTools, 'restricted')
+        await assert.rejects(ipc('copyWslSkills', tab.id), /shell access/)
         const proc = await until(() => processes().find(p => p.session), 'read-only CLI process')
         assert.equal(proc.sessionTools, 0)
         console.log('Read-only session received no terminal or browser helpers')
@@ -519,6 +553,8 @@ if (!process.versions.electron) {
       }, 'replacement Linux CLI with the same conversation')
       assert.ok(['--resume=', '--session-id='].some(flag => next.session === flag + tab.lastSessionId))
       assert.ok(next.helper && next.helper !== proc.helper)
+      assert.deepEqual(JSON.parse(linux('personal-skill', temporary)), { discovered: true, guide, bytes: [0, 255, 13, 10] })
+      console.log('Linux Copilot discovered the personal skill after restart with the confirmed guide and binary resource.')
       if (port) {
         assert.equal(next.session, '--resume=' + tab.lastSessionId)
         const verifyResume = await checkMeeting(ipc, replacement, until, workdir, false)
@@ -581,6 +617,25 @@ if (!process.versions.electron) {
     assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES)
     assert.ok(await ui("!document.querySelector('.manage-skill-packs')"))
     await capture('skills')
+    const copy = '.copy-wsl-skills:enabled'
+    await mkdir(join(source, 'assets'), { recursive: true })
+    await writeFile(join(source, 'SKILL.md'), guide)
+    await writeFile(join(source, 'assets', 'example.bin'), Buffer.from([0, 255, 13, 10]))
+    assert.equal(linux('personal-skill', temporary), 'absent')
+    skillAnswer = { owner: win, cancel: true }
+    await click(copy)
+    await until(() => !skillAnswer, 'copy cancelled')
+    await element(copy)
+    assert.equal(linux('personal-skill', temporary), 'absent')
+    skillAnswer = { owner: win }
+    await click(copy)
+    await until(() => !skillAnswer, 'copy confirmed')
+    await element(copy)
+    const result = await ui('document.querySelector(".bundled-skills-notice")?.textContent')
+    assert.match(result, /Copied — browser-fixture/)
+    assert.deepEqual(JSON.parse(linux('personal-skill', temporary)), { discovered: true, guide, bytes: [0, 255, 13, 10] })
+    await capture('personal-skills')
+    console.log('Verified personal skills are opt-in, Cancel has no effect and approved bytes survive later edits.')
     key('Escape')
     await until(() => ui("!document.querySelector('.bundled-skills-menu')"), 'close WSL skills')
     assert.ok((await ui(`${select(trigger)}.getAttribute('aria-label')`)).includes(name))
@@ -667,6 +722,12 @@ if (!process.versions.electron) {
     await bounds(detached, '.session-window .session-pane-header')
     await popup('document.querySelector(".wsl-info-toggle").click(); document.querySelector(".bundled-skills-toggle").click()')
     await until(() => popup('document.querySelectorAll(".bundled-skills-item:enabled").length === 9 && !document.querySelector(".manage-skill-packs")'), 'detached WSL skills')
+    await assert.rejects(ipc('copyWslSkills', tab.id), /in this window/)
+    skillAnswer = { owner: detached }
+    await popup('document.querySelector(".copy-wsl-skills").click()')
+    await until(() => popup('document.querySelector(".bundled-skills-notice")?.textContent.includes("Skipped existing skill")'), 'detached copy skips Linux skill')
+    assert.equal(JSON.parse(linux('personal-skill', temporary)).guide, guide)
+    console.log('Verified detached window ownership and no replacement of existing personal skills.')
     await writeFile(join(workdir, 'skills-detached.png'), (await detached.webContents.capturePage()).toPNG())
     await ipc('dockTab', tab.id)
     await expectButtons()

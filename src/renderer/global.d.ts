@@ -192,6 +192,7 @@ export interface CopilotDesktopBridge {
   writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
   /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
   /** `promptConfirmed`: the person saw the CLI's prompt showing, so a refusal that is `overridable` is set aside. */
+  copyWslSkills(tabId: string): Promise<string | null>
   skillPacks(tabId: string): Promise<SkillPackList>
   previewSkillPack(tabId: string): Promise<SkillPackPreview | null>
   changeSkillPack(tabId: string, action: 'install' | 'remove' | 'forget', token: string): Promise<boolean>

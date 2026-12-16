@@ -8,6 +8,7 @@ import type { PermissionPreset } from './permission-presets.js'
 import type { ResumeMode } from './resume-args.js'
 import type { GitTrustStore } from './git-trust.js'
 import type { PrWorkflowSkillName } from './bundled-skills.js'
+import type { PersonalSkill, CopyResult } from './wsl-personal-skills.js'
 import type { WslSkillBundle } from './wsl-skills.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
@@ -69,6 +70,7 @@ export type WslRequest =
   | { op: 'meeting-changes' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
   | { op: 'list' | 'open'; path: unknown }
@@ -83,6 +85,7 @@ interface Responses {
   'meeting-changes': string
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  'import-skills': CopyResult[]
   launch: LinuxCommand
   discovery: string | null
   list: WorkspaceFolderListing

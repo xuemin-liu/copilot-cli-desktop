@@ -2921,7 +2921,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .project-schedules summary { cursor: pointer; }
 .project-schedules .primary-button { padding: 7px 12px; }
 
-.manage-skill-packs { align-self: flex-start; margin: 4px 6px 8px; }
+.copy-wsl-skills, .manage-skill-packs { align-self: flex-start; margin: 4px 6px 8px; }
 .skill-packs { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; color: inherit; overflow-wrap: anywhere; line-height: 1.45; }
 .skill-packs::backdrop { background: rgb(4 6 10 / 72%); }
 .skill-packs p { margin: 6px 0; color: #bac4d2; }

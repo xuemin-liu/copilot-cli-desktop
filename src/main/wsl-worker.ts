@@ -14,7 +14,7 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
-import { installWslSkills } from './wsl-skills.js'
+import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
@@ -164,6 +164,7 @@ async function handle(request: WslRequest): Promise<unknown> {
   await verifyRoot()
   switch (request.op) {
     case 'clis': return linuxClis()
+    case 'import-skills': return importPersonalSkills(request.skills, request.explicitOnly)
     case 'review-revision': {
       const runtime = await gitRuntime()
       if (!runtime) return { problem: 'git' }
