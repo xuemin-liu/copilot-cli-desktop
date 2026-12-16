@@ -243,7 +243,7 @@ with isolated homes, and a local executable fixture for `agy`.
 
 ## Switch AI agent
 
-To continue a task with another CLI, choose **⋯ → Switch AI agent…** on a local session in the sidebar.
+To continue a task with another CLI, choose **⋯ → Switch AI agent** (↔) on a local session in the sidebar.
 For example, choose **Codex CLI** on a Claude Code session. Check the folder, session name, model and permissions.
 The new tab starts a fresh conversation in the same folder with the destination agent's own settings.
 Your uncommitted changes are already there. Let the original agent finish editing before asking the new one to work.

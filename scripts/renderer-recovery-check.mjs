@@ -192,6 +192,13 @@ async function check(BrowserWindow, directory) {
     await ui(`document.querySelector('${selector}').click()`)
   }
   await click('[data-session-actions-toggle-id="tab-1"]')
+  const switchButton = "document.querySelector('.session-switch-agent')"
+  await until(switchButton)
+  assert.equal(await ui(`${switchButton}.classList.contains('icon-button')`), true)
+  assert.equal(await ui(`${switchButton}.textContent`), '↔')
+  assert.equal(await ui(`${switchButton}.getAttribute('aria-label')`), 'Switch AI agent for Example')
+  assert.equal(await ui(`${switchButton}.title`), 'Switch AI agent for Example')
+  assert.equal(await ui(`${switchButton}.getAttribute('aria-haspopup')`), 'dialog')
   await click('.session-switch-agent')
   await click('.switch-agent-dialog input[type=checkbox]')
   await click('.switch-agent-dialog .primary-button:enabled')
