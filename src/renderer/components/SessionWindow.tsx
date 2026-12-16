@@ -5,6 +5,7 @@ import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab 
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { WslSessionInfo } from './WslSessionInfo.js'
 import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
@@ -38,7 +39,7 @@ export function SessionWindow({ onManageSkillPacks, tab, error, onReturn, onRest
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
-      {tab.wslDistro && <span className="side-chat-badge">WSL · {tab.wslDistro}</span>}
+      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} cli={tab.cli ?? 'copilot'} detached />}
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
       <CodexTerminalControl tab={tab} onError={setToolError} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}

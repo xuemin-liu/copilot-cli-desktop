@@ -64,7 +64,7 @@ handle, only input/output/resize events.
   creation, and restored session tabs.
 - **Other CLIs in a tab**: the new-session dialog's **Run** list starts Claude Code, Codex CLI, or Antigravity CLI
   in the project folder. See [other CLIs in session tabs](#other-clis-in-session-tabs).
-- The **Fork into side chat** button (branch icon in the session header) keeps a main conversation on the left and an independent,
+- The **Fork into side chat** button (overlapping speech bubbles in the session header) keeps a main conversation on the left and an independent,
   resizable conversation on the right. Side chats use read/search-only model tools,
   including after restart, and can be closed without stopping the main session.
 - **Review meetings** let other sessions, in any project and with any model, review one session's plan or uncommitted
@@ -297,7 +297,7 @@ newly discovered live Codex and Antigravity conversations on Windows, where Desk
 
 ## Bundled skills picker
 
-Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
+In a local project session, the **Skills** menu lists the bundled skills for your CLI, including
 `review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr`,
 `report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
 request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
@@ -403,7 +403,7 @@ Run `pnpm popout:check` for the isolated real Electron/CLI regression check
 
 ## Side chats
 
-Click the **Fork into side chat** button (branch icon) in the header above a local terminal, check the source session UUID,
+Click the **Fork into side chat** button (overlapping speech bubbles) in the header above a local terminal, check the source session UUID,
 and choose **Fork side chat**. The right-hand pane has its own terminal and input;
 drag the divider (or focus it and use the arrow keys) to resize it. One side chat
 can be open per main tab. Both panes count toward the 20-tab limit.
@@ -976,9 +976,9 @@ the same folder again.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
   files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
   distribution and folder. Use the WSL terminal to sync, amend, discard or change branches.
-- **Desktop integrations** that depend on host files or helper processes are unavailable for WSL sessions, including
-  attachments, side chats, agent switching, worktree launches, automation, schedules, meeting hosting, PR reviewers,
-  skill installation, desktop control, turn checkpoints and the Windows session catalog.
+- **Desktop integrations** that depend on Windows files or helpers are unavailable in WSL. Besides the
+  [toolbar differences](#wsl-session-toolbar), these include attachments, agent switching, worktree launches,
+  automation, meeting hosting, PR reviewers, skill installation, turn checkpoints and the Windows session catalog.
 
 Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
 If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall
@@ -987,6 +987,27 @@ a distribution, add it again, even if it has the same name. Desktop checks the W
 WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
 read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
 in a supporting version. Portable exports omit WSL profiles.
+
+### WSL session toolbar
+
+Select **WSL · distribution** in the session header to see which controls are available for your CLI and window.
+**Show tabs** and **Hide tabs** toggle the tools panel. In a narrow window the panel can fill the session area.
+Neither window width nor tab visibility changes which features the session supports.
+
+In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
+You can also open the session in a separate window or close it. The separate window has **Show browser**,
+**Restart** and **Return to main window**.
+
+The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
+
+| Control | What it does |
+| --- | --- |
+| **Chat** | Starts a chat with Desktop reviewers. A shell-enabled WSL Copilot session can still [join a meeting](#joining-meetings-from-wsl). |
+| **Skills** | Opens the Desktop skills menu. Skills you install inside Linux are managed by the Linux CLI. |
+| Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
+| **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
+| Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
+| **Allow terminal** | Gives an eligible Codex session access to its local terminals. **Terminal off** in WSL refers to this access. You can still open a WSL terminal yourself. |
 
 ### Joining meetings from WSL
 

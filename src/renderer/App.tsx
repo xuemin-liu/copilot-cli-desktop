@@ -1187,7 +1187,7 @@ export function App(): JSX.Element {
             )}
             {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && <p className="fork-hint">
               {workspaceLabel(newSessionProfile)}<br />{sessionClis === null ? 'Checking Linux CLIs…'
-                : 'Uses Linux sign-in and CLI settings. Desktop helpers, worktrees and attachments are unavailable.'}
+                : 'Uses Linux sign-in and CLI settings. Desktop worktree launches and attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
             </p>}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>

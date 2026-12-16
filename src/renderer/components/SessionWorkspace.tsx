@@ -5,6 +5,7 @@ import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { WslSessionInfo } from './WslSessionInfo.js'
 import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
@@ -158,7 +159,9 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
                 {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
-              {tab.wslDistro && <span className="side-chat-badge">WSL · {tab.wslDistro}</span>}
+              {tab.wslDistro && visible && (poppedOutTabIds.includes(tab.id)
+                ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
+                : <WslSessionInfo distro={tab.wslDistro} cli={tab.cli ?? 'copilot'} />)}
               {tab.id === main?.id && chatControl}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}

@@ -335,6 +335,7 @@ if (!process.versions.electron) {
       // The CLI can defer writing its event log until shutdown. Wait for its workspace record first.
       await until(() => processes().some(p => p.session === proc.session && p.stored), 'Linux CLI workspace record')
       await writeFile(join(workdir, 'session-id'), tab.lastSessionId)
+      await checkToolbar(tab)
       const verifyLeft = port && await checkMeeting(ipc, tab, until, workdir, true)
       await ipc('restartTab', tab.id)
       if (verifyLeft) await verifyLeft()
@@ -368,6 +369,96 @@ if (!process.versions.electron) {
     }, 'interactive Linux CLI')
     console.log('Verified WSL session ' + phase)
     app.quit()
+  }
+  async function checkToolbar(tab) {
+    const header = '.session-pane-visible .session-pane-header'
+    const trigger = header + ' .wsl-info-toggle'
+    const open = '.wsl-toolbar-info:popover-open'
+    const tabs = header + ' .session-tools-toggle'
+    const key = code => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: code })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: code })
+    }
+    const bounds = async (target, selector) => {
+      const result = await target.webContents.executeJavaScript(`(() => {
+        const header = document.querySelector(${JSON.stringify(selector)})
+        const area = header.getBoundingClientRect()
+        const panel = header.querySelector('.wsl-toolbar-info:popover-open')?.getBoundingClientRect()
+        return {
+          inside: !!panel && panel.width > 0 && panel.height > 0 && panel.left >= area.left && panel.right <= area.right
+            && panel.top >= area.bottom && panel.bottom <= innerHeight,
+          clipped: [...header.querySelectorAll('button')].filter(b => {
+            const rect = b.getBoundingClientRect()
+            return !rect.width || rect.left < area.left || rect.right > area.right
+          }).map(b => b.className || b.innerText),
+        }
+      })()`)
+      assert.deepEqual(result.clipped, [])
+      assert.ok(result.inside, 'WSL details should stay inside the session column')
+    }
+    const expectButtons = async () => {
+      await element(trigger)
+      for (const name of ['.session-git-toggle', '.session-browser-toggle', '[title="Open in new window"]', '.session-restart', '.session-close']) {
+        assert.ok(await ui(`${select(header + ' ' + name)}?.getClientRects().length`), name)
+      }
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .bundled-skills, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
+    }
+    await expectButtons()
+    assert.ok((await ui(`${select(trigger)}.getAttribute('aria-label')`)).includes(name))
+    await ui(`${select(trigger)}.focus()`)
+    key('Space')
+    await element(open)
+    await element(trigger + '[aria-expanded=true]')
+    await capture('toolbar')
+    await bounds(win, header)
+    key('Tab')
+    await until(() => ui(`document.activeElement === ${select(open)}`), 'keyboard access to the scrollable panel')
+    key('Escape')
+    await until(() => ui(`!${select(open)} && document.activeElement === ${select(trigger)}`), 'Escape returns to WSL details button')
+    await click(header + ' .session-git-toggle')
+    await element(tabs + '[aria-expanded=true]')
+    await element('.workspace-tools .git-tabs')
+    await expectButtons()
+    await click(trigger)
+    await element(open)
+    await capture('toolbar-tools')
+    await bounds(win, header)
+    win.setContentSize(860, 580)
+    await until(() => ui(`!${select(open)} && !${select(header)}.getClientRects().length`), 'tools takeover closes WSL details')
+    await click('.workspace-tools [aria-label="Hide tabs"]')
+    await element(tabs + '[aria-expanded=false]')
+    await expectButtons()
+    // Stress the label at a narrow width without requiring a second registered distribution.
+    await ui(`${select(trigger + ' span')}.textContent = ' · ' + 'Long-Distro-'.repeat(15)`)
+    await click(trigger)
+    await element(open)
+    await capture('toolbar-narrow')
+    await bounds(win, header)
+    const point = await ui(`(() => {
+      const rect = ${select(header)}.getBoundingClientRect()
+      return { x: Math.floor(rect.left + 3), y: Math.floor(rect.top + 3) }
+    })()`)
+    for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 })
+    await until(() => ui(`!${select(open)}`), 'outside click closes WSL details')
+    win.setContentSize(1360, 900)
+    await click(trigger)
+    await element(open)
+    await ipc('popOutTab', tab.id)
+    const detached = await until(() => BrowserWindow.getAllWindows().find(w => w !== win && w.webContents.getURL().endsWith('index.html')), 'WSL session window')
+    const popup = code => detached.webContents.executeJavaScript(code)
+    await until(() => popup('!!document.querySelector(".session-window .wsl-info-toggle")'), 'detached WSL button')
+    assert.ok(await ui(`!${select(open)}`))
+    detached.setContentSize(500, 360)
+    await popup('document.querySelector(".wsl-info-toggle").click()')
+    await until(() => popup(`Boolean(${select(open)})`), 'detached WSL details')
+    await writeFile(join(workdir, 'toolbar-detached.png'), (await detached.webContents.capturePage()).toPNG())
+    await bounds(detached, '.session-window .session-pane-header')
+    await ipc('dockTab', tab.id)
+    await expectButtons()
+    const project = (await ipc('toolsState')).projects.find(p => p.profileId === tab.workspaceProfileId)
+    const git = project.tabs.find(t => t.kind === 'git')
+    await ipc('toolsAction', project.profileId, { type: 'close', id: git.id })
+    console.log('Verified WSL toolbar, keyboard, tools takeover and detached window.')
   }
   async function checkFiles(id) {
     const tools = action => ipc('toolsAction', id, action)

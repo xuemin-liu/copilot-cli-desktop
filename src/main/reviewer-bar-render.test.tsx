@@ -531,6 +531,27 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
     assert.doesNotMatch(sandboxedHtml, /session-fork/, 'sandboxed reviewer omits Fork')
     assert.doesNotMatch(sandboxedHtml, /session-restart/, 'sandboxed reviewer omits Restart')
 
+    // Under the same layout, Windows-only integrations have explanations instead of active WSL controls.
+    const toolbar = (tab: DesktopSessionTab, label: string) => renderToStaticMarkup(
+      <SessionWorkspace tabs={[tab]} activeTabId={tab.id} activeProfileId={PROFILE.id} canOpenTab desktopControlAllowed
+        toolsControl={<button>{label}</button>} onOpenBrowser={noop} onToggleGit={noop} onPopOut={noop}
+        onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop} />,
+    )
+    for (const label of ['Show tabs', 'Hide tabs']) {
+      const local = toolbar(host, label)
+      const wsl = toolbar({ ...host, wslDistro: 'Rocky10' }, label)
+      for (const html of [local, wsl]) {
+        for (const control of [label, 'session-git-toggle', 'session-browser-toggle', 'Open in new window', 'session-restart', 'session-close']) {
+          assert.ok(html.includes(control), control)
+        }
+      }
+      assert.match(wsl, /wsl-info-toggle/)
+      assert.doesNotMatch(local, /wsl-info-toggle/)
+      for (const control of ['bundled-skills-toggle', 'session-desktop-toggle', 'session-keep-going-toggle', 'session-fork']) {
+        assert.ok(local.includes(control) && !wsl.includes(control), control)
+      }
+    }
+
     // Claude Code and Codex tabs fork side chats; Antigravity does not. With no session id known, the source is typed in.
     const forkButton = (tab: DesktopSessionTab, side?: DesktopSessionTab): string => {
       const html = renderToStaticMarkup(
