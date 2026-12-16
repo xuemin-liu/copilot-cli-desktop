@@ -105,6 +105,8 @@ export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'resta
 export interface DesktopSessionTab {
   /** Set from the owning profile, never from a saved session or renderer. */
   wslDistro?: string
+  /** Only the skills verified in the Linux CLI's own home for this launch. */
+  wslSkills?: import('./bundled-skills.js').PrWorkflowSkillName[]
   /** Last failed WSL launch. Never persisted with the saved session. */
   wslLaunchProblem?: string
   /** Derived for renderer snapshots only. */

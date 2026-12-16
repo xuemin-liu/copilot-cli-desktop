@@ -7,6 +7,8 @@ import type { SessionLaunchConfig } from './session-launch.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { ResumeMode } from './resume-args.js'
 import type { GitTrustStore } from './git-trust.js'
+import type { PrWorkflowSkillName } from './bundled-skills.js'
+import type { WslSkillBundle } from './wsl-skills.js'
 
 export interface WslSession {
   cli: SessionCli
@@ -24,6 +26,7 @@ export interface LinuxCommand {
   version: string
   sessionId: string | null
   warning: string | null
+  workflows?: { tools: string; installed: PrWorkflowSkillName[] }
 }
 
 /** Only the private relay for a live Copilot launch can send these messages. */
@@ -39,7 +42,7 @@ export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'meeting'; sessionId: string }
   | { op: 'clis' }
-  | { op: 'launch'; session: WslSession }
+  | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }

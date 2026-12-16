@@ -12,6 +12,7 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
 import { LinuxMeetingRelay } from './wsl-linux-meeting.js'
+import { installWslSkills } from './wsl-skills.js'
 import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslMeetingResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
@@ -127,7 +128,15 @@ async function handle(request: WslRequest): Promise<unknown> {
   await verifyRoot()
   switch (request.op) {
     case 'clis': return linuxClis()
-    case 'launch': return linuxSession(root, request.session)
+    case 'launch': {
+      const command = await linuxSession(root, request.session)
+      const { cli, preset } = request.session
+      if (request.skills && (cli !== 'copilot' || preset !== 'read-only')) {
+        const workflows = await installWslSkills(cli, request.skills).catch(() => undefined)
+        if (workflows) command.workflows = workflows
+      }
+      return command
+    }
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
     case 'open': {

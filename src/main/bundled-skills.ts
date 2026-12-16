@@ -72,7 +72,14 @@ export function skillUsageExample(cli: SessionCli | undefined, name: PrWorkflowS
 
 /** Where the picker shows for a tab: not at all for sessions that never run these skills here. */
 export function bundledSkillsPickerShown(tab: { wslDistro?: string; remote: boolean; sideChat?: boolean | undefined; tempReviewer?: unknown; reviewer?: unknown }): boolean {
-  return !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+  return !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+}
+
+export function linuxSkillProblem(tab: { wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName): string | null {
+  if (!tab.wslDistro || tab.wslSkills?.includes(name)) return null
+  return tab.wslSkills?.length
+    ? 'Desktop left an existing or unwritable Linux skill untouched. Check this skill in your Linux CLI home and restart the tab.'
+    : 'Desktop could not install the Linux skills. Check that your Linux CLI home is writable and uses Linux storage without links, then restart the tab.'
 }
 
 /** Why the picker's items are disabled, from what the renderer knows, or null. Main checks everything again on insert. */

@@ -14,7 +14,8 @@ function mockProvider() {
     if (messages.slice(user + 1).some(m => m.role === 'tool')) return
     if (!request.tools?.some(t => t.function?.name === 'bash') || !JSON.stringify(messages).includes('Joining a Desktop meeting from WSL')) return
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
-    const command = [run + 'join', run + 'join', run + 'status', run + 'next | grep -F wsl-meeting-post',
+    const command = ['node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide deliver-pr | grep -F "name: deliver-pr"',
+      run + 'join', run + 'join', run + 'status', run + 'next | grep -F wsl-meeting-post',
       run + 'show -Name post -Round 1 | grep -F wsl-meeting-post', 'printf "%s\\n" wsl-meeting-reply | ' + run + 'reply'].join(' && ')
     return { role: 'assistant', content: null, tool_calls: [{ id: 'wsl-' + Date.now(), type: 'function',
       function: { name: 'bash', arguments: JSON.stringify({ command, description: 'Check the disposable WSL meeting' }) } }] }

@@ -547,7 +547,10 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
       }
       assert.match(wsl, /wsl-info-toggle/)
       assert.doesNotMatch(local, /wsl-info-toggle/)
-      for (const control of ['bundled-skills-toggle', 'session-desktop-toggle', 'session-keep-going-toggle', 'session-fork']) {
+      assert.match(wsl, /bundled-skills-toggle/)
+      assert.match(wsl, /Insert a bundled skill in WSL/)
+      assert.doesNotMatch(wsl, /or manage skill packs/)
+      for (const control of ['session-desktop-toggle', 'session-keep-going-toggle', 'session-fork']) {
         assert.ok(local.includes(control) && !wsl.includes(control), control)
       }
     }

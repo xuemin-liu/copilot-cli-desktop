@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
+import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
 import { checkMeeting, startMeetingModel } from './wsl-meeting-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
@@ -91,8 +92,13 @@ function fixture() {
       const directory = session && base + '/copilot-home/session-state/' + session.split('=')[1]
       const stored = !!directory && fs.existsSync(directory + '/workspace.yaml')
       const helper = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_MEETING_HELPER='))?.split('=')[1]
+      const tools = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_PR_TOOLS='))?.split('=')[1]
+      const state = env.split('\0').find(v => v.startsWith('COPILOT_DESKTOP_PR_STATE='))?.split('=')[1]
+      const workflows = base + '/copilot-home/.copilot-desktop-workflows/'
+      const native = !!tools && tools.startsWith(workflows) && /^[a-f0-9]{64}$/.test(tools.slice(workflows.length))
+        && state === workflows + 'state' && fs.existsSync(tools + '/pr-poll.mjs')
       processes.push({ pid, worker, isolated: env.includes('COPILOT_HOME=' + base + '/copilot-home\0'), session, stored, helper,
-        leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || env.includes('COPILOT_DESKTOP_PR_TOOLS=') })
+        native, leaked: env.includes('DESKTOP_WSL_SMOKE_SECRET=') || (!!(tools || state) && (worker || !native)) })
     } catch { /* short-lived process */ }
   }
   process.stdout.write(JSON.stringify(processes))
@@ -328,6 +334,8 @@ if (!process.versions.electron) {
     assert.ok(tab.lastSessionId)
     const proc = await until(() => processes().find(p => p.session), 'Linux CLI in project')
     assert.ok(proc.isolated)
+    assert.deepEqual(tab.wslSkills, PR_WORKFLOW_SKILL_NAMES)
+    assert.ok(proc.native)
     assert.match(proc.helper ?? '', /^\/tmp\/copilot-meeting-\w{6}\/meeting\.sh$/)
     assert.ok(processes().every(p => !p.leaked))
     if (phase === 'open') {
@@ -398,12 +406,20 @@ if (!process.versions.electron) {
     }
     const expectButtons = async () => {
       await element(trigger)
-      for (const name of ['.session-git-toggle', '.session-browser-toggle', '[title="Open in new window"]', '.session-restart', '.session-close']) {
+      for (const name of ['.bundled-skills-toggle', '.session-git-toggle', '.session-browser-toggle', '[title="Open in new window"]', '.session-restart', '.session-close']) {
         assert.ok(await ui(`${select(header + ' ' + name)}?.getClientRects().length`), name)
       }
-      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .bundled-skills, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
     }
     await expectButtons()
+    await assert.rejects(ipc('skillPacks', tab.id), /local session/)
+    await click(header + ' .bundled-skills-toggle')
+    await element(header + ' .bundled-skills-menu')
+    assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES)
+    assert.ok(await ui("!document.querySelector('.manage-skill-packs')"))
+    await capture('skills')
+    key('Escape')
+    await until(() => ui("!document.querySelector('.bundled-skills-menu')"), 'close WSL skills')
     assert.ok((await ui(`${select(trigger)}.getAttribute('aria-label')`)).includes(name))
     await ui(`${select(trigger)}.focus()`)
     key('Space')
@@ -467,8 +483,25 @@ if (!process.versions.electron) {
     await until(() => popup(`Boolean(${select(open)})`), 'detached WSL details')
     await writeFile(join(workdir, 'toolbar-detached.png'), (await detached.webContents.capturePage()).toPNG())
     await bounds(detached, '.session-window .session-pane-header')
+    await popup('document.querySelector(".wsl-info-toggle").click(); document.querySelector(".bundled-skills-toggle").click()')
+    await until(() => popup('document.querySelectorAll(".bundled-skills-item:enabled").length === 9 && !document.querySelector(".manage-skill-packs")'), 'detached WSL skills')
+    await writeFile(join(workdir, 'skills-detached.png'), (await detached.webContents.capturePage()).toPNG())
     await ipc('dockTab', tab.id)
     await expectButtons()
+    if (port) {
+      await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'Linux Copilot prompt')
+      await click(header + ' .bundled-skills-toggle')
+      await element('.bundled-skills-item')
+      await ui("[...document.querySelectorAll('.bundled-skills-item')].find(b => b.querySelector('.bundled-skills-name').textContent === 'host-meeting').click()")
+      await element('.bundled-skills-override')
+      await until(() => ui("document.querySelector('.bundled-skills-override').getBoundingClientRect().bottom <= innerHeight"), 'visible skill confirmation')
+      await click('.bundled-skills-override')
+      await until(async () => stripScreen((await ipc('getTabSnapshot', tab.id)).data).includes('/host-meeting'), 'invocation in the Linux prompt')
+      await capture('skill-inserted')
+      await ipc('writeTab', tab.id, '\x15')
+      // The snapshot also contains scrollback. The next meeting request verifies the prompt is clear.
+      await delay(400)
+    }
     const project = (await ipc('toolsState')).projects.find(p => p.profileId === tab.workspaceProfileId)
     const git = project.tabs.find(t => t.kind === 'git')
     await ipc('toolsAction', project.profileId, { type: 'close', id: git.id })

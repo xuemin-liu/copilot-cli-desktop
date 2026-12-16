@@ -265,7 +265,7 @@ import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type Sessio
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
 import { readSkillPack, skillPacks } from './skill-packs.js'
 import type { SkillPackPreview } from './skill-pack-format.js'
-import { bundledSkillsPickerShown, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
+import { bundledSkillsPickerShown, linuxSkillProblem, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
@@ -3157,6 +3157,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
   if (wiredTab?.cli) otherCliInput.set(id, { session, draft: new PromptDraft(), trust: new TrustScreenTracker() })
   else {
     otherCliInput.delete(id)
+    // Linux Copilot has its own prompt, but no Windows session store or rename tracking.
+    if (wiredTab?.wslDistro) promptDrafts.set(id, new PromptDraft())
     quoteTrust.set(session, new TrustScreenTracker())
   }
   session.on('session-record-reset', (reason: string) => {
@@ -3436,6 +3438,10 @@ async function createSessionTab(...args: Parameters<typeof startSessionTab>): Pr
   }
 }
 
+function wslWorkflows() {
+  return { tools: bundledPrWorkflows().tools, explicitOnly: isScriptedDevLaunch() }
+}
+
 function wslConversationIds(profileId: string): string[] {
   return tabsState.tabs.flatMap(tab => tab.workspaceProfileId === profileId && tab.lastSessionId ? [tab.lastSessionId] : [])
 }
@@ -3446,7 +3452,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile))
+    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile), wslWorkflows())
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -3486,6 +3492,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
       const wasActive = tabsState.activeTabId === id
       tabsState = closeTab(tabsState, id)
       managedTabs.delete(id)
+      forgetSessionName(id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -10133,7 +10140,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile))
+  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile), wslWorkflows())
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -10168,6 +10175,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
   } catch (error) {
     prepared.session.removeAllListeners()
     managedTabs.delete(tabId)
+    forgetSessionName(tabId)
     tabsState = setTabStatus(tabsState, tabId, 'crashed')
     tabsState = setTabProcessId(tabsState, tabId, null)
     syncTabState()
@@ -13846,12 +13854,11 @@ function noteOtherCliInput(tabId: string, data: string): void {
 async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skill: PrWorkflowSkillName, options: SkillInsertOptions): Promise<SkillInsertDecision> {
   const before = tabsState.tabs.find(candidate => candidate.id === tabId)
   const beforeSession = managedTabs.get(tabId)?.session
-  if (before?.wslDistro) return { ok: false, reason: 'Desktop skills are unavailable for WSL sessions.' }
   if (!before || !beforeSession) return { ok: false, reason: 'This session is not running. Start or resume it to insert a skill.' }
   // Claude records the folders it trusts: a trusted one shows no trust screen, so the screen check is skipped. A folder not
   // found there may still be trusted (a parent of it, say), so this never refuses by itself.
   let claudeTrusted = false
-  if (before.cli === 'claude') {
+  if (before.cli === 'claude' && !before.wslDistro) {
     const profilePath = desktopConfig.profiles.find(profile => profile.id === before.workspaceProfileId)?.path
     claudeTrusted = await claudeProjectTrusted([before.sessionCwd, before.launchWorktreePath, profilePath]).catch(() => false)
   }
@@ -13864,6 +13871,8 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
   const otherInput = tab.cli ? otherCliInput.get(tabId) : undefined
   if (tab.cli && otherInput?.session !== session) return { ok: false, reason: 'This session is starting. Wait for its prompt.' }
   const draft = tab.cli ? otherInput?.draft : promptDrafts.get(tabId)
+  const problem = linuxSkillProblem(tab, skill)
+  if (problem && tab.sessionPermissionPreset !== 'read-only') return { ok: false, reason: problem }
   const decision = skillInsertDecision({
     cli: tab.cli,
     remote: tab.remote,
@@ -13871,7 +13880,7 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
     reviewer: Boolean(tab.tempReviewer || tab.reviewer),
     status: tab.status,
     preset: tab.sessionPermissionPreset,
-    provisioningFailed: skillProvisioningFailed.has(tab.cli ?? 'copilot'),
+    provisioningFailed: !tab.wslDistro && skillProvisioningFailed.has(tab.cli ?? 'copilot'),
     transitionPending: inputTransitionPending(tabId),
     typing: heldInput.has(tabId),
     dialog: !tab.cli && sessionDialogMayBeOpen(tabId),
@@ -13907,7 +13916,7 @@ function packContext(event: IpcMainInvokeEvent, tabId: unknown) {
   const check = () => {
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
     if (shuttingDown() || !owner || owner.isDestroyed() || !ownsSessionTerminal(event, tabId)
-      || !tab || !bundledSkillsPickerShown(tab) || (tab.cli ?? 'copilot') !== cli) {
+      || !tab || tab.wslDistro || !bundledSkillsPickerShown(tab) || (tab.cli ?? 'copilot') !== cli) {
       throw new Error('Open skill packs from a local session in this window.')
     }
   }

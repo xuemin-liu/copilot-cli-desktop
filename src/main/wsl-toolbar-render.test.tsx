@@ -14,6 +14,8 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.match(html, /popover="auto"/)
       assert.equal(html.match(/<button\b/g)?.length, 1, label)
       const text = html.replace(/<[^>]*>/g, '')
+      assert.match(text, /Skills.*Unavailable in WSL.*Manage skill packs/)
+      assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Skills menu/)
       for (const term of ['Chat', 'Skills', 'Restart', sessionCliLabel(cli)]) assert.ok(text.includes(term), label)
       for (const term of ['Show tabs', 'Hide tabs', 'Git']) assert.equal(text.includes(term), !detached, label)
       assert.equal(text.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)

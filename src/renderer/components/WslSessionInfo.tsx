@@ -26,13 +26,14 @@ export function WslSessionInfo({ distro, cli, detached = false }: {
       <div className="wsl-toolbar-actions">
         {!detached && <span><GitBranchIcon /> Git</span>}
         <span>{detached ? 'Show browser' : <><BrowserIcon /> Browser</>}</span>
+        <span>Skills</span>
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
         <li><strong>Chat</strong> with reviewers</li>
-        <li>Desktop <strong>Skills</strong> menu</li>
+        <li>Manage skill packs</li>
         {cli === 'copilot' && <>
           <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
           <li><span aria-hidden="true">⟳</span> Keep going and scheduled prompts</li>
