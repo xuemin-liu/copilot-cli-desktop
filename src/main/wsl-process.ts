@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
 import { validDistribution, validDistroName, validLinuxRoot, type WslDistribution, type WslLocation } from './wsl-location.js'
+import { encodeFrame } from './wsl-protocol.js'
 
 const run = promisify(execFile)
 const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
@@ -46,6 +47,13 @@ export async function checkDistribution(target: WslDistribution): Promise<void> 
   }
 }
 
+// The shell needs to report lookup failures even if Node cannot run. POSIX printf can emit the
+// same binary frames as the worker, including the zero bytes in the length prefix.
+function shellSignal(event: 'node-missing' | 'node-found'): string {
+  const bytes = Array.from(encodeFrame({ event }), byte => '\\' + byte.toString(8).padStart(3, '0'))
+  return "printf '" + bytes.join('') + "'"
+}
+
 // A fixed script, never a command line assembled from a folder, CLI setting or IPC argument. Use the
 // physical directory so a replaced symlink or a failed --cd cannot silently start a session elsewhere.
 const launch = `
@@ -54,10 +62,15 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
 shift
-if [ "$1" = shell ]; then
-  set -- "\${SHELL:-/bin/sh}" -i
+if [ "$1" = worker ]; then
+  program=$(command -v node) || { ${shellSignal('node-missing')}; exit 1; }
+  ${shellSignal('node-found')}
+else
+  if [ "$1" = shell ]; then
+    set -- "\${SHELL:-/bin/sh}" -i
+  fi
+  program=$(command -v "$1") || { echo "Install Linux $1 in ~/.local/bin, /usr/local/bin, /usr/bin or /bin in this distribution." >&2; exit 1; }
 fi
-program=$(command -v "$1") || { echo "Install Linux $1 in ~/.local/bin, /usr/local/bin or /usr/bin in this distribution." >&2; exit 1; }
 physical=$(PATH=/usr/bin:/bin readlink -f -- "$program")
 case "$physical" in /*) ;; *) exit 1 ;; esac
 case "$physical" in /mnt/[a-zA-Z]/*|*.exe|*.cmd|*.bat) echo 'A native Linux executable is required.' >&2; exit 1 ;; esac

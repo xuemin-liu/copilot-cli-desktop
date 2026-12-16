@@ -25,6 +25,7 @@ function fixture() {
   const base = action === 'create' ? fs.mkdtempSync('/tmp/desktop-wsl-') : path
   if (!/^\/tmp\/desktop-wsl-[a-zA-Z0-9]{6}$/.test(base) || fs.realpathSync(base) !== base || name.includes('/')) throw Error('Invalid test directory.')
   const root = base + '/' + name
+  if (action === 'home') return process.stdout.write(fs.realpathSync(require('node:os').homedir()))
   if (action === 'cleanup') {
     fs.rmSync(base, { recursive: true })
     return
@@ -130,16 +131,27 @@ if (!process.versions.electron) {
   const isolated = `
     import * as real from ${JSON.stringify(moduleUrl)}
     export * from ${JSON.stringify(moduleUrl)}
+    export const picker = {}
+    export async function listWslDistributions() {
+      return picker.list ? picker.list() : real.listWslDistributions()
+    }
+    export async function checkDistribution(target) {
+      await real.checkDistribution(target)
+      await picker.hold?.()
+    }
     export function wslLaunch(...args) {
       const actual = real.wslLaunch(...args)
       const index = actual.args.indexOf('--exec')
       if (index < 0) throw Error('Expected a native WSL launch.')
+      if (args[1] === 'worker' && args[2].at(-2) === 'picker') picker.inject?.(actual.args, index)
       actual.args.splice(index + 1, 0, '/usr/bin/env', 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')})
       return actual
     }`
+  const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
+  const { picker } = await import(isolatedUrl)
   registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier === './wsl-process.js') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(isolated) }
+      if (specifier === './wsl-process.js') return { shortCircuit: true, url: isolatedUrl }
       return nextResolve(specifier, context)
     },
   })
@@ -171,27 +183,92 @@ if (!process.versions.electron) {
   const processes = () => JSON.parse(linux('processes', temporary))
   const root = location(temporary)
   const capture = async file => writeFile(join(workdir, file + '.png'), (await win.webContents.capturePage()).toPNG())
+  async function checkPicker() {
+    const retry = '.wsl-failure button:enabled'
+    const submit = '.input-dialog-actions button[type=submit]:enabled'
+    const failure = async pattern => {
+      await element(retry)
+      const message = await ui('document.querySelector("#wsl-error").textContent')
+      assert.match(message, pattern)
+      assert.doesNotMatch(message, /invoking remote method|reopen the tab/i)
+    }
+    picker.list = () => { throw Error('Listing failed') }
+    await click('[aria-label="Add workspace"]')
+    await ui('document.querySelectorAll("input[name=workspace-type]")[2].click()')
+    await failure(/^Listing failed$/)
+    picker.list = () => []
+    await click(retry)
+    await failure(/No registered WSL distributions/)
+    delete picker.list
+    await click(retry)
+    await element('#wsl-distro option[value="' + distro.guid + '"]')
+
+    // A slow failure must not put back a selection the user has cleared.
+    const held = Promise.withResolvers()
+    let started = false
+    picker.hold = () => { started = true; return held.promise }
+    await set('#wsl-distro', distro.guid)
+    await until(() => started, 'pending WSL folder request')
+    await set('#wsl-distro', '')
+    delete picker.hold
+
+    // Simulate the version of the Node executable on the original report's non-interactive PATH.
+    picker.inject = args => {
+      const index = args.indexOf('-e') + 1
+      args[index] = "Object.defineProperty(process.versions, 'node', { value: '22.18.0' });" + args[index]
+    }
+    await set('#wsl-distro', distro.guid)
+    await failure(/Node\.js 22\.18\.0.*24 or later/)
+    assert.equal(await ui('document.querySelector("#wsl-folder").value'), '')
+    await capture('picker-node')
+    delete picker.inject
+    await click(retry)
+    await element('.wsl-folders')
+    held.reject(Error('Obsolete browse'))
+    await ipc('getState')
+    await ui('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))')
+    assert.equal(await ui('Boolean(document.querySelector(".wsl-failure"))'), false)
+    assert.equal(await ui('document.querySelector("#wsl-distro").value'), distro.guid)
+    assert.equal(await ui('document.querySelector("#wsl-folder").value'), linux('home', temporary))
+
+    const disconnect = (args, index) => args.splice(index + 1, args.length, '/bin/sh', '-c', 'exit 7')
+    picker.inject = disconnect
+    await set('#wsl-folder', temporary)
+    await click('.wsl-path button:last-child')
+    await failure(/exit code 7/)
+    assert.equal(await ui('document.querySelector("#wsl-folder").value'), temporary)
+    await set('#wsl-folder', temporary + '/other')
+    assert.equal(await ui('document.querySelector(".wsl-failure")'), null)
+    await set('#wsl-folder', temporary)
+    await click('.wsl-path button:last-child')
+    await failure(/exit code 7/)
+    delete picker.inject
+    await click(retry)
+    await element('.wsl-folders button')
+    assert.equal(await ui('document.querySelector("#wsl-folder").value'), temporary)
+    await capture('picker')
+    await click('.wsl-folders button')
+    await element('#wsl-folder:enabled')
+    assert.equal(await ui('document.querySelector("#wsl-folder").value'), root)
+
+    picker.inject = disconnect
+    await click('.wsl-path button:last-child')
+    await failure(/exit code 7/)
+    await click(submit)
+    await until(() => ui(select(submit) + '?.textContent === "Retry opening WSL folder"'), 'retry opening the folder')
+    assert.equal(await ui('document.querySelectorAll(".input-dialog [role=alert]").length'), 1)
+    assert.doesNotMatch(await ui('document.querySelector(".input-dialog [role=alert]").textContent'), /invoking remote method/i)
+    delete picker.inject
+    await click(submit)
+    console.log('Verified WSL distribution, home, path and open retries.')
+  }
   async function run() {
     await import('../dist/src/main/main.js')
     await app.whenReady()
     win = await until(() => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('index.html')), 'main window')
     win.setContentSize(1360, 900)
     await element('[aria-label="Add workspace"]')
-    if (phase === 'open') {
-      await click('[aria-label="Add workspace"]')
-      await ui('document.querySelectorAll("input[name=workspace-type]")[2].click()')
-      await element('#wsl-distro option[value="' + distro.guid + '"]')
-      await set('#wsl-distro', distro.guid)
-      await element('#wsl-folder:enabled')
-      await set('#wsl-folder', temporary)
-      await click('.wsl-path button:last-child')
-      await element('.wsl-folders button')
-      await capture('picker')
-      await click('.wsl-folders button')
-      await element('#wsl-folder:enabled')
-      assert.equal(await ui('document.querySelector("#wsl-folder").value'), root)
-      await click('.input-dialog-actions button[type=submit]')
-    }
+    if (phase === 'open') await checkPicker()
     const profile = await until(async () => (await ipc('getState')).profiles.find(p => p.wsl?.root === root), 'WSL profile')
     const id = profile.id
     assert.deepEqual(profile.wsl, { ...distro, root })
