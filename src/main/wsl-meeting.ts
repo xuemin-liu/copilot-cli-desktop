@@ -2,7 +2,9 @@ import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MAX_MEETING_ROLE_CHARS, MAX_MEETING_TOPIC_CHARS } from './meeting-messages.js'
 import type { WslMeetingEndpoint } from './wsl-client.js'
-import type { WslMeetingRequest, WslMeetingResponse } from './wsl-protocol.js'
+import type { WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
+import { matchesWslPlan, validWslPr } from './wsl-pr-review.js'
+import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
 
 const validPost = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= MAX_MEETING_POST_CHARS && !text.includes('\0')
 type Start = Extract<WslMeetingRequest, { command: 'start' }>
@@ -11,6 +13,7 @@ function validRequest(value: unknown): value is WslMeetingRequest {
   if (!value || typeof value !== 'object') return false
   const request = value as WslMeetingRequest
   switch (request.command) {
+    case 'pr-reviewers': return validWslPr(request, validPost)
     case 'join':
       return typeof request.id === 'string' && MEETING_ID_PATTERN.test(request.id)
         && (request.role === null || (typeof request.role === 'string' && request.role.length <= MAX_MEETING_ROLE_CHARS))
@@ -36,6 +39,9 @@ function validRequest(value: unknown): value is WslMeetingRequest {
 const refuse = (message: string): WslMeetingResponse => ({ ok: false, message })
 
 export interface WslHost {
+  external?: boolean
+  prReviewers?(request: WslPrAction, current: () => boolean, signal: AbortSignal): Promise<WslMeetingResponse>
+  disconnect?(): void
   approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string }, current: () => boolean): Promise<boolean | string>
   changes(signal?: AbortSignal): Promise<string>
   reviewers?(seat: GuestSeat, request: Start, current: () => boolean): Promise<string>
@@ -45,6 +51,7 @@ export interface WslHost {
 export class WslMeeting implements WslMeetingEndpoint {
   private seat: GuestSeat | undefined
   private consumed = -1
+  private plan: DeliveryTarget | null = null
   private disposed = false
   private question: { key: string; result: Promise<boolean | string> } | undefined
   private starting: { key: string; seat: GuestSeat } | undefined
@@ -59,13 +66,20 @@ export class WslMeeting implements WslMeetingEndpoint {
   private async permission(request: WslMeetingRequest, signal: AbortSignal): Promise<WslMeetingResponse | null> {
     if (!this.host) return refuse('Desktop approval is unavailable.')
     const key = JSON.stringify(request)
-    if (this.question && this.question.key !== key) return refuse('Finish the previous Desktop approval first.')
-    const question = this.question ??= { key, result: this.host.approve(request, this.live).catch(() => false) }
+    // A different command abandons the old prompt. Late clicks cannot grant it authority.
+    if (this.question && this.question.key !== key) this.question = undefined
+    const question: NonNullable<typeof this.question> = this.question ??= { key, result: Promise.resolve().then(() =>
+      this.host!.approve(request, () => this.live() && this.question === question)).catch(() => false) }
+    const cancel = () => { if (this.question === question) this.question = undefined }
+    signal.addEventListener('abort', cancel, { once: true })
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 20_000) })
-    const answer = await Promise.race([timeout, question.result]).finally(() => clearTimeout(timer))
+    const answer = await Promise.race([timeout, question.result]).finally(() => {
+      signal.removeEventListener('abort', cancel)
+      clearTimeout(timer)
+    })
     if (signal.aborted || !this.live() || this.question !== question) {
-      this.question = undefined
+      if (this.question === question) this.question = undefined
       return refuse('This request was cancelled.')
     }
     if (answer === null) return refuse('Waiting for the person in Desktop. Repeat the same command to finish. Do not run next yet.')
@@ -95,10 +109,15 @@ export class WslMeeting implements WslMeetingEndpoint {
   private async start(value: Start, signal: AbortSignal): Promise<WslMeetingResponse> {
     if (!this.deps.ready() || !this.host) return refuse('Desktop is not ready to host meetings.')
     const { text, topic, changes, coWork, reviewers, prompt } = value
+    if ((prompt.intent === 'confirm') !== !!this.host.external) return refuse('Invalid launch for this meeting request.')
+    const plan = prompt.intent === 'deliver-pr' ? readDeliveryTarget(text) : null
+    if (prompt.intent === 'deliver-pr' && (!plan || changes || !reviewers || coWork)) {
+      return refuse('Start the delivery plan with -Reviewers, the required repository and branch header, and no patch.')
+    }
     if (coWork !== (prompt.intent === 'co-work') && prompt.intent !== 'confirm') return refuse('Ask for /co-work in a new message to host a co-work meeting.')
     if (reviewers && !this.host.reviewers) return refuse('Desktop reviewers are unavailable.')
     if (this.seat?.closed === null) return refuse('Finish meeting ' + this.seat.meetingId + ' first.')
-    if (prompt.offset <= this.consumed) return refuse('Ask to host in a new message.')
+    if (!this.host.external && prompt.offset <= this.consumed) return refuse('Ask to host in a new message.')
     const key = JSON.stringify(value)
     if (this.starting && key !== this.starting.key) {
       this.mailbox.close(this.starting.seat.id, 'Superseded by a different start.')
@@ -118,6 +137,7 @@ export class WslMeeting implements WslMeetingEndpoint {
     if (!result.ok || !seat.meetingId) return result
     this.starting = undefined
     this.seat = seat
+    this.plan = plan
     this.consumed = prompt.offset
     if (this.disposed || !this.current()) {
       this.close()
@@ -134,6 +154,27 @@ export class WslMeeting implements WslMeetingEndpoint {
     if (!validRequest(value)) return refuse('Invalid WSL meeting command.')
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
+    if (value.command === 'pr-reviewers') {
+      if (!this.deps.ready() || !this.host?.prReviewers) return refuse('Desktop PR reviewers are unavailable.')
+      if (value.action === 'start') {
+        if ((value.prompt.intent === 'confirm') !== !!this.host.external) return refuse('Invalid launch for this review.')
+        if (this.seat?.closed === null) return refuse('Finish the current meeting first.')
+        if (!this.host.external && (value.prompt.intent === 'deliver-pr'
+          ? !this.plan || value.prompt.offset !== this.consumed : value.prompt.offset <= this.consumed)) {
+          return refuse('Ask for a new review or complete the agreed delivery in its original turn.')
+        }
+      }
+      if (value.action !== 'status' && value.action !== 'wait') {
+        const denied = await this.permission(value, signal)
+        if (denied) return denied
+      }
+      const result = await this.host.prReviewers(value, () => this.live() && !signal.aborted, signal)
+      if (result.ok && value.action === 'start') {
+        this.consumed = value.prompt.offset
+        this.plan = null
+      }
+      return result
+    }
     if (value.command === 'start') return this.start(value, signal)
     if (value.command === 'join') {
       if (!this.deps.ready()) return refuse('Desktop is still starting. Try again shortly.')
@@ -142,7 +183,11 @@ export class WslMeeting implements WslMeetingEndpoint {
         if (this.seat.kind === 'host' || this.seat.meetingId !== id) return refuse('Finish meeting ' + this.seat.meetingId + ' before joining another.')
         this.consumed = Math.max(offset, this.consumed)
       } else {
-        if (offset <= this.consumed) return refuse('That seat is closed. Ask to join in a new message.')
+        if (!this.host?.external && offset <= this.consumed) return refuse('That seat is closed. Ask to join in a new message.')
+        if (this.host?.external) {
+          const denied = await this.permission(value, signal)
+          if (denied) return denied
+        }
         if (!this.deps.isOpen(id)) return refuse(`There is no open meeting ${id}.`)
         // A join by ID does not grant access to uncommitted changes.
         const { seat } = this.mailbox.invite(id, tab.title, role, { wsl: true, granted: false })
@@ -154,6 +199,7 @@ export class WslMeeting implements WslMeetingEndpoint {
         }
         this.mailbox.joined(seat)
         this.seat = seat
+        this.plan = null
         this.consumed = offset
       }
       this.mailbox.seen(this.seat)
@@ -162,6 +208,13 @@ export class WslMeeting implements WslMeetingEndpoint {
     }
     if (!this.seat) return refuse('You are not in a meeting. Ask to join by meeting ID in a new message.')
     if (this.seat.kind === 'host' && value.command === 'leave') return refuse('Use end to stop the meeting you host.')
+    if (value.command === 'propose-close' && this.plan && !matchesWslPlan(this.plan, value.text)) {
+      return refuse('Repeat the original delivery repository and branch header in the closing proposal.')
+    }
+    if (this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
+      const denied = await this.permission(value, signal)
+      if (denied) return denied
+    }
     // Never forward arbitrary fields or a guest-selected wait time into Desktop's general guest command handler.
     const fields = value.command === 'show' ? { name: value.name, round: value.round, offset: value.offset }
       : value.command === 'round' || value.command === 'propose-close' ? { text: value.text, changes: value.changes }
@@ -171,8 +224,10 @@ export class WslMeeting implements WslMeetingEndpoint {
   }
 
   close(): void {
+    if (this.disposed) return
     this.disposed = true
     this.question = undefined
+    this.host?.disconnect?.()
     if (this.starting) this.mailbox.close(this.starting.seat.id, 'The WSL session disconnected.')
     if (this.seat?.closed === null) {
       if (this.seat.kind === 'host') this.deps.end(this.seat)

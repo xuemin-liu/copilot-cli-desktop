@@ -44,6 +44,24 @@ function flags(args: string[], values: string[], switches: string[] = []) {
 
 export async function parseWslMeetingCommand(root: string, args: string[], text: unknown, prompt: WslHostPrompt | null): Promise<WslMeetingRequest> {
   const [command] = args
+  if (command === 'pr-reviewers' && args[1] === '-Action') {
+    const action = args[2]
+    const params = args.slice(2)
+    if (action === 'start' && prompt) {
+      const options = flags(params, ['-Pr', '-Head', '-Base'])
+      return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt }
+    }
+    if (action === 'round') {
+      const options = flags(params, ['-File', '-Head', '-Base'])
+      return { command, action, head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', text: await post(root, options.get('-File')) }
+    }
+    if (action === 'round-limit') return { command, action, recordId: flags(params, ['-RecordId']).get('-RecordId') ?? '' }
+    if (action === 'wait') {
+      const seconds = flags(params, ['-Wait']).get('-Wait') ?? '45'
+      if (/^(?:[1-9]|[1-3]\d|4[0-5])$/.test(seconds)) return { command, action, seconds: Number(seconds) }
+    }
+    if (params.length === 1 && (action === 'status' || action === 'stop' || action === 'finish')) return { command, action }
+  }
   if (args.length === 1) {
     if (command === 'next' || command === 'status' || command === 'leave' || command === 'end') return { command }
     if (command === 'reply' && typeof text === 'string' && text.trim() && text.length <= MAX_MEETING_REPLY_CHARS) return { command, text }

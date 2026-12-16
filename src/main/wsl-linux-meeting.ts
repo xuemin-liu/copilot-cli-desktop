@@ -165,7 +165,8 @@ export class LinuxMeetingRelay {
       this.launchPid = Number(await readFile(path, 'utf8'))
     }
     const joining = args.length === 1 && args[0] === 'join'
-    const prompt = await this.binding.verify(this.launchPid, pid, sessionId, joining ? 'join' : args[0] === 'start' ? 'host' : null)
+    const starting = args[0] === 'start' || (args[0] === 'pr-reviewers' && args[1] === '-Action' && args[2] === 'start')
+    const prompt = await this.binding.verify(this.launchPid, pid, sessionId, joining ? 'join' : starting ? 'host' : null)
     if (prompt && 'command' in prompt) return prompt
     return parseWslMeetingCommand(this.cwd, args, text, prompt)
   }

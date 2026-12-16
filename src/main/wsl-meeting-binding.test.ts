@@ -69,6 +69,12 @@ test('WSL host authorization uses the active root request and keeps the user tex
     await appendFile(path, record('abort', {}))
     assert.equal(await log.active(), null)
   }
+  const offset = (await lstat(path)).size
+  const prUrl = 'https://github.com/org/repo/pull/11'
+  await appendFile(path, ask('/review-and-fix-pr ' + prUrl))
+  assert.deepEqual((await log.active())?.host, { intent: 'review-and-fix-pr', offset, asked: { number: 11, repository: 'org/repo' } })
+  await appendFile(path, ask('do not review and fix PR 11'))
+  assert.equal((await log.active())?.host.intent, 'other')
 })
 
 test('WSL host files stay on Linux and argument parsing refuses links, oversized posts and unrelated flags', { skip: process.platform !== 'linux' }, async t => {
@@ -84,6 +90,17 @@ test('WSL host files stay on Linux and argument parsing refuses links, oversized
   })
   assert.deepEqual(await parse('round', '-File', 'opening.md'), { command: 'round', text: 'Opening ✓', changes: false })
   assert.deepEqual(await parse('retry-reviewer', '-SeatId', 'test'), { command: 'retry-reviewer', seatId: 'test' })
+  const command = 'pr-reviewers'
+  const head = 'a'.repeat(40), base = 'b'.repeat(40)
+  const pr = 'https://github.com/org/repo/pull/12'
+  const review = (...args: string[]) => parse(command, '-Action', ...args)
+  assert.deepEqual(await review('start', '-Pr', pr, '-Head', head, '-Base', base), { command, action: 'start', pr, head, base, prompt })
+  assert.deepEqual(await review('round', '-Head', head, '-Base', base, '-File', path), { command, action: 'round', head, base, text: 'Opening ✓' })
+  assert.deepEqual(await review('wait', '-Wait', '35'), { command, action: 'wait', seconds: 35 })
+  await assert.rejects(review('wait', '-Wait', '46'))
+  await assert.rejects(review('finish', '-ConfirmedRemoteTags'))
+  await assert.rejects(review('round', '-Force', '-File', path))
+  await assert.rejects(review('start', '-Pr', pr, '-Pr', pr))
   for (const bad of ['linked', '/etc/passwd', '/mnt/c/windows', 'C:\\note.md', '.', 'missing']) await assert.rejects(parse(...start, bad))
   await assert.rejects(parse(...start, path, '-Topic', 'other'))
   await assert.rejects(parse('propose-close', '-File', path, '-Changes'))

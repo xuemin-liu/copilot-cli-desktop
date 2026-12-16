@@ -20,7 +20,8 @@ import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import { chooseWslCheckout, pinWslReview, type WslCheckout } from './wsl-review-checkout.js'
 import { validRevision } from './wsl-review-repo.js'
-import type { WslSession } from './wsl-protocol.js'
+import type { WslSession, WslPrAction } from './wsl-protocol.js'
+import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
@@ -6008,11 +6009,13 @@ const WSL_CHECKOUT_REQUIRED = 'Open a trusted Windows clone of the same origin a
 interface WslReviewPin { project: string; commit: string | null }
 
 async function approveWslCheckout(profile: WorkspaceProfile, revision: Awaited<ReturnType<typeof readWslRevision>>,
-  commits: string[], purpose: string, current: () => boolean): Promise<WslCheckout | null> {
+  commits: string[], purpose: string, current: () => boolean, required?: WslCheckout): Promise<WslCheckout | null> {
   const runner = await meetingGitRunner()
   if (!runner || !revision || !current()) return null
   const options = wslCheckoutOptions(runner, current)
-  const approved = await chooseWslCheckout(options, revision, candidate => confirmWslAction(profile,
+  const approved = await chooseWslCheckout(options, revision, async candidate =>
+    (!required || (candidate.id === required.id && candidate.project === required.project && candidate.origin === required.origin))
+    && confirmWslAction(profile,
     'Use this Windows checkout for ' + purpose + '?',
     'Allow Desktop to read this repository and fetch its origin branches if needed. Windows reviewers run in isolated worktrees at the specified revisions.'
     + '\n\n' + candidate.project + '\n' + candidate.origin + '\n' + commits.join('\n'), current))
@@ -6040,14 +6043,132 @@ function wslMeetingFor(profile: WorkspaceProfile): (session: PtySession) => WslM
   }
 }
 
+interface WslReviewGuard {
+  origin: string
+  head: string
+  base: string
+  current(): boolean
+}
+
+/** Only a group created through this particular PTY can be observed or controlled here. Never
+ * fall back to a saved group for the same tab and never forward native helper responses verbatim. */
+function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined,
+  delivery: WslDelivery, planned: () => WslCheckout | undefined) {
+  let group: TempReviewerGroup | null = null
+  let checkout: WslCheckout | undefined
+  let approved: WslCheckout | undefined
+  const grantFor = (request: Extract<WslPrAction, { action: 'start' }>) =>
+    delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id)
+  const failure = (message: string) => ({ ok: false, message })
+  const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
+  const closed = 'There is no active PR review for this WSL launch.'
+  const invalid = 'Desktop could not verify this open, same-repository pull request and both exact commits. Check the forge, Git panels, account and reviewers in Desktop.'
+  return {
+    async approve(request: WslPrAction, current: () => boolean): Promise<boolean | string> {
+      const tab = tabForLaunch()
+      if (!tab || !current()) return false
+      if (request.action === 'start') {
+        if (tempReviewers.activeForHost(tab.id)) return 'Finish or stop the current review first.'
+        if (request.prompt.intent === 'deliver-pr' && (!grantFor(request) || !planned())) {
+          return 'The delivery review needs a positive vote on the matching proposal in the same /deliver-pr turn.'
+        }
+      } else if (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group) return closed
+      if (request.action === 'start' || request.action === 'round') {
+        const url = request.action === 'start' ? request.pr : group!.prUrl
+        const pull = url && wslPull(url)
+        const revision = await readWslRevision(profile)
+        if (!pull || !revision || revision.repository !== pull.repository) return 'Use the canonical PR URL for the trusted Linux workspace origin.'
+        const required = request.action === 'round' ? checkout : request.prompt.intent === 'deliver-pr' ? planned() : undefined
+        const selected = await approveWslCheckout(profile, revision, [request.head, request.base],
+          (request.action === 'start' ? 'PR review of ' : 'another review round for ') + pull.url, current, required)
+        if (!selected || !current()) return WSL_CHECKOUT_REQUIRED
+        approved = selected
+        return true
+      }
+      return !tab.cli || confirmWslAction(profile, 'Allow this WSL session to close its PR review?',
+        String(group!.prUrl) + '\n' + group!.head + '\nAction: ' + request.action, current)
+    },
+    async run(request: WslPrAction, current: () => boolean, signal: AbortSignal) {
+      const tab = tabForLaunch()
+      if (!tab || !current()) return failure(closed)
+      if (request.action === 'start' || request.action === 'round') {
+        const selected = approved
+        approved = undefined
+        if (!selected || (await readWslRevision(profile))?.repository !== selected.repository || !current()) return failure(WSL_CHECKOUT_REQUIRED)
+        const wsl = { origin: selected.origin, head: request.head, base: request.base, current }
+        if (request.action === 'start') {
+          const grant = grantFor(request)
+          if (request.prompt.intent === 'deliver-pr' && (!grant || selected.project !== grant.checkout)) return failure('Delivery authorization expired.')
+          const result = await startTempReviewersFlow({
+            profile, hostTabId: tab.id, hostSessionId: tab.lastSessionId, checkoutFolder: selected.project,
+            nestedCheckout: true, prInput: request.pr, headInput: request.head, baseInput: request.base,
+            requireConsent: true, askedFromPrompt: request.prompt.asked ?? null,
+            ...(grant ? { delivery: { grant, current: () => current() && grantFor(request) === grant } } : {}),
+            wsl: { ...wsl, bind: created => { group = created; checkout = selected; delivery.clear() } },
+          }).catch(() => null)
+          return result?.ok && group && current() ? status(group) : failure(invalid)
+        }
+        if (!group || tempReviewers.activeForHost(tab.id) !== group || group.projectPath !== selected.project || group.origin !== selected.origin) return failure(closed)
+        const result = await advanceGroupTempReviewers(group, group.projectPath, request.head, request.base, request.text, { wsl }).catch(() => null)
+        return result?.ok && current() ? status(group) : failure('Check reviewer status, the round limit and both PR revisions before trying again.')
+      }
+      if (!group) return failure(closed)
+      if (request.action === 'wait') await waitGroupTempReviewers(group, request.seconds, signal)
+      else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.settledStateKey(group)
+      else {
+        if (tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
+        const result = await finishGroupTempReviewers(group, request.action === 'finish' ? 'approved' : request.action === 'stop' ? 'stopped' : 'round-limit',
+          request.action === 'round-limit' ? { recordId: request.recordId } : {}, current)
+        if (!result.ok) return failure('Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
+      }
+      return status(group)
+    },
+    disconnect() {
+      if (group && group.stage !== 'ended') {
+        const seats = tempReviewers.endGroup(group.id, 'stopped', 'The WSL session disconnected.')
+        void teardownTempReviewerSeats(seats).catch(() => {})
+        broadcastState()
+      }
+    },
+  }
+}
+
 function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined): WslHost {
   let pin: WslReviewPin = { project: '', commit: null }
+  const delivery = new WslDelivery(deliveryGrants)
+  let prepared: { grant: NativeDelivery; checkout: WslCheckout } | null = null
+  const pr = wslPrFor(profile, tabForLaunch, delivery, () => prepared?.checkout)
   return {
+    prReviewers: pr.run,
+    disconnect: () => {
+      delivery.clear()
+      pr.disconnect()
+    },
     approve: async (request, current) => {
+      if (request.command === 'pr-reviewers') return pr.approve(request, current)
       if (request.command === 'share-changes') return confirmWslAction(profile, 'Share uncommitted Linux changes with this meeting?',
         'Allow the host to share the Git patch, including new files, with participants for this meeting only.', current)
       if (request.command !== 'start') return false
       pin = { project: '', commit: null }
+      prepared = null
+      delivery.clear()
+      if (request.prompt.intent === 'deliver-pr') {
+        const target = readDeliveryTarget(request.text)
+        const sessionId = tabForLaunch()?.lastSessionId
+        if (!target || !sessionId) return 'Start /deliver-pr from a running Linux Copilot session with the required plan header.'
+        const revision = await readWslRevision(profile, target.head)
+        if (!revision) return 'Use the trusted Linux repository root, a matching push origin and a new task branch.'
+        const checkout = await approveWslCheckout(profile, revision, [revision.head],
+          'a delivery plan with reviewers for ' + target.repository + ' (' + target.head + ' into ' + target.base + ')', current)
+        if (!checkout || !current()) return WSL_CHECKOUT_REQUIRED
+        const grant = await prepareNativeDelivery(checkout.project, profile.id, sessionId, target).catch(() => null)
+        if (!grant || grant.origin !== checkout.origin) return 'Check the Windows forge sign-in, origin, existing target and unused task branch.'
+        const live = await readWslRevision(profile, target.head)
+        if (!current() || live?.head !== revision.head || live.repository !== revision.repository) return 'The Linux repository changed. Start again.'
+        prepared = { checkout, grant }
+        pin = { project: checkout.project, commit: revision.head }
+        return true
+      }
       if (request.reviewers) {
         const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
           'Reviewers can read the posts and approved patches. For code, choose a matching local project and approve the exact commit. Restarting this tab ends the meeting.\n\nTopic: ' + request.topic,
@@ -6068,6 +6189,9 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
     reviewers: async (seat, request, current) => {
       const hostTab = tabForLaunch()
       if (!hostTab || !current()) return 'This WSL session ended.'
+      if (prepared && request.prompt.intent === 'deliver-pr') {
+        delivery.arm({ ...prepared.grant, meetingId: seat.meetingId, expiresAt: Date.now() + DELIVERY_GRANT_MS }, seat.id, request.prompt.offset)
+      }
       const message = await startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null,
         hasChanges: request.changes, hostTabId: hostTab.id, wsl: { profile, hostTab, pin } })
       return (pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. ' : 'Reviewers use the meeting material in empty folders. ') + message
@@ -7127,7 +7251,16 @@ function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): str
   return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
 }
 
+async function verifyWslPull(guard: WslReviewGuard,
+  pull: Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath'>, revisions: { head: string; base: string }): Promise<boolean> {
+  if (!guard.current() || guard.origin !== pull.origin || guard.head !== revisions.head || guard.base !== revisions.base) return false
+  const loaded = await loadForgeEvidenceForGroup(pull, { metadataOnly: true }).catch(() => null)
+  return !!loaded?.supported && loaded.snapshot.open && !loaded.snapshot.merged && loaded.snapshot.sameRepo
+    && loaded.snapshot.head === guard.head && loaded.snapshot.base === guard.base && guard.current()
+}
+
 async function startTempReviewersFlow(options: {
+  wsl?: WslReviewGuard & { bind(group: TempReviewerGroup): void }
   profile: WorkspaceProfile
   hostTabId: string | null
   hostSessionId: string | null
@@ -7198,6 +7331,7 @@ async function startTempReviewersFlow(options: {
     return { ok: false, message: 'This workspace has no Git remote "origin". Push your branch and open a pull request on your Git host first.' }
   }
   const repository = parsedPr?.repository ?? options.askedFromPrompt?.repository ?? repositoryLabelFromOrigin(origin, options.profile.name)
+  if (options.wsl && (origin !== options.wsl.origin || !options.wsl.current())) return { ok: false, message: 'The WSL checkout changed.' }
 
   const revisions = await resolveGitRevisionsForReview(runner, checkoutRoot, options.headInput, options.baseInput)
   if (!revisions.ok) return { ok: false, message: revisions.message }
@@ -7227,6 +7361,7 @@ async function startTempReviewersFlow(options: {
 
   if (options.hostTabId) {
     const existingForHost = tempReviewers.activeForHost(options.hostTabId)
+    if (existingForHost && options.wsl) return { ok: false, message: 'Another review is already active.' }
     const samePull = existingForHost !== null && (
       (prNumber !== null && existingForHost.prNumber !== null && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber)
       || (prUrl !== null && existingForHost.prUrl !== null && normalizePullUrlKey(existingForHost.prUrl) === normalizePullUrlKey(prUrl))
@@ -7309,7 +7444,11 @@ async function startTempReviewersFlow(options: {
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
-  if (!deliveryTarget && ghRepo && prNumber !== null) {
+  if (options.wsl) {
+    if (!await verifyWslPull(options.wsl, { origin, prNumber, prUrl, repository, projectPath: checkoutRoot }, revisions)) {
+      return { ok: false, message: 'The WSL revisions do not match the open pull request.' }
+    }
+  } else if (!deliveryTarget && ghRepo && prNumber !== null) {
     try {
       const api = await githubCliApi(app.getPath('userData'))
       const snapshot = await readGithubPullMetadata(api, ghRepo, prNumber)
@@ -7412,7 +7551,7 @@ async function startTempReviewersFlow(options: {
   if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
     return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
   }
-  if (options.delivery && !options.delivery.current()) {
+  if ((options.delivery && !options.delivery.current()) || (options.wsl && !options.wsl.current())) {
     return { ok: false, message: 'The authorized delivery turn is no longer active.' }
   }
   let created: { group: TempReviewerGroup; hostKey: string }
@@ -7441,6 +7580,7 @@ async function startTempReviewersFlow(options: {
   }
 
   const { group, hostKey } = created
+  options.wsl?.bind(group)
   broadcastState()
 
   const firstRound = group.round
@@ -8667,7 +8807,7 @@ async function advanceGroupTempReviewers(
   headInput: string,
   baseInput: string | undefined,
   summary: string,
-  options?: { force?: boolean },
+  options?: { force?: boolean; wsl?: WslReviewGuard },
 ): Promise<MeetingResponse> {
   if (!group.consentGranted) return { ok: false, message: 'Answer the question about hidden reviewers first.' }
   if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
@@ -8680,7 +8820,9 @@ async function advanceGroupTempReviewers(
   let unverifiedHead = false
   try {
     const ghRepo = githubRemoteRepository(group.origin)
-    if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
+    if (options?.wsl) {
+      if (!await verifyWslPull(options.wsl, group, revisions)) return { ok: false, message: 'The WSL revisions do not match the open pull request.' }
+    } else if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
       try {
         const api = await githubCliApi(app.getPath('userData'))
         const snapshot = await readGithubPullMetadata(api, ghRepo, group.prNumber)
@@ -8757,6 +8899,7 @@ async function advanceGroupTempReviewers(
         message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
       }
     }
+    if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
     const targetRound = group.round
     // Each seat's generation as this round found it: a same-round Retry that moves one on owns that seat from then.
@@ -9048,7 +9191,7 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
   }
 }
 
-async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}): Promise<MeetingResponse> {
+async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}, wslCurrent?: () => boolean): Promise<MeetingResponse> {
   try {
     if (outcome === 'approved' && group.stage !== 'ended') {
       if (!tempReviewers.allApprovedCurrentHead(group)) {
@@ -9057,6 +9200,9 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrRev
       }
       const loaded = await loadForgeEvidenceForGroup(group)
       requireDeliveryEvidence(group, loaded, group.head, group.base)
+      if (wslCurrent && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
+        return { ok: false, message: 'Could not verify this WSL pull request.' }
+      }
       if (loaded.supported) {
         const snap = loaded.snapshot
         if (!snap.open) {
@@ -9107,6 +9253,7 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrRev
         throw new Error('Reviewer status changed while verifying the PR note. Read the latest findings and retry.')
       }
     }
+    if (wslCurrent && !wslCurrent()) return { ok: false, message: 'The WSL session ended.' }
     const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId)
     await teardownTempReviewerSeats(seats)
     const payload = tempGroupStatusPayload(group)

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isForkSessionId } from './copilot-rpc.js'
 import { joinRequest } from './meeting.js'
+import { prReviewAndFixRequest } from './pr-temp-reviewers.js'
 import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
 import { ownedProcessIds } from './process-tree.js'
 import { SessionActivityTracker } from './session-activity.js'
@@ -21,6 +22,8 @@ function hostPrompt(content: string, offset: number): WslHostPrompt {
   if (/^(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(first)) return { intent: 'co-work', offset }
   if (/^\/review-meeting(?=\s|$)/i.test(first)) return { intent: 'review-meeting', offset }
   if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
+  const asked = prReviewAndFixRequest(content)
+  if (asked && !/[?#%\\\s]/.test(asked.prUrl ?? '')) return { intent: 'review-and-fix-pr', offset, asked }
   return { intent: 'other', offset }
 }
 

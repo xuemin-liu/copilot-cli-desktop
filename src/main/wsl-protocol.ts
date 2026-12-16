@@ -10,6 +10,7 @@ import type { GitTrustStore } from './git-trust.js'
 import type { PrWorkflowSkillName } from './bundled-skills.js'
 import type { WslSkillBundle } from './wsl-skills.js'
 import type { WslRevision } from './wsl-review-repo.js'
+import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 
 export interface WslSession {
   cli: SessionCli
@@ -32,12 +33,21 @@ export interface LinuxCommand {
 
 /** Only relay the classification and position of a Linux user prompt, never the session log. */
 export interface WslHostPrompt {
-  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'other' | 'confirm'
+  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
   offset: number
+  asked?: PrReviewAndFixRequest
 }
+
+export type WslPrAction =
+  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt }
+  | { action: 'round'; head: string; base: string; text: string }
+  | { action: 'status' | 'finish' | 'stop' }
+  | { action: 'wait'; seconds: number }
+  | { action: 'round-limit'; recordId: string }
 
 /** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
+  | ({ command: 'pr-reviewers' } & WslPrAction)
   | { command: 'join'; id: string; role: string | null; offset: number }
   | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
