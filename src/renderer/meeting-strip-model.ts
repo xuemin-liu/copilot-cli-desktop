@@ -1,5 +1,6 @@
 import { guestStalled } from '../main/meeting-contact.js'
 import type { MeetingView } from '../main/meeting.js'
+import { canCopyWslSkills, type SessionToolsPolicy } from '../main/session-tools-policy.js'
 import type { DesktopSessionTab, TempReviewerGroupView } from '../main/types.js'
 
 /**
@@ -21,6 +22,23 @@ export function outsideHostedWithoutTabs(meeting: MeetingView, tabs: readonly De
   if (meeting.participants.some((participant) => !participant.guest && (tabs.length === 0 || isForegroundTab(participant.tabId)))) return false
   if (meeting.participants.some((participant) => isForegroundTab(participant.desktopTabId))) return false
   return true
+}
+
+const MAX_JOIN_ROLE_CHARS = 60
+
+/**
+ * A WSL Copilot tab that can run the Linux meeting helper: the WSL session tools' own rule, so the two cannot drift
+ * apart. The person pastes the join request there; the desktop never joins or types for a WSL tab.
+ */
+export function wslJoinEligible(tab: SessionToolsPolicy & Pick<DesktopSessionTab, 'status'>): boolean {
+  return canCopyWslSkills(tab)
+}
+
+/** The one-line request a person sends in a WSL Copilot tab to join: "join meeting K7QF", or "... as tester" with a role. */
+export function wslJoinRequest(meetingId: string, role?: string): string {
+  // A role is part of a prompt: no control or format characters, one line, and no longer than a meeting role may be.
+  const clean = (role ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, MAX_JOIN_ROLE_CHARS).trim()
+  return `join meeting ${meetingId}${clean ? ` as ${clean}` : ''}`
 }
 
 /** The command that gives Claude Code the meeting tools, once; other agents take the same URL in their settings. */

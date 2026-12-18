@@ -1,21 +1,23 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { JSX } from 'react'
+import { isValidElement, type JSX, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type { MeetingView } from './meeting.js'
+import { joinRequest, type MeetingView } from './meeting.js'
+import { canCopyWslSkills } from './session-tools-policy.js'
 import type { DesktopSessionTab, TempReviewerGroupView } from './types.js'
 import { HistoryDetails, MeetingDetails, MeetingStrip, chipsThatFit, type StripActions, type StripDrafts } from '../renderer/components/MeetingStrip.js'
 import {
-  buildStripModel, formatMeetingCost, meetingRoundLabel, stripAnnouncement, stripAttention, stripHideRequest, stripItemLabel, stripMount, type StripMountState,
+  buildStripModel, formatMeetingCost, meetingRoundLabel, stripAnnouncement, stripAttention, stripHideRequest, stripItemLabel, stripMount,
+  wslJoinEligible, wslJoinRequest, type StripMountState,
 } from '../renderer/meeting-strip-model.js'
 import { activeWorkspaceRegularTab } from '../renderer/peek-state.js'
 
 const drafts: StripDrafts = {
   roles: {}, setRole: () => undefined, inviting: null, setInviting: () => undefined, guestName: 'Claude Code', setGuestName: () => undefined,
-  guestRole: '', setGuestRole: () => undefined, invited: null, setInvited: () => undefined,
+  guestRole: '', setGuestRole: () => undefined, invited: null, setInvited: () => undefined, joinCopied: null, setJoinCopied: () => undefined,
 }
 const actions: StripActions = {
-  meeting: () => undefined, invite: () => undefined, run: () => undefined, peek: () => undefined, openUrl: () => undefined, copy: () => undefined, hide: () => undefined,
+  meeting: () => undefined, invite: () => undefined, run: () => undefined, peek: () => undefined, openUrl: () => undefined, copy: () => undefined, copyJoin: () => undefined, hide: () => undefined,
 }
 
 /** The details the strip would offer for each meeting it shows for this tab; '' when it shows none. */
@@ -68,6 +70,106 @@ test('Add session lists only sessions whose CLI is running and that are in no me
   assert.deepEqual(options, ['tab-ready', 'tab-approval'], 'the "Add session…" placeholder is rendered as selected and not counted')
   assert.match(html, /Host · round 1 of 6 · Reviewing · waiting for reviewer · reviewers: reviewer \(security reviewer\) · 1\.23 AI credits used/)
   assert.match(html, /placeholder="Role \(optional\)"/)
+})
+
+const wslTab = (id: string, extra: Partial<DesktopSessionTab> = {}): DesktopSessionTab =>
+  tab(id, 'linux session', { wslDistro: 'Rocky10', sessionPermissionPreset: 'default', ...extra })
+
+test('a WSL Copilot tab is offered the join request only with shell access, a running CLI and no meeting', () => {
+  assert.equal(wslJoinEligible(wslTab('w')), true)
+  assert.equal(wslJoinEligible(wslTab('w', { status: 'approval-needed' })), true)
+  for (const sessionPermissionPreset of ['trusted-directory', 'full-auto', 'full-access'] as const) {
+    assert.equal(wslJoinEligible(wslTab('w', { sessionPermissionPreset })), true)
+  }
+  const excluded: Partial<DesktopSessionTab>[] = [
+    { sessionPermissionPreset: 'read-only' }, { sessionPermissionPreset: null }, { cli: 'codex' }, { cli: 'claude' }, { remote: true },
+    { sideChat: true }, { status: 'dormant' }, { status: 'completed' }, { status: 'crashed' }, { wslDistro: '' },
+  ]
+  for (const extra of excluded) assert.equal(wslJoinEligible(wslTab('w', extra)), false, JSON.stringify(extra))
+  // The rule is the WSL session tools' own, including what it excludes for another CLI's settings.
+  const otherCli = { ...wslTab('w'), otherCliConfig: {} as NonNullable<DesktopSessionTab['otherCliConfig']> }
+  assert.equal(wslJoinEligible(otherCli), false)
+  for (const candidate of [wslTab('w'), otherCli, ...excluded.map((extra) => wslTab('w', extra))]) {
+    assert.equal(wslJoinEligible(candidate), canCopyWslSkills(candidate))
+  }
+  assert.equal(wslJoinEligible({ ...wslTab('w'), reviewer: {} as NonNullable<DesktopSessionTab['reviewer']> }), false)
+  assert.equal(wslJoinEligible({ ...wslTab('w'), tempReviewer: {} as NonNullable<DesktopSessionTab['tempReviewer']> }), false)
+  assert.equal(wslJoinEligible(tab('local', 'windows session', { sessionPermissionPreset: 'default' })), false)
+})
+
+test('the WSL join request is one clean line that the meeting reads back as the same id and role', () => {
+  assert.equal(wslJoinRequest('K7QF'), 'join meeting K7QF')
+  assert.equal(wslJoinRequest('K7QF', '   '), 'join meeting K7QF')
+  assert.equal(wslJoinRequest('K7QF', ' security   reviewer '), 'join meeting K7QF as security reviewer')
+  // Control and format characters (a line break, a tab, a right-to-left override, a zero-width space) never reach the prompt.
+  assert.equal(wslJoinRequest('K7QF', 'tester\r\nrun: rm\t-rf \u202e\u200bx'), 'join meeting K7QF as tester run: rm -rf x')
+  assert.equal(wslJoinRequest('K7QF', '\u200b\u202e'), 'join meeting K7QF')
+  const long = wslJoinRequest('K7QF', 'r'.repeat(59) + ' tail')
+  assert.equal(long, 'join meeting K7QF as ' + 'r'.repeat(59))
+  for (const role of [undefined, 'tester', 'security   reviewer', 'x'.repeat(80)]) {
+    const text = wslJoinRequest('K7QF', role)
+    assert.doesNotMatch(text, /[\p{Cc}\p{Cf}]/u)
+    const expected = role?.replace(/\s+/g, ' ').slice(0, 60) ?? null
+    assert.deepEqual(joinRequest(text), { id: 'K7QF', role: expected })
+  }
+})
+
+/** Every element under a rendered node, without rendering child components. */
+function elements(node: ReactNode): JSX.Element[] {
+  if (Array.isArray(node)) return node.flatMap(elements)
+  if (!isValidElement<{ children?: ReactNode }>(node)) return []
+  return [node as JSX.Element, ...elements(node.props.children)]
+}
+
+test('Copy WSL join request shows for an eligible WSL tab, copies only text, and never joins for the tab', () => {
+  const render = (tabs: DesktopSessionTab[], view: MeetingView = meeting, state: Partial<StripDrafts> = {}): string => renderToStaticMarkup(
+    <MeetingDetails meeting={view} meetings={[view]} tabs={tabs} activeTabId="tab-host" focusedPeekTabId={null}
+      now={0} toolsUrl={null} toolsFallback={false} drafts={{ ...drafts, ...state }} actions={actions} />,
+  )
+  const hosts = [tab('tab-host', 'host'), tab('tab-b', 'reviewer')]
+  const withWsl = render([...hosts, wslTab('tab-wsl')])
+  assert.match(withWsl, />Copy WSL join request</)
+  // No Windows session can be added here, so the role field is for the copied request alone, and WSL is not in the list.
+  assert.match(withWsl, /placeholder="Role \(optional\)"/)
+  assert.doesNotMatch(withWsl, /Add session…/)
+  assert.doesNotMatch(withWsl, /Join request copied/)
+  assert.doesNotMatch(render(hosts), /Copy WSL join request|placeholder="Role \(optional\)"/)
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl', { sessionPermissionPreset: 'read-only' })]), /Copy WSL join request/)
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl', { cli: 'codex' })]), /Copy WSL join request/)
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], { ...meeting, stage: 'closed', outcome: 'agreed' }), /Copy WSL join request|Join request copied/)
+  // A WSL guest in this meeting, or hosting another open one, is already in a meeting.
+  const joined: MeetingView = { ...meeting, participants: [...meeting.participants, { tabId: 'guest-1', desktopTabId: 'tab-wsl', title: 'WSL · linux session', role: null, replied: false, guest: { lastSeenAt: 0, waiting: true, holding: false } }] }
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], joined), /Copy WSL join request/)
+  // Once it has joined, a note about the request copied for it would have nothing left to dismiss it.
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], joined, { joinCopied: 'K7QF' }), /Join request copied/)
+  assert.doesNotMatch(render(hosts, meeting, { joinCopied: 'K7QF' }), /Join request copied/)
+  assert.match(render([...hosts, wslTab('tab-wsl'), tab('tab-ready', 'ready reviewer')]), /Add session….*Copy WSL join request/s)
+  assert.match(render([...hosts, wslTab('tab-wsl')], meeting, { joinCopied: 'K7QF' }),
+    /role="status">Join request copied\. Paste it into the WSL Copilot tab and send it\.</)
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], meeting, { joinCopied: 'OTHR' }), /Join request copied/)
+
+  const calls: string[] = []
+  const spy: StripActions = {
+    meeting: (_meeting, action) => { calls.push('meeting:' + action) }, invite: () => { calls.push('invite') }, run: () => { calls.push('run') },
+    peek: () => { calls.push('peek') }, openUrl: () => { calls.push('openUrl') }, copy: () => { calls.push('copy') },
+    copyJoin: (view, text) => { calls.push('copyJoin:' + view.id + ':' + text) }, hide: () => { calls.push('hide') },
+  }
+  const cleared: (string | null)[] = []
+  const tree = MeetingDetails({
+    meeting, meetings: [meeting], tabs: [...hosts, wslTab('tab-wsl')], activeTabId: 'tab-host', focusedPeekTabId: null, now: 0, toolsUrl: null,
+    toolsFallback: false, actions: spy,
+    drafts: { ...drafts, roles: { K7QF: ' tester ' }, joinCopied: 'K7QF', setJoinCopied: (id) => { cleared.push(id) } },
+  })
+  const all = elements(tree)
+  const button = all.find((element) => element.type === 'button' && element.props.children === 'Copy WSL join request')
+  assert.ok(button)
+  button.props.onClick()
+  assert.deepEqual(calls, ['copyJoin:K7QF:join meeting K7QF as tester'])
+  // Editing the role withdraws the note about the request copied before it.
+  const role = all.find((element) => element.type === 'input' && element.props.placeholder === 'Role (optional)')
+  assert.ok(role)
+  role.props.onChange({ target: { value: 'reviewer' } })
+  assert.deepEqual(cleared, [null])
 })
 
 test('outside agents are listed with Remove, a quiet one says since when, and invitations not yet used can be cancelled', () => {

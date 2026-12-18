@@ -988,6 +988,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
   The Windows credential vault, provider overrides and Windows helpers stay on Windows.
+- **Starting and resuming.** Open a saved WSL tab or start a new session. The **Choose a saved session** and
+  **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
+  Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
+  badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
+- **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
+  control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
+  are not read back. Other Linux CLIs keep their own names.
+- **Closed sessions.** WSL sessions are absent from the **Sessions** panel, open or closed, and closing one saves no
+  summary. Desktop does not read the Linux conversation store into that panel. An unloaded tab, or one kept open when
+  Desktop restarts, resumes its conversation. After you close a WSL tab, Desktop cannot reopen that conversation.
+  Resume it with the Linux CLI in a WSL terminal.
 - **[Joining meetings](#joining-meetings-from-wsl)** is available in shell-enabled Copilot CLI tabs.
 - **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
   WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
@@ -1017,8 +1028,11 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
+- **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
+  project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
+  in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **Desktop integrations** still unavailable include attachments, agent switching, worktree launches,
-  automation, turn checkpoints, usage tracking and the Windows session catalog.
+  turn checkpoints and usage tracking.
 
 Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
 normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until
@@ -1082,7 +1096,12 @@ Confirm the request in Desktop. Desktop checks the Linux process tree for each l
 For Copilot, it also verifies the session ID and current user request in Linux.
 The temporary Linux helper asks for posts and sends replies during the same turn.
 If the agent stops checking in, ask it to continue with `sh "$COPILOT_DESKTOP_MEETING_HELPER" next`.
-Restricted Copilot sessions disable the shell. WSL guests join from their tab instead of **Add session…**.
+Restricted Copilot sessions disable the shell.
+
+No WSL tab appears in **Add session…**. When a WSL Copilot CLI tab with shell access is running and in no meeting,
+the meeting’s details offer **Copy WSL join request**. It copies the join message, with the role you entered. Paste
+it into that tab and send it yourself. Desktop does not join or type for a WSL tab. Claude Code, Codex and
+Antigravity use the helper command above.
 
 Restart a tab that was open before the update or whose helper disconnected, then ask to join again.
 The helper is tied to the conversation launched by Desktop. Switching conversations inside Copilot does
