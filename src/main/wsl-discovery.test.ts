@@ -260,3 +260,50 @@ test('ten consecutive connection failures end the search', async t => {
   assert.match(String(rejected), /disconnected/)
   assert.equal(clients, 10)
 })
+
+test('a tab stopped while its scan is starting releases the scan once the start arrives', async t => {
+  const actions: string[] = []
+  let finishStart!: () => void
+  const client = new (class extends WslClient {
+    override async discovery<T extends Discovery>(request: T): Promise<WslResponse<T>> {
+      actions.push(request.action)
+      if (request.action === 'start') {
+        await new Promise<void>(resolve => { finishStart = resolve })
+        return { snapshot: [] } as WslResponse<T>
+      }
+      return null as WslResponse<T>
+    }
+  })('0123456789abcdef', target)
+  t.after(() => client.close())
+  const scan = wslSessionDiscovery({ current: () => client, existing: () => client, taken: () => [], claims: new Set() }, 'codex')
+  const ready = scan.ready()
+  await flush()
+  scan.cancel()
+  assert.equal(await scan.check?.(), null)
+  await flush()
+  assert.deepEqual(actions, ['start'])
+  finishStart()
+  await ready
+  await flush()
+  assert.deepEqual(actions, ['start', 'cancel'])
+  // A later final check asks no worker that already dropped the scan.
+  assert.equal(await scan.check?.(), null)
+  await flush()
+  assert.deepEqual(actions, ['start', 'cancel'])
+})
+
+test('a search that already ended still releases a scan its final check restores on a new connection', async t => {
+  const space = await workspace(t)
+  const scan = wslSessionDiscovery(space.source, 'codex')
+  await scan.ready()
+  space.drop()
+  // find() gave up and cancelled while no connection was open.
+  scan.cancel()
+  await flush()
+  // A restart opens a new connection, then stops the old process with one final check.
+  const replacement = space.source.current()
+  assert.equal(await scan.check?.(), null)
+  await flush()
+  assert.deepEqual(space.requests.map(request => request.action), ['start', 'check', 'cancel'])
+  assert.equal(replacement.closed, false)
+})

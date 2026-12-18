@@ -47,24 +47,28 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
   let reject: string | undefined
   const refused = new Set<string>()
   let cancelled = false
+  // The client already told to drop the scan. Its worker no longer has it.
+  let released: WslClient | undefined
   let found: string | null = null
   let checking: Promise<string | null> | undefined
+  let starting = false
   const taken = () => [...new Set([...source.claims, ...refused, ...source.taken().map(id => id.toLowerCase())])]
+
+  // Once cancelled, drop the scan wherever it is held now. Called again whenever a start or check settles, because a scan
+  // can reach a worker after cancel(): a start still under way, or the final check restoring it on a new connection.
+  const release = () => {
+    const client = holder
+    // The RPC handler can still be verifying the folder. Never let cancel overtake a start or check.
+    if (!cancelled || starting || checking || !client || client.closed || released === client) return
+    released = client
+    void client.discovery({ ...base, action: 'cancel' }).catch(() => {})
+  }
 
   const cancel = () => {
     if (cancelled) return
     cancelled = true
     // stop() calls check() synchronously after cancel() for one final chance to identify a fast conversation.
-    queueMicrotask(() => {
-      // Only the worker holding the scan has anything to release. Never start one just to cancel.
-      const release = () => {
-        const client = holder
-        if (client && !client.closed) void client.discovery({ ...base, action: 'cancel' }).catch(() => {})
-      }
-      // The RPC handler can still be verifying the folder. Never let cancel overtake that last check.
-      if (checking) void checking.then(release, release)
-      else release()
-    })
+    queueMicrotask(release)
   }
 
   const checkOn = async (client: WslClient): Promise<string | null> => {
@@ -103,10 +107,16 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
 
   const run = (client: () => WslClient | undefined) => {
     if (found) return Promise.resolve(found)
+    // Not started yet, or the start failed: the PTY has not spawned, so there is nothing to find.
+    if (!holder) return Promise.resolve(null)
     return checking ??= (async () => {
       const target = holder && !holder.closed ? holder : client()
-      return target ? checkOn(target) : null
-    })().finally(() => { checking = undefined })
+      // That worker already dropped the scan. Only another connection can still restore it.
+      return target && target !== released ? checkOn(target) : null
+    })().finally(() => {
+      checking = undefined
+      release()
+    })
   }
   // PtySession's last check before stopping. It may use a connection the workspace already has open (a restart opens
   // one before it stops the old process), but never starts one, so a PTY exit after `wsl --shutdown` boots nothing.
@@ -115,6 +125,7 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
 
   return {
     async ready() {
+      starting = true
       try {
         const client = source.current()
         const result = await client.discovery({ ...base, action: 'start', taken: taken() })
@@ -123,6 +134,11 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
         const copy = result && typeof result === 'object' && 'snapshot' in result ? result.snapshot : null
         snapshot = validSnapshot(copy) ? copy : null
       } catch (error) { cancel(); throw error }
+      finally {
+        starting = false
+        // A tab stopped while the start was under way: its scan has now reached the worker.
+        release()
+      }
     },
     async find() {
       const started = Date.now()

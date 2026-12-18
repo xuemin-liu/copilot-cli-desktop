@@ -453,7 +453,11 @@ export class WslClient {
     if (request.action === 'cancel') this.discoveries.delete(request.key)
     try { return await this.call(request) }
     catch (error) {
-      if (request.action === 'start') this.discoveries.delete(request.key)
+      if (request.action === 'start') {
+        this.discoveries.delete(request.key)
+        // call() checked for idleness while the key was still held. A failed start leaves nothing to keep the channel.
+        this.armIdle()
+      }
       throw error
     }
   }

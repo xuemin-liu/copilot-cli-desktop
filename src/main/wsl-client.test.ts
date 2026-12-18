@@ -410,3 +410,14 @@ test('a discovery check that times out keeps its scan, so the channel does not i
   t.mock.timers.tick(30_000)
   assert.equal(client.closed, true)
 })
+
+test('a discovery that fails to start lets the channel idle out again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child, flush } = await connected(t)
+  const started = client.discovery({ op: 'discovery', key: 'scan-1', cli: 'codex', action: 'start' })
+  await flush()
+  child.stdout.write(encodeFrame({ id: 2, error: 'Folder changed.' }))
+  await assert.rejects(started, /Folder changed/)
+  t.mock.timers.tick(30_000)
+  assert.equal(client.closed, true)
+})
