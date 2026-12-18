@@ -4,12 +4,13 @@ import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
-import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
+import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 
 const id = '12345678-1234-4234-8234-123456789012'
 const jsonl = (...entries: unknown[]): string => entries.map(entry => JSON.stringify(entry)).join('\n') + '\n'
@@ -228,7 +229,7 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
 })
 
 test('fresh close summaries verify the writable native store of the PTY process', {
-  skip: process.platform !== 'linux' && process.platform !== 'darwin',
+  skip: !['linux', 'darwin', 'win32'].includes(process.platform),
 }, async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-process-owner-'))
   const day = join(home, 'sessions', '2026', '12', '10')
@@ -236,9 +237,10 @@ test('fresh close summaries verify the writable native store of the PTY process'
   const codex = join(day, 'rollout-fixture-' + id + '.jsonl')
   const agy = join(conversations, id + '.db')
   const another = join(day, 'rollout-fixture-32345678-1234-4234-8234-123456789012.jsonl')
+  const outside = join(home, 'rollout-fixture-' + id + '.jsonl')
   await mkdir(day, { recursive: true })
   await mkdir(conversations, { recursive: true })
-  for (const file of [codex, agy, another]) await writeFile(file, 'fixture')
+  for (const file of [codex, agy, another, outside]) await writeFile(file, 'fixture')
   const children: ReturnType<typeof spawn>[] = []
   t.after(async () => {
     await Promise.all(children.map(async child => {
@@ -249,14 +251,17 @@ test('fresh close summaries verify the writable native store of the PTY process'
     }))
     await rm(home, { recursive: true, force: true })
   })
+  const holder = [
+    'const fs = require("node:fs")',
+    'const [mode, ...files] = process.argv.slice(1)',
+    'for (const file of files) fs.openSync(file, mode)',
+    'process.stdin.resume()',
+    'process.stdin.on("end", () => process.exit())',
+    'process.stdout.write("ready")',
+    'setInterval(() => {}, 1000)',
+  ].join('\n')
   const start = async (mode: string, ...files: string[]): Promise<number> => {
-    const child = spawn(process.execPath, ['-e', [
-      'const fs = require("node:fs")',
-      'const [mode, ...files] = process.argv.slice(1)',
-      'for (const file of files) fs.openSync(file, mode)',
-      'process.stdout.write("ready")',
-      'setInterval(() => {}, 1000)',
-    ].join('\n'), mode, ...files], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const child = spawn(process.execPath, ['-e', holder, mode, ...files], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
     children.push(child)
     await Promise.race([
       once(child.stdout!, 'data'),
@@ -264,8 +269,8 @@ test('fresh close summaries verify the writable native store of the PTY process'
     ])
     return child.pid!
   }
-  const [codexPid, agyPid, readerPid, ambiguousPid] = await Promise.all([
-    start('r+', codex), start('r+', agy), start('r', codex), start('r+', codex, another),
+  const [codexPid, agyPid, readerPid, ambiguousPid, appendPid, outsidePid] = await Promise.all([
+    start('r+', codex), start('r+', agy), start('r', codex), start('r+', codex, another), start('a', codex), start('r+', outside),
   ])
   const env = { CODEX_HOME: home, ANTIGRAVITY_GEMINI_DIR: home }
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env), true)
@@ -273,6 +278,116 @@ test('fresh close summaries verify the writable native store of the PTY process'
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, agyPid, env), false)
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, readerPid, env), false)
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, ambiguousPid, env), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, appendPid, env), true)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, outsidePid, env), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, { CODEX_HOME: join(home, 'missing') }), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env, AbortSignal.abort()), false)
+
+  if (process.platform === 'win32') {
+    // The npm launcher has no store handles itself. Its child has an append
+    // handle and pending stdin pipe read; inspecting the pipe must not hang.
+    const launcher = spawn(process.execPath, ['-e', `
+      const child = require('node:child_process').spawn(process.execPath,
+        ['-e', ${JSON.stringify(holder)}, 'a', process.argv[1]], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
+      child.stdout.once('data', () => process.send(child.pid))
+      process.once('message', () => child.stdin.end())
+      child.once('exit', () => process.exit())
+    `, codex], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true })
+    children.push(launcher)
+    await Promise.race([
+      once(launcher, 'message'),
+      once(launcher, 'exit').then(() => { throw new Error('Launcher fixture exited before its child held the store') }),
+    ])
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, launcher.pid!, env), true)
+    // Run different requests concurrently to ensure one probe cannot receive another's proof.
+    assert.deepEqual(await Promise.all([
+      ownsDiscoveredCloseSummary('codex', id, launcher.pid!, env),
+      ownsDiscoveredCloseSummary('codex', id, readerPid, env),
+      ownsDiscoveredCloseSummary('antigravity', id, agyPid, env),
+    ]), [true, false, true])
+    const childExit = once(launcher, 'exit')
+    launcher.send('exit')
+    await childExit
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, launcher.pid!, env), false)
+
+    // Directory add-file rights share the FILE_WRITE_DATA bit. A directory
+    // named like a rollout must never provide proof.
+    const directoryId = '32345678-1234-4234-8234-123456789012'
+    const directory = join(day, 'rollout-directory-' + directoryId + '.jsonl')
+    await mkdir(directory)
+    const directoryHolder = spawn(process.execPath, ['-e', `
+      const koffi = require('koffi')
+      const kernel = koffi.load('kernel32.dll')
+      const open = kernel.func('void * __stdcall CreateFileW(str16 path, uint32 access, uint32 share, void *security, uint32 disposition, uint32 flags, void *templateFile)')
+      const handle = open(process.argv[1], 0x82, 7, null, 3, 0x02000000, null)
+      if (!handle || BigInt.asIntN(64, koffi.address(handle)) === -1n) process.exit(1)
+      process.stdout.write('ready')
+      setInterval(() => {}, 1000)
+    `, directory], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+    children.push(directoryHolder)
+    await Promise.race([
+      once(directoryHolder.stdout!, 'data'),
+      once(directoryHolder, 'exit').then(() => { throw new Error('Directory fixture exited before opening its handle') }),
+    ])
+    assert.equal(await ownsDiscoveredCloseSummary('codex', directoryId, directoryHolder.pid!, env), false)
+
+    const controller = new AbortController()
+    const canceled = ownsDiscoveredCloseSummary('codex', id, codexPid, env, controller.signal)
+    // Let the queue dispatch before canceling, without yielding to a worker
+    // message. A new preview must get its own proof once that probe finishes.
+    await new Promise<void>(resolve => queueMicrotask(() => queueMicrotask(resolve)))
+    controller.abort()
+    assert.equal(await canceled, false)
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env), true)
+
+    // Exercise the actual Electron utility-process route (the Node fixtures
+    // above use child_process.fork). Quit while native initialization may
+    // still be under way, as well as after an ordinary proof and cancellation.
+    const electronMain = join(home, 'ownership-electron.mjs')
+    await writeFile(electronMain, `
+      import { app } from 'electron'
+      import { ownsDiscoveredCloseSummary } from ${JSON.stringify(new URL('./session-close-summary-owner.js', import.meta.url).href)}
+      import { stopWindowsCloseSummaryProbes } from ${JSON.stringify(new URL('./session-close-summary-windows.js', import.meta.url).href)}
+      app.setPath('userData', ${JSON.stringify(join(home, 'electron-data'))})
+      app.disableHardwareAcceleration()
+      app.on('will-quit', stopWindowsCloseSummaryProbes)
+      const verify = signal => ownsDiscoveredCloseSummary('codex', ${JSON.stringify(id)}, ${codexPid}, ${JSON.stringify(env)}, signal)
+      app.whenReady().then(async () => {
+        if (process.argv.includes('quit-during-probe')) {
+          void verify()
+          setTimeout(() => app.quit(), 50)
+          return
+        }
+        if (!await verify()) throw new Error('Electron did not verify the store')
+        const cancel = new AbortController()
+        const pending = verify(cancel.signal)
+        await new Promise(resolve => queueMicrotask(() => queueMicrotask(resolve)))
+        cancel.abort()
+        if (await pending || !await verify()) throw new Error('Electron did not recover after cancellation')
+        app.quit()
+      }).catch(error => { console.error(error); stopWindowsCloseSummaryProbes(); app.exit(1) })
+    `)
+    const electron = createRequire(import.meta.url)('electron') as string
+    for (const mode of ['verify', 'quit-during-probe']) {
+      const child = spawn(electron, [electronMain, mode], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 30_000 })
+      children.push(child)
+      let stderr = ''
+      child.stderr!.on('data', chunk => { stderr += String(chunk) })
+      const [code, signal] = await once(child, 'exit')
+      assert.equal(code, 0, `Electron ${mode} failed (${signal}): ${stderr}`)
+    }
+  }
+})
+
+test('Windows ownership paths accept canonical DOS and UNC stores but reject unrelated stores', () => {
+  const rollout = '2026\\12\\10\\rollout-fixture-' + id + '.jsonl'
+  const root = 'C:\\Users\\Example\\sessions'
+  assert.equal(storedId('codex', root, '\\\\?\\c:\\users\\example\\sessions\\' + rollout.toUpperCase(), 'win32'), id)
+  assert.equal(storedId('codex', root, 'D:\\Users\\Example\\sessions\\' + rollout, 'win32'), null)
+  assert.equal(storedId('codex', root, 'C:\\Users\\Example\\other\\' + rollout, 'win32'), null)
+  assert.equal(storedId('codex', '\\\\server\\share\\sessions', '\\\\?\\UNC\\server\\share\\sessions\\' + rollout, 'win32'), id)
+  assert.equal(storedId('antigravity', root, '\\\\?\\C:\\Users\\Example\\sessions\\' + id + '.DB', 'win32'), id)
+  assert.equal(storedId('antigravity', root, root + '\\' + id + '.db-wal', 'win32'), null)
 })
 
 test('Copilot sends conversation only to the worker with the verified account, policy, tools and model', async t => {

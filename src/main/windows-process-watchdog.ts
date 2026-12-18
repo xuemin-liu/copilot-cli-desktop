@@ -131,7 +131,12 @@ function loadJobApi() {
 
 let jobApi: ReturnType<typeof loadJobApi> | undefined
 
-interface ProcessIdentity { pid: number; created: bigint }
+export interface ProcessIdentity { pid: number; created: bigint }
+
+/** Snapshot with creation times so a recycled parent PID cannot adopt an older process. */
+export function windowsProcessInventory(): Map<number, ProcessIdentity[]> {
+  return (jobApi ??= loadJobApi()).processes()
+}
 
 /** Each inventory covers every descendant visible at that instant. Only newly
  * assigned parents need another pass for processes born before their assignment. */

@@ -35,6 +35,7 @@ import { importTransfer, writeTransfer } from './session-transfer-file.js'
 import { cleanTransferText, transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
 import { agentSwitchChoice, agentSwitchFolder, type AgentSwitchPreview, type AgentSwitchResult, type SwitchFolder } from './session-agent-switch.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
+import { stopWindowsCloseSummaryProbes } from './session-close-summary-windows.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
@@ -17312,6 +17313,7 @@ app.on('before-quit', (event) => {
 })
 
 app.on('will-quit', () => {
+  stopWindowsCloseSummaryProbes()
   if (updateCheckTimer) clearTimeout(updateCheckTimer)
   if (copilotResolutionRefreshTimer) clearTimeout(copilotResolutionRefreshTimer)
   if (activityBroadcastTimer) { clearTimeout(activityBroadcastTimer); activityBroadcastTimer = null }
