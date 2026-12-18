@@ -17,6 +17,15 @@ export function worktreeNamePrefix(title: string): string {
   return `desktop-${slug || 'session'}`
 }
 
+/**
+ * In a local project another CLI starts in the project folder or an existing worktree: the desktop makes new worktrees
+ * there for Copilot only, through a Copilot option. A WSL project has no such limit, because its worktree becomes a
+ * workspace of its own for whichever CLI runs in it.
+ */
+export function assertLocalSessionOptions(options: NewSessionOptions): void {
+  if (options.cli && options.worktree === true) throw new Error('Invalid session options')
+}
+
 /** Choices made for one new session in the new-session dialog, over the project's defaults. */
 export interface NewSessionOptions {
   /** Start in its own Git worktree; absent means the project's setting. */
@@ -34,9 +43,7 @@ export function newSessionOptions(value: unknown): NewSessionOptions {
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid session options')
   const { worktree, worktreePath, sharedOverrides, cli } = value as Record<string, unknown>
   if (cli !== undefined && cli !== 'copilot' && !isOtherCli(cli)) throw new Error('Invalid session options')
-  // Another CLI starts in the project folder or an existing worktree; the desktop makes new worktrees for Copilot only.
   const otherCli = isOtherCli(cli) ? cli : undefined
-  if (otherCli && worktree === true) throw new Error('Invalid session options')
   if (worktree !== undefined && typeof worktree !== 'boolean') throw new Error('Invalid session options')
   if (worktreePath !== undefined && (typeof worktreePath !== 'string' || worktreePath.length < 1 || worktreePath.length > 4_096
     || [...worktreePath].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127))) throw new Error('Invalid session options')

@@ -263,6 +263,16 @@ export function createWorkspaceProfile(
   }
 }
 
+const WORKSPACES_IN_USE = `All ${MAX_PROFILES} workspaces are in use: each has a session, a saved session or open tools. Remove one you no longer need before adding another.`
+
+/**
+ * Why one more project workspace cannot be added, or null when it can: there is room, or a workspace nothing uses can
+ * make room. For asking before work that ends by adding one, with the same rule as `activateWorkspaceProfile`.
+ */
+export function workspaceRoomProblem(config: Pick<DesktopConfig, 'profiles'>, protectedProfileIds: ReadonlySet<string>): string | null {
+  return config.profiles.length < MAX_PROFILES || config.profiles.some((profile) => !protectedProfileIds.has(profile.id)) ? null : WORKSPACES_IN_USE
+}
+
 export function activateWorkspaceProfile(
   config: DesktopConfig,
   path: string | WslLocation,
@@ -289,7 +299,7 @@ export function activateWorkspaceProfile(
     if (evictionIndex < 0) {
       throw new Error(profile.general
         ? `All ${MAX_PROFILES} workspaces are projects or are in use. Remove one before adding a general workspace.`
-        : `All ${MAX_PROFILES} workspaces are in use: each has a session, a saved session or open tools. Remove one you no longer need before adding another.`)
+        : WORKSPACES_IN_USE)
     }
     const [evicted] = ordered.splice(evictionIndex, 1)
     if (evicted) options.onEvicted?.(evicted)

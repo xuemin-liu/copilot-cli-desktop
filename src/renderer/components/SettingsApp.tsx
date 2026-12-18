@@ -713,7 +713,8 @@ function WorkspaceProfileEditor({
       </div>
       <div className="profile-path">{workspaceLabel(profile)}</div>
       {profile.wsl && <p className="settings-disclaimer">Sessions use the Linux CLI’s sign-in and settings. Use a custom model ID to override its default.
-        Worktrees are unavailable for Linux sessions. Reviewers run on Windows with their own sign-in.
+        To start a session in a new Git worktree, choose it under Start in when you start the session. It opens as a separate WSL workspace.
+        Reviewers run on Windows with their own sign-in.
         They can review meeting posts and shared patches, or use an approved matching Windows clone for code and pull requests.</p>}
       <div className="settings-form-grid">
         <label>Profile name

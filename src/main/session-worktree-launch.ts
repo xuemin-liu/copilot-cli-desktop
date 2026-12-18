@@ -33,24 +33,38 @@ export async function prepareSessionWorktree(
   }
 }
 
-async function createSessionWorktree(
-  args: string[], options: SpawnOptions, flag: string, name: string, execute: RunGit,
-): Promise<{ args: string[]; options: SpawnOptions }> {
-  const run = async (request: GitRunOptions): Promise<GitRunResult> => {
-    const result = await execute({ ...request, signal: options.signal })
+/** Git for a session worktree: a command that fails, times out or is cancelled throws with its reason. */
+export function sessionWorktreeGit(execute: RunGit, signal?: AbortSignal): RunGit {
+  return async (request) => {
+    const result = await execute({ ...request, signal })
     if (!gitSucceeded(result)) {
       const reason = result.cancelled ? 'cancelled' : result.timedOut ? 'timed out' : result.stderr.trim().slice(-2000) || 'Git failed'
       throw new Error(`Could not create session worktree: ${reason}`)
     }
     return result
   }
+}
+
+/**
+ * Checks `HEAD` out into `target` on a new branch called `name`, with no repository hook. Shared by the host launch and
+ * the Linux workspace worker, so both make the same worktree.
+ */
+export async function addSessionWorktree(run: RunGit, cwd: string, name: string, target: string, timeoutMinutes?: number): Promise<void> {
+  await run({ cwd, kind: 'write', disableHooks: true,
+    // The checkout has no reason to enter submodules, whose own settings are not part of the repository config a person reviews.
+    args: ['-c', 'submodule.recurse=false', 'worktree', 'add', '-b', name, target, 'HEAD'],
+    timeoutMs: normalizeWorktreeTimeoutMinutes(timeoutMinutes) * 60_000 })
+}
+
+async function createSessionWorktree(
+  args: string[], options: SpawnOptions, flag: string, name: string, execute: RunGit,
+): Promise<{ args: string[]; options: SpawnOptions }> {
+  const run = sessionWorktreeGit(execute, options.signal)
   // The first entry is the main checkout, even when launched from a linked worktree or subfolder.
   const listed = await run({ cwd: options.cwd, args: ['worktree', 'list', '--porcelain', '-z'] })
   const first = listed.stdout.toString('utf8').split('\0')[0]
   if (!first?.startsWith('worktree ')) throw new Error('Could not locate the main Git checkout')
   const target = hostPath.join(`${first.slice('worktree '.length)}.worktrees`, name)
-  await run({ cwd: options.cwd, kind: 'write', disableHooks: true,
-    args: ['worktree', 'add', '-b', name, target, 'HEAD'],
-    timeoutMs: normalizeWorktreeTimeoutMinutes(options.worktreeTimeoutMinutes) * 60_000 })
+  await addSessionWorktree(run, options.cwd, name, target, options.worktreeTimeoutMinutes)
   return { args: args.filter(argument => argument !== flag), options: { ...options, cwd: target } }
 }

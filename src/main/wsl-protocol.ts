@@ -72,6 +72,8 @@ export type WslRequest =
   | { op: 'clis' }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
+  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. Desktop opens the folder as its own workspace. */
+  | { op: 'worktree'; name: string; timeoutMinutes: number }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[] }
   | { op: 'list' | 'open'; path: unknown }
@@ -88,6 +90,7 @@ interface Responses {
   clis: SessionCliChoice[]
   'import-skills': CopyResult[]
   launch: LinuxCommand
+  worktree: { path: string }
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
   discovery: string | null | DiscoveryStart
   list: WorkspaceFolderListing

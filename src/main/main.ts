@@ -258,12 +258,13 @@ import {
   readDesktopSessionArchive, readDesktopSessionQuery, recordDesktopSessionClose,
   type ClosedDesktopSession, type DesktopSessionArchive, type DesktopSessionRow, type DesktopSessionsPage,
 } from './desktop-session-catalog.js'
-import { readRestoredTabs } from './desktop-config.js'
+import { readRestoredTabs, workspaceRoomProblem } from './desktop-config.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
-import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
+import { assertLocalSessionOptions, newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
+import { continueProjectSettings, wslWorktreeFolder } from './wsl-worktree-workspace.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
@@ -3471,6 +3472,68 @@ function wslDiscovery(profileId: string) {
   return wsl.discoverySource(profileId, () => wslConversationIds(profileId))
 }
 
+/**
+ * A new session in a new Git worktree of a WSL project. Linux Git makes the worktree, and it opens as a WSL workspace of
+ * its own, because every WSL tool (Git panel, files, meetings, reviews, the terminal) works on its workspace's one fixed
+ * folder. The session then starts there like any other. Nothing made here is removed again on a failure: a result that
+ * is unknown or half applied is for the person to look at, not for a second change to guess about.
+ */
+async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions): Promise<DesktopState> {
+  assertMainWindowSender(event)
+  const target = source.wsl
+  if (!target) throw new Error('Choose a WSL workspace.')
+  /** The project as it is now: its settings may be edited while Linux works. */
+  const ready = (): WorkspaceProfile => {
+    if (shuttingDown()) throw new Error('The app is shutting down or updating.')
+    if (configWritesBlocked) throw new Error('Desktop cannot add a workspace right now.')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
+    const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
+    if (!current?.wsl || current.wsl.name !== target.name || wslKey(current.wsl) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
+    return current
+  }
+  const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, '')
+  ready()
+  // Held for the whole flow, like a session that is starting: the project cannot be dropped to make room for its own
+  // worktree or removed by hand, and an update waits.
+  startingWorkspaceSessions.set(source.id, (startingWorkspaceSessions.get(source.id) ?? 0) + 1)
+  pendingSessionCreations++
+  try {
+    const full = workspaceRoomProblem(desktopConfig, workspacesInUse())
+    if (full) throw new Error(full)
+    const name = worktreeNameFor(title ?? source.name)
+    const answer = await wsl.forProfile(source.id).call({ op: 'worktree', name, timeoutMinutes: desktopConfig.worktreeTimeoutMinutes })
+    const path = wslWorktreeFolder(answer, name, target.root)
+    let added: WorkspaceProfile
+    try {
+      if (!path) throw new Error('Linux reported a folder Desktop cannot open')
+      // The same check as Add workspace → WSL, and it must name exactly the folder that was made.
+      const listing = await wsl.browse({ name: target.name, guid: target.guid }, path)
+      if (listing.path !== path) throw new Error('The folder resolves somewhere else')
+      assertMainWindowSender(event)
+      const project = ready()
+      const known = new Set(desktopConfig.profiles.map((profile) => profile.id))
+      added = activateWorkspace(listing.target, { manualSessionStart: true })
+      if (!known.has(added.id)) continueProjectSettings(added, project, name)
+    } catch (error) {
+      throw new Error(`The worktree ${name} was created${path ? ` at ${path}` : ''}, but Desktop could not open it: ${reason(error)}. `
+        + 'Open it with Add workspace → WSL.')
+    }
+    try {
+      // Shown, then saved, before the session starts: a session that fails leaves a workspace the window knows about.
+      await activateProfile(added.id, { allowFreshSession: false })
+      const { worktree: _made, ...rest } = choices
+      return await createSessionTab(added, 'new', null, [], null, title, dialogChoices(rest))
+    } catch (error) {
+      throw new Error(`The worktree workspace ${added.name} is open in the sidebar, but its session did not start: ${reason(error)}. Start a session there.`)
+    }
+  } finally {
+    pendingSessionCreations--
+    const remaining = (startingWorkspaceSessions.get(source.id) ?? 1) - 1
+    if (remaining > 0) startingWorkspaceSessions.set(source.id, remaining)
+    else startingWorkspaceSessions.delete(source.id)
+  }
+}
+
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
@@ -4539,8 +4602,10 @@ function dialogChoices(options: NewSessionOptions): { privateOverrides?: boolean
 
 /** The project with the choices made for one new session in the new-session dialog; the saved project is unchanged. */
 function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessionOptions): WorkspaceProfile | null {
-  // An existing worktree is never combined with a new one.
+  // A WSL worktree session is started by startWslWorktreeSession, in a workspace of its own. Anything else that reaches
+  // here asking for one would otherwise start in the project folder without saying so.
   if (profile?.wsl && (options.worktree || options.worktreePath)) throw new Error('WSL workspaces do not support worktree sessions.')
+  if (!profile?.wsl) assertLocalSessionOptions(options)
   const worktree = options.worktreePath !== undefined ? false : options.worktree
   if (!profile || worktree === undefined) return profile
   return { ...profile, launch: { ...profile.launch, worktree } }
@@ -13981,11 +14046,14 @@ ipcMain.handle('desktop:create-tab', (event, resumeMode: unknown, profileId: unk
   const override = isResumeMode(resumeMode) ? resumeMode : null
   const sessionTitle = newSessionTitle(title)
   const choices = newSessionOptions(options)
-  if (profileId === undefined) return createSessionTab(withSessionChoices(activeWorkspaceProfile(desktopConfig), choices), override, null, [], null, sessionTitle, dialogChoices(choices))
-  if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
-  if (!profile) throw new Error('The selected workspace profile no longer exists')
-  return createSessionTab(withSessionChoices(profile, choices), override, null, [], null, sessionTitle, dialogChoices(choices))
+  if (profileId !== undefined && typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+  const profile = profileId === undefined ? activeWorkspaceProfile(desktopConfig) : desktopConfig.profiles.find((candidate) => candidate.id === profileId)
+  if (profileId !== undefined && !profile) throw new Error('The selected workspace profile no longer exists')
+  if (profile?.wsl && choices.worktree === true) {
+    if (override !== 'new') throw new Error('A WSL worktree session is always a new session.')
+    return startWslWorktreeSession(event, profile, sessionTitle, choices)
+  }
+  return createSessionTab(withSessionChoices(profile ?? null, choices), override, null, [], null, sessionTitle, dialogChoices(choices))
 })
 ipcMain.handle('desktop:list-session-clis', (event, profileId: unknown) => {
   assertTrustedIpcSender(event)

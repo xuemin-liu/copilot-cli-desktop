@@ -372,6 +372,39 @@ test('a change that times out or loses its connection reports an unknown result 
   }
 })
 
+test('creating a worktree waits as long as worktrees are allowed, and an unknown result says what to look at', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const name = 'desktop-fix-login-abcdef'
+  const lost = (ending: string) => new RegExp('^Error: WSL ' + ending + ' while creating the worktree ' + name
+    + '\\. It may be partly created\\. In a WSL terminal, check "git worktree list" and the repository\'s \\.worktrees folder before trying again\\.$')
+  for (const [timeoutMinutes, waits] of [[25, 26], [0, 11], [1e9, 11]] as const) {
+    const { client, flush } = await connected(t)
+    const made = client.call({ op: 'worktree', name, timeoutMinutes })
+    await flush()
+    assert.equal(client.busy, true, 'an update or a second Git change waits for it')
+    // A checkout is not cut off at the limit of an ordinary request, or of a Git change.
+    t.mock.timers.tick(waits * 60_000 - 1)
+    await flush()
+    assert.equal(client.closed, false)
+    t.mock.timers.tick(1)
+    await assert.rejects(made, lost('timed out'))
+    assert.equal(client.closed, true)
+  }
+  const { client, exit, answer, flush } = await connected(t)
+  const made = client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  await flush()
+  exit(1)
+  await assert.rejects(made, lost('disconnected'))
+  assert.equal(client.closed, true)
+  // The answer is what Linux reports. The host checks it before opening anything.
+  const next = await connected(t)
+  const done = next.client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  await next.flush()
+  next.answer(2, { path: '/home/u/repo.worktrees/' + name })
+  assert.deepEqual(await done, { path: '/home/u/repo.worktrees/' + name })
+  void answer
+})
+
 test('timed-out reads count against the busy limit, and one more past the expired limit closes the channel', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, flush } = await connected(t)

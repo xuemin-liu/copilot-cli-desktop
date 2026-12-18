@@ -4,6 +4,7 @@ import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
+import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
 import { MAX_TOOL_REPLY, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
@@ -46,6 +47,16 @@ const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details',
 const MAX_EXPIRED = 64
 const WRITE_UNKNOWN = 'Its result is unknown. Rescan before trying again.'
 
+/** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
+function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
+  // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
+  if (request.op === 'worktree') {
+    return new Error(`WSL ${ending} while creating the worktree ${request.name}. It may be partly created. In a WSL terminal, check `
+      + '"git worktree list" and the repository\'s .worktrees folder before trying again.')
+  }
+  return new Error(`WSL ${ending} during this change. ${WRITE_UNKNOWN}`)
+}
+
 /** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
 function isRead(request: WslRequest): boolean {
   if (request.op === 'git') return READ_GIT.has(request.channel)
@@ -55,7 +66,7 @@ function isRead(request: WslRequest): boolean {
 
 /** Changes in Linux. Losing one leaves its outcome unknown. */
 function isWrite(request: WslRequest): boolean {
-  return request.op === 'import-skills' || (request.op === 'git' && wslGitWrites.has(request.channel))
+  return request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
@@ -381,10 +392,11 @@ export class WslClient {
       if (isWrite(request)) {
         this.pending.delete(id)
         pending.discard?.controller.abort()
-        pending.reject(new Error('WSL timed out during this change. ' + WRITE_UNKNOWN))
+        pending.reject(unknownResult(request, 'timed out'))
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
-    }, writing ? 660_000 : 90_000)
+      // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
+    }, request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000 : writing ? 660_000 : 90_000)
   }
 
   private armIdle(): void {
@@ -471,11 +483,10 @@ export class WslClient {
     this.cancelStart = undefined
     clearTimeout(this.idle)
     // A change that was sent may have finished in Linux. Never let its error suggest it simply failed.
-    const unknown = new Error('WSL disconnected during this change. ' + WRITE_UNKNOWN)
     for (const { timer, reject, discard, request } of this.pending.values()) {
       clearTimeout(timer)
       discard?.controller.abort()
-      reject(isWrite(request) ? unknown : reason)
+      reject(isWrite(request) ? unknownResult(request, 'disconnected') : reason)
     }
     this.pending.clear()
     this.expired.clear()
