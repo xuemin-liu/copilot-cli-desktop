@@ -2951,6 +2951,14 @@ test('document windows protect Git writes during close, promote, mode switch and
   assert.equal(window.destroyed, true)
 }))
 
+async function exitAndWaitForCompletionNotice(h: Harness, spawnIndex: number, label: string): Promise<void> {
+  const notices = h.captureWorkflowNotifications()
+  const before = notices.length
+  h.spawns[spawnIndex]!.emitExit()
+  // The PTY reads the last session records before it emits session-completed.
+  await waitFor(() => notices.slice(before).some(notice => notice.title.endsWith(' session finished')), Boolean, label)
+}
+
 test('a focused launcher does not own the CLI or suppress notifications for a closed document', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
@@ -2960,10 +2968,7 @@ test('a focused launcher does not own the CLI or suppress notifications for a cl
   h.windowFor(id).close()
   Object.assign(h.windowFor(), { isFocused: () => true })
   await assert.rejects(h.request('desktop:codex-terminal-access', id, true), /Invalid terminal access target/)
-  const notices = h.captureWorkflowNotifications()
-  h.spawns[0]!.emitExit()
-  await pause(50)
-  assert.ok(notices.some(notice => notice.title.includes('session finished')))
+  await exitAndWaitForCompletionNotice(h, 0, 'closed document session notifies while the launcher has focus')
 }))
 
 test('document panels isolate same-project sessions, browser connections and background workspaces', async () => fixture(async (h, directory) => {
@@ -9718,12 +9723,7 @@ test('tempReviewer activation redirects to peek without changing activeTabId, to
   // (only the focused reviewer's own notifications are suppressed), and clicking/activating the host transfers focus
   // back to the host in both main and renderer even when activeTabId is already tab2Id:
   ;(win as unknown as { isFocused: () => boolean }).isFocused = () => true
-  const notices = h.captureWorkflowNotifications()
-  const beforeHostNotice = notices.length
-  const tab2Spawn = h.spawns[1]!
-  tab2Spawn.emitExit()
-  await pause(50)
-  assert.ok(notices.length > beforeHostNotice, 'regular host session completion still notifies while peeked reviewer has focus')
+  await exitAndWaitForCompletionNotice(h, 1, 'regular host session completion still notifies while peeked reviewer has focus')
   const beforeHostRefocus = win.messages.length
   await h.request('desktop:activate-tab', tab2Id)
   assert.ok(
@@ -9820,11 +9820,7 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   // the hidden ws1 session is not treated as focused and still delivers its notification:
   const ws2Win = h.windowFor()
   ;(ws2Win as unknown as { isFocused: () => boolean }).isFocused = () => true
-  const ws1Notices = h.captureWorkflowNotifications()
-  const beforeWs1Complete = ws1Notices.length
-  h.spawns[0]!.emitExit()
-  await pause(50)
-  assert.ok(ws1Notices.length > beforeWs1Complete, 'completion from inactive workspace session notifies while main window is focused on an empty workspace')
+  await exitAndWaitForCompletionNotice(h, 0, 'completion from inactive workspace session notifies while main window is focused on an empty workspace')
 
   // Reporting focused standalone peek enables Close Session Tab (sending desktop:hide-peek-request) and Show Active
   // Session Log (targeting the standalone reviewer) while keeping Restart/Unload disabled and ws1TabId untouched:
