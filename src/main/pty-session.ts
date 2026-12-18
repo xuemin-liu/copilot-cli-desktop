@@ -13,7 +13,7 @@ import type { SessionIdDiscovery } from './agent-cli.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import type { SessionLifecycleStatus } from './types.js'
 import type { SessionCli } from './session-cli.js'
-import { classifyScreen, TerminalActivity } from './terminal-activity.js'
+import { TerminalActivity } from './terminal-activity.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
@@ -131,15 +131,7 @@ export class PtySession extends EventEmitter {
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
 
-  /** An Enter can arrive before the debounced activity update. Reject partial redraws and newly opened menus. */
-  get idleCopilotPrompt(): 'empty' | 'draft' | null {
-    if (this.screenActivity !== 'idle' || this.options.screenCli !== 'copilot') return null
-    const rows = this.screen?.currentRows()
-    const tail = rows?.map(row => row.trim()).filter(Boolean).slice(-15)
-    if (!tail || classifyScreen('copilot', tail) !== 'idle') return null
-    const bottom = tail.findLastIndex(line => /^[─━]{4,}$/.test(line))
-    return tail[bottom - 1] === '❯' && /^[─━]{4,}$/.test(tail[bottom - 2] ?? '') ? 'empty' : 'draft'
-  }
+  get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
 
   private trustScreen: TerminalActivity | undefined
   get meetingFolderTrust(): 'once' | 'peek' | null {

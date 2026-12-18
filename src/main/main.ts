@@ -3196,6 +3196,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
     // Linux Copilot has no host event log to end approval suppression.
     if (wiredTab?.wslDistro && !wiredTab.cli) {
       const draft = promptDrafts.get(id)
+      // A real turn after a recall or command proves the previous Enter didn't leave a picker open.
+      if (session.screenActivity === 'working') draft?.commandOpensNoDialog()
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
       if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())

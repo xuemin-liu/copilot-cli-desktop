@@ -28,8 +28,11 @@ test('recognizes controls even when the composer remains visible during work', (
 test('compact Linux Copilot controls distinguish an empty prompt, a draft and a running turn', () => {
   const idle = '← open sidebar · Interactive · Manual Approval · / commands      ui-check-model'
   const draft = 'Interactive · Manual Approval · @ files · # issues      ui-check-model'
-  assert.equal(classifyScreen('copilot', box('❯', idle)), 'idle')
-  assert.equal(classifyScreen('copilot', box('❯ Why?', draft)), 'idle')
+  for (const mode of ['Interactive', 'Plan', 'Autopilot']) {
+    assert.equal(classifyScreen('copilot', box('❯', idle.replace('Interactive', mode))), 'idle')
+    assert.equal(classifyScreen('copilot', box('❯ Why?', draft.replace('Interactive', mode))), 'idle')
+  }
+  assert.equal(classifyScreen('copilot', box('❯', draft.replace('Interactive', 'Loading'))), null)
   assert.equal(classifyScreen('copilot', box('❯', '● Working esc esc edit prompt     ui-check-model')), 'working')
   assert.equal(classifyScreen('copilot', [...box('❯', idle), 'Thinking (Esc to cancel)']), null)
   assert.equal(classifyScreen('copilot', ['Do you trust this folder?', ...box('❯', draft)]), null)
@@ -61,6 +64,22 @@ async function expectState(screen: TerminalActivity, expected: ScreenActivity | 
   for (let attempt = 0; attempt < 100 && screen.activity !== expected; attempt++) await delay(20)
   assert.equal(screen.activity, expected)
 }
+
+test('Copilot rechecks a wrapped draft and split footer as logical lines on Enter', async t => {
+  const screen = new TerminalActivity('copilot', { cols: 20, rows: 30 }, () => {})
+  t.after(() => screen.dispose())
+  const footer = 'Interactive · Manual Approval · @ files · # issues'
+  screen.output(box('❯ ' + 'long question '.repeat(22), footer).join('\r\n'))
+  await expectState(screen, 'idle')
+  assert.equal(screen.idleCopilotPrompt, 'draft')
+  screen.output(redraw + box('❯', footer).join('\r\n'))
+  assert.equal(screen.idleCopilotPrompt, null, 'a partial frame is not ready')
+  for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(20)
+  assert.equal(screen.idleCopilotPrompt, 'empty')
+  screen.input('why?')
+  screen.input('\r')
+  assert.equal(screen.idleCopilotPrompt, null, 'the old idle screen cannot be reused after submission')
+})
 
 test('background normal and alternate screens, wrapped lines, real submit, stale echo and in-place updates', async t => {
   for (const cols of [24, 80]) {
