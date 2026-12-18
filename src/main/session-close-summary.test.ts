@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -332,8 +333,49 @@ test('fresh close summaries verify the writable native store of the PTY process'
 
     const controller = new AbortController()
     const canceled = ownsDiscoveredCloseSummary('codex', id, codexPid, env, controller.signal)
+    // Let the queue dispatch before canceling, without yielding to a worker
+    // message. A new preview must get its own proof once that probe finishes.
+    await new Promise<void>(resolve => queueMicrotask(() => queueMicrotask(resolve)))
     controller.abort()
     assert.equal(await canceled, false)
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env), true)
+
+    // Exercise the actual Electron utility-process route (the Node fixtures
+    // above use child_process.fork). Quit while native initialization may
+    // still be under way, as well as after an ordinary proof and cancellation.
+    const electronMain = join(home, 'ownership-electron.mjs')
+    await writeFile(electronMain, `
+      import { app } from 'electron'
+      import { ownsDiscoveredCloseSummary } from ${JSON.stringify(new URL('./session-close-summary-owner.js', import.meta.url).href)}
+      import { stopWindowsCloseSummaryProbes } from ${JSON.stringify(new URL('./session-close-summary-windows.js', import.meta.url).href)}
+      app.setPath('userData', ${JSON.stringify(join(home, 'electron-data'))})
+      app.disableHardwareAcceleration()
+      app.on('will-quit', stopWindowsCloseSummaryProbes)
+      const verify = signal => ownsDiscoveredCloseSummary('codex', ${JSON.stringify(id)}, ${codexPid}, ${JSON.stringify(env)}, signal)
+      app.whenReady().then(async () => {
+        if (process.argv.includes('quit-during-probe')) {
+          void verify()
+          setTimeout(() => app.quit(), 50)
+          return
+        }
+        if (!await verify()) throw new Error('Electron did not verify the store')
+        const cancel = new AbortController()
+        const pending = verify(cancel.signal)
+        await new Promise(resolve => queueMicrotask(() => queueMicrotask(resolve)))
+        cancel.abort()
+        if (await pending || !await verify()) throw new Error('Electron did not recover after cancellation')
+        app.quit()
+      }).catch(error => { console.error(error); stopWindowsCloseSummaryProbes(); app.exit(1) })
+    `)
+    const electron = createRequire(import.meta.url)('electron') as string
+    for (const mode of ['verify', 'quit-during-probe']) {
+      const child = spawn(electron, [electronMain, mode], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 30_000 })
+      children.push(child)
+      let stderr = ''
+      child.stderr!.on('data', chunk => { stderr += String(chunk) })
+      const [code, signal] = await once(child, 'exit')
+      assert.equal(code, 0, `Electron ${mode} failed (${signal}): ${stderr}`)
+    }
   }
 })
 

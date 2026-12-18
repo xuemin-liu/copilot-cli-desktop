@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { parentPort, workerData } from 'node:worker_threads'
 import { storedId } from './session-close-summary-owner.js'
+import type { WindowsStoreProbe } from './session-close-summary-windows.js'
 import { enrollDescendants, windowsProcessInventory } from './windows-process-watchdog.js'
 
 const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
@@ -169,12 +169,21 @@ function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): st
   }
 }
 
-try {
-  const { cli, root, pid } = workerData as { cli: 'codex' | 'antigravity'; root: string; pid: number }
-  // Root resolution can also block on a network share, so it belongs inside
-  // the same bounded worker as the handle queries.
-  parentPort!.postMessage(ownsStores(cli, realpathSync.native(root), pid))
-} catch {
-  // A partial or inaccessible handle inventory cannot prove ownership.
-  parentPort!.postMessage(null)
+function inspect({ cli, root, pid }: WindowsStoreProbe): { ids: string[] | null } {
+  try {
+    // Root resolution can also block on a network share, so it belongs inside
+    // the same bounded process as the handle queries.
+    return { ids: ownsStores(cli, realpathSync.native(root), pid) }
+  } catch {
+    // A partial or inaccessible handle inventory cannot prove ownership.
+    return { ids: null }
+  }
+}
+
+if (process.parentPort) {
+  const port = process.parentPort
+  port.on('message', event => port.postMessage(inspect(event.data)))
+} else {
+  process.on('message', request => process.send?.(inspect(request as WindowsStoreProbe)))
+  process.once('disconnect', () => process.exit())
 }
