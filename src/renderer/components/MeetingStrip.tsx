@@ -1,3 +1,4 @@
+import { PrTestEvidence } from './PrTestEvidence.js'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, JSX, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -357,6 +358,9 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
           )
         })}
       </ul>
+      {!meeting && !group.sessionChat && group.hasTestEvidenceSource && (
+        <PrTestEvidence key={group.id + group.head} id={group.id} head={group.head} openUrl={actions.openUrl} />
+      )}
       {group.notice && <p className="meeting-bar-note reviewer-bar-notice">{group.notice}</p>}
       {!ended && group.seats.filter((seat) => seat.error).map((seat) => (
         <p key={`${seat.id}-err`} className="meeting-bar-note meeting-bar-quiet">{seat.label}: {seat.error}</p>

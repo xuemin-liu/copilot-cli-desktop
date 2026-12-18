@@ -126,6 +126,7 @@ import {
   worktreeCleanupPrompt,
   type DesktopWorktreeState,
 } from './session-worktree-cleanup.js'
+import { evidenceReader } from './pr-test-evidence.js'
 import { appendBoundedLog, pruneSessionLogDirectories } from './log-retention.js'
 import {
   EMPTY_COPILOT_CAPABILITIES,
@@ -15099,6 +15100,13 @@ ipcMain.handle('desktop:followup-default-remove',(event,projectId:unknown):void=
   if(typeof projectId!=='string'||!followups)throw new Error('Project defaults are unavailable')
   followups.removeDefault(projectId);broadcastState()
 })
+const readReviewEvidence = evidenceReader(id => tempReviewers.group(id), () => githubCliApi(app.getPath('userData')))
+ipcMain.handle('desktop:pr-test-evidence', async (event, id: unknown, head: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof id !== 'string' || !isValidSessionId(id) || typeof head !== 'string' || meetingReviewers.group(id)) return null
+  return readReviewEvidence(id, head)
+})
+
 ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown): Promise<DesktopState> => {
   assertTrustedIpcSender(event)
   if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')

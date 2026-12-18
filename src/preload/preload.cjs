@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   dismissPrPost: (id) => ipcRenderer.invoke('desktop:pr-post-dismiss', id),
   startPrReview: (url, consent, profileId, tier) => ipcRenderer.invoke('desktop:pr-review-start', url, consent, profileId, tier),
   cancelTieredReview: (id) => ipcRenderer.invoke('desktop:tiered-review-cancel', id),
+  readTestEvidence: (id, head) => ipcRenderer.invoke('desktop:pr-test-evidence', id, head),
   tempReviewerAction: (groupId, action, payload) => ipcRenderer.invoke('desktop:temp-reviewer-action', groupId, action, payload),
   saveFollowupDefault:(projectId,url,reviewers,checks,complete)=>ipcRenderer.invoke('desktop:followup-default-save',projectId,url,reviewers,checks,complete),
   removeFollowupDefault:projectId=>ipcRenderer.invoke('desktop:followup-default-remove',projectId),
