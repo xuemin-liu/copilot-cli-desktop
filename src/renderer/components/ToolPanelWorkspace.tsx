@@ -41,7 +41,7 @@ interface Props {
   open: boolean
   chatTab: { active: boolean; content: ReactNode; select(): void; close(): void } | null
   obscured: boolean
-  act(profileId: string, action: ToolsAction): void
+  act(profileId: string, action: ToolsAction, applied?: () => void): void
   /** A failure that happens before an action is sent (a Git tab's drafts could not be kept). */
   reportError?(message: string): void
   /** The dock's layout, for the meeting strip above it. */
@@ -54,7 +54,7 @@ export function ToolPanelWorkspace({ children, desktop, tools, open, chatTab, ob
   // into full-window takeover mode. SessionWorkspace handles narrow widths with its compact switcher.
   const { main, side } = visibleSessionTabs({ tabs: desktop.tabs, activeTabId: desktop.activeTabId }, null, desktop.activeProfileId)
   return <div className="tool-panel-workspace">
-    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side)} {...(onDockLayout ? { onLayout: onDockLayout } : {})}
+    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side && !desktop.windowSessionId)} {...(onDockLayout ? { onLayout: onDockLayout } : {})}
       onWidthChange={width => { if (project) act(project.profileId, { type: 'width', width }) }}
       panel={({ takeover }) => <>
         {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId} project={entry} desktop={desktop} tools={tools}
@@ -74,9 +74,11 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   // A Git view keeps its draft and running operation after its tab closes. Reuse
   // that view when its owner reopens Git, and carry the same view through promotion.
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
-  const nextViews = reconcileGitViews(gitViews, project, sessions)
+  // The launcher keeps shared Git views mounted, but has no CLI of its own.
+  const launcher = desktop.multipleDocuments && !desktop.windowSessionId
+  const nextViews = reconcileGitViews(gitViews, project, launcher ? [] : sessions)
   if (nextViews !== gitViews) setGitViews(nextViews)
-  const gitSession = resolveToolPanelPromptTarget({
+  const gitSession = launcher ? null : resolveToolPanelPromptTarget({
     projectProfileId: project.profileId,
     activeProfileId: desktop.activeProfileId,
     activeTabId: desktop.activeTabId,
@@ -116,12 +118,16 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
     reorderTabs: (from: number, to: number) => { const move = dockedReorder(strip, from, to); if (move) action({ type: 'reorder', ...move }) },
     toggleBroadcast: () => action({ type: 'broadcast', enabled: !project.broadcast }),
   }
-  // Git, File and terminal tabs open in a window of their own, as a browser page can. A Git tab's drafts are kept in main
-  // first, so the window finds the last thing typed.
-  const openInWindow = (tab: ToolTab, atCursor = false): void => {
+  // Moving to the workspace also changes renderer in Multiple documents. Transfer the latest view before ownership changes.
+  const moveTab = (tab: ToolTab, move: ToolsAction): void => {
+    if (move.type === 'promote' && !project.documentPanel) { action(move); return }
+    // A promoted tab has left this document. Its draft must not be reused like that of a closed tab.
+    const leaving = move.type === 'promote' && tab.kind === 'git' ? nextViews.find(view => view.tabId === tab.id) : null
+    const forget = leaving ? () => setGitViews(views => views.filter(view => view.key !== leaving.key)) : undefined
     void (tab.kind === 'git' ? flushGitDrafts(tab.id) : isTerminalKind(tab.kind) ? flushTerminalHandoff(tab.id) : Promise.resolve())
-      .then(() => action({ type: 'pop-out', id: tab.id, atCursor }), error => reportError?.(errorMessage(error)))
+      .then(() => act(project.profileId, move, forget), error => reportError?.(errorMessage(error)))
   }
+  const openInWindow = (tab: ToolTab, atCursor = false): void => moveTab(tab, { type: 'pop-out', id: tab.id, atCursor })
   const draggedTool = useRef<ToolTab | null>(null)
   useEffect(() => {
     const cancel = (event: KeyboardEvent): void => { if (event.key === 'Escape') draggedTool.current = null }
@@ -189,7 +195,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       }}>
       <WorkspaceTabBar host={{ ...terminalProject, tabState, active: shown, onMenu: setTabMenuOpen,
         saveConnection: async (id: string) => { await window.copilotDesktop.toolsAction(project.profileId, { type: 'save-connection', id, expectedOwnerId: project.ownerId ?? null }); await terminalProject.load() },
-        toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => action({ type: 'promote', id: selected.id })}>Move to workspace</button>}
+        toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => moveTab(selected, { type: 'promote', id: selected.id })}>Move to workspace</button>}
           {selected && !selected.detached && canOpenToolWindow(selected.kind) && <button type="button" aria-label={`Open ${selected.label || selected.title} in new window`} title="Open in new window" onClick={() => openInWindow(selected)}>↗</button>}
           <button type="button" aria-label="New tab" title="New tab" onClick={() => action({ type: 'add', kind: 'new' })}>+</button>
           <button type="button" aria-label="Hide tabs" title={takeover ? 'Hide tabs and return to CLI' : 'Hide tabs'} onClick={() => action({ type: 'visible', visible: false })}>▥</button></> }} />
@@ -198,11 +204,11 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       <p>No tabs</p>
       <button type="button" onClick={() => action({ type: 'add', kind: 'new' })}>New tab</button>
     </div>}
-    {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} tabId={tab.id}
+    {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} documentPanel={Boolean(project.documentPanel)} tabId={tab.id}
       profileId={project.profileId} folder={profile?.path ?? undefined} wsl={profile?.wsl?.name} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
-    {selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
-    {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
+    {selected?.kind === 'browser' && (!selected.resource || project.documentPanel) && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
+    {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource && !project.documentPanel).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent promptTargetId={prompt?.id ?? null}
         active={shown && project.visible && selected?.id === tab.id} obscured={obscured || tabMenuOpen} dock={{
           openInWindow: () => action({ type: 'pop-out', id: tab.id }),
@@ -246,8 +252,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   </aside>
 }
 
-function ToolLauncher({ tabId, profileId, folder, wsl, general, recent, shown, action }: {
-  tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
+function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, general, recent, shown, action }: {
+  documentPanel: boolean; tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
 }): JSX.Element | null {
   const terminalProject = useMemo(() => projectTerminal(profileId), [profileId])
   const [distros, setDistros] = useState<string[]>([])
@@ -268,7 +274,7 @@ function ToolLauncher({ tabId, profileId, folder, wsl, general, recent, shown, a
       <input aria-label="New browser URL" placeholder="localhost:3000 or example.com" value={address} onChange={event => setAddress(event.target.value)} />
       <button type="submit">Open browser</button>
     </form>
-    <div className="tool-launcher-types">{TOOL_TYPES.filter(type => !wsl || type.kind !== 'local').map(type => <button type="button" key={type.kind}
+    <div className="tool-launcher-types">{TOOL_TYPES.filter(type => (!wsl || type.kind !== 'local') && (!documentPanel || type.kind !== 'sessions')).map(type => <button type="button" key={type.kind}
       disabled={(type.kind === 'git' && general) || (type.kind === 'folder' && !hasLocalFolder)}
       title={type.kind === 'git' && general ? 'Git requires a project folder' : type.kind === 'folder' && !hasLocalFolder ? 'Workspace Folder requires a local workspace folder' : type.description}
       onClick={() => {
@@ -315,7 +321,8 @@ function reconcileGitViews(previous: GitToolView[], project: ProjectTools, sessi
   })
   for (const tab of tabs) {
     if (views.some(view => view.tabId === tab.id)) continue
-    const closed = views.findIndex(view => view.tabId === null && view.ownerId === tab.ownerId)
+    // A Git tab promoted from another renderer has its own selection key and saved draft.
+    const closed = !tab.ownerId && tab.gitSelectionKey ? -1 : views.findIndex(view => view.tabId === null && view.ownerId === tab.ownerId)
     if (closed >= 0) views[closed] = { ...views[closed]!, tabId: tab.id, selectionKey: tab.gitSelectionKey ?? project.profileId }
     else views.push({ key: tab.id, tabId: tab.id, ownerId: tab.ownerId, selectionKey: tab.gitSelectionKey ?? project.profileId })
   }

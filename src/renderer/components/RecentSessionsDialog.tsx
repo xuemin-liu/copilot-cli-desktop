@@ -24,7 +24,7 @@ function restoreFocus(opener: HTMLElement | null): void {
 export function useRecentSessions(state: DesktopState, current: string | null, enabled: boolean, activate: (id: string) => void) {
   const visits = useRef<string[]>([])
   const [picker, setPicker] = useState<Picker | null>(null)
-  const ids = recentSessionIds(state.tabs, state.poppedOutTabIds)
+  const ids = recentSessionIds(state.tabs, state.multipleDocuments ? [] : state.poppedOutTabIds)
   useLayoutEffect(() => {
     visits.current = recordFocus(visits.current, ids, current)
   }, [state.tabs, state.poppedOutTabIds, current])

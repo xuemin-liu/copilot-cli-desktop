@@ -57,6 +57,7 @@ export interface DesktopConfig extends CliUpdatePreferences {
   /** After a meeting round's reviews are in, each reviewer reads the others' and answers them before the host sees all of it. */
   meetingDiscussion: boolean
   /** How many session tabs may be open at once; lowering it leaves tabs already open alone. */
+  multipleDocuments: boolean
   maxSessionTabs: number
   /** Lets a session that starts while this is on use desktop control, which the person still turns on per session (Windows only). */
   desktopControl: boolean
@@ -88,7 +89,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -188,6 +189,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   meetingMaxRounds: DEFAULT_MEETING_MAX_ROUNDS,
   meetingRoundTimeoutMinutes: DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES,
   meetingDiscussion: false,
+  multipleDocuments: false,
   maxSessionTabs: DEFAULT_MAX_SESSION_TABS,
   desktopControl: false,
   openFilesOutsideWorkspace: false,
@@ -587,6 +589,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     meetingMaxRounds: normalizeMeetingMaxRounds(value.meetingMaxRounds),
     meetingRoundTimeoutMinutes: normalizeMeetingRoundTimeoutMinutes(value.meetingRoundTimeoutMinutes),
     meetingDiscussion: value.meetingDiscussion === true,
+    multipleDocuments: value.multipleDocuments === true,
     maxSessionTabs: normalizeMaxSessionTabs(value.maxSessionTabs),
     desktopControl: value.desktopControl === true,
     openFilesOutsideWorkspace: value.openFilesOutsideWorkspace === true,

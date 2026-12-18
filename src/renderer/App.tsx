@@ -17,6 +17,8 @@ import { SkillPacksDialog } from './components/SkillPacksDialog.js'
 import { SwitchAgentDialog } from './components/SwitchAgentDialog.js'
 import type { AgentSwitchResult } from '../main/session-agent-switch.js'
 import { DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from './components/SessionChatPanel.js'
+import { flushGitDrafts } from './git-drafts.js'
+import { flushTerminalHandoff } from './tool-terminal-handoff.js'
 import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
@@ -48,6 +50,8 @@ interface CloseConfirmDialogState {
   summary?: CloseSummaryPreview | null
 }
 
+const SESSION_TERMINAL_INPUT = ':is(.session-pane-focused, .session-window) .xterm-helper-textarea'
+
 function cancelCloseSummary(requestId: string | null): void {
   if (requestId) void window.copilotDesktop.cancelCloseSummary(requestId).catch(() => {})
 }
@@ -60,7 +64,7 @@ function restoreCloseDialogFocus(target: { tabId: string; source: SessionCloseSo
     const primary = target.source === 'header'
       ? document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
       : document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
-    const fallback = document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')
+    const fallback = document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)
     const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
       ? primary
       : fallback
@@ -101,7 +105,15 @@ type InputDialog =
       cli: SessionCli }
 
 export function App(): JSX.Element {
-  const [state, setState] = useState<DesktopState>(EMPTY_STATE)
+  const [snapshot, setState] = useState<DesktopState>(EMPTY_STATE)
+  const documentTab = snapshot.multipleDocuments && snapshot.windowSessionId
+    ? snapshot.tabs.find(tab => tab.id === snapshot.windowSessionId) : undefined
+  const documentTools = Boolean(documentTab && !documentTab.remote && !documentTab.sideChat)
+  // Scope the panel and its prompt target to this window, independent of the launcher's selection.
+  const state = documentTab ? { ...snapshot, activeProfileId: documentTab.workspaceProfileId, activeTabId: documentTab.id,
+    poppedOutTabIds: (snapshot.poppedOutTabIds ?? []).filter(id => id !== documentTab.id) } : snapshot
+  const separateIds = state.multipleDocuments && !state.windowSessionId
+    ? state.tabs.filter(tab => !tab.tempReviewer && !tab.reviewer).map(tab => tab.id) : state.poppedOutTabIds
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
@@ -139,7 +151,7 @@ export function App(): JSX.Element {
   const chatOwner = state.windowSessionId
     ? state.tabs.find(tab => tab.id === state.windowSessionId)
     : visibleSessionTabs(state, null, state.activeProfileId).main
-  const chatOwnerId = chatOwner && (state.windowSessionId || !state.poppedOutTabIds?.includes(chatOwner.id)) ? chatOwner.id : null
+  const chatOwnerId = chatOwner && (state.windowSessionId || !separateIds?.includes(chatOwner.id)) ? chatOwner.id : null
   const currentChatTab = chatOwnerId ? chatTabs[chatOwnerId] ?? null : null
   const hasDockedTools = projectPanel?.tabs.some(tab => !tab.detached)
   // Main sends a session switch's tools before its state: another session's tools say nothing about this session's Chat.
@@ -166,7 +178,7 @@ export function App(): JSX.Element {
     state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general && !profile.wsl)
   const showChat = (focusComposer = false): void => {
     if (!chatOwnerId) return
-    if (!state.windowSessionId && toolsMatchChatOwner && !chatSelected && projectPanel?.visible) {
+    if ((!state.windowSessionId || documentTools) && toolsMatchChatOwner && !chatSelected && projectPanel?.visible) {
       const folder = projectPanel.tabs.find(tab => tab.kind === 'folder' && tab.id === projectPanel.activeId)
       if (folder) {
         // Chat lives in the renderer, so the dock's saved selection still points at Folder.
@@ -193,7 +205,7 @@ export function App(): JSX.Element {
     const visible = (selector: string): HTMLElement | undefined =>
       [...document.querySelectorAll<HTMLElement>(selector)].find(element => element.getClientRects().length > 0)
     const target = visible('.workspace-tools [role="tab"][aria-selected="true"]')
-      ?? visible(':is(.session-pane-focused, .session-window) .xterm-helper-textarea') ?? visible('.session-chat-toggle')
+      ?? visible(SESSION_TERMINAL_INPUT) ?? visible('.session-chat-toggle')
     target?.focus()
   }, [currentChatTab])
   const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
@@ -219,13 +231,13 @@ export function App(): JSX.Element {
   }, [chatOwnerId, toolsMatchChatOwner, toolSelection])
   // A closed session's Chat tab goes; so does a popped-out one's here, as its own window keeps its own Chat tab.
   useEffect(() => {
-    const live = new Set(state.tabs.filter(tab => state.windowSessionId || !state.poppedOutTabIds?.includes(tab.id)).map(tab => tab.id))
+    const live = new Set(state.tabs.filter(tab => state.windowSessionId || !separateIds?.includes(tab.id)).map(tab => tab.id))
     setChatTabs(current => pruneChatTabs(current, live))
     for (const id of Object.keys(lastChatTools.current)) if (!live.has(id)) delete lastChatTools.current[id]
   }, [state.tabs, state.poppedOutTabIds, state.windowSessionId])
   const [packSource, setPackSource] = useState<DesktopSessionTab | null>(null)
   const packTab = packSource && state.tabs.find(tab => tab.id === packSource.id && tab.cli === packSource.cli
-    && (state.windowSessionId ? tab.id === state.windowSessionId : !state.poppedOutTabIds?.includes(tab.id)))
+    && (state.windowSessionId ? tab.id === state.windowSessionId : !separateIds?.includes(tab.id)))
   useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
   const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />
   const anyModalOpenRef = useRef(false)
@@ -238,17 +250,25 @@ export function App(): JSX.Element {
     const closing = previousDockOpen.current && !dockOpen
     previousDockOpen.current = dockOpen
     if (!closing) return
-    const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')?.focus())
+    const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())
     return () => cancelAnimationFrame(frame)
   }, [dockOpen])
   useEffect(() => window.copilotDesktop.onToolsChanged(next => { if (next) setTools(next) }), [])
   useEffect(() => {
-    if (!state.activeProfileId || state.windowSessionId) return
+    if (!state.activeProfileId || (state.windowSessionId && !documentTools)) return
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
-  }, [state.activeProfileId, state.windowSessionId])
+  }, [state.activeProfileId, state.windowSessionId, state.multipleDocuments, documentTools])
+  useEffect(() => {
+    if (documentTools) return window.copilotDesktop.onToolWindowNotice(setOperationError)
+  }, [documentTools])
+  useEffect(() => window.copilotDesktop.onToolWindowFlush(id => {
+    const transfers = tools.projects.flatMap(project => project.tabs.filter(tab => tab.ownerId && !tab.detached)
+      .map(tab => tab.kind === 'git' ? flushGitDrafts(tab.id) : flushTerminalHandoff(tab.id)))
+    void Promise.all(transfers).then(() => window.copilotDesktop.toolWindowFlushed(id)).catch(() => {})
+  }), [tools])
   // A Show tabs click made on Chat while this session's own tools were not here yet: decided once they are.
   const pendingDockShow = useRef<string | null>(null)
-  const actOnTools = useCallback((profileId: string, action: ToolsAction): void => {
+  const actOnTools = useCallback((profileId: string, action: ToolsAction, applied?: () => void): void => {
     if (action.type === 'visible' && profileId === state.activeProfileId) {
       if (chatOwnerId) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
       pendingDockShow.current = action.visible && chatSelected && chatToolsSkewed ? chatOwnerId : null
@@ -259,7 +279,10 @@ export function App(): JSX.Element {
     // that session is no longer in front there.
     const expectedOwnerId = action.type === 'visible' && profileId === state.activeProfileId && chatToolsSkewed && chatOwner
       ? chatOwner.browserProfileId ?? chatOwner.id : toolsProject?.ownerId ?? null
-    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(setTools).catch(error => setOperationError(errorMessage(error)))
+    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(next => {
+      setTools(next)
+      applied?.()
+    }).catch(error => setOperationError(errorMessage(error)))
   }, [chatOwner, chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
   useEffect(() => {
     if (pendingDockShow.current === null || !toolsMatchChatOwner) return
@@ -359,8 +382,9 @@ export function App(): JSX.Element {
     })
   }, [state.tabs])
   const viewMode = desktopViewMode(loading, state.resolution, state.tabs.length > 0 || isWindows)
-  const recent = useRecentSessions(state, activeWorkspaceTabId,
-    !state.windowSessionId && viewMode === 'desktop' && !otherModalOpen, handleActivateTab)
+  // Recent visits follow the focused document even though this window's tools stay on its own tab.
+  const recent = useRecentSessions(snapshot, documentTab ? snapshot.activeTabId : activeWorkspaceTabId,
+    (!state.windowSessionId || Boolean(documentTab)) && viewMode === 'desktop' && !otherModalOpen, handleActivateTab)
   const anyModalOpen = otherModalOpen || Boolean(recent.dialog)
   anyModalOpenRef.current = anyModalOpen
   const newSessionProfile = inputDialog?.kind === 'new-session'
@@ -549,7 +573,7 @@ export function App(): JSX.Element {
         if (readiness === 'elsewhere') { elsewhere.push(tabId); return }
         if (readiness === 'ready') {
           // Delivery is the pane's acknowledgement, not the dispatch.
-          if (!insertIntoPrompt(tabId, prompt)) elsewhere.push(tabId)
+          if (!insertIntoPrompt(tabId, prompt) && !await window.copilotDesktop.fanOutPaste(tabId, prompt).catch(() => false)) elsewhere.push(tabId)
           return
         }
         await new Promise((resolve) => setTimeout(resolve, 500))
@@ -763,19 +787,24 @@ export function App(): JSX.Element {
   }, [activeWorkspaceTabId, canOpenTab, effectiveFocusedPeekTabId, shortcutsBlocked, updatePeekReviewer])
   const closeDetachedShortcut = useCallback((target: unknown): void => {
     if (!state.windowSessionId) return
-    if (tabShortcutOwner(target) === 'tools') closeChat()
-    else {
+    const owner = tabShortcutOwner(target)
+    if (owner === 'tools' && !documentTools) closeChat()
+    if (owner === 'session') {
       setOperationError(null)
       void window.copilotDesktop.dockTab(state.windowSessionId).catch(error => setOperationError(errorMessage(error)))
     }
-  }, [closeChat, state.windowSessionId])
+  }, [closeChat, documentTools, state.windowSessionId])
+  const newSessionFromWindow = useCallback(() => {
+    if (canOpenTab) void window.copilotDesktop.newSessionFromWindow().catch(error => setOperationError(errorMessage(error)))
+  }, [canOpenTab])
   // The same keys as a menu accelerator, which reaches the page as a request, not a key event.
   useEffect(() => window.copilotDesktop.onTabShortcutRequest((key) => {
     if (shortcutsBlocked()) return
     if (state.windowSessionId) {
+      if (key === 't' && state.multipleDocuments && tabShortcutOwner(document.activeElement) === 'session') newSessionFromWindow()
       if (key === 'w') closeDetachedShortcut(document.activeElement)
     } else if (tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
-  }), [closeDetachedShortcut, sessionShortcut, shortcutsBlocked, state.windowSessionId])
+  }), [closeDetachedShortcut, newSessionFromWindow, sessionShortcut, shortcutsBlocked, state.multipleDocuments, state.windowSessionId])
   useEffect(() => window.copilotDesktop.onSettingsShortcutRequest(() => {
     if (shortcutsBlocked()) return
     void window.copilotDesktop.openSettings()
@@ -792,6 +821,13 @@ export function App(): JSX.Element {
         return
       }
       if (state.windowSessionId) {
+        if (event.key === ',') { event.preventDefault(); void window.copilotDesktop.openSettings() }
+        if (documentTools && tabShortcutOwner(event.target) !== 'session') return
+        if (key === 't' && state.multipleDocuments && !event.defaultPrevented) {
+          event.preventDefault()
+          event.stopPropagation()
+          newSessionFromWindow()
+        }
         if (key === 'w') {
           event.preventDefault()
           event.stopPropagation()
@@ -815,11 +851,21 @@ export function App(): JSX.Element {
     const capture = Boolean(state.windowSessionId)
     window.addEventListener('keydown', handleKeyDown, capture)
     return () => window.removeEventListener('keydown', handleKeyDown, capture)
-  }, [activeWorkspaceTabId, closeDetachedShortcut, effectiveFocusedPeekTabId, sessionShortcut, shortcutsBlocked, state.windowSessionId])
+  }, [activeWorkspaceTabId, documentTools, closeDetachedShortcut, effectiveFocusedPeekTabId, newSessionFromWindow, sessionShortcut, shortcutsBlocked, state.multipleDocuments, state.windowSessionId])
 
+  const toolsControl = <button type="button" className="session-tools-toggle" aria-label={toolsLabel} aria-expanded={dockOpen}
+    onClick={() => {
+      if (!state.activeProfileId) return
+      actOnTools(state.activeProfileId, currentChatTab || projectPanel?.tabs.length ? { type: 'visible', visible: !dockOpen } : { type: 'add', kind: 'new' })
+    }}>{dockOpen ? '▥' : '+'} {toolsLabel}</button>
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
-    return tab ? <>{packDialog}<DetachedSessionChatDock chat={chatPanel} onClose={closeChat}><SessionWindow onManageSkillPacks={setPackSource} tab={tab} error={operationError} chatControl={chatControl}
+    if (!tab) return <div className="loading-screen">Returning session…</div>
+    gitPanelAvailable.current = documentTools && !activeProfile?.general
+    const session = <SessionWindow multipleDocuments={Boolean(state.multipleDocuments)}
+      toolsControl={documentTools && <>{toolsControl}{!activeProfile?.general &&
+        <button type="button" aria-pressed={gitOpen} title="Git (Ctrl+Shift+G)" onClick={toggleGit}>Git</button>}</>}
+      onManageSkillPacks={setPackSource} tab={tab} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
@@ -827,7 +873,12 @@ export function App(): JSX.Element {
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
       onRestart={() => handleOperation(window.copilotDesktop.restartTab(tab.id))}
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
-      onShowLog={() => showLog(tab.id)} /></DetachedSessionChatDock></> : <div className="loading-screen">Returning session…</div>
+      onShowLog={() => showLog(tab.id)} />
+    return <>{packDialog}{recent.dialog}{documentTools
+      ? <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen}
+          chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
+          obscured={anyModalOpen}>{session}</ToolPanelWorkspace>
+      : <DetachedSessionChatDock chat={chatPanel} onClose={closeChat}>{session}</DetachedSessionChatDock>}</>
   }
 
 
@@ -923,7 +974,7 @@ export function App(): JSX.Element {
           handleOperation(window.copilotDesktop.removeProfile(profile.id))
         }}
         onActivateTab={handleActivateTab}
-        onPopOutTab={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
+        {...(!state.multipleDocuments ? { onPopOutTab: (tabId: string) => handleOperation(window.copilotDesktop.popOutTab(tabId)) } : {})}
         onRenameTab={requestTabRename}
         onCloseTab={requestCloseTab}
         onRestartTab={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
@@ -996,14 +1047,12 @@ export function App(): JSX.Element {
             onFocusPeek={setFocusedPeekTabId}
             onClearPeek={() => updatePeekReviewer(null)}
             chatControl={chatControl}
-            toolsControl={<button type="button" className="session-tools-toggle" aria-label={toolsLabel} aria-expanded={dockOpen}
-              onClick={() => {
-                if (!state.activeProfileId) return
-                actOnTools(state.activeProfileId, currentChatTab || projectPanel?.tabs.length ? { type: 'visible', visible: !dockOpen } : { type: 'add', kind: 'new' })
-              }}>{dockOpen ? '▥' : '+'} {toolsLabel}</button>}
-            browserOpenId={null} onOpenBrowser={openBrowser}
+            toolsControl={toolsControl}
+            browserOpenId={null} onOpenBrowser={state.multipleDocuments
+              ? () => { if (state.activeProfileId) actOnTools(state.activeProfileId, { type: 'add', kind: 'browser' }) }
+              : openBrowser}
             gitOpen={gitOpen && !generalActive} {...(generalActive ? {} : { onToggleGit: toggleGit })}
-            poppedOutTabIds={state.poppedOutTabIds ?? []}
+            poppedOutTabIds={separateIds ?? []} documentWindows={state.multipleDocuments ? state.poppedOutTabIds ?? [] : null}
             desktopControlAllowed={state.desktopControlAllowed === true}
             desktopControlReadyTabIds={state.desktopControlReadyTabIds ?? []}
             desktopControl={state.desktopControl ?? {}}
@@ -1040,7 +1089,7 @@ export function App(): JSX.Element {
           }
           setFocusedPeekTabId(null)
           setAgentSwitch({ ...result, sourceId: switchSourceId })
-          requestAnimationFrame(() => document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')?.focus())
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())
         }} />}
       {recent.dialog}
       {history && (

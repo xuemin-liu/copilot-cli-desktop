@@ -125,7 +125,7 @@ export interface SidebarProps {
   onActivateProfile: (profileId: string) => void
   onRemoveProfile: (profile: WorkspaceProfile) => void
   onActivateTab: (tabId: string) => void
-  onPopOutTab: (tabId: string) => void
+  onPopOutTab?: (tabId: string) => void
   onRenameTab: (tabId: string, currentTitle: string) => void
   onCloseTab: (tabId: string, options?: SessionCloseOptions) => void
   onRestartTab: (tabId: string) => void
@@ -482,7 +482,7 @@ export function Sidebar({
             aria-label={`Switch AI agent for ${tab.title}`} title={`Switch AI agent for ${tab.title}`}
             onClick={() => { setOpenActionsTabId(null); onSwitchAgent(tab.id) }}>↔</button>
         )}
-        {!tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
+        {onPopOutTab && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
           onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}
         {!tab.remote && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-restart" disabled={busy}
           aria-label={`Restart ${tab.title}`} title="Restart session" onClick={() => { setOpenActionsTabId(null); onRestartTab(tab.id) }}>↻</button>}

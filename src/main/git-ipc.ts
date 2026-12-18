@@ -23,6 +23,8 @@ export interface GitIpcDeps {
   releaseWorkspaceGit?(sender: number): void
   /** Throws unless the frame is the app shell and no exclusive operation (migration) is running. */
   assertTrustedSender(event: GitIpcEvent): void
+  /** Keep a new write out of a panel that is changing windows. */
+  assertCanWrite?(event: GitIpcEvent): void
   isMainWindowSender(event: GitIpcEvent): boolean
   /** A window other than the main one that shows a Git tab of this workspace, and only of this one. */
   isGitWindowSender?(event: GitIpcEvent, profileId: string): boolean
@@ -119,13 +121,16 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     event.sender.on('did-navigate', release)
     event.sender.on('destroyed', () => { release(); watched.delete(id) })
   }
+  const writes = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'sync', 'amend', 'discard', 'worktree-remove', 'branch'])
   const handle = (channel: string, run: (service: GitService, event: GitIpcEvent, ...args: unknown[]) => unknown): void => {
     deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => {
       const service = guard(event, args[0])
+      const operation = channel.slice('desktop:git-'.length)
+      if (writes.has(operation)) deps.assertCanWrite?.(event)
       if (deps.workspaceGit) {
         const id = profileIdArg(args[0])
         if (channel === 'desktop:git-open') watch(event)
-        const remote = deps.workspaceGit(id, event.sender.id, channel.slice('desktop:git-'.length), args)
+        const remote = deps.workspaceGit(id, event.sender.id, operation, args)
         if (remote) return remote
       }
       return run(service, event, ...args)

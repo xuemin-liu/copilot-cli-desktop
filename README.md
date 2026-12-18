@@ -382,6 +382,23 @@ ordinary untracked files. Keep the JSON to reinstall on another machine.
 
 ## Session windows
 
+Choose **Settings → Window and startup → Document mode**. The change applies immediately and is saved for the next launch.
+
+- **Single document** (default) shows the selected session and its tools in the main window. You can still pop out individual sessions.
+- **Multiple documents** opens a window for each running session and each new session. The main window keeps the sidebar, settings and shared workspace tools.
+
+### Multiple documents
+
+Select a session in the sidebar to open or focus its window. Saved sessions that are not running open on selection. Side chats and remote sessions have separate terminals. Reviewer sessions keep their existing restrictions.
+
+Use **New tab** beside the CLI for that session’s tools. Git, files, folders, terminals and Chat stay with their session. Each window has its own panel width and selected tab. Browser pages open in separate browser windows. Shared workspace tabs, including Sessions, stay in the main window. **Move to workspace** moves a private tool there. Agents can use their own eligible tools but cannot access shared workspace pages or terminals in this mode.
+
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. **Close window** or **Ctrl+W** leaves the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+
+Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
+
+### Single document
+
 The main window has three areas: projects and sessions on the left, the CLI in the center, and an optional resizable tools panel on the right. **New tab** opens a launcher; choose **Browser** or **Git**. **+** adds another tab, including another independent browser page. Every tab has a close button; closing the last one removes the panel. **Hide tabs** returns the space to the CLI while preserving all tabs, and **Show tabs** restores them.
 
 New tabs belong to the running main session. Switching sessions restores its tabs, selection and visibility. A side chat shares its parent’s panel. Existing workspace tabs and tabs created without a running session are shared. Use **Move to workspace** to share a session tab. Panel width and browser sign-in settings remain project preferences. **Ctrl+Shift+G** opens or focuses Git, or hides an already selected Git panel.
@@ -392,6 +409,8 @@ Run `pnpm project-tools:check` for the native lifecycle and real-app layout chec
 
 For the browser pane, native Local Overrides, authenticated ticket reading and CLI console/network commands,
 see [web app debugging](docs/browser-debug.md).
+
+#### Manual pop-outs
 
 Click **Open in new window** (↗) above a terminal or in a session's **⋯** actions
 to move it to a separate, resizable window. You can open several session windows

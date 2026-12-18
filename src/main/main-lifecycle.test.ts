@@ -49,6 +49,9 @@ interface Harness {
   refreshAppMenu(): void
   /** The folder path a File tab is watched for, or null. */
   watchedFile(id: string): string | null
+  folderRevision(profileId: string, id: string, owner: string): number
+  simulateDocumentGit(): { writing: boolean; writeDuringFlush: boolean; flushes: string[] }
+  mockDocumentRepo(tabId: string): void
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
   openSettings(platform: NodeJS.Platform): Promise<void>
@@ -56,7 +59,7 @@ interface Harness {
   /** Which window the system reports as focused: the main one, or none. */
   focusMainWindow(focused: boolean): void
   quitCalls(): number
-  windowFor(tabId?: string): { destroyed: boolean; focused: number; title: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string): void; webContents: { emit(name: string, ...args: unknown[]): void } }
+  windowFor(tabId?: string): { destroyed: boolean; focused: number; title: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
   /** Wait for every application log line written so far. */
   flushAppLog(): Promise<void>
   requestIn(tabId: string, name: string, ...args: unknown[]): Promise<any>
@@ -290,6 +293,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           pageList(){return this.pages;}
           openerOf(){return null;}
           hasPage(id){return this.pages.some(p=>p.id===id);}
+          popOutPage(id){this.pages.find(page=>page.id===id).window=true;}
           selectUiPage(id){this.snapshot.activePageId=id;}
           createPage(){const id=this.pages.length+12;this.pages.push({id,title:"Browser",url:""});return id;}
           async closePage(id){if (refuseClose) { refuseClose = false; return false; } this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
@@ -328,6 +332,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
           webContents = Object.assign(new EventEmitter(), {
+            id: allWindows.length + 1, isLoading: () => true,
             isDestroyed: () => this.destroyed,
             getURL: () => this.url || '',
             send: (channel, payload) => this.messages.push({ channel, payload }),
@@ -336,7 +341,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           });
           setMenu(menu) { this.menu = menu; } setTitle(title) { this.title = title; }
           isDestroyed() { return this.destroyed; } isMinimized() { return false; } isFocused() { return false; } isVisible() { return true; }
-          show() {} focus() { this.focused++; this.emit('focus'); } restore() {} flashFrame() {}
+          showInactive() {} show() {} focus() { this.focused++; this.emit('focus'); } restore() {} flashFrame() {}
           async loadFile(path) {
             if (BrowserWindow.failLoad?.(path)) throw new Error('page load failed');
             this.loads++;
@@ -591,6 +596,23 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
+          folderRevision: (profileId, id, owner) => projectTools().workspaceFolderSelection(profileId, id, 'folder', owner).openRevision,
+          mockDocumentRepo(tabId) {
+            gitServiceInstance().repoFolder = sender => {
+              if (sender !== sessionWindows.get(tabId).webContents.id) throw new Error('Unknown Git subscriber')
+              return app.getPath('userData')
+            }
+          },
+          simulateDocumentGit() {
+            const state = { writing: false, writeDuringFlush: false, flushes: [] }
+            const options = projectTools().options
+            options.gitBusy = () => state.writing
+            options.flushDocument = async id => {
+              state.flushes.push(id)
+              state.writing = state.writeDuringFlush
+            }
+            return state
+          },
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
           startupWindow(hidden, platform) {
             mainWindow = createWindow(false);
@@ -708,7 +730,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           refreshCodexCatalog() {
             return modelCatalogs.get('codex', '', true, async () => [{ id: 'small', label: 'Small', efforts: ['low'] }])
           },
-          configure(config, capabilities) { desktopConfig = config; copilotCapabilities = capabilities;
+          configure(config, capabilities) { desktopConfig = config; multipleDocuments = config.multipleDocuments; copilotCapabilities = capabilities;
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
@@ -2778,6 +2800,222 @@ test('pop-out transfers terminal ownership, focuses one window, and docks withou
   const quitCalls = harness.quitCalls()
   harness.windowFor().close()
   assert.equal(harness.quitCalls(), quitCalls + 1, 'closing main with auxiliary windows still requests app quit')
+}))
+
+test('document focus and New session reselect the workspace even when the launcher retained the tab ID', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const empty = createWorkspaceProfile(join(directory, 'empty'))
+  await mkdir(empty.path!)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile, empty], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  h.setUnresolvedCopilot()
+  const selectEmpty = async () => {
+    const state = await h.request('desktop:activate-profile', empty.id)
+    assert.equal(state.activeProfileId, empty.id)
+    assert.equal(state.activeTabId, id)
+  }
+  await selectEmpty()
+  h.windowFor(id).emit('focus')
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+  await selectEmpty()
+  await h.requestIn(id, 'desktop:new-session-from-window')
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+  assert.ok(h.windowFor().messages.some(message => message.channel === 'desktop:new-session-request'))
+}))
+
+test('Resolve with Copilot uses the Git document owner even when another session is active', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = (await h.createMain()).activeTabId!
+  const other = (await h.createMain()).activeTabId!
+  h.mockDocumentRepo(first)
+  h.spawns[0]!.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  const resolve = (sender: string, project = profile.id) => h.requestIn(sender, 'desktop:git-resolve', project, 'repo-1', first, 'Resolve conflicts')
+  assert.equal((await resolve(other)).result, 'refused')
+  assert.equal((await resolve(first, '0123456789abcdef')).result, 'refused')
+  assert.deepEqual(h.spawns[0]!.written, [])
+  assert.equal((await resolve(first)).result, 'sent')
+  assert.match(h.spawns[0]!.written.join(''), /Resolve conflicts/)
+  assert.deepEqual(h.spawns[1]!.written, [])
+  assert.equal((await h.request('desktop:get-state')).activeTabId, other)
+}))
+
+test('document mode switches live windows, keeps closed documents unowned and preserves processes', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = (await h.createMain()).activeTabId!
+  const mode = (multipleDocuments: unknown) => h.requestSettings('desktop-settings:update-preferences', { multipleDocuments })
+  await assert.rejects(mode('yes'), /Invalid desktop preferences/)
+  assert.equal((await h.request('desktop:get-state')).multipleDocuments, false)
+  await h.request('desktop:pop-out-tab', first)
+  const popout = h.windowFor(first)
+  await mode(true)
+  assert.equal(h.windowFor(first), popout, 'switching adopts an existing pop-out')
+  await h.flushConfig()
+  const path = join(directory, 'desktop.json')
+  const saved = await readFile(path, 'utf8')
+  await rm(path)
+  await mkdir(path)
+  await assert.rejects(mode(false))
+  assert.equal((await h.requestSettings('desktop-settings:get') as { multipleDocuments: boolean }).multipleDocuments, true)
+  assert.equal((await h.request('desktop:get-state')).multipleDocuments, true)
+  assert.equal(h.windowFor(first), popout, 'a failed save leaves window ownership alone')
+  await rm(path, { recursive: true })
+  await writeFile(path, saved)
+  const second = (await h.createMain()).activeTabId!
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [first, second])
+  const a = h.windowFor(first)
+  a.close()
+  h.spawns[0]!.emitData('still running')
+  await h.request('desktop:write-tab', first, 'stale input')
+  assert.deepEqual(h.spawns[0]!.written, [])
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [second])
+  await h.request('desktop:activate-tab', first)
+  assert.notEqual(h.windowFor(first), a)
+  assert.match(await h.requestIn(first, 'desktop:get-tab-backlog', first), /still running/)
+  await assert.rejects(async () => h.requestIn(second, 'desktop:get-tab-snapshot', first), /another window/)
+  await assert.rejects(async () => h.requestIn(second, 'desktop:dock-tab', first), /another window/)
+  await assert.rejects(async () => h.requestIn(second, 'desktop:restart-tab', first), /another window/)
+  await h.requestIn(second, 'desktop:write-tab', first, 'sibling input')
+  await h.requestIn(first, 'desktop:write-tab', first, 'owned')
+  assert.deepEqual(h.spawns[0]!.written, ['owned'])
+  h.windowFor(first).webContents.emit('render-process-gone')
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [second])
+  await mode(false)
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [])
+  assert.equal(h.spawns.length, 2)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  await h.request('desktop:write-tab', first, 'docked')
+  assert.deepEqual(h.spawns[0]!.written, ['owned', 'docked'])
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+}))
+
+test('failed launches remove their document windows and leave existing sessions alone', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.mockOtherCliSideChat()
+  const first = (await h.createMain()).activeTabId!
+  const original = h.windowFor(first)
+  for (const options of [undefined, { cli: 'codex' }]) {
+    let failed!: ReturnType<typeof h.windowFor>
+    h.setNextSpawn(async () => {
+      const state = await h.request('desktop:get-state')
+      assert.notEqual(state.activeTabId, first)
+      failed = h.windowFor(state.activeTabId!)
+      assert.equal(failed.destroyed, false)
+      throw new Error('simulated launch failure')
+    })
+    await assert.rejects(h.request('desktop:create-tab', 'new', profile.id, undefined, options), /simulated launch failure/)
+    assert.equal(failed.destroyed, true)
+    const state = await h.request('desktop:get-state')
+    assert.deepEqual(state.poppedOutTabIds, [first])
+    assert.deepEqual(state.tabs.map(tab => tab.id), [first])
+    assert.equal(h.windowFor(first), original)
+    assert.equal(original.destroyed, false)
+  }
+}))
+
+test('document windows protect Git writes during close, promote, mode switch and unload', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  const window = h.windowFor(id)
+  const action = (request: unknown) => h.requestIn(id, 'desktop:tools-action', profile.id, request)
+  const git = (await action({ type: 'add', kind: 'git' })).projects[0].activeId
+  const write = h.simulateDocumentGit()
+  write.writing = true
+  window.emit('close', { preventDefault() {} })
+  assert.ok(window.messages.some(message => message.channel === 'desktop:tool-window-notice' && /Git operation/.test(message.payload)))
+  await assert.rejects(action({ type: 'promote', id: git }), /Git operation/)
+  await assert.rejects(h.requestSettings('desktop-settings:update-preferences', { multipleDocuments: false }), /Git operation/)
+  await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
+  assert.deepEqual(write.flushes, [])
+  write.writing = false
+  write.writeDuringFlush = true
+  await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(h.windowFor(id), window)
+  write.writing = write.writeDuringFlush = false
+  await h.request('desktop:unload-tab', id)
+  assert.deepEqual(write.flushes, [id, id])
+  assert.equal(window.destroyed, true)
+}))
+
+async function exitAndWaitForCompletionNotice(h: Harness, spawnIndex: number, label: string): Promise<void> {
+  const notices = h.captureWorkflowNotifications()
+  const before = notices.length
+  h.spawns[spawnIndex]!.emitExit()
+  // The PTY reads the last session records before it emits session-completed.
+  await waitFor(() => notices.slice(before).some(notice => notice.title.endsWith(' session finished')), Boolean, label)
+}
+
+test('a focused launcher does not own the CLI or suppress notifications for a closed document', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  h.windowFor(id).close()
+  Object.assign(h.windowFor(), { isFocused: () => true })
+  await assert.rejects(h.request('desktop:codex-terminal-access', id, true), /Invalid terminal access target/)
+  await exitAndWaitForCompletionNotice(h, 0, 'closed document session notifies while the launcher has focus')
+}))
+
+test('document panels isolate same-project sessions, browser connections and background workspaces', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile(directory)
+  const other = join(directory, 'other')
+  await mkdir(other)
+  const next = createWorkspaceProfile(other)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), multipleDocuments: true, profiles: [profile, next], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const a = (await h.createMain()).activeTabId!
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [], 'background launch')
+  h.windowFor().emit('show')
+  const b = (await h.createMain()).activeTabId!
+  const action = (id: string, request: unknown) => h.requestIn(id, 'desktop:tools-action', profile.id, request)
+  const shared = (await h.request<any>('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })).projects[0].tabs[0]
+  const first = await action(a, { type: 'add', kind: 'browser' })
+  const own = first.projects[0].tabs[0]
+  assert.ok(own.detached)
+  assert.notEqual(own.pageId, shared.pageId)
+  assert.equal(first.connections[0].pageId, own.pageId)
+  const another = await action(a, { type: 'add', kind: 'browser' })
+  assert.equal(another.connections[0].pageId, another.projects[0].tabs[1].pageId)
+  assert.equal((await action(a, { type: 'select', id: own.id })).connections[0].pageId, own.pageId)
+  const second = await action(b, { type: 'add', kind: 'git' })
+  assert.equal(second.connections[0].pageId, null)
+  assert.deepEqual(second.projects[0].tabs.map((tab: { kind: string }) => tab.kind), ['git'])
+  await assert.rejects(action(b, { type: 'close', id: own.id }), /unavailable/)
+  await assert.rejects(action(a, { type: 'select', id: shared.id }), /unavailable/)
+  const folder = (await action(a, { type: 'add', kind: 'folder' })).projects[0]
+  const folderRevision = () => h.folderRevision(profile.id, folder.activeId, folder.ownerId)
+  const before = folderRevision()
+  await action(b, { type: 'visible', visible: false })
+  await action(b, { type: 'width', width: 631 })
+  assert.equal((await h.requestIn(a, 'desktop:tools-state')).projects[0].width, folder.width)
+  assert.equal((await h.requestIn(b, 'desktop:tools-state')).projects[0].width, 631)
+  const c = (await h.request('desktop:create-tab', null, next.id)).activeTabId!
+  await assert.rejects(action(c, { type: 'add', kind: 'git' }), /another window/)
+  assert.equal(folderRevision(), before, 'another window does not cancel this file lookup')
+  await action(a, { type: 'cancel-folder-open', id: folder.activeId })
+  assert.notEqual(folderRevision(), before)
+  await action(a, { type: 'add', kind: 'folder' })
+  assert.equal((await h.requestIn(b, 'desktop:tools-state')).projects[0].activeId, second.projects[0].activeId)
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, next.id)
+  await h.request('desktop:unload-tab', c)
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [a, b])
+  await h.request('desktop:restart-tab', c)
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [a, b, c])
 }))
 
 test('multiple pop-outs isolate input and survive sibling close, restart, and renderer crash', async () => fixture(async (harness, directory) => {
@@ -6685,6 +6923,30 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
 }))
 
+test('only the owning document can submit Git context to a WSL session', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = await h.createWslCopilot(profile.id)
+  const second = await h.createWslCopilot(profile.id)
+  await h.requestSettings('desktop-settings:update-preferences', { multipleDocuments: true })
+  const spawn = h.spawns[0]!
+  const rule = '─'.repeat(32)
+  spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H' + [rule, '❯', rule, '← open sidebar · Interactive · Manual Approval · / commands'].join('\r\n'))
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === first)?.screenActivity,
+    value => value === 'idle', 'first WSL prompt ready')
+  await h.requestIn(first, 'desktop:write-tab', first, 'Explain this line')
+  const enter = ['\r', 'Git context']
+  assert.deepEqual(await h.request('desktop:write-tab', first, ...enter), { gitCursorContextAttached: false })
+  assert.deepEqual(await h.requestIn(second, 'desktop:write-tab', first, ...enter), { gitCursorContextAttached: false })
+  assert.deepEqual(spawn.written, ['Explain this line'])
+  assert.deepEqual(await h.requestIn(first, 'desktop:write-tab', first, ...enter), { gitCursorContextAttached: true })
+  await waitFor(() => spawn.written.at(-1), value => value === '\r', 'only the owning CLI submits')
+  assert.match(spawn.written.join(''), /Git context/)
+  assert.deepEqual(h.spawns[1]!.written, [])
+}))
+
 test('WSL Git context requires a current idle Copilot prompt and survives neither approvals nor recipient changes', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   const id = await h.createWslCopilot(profile.id)
@@ -9461,12 +9723,7 @@ test('tempReviewer activation redirects to peek without changing activeTabId, to
   // (only the focused reviewer's own notifications are suppressed), and clicking/activating the host transfers focus
   // back to the host in both main and renderer even when activeTabId is already tab2Id:
   ;(win as unknown as { isFocused: () => boolean }).isFocused = () => true
-  const notices = h.captureWorkflowNotifications()
-  const beforeHostNotice = notices.length
-  const tab2Spawn = h.spawns[1]!
-  tab2Spawn.emitExit()
-  await pause(50)
-  assert.ok(notices.length > beforeHostNotice, 'regular host session completion still notifies while peeked reviewer has focus')
+  await exitAndWaitForCompletionNotice(h, 1, 'regular host session completion still notifies while peeked reviewer has focus')
   const beforeHostRefocus = win.messages.length
   await h.request('desktop:activate-tab', tab2Id)
   assert.ok(
@@ -9563,11 +9820,7 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   // the hidden ws1 session is not treated as focused and still delivers its notification:
   const ws2Win = h.windowFor()
   ;(ws2Win as unknown as { isFocused: () => boolean }).isFocused = () => true
-  const ws1Notices = h.captureWorkflowNotifications()
-  const beforeWs1Complete = ws1Notices.length
-  h.spawns[0]!.emitExit()
-  await pause(50)
-  assert.ok(ws1Notices.length > beforeWs1Complete, 'completion from inactive workspace session notifies while main window is focused on an empty workspace')
+  await exitAndWaitForCompletionNotice(h, 0, 'completion from inactive workspace session notifies while main window is focused on an empty workspace')
 
   // Reporting focused standalone peek enables Close Session Tab (sending desktop:hide-peek-request) and Show Active
   // Session Log (targeting the standalone reviewer) while keeping Restart/Unload disabled and ws1TabId untouched:

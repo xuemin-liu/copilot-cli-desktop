@@ -34,6 +34,7 @@ import { createBellNotifier, createReconnectController } from '../../vendor/myte
 import type { CodexTerminalAccess } from './types.js'
 
 interface ToolActor {
+  document?: boolean
   ownLocalOnly?: boolean
   ownWslDistro?: string
   ownerId: string | undefined
@@ -86,6 +87,9 @@ interface Options {
   shuttingDown?(): boolean
   userData: string
   owner(): BrowserWindow | null
+  multipleDocuments?(): boolean
+  documentWindow?(profileId: string, ownerId: string): BrowserWindow | null
+  flushDocument?(sessionId: string): Promise<void>
   project(id: string): { name: string; path: string | null; wsl?: WslLocation } | undefined
   session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string }) | undefined
   currentSession(): string | null
@@ -164,6 +168,7 @@ export class ProjectToolService {
   /** A file lookup must stay canceled even if the user returns to the same visible folder. */
   private folderForeground: { profileId: string | null; sessionId: string | null } | undefined
   private folderOpenRevision = 0
+  private readonly documentFolderRevisions = new Map<string, number>()
   private readonly initializedPartitions = new Set<string>()
   readonly profileRecoveryRequired: boolean = false
   constructor(private readonly options: Options) {
@@ -206,7 +211,7 @@ export class ProjectToolService {
             // Only the root and the path are saved. The root is checked against the project again before every read.
             const path = normalizeRelativePath(entry.file?.path)
             const root = entry.file?.root
-            if (path && typeof root === 'string' && (target ? root === wslKey(target) : root.length <= 4_096 && isAbsolute(root)) && !ownerId
+            if (path && typeof root === 'string' && (target ? root === wslKey(target) : root.length <= 4_096 && isAbsolute(root))
               && tabs.filter(tab => tab.kind === 'file').length < FILE_TAB_LIMIT) tabs.push({ id: entry.id, kind: 'file', title: basename(path), file: { root, path } })
           }
           if (entry.kind === 'folder' && (target || isWorkspaceFolderRoot(options.project(candidate.profileId)?.path))
@@ -230,7 +235,8 @@ export class ProjectToolService {
         for (const [key, value] of Object.entries(candidate.layouts ?? {})) {
           if (!normalizeBrowserProfileId(key) || !value || typeof value !== 'object') continue
           const layout = value as PanelLayout
-          layouts[key] = { activeId: typeof layout.activeId === 'string' ? layout.activeId : null, visible: layout.visible === true }
+          layouts[key] = { ...(typeof layout.width === 'number' ? { width: this.width(layout.width) } : {}),
+            activeId: typeof layout.activeId === 'string' ? layout.activeId : null, visible: layout.visible === true }
         }
         this.projects.set(candidate.profileId, { profileId: candidate.profileId, browserProfileId, tabs, layouts, revisions: Object.create(null),
           overrides: candidate.overrides === 'private' ? 'private' : 'shared',
@@ -258,13 +264,79 @@ export class ProjectToolService {
       && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl.distro && bridge.wsl.current()
     return sessionBrowserAllowed(session)
   }
+  private readonly broadcasts = new Set<string>()
+
+  /** A document edits the same backing tab list, but reads and writes only its own layout,
+   * even across async actions. The workspace panel continues using the project's own fields. */
+  private panel(project: PanelProject, owner?: string): PanelProject {
+    if (!owner || !this.options.multipleDocuments?.()) return project
+    const layout: PanelLayout = project.layouts[owner] ??= { visible: false, activeId: null }
+    layout.width ??= project.width
+    const broadcasts = this.broadcasts
+    const panel: PanelProject = {
+      ...project, ownerId: owner, documentPanel: true,
+      get visible() { return layout.visible },
+      set visible(value) { layout.visible = value },
+      get activeId() { return layout.activeId },
+      set activeId(value) { layout.activeId = value },
+      get selectionRevision() { return project.revisions[owner] ?? 0 },
+      set selectionRevision(value: number) { project.revisions[owner] = value },
+      get broadcast() { return broadcasts.has(owner) },
+      set broadcast(value: boolean) { if (value) broadcasts.add(owner); else broadcasts.delete(owner) },
+      get width() { return layout.width! },
+      set width(value) { layout.width = value },
+    }
+    const strip = panelTabs(panel)
+    if (layout.activeId && !strip.some(tab => tab.id === layout.activeId && !tab.detached)) {
+      layout.activeId = dockedNeighbor(strip, 0)
+      if (!layout.activeId) layout.visible = false
+    }
+    return panel
+  }
+
+  /** Filter before IPC so no other renderer mounts this session's terminals or file watches. */
+  panelState(document?: { profileId: string; ownerId: string; sessionId: string }): ToolsState {
+    if (!this.options.multipleDocuments?.()) return this.state()
+    this.syncConnections()
+    const projects: ProjectTools[] = []
+    for (const project of this.projects.values()) {
+      if (document && project.profileId !== document.profileId) continue
+      this.switchPanel(project)
+      const { layouts, revisions, ...view } = this.panel(project, document?.ownerId)
+      view.tabs = view.tabs.filter(tab => tab.ownerId === document?.ownerId)
+      projects.push(view)
+    }
+    const connections = [...this.bridges].flatMap(([sessionId, bridge]) => bridge.connected && sessionId === document?.sessionId
+      ? [{ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }] : [])
+    return structuredClone({ projects, connections, recent: this.options.browserOptions().history?.list() ?? [] })
+  }
+
+  showDocument(profileId: string, width?: number): void { this.project(profileId, width) }
+
+  isReleasing(owner: string): boolean { return this.releasing.has(owner) }
+
+  /** Only docked, session-owned Git views move when the document mode changes. */
+  documentGitBusy(owner?: string): boolean {
+    for (const project of this.projects.values()) {
+      if (project.tabs.some(tab => tab.kind === 'git' && tab.ownerId && (!owner || owner === tab.ownerId) && !tab.detached)
+        && this.options.gitBusy?.(project.profileId)) return true
+    }
+    return false
+  }
+
+  resetDocument(owner?: string): void {
+    if (owner) this.broadcasts.delete(owner)
+    else this.broadcasts.clear()
+  }
+
   private foreground(profileId: string): string | undefined {
+    if (this.options.multipleDocuments?.()) return undefined
     return this.ownerFor(this.options.currentSession(), profileId)
   }
   private switchPanel(project: PanelProject): boolean {
     const owner = this.foreground(project.profileId)
     if (project.ownerId === owner || this.releasing.has(owner ?? '')) return false
-    const previous = { activeId: project.activeId, visible: project.visible }
+    const previous = { ...project.layouts[project.ownerId ?? WORKSPACE_LAYOUT_KEY], activeId: project.activeId, visible: project.visible }
     project.layouts[project.ownerId ?? WORKSPACE_LAYOUT_KEY] = previous
     project.selectionRevision = swapSelectionRevision(project.revisions, project.selectionRevision, project.ownerId ?? WORKSPACE_LAYOUT_KEY, owner ?? WORKSPACE_LAYOUT_KEY)
     project.ownerId = owner
@@ -295,6 +367,7 @@ export class ProjectToolService {
   renderWindow(profileId: string, id: string): BrowserWindow | null {
     const root = this.projects.get(profileId)?.tabs.find(tab => tab.id === this.rootTabId(profileId, id))
     if (root && this.detachedTool(root)) return this.options.windows?.window(root.id) ?? null
+    if (root?.ownerId && this.options.multipleDocuments?.()) return this.options.documentWindow?.(profileId, root.ownerId) ?? null
     return this.options.owner()
   }
   /** Whether the renderer with this webContents id is the one that renders the tab now. */
@@ -414,7 +487,7 @@ export class ProjectToolService {
     if (this.stopping) return
     const project = this.projects.get(profileId), tab = project?.tabs.find(entry => entry.id === id)
     if (!project || !tab || !this.detachedTool(tab)) return
-    this.dockTool(project, tab, failure !== undefined)
+    this.dockTool(this.panel(project, tab.ownerId), tab, failure !== undefined)
     if (failure !== undefined) this.options.error(failure)
     this.save()
   }
@@ -433,9 +506,10 @@ export class ProjectToolService {
     if (tab.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
     if (ownerOut(tab)) throw new Error(TOOL_OWNER_DETACHED_MESSAGE)
     this.switchPanel(project)
-    this.dockTool(project, tab, true)
-    this.showProject(profileId)
-    const owner = this.options.owner()
+    this.dockTool(this.panel(project, tab.ownerId), tab, true)
+    if (tab.ownerId && this.options.multipleDocuments?.()) this.save()
+    else this.showProject(profileId)
+    const owner = this.renderWindow(profileId, id)
     if (owner && !owner.isDestroyed()) {
       if (owner.isMinimized()) owner.restore()
       owner.show(); owner.focus()
@@ -458,7 +532,9 @@ export class ProjectToolService {
       const pageId = connected && selected !== undefined && group?.browser.hasPage(selected) ? selected : null
       if (bridge.connected !== connected || bridge.uiPageId !== pageId ||
           (bridge.pageId !== null && !pages.some(tab => tab.pageId === bridge.pageId))) {
-        const keepPrivateCursor = connected && id !== current && pages.some(tab => tab.ownerId === owner && tab.pageId === bridge.pageId)
+        // Each document is its own foreground panel. Selecting its private page also targets its agent.
+        const keepPrivateCursor = connected && !this.options.multipleDocuments?.() && id !== current
+          && pages.some(tab => tab.ownerId === owner && tab.pageId === bridge.pageId)
         const nextPage = keepPrivateCursor ? bridge.pageId : pageId
         if (bridge.connected !== connected || bridge.pageId !== nextPage) bridge.revision++
         bridge.connected = connected; bridge.pageId = nextPage; bridge.uiPageId = pageId
@@ -507,15 +583,27 @@ export class ProjectToolService {
     return true
   }
 
+  pageOwner(pageId: number): { profileId: string; ownerId: string | undefined } | undefined {
+    for (const project of this.projects.values()) {
+      const tab = project.tabs.find(tab => tab.pageId === pageId)
+      if (tab) return { profileId: project.profileId, ownerId: tab.ownerId }
+    }
+    return undefined
+  }
+
   private async moveSessionPage(sessionId: string, bridge: Bridge, group: Group, pageId: number, action: 'pop-out' | 'return') {
     const profileId = bridge.profileId
     const session = this.options.session(sessionId)
     const owner = this.ownerFor(sessionId, profileId)
     const project = this.projects.get(profileId)
     const tab = project?.tabs.find(entry => entry.pageId === pageId)
+    const multiple = this.options.multipleDocuments?.()
+    const document = multiple && owner ? this.options.documentWindow?.(profileId, owner) : null
+    const ownsPanel = multiple ? document && !document.isDestroyed()
+      : this.options.currentSession() === sessionId && this.shownProject === profileId && project?.ownerId === owner
     if (this.stopping || this.bridges.get(sessionId) !== bridge || !bridge.connected || !this.bridgeAllowed(session, bridge) || !liveSession(session?.status)
-      || this.options.currentSession() !== sessionId || this.shownProject !== profileId || this.groups.get(profileId) !== group
-      || !owner || project?.ownerId !== owner || this.releasing.has(owner) || this.options.ownerPanelShown?.(profileId, owner) === false
+      || !ownsPanel || this.groups.get(profileId) !== group
+      || !owner || this.releasing.has(owner) || this.options.ownerPanelShown?.(profileId, owner) === false
       || bridge.pageId !== pageId || tab?.ownerId !== owner || tab.kind !== 'browser' || !tab.resource) {
       throw new Error('Select an exclusively owned browser page in its active session before moving its window.')
     }
@@ -523,7 +611,8 @@ export class ProjectToolService {
     const before = group.browser.windowState(pageId)
     const window = action === 'pop-out'
     if (before.window === window) return { pageId, ...before, changed: false }
-    await this.action(profileId, { type: action, id: tab.id, expectedOwnerId: owner })
+    await this.action(profileId, { type: action, id: tab.id, expectedOwnerId: owner },
+      multiple ? { ownerId: owner, sessionId, document: true } : undefined)
     const state = group.browser.hasPage(pageId) ? group.browser.windowState(pageId) : { window, ready: false }
     return { pageId, ...state, ready: state.ready && bridge.pageId === pageId && this.bridges.get(sessionId) === bridge, changed: true }
   }
@@ -549,7 +638,8 @@ export class ProjectToolService {
     if (this.stopping) return
     if (this.boundsSave) { clearTimeout(this.boundsSave); this.boundsSave = null }
     const projects = [...this.projects.values()].map(project => {
-      const layouts = { ...project.layouts, [project.ownerId ?? 'workspace']: { activeId: project.activeId, visible: project.visible } }
+      const key = project.ownerId ?? WORKSPACE_LAYOUT_KEY
+      const layouts = { ...project.layouts, [key]: { ...project.layouts[key], activeId: project.activeId, visible: project.visible } }
       const tabs = project.tabs.filter(tab => tab.kind !== 'new' && !tab.terminal?.temporary).map(tab => {
         let url: string | null = null
         try { url = tab.url ? restorableUrl(tab.url) : null } catch { /* Blank or invalid URL. */ }
@@ -575,7 +665,9 @@ export class ProjectToolService {
     return counts.reduce((sum, entry) => sum + entry.count, 0) < 32 ? null
       : `32 browser pages are already open. Close a page first. ${counts.filter(entry => entry.count).map(entry => `${entry.name}: ${entry.count}`).join(', ')}`
   }
-  private ensurePage(project: ProjectTools, tab: ToolTab): void {
+  private ensurePage(panel: ProjectTools, tab: ToolTab): void {
+    // Browser callbacks outlive any one document's layout.
+    const project = this.projects.get(panel.profileId)!
     if (tab.kind !== 'browser' || tab.pageId !== undefined) return
     const limit = this.limit(); if (limit) throw new Error(limit)
     let group = this.groups.get(project.profileId)
@@ -602,7 +694,8 @@ export class ProjectToolService {
         onNewTab: pageId => {
           const ownerId = project.tabs.find(tab => tab.pageId === pageId)?.ownerId
           void Promise.resolve(this.options.activateProject?.(project.profileId, ownerId))
-            .then(() => this.action(project.profileId, { type: 'add', kind: 'new' })).catch(this.options.error)
+            .then(() => this.action(project.profileId, { type: 'add', kind: 'new' },
+              ownerId && this.options.multipleDocuments?.() ? { ownerId, document: true } : undefined)).catch(this.options.error)
         },
         onReturnToPanel: pageId => this.returnBrowserToPanel(project.profileId, pageId),
         recordControl: this.windowRecordControl(project.profileId),
@@ -620,7 +713,7 @@ export class ProjectToolService {
         values => completeProjectDevtoolsSharing(this.options.userData, partitionId, values))
     } else tab.pageId = group.browser.createPage()
     tab.resource = `tool:${tab.id}`
-    group.browser.selectUiPage(tab.pageId)
+    if (!panel.documentPanel) group.browser.selectUiPage(tab.pageId)
     // A new page creation selects already, so selectUiPage may not record it: enroll it before its first navigation.
     group.browser.followRecording(tab.pageId)
     if (tab.url) void group.browser.navigatePage(tab.pageId, tab.url).catch(this.options.error)
@@ -633,6 +726,10 @@ export class ProjectToolService {
     const tab = project?.tabs.find(tab => tab.pageId === pageId)
     if (this.stopping || !tab || !this.groups.get(profileId)?.browser.hasPage(pageId)) return
     // Return docks, selects and shows the tab in one step; selecting a windowed tab only raises its window.
+    if (ownerId && this.options.multipleDocuments?.()) {
+      await this.action(profileId, { type: 'return', id: tab.id }, { ownerId, document: true })
+      return
+    }
     await this.action(profileId, { type: 'return', id: tab.id })
     this.showProject(profileId)
     const owner = this.options.owner()
@@ -968,6 +1065,7 @@ export class ProjectToolService {
   bounds(id: string, bounds: BrowserBounds | null): void {
     let resource: ReturnType<ProjectToolService['resource']>
     try { resource = this.resource(id) } catch (error) { if (bounds === null) return; throw error }
+    if (resource.tab.ownerId && this.options.multipleDocuments?.()) return
     if (resource.browser.snapshot.activePageId !== resource.tab.pageId) return
     if (bounds && (!resource.project.visible || resource.project.activeId !== resource.tab.id || this.shownProject !== resource.project.profileId)) return
     resource.browser.setBounds(bounds)
@@ -980,10 +1078,13 @@ export class ProjectToolService {
 
   async action(profileId: string, request: ToolsAction, actor?: ToolActor): Promise<ToolsState> {
     if (this.stopping) throw new Error('App is closing')
-    const project = this.project(profileId)
+    const root = this.project(profileId)
+    const documentOwner = actor?.windowTabId ? root.tabs.find(tab => tab.id === actor.windowTabId)?.ownerId : actor?.ownerId
+    const project = this.panel(root, documentOwner)
     const target = this.options.project(profileId)?.wsl
     const action = this.workspaceAction(request, target)
     const windowTab = actor?.windowTabId !== undefined ? project.tabs.find(tab => tab.id === actor.windowTabId) : undefined
+    if (actor?.document && !project.documentPanel) throw new Error('The session window closed')
     if (actor?.windowTabId !== undefined) {
       // A tab's own window acts on that tab only: it can rename, close or return it.
       if (!windowTab || !this.detachedTool(windowTab) || !['return', 'close', 'metadata'].includes(action.type) || (action as { id?: unknown }).id !== windowTab.id) throw new Error('This window can only change its own tab')
@@ -993,11 +1094,12 @@ export class ProjectToolService {
     if (this.releasing.has(owner ?? '') || (!actor && this.releasing.has(this.foreground(profileId) ?? ''))) throw new Error('Session tools are closing')
     if (action.expectedOwnerId !== undefined && action.expectedOwnerId !== (project.ownerId ?? null)) throw new Error('The active session changed. Try again in its panel.')
     if (action.type === 'cancel-folder-open') {
-      this.workspaceFolderSelection(profileId, action.id)
-      if (this.folderForeground?.profileId === profileId) this.folderOpenRevision++
+      this.workspaceFolderSelection(profileId, action.id, 'folder', owner)
+      this.cancelFolderOpen(project)
       return this.state()
     }
     if (action.type === 'add') {
+      if (project.documentPanel && action.kind === 'sessions') throw new Error('Open Sessions from the main window.')
       if (isTerminalKind(action.kind) && this.options.shuttingDown?.()) throw new Error('Desktop is closing.')
       if (!['new', 'browser', 'git', 'folder', 'sessions'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
       if (action.kind === 'git' && !target && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
@@ -1036,20 +1138,20 @@ export class ProjectToolService {
       else if (foreground) this.showDockedTab(project, tab)
       else if (owner) {
         // Shown when its session comes back, ahead of a Chat tab that session had selected.
-        project.layouts[owner] = { activeId: tab.id, visible: true }
+        project.layouts[owner] = { ...project.layouts[owner], activeId: tab.id, visible: true }
         project.revisions[owner] = ++this.selectionStamp
       }
       if (isTerminalKind(tab.kind)) { this.save(); await this.startTerminal(profileId, tab.id) }
     } else if (action.type === 'visible') {
       if (!action.visible) project.broadcast = false
       const visible = action.visible && panelTabs(project).length > 0
-      if (visible !== project.visible && this.folderForeground?.profileId === profileId) this.folderOpenRevision++
+      if (visible !== project.visible) this.cancelFolderOpen(project)
       project.visible = visible
       const selected = project.tabs.find(tab => tab.id === project.activeId)
       if (project.visible && selected) this.ensurePage(project, selected)
-      if (!project.visible) this.groups.get(profileId)?.browser.setBounds(null)
+      if (!project.documentPanel && !project.visible) this.groups.get(profileId)?.browser.setBounds(null)
     } else if (action.type === 'broadcast') {
-      project.broadcast = action.enabled === true && project.visible && this.shownProject === profileId
+      project.broadcast = action.enabled === true && project.visible && (project.documentPanel || this.shownProject === profileId)
     } else if (action.type === 'reorder') {
       const from = project.tabs.findIndex(tab => tab.id === action.id), to = project.tabs.findIndex(tab => tab.id === action.beforeId)
       if (from < 0 || to < 0) throw new Error('Tab already closed')
@@ -1059,15 +1161,27 @@ export class ProjectToolService {
     } else if (action.type === 'width') project.width = this.width(action.width)
     else if (action.type === 'overrides') {
       if (!['private', 'shared'].includes(action.mode)) throw new Error('Invalid overrides mode')
+      if (project.documentPanel) throw new Error('Change workspace overrides in the main window')
       project.overrides = action.mode
     } else {
       const tab = project.tabs.find(tab => tab.id === action.id); if (!tab || !this.canAccess(tab, owner, profileId)) throw new Error('Tab is unavailable in this panel')
       if (action.type === 'promote') {
         if (!tab.ownerId) throw new Error('Tab already belongs to the workspace')
+        if (project.documentPanel && tab.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
         if (tab.kind === 'folder' && project.tabs.some(entry => entry.kind === 'folder' && !entry.ownerId)) {
           throw new Error('The workspace already has a Workspace Folder tab')
         }
         delete tab.ownerId
+        if (project.documentPanel) {
+          if (tab.id === project.activeId) {
+            project.activeId = dockedNeighbor(panelTabs(project), 0)
+            project.visible = Boolean(project.activeId)
+          }
+          root.broadcast = false
+          if (!root.activeId && !tab.detached) this.showDockedTab(root, tab)
+          this.fileWatchers.unwatch(tab.id)
+          delete tab.originFolderId
+        }
         for (const child of this.splits.values()) if (child.parentId === tab.id) delete child.tab.ownerId
         project.broadcast = false
       } else if (action.type === 'metadata') {
@@ -1128,10 +1242,19 @@ export class ProjectToolService {
       }
     }
     const selected = project.tabs.find(tab => tab.id === project.activeId)
-    if (action.type === 'close' && project.visible && this.shownProject === profileId && selected) this.restoreSelected(project)
+    if (!project.documentPanel && action.type === 'close' && project.visible && this.shownProject === profileId && selected) this.restoreSelected(project)
     const group = this.groups.get(profileId)
-    if (project.visible && selected?.pageId !== undefined && group?.browser.hasPage(selected.pageId)) group.browser.selectUiPage(selected.pageId)
-    else group?.browser.setBounds(null)
+    if (!project.documentPanel) {
+      if (project.visible && selected?.pageId !== undefined && group?.browser.hasPage(selected.pageId)) group.browser.selectUiPage(selected.pageId)
+      else group?.browser.setBounds(null)
+    } else if (project.visible && selected?.kind === 'browser' && (action.type === 'add' || action.type === 'select')) {
+      this.ensurePage(project, selected)
+      if (selected.pageId !== undefined) {
+        this.groups.get(profileId)?.browser.popOutPage(selected.pageId)
+        this.focusPage(project, selected.pageId)
+        this.reconcile(profileId)
+      }
+    }
     // Choosing or adding a browser tab points the agent at it; other changes leave its page alone.
     const chosen = !foreground ? null : action.type === 'select' ? action.id : action.type === 'add' ? project.activeId : null
     if (chosen && selected?.id === chosen && selected.kind === 'browser' && selected.pageId !== undefined && !selected.detached) this.focusPage(project, selected.pageId)
@@ -1148,6 +1271,12 @@ export class ProjectToolService {
     const owner = profileId ? this.renderWindow(profileId, id) : this.options.owner()
     if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:file-changed', id)
   })
+  private cancelFolderOpen(project: PanelProject): void {
+    if (project.documentPanel && project.ownerId) {
+      const revisions = this.documentFolderRevisions
+      revisions.set(project.ownerId, (revisions.get(project.ownerId) ?? 0) + 1)
+    } else if (this.folderForeground?.profileId === project.profileId) this.folderOpenRevision++
+  }
   private refreshFolderForeground(): void {
     const profileId = this.options.currentProject ? this.options.currentProject() : this.shownProject
     const sessionId = this.options.currentSession()
@@ -1157,17 +1286,19 @@ export class ProjectToolService {
     }
   }
   /** The foreground selection of a folder or file tab, checked again after disk requests. */
-  workspaceFolderSelection(profileId: string, id: string, kind: 'folder' | 'file' = 'folder'): { owner: string | undefined; selectionRevision: number | undefined; openRevision: number } {
+  workspaceFolderSelection(profileId: string, id: string, kind: 'folder' | 'file' = 'folder', documentOwner?: string): { owner: string | undefined; selectionRevision: number | undefined; openRevision: number } {
     this.refreshFolderForeground()
-    const project = this.projects.get(profileId)
-    if (project && !this.stopping) this.switchPanel(project)
-    const owner = this.foreground(profileId)
+    const root = this.projects.get(profileId)
+    if (root && !this.stopping) this.switchPanel(root)
+    const project = root && this.panel(root, documentOwner)
+    const owner = project?.ownerId
     const tab = project?.tabs.find(tab => tab.id === id && tab.kind === kind)
     if (this.stopping || this.releasing.has(owner ?? '') || !project?.visible || project.activeId !== id
-      || project.ownerId !== owner || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
+      || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
       throw new Error(kind === 'file' ? 'Select the file again.' : 'This workspace folder tab is no longer selected.')
     }
-    return { owner, selectionRevision: project.selectionRevision, openRevision: this.folderOpenRevision }
+    const openRevision = project.documentPanel && owner ? this.documentFolderRevisions.get(owner) ?? 0 : this.folderOpenRevision
+    return { owner, selectionRevision: project.selectionRevision, openRevision }
   }
   /** The file behind a File tab, for the read, watch and reveal requests of its panel. */
   fileTab(profileId: string, id: string): ToolFile {
@@ -1190,14 +1321,14 @@ export class ProjectToolService {
    * Show a file in the panel: its open tab when it has one, otherwise a new workspace tab. `file.root` comes from the main
    * process, never from a renderer. A new location moves an open tab to that line.
    */
-  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; equivalent?: readonly ToolFile[]; originFolderId?: string } = {}): ToolsState & { windowed?: boolean } {
+  openFile(profileId: string, file: ToolFile, options: { ownerId?: string; dock?: boolean; equivalent?: readonly ToolFile[]; originFolderId?: string } = {}): ToolsState & { windowed?: boolean } {
     if (this.stopping) throw new Error('App is closing')
-    const project = this.project(profileId)
+    const project = this.panel(this.project(profileId), options.ownerId)
     const path = normalizeRelativePath(file.path)
     const target = this.options.project(profileId)?.wsl
     if (!path || (target ? file.root !== wslKey(target) : !isAbsolute(file.root))) throw new Error('Invalid file path')
     const key = fileTabKey(file.root, path)
-    const find = (key: string): ToolTab | undefined => project.tabs.find(entry => entry.kind === 'file' && entry.file && fileTabKey(entry.file.root, entry.file.path) === key)
+    const find = (key: string): ToolTab | undefined => project.tabs.find(entry => entry.kind === 'file' && entry.ownerId === options.ownerId && entry.file && fileTabKey(entry.file.root, entry.file.path) === key)
     // A verified containing root can name the same file without requiring another tab.
     let tab = find(key)
     for (const equivalent of options.equivalent ?? []) {
@@ -1206,7 +1337,7 @@ export class ProjectToolService {
     }
     if (!tab) {
       if (project.tabs.filter(entry => entry.kind === 'file').length >= FILE_TAB_LIMIT) throw new Error(`${FILE_TAB_LIMIT} files are already open in this workspace. Close a file tab first.`)
-      tab = { id: randomUUID(), kind: 'file', title: basename(path), file: { root: file.root, path } }
+      tab = { id: randomUUID(), kind: 'file', ownerId: options.ownerId, title: basename(path), file: { root: file.root, path } }
       project.tabs.push(tab)
     }
     if (tab.file && (tab.file.root !== file.root || tab.file.path !== path)) {
@@ -1229,7 +1360,7 @@ export class ProjectToolService {
       else if (this.options.windows?.focus(tab.id)) { this.save(); return { ...this.state(), windowed: true } }
     }
     this.showDockedTab(project, tab)
-    this.groups.get(profileId)?.browser.setBounds(null)
+    if (!project.documentPanel) this.groups.get(profileId)?.browser.setBounds(null)
     this.save()
     return this.state()
   }
@@ -1260,13 +1391,13 @@ export class ProjectToolService {
     return this.projects.get(profileId)?.tabs.find(tab => tab.id === id && isTerminalKind(tab.kind))
       ?? (this.splits.get(id)?.profileId === profileId ? this.splits.get(id)?.tab : undefined)
   }
-  async terminalFeature(profileId: string, method: string, args: unknown[], windowTabId?: string, parent?: BrowserWindow | null): Promise<unknown> {
+  async terminalFeature(profileId: string, method: string, args: unknown[], windowTabId?: string, parent?: BrowserWindow | null, actor?: ToolActor): Promise<unknown> {
     const windowTab = windowTabId !== undefined ? this.projects.get(profileId)?.tabs.find(tab => tab.id === windowTabId) : undefined
     if (windowTabId !== undefined && (!this.detachedTool(windowTab) || !isTerminalKind(windowTab!.kind))) throw new Error('Terminal does not belong to this window')
     if (method === 'sessions:connectTemporary') {
       if (windowTabId !== undefined) throw new Error('Open new connections from the panel')
       const service = this.myTerminal(profileId), config = service.createTemporary(args[0])
-      try { return await this.action(profileId, { type: 'add', kind: 'ssh', terminal: config, ...(typeof args[1] === 'string' ? { replaceId: args[1] } : {}) }) }
+      try { return await this.action(profileId, { type: 'add', kind: 'ssh', terminal: config, ...(typeof args[1] === 'string' ? { replaceId: args[1] } : {}) }, actor) }
       catch (error) { if (!this.projects.get(profileId)?.tabs.some(tab => tab.terminal?.connectionId === config.connectionId)) service.forgetTemporary(config.connectionId!); throw error }
     }
     return this.myTerminal(profileId).invoke(method, args, id => {
@@ -1274,7 +1405,7 @@ export class ProjectToolService {
       if (!tab) return false
       const root = this.rootTabId(profileId, id)
       if (windowTabId !== undefined) return root === windowTabId
-      return this.canAccess(tab, this.foreground(profileId), profileId) && !this.detachedTool(this.projects.get(profileId)?.tabs.find(entry => entry.id === root))
+      return this.canAccess(tab, actor?.ownerId ?? this.foreground(profileId), profileId) && !this.detachedTool(this.projects.get(profileId)?.tabs.find(entry => entry.id === root))
     }, parent ?? null)
   }
   terminalDrop(profileId: string, paths: string[]): void { this.myTerminal(profileId).authorizeDrop(paths) }
@@ -1430,7 +1561,7 @@ export class ProjectToolService {
   async terminalAction(profileId: string, request: unknown, actor?: ToolActor): Promise<unknown> {
     if (this.stopping || !this.options.project(profileId)) throw new Error('Workspace no longer exists')
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid terminal request')
-    const value = request as Record<string, unknown>, project = this.project(profileId)
+    const value = request as Record<string, unknown>, project = this.panel(this.project(profileId), actor?.ownerId)
     if ((actor?.ownLocalOnly || actor?.ownWslDistro) && !['list', 'read', 'write', 'interrupt'].includes(String(value.action))) {
       throw new Error('Session terminal access permits only list, read, write and interrupt.')
     }
@@ -1440,20 +1571,22 @@ export class ProjectToolService {
       // A tab's own window reaches that terminal and its split pane only, whichever session is in front.
       if (!this.detachedTool(windowTab) || typeof value.id !== 'string' || this.rootTabId(profileId, value.id) !== windowTabId
         || ['list', 'create', 'broadcast'].includes(String(value.action))) throw new Error('Terminal does not belong to this window')
-    } else if (!actor && typeof value.id === 'string' && this.detachedTool(project.tabs.find(tab => tab.id === this.rootTabId(profileId, value.id as string)))) {
+    } else if ((!actor || actor.document) && typeof value.id === 'string' && this.detachedTool(project.tabs.find(tab => tab.id === this.rootTabId(profileId, value.id as string)))) {
       // The main window's view of a terminal that moved to its own window: a late fit is a no-op, anything else is refused.
       if (value.action === 'resize') return { ok: true }
       throw new Error(DETACHED_TAB_MESSAGE)
     }
     const owner = windowTab ? windowTab.ownerId : actor ? actor.ownerId : project.ownerId
     // Retained terminal components keep their buffers and sizes across panel switches.
-    const layoutResize = (!actor || windowTab !== undefined) && value.action === 'resize'
+    const layoutResize = (!actor || actor.document || windowTab !== undefined) && value.action === 'resize'
     const backgroundRead = (!actor && value.action === 'read') || layoutResize
     const allowed = (tab: ToolTab): boolean => actor?.ownWslDistro
       ? Boolean(owner && tab.ownerId === owner && tab.kind === 'wsl' && tab.terminal?.distro === actor.ownWslDistro)
       : actor?.ownLocalOnly
       ? Boolean(owner && tab.ownerId === owner && tab.kind === 'local')
-      : windowTab !== undefined || backgroundRead || (tab.ownerId ? tab.ownerId === owner
+      : windowTab !== undefined ? true
+      : this.options.multipleDocuments?.() ? tab.ownerId === owner
+      : backgroundRead || (tab.ownerId ? tab.ownerId === owner
       : !actor || (actor.workspaceAccess ?? (owner !== undefined && owner === this.foreground(profileId))))
     if (this.releasing.has(owner ?? '')) throw new Error('Session tools are closing')
     if (value.action === 'list') return [...project.tabs.filter(tab => isTerminalKind(tab.kind) && allowed(tab)), ...[...this.splits.values()].filter(child => child.profileId === profileId && allowed(child.tab)).map(child => ({ ...child.tab, parentId: child.parentId }))].map(tab => {
@@ -1476,7 +1609,7 @@ export class ProjectToolService {
     if (!tab && layoutResize) return { ok: true }
     if (!tab || !allowed(tab)) throw new Error('Terminal does not belong to this session or workspace')
     if (value.action === 'broadcast') {
-      if (!project.broadcast || !project.visible || this.shownProject !== profileId || project.activeId !== tab.id) throw new Error('Broadcast is not active for this terminal')
+      if (!project.broadcast || !project.visible || (!project.documentPanel && this.shownProject !== profileId) || project.activeId !== tab.id) throw new Error('Broadcast is not active for this terminal')
       if (typeof value.text !== 'string' || value.text.length > 65536) throw new Error('Input must be at most 64 KiB')
       const targets = project.tabs.filter(target => {
         // A terminal in its own window is not typed into from the panel.
@@ -1770,7 +1903,8 @@ export class ProjectToolService {
     try {
       // A kept Git tab comes back with what its window holds when it closes, including an edit not yet sent (the frame close
       // does the same). Not while a Git write runs: the window that clears a committed message must see the write finish.
-      const keptGit = (): ToolTab[] => unload ? project.tabs.filter(tab => tab.ownerId === owner && tab.kind === 'git' && this.detachedTool(tab)) : []
+      const keptGit = (): ToolTab[] => unload ? project.tabs.filter(tab => tab.ownerId === owner && tab.kind === 'git'
+        && (this.detachedTool(tab) || (this.options.multipleDocuments?.() && this.options.documentWindow?.(profileId, owner)))) : []
       const refuseWhileWriting = (): void => { if (keptGit().length > 0 && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE) }
       refuseWhileWriting()
       const group = this.groups.get(profileId)
@@ -1787,7 +1921,9 @@ export class ProjectToolService {
       }
       // Saved after the session's pages close: the Git window stays editable while a page asks whether to leave.
       if (keptGit().length > 0) {
-        await Promise.all(keptGit().map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))
+        await Promise.all(keptGit().map(tab => this.detachedTool(tab)
+          ? this.options.windows?.flush?.(tab.id).catch(() => undefined)
+          : this.options.flushDocument?.(sessionId)))
         // A write can start meanwhile: check again right before the windows close.
         refuseWhileWriting()
       }
@@ -1806,6 +1942,8 @@ export class ProjectToolService {
         }
       }
       if (!unload) {
+        this.broadcasts.delete(owner)
+        this.documentFolderRevisions.delete(owner)
         delete project.layouts[owner]
         delete project.revisions[owner]
         this.focusPages.delete(owner)

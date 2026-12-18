@@ -135,6 +135,7 @@ export interface CopilotDesktopBridge {
   listSessionWorktrees(profileId: string): Promise<SessionWorktreeInfo[]>
   /** The CLIs a new session tab can run, and whether each was found on this computer. */
   listSessionClis(profileId?: string): Promise<SessionCliChoice[]>
+  newSessionFromWindow(): Promise<void>
   /** The menu or tray asked for a new session; the renderer names it in its dialog first. */
   onNewSessionRequest(listener: (attachments: boolean) => void): () => void
   /** Ctrl/Cmd+W or Ctrl/Cmd+T arrived as a menu accelerator; the page decides what has focus. */
@@ -248,6 +249,7 @@ export interface CopilotDesktopBridge {
   resizeTab(tabId: string, cols: number, rows: number): Promise<void>
   getTabBacklog(tabId: string): Promise<string>
   /** Whether a fan-out session can take the task in its prompt box yet. */
+  fanOutPaste(tabId: string, prompt: string): Promise<boolean>
   fanOutReadiness(tabId: string): Promise<import('../main/fan-out-readiness.js').FanOutReadiness>
   getTabSnapshot(tabId: string): Promise<{ data: string; sequence: number }>
   openSettings(): Promise<void>

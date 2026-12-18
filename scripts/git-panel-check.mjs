@@ -43,6 +43,8 @@ if (!process.versions.electron) {
       const [availability, setAvailability] = useState('running');
       const [linux, setLinux] = useState(null);
       window.__setLinux = setLinux;
+      const [host, setHost] = useState('single');
+      window.__setHost = setHost;
       const [sessionWorktree, setSessionWorktree] = useState(null);
       const [tool, setTool] = useState('git');
       const [profile, setProfile] = useState('${PROFILE}');
@@ -55,6 +57,7 @@ if (!process.versions.electron) {
       if (${activeSession}) return <ToolPanelWorkspace open chatTab={null}
         desktop={{activeProfileId:profile, activeTabId:target, profiles:[{id:'${PROFILE}',name:'Project',path:linux ? null : '/tmp/project',wsl:linux && {name:'Ubuntu',root:'/tmp/project'}}],
           tabs:['tab-1','tab-2','other-project'].map(id=>({id,title:id,...linux,status:id===target && availability!=='popped'?availability:'running',workspaceProfileId:id==='other-project'?'other':'${PROFILE}'})),
+          multipleDocuments:host!=='single', windowSessionId:host==='document'?target:undefined,
           poppedOutTabIds:availability==='popped'?[target]:[]}}
         tools={{projects:[{profileId:'${PROFILE}',browserProfileId:'profile',overrides:'shared',visible:true,width:600,activeId:tool,
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
@@ -390,9 +393,16 @@ ${point.missing}`)
       await clickByText('.git-cursor-status button', 'Add to prompt')
       await until('window.__inserted.length === 5', 'Linux session receives an explicit excerpt')
       assert.match(await ui('window.__inserted.at(-1).text'), /Cursor: new line 2/)
+      await ui('window.__setHost("launcher"); window.__setLinux({wslDistro:"Ubuntu"})')
+      await until('document.querySelector(".git-diff-add-prompt").disabled', 'the launcher has no prompt target')
+      await ui('window.__setHost("document")')
+      await until('!document.querySelector(".git-diff-add-prompt").disabled', 'WSL Git in a document has its own target')
+      await click('.git-diff-add')
+      await until('window.__cursorContext("tab-1")?.includes("Cursor: new line 2")', 'document Git context reaches its WSL session')
+      assert.equal(await ui('window.__cursorContext("tab-2")'), undefined)
       await ui('window.__setLinux({wslDistro:"Rocky10"})')
       await until('document.querySelector(".git-diff-add-prompt").disabled', 'mismatched distribution blocked')
-      await ui('window.__setLinux({wslDistro:"Ubuntu"}); window.__setTool("browser")')
+      await ui('window.__setHost("single"); window.__setLinux({wslDistro:"Ubuntu"}); window.__setTool("browser")')
       await until('!!document.querySelector(".tool-browser-host:not([hidden])")', 'Linux browser visible')
       await clickBrowserContext('Add console errors to the prompt')
       await until('document.body.innerText.includes("Open or resume a session")', 'WSL browser still has no prompt target')
@@ -444,7 +454,7 @@ ${point.missing}`)
       assert.match(await ui('window.__cursorContext("tab-1")'), /Cursor: new line 2/, 'pointer transit keeps the clicked line')
       await screenshot('cursor-context.png')
       await ui('document.querySelector(".xterm-helper-textarea").focus()')
-      window.webContents.insertText('why is this code needed?')
+      await window.webContents.insertText('why is this code needed?')
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
       const end = Date.now() + 5_000
@@ -455,7 +465,7 @@ ${point.missing}`)
       assert.ok(terminalWrites.some(write => write.data.includes('why is this code needed?')))
       assert.equal(terminalWrites.filter(write => write.context !== undefined).length, 1, 'context is supplied only on Enter')
       await until('!window.__cursorContext("tab-1")', 'successful attachment consumes the reference')
-      window.webContents.insertText('now run the tests')
+      await window.webContents.insertText('now run the tests')
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
       const followUpDeadline = Date.now() + 5_000
@@ -467,7 +477,7 @@ ${point.missing}`)
       await until('!!window.__cursorContext("tab-1")', 'reference selected for declined attachment')
       acceptCursorContext = false
       await ui('document.querySelector(".xterm-helper-textarea").focus()')
-      window.webContents.insertText('/help')
+      await window.webContents.insertText('/help')
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
       await until('/Not added to the last prompt/.test(document.querySelector(".git-cursor-status")?.textContent || "")', 'declined attachment is reported')

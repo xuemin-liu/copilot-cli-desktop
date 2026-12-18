@@ -1267,7 +1267,7 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1395,6 +1395,15 @@ export function SettingsApp(): JSX.Element | null {
           />
           Launch at sign-in{!snapshot.launchAtLoginAvailable ? ' (installed builds only)' : ''}
         </label>
+        <label className="settings-row settings-row-select">
+          Document mode
+          <select value={snapshot.multipleDocuments ? 'multiple' : 'single'}
+            onChange={event => updatePreference({ multipleDocuments: event.target.value === 'multiple' })}>
+            <option value="single">Single document</option>
+            <option value="multiple">Multiple documents</option>
+          </select>
+        </label>
+        <p className="settings-disclaimer">Multiple documents opens each session in its own window. Closing a session window keeps the CLI running. Select it in the sidebar to reopen it. Switching to Single document returns sessions to the main window.</p>
         <label className="settings-row settings-row-number">
           Most session tabs open at once
           <input
