@@ -6967,6 +6967,14 @@ test('a new session can choose its own worktree over the project setting, either
     await harness.request('desktop:create-tab', null, profile.id, 'Project default')
     assert.ok(harness.spawns[3]!.args.some((arg) => arg.startsWith('--worktree=')), 'no choice: the project setting applies')
     await assert.rejects(async () => harness.request('desktop:create-tab', null, profile.id, 'Bad', { worktree: 'yes' }), /Invalid session options/)
+    // Another CLI gets a new worktree only in a WSL project, where the worktree is a workspace of its own. Here it is refused
+    // before anything starts, with or without a named project.
+    const started = harness.spawns.length
+    for (const cli of ['claude', 'codex', 'antigravity']) {
+      await assert.rejects(async () => harness.request('desktop:create-tab', null, profile.id, 'Other', { cli, worktree: true }), /Invalid session options/)
+      await assert.rejects(async () => harness.request('desktop:create-tab', null, undefined, 'Other', { cli, worktree: true }), /Invalid session options/)
+    }
+    assert.equal(harness.spawns.length, started)
   })
 })
 

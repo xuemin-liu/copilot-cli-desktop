@@ -376,6 +376,8 @@ export function App(): JSX.Element {
   const newSessionExisting = inputDialog?.kind === 'new-session' && newSessionFresh ? inputDialog.worktreePath : null
   const newSessionWorktree = inputDialog?.kind === 'new-session' && newSessionFresh && newSessionExisting === null && !newSessionOther
     && (inputDialog.worktree ?? Boolean(newSessionProfile?.launch?.worktree))
+  // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
+  const newSessionWslWorktree = inputDialog?.kind === 'new-session' && !!newSessionProfile?.wsl && inputDialog.worktree === true
   // The project's existing worktrees, read when the dialog opens for it; empty when there are none or they cannot be read.
   const [projectWorktrees, setProjectWorktrees] = useState<{ profileId: string; items: SessionWorktreeInfo[] } | null>(null)
   const newSessionProfileId = newSessionFresh && !newSessionProfile?.wsl ? newSessionProfile?.id ?? null : null
@@ -623,10 +625,12 @@ export function App(): JSX.Element {
     }
     if (inputDialog.kind === 'new-session') {
       // An empty name keeps the default shown in the box: the project's name.
-      setInputDialog({ ...inputDialog, pending: true, error: null })
+      // A WSL worktree opens as a workspace of its own, which becomes the active one. Keep the dialog on the project it was
+      // opened for, so trying again after a failure does not start in that new workspace instead.
+      setInputDialog({ ...inputDialog, ...(newSessionWslWorktree && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
       // Only a choice made here is sent; otherwise the project's setting applies.
       const options = {
-        ...(newSessionProfile?.wsl ? { worktree: false } : newSessionExisting !== null ? { worktreePath: newSessionExisting }
+        ...(newSessionProfile?.wsl ? { worktree: newSessionWslWorktree } : newSessionExisting !== null ? { worktreePath: newSessionExisting }
           : inputDialog.worktree === null || !newSessionFresh || newSessionOther ? {} : { worktree: inputDialog.worktree }),
         ...(inputDialog.sharedOverrides === null ? {} : { sharedOverrides: inputDialog.sharedOverrides }),
         ...(inputDialog.cli !== 'copilot' ? { cli: inputDialog.cli } : {}),
@@ -1189,6 +1193,16 @@ export function App(): JSX.Element {
                 </select>
               </>
             )}
+            {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && (
+              <>
+                <label htmlFor="new-session-start-in">Start in</label>
+                <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending} value={newSessionWslWorktree ? 'new' : 'folder'}
+                  onChange={(event) => setInputDialog({ ...inputDialog, worktree: event.target.value === 'new', worktreePath: null, error: null })}>
+                  <option value="folder">The project folder</option>
+                  <option value="new">A new Git worktree</option>
+                </select>
+              </>
+            )}
             {inputDialog.kind === 'new-session' && newSessionDefault !== null && newSessionOther && !newSessionProfile?.wsl && (
               <p className="fork-hint">
                 The tab is {sessionCliLabel(newSessionCli)} itself, in this project’s folder, with its own sign-in, settings and approvals.
@@ -1201,7 +1215,9 @@ export function App(): JSX.Element {
             )}
             {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && <p className="fork-hint">
               {workspaceLabel(newSessionProfile)}<br />{sessionClis === null ? 'Checking Linux CLIs…'
-                : 'Uses Linux sign-in and CLI settings. Desktop worktree launches and attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
+                : 'Uses Linux sign-in and CLI settings. Attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
+              {newSessionWslWorktree && <><br />Desktop creates the worktree and its branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionProfile.name)}-…</code>,
+                in Linux next to the repository and opens it as a separate WSL workspace. A large repository can take a while. Desktop does not remove the worktree.</>}
             </p>}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>

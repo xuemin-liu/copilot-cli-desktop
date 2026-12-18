@@ -63,6 +63,13 @@ export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
 export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
 
+/**
+ * What to do when making a session worktree was cut short, on either side: Git stopped by a kill cannot undo what it made,
+ * so a folder, its branch and a locked worktree entry can remain.
+ */
+export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal, check "git worktree list" and the repository\'s .worktrees folder, '
+  + 'and remove what remains before trying again.'
+
 export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
@@ -72,6 +79,8 @@ export type WslRequest =
   | { op: 'clis' }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
+  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. Desktop opens the folder as its own workspace. */
+  | { op: 'worktree'; name: string; timeoutMinutes: number }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[] }
   | { op: 'list' | 'open'; path: unknown }
@@ -88,6 +97,7 @@ interface Responses {
   clis: SessionCliChoice[]
   'import-skills': CopyResult[]
   launch: LinuxCommand
+  worktree: { path: string }
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
   discovery: string | null | DiscoveryStart
   list: WorkspaceFolderListing

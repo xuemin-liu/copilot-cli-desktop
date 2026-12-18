@@ -21,7 +21,7 @@ import {
   resolveAgentCli,
 } from './agent-cli.js'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
-import { newSessionOptions } from './session-name.js'
+import { assertLocalSessionOptions, newSessionOptions } from './session-name.js'
 import { createTab, EMPTY_TABS_STATE } from './session-tab-machine.js'
 
 const ID = '01a1c5e3-4f84-70f1-88f0-9544f1e7e546'
@@ -616,14 +616,19 @@ test('CodexSessionDiscovery leaves a session another tab already has, and stops 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('newSessionOptions carries another CLI and refuses a new worktree for it', () => {
+test('newSessionOptions carries another CLI, and a local project refuses a new worktree for it', () => {
   assert.deepEqual(newSessionOptions({ cli: 'claude' }), { cli: 'claude' })
   assert.deepEqual(newSessionOptions({ cli: 'codex', worktreePath: 'D:\\repo.worktrees\\a' }), { cli: 'codex', worktreePath: 'D:\\repo.worktrees\\a' })
   assert.deepEqual(newSessionOptions({ cli: 'antigravity', worktreePath: 'D:\\repo.worktrees\\a' }), { cli: 'antigravity', worktreePath: 'D:\\repo.worktrees\\a' })
   assert.deepEqual(newSessionOptions({ cli: 'copilot', worktree: true }), { worktree: true })
   assert.throws(() => newSessionOptions({ cli: 'bash' }), /Invalid session options/)
-  assert.throws(() => newSessionOptions({ cli: 'claude', worktree: true }), /Invalid session options/)
-  assert.throws(() => newSessionOptions({ cli: 'antigravity', worktree: true }), /Invalid session options/)
+  // The request is well formed: a WSL project makes the worktree a workspace of its own for any CLI. A local project refuses it.
+  for (const cli of ['claude', 'codex', 'antigravity']) {
+    const choices = newSessionOptions({ cli, worktree: true })
+    assert.deepEqual(choices, { cli, worktree: true })
+    assert.throws(() => assertLocalSessionOptions(choices), /Invalid session options/)
+  }
+  assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ cli: 'codex', worktreePath: 'D:\\repo.worktrees\\a' })))
 })
 
 test('a tab keeps the CLI it runs', () => {
