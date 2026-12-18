@@ -23,6 +23,26 @@ export function outsideHostedWithoutTabs(meeting: MeetingView, tabs: readonly De
   return true
 }
 
+const WSL_JOIN_PRESETS: ReadonlySet<unknown> = new Set(['default', 'trusted-directory', 'full-auto', 'full-access'])
+const MAX_JOIN_ROLE_CHARS = 60
+
+/**
+ * A WSL Copilot tab that can run the Linux meeting helper: shell access (the same presets as the WSL session tools) and
+ * a running CLI. The person pastes the join request there; the desktop never joins or types for a WSL tab.
+ */
+export function wslJoinEligible(tab: Pick<DesktopSessionTab, 'wslDistro' | 'cli' | 'remote' | 'sideChat' | 'reviewer' | 'tempReviewer'
+  | 'sessionPermissionPreset' | 'status'>): boolean {
+  return Boolean(tab.wslDistro && !tab.cli && !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
+    && WSL_JOIN_PRESETS.has(tab.sessionPermissionPreset) && (tab.status === 'running' || tab.status === 'approval-needed'))
+}
+
+/** The one-line request a person sends in a WSL Copilot tab to join: "join meeting K7QF", or "... as tester" with a role. */
+export function wslJoinRequest(meetingId: string, role?: string): string {
+  // A role is part of a prompt: no control or format characters, one line, and no longer than a meeting role may be.
+  const clean = (role ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, MAX_JOIN_ROLE_CHARS).trim()
+  return `join meeting ${meetingId}${clean ? ` as ${clean}` : ''}`
+}
+
 /** The command that gives Claude Code the meeting tools, once; other agents take the same URL in their settings. */
 export function meetingToolsSetup(url: string): string {
   return `claude mcp add --transport http copilot-meeting ${url}`

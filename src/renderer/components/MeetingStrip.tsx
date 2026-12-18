@@ -6,7 +6,7 @@ import type { MeetingView } from '../../main/meeting.js'
 import type { DesktopSessionTab, TempReviewerGroupView, TempReviewerSeatVerdict } from '../../main/types.js'
 import {
   buildStripModel, formatMeetingCost, meetingRoundLabel, meetingStageLabel, meetingToolsSetup, stripAnnouncement, stripAttention,
-  stripHideRequest, stripItemLabel, stripMount, type StripItem, type StripMountState,
+  stripHideRequest, stripItemLabel, stripMount, wslJoinEligible, wslJoinRequest, type StripItem, type StripMountState,
 } from '../meeting-strip-model.js'
 
 /**
@@ -63,6 +63,9 @@ export interface StripDrafts {
   setGuestRole(value: string): void
   invited: string | null
   setInvited(meetingId: string | null): void
+  /** The meeting whose WSL join request was just copied. */
+  joinCopied: string | null
+  setJoinCopied(meetingId: string | null): void
 }
 
 export interface StripActions {
@@ -72,6 +75,8 @@ export interface StripActions {
   peek(tabId: string | null): void
   openUrl(url: string): void
   copy(text: string): void
+  /** Copies the request a person sends in a WSL Copilot tab. Only the clipboard changes: nothing joins and nothing is typed. */
+  copyJoin(meeting: MeetingView, text: string): void
   hide(items: readonly StripItem[]): void
 }
 
@@ -125,6 +130,8 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
   // Only a session whose CLI is running can take the material; a stopped one has to be resumed first.
   // A tab running another CLI joins as an outside agent, by the meeting's id, not from this list.
   const candidates = tabs.filter((tab) => !tab.wslDistro && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && !busy.has(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed'))
+  // A WSL tab joins from inside its own conversation, through the Linux helper. The strip only offers the text to send.
+  const wslJoin = tabs.some((tab) => wslJoinEligible(tab) && !busy.has(tab.id))
   const isHost = (tabId: string): boolean => meeting.hostTabId === tabId || meeting.hostDesktopTabId === tabId
   const isParticipant = (tabId: string): boolean => meeting.participants.some((participant) => participant.tabId === tabId || participant.desktopTabId === tabId)
   const roleFor = (tabId: string | null): 'Host' | 'Reviewer' | 'Attendee' | null => (
@@ -142,23 +149,30 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
         </span>
       </div>
       <div className="meeting-strip-row">
-        {open && candidates.length > 0 && (<>
+        {open && (candidates.length > 0 || wslJoin) && (
           <input className="meeting-bar-role" type="text" maxLength={60} placeholder="Role (optional)"
             aria-label={`Role of the next session added to meeting ${meeting.id}`} value={drafts.roles[meeting.id] ?? ''}
-            onChange={(event) => drafts.setRole(meeting.id, event.target.value)} />
+            onChange={(event) => { drafts.setRole(meeting.id, event.target.value); drafts.setJoinCopied(null) }} />
+        )}
+        {open && candidates.length > 0 && (
           <select className="meeting-bar-add" aria-label={`Add a session to meeting ${meeting.id}`} value=""
             onChange={(event) => {
               if (!event.target.value) return
               actions.meeting(meeting, 'join', event.target.value, drafts.roles[meeting.id]?.trim() || undefined)
               drafts.setRole(meeting.id, '')
+              drafts.setJoinCopied(null)
             }}>
             <option value="">Add session…</option>
             {candidates.map((tab) => <option key={tab.id} value={tab.id}>{tab.title}</option>)}
           </select>
-        </>)}
+        )}
+        {open && wslJoin && (
+          <button type="button" className="meeting-bar-button" title="Copies the request to paste and send in a WSL Copilot tab. That tab joins from its own conversation"
+            onClick={() => actions.copyJoin(meeting, wslJoinRequest(meeting.id, drafts.roles[meeting.id]))}>Copy WSL join request</button>
+        )}
         {open && (
           <button type="button" className="meeting-bar-button" aria-expanded={drafts.inviting === meeting.id}
-            onClick={() => { drafts.setInviting(drafts.inviting === meeting.id ? null : meeting.id); drafts.setInvited(null) }}>Invite outside agent…</button>
+            onClick={() => { drafts.setInviting(drafts.inviting === meeting.id ? null : meeting.id); drafts.setInvited(null); drafts.setJoinCopied(null) }}>Invite outside agent…</button>
         )}
         {(meeting.stage === 'paused' || (meeting.stage === 'host' && meeting.hostBlock && meeting.hostBlock !== 'delivery')) && (
           <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'resume')}>
@@ -172,6 +186,9 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
           </button>
         )}
       </div>
+      {open && drafts.joinCopied === meeting.id && (
+        <p className="meeting-bar-note" role="status">Join request copied. Paste it into the WSL Copilot tab and send it.</p>
+      )}
       {open && meeting.undelivered?.map((delivery) => (
         <p key={delivery.tabId} className="meeting-bar-note meeting-bar-quiet">
           Not delivered to {titleOf(delivery.tabId)}: {delivery.reason}
@@ -458,9 +475,10 @@ export function MeetingStrip({
   const [guestName, setGuestName] = useState('Claude Code')
   const [guestRole, setGuestRole] = useState('')
   const [invited, setInvited] = useState<string | null>(null)
+  const [joinCopied, setJoinCopied] = useState<string | null>(null)
   const drafts: StripDrafts = {
     roles, setRole: (meetingId, value) => setRoles((previous) => ({ ...previous, [meetingId]: value })),
-    inviting, setInviting, guestName, setGuestName, guestRole, setGuestRole, invited, setInvited,
+    inviting, setInviting, guestName, setGuestName, guestRole, setGuestRole, invited, setInvited, joinCopied, setJoinCopied,
   }
   const [busyGroupIds, setBusyGroupIds] = useState<ReadonlySet<string>>(() => new Set())
   // A failed action is told inside the details (and on its chip), never by a row added above the terminal.
@@ -665,6 +683,18 @@ export function MeetingStrip({
     },
     openUrl: (url) => { void window.copilotDesktop.openExternalUrl(url).catch(fail(key)) },
     copy: (text) => { void window.copilotDesktop.copyText(text).catch(fail(key)) },
+    copyJoin: (meeting, text) => {
+      clearError(key)
+      const report = fail(key)
+      // Say it was copied, and drop the role, only once it was: a failed copy keeps what the person typed.
+      void window.copilotDesktop.copyText(text).then(() => {
+        setJoinCopied(meeting.id)
+        setRoles((previous) => ({ ...previous, [meeting.id]: '' }))
+      }, (cause: unknown) => {
+        setJoinCopied(null)
+        report(cause)
+      })
+    },
     hide: (items) => {
       clearError(key)
       const request = stripHideRequest(items)

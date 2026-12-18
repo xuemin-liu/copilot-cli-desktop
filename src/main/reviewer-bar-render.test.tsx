@@ -25,7 +25,7 @@ const PROFILE: WorkspaceProfile = {
 }
 
 const noopActions: StripActions = {
-  meeting: () => {}, invite: () => {}, run: () => {}, peek: () => {}, openUrl: () => {}, copy: () => {}, hide: () => {},
+  meeting: () => {}, invite: () => {}, run: () => {}, peek: () => {}, openUrl: () => {}, copy: () => {}, copyJoin: () => {}, hide: () => {},
 }
 
 /** The reviewer runs the meeting strip offers for this tab, as their details; '' when it shows none. */
