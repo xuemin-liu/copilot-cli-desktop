@@ -2471,12 +2471,24 @@ function openDocument(tabId: string, focus = true): void {
 
 function destroySessionWindow(id: string): void {
   const window = sessionWindows.get(id)
-  if (window && !window.isDestroyed()) {
+  if (!window) return
+  if (!window.isDestroyed()) {
     const actor = documentActor(window.webContents)
     if (actor) projectToolService?.resetDocument(actor.ownerId)
   }
   sessionWindows.delete(id)
-  window?.destroy()
+  window.destroy()
+  if (!switchingDocuments) recomputeGitPause()
+}
+
+// A window may already be visible while the CLI is still starting. Release its
+// panel while the tab is still present so the owner can be identified.
+function discardFailedSessionTab(id: string): void {
+  destroySessionWindow(id)
+  tabsState = closeTab(tabsState, id)
+  managedTabs.delete(id)
+  forgetSessionName(id)
+  terminalSizes.delete(id)
 }
 
 let modeTransition = Promise.resolve()
@@ -3767,9 +3779,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()
       const wasActive = tabsState.activeTabId === id
-      tabsState = closeTab(tabsState, id)
-      managedTabs.delete(id)
-      forgetSessionName(id)
+      discardFailedSessionTab(id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -3998,8 +4008,7 @@ async function startSessionTab(
       await desktopControl?.forget(id)
       session.removeAllListeners()
       const wasActive = tabsState.activeTabId === id
-      tabsState = closeTab(tabsState, id)
-      managedTabs.delete(id)
+      discardFailedSessionTab(id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -4707,8 +4716,7 @@ async function startOtherCliTab(
       session.removeAllListeners()
       retireAndCleanupQuotaSpawn(id, true)
       const wasActive = tabsState.activeTabId === id
-      tabsState = closeTab(tabsState, id)
-      managedTabs.delete(id)
+      discardFailedSessionTab(id)
       cliQuotaService?.noteRegularTabExited(cli, id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId

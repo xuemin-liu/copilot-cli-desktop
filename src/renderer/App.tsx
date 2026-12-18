@@ -50,6 +50,8 @@ interface CloseConfirmDialogState {
   summary?: CloseSummaryPreview | null
 }
 
+const SESSION_TERMINAL_INPUT = ':is(.session-pane-focused, .session-window) .xterm-helper-textarea'
+
 function cancelCloseSummary(requestId: string | null): void {
   if (requestId) void window.copilotDesktop.cancelCloseSummary(requestId).catch(() => {})
 }
@@ -62,7 +64,7 @@ function restoreCloseDialogFocus(target: { tabId: string; source: SessionCloseSo
     const primary = target.source === 'header'
       ? document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
       : document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
-    const fallback = document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')
+    const fallback = document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)
     const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
       ? primary
       : fallback
@@ -203,7 +205,7 @@ export function App(): JSX.Element {
     const visible = (selector: string): HTMLElement | undefined =>
       [...document.querySelectorAll<HTMLElement>(selector)].find(element => element.getClientRects().length > 0)
     const target = visible('.workspace-tools [role="tab"][aria-selected="true"]')
-      ?? visible(':is(.session-pane-focused, .session-window) .xterm-helper-textarea') ?? visible('.session-chat-toggle')
+      ?? visible(SESSION_TERMINAL_INPUT) ?? visible('.session-chat-toggle')
     target?.focus()
   }, [currentChatTab])
   const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
@@ -248,7 +250,7 @@ export function App(): JSX.Element {
     const closing = previousDockOpen.current && !dockOpen
     previousDockOpen.current = dockOpen
     if (!closing) return
-    const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')?.focus())
+    const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())
     return () => cancelAnimationFrame(frame)
   }, [dockOpen])
   useEffect(() => window.copilotDesktop.onToolsChanged(next => { if (next) setTools(next) }), [])
@@ -1087,7 +1089,7 @@ export function App(): JSX.Element {
           }
           setFocusedPeekTabId(null)
           setAgentSwitch({ ...result, sourceId: switchSourceId })
-          requestAnimationFrame(() => document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')?.focus())
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())
         }} />}
       {recent.dialog}
       {history && (

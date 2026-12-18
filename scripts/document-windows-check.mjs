@@ -68,6 +68,13 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   const generation = (await read(a)).generation
   await action(b, { type: 'add', kind: 'folder' })
   assert.deepEqual((await project(b)).tabs.map(t => t.kind), ['folder'])
+  b.focus()
+  await waitFor(() => b.isFocused(), 'focus the second document')
+  const hideTabs = 'document.querySelector(\'.workspace-tools button[aria-label="Hide tabs"]\')'
+  await until(hideTabs, 'show the second document panel', b.webContents)
+  await run(b.webContents, `{ const button = ${hideTabs}; button.focus(); button.click() }`)
+  await until('document.activeElement.matches(".session-window .xterm-helper-textarea")', 'hiding tools returns focus to the document CLI', b.webContents)
+  await action(b, { type: 'visible', visible: true })
   assert.equal((await project(a)).activeId, terminal.id)
   assert.equal((await project(win)).tabs.length, 0)
   await assert.rejects(read(b), /does not belong/)

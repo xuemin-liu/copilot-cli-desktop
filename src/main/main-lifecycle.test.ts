@@ -2834,6 +2834,33 @@ test('document mode switches live windows, keeps closed documents unowned and pr
   assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
 }))
 
+test('failed launches remove their document windows and leave existing sessions alone', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.mockOtherCliSideChat()
+  const first = (await h.createMain()).activeTabId!
+  const original = h.windowFor(first)
+  for (const options of [undefined, { cli: 'codex' }]) {
+    let failed!: ReturnType<typeof h.windowFor>
+    h.setNextSpawn(async () => {
+      const state = await h.request('desktop:get-state')
+      assert.notEqual(state.activeTabId, first)
+      failed = h.windowFor(state.activeTabId!)
+      assert.equal(failed.destroyed, false)
+      throw new Error('simulated launch failure')
+    })
+    await assert.rejects(h.request('desktop:create-tab', 'new', profile.id, undefined, options), /simulated launch failure/)
+    assert.equal(failed.destroyed, true)
+    const state = await h.request('desktop:get-state')
+    assert.deepEqual(state.poppedOutTabIds, [first])
+    assert.deepEqual(state.tabs.map(tab => tab.id), [first])
+    assert.equal(h.windowFor(first), original)
+    assert.equal(original.destroyed, false)
+  }
+}))
+
 test('document windows protect Git writes during close, promote, mode switch and unload', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
