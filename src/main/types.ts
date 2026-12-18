@@ -244,6 +244,7 @@ export interface TempReviewerSeatView {
 }
 
 export interface TempReviewerGroupView {
+  hasTestEvidenceSource?: boolean
   id: string
   hostTabId: string | null
   profileId: string

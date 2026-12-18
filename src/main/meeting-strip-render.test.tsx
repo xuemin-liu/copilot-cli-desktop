@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { joinRequest, type MeetingView } from './meeting.js'
 import { canCopyWslSkills } from './session-tools-policy.js'
 import type { DesktopSessionTab, TempReviewerGroupView } from './types.js'
-import { HistoryDetails, MeetingDetails, MeetingStrip, chipsThatFit, type StripActions, type StripDrafts } from '../renderer/components/MeetingStrip.js'
+import { HistoryDetails, MeetingDetails, RunDetails, MeetingStrip, chipsThatFit, type StripActions, type StripDrafts } from '../renderer/components/MeetingStrip.js'
 import {
   buildStripModel, formatMeetingCost, meetingRoundLabel, stripAnnouncement, stripAttention, stripHideRequest, stripItemLabel, stripMount,
   wslJoinEligible, wslJoinRequest, type StripMountState,
@@ -575,4 +575,14 @@ test('history lists each finished item with its transcript or pull request, and 
     errorOf={(item) => item.kind === 'meeting' ? 'The meeting is no longer listed.' : undefined} />)
   assert.equal(flagged.match(/action failed/g)?.length, 1, 'only the entry whose action failed is flagged')
   assert.match(flagged, /Meeting K7QF<\/span>.*action failed.*no longer listed.*Dismiss.*<\/li>.*PR #42/s, 'its error, with Dismiss, is on its own row')
+})
+
+test('test evidence is on demand for eligible live and retained PR runs only', () => {
+  const details = (group: TempReviewerGroupView) => renderToStaticMarkup(
+    <RunDetails group={group} peekTabId={null} busy={false} actions={actions} />,
+  )
+  assert.match(details(prRun('pr', { hasTestEvidenceSource: true })), /Test evidence/)
+  assert.match(details(prRun('pr', { hasTestEvidenceSource: true, stage: 'ended' })), /Test evidence/)
+  assert.doesNotMatch(details(run('meeting')), /Test evidence/)
+  assert.doesNotMatch(details(prRun('other')), /Test evidence/)
 })
