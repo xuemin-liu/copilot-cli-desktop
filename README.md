@@ -1009,7 +1009,10 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   limited to 2 MiB. Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
   email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
-  files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
+  files. [Click a diff line](docs/git-panel.md#giving-context-to-copilot) to include it with your next Copilot CLI
+  question. Other WSL CLIs use **Add to prompt** beside the selected line. In any of these sessions you can use
+  **+** beside a line and **Add to prompt** to review your question and the code together before pressing Enter.
+  Review repository settings, includes and hooks before approving them. Approvals are separate for each
   distribution and folder. **↶ Discard** restores tracked files to the index and moves untracked items into
   [Linux recovery storage](docs/git-panel.md#discarding-changes). Find your copies under
   `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them. Discard is unavailable

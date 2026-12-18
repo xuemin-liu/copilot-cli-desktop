@@ -15,7 +15,8 @@ import { startReviewForge } from './wsl-pr-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
-const toolsOnly = phase === '--tools' || process.argv[7] === '--tools'
+const gitPrompts = phase === '--git-prompts' || process.argv[7] === '--git-prompts'
+const toolsOnly = gitPrompts || phase === '--tools' || process.argv[7] === '--tools'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(name, 'Pass the distribution name, for example Rocky10.')
 const distro = (await listWslDistributions()).find(d => d.name === name)
@@ -105,6 +106,10 @@ function fixture() {
     return fs.renameSync(root, root + '.moved')
   }
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
+  if (action === 'git-prompts') {
+    git('add', 'A.txt')
+    return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
+  }
   if (action === 'trust') {
     fs.mkdirSync(base + '/copilot-home')
     for (const text of ['wsl-opening', 'wsl-answer', 'wsl-agreed']) fs.writeFileSync(base + '/copilot-home/' + text, text)
@@ -216,7 +221,7 @@ if (!process.versions.electron) {
       await installMeetingReviewerStub(directory)
       model = await startMeetingModel(distro)
     }
-    for (const step of toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
+    for (const step of gitPrompts ? ['open'] : toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
       const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? ''], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => child.kill(), model || step === 'open' ? 300_000 : 180_000)
@@ -224,7 +229,7 @@ if (!process.versions.electron) {
       finally {
         clearTimeout(timer)
         // A failing renderer check can exit while Copilot is still flushing its last log.
-        if (toolsOnly && step !== 'restricted') {
+        if (toolsOnly && !gitPrompts && step !== 'restricted') {
           const key = step === 'open' ? 'restart' : 'restore'
           const data = linux('tools-result', base, 'wsl-tools-' + key)
           if (data) {
@@ -235,7 +240,8 @@ if (!process.versions.electron) {
         await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
       }
     }
-    console.log(toolsOnly ? 'PASS: WSL Copilot session tools in ' + name : 'PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
+    if (gitPrompts) console.log('PASS: Git diff prompts in ' + name)
+    else console.log(toolsOnly ? 'PASS: WSL Copilot session tools in ' + name : 'PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
   } finally { await model?.close(); linux('cleanup', base) }
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
@@ -269,7 +275,7 @@ if (!process.versions.electron) {
       if (args[1] === 'worker' && args[2].at(-2) === 'picker') picker.inject?.(actual.args, index)
       const home = args[1] === 'worker' && args[2].at(-2) !== 'picker' ? [${JSON.stringify('HOME=' + temporary)}] : []
       actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
-      if (${Boolean(port) && !restricted} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
+      if (${Boolean(port) && !restricted && !gitPrompts} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
@@ -505,7 +511,8 @@ if (!process.versions.electron) {
       if (win.isMinimized()) win.restore()
       if (!win.isVisible()) win.showInactive()
       console.log('Desktop visible', win.isVisible(), 'minimized', win.isMinimized())
-      await checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture })
+      if (gitPrompts) await checkGitPrompts(live)
+      else await checkSessionTools({ win, ipc, until, phase, click, id, live, name, linux, temporary, processes, capture })
       app.quit()
       return
     }
@@ -813,6 +820,68 @@ if (!process.versions.electron) {
     }
     assert.equal(tabs.size, 3)
     for (const tab of [folder.id, ...tabs]) await tools({ type: 'close', id: tab })
+  }
+  async function checkGitPrompts(live) {
+    linux('git-prompts', temporary)
+    // Count writes, since a terminal repaint can echo the same transcript more than once.
+    const { PtySession } = await import('../dist/src/main/pty-session.js')
+    const write = PtySession.prototype.write
+    const excerpts = []
+    PtySession.prototype.write = function (data, source) {
+      if (data.includes('Git panel cursor context')) excerpts.push(data)
+      return write.call(this, data, source)
+    }
+    await click('.workspace-new-session:enabled')
+    await click('.input-dialog-actions button[type=submit]:enabled')
+    const tab = await until(live, 'Linux Copilot tab')
+    const output = async () => stripScreen(await ipc('getTabBacklog', tab.id))
+    await click('.session-git-toggle')
+    await click('.git-review .primary-button:enabled')
+    await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
+    await click('.git-diff-add')
+    await element('.git-diff-cursor')
+    await until(async () => (await live())?.screenActivity === 'idle', 'idle Linux CLI prompt')
+    const enter = () => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+    }
+    const submit = async key => {
+      // Copilot can collapse a multiline paste to a numbered chip until the person presses Enter.
+      await until(async () => {
+        const screen = await output()
+        return screen.replace(/\s/g, '').includes(key) || (key === 'wsl-inline' && /\[Paste #\d+/.test(screen))
+      }, 'prompt echo ' + key)
+      await delay(450)
+      assert.ok(!(await output()).includes('verified-' + key), 'insertion must not submit')
+      assert.ok(await ui('document.activeElement.matches(".terminal-pane-active .xterm-helper-textarea")'))
+      enter()
+      const result = await until(async () => (await output()).match(new RegExp('(verified|missing-code)-' + key)), 'model response for ' + key)
+      assert.equal(result[1], 'verified', 'model received question and code once for ' + key)
+    }
+    await ui('document.querySelector(".terminal-pane-active .xterm-helper-textarea").focus()')
+    win.webContents.insertText('What is this code? wsl-cursor')
+    await submit('wsl-cursor')
+    assert.ok(await ui('!document.querySelector(".git-diff-cursor")'))
+    await click('.git-diff-add .git-diff-gutter')
+    await element('.git-diff-comment-input')
+    await set('.git-diff-comment-input', 'Why add this value? wsl-inline')
+    await click('.git-diff-comment-actions button[title*="CLI prompt"]:enabled')
+    await element('.git-diff-comment-text')
+    await submit('wsl-inline')
+    await delay(500)
+    await ipc('writeTab', tab.id, 'wsl-busy-turn')
+    await delay(300)
+    await ipc('writeTab', tab.id, '\r')
+    await until(async () => (await live())?.screenActivity === 'working', 'busy Linux CLI')
+    await click('.git-diff-add')
+    await element('.git-diff-cursor')
+    await ui('document.querySelector(".terminal-pane-active .xterm-helper-textarea").focus()')
+    win.webContents.insertText('A question during the running turn')
+    await delay(300)
+    enter()
+    await until(() => ui('document.querySelector(".git-cursor-status")?.innerText.includes("Not added")'), 'busy Enter declined')
+    assert.equal(excerpts.length, 2, 'no extra excerpt while busy')
+    console.log('Verified selected code, inline question and busy-turn refusal in Linux Copilot.')
   }
   async function checkDiscard() {
     const state = () => JSON.parse(linux('discard-state', temporary))

@@ -76,16 +76,21 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
   const nextViews = reconcileGitViews(gitViews, project, sessions)
   if (nextViews !== gitViews) setGitViews(nextViews)
-  const prompt = profile?.wsl ? null : resolveToolPanelPromptTarget({
+  const gitSession = resolveToolPanelPromptTarget({
     projectProfileId: project.profileId,
     activeProfileId: desktop.activeProfileId,
     activeTabId: desktop.activeTabId,
     sessions,
     visibleMain,
     poppedOutTabIds: desktop.poppedOutTabIds,
+    wslDistro: profile?.wsl?.name,
   })
-  const promptTarget = prompt ? { id: prompt.id, title: prompt.title, cwd: prompt.sessionCwd ?? profile?.path ?? null,
-    taskBlocker: sessionTaskBlocker({ cli: prompt.cli, status: prompt.status, preset: prompt.sessionPermissionPreset, sideChat: prompt.sideChat === true, remote: prompt.remote }) } : null
+  // Git can paste Linux diff text into the workspace's CLI. Other tools still require a host session.
+  const prompt = profile?.wsl ? null : gitSession
+  const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: gitSession.sessionCwd ?? profile?.wsl?.root ?? profile?.path ?? null,
+    manualOnly: !!profile?.wsl && !!gitSession.cli,
+    taskBlocker: profile?.wsl ? 'Automatic tasks are unavailable for WSL sessions.'
+      : sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   const terminalProject = useMemo(() => projectTerminal(project.profileId), [project.profileId])
   const [tabMenuOpen, setTabMenuOpen] = useState(false)
   useEffect(() => {

@@ -46,7 +46,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -969,7 +969,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [diff?.value.text])
   // Answer synchronously at submission time. Unmounting/closing the panel removes the provider.
   useLayoutEffect(() => {
-    if (detached || !active || showOverview || !activeCursor || !repo || !selection || !diff || !promptTarget || !ready || currentStatusError) return
+    if (detached || !active || showOverview || !activeCursor || !repo || !selection || !diff || !promptTarget || promptTarget.manualOnly || !ready || currentStatusError) return
     const text = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
       diffText: diff.value.text, ...activeCursor })
     const id = cursor!.id
@@ -984,7 +984,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }
     window.addEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
     return () => window.removeEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
-  }, [detached, active, activeCursor, cursor?.id, repo, selection, diff, promptTarget?.id, ready, currentStatusError])
+  }, [detached, active, activeCursor, cursor?.id, repo, selection, diff, promptTarget?.id, promptTarget?.manualOnly, ready, currentStatusError])
   const commentTarget = selection
   const commentKey = commentTarget ? bucketKey(commentTarget) : null
   const activeComments = commentKey ? comments.get(commentKey) ?? null : null
@@ -1081,6 +1081,18 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
   }
 
+  const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit'): Promise<boolean> => {
+    if (!repo) return false
+    if (await insert(targetId, text, repo.id) === false) {
+      // A detached tool window also returns false when the person cancels.
+      if (!detached) updateFeedback(repo.id, { area, error: 'The CLI prompt is unavailable. Open or resume the session and try again.' })
+      return false
+    }
+    // The pasted text already identifies the code. Don't append a second selection on Enter.
+    setCursor(current => current?.id === cursor?.id ? null : current)
+    return true
+  }
+
   const addToPrompt = (): void => {
     if (!repo || !selection || !selectedEntry || !diff || diff.key !== diffKey || !promptTarget) return
     setInterruptedAction(null)
@@ -1089,7 +1101,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const target = currentPromptTarget.current
       if (!target) { updateFeedback(repo.id, { area: 'diff', error: 'Open or resume a session in this project to add Git context.' }); return }
       if (detached && target.id !== promptTarget.id) { interruptAction(repo.relativePath); return }
-      if (await insert(target.id, composeDiffPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, diff: value }), repo.id) === false) return
+      if (!await pasteContext(target.id, composeDiffPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, diff: value }), 'diff')) return
       updateFeedback(repo.id, { area: 'diff', notice: `Added to the prompt box of “${target.title}”. Review it and press Enter to send.` })
     }
     if (!wholeFile) { void send(diff.value).catch(cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')); return }
@@ -1099,16 +1111,33 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .then(send).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
   }
 
+  const insertLineContext = async (text: string, label: string, note = ''): Promise<boolean> => {
+    if (!repo || !promptTarget) return false
+    try {
+      if (!await pasteContext(promptTarget.id, text, 'diff')) return false
+      updateFeedback(repo.id, { area: 'diff', notice: `Added ${label} to the prompt box of “${promptTarget.title}”.`
+        + note + ' Review it and press Enter to send.' })
+      return true
+    } catch (cause) {
+      reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')
+      return false
+    }
+  }
+
+  const addLineToPrompt = async (anchor: DiffCommentAnchor, text = ''): Promise<boolean> => {
+    if (!repo || !selection || !diff || diff.key !== diffKey) return false
+    const context = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
+      diffText: diff.value.text, ...anchor })
+    return text ? insertLineContext(`${text}\n\n${context}`, '1 comment') : insertLineContext(context, 'the selected line')
+  }
+
   const addCommentsToPrompt = (): void => {
     if (!repo || !selection || !activeComments || activeComments.pending.length || !promptTarget) return
     const ordered = orderedComments(activeComments)
     const result = composeReviewCommentsPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, comments: ordered })
     const left = ordered.length - result.included
-    void Promise.resolve().then(() => insert(promptTarget.id, result.text, repo.id)).then(inserted => {
-      if (inserted === false) return
-      updateFeedback(repo.id, { area: 'diff', notice: `Added ${result.included} comment${result.included === 1 ? '' : 's'} to the prompt box of “${promptTarget.title}”.`
-        + (left > 0 ? ` ${left} did not fit.` : '') + (result.quotesDropped ? ' The quoted lines were left out to fit.' : '') + ' Review it and press Enter to send.' })
-    }).catch(cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    void insertLineContext(result.text, `${result.included} comment${result.included === 1 ? '' : 's'}`,
+      (left > 0 ? ` ${left} did not fit.` : '') + (result.quotesDropped ? ' The quoted lines were left out to fit.' : ''))
   }
 
   const draftMessage = (): void => {
@@ -1125,7 +1154,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         const target = currentPromptTarget.current
         if (!target) { updateFeedback(repo.id, { area: 'commit', error: 'Open or resume a session in this project to add Git context.' }); return }
         if (detached && target.id !== promptTarget.id) { interruptAction(repo.relativePath); return }
-        if (await insert(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }), repo.id) === false) return
+        if (!await pasteContext(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }), 'commit')) return
         updateFeedback(repo.id, { area: 'commit', notice: `Asked “${target.title}” to draft a commit message. Review the prompt and press Enter to send.` })
       })
       .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit')).finally(() => setWorking(false))
@@ -1660,12 +1689,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {!diffError && selectedEntry !== null && diff?.key === diffKey && (
                         <GitDiffView diff={diff.value} cursorKey={activeCursor ? `${activeCursor.side}:${activeCursor.line}` : null}
                           {...(detached ? {} : { onCursor: (anchor: DiffCommentAnchor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
-                          comments={{ items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment }} />
+                          comments={{ items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
+                            ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }} />
                       )}
                       {!detached && activeCursor && <p className="git-cursor-status" role="status">
-                        CLI context: {activeCursor.side === 'old' ? 'old line' : 'line'} {activeCursor.line}. {cursor?.declined
+                        CLI context: {activeCursor.side === 'old' ? 'old line' : 'line'} {activeCursor.line}. {!canInsert ? noPromptTarget : promptTarget.manualOnly
+                          ? 'Add the selected code to your CLI prompt.'
+                          : cursor?.declined
                           ? 'Not added to the last prompt. The reference is still selected.'
                           : 'Added to your next question in the CLI.'}
+                        {canInsert && (promptTarget.manualOnly || cursor?.declined) && <button type="button" onClick={() => void addLineToPrompt(activeCursor)}>Add to prompt</button>}
                         <button type="button" onClick={() => setCursor(null)} aria-label="Clear cursor context">Clear</button>
                       </p>}
                       {!diffError && selectedEntry !== null && activeComments && (
