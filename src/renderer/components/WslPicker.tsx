@@ -3,6 +3,26 @@ import { ArrowUp, Folder, House } from 'lucide-react'
 import type { WslDirectory, WslDistribution } from '../../main/wsl-location.js'
 import { errorMessage } from '../errors.js'
 
+/** The home folder the last listing reported for a distribution. Discard recovery depends on it. */
+export interface PickerHome { guid: string; path: string; linked: boolean }
+
+/** Explains where Git panel discard cannot work, before the person opens the folder. Null when nothing applies. */
+export function wslDiscardHint(path: string, home: Omit<PickerHome, 'guid'> | null): string | null {
+  if (!path.startsWith('/')) return null
+  if (path.length > 1) path = path.replace(/\/+$/, '') || '/'
+  if (home?.linked) return 'Discard is unavailable in this distribution: your home folder path goes through a link. '
+    + 'Make the home folder a real directory to use it.'
+  if (home && (path === home.path || home.path.startsWith(path === '/' ? '/' : path + '/'))) {
+    return 'Discard is unavailable in your home folder or a folder that contains it, because Desktop keeps recovery copies there. '
+      + 'Open a project folder inside it instead.'
+  }
+  if (/^\/mnt\/[a-z](\/|$)/i.test(path)) {
+    return 'Untracked files on a Windows drive cannot be discarded here, because Desktop moves them to recovery storage in Linux. '
+      + 'Discarding tracked changes still works.'
+  }
+  return null
+}
+
 interface PickerFailure {
   message: string
   // No target means distribution discovery failed. A null folder means the Linux home directory.
@@ -19,6 +39,7 @@ export function WslPicker({ disabled, distro, path, change }: {
   const [listing, setListing] = useState<WslDirectory | null>(null)
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<PickerFailure | null>(null)
+  const [home, setHome] = useState<PickerHome | null>(null)
   const request = useRef(0)
 
   async function discover() {
@@ -55,6 +76,7 @@ export function WslPicker({ disabled, distro, path, change }: {
       if (token !== request.current) return
       change(next, directory.path)
       setListing(directory)
+      if (directory.home) setHome({ guid: next.guid, path: directory.home, linked: directory.homeLinked === true })
     } catch (cause) {
       if (token === request.current) {
         change(next, folder ?? '')
@@ -71,6 +93,8 @@ export function WslPicker({ disabled, distro, path, change }: {
     if (!target) void discover()
     else if (target.distro.guid === distro?.guid && (target.folder ?? '') === path) void browse(target.distro, target.folder)
   }
+
+  const hint = distro && path ? wslDiscardHint(path, home?.guid === distro.guid ? home : null) : null
 
   return <div className="wsl-picker">
     <label htmlFor="wsl-distro">Linux distribution</label>
@@ -98,10 +122,12 @@ export function WslPicker({ disabled, distro, path, change }: {
         {!listing.folders.length && <small>No subfolders</small>}
         {listing.truncated && <small>Some folders are hidden. Enter the full path above.</small>}
       </div>}
+      {hint && <p className="fork-hint wsl-discard-hint" role="note">{hint}</p>}
     </>}
     {failure ? <div className="wsl-failure">
       <p className="input-dialog-error" role="alert" id="wsl-error">{failure.message}</p>
       <button type="button" aria-describedby="wsl-error" disabled={disabled || busy} onClick={retry}>Retry</button>
-    </div> : <p className="fork-hint">Browsing requires Linux Node.js 24 or later. To start a session, install and sign in to your agent CLI inside WSL.</p>}
+    </div> : <p className="fork-hint">Browsing requires Linux Node.js 24 or later in ~/.local/bin, /usr/local/bin, /usr/bin or /bin.
+      If it comes from nvm, link it into ~/.local/bin. To start a session, install and sign in to your agent CLI inside WSL.</p>}
   </div>
 }

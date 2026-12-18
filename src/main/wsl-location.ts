@@ -9,7 +9,8 @@ export interface WslDistribution {
 
 export interface WslLocation extends WslDistribution { root: string }
 export type WorkspaceLocation = { path: string; wsl?: never } | { path: null; wsl: WslLocation }
-export interface WslDirectory { path: string; folders: string[]; truncated: boolean }
+/** `home` is the raw Linux home folder that discard recovery uses; `homeLinked` when its real path differs. */
+export interface WslDirectory { path: string; folders: string[]; truncated: boolean; home?: string; homeLinked?: boolean }
 
 export function validDistroName(name: unknown): name is string {
   return typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(name)

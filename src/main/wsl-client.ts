@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
+import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
@@ -29,10 +30,33 @@ if (Number(version.split('.')[0]) >= 24) process.stdin.on('data', load)
 
 function nodeProblem(reason: string): Error {
   return new Error(`${reason}. Install or link native Linux Node.js 24 or later at ~/.local/bin/node. `
-    + 'Desktop searches ~/.local/bin, /usr/local/bin, /usr/bin and /bin in order, without loading your shell profile.')
+    + 'Desktop searches ~/.local/bin, /usr/local/bin, /usr/bin and /bin in order, without loading your shell profile. '
+    + 'If Node.js comes from nvm or your shell profile, open a WSL terminal where node --version shows 24 or later and run '
+    + 'mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node. The link keeps pointing at that version.')
 }
 
 type GitRequest = Extract<WslRequest, { op: 'git' }>
+
+/** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
+export class WslReadTimeout extends Error {}
+
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'clis', 'review-revision', 'meeting-changes'])
+const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
+// Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
+const MAX_EXPIRED = 64
+const WRITE_UNKNOWN = 'Its result is unknown. Rescan before trying again.'
+
+/** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
+function isRead(request: WslRequest): boolean {
+  if (request.op === 'git') return READ_GIT.has(request.channel)
+  if (request.op === 'discovery') return request.action === 'check'
+  return READ_OPS.has(request.op)
+}
+
+/** Changes in Linux. Losing one leaves its outcome unknown. */
+function isWrite(request: WslRequest): boolean {
+  return request.op === 'import-skills' || (request.op === 'git' && wslGitWrites.has(request.channel))
+}
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
  * GitService deliberately distinguishes a pending include from the same settings after following it. */
@@ -103,12 +127,19 @@ export class WslClient {
   private readonly repositories = new Map<string, string>()
   private readonly subscriptions = new Map<number, symbol>()
   private readonly discoveries = new Set<string>()
+  /** IDs of reads that timed out alone. Each may still receive exactly one late answer. */
+  private readonly expired = new Set<number>()
   private relayCall: { id: number; controller: AbortController } | undefined
 
   constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
 
   get busy(): boolean {
-    return [...this.pending.values()].some(({ request }) => request.op === 'import-skills' || (request.op === 'git' && wslGitWrites.has(request.channel)))
+    return [...this.pending.values()].some(({ request }) => isWrite(request))
+  }
+
+  /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */
+  get closed(): boolean {
+    return this.stopped !== undefined
   }
 
   private disconnected(status = ''): Error {
@@ -235,7 +266,11 @@ export class WslClient {
       return
     }
     const pending = typeof id === 'number' ? this.pending.get(id) : undefined
-    if (!pending) throw new Error('Unknown WSL response.')
+    if (!pending) {
+      // The late answer to a read that already timed out. A second copy is not expected and closes the channel.
+      if (typeof id === 'number' && this.expired.delete(id)) return
+      throw new Error('Unknown WSL response.')
+    }
     clearTimeout(pending.timer)
     this.pending.delete(id as number)
     pending.discard?.controller.abort()
@@ -307,7 +342,7 @@ export class WslClient {
         const message = `Discard ${count} change${count === 1 ? '' : 's'} in ${this.target.name}?`
         discardResult = await host.confirm(sender, message, detail, signal) && current() && this.repositories.get(args[1] as string) === repo
       } finally {
-        if (this.pending.has(id)) pending.timer = this.requestTimer(pending.request)
+        if (this.pending.has(id)) pending.timer = this.requestTimer(id, pending.request)
       }
     } catch { /* A missing window or failed activity check cannot authorize a discard. */ }
     finally { if (!this.stopped) this.child?.stdin.write(encodeFrame({ id: check, discardResult })) }
@@ -330,11 +365,33 @@ export class WslClient {
     finally { if (!this.stopped && typeof id === 'number') this.child?.stdin.write(encodeFrame({ id, approvalResult })) }
   }
 
-  private requestTimer(request: WslRequest): NodeJS.Timeout {
+  private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
     const writing = request.op === 'git' && wslGitWrites.has(request.channel)
-    return setTimeout(() => this.close(new Error(request.op === 'browse'
-      ? `Timed out reading folders in ${this.target.name}. Try again.`
-      : 'WSL timed out. Check the Linux workspace and reopen the tab.')), writing ? 660_000 : 90_000)
+    const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
+    return setTimeout(() => {
+      const pending = this.pending.get(id)
+      if (!pending) return
+      // A read changed nothing, so it can fail alone while the rest of the channel carries on.
+      if (isRead(request) && this.expired.size < MAX_EXPIRED) {
+        this.pending.delete(id)
+        this.expired.add(id)
+        pending.reject(new WslReadTimeout(message))
+        return
+      }
+      if (isWrite(request)) {
+        this.pending.delete(id)
+        pending.discard?.controller.abort()
+        pending.reject(new Error('WSL timed out during this change. ' + WRITE_UNKNOWN))
+      }
+      this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
+    }, writing ? 660_000 : 90_000)
+  }
+
+  private armIdle(): void {
+    if (!this.stopped && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+      clearTimeout(this.idle)
+      this.idle = setTimeout(() => this.close(), 30_000).unref()
+    }
   }
 
   async call<T extends WslRequest>(request: T, beforeSend?: () => void): Promise<WslResponse<T>> {
@@ -345,28 +402,28 @@ export class WslClient {
     try {
       await (this.connecting ??= this.start())
       if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
-      if (this.pending.size >= 128) throw new Error('WSL is busy. Try again.')
+      // Reads that timed out may still be running in Linux, so they count against the limit until answered.
+      if (this.pending.size + this.expired.size >= 128) throw new Error('WSL is busy. Try again.')
       const id = ++this.nextId
       const frame = encodeFrame({ id, request })
       beforeSend?.()
       return await new Promise<WslResponse<T>>((resolve, reject) => {
-        const timer = this.requestTimer(request)
+        const timer = this.requestTimer(id, request)
         const state = subscription ? { discard: { subscription, controller: new AbortController(), prompted: false } } : {}
         this.pending.set(id, { timer, request, ...state, resolve: result => resolve(result as WslResponse<T>), reject })
         this.child!.stdin.write(frame)
       })
     } finally {
-      if (!this.stopped && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
-        clearTimeout(this.idle)
-        this.idle = setTimeout(() => this.close(), 30_000).unref()
-      }
+      this.armIdle()
     }
   }
 
   async git(sender: number, channel: string, args: unknown[]): Promise<unknown> {
     if (channel === 'turns') return { available: false, turns: [] }
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
-    if (channel !== 'open' && channel !== 'close' && !this.subscriptions.has(sender)) throw new Error('Reopen the WSL Git tab to reconnect.')
+    // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
+    // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
+    if (channel !== 'open' && channel !== 'close' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
     if (channel === 'close' || channel === 'open' || channel === 'cancel') {
       for (const { request, discard } of this.pending.values()) {
         if (discard && request.op === 'git' && (channel === 'cancel' ? request.args[1] === args[1] : request.sender === sender)) {
@@ -390,11 +447,19 @@ export class WslClient {
     if (this.subscriptions.has(sender)) void this.git(sender, 'close', [this.profileId]).catch(() => {})
   }
 
-  async discovery(request: Extract<WslRequest, { op: 'discovery' }>): Promise<string | null> {
-    if (request.action === 'start') this.discoveries.add(request.key)
+  /** A live scan keeps this channel from idling out. A restored scan counts too, and a check that times out keeps it. */
+  async discovery<T extends Extract<WslRequest, { op: 'discovery' }>>(request: T): Promise<WslResponse<T>> {
+    if (request.action === 'start' || (request.action === 'check' && request.snapshot)) this.discoveries.add(request.key)
     if (request.action === 'cancel') this.discoveries.delete(request.key)
     try { return await this.call(request) }
-    catch (error) { this.discoveries.delete(request.key); throw error }
+    catch (error) {
+      if (request.action === 'start') {
+        this.discoveries.delete(request.key)
+        // call() checked for idleness while the key was still held. A failed start leaves nothing to keep the channel.
+        this.armIdle()
+      }
+      throw error
+    }
   }
 
   close(reason = this.disconnected()): void {
@@ -405,8 +470,15 @@ export class WslClient {
     this.cancelStart?.(reason)
     this.cancelStart = undefined
     clearTimeout(this.idle)
-    for (const { timer, reject, discard } of this.pending.values()) { clearTimeout(timer); discard?.controller.abort(); reject(reason) }
+    // A change that was sent may have finished in Linux. Never let its error suggest it simply failed.
+    const unknown = new Error('WSL disconnected during this change. ' + WRITE_UNKNOWN)
+    for (const { timer, reject, discard, request } of this.pending.values()) {
+      clearTimeout(timer)
+      discard?.controller.abort()
+      reject(isWrite(request) ? unknown : reason)
+    }
     this.pending.clear()
+    this.expired.clear()
     const child = this.child
     if (child && child.exitCode === null) {
       child.stdin.end()

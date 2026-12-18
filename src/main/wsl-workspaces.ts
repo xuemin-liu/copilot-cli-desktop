@@ -3,11 +3,17 @@ import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslDiscardHost } from './wsl-client.js'
 import { validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
+import type { WslDiscoverySource } from './wsl-session.js'
+
+type ClientFactory = (profileId: string, target: WslLocation, options: ConstructorParameters<typeof WslClient>[2]) => WslClient
 
 export class WslWorkspaces {
   private readonly projects = new Map<string, WslClient>()
   private readonly stores = new Map<string, GitTrustStore>()
-  private readonly pickers = new Set<WslClient>()
+  /** One folder-picker connection per distribution, reused across listings until it idles out. */
+  private readonly pickers = new Map<string, WslClient>()
+  private readonly claims = new Map<string, Set<string>>()
+  private readonly createClient: ClientFactory
   private stopped = false
 
   constructor(private readonly options: {
@@ -15,23 +21,39 @@ export class WslWorkspaces {
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress', value: unknown): void
-  }) {}
+    /** Tests replace the worker connection. */
+    createClient?: ClientFactory
+  }) {
+    this.createClient = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
+  }
+
+  private picker(distribution: WslDistribution): WslClient {
+    const key = distribution.guid + ':' + distribution.name
+    const existing = this.pickers.get(key)
+    if (existing && !existing.closed) return existing
+    const picker: WslClient = this.createClient('picker', { name: distribution.name, guid: distribution.guid, root: '/' }, {
+      disconnected: () => { if (this.pickers.get(key) === picker) this.pickers.delete(key) },
+    })
+    this.pickers.set(key, picker)
+    return picker
+  }
 
   async browse(distribution: unknown, path: unknown): Promise<WslDirectory & { target: WslLocation }> {
     if (this.stopped || !validDistribution(distribution) || (path !== null && !validLinuxRoot(path))) {
       throw new Error('Choose a WSL distribution and an absolute Linux folder.')
     }
     const { name, guid } = distribution
-    const picker = new WslClient('picker', { name, guid, root: '/' })
-    this.pickers.add(picker)
-    try {
-      const listing = await picker.call({ op: 'browse', path })
-      if (!validLinuxRoot(listing.path)) throw new Error('Invalid Linux folder.')
-      return { ...listing, target: { name, guid, root: listing.path } }
-    } finally {
-      this.pickers.delete(picker)
+    const picker = this.picker(distribution)
+    const listing = await picker.call({ op: 'browse', path })
+    if (!listing || typeof listing !== 'object' || !validLinuxRoot(listing.path)) {
+      // Never keep a connection warm after it returned something unexpected.
       picker.close()
+      throw new Error('Invalid Linux folder.')
     }
+    const { path: folder, folders, truncated } = listing
+    // The home folder only drives hints. A bad value hides them instead of failing the listing.
+    const home = validLinuxRoot(listing.home) && typeof listing.homeLinked === 'boolean' ? { home: listing.home, homeLinked: listing.homeLinked } : {}
+    return { path: folder, folders, truncated, ...home, target: { name, guid, root: folder } }
   }
 
   private trust(distribution: WslDistribution): GitTrustStore {
@@ -50,7 +72,7 @@ export class WslWorkspaces {
     const existing = this.projects.get(id)
     if (existing && existing.target.name === target.name && wslKey(existing.target) === wslKey(target)) return existing
     existing?.close()
-    const client = new WslClient(id, target, {
+    const client: WslClient = this.createClient(id, target, {
       trust: this.trust(target),
       discard: this.options.discard,
       notify: (sender, event, value) => {
@@ -60,6 +82,21 @@ export class WslWorkspaces {
     })
     this.projects.set(id, client)
     return client
+  }
+
+  /** The workspace's open connection for its current folder, if any. Never creates or starts one. */
+  existing(id: string): WslClient | undefined {
+    const target = this.options.profile(id)?.wsl
+    const client = this.projects.get(id)
+    return !this.stopped && target && client && !client.closed && client.target.name === target.name
+      && wslKey(client.target) === wslKey(target) ? client : undefined
+  }
+
+  /** How a Linux session-ID discovery in this workspace reaches the worker, wherever the connection is now. */
+  discoverySource(id: string, taken: () => string[]): WslDiscoverySource {
+    let claims = this.claims.get(id)
+    if (!claims) this.claims.set(id, claims = new Set())
+    return { current: () => this.forProfile(id), existing: () => this.existing(id), taken, claims }
   }
 
   git(id: string, sender: number, channel: string, args: unknown[]): Promise<unknown> | undefined {
@@ -76,6 +113,6 @@ export class WslWorkspaces {
   remove(id: string): void { this.projects.get(id)?.close() }
   dispose(): void {
     this.stopped = true
-    for (const client of [...this.pickers, ...this.projects.values()]) client.close()
+    for (const client of [...this.pickers.values(), ...this.projects.values()]) client.close()
   }
 }

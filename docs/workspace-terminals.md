@@ -8,7 +8,10 @@ selection or recent output. No destination session needs to be selected.
 Local terminals open PowerShell on Windows or the configured shell on macOS/Linux in the owning session’s working folder or worktree. Workspace shells default to the project folder. Splits and reconnects reuse the tab’s starting folder.
 In a Windows project, WSL opens the default distribution or the distribution you enter. In a
 [WSL workspace](../README.md#wsl-workspaces), **WSL terminal** opens the selected Linux folder in that
-workspace’s distribution. Splits and restarts use the same folder and distribution. **SSH** offers saved MyTerminal connections
+workspace’s distribution. Splits and restarts use the same folder and distribution. That terminal starts with
+`PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin` and runs your shell as an interactive shell that is not a login
+shell, so `.bashrc` or `.zshrc` can extend the path. Agent CLIs in that workspace read neither file. Link tools such
+as nvm's Node.js into `~/.local/bin` for them. **SSH** offers saved MyTerminal connections
 with password/private-key authentication and optional jump hosts. Credentials use the OS credential store;
 the renderer receives presence flags, not saved passwords. New or changed host fingerprints require verification.
 The **OpenSSH (native)** form remains available for existing config aliases and native authentication prompts.

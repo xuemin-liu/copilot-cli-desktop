@@ -714,6 +714,45 @@ test('panels share recovery, discard old results, and allow Rescan after a faile
   assert.equal(closeCalls, 1)
 })
 
+test('a WSL connection that drops under the panel reopens once and never repeats the failed change', async () => {
+  // Rescan and a write both reach a replacement WSL client without a subscription. Either may report it first.
+  for (const order of ['write-first', 'rescan-first'] as const) {
+    const view: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+    const freshView = { ...view, notes: ['fresh'] }
+    const missing = () => new Error("Error invoking remote method 'desktop:git-stage': Error: " + GIT_SUBSCRIPTION_MISSING)
+    let openCalls = 0
+    let rescanCalls = 0
+    let writes = 0
+    const ipc: GitPanelIpcClient = {
+      gitOpen: async () => (++openCalls === 1 ? view : freshView),
+      gitRescan: async () => { rescanCalls++; if (openCalls < 2) throw missing(); return freshView },
+      gitClose: async () => undefined,
+      onGitChanged: () => () => undefined,
+    }
+    const panel = { generation: 0, view: null as GitProjectView | null, error: null as string | null, reconnecting: false }
+    const sub = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), new Map())
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(panel.view, view)
+    const generation = panel.generation
+    const write = async () => { writes++; throw missing() }
+    const failedWrite = () => write().catch((cause: unknown) => sub.reportError(cause, generation))
+    if (order === 'write-first') {
+      assert.equal(await failedWrite(), true)
+      await sub.rescan()
+    } else {
+      await Promise.all([sub.rescan(), failedWrite()])
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(openCalls, 2, order)
+    assert.equal(rescanCalls, 1, order)
+    assert.equal(writes, 1, order)
+    assert.equal(panel.view, freshView, order)
+    assert.equal(panel.error, null, order)
+    assert.equal(panel.reconnecting, false, order)
+    sub.dispose()
+  }
+})
+
 test('an active cancelled Git open is retried once', async () => {
   let attempts = 0
   let error: string | null = null
