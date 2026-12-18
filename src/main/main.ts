@@ -2554,12 +2554,12 @@ function popOutSessionTab(tabId: string, focus = true): void {
   window.on('restore', recomputeGitPause)
   window.on('focus', () => {
     if (!multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
-    if (tabsState.activeTabId !== tabId) selectSessionInMain(tabId, false)
+    if (activeWorkspaceRegularTabId() !== tabId) selectSessionInMain(tabId, false)
     gitService?.requestRefresh(tab.workspaceProfileId)
   })
   window.once('ready-to-show', () => {
     if (window.isDestroyed() || shuttingDown()) return
-    if (focus && (!multipleDocuments || tabsState.activeTabId === tabId)) focusSessionWindow(window)
+    if (focus && (!multipleDocuments || activeWorkspaceRegularTabId() === tabId)) focusSessionWindow(window)
     else window.showInactive()
   })
   let closing = false
@@ -14110,7 +14110,7 @@ ipcMain.handle('desktop:new-session-from-window', event => {
   assertTrustedIpcSender(event)
   const id = sessionWindowId(event.sender)
   if (!multipleDocuments || !id || shuttingDown()) return
-  if (tabsState.activeTabId !== id) selectSessionInMain(id, false)
+  if (activeWorkspaceRegularTabId() !== id) selectSessionInMain(id, false)
   requestNewSession(false)
 })
 ipcMain.handle('desktop:pop-out-tab', (event, tabId: unknown) => {
@@ -15568,8 +15568,11 @@ ipcMain.handle('desktop:git-resolve', (event, profileId: unknown, repoId: unknow
     || !isSessionTabId(tabId) || typeof text !== 'string' || text.trim() === '') throw new Error('Invalid session task')
   // Only the window that shows the session's terminal may type into it, as for its keystrokes.
   if (!ownsSessionTerminal(event, tabId)) return { result: 'refused', message: 'This session is open in another window.' }
-  if (tabId !== tabsState.activeTabId || profileId !== desktopConfig.activeProfileId
-    || tabsState.tabs.find(tab => tab.id === tabId)?.workspaceProfileId !== profileId) {
+  const actor = documentActor(event.sender)
+  const current = multipleDocuments
+    ? actor?.sessionId === tabId && actor.profileId === profileId
+    : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === profileId
+  if (!current) {
     return { result: 'refused', message: 'The current session changed. Try the task again in the current session.' }
   }
   const service = gitServiceInstance()

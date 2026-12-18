@@ -51,6 +51,7 @@ interface Harness {
   watchedFile(id: string): string | null
   folderRevision(profileId: string, id: string, owner: string): number
   simulateDocumentGit(): { writing: boolean; writeDuringFlush: boolean; flushes: string[] }
+  mockDocumentRepo(tabId: string): void
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
   openSettings(platform: NodeJS.Platform): Promise<void>
@@ -596,6 +597,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           folderRevision: (profileId, id, owner) => projectTools().workspaceFolderSelection(profileId, id, 'folder', owner).openRevision,
+          mockDocumentRepo(tabId) {
+            gitServiceInstance().repoFolder = sender => {
+              if (sender !== sessionWindows.get(tabId).webContents.id) throw new Error('Unknown Git subscriber')
+              return app.getPath('userData')
+            }
+          },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
             const options = projectTools().options
@@ -2793,6 +2800,48 @@ test('pop-out transfers terminal ownership, focuses one window, and docks withou
   const quitCalls = harness.quitCalls()
   harness.windowFor().close()
   assert.equal(harness.quitCalls(), quitCalls + 1, 'closing main with auxiliary windows still requests app quit')
+}))
+
+test('document focus and New session reselect the workspace even when the launcher retained the tab ID', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const empty = createWorkspaceProfile(join(directory, 'empty'))
+  await mkdir(empty.path!)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile, empty], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  h.setUnresolvedCopilot()
+  const selectEmpty = async () => {
+    const state = await h.request('desktop:activate-profile', empty.id)
+    assert.equal(state.activeProfileId, empty.id)
+    assert.equal(state.activeTabId, id)
+  }
+  await selectEmpty()
+  h.windowFor(id).emit('focus')
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+  await selectEmpty()
+  await h.requestIn(id, 'desktop:new-session-from-window')
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+  assert.ok(h.windowFor().messages.some(message => message.channel === 'desktop:new-session-request'))
+}))
+
+test('Resolve with Copilot uses the Git document owner even when another session is active', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = (await h.createMain()).activeTabId!
+  const other = (await h.createMain()).activeTabId!
+  h.mockDocumentRepo(first)
+  h.spawns[0]!.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  const resolve = (sender: string, project = profile.id) => h.requestIn(sender, 'desktop:git-resolve', project, 'repo-1', first, 'Resolve conflicts')
+  assert.equal((await resolve(other)).result, 'refused')
+  assert.equal((await resolve(first, '0123456789abcdef')).result, 'refused')
+  assert.deepEqual(h.spawns[0]!.written, [])
+  assert.equal((await resolve(first)).result, 'sent')
+  assert.match(h.spawns[0]!.written.join(''), /Resolve conflicts/)
+  assert.deepEqual(h.spawns[1]!.written, [])
+  assert.equal((await h.request('desktop:get-state')).activeTabId, other)
 }))
 
 test('document mode switches live windows, keeps closed documents unowned and preserves processes', async () => fixture(async (h, directory) => {
