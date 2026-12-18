@@ -153,6 +153,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   listSessionWorktrees: (profileId) => ipcRenderer.invoke('desktop:list-session-worktrees', profileId),
   listSessionClis: profileId => ipcRenderer.invoke('desktop:list-session-clis', profileId),
   createTabWithAttachments: (title, options) => ipcRenderer.invoke('desktop:create-tab-with-attachments', title ?? null, options ?? null),
+  newSessionFromWindow: () => ipcRenderer.invoke('desktop:new-session-from-window'),
   onNewSessionRequest: (listener) => {
     const handler = (_event, attachments) => listener(attachments === true)
     ipcRenderer.on('desktop:new-session-request', handler)
@@ -249,6 +250,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   meetingHostInvite: (folder, short) => ipcRenderer.invoke('desktop:meeting-host-invite', folder, short),
   resizeTab: (tabId, cols, rows) => ipcRenderer.invoke('desktop:resize-tab', tabId, cols, rows),
   getTabBacklog: (tabId) => ipcRenderer.invoke('desktop:get-tab-backlog', tabId),
+  fanOutPaste: (tabId, prompt) => ipcRenderer.invoke('desktop:fan-out-paste', tabId, prompt),
   fanOutReadiness: (tabId) => ipcRenderer.invoke('desktop:fan-out-readiness', tabId),
   getTabSnapshot: (tabId) => ipcRenderer.invoke('desktop:get-tab-snapshot', tabId),
   openSettings: () => ipcRenderer.invoke('desktop:open-settings'),

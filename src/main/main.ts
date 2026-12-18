@@ -494,9 +494,15 @@ function projectTools(): ProjectToolService {
   return projectToolService ??= new ProjectToolService({
     shuttingDown,
     userData: app.getPath('userData'), owner: () => mainWindow,
+    multipleDocuments: () => multipleDocuments,
+    documentWindow: (profileId, ownerId) => {
+      const tab = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId)
+      return tab ? sessionWindows.get(tab.id) ?? null : null
+    },
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
     session: id => tabsState.tabs.find(tab => tab.id === id),
     currentSession: () => {
+      if (multipleDocuments) return null
       const profileId = desktopConfig.activeProfileId
       const rawActive = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId) ?? null
       if (rawActive?.tempReviewer) {
@@ -518,7 +524,7 @@ function projectTools(): ProjectToolService {
     activateProject: activateToolProject,
     ownerPanelShown: (profileId, ownerId) => {
       const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
-      return !owner || !sessionWindows.has(owner.id)
+      return multipleDocuments || !owner || !sessionWindows.has(owner.id)
     },
     deliverPrompt: (window, profileId, sessionId, text, current) => {
       const paste = taskPasteSequence(text)
@@ -538,7 +544,12 @@ function projectTools(): ProjectToolService {
     browserOptions: () => ({ history: sharedBrowserHistory(), sitePermissions: sharedSitePermissions(), zoom: sharedBrowserZoom(), reportError: logBrowserError,
       onAppShortcut: name => { if (name === 'git-toggle') { toggleGitPanel(); return true } return false } }),
     changed: () => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.state())
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.panelState())
+      if (multipleDocuments) for (const window of sessionWindows.values()) {
+        if (window.isDestroyed()) continue
+        const actor = documentActor(window.webContents)
+        if (actor) window.webContents.send('desktop:tools-changed', projectToolService?.panelState(actor))
+      }
       notifyToolWindows()
     },
     error: error => logBrowserError(String(error)),
@@ -550,7 +561,8 @@ async function activateToolProject(id: string, ownerId?: string): Promise<void> 
   const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === id && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
   if (owner) {
     lastDockedToolSession.set(id, owner.id)
-    selectSessionInMain(owner.id)
+    if (multipleDocuments) activateSessionTab(owner.id)
+    else selectSessionInMain(owner.id)
   }
 }
 
@@ -590,9 +602,9 @@ async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promis
  * Ask a tool window to save the current Git draft or terminal view before it moves.
  * True when saved or nothing was owed (still loading, or the window closed another way meanwhile); false after 2 s.
  */
-async function requestToolWindowFlush(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+async function requestToolWindowFlush(entry: Pick<ToolWindowEntry<BrowserWindow>, 'window' | 'kind'>): Promise<boolean> {
   // A window still loading has nothing typed in it: what main keeps is already the latest.
-  if ((entry.kind !== 'git' && !isTerminalKind(entry.kind)) || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
+  if ((entry.kind !== 'panel' && entry.kind !== 'git' && !isTerminalKind(entry.kind)) || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
   const requestId = randomUUID()
   return new Promise<boolean>(resolve => {
     const settle = (value: boolean): void => {
@@ -706,7 +718,8 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
       buttons: ['Cancel', 'Add to prompt'], defaultId: 0, cancelId: 0, noLink: true })
     if (response !== 1) return { result: 'cancelled' }
     if (!live()) return refused('The tool or its target session changed during confirmation.')
-    const destination = sessionWindows.get(target.id) ?? mainWindow
+    if (multipleDocuments && !sessionWindows.has(target.id)) openDocument(target.id)
+    const destination = terminalWindow(target.id)
     if (!destination || destination.isDestroyed()) return refused('The target session window is unavailable.')
     if (!sessionWindows.has(target.id)) selectSessionInMain(target.id)
     const recipient = destination.webContents
@@ -718,6 +731,7 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
         recipient.off('destroyed', gone)
         recipient.off('render-process-gone', gone)
         recipient.off('did-start-navigation', gone)
+        recipient.off('did-finish-load', deliver)
         window.off('closed', gone)
         resolve(result)
       }
@@ -725,10 +739,13 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
       const timer = setTimeout(() => finish(refused('The target prompt did not acknowledge the request.')), 3_000)
       recipient.once('destroyed', gone)
       recipient.once('render-process-gone', gone)
-      recipient.once('did-start-navigation', gone)
+      const deliver = (): void => {
+        recipient.once('did-start-navigation', gone)
+        recipient.send('desktop:tool-prompt-request', id, target.id)
+      }
       window.once('closed', gone)
       pendingToolPrompts.set(id, { sender: recipient, tabId: target.id, accept: () => {
-        if (!live() || (sessionWindows.get(target.id) ?? mainWindow) !== destination) {
+        if (!live() || terminalWindow(target.id) !== destination) {
           finish(refused('The target session changed before it accepted the paste.')); return false
         }
         if (!session.bracketedPaste || heldInput.has(target.id) || sessionDialogMayBeOpen(target.id)) {
@@ -748,7 +765,9 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
         focusSessionWindow(destination)
         return true
       } })
-      recipient.send('desktop:tool-prompt-request', id, target.id)
+      // A confirmed insertion can reopen a closed document. Wait for its listener to be installed.
+      if (recipient.isLoading()) recipient.once('did-finish-load', deliver)
+      else deliver()
     })
   } finally { requestingToolPrompts.delete(busyKey) }
 }
@@ -794,13 +813,15 @@ function gitWindowShown(): boolean {
 }
 /** Git refreshes while the main window or a Git tab's window is on screen, and pauses when none is. */
 function recomputeGitPause(): void {
-  const paused = !mainWindowShown() && !gitWindowShown()
+  const paused = !mainWindowShown() && !gitWindowShown() && !(multipleDocuments &&
+    [...sessionWindows.values()].some(window => !window.isDestroyed() && window.isVisible() && !window.isMinimized()))
   gitService?.setPaused(paused)
   wsl.pause(paused)
 }
 /** The main window or a tool tab's window, by its webContents id. */
 function shellWindowByContentsId(id: number): BrowserWindow | null {
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id) return mainWindow
+  if (multipleDocuments) for (const window of sessionWindows.values()) if (!window.isDestroyed() && window.webContents.id === id) return window
   return toolWindows.list().find(entry => entry.window.webContents.id === id)?.window ?? null
 }
 function createToolWindow(profileId: string, tabId: string, kind: string, saved: ToolWindowBounds | undefined, atCursor: boolean): BrowserWindow {
@@ -854,6 +875,10 @@ const sharedBrowserZoom = (): BrowserZoom => browserZoom ??= new BrowserZoom(joi
 const lastDockedToolSession = new Map<string, string>()
 const lastFocusedWorkspaceTab = new Map<string, string>()
 let focusedPeekTabId: string | null = null
+// Only the saved mode controls window ownership. Config may be tentative while a write is pending.
+let multipleDocuments = false
+let switchingDocuments = false
+let waitingForLauncher = false
 const sessionWindows = new Map<string, BrowserWindow>()
 
 function validatedLastDockedSession(profileId: string | null): string | null {
@@ -861,7 +886,7 @@ function validatedLastDockedSession(profileId: string | null): string | null {
   const cached = lastDockedToolSession.get(profileId)
   if (!cached) return null
   const tab = tabsState.tabs.find((candidate) => candidate.id === cached)
-  if (!tab || tab.tempReviewer || tab.reviewer || tab.workspaceProfileId !== profileId || sessionWindows.has(tab.id)) return null
+  if (multipleDocuments || !tab || tab.tempReviewer || tab.reviewer || tab.workspaceProfileId !== profileId || sessionWindows.has(tab.id)) return null
   return tab.id
 }
 
@@ -937,6 +962,7 @@ let settingsWarning: string | undefined
 
 function useSettingsSnapshot(snapshot: DesktopConfigReadSnapshot, writesBlocked: boolean): void {
   desktopConfig = snapshot.config
+  multipleDocuments = desktopConfig.multipleDocuments
   configWritesBlocked = writesBlocked || !!snapshot.readOnlyReason
   settingsWarning = snapshot.readOnlyReason ?? (writesBlocked ? 'Settings are read-only until recovery is complete.' : undefined)
   workspaceUpgradeSource = snapshot.upgradeWorkspaceDefaults ? snapshot.rawBytes ?? undefined : undefined
@@ -1010,6 +1036,15 @@ function toggleGitPanel(): void {
   const window = mainWindow
   if (window && !window.isDestroyed()) window.webContents.send('desktop:git-toggle')
 }
+function installGitShortcut(window: BrowserWindow): void {
+  // Intercept Ctrl+Shift+G before the CLI can receive ^G. Manual pop-outs have no Git panel.
+  window.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !input.shift || !(input.control || input.meta)) return
+    if (input.key.toLowerCase() !== 'g' || (window !== mainWindow && !documentActor(window.webContents))) return
+    event.preventDefault()
+    window.webContents.send('desktop:git-toggle')
+  })
+}
 /** Ask the main window for its new-session dialog, where the session is named before it starts (menu and tray). */
 // Mirrors the renderer's saved choice so the View menu can check the right items.
 let sidebarView: SidebarView = { group: 'workspace', order: 'manual' }
@@ -1028,14 +1063,14 @@ function requestSessionHistory(): void {
 }
 
 /**
- * The main window routes both tab shortcuts by focus. A detached session routes Close by focus as well.
+ * The main window and document windows route both tab shortcuts by focus. A manual pop-out routes Close.
  * Only the page knows which, so a menu accelerator hands the key to it. Answers false when there is no page to ask.
  */
 function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | undefined): boolean {
   if (!triggeredByAccelerator) return false
   const window = BrowserWindow.getFocusedWindow()
   if (!window || window.isDestroyed()) return false
-  if (window !== mainWindow && (key !== 'w' || !sessionWindowId(window.webContents))) return false
+  if (window !== mainWindow && ((key !== 'w' && !multipleDocuments) || !sessionWindowId(window.webContents))) return false
   window.webContents.send('desktop:tab-shortcut-request', key)
   return true
 }
@@ -2208,7 +2243,7 @@ function workflowViews(): import('./workflow-types.js').WorkflowTask[] {
 }
 
 function navigableSessionIds(): ReadonlySet<string> {
-  return new Set(tabsState.tabs.filter(tab => !sessionWindows.has(tab.id) && !tab.tempReviewer).map(tab => tab.id))
+  return new Set(tabsState.tabs.filter(tab => (multipleDocuments || !sessionWindows.has(tab.id)) && !tab.tempReviewer).map(tab => tab.id))
 }
 
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
@@ -2246,6 +2281,7 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
       back: sessionNavigation.canMove('back', navigable),
       forward: sessionNavigation.canMove('forward', navigable),
     },
+    multipleDocuments,
     poppedOutTabIds: [...sessionWindows.keys()],
     ...(windowSessionId ? { windowSessionId } : {}),
     profiles: state.profiles.map((profile) => ({ ...profile, tabs: profile.tabs.map((tab) => ({ ...tab })) })),
@@ -2339,10 +2375,22 @@ function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefin
 // Ownership changes synchronously, before either renderer processes its next
 // state update. Ignore stale input/resize messages from the previous terminal.
 function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
-  return (sessionWindows.get(tabId) ?? mainWindow)?.webContents === event.sender
+  return terminalWindow(tabId)?.webContents === event.sender
+}
+
+function terminalWindow(tabId: string): BrowserWindow | null {
+  const tab = tabsState.tabs.find(entry => entry.id === tabId)
+  return sessionWindows.get(tabId) ?? (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer ? null : mainWindow)
+}
+
+function assertSessionCommandSender(event: IpcMainInvokeEvent, tabId: string): void {
+  if (multipleDocuments && event.sender !== mainWindow?.webContents && sessionWindows.get(tabId)?.webContents !== event.sender) {
+    throw new Error('This session belongs to another window')
+  }
 }
 
 function mainChatOwnerTabId(): string | undefined {
+  if (multipleDocuments) return undefined
   const { main } = visibleSessionTabs(tabsState, null, desktopConfig.activeProfileId)
   return main && !sessionWindows.has(main.id) ? main.id : undefined
 }
@@ -2375,38 +2423,119 @@ function focusSessionWindow(window: BrowserWindow): void {
   window.focus()
 }
 
-function popOutSessionTab(tabId: string): DesktopState {
+// Open on a creation or explicit selection, never as a side effect of a state broadcast.
+// A closed or crashed document stays closed even as its CLI continues producing output.
+function openDocument(tabId: string, focus = true): void {
+  const tab = tabsState.tabs.find(entry => entry.id === tabId)
+  if (waitingForLauncher || !multipleDocuments || !tab || tab.tempReviewer || tab.reviewer || shuttingDown()) return
+  try { popOutSessionTab(tabId, focus) }
+  catch (error) { operationNotice('Could not open session window: ' + String(error)) }
+}
+
+function destroySessionWindow(id: string): void {
+  const window = sessionWindows.get(id)
+  if (window && !window.isDestroyed()) {
+    const actor = documentActor(window.webContents)
+    if (actor) projectToolService?.resetDocument(actor.ownerId)
+  }
+  sessionWindows.delete(id)
+  window?.destroy()
+}
+
+let modeTransition = Promise.resolve()
+function changeDocumentMode(enabled: boolean): Promise<void> {
+  const apply = async (): Promise<void> => {
+    if (multipleDocuments === enabled || shuttingDown()) return
+    const sources = enabled ? [mainWindow] : [...sessionWindows.values()]
+    await Promise.all(sources.map(async window => {
+      if (window && !await requestToolWindowFlush({ window, kind: 'panel' })) {
+        operationNotice('Some terminal history or Git drafts could not be transferred.')
+      }
+    }))
+    if (shuttingDown()) return
+    switchingDocuments = true
+    try {
+      projectToolService?.resetDocument()
+      multipleDocuments = enabled
+      if (enabled) {
+        for (const tab of tabsState.tabs) {
+          if (tab.status !== 'dormant' || tab.id === tabsState.activeTabId) openDocument(tab.id, false)
+        }
+      } else {
+        for (const id of sessionWindows.keys()) destroySessionWindow(id)
+        restoreMainWindow()
+      }
+      projectToolService?.showProject(desktopConfig.activeProfileId)
+      broadcastState()
+      refreshMenus()
+      recomputeGitPause()
+    } finally { switchingDocuments = false }
+  }
+  modeTransition = modeTransition.then(apply, apply)
+  return modeTransition
+}
+
+function popOutSessionTab(tabId: string, focus = true): void {
   if (shuttingDown()) throw new Error('The application is shutting down')
   const tab = tabsState.tabs.find(tab => tab.id === tabId)
   if (!tab) throw new Error('Unknown session tab')
   if (tab.tempReviewer) throw new Error('Temporary reviewer sessions cannot be opened in a separate window')
   if (tab.reviewer) throw new Error('Sandboxed PR review sessions cannot be opened in a separate window')
   const existing = sessionWindows.get(tabId)
-  if (existing) { focusSessionWindow(existing); return snapshot() }
+  if (existing) { if (focus) focusSessionWindow(existing); return }
   const window = new BrowserWindow({
-    width: 1000, height: 760, minWidth: 500, minHeight: 360,
+    width: multipleDocuments ? 1200 : 1000, height: 760, minWidth: 500, minHeight: 360,
     show: false, backgroundColor: '#0b1020', icon: iconPath(),
     title: `${tab.title} — Copilot CLI Desktop`,
     webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
   })
   sessionWindows.set(tabId, window)
   hardenPopoutWindow(window)
+  installGitShortcut(window)
   window.webContents.on('render-process-gone', () => {
     if (!window.isDestroyed()) window.destroy()
   })
-  window.once('ready-to-show', () => { if (!window.isDestroyed()) focusSessionWindow(window) })
+  window.webContents.on('will-frame-navigate', event => {
+    if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
+  })
+  window.on('show', recomputeGitPause)
+  window.on('hide', recomputeGitPause)
+  window.on('minimize', recomputeGitPause)
+  window.on('restore', recomputeGitPause)
+  window.on('focus', () => {
+    if (!multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
+    if (tabsState.activeTabId !== tabId) selectSessionInMain(tabId, false)
+    gitService?.requestRefresh(tab.workspaceProfileId)
+  })
+  window.once('ready-to-show', () => {
+    if (window.isDestroyed() || shuttingDown()) return
+    if (focus && (!multipleDocuments || tabsState.activeTabId === tabId)) focusSessionWindow(window)
+    else window.showInactive()
+  })
+  let closing = false
+  window.on('close', event => {
+    if (!multipleDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
+    event.preventDefault()
+    if (closing) return
+    closing = true
+    void requestToolWindowFlush({ window, kind: 'panel' }).then(saved => {
+      if (!saved) operationNotice('Some terminal history or Git drafts could not be transferred.')
+      if (!window.isDestroyed()) window.destroy()
+    })
+  })
   window.on('closed', () => {
     if (sessionWindows.get(tabId) !== window) return
     sessionWindows.delete(tabId)
-    if (!shuttingDown() && tabsState.tabs.some(tab => tab.id === tabId)) activateSessionTab(tabId)
+    projectToolService?.resetDocument(tab.browserProfileId ?? tabId)
+    recomputeGitPause()
+    if (!multipleDocuments && !shuttingDown() && tabsState.tabs.some(tab => tab.id === tabId)) activateSessionTab(tabId)
     else broadcastState()
   })
-  broadcastState()
+  if (!switchingDocuments) broadcastState()
   observe(window.loadFile(rendererPath('index.html')).catch(error => {
     if (!window.isDestroyed()) window.destroy()
     throw error
   }), 'Could not open session window')
-  return snapshot()
 }
 
 function dockSessionTab(tabId: string): DesktopState {
@@ -2651,7 +2780,7 @@ async function promptForWindowClose(window: BrowserWindow): Promise<void> {
       type: 'question',
       title: 'Close Copilot CLI Desktop',
       message: 'What should happen when this window closes?',
-      detail: canMinimizeToTray
+      detail: multipleDocuments ? 'Exiting stops every session, including sessions in other windows.' : canMinimizeToTray
         ? 'Minimizing keeps Copilot sessions running. Windows may place the app icon under Show hidden icons in the notification area.'
         : 'The tray icon is disabled, so the application cannot remain available in the notification area.',
       buttons,
@@ -2766,7 +2895,7 @@ function rebuildTrayMenu(): void {
       enabled: !shuttingDown() && activeTabIsRestartable(),
       click: () => {
         const targetId = activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
-        if (targetId && activeTabIsRestartable()) observe(restartSessionTab(targetId), 'Could not restart session tab')
+        if (targetId && activeTabIsRestartable()) observe(restartFromWindow(targetId), 'Could not restart session tab')
       },
     },
     {
@@ -3103,6 +3232,7 @@ let fanOutRunning = false
  * starts the next one blind. The prompt is not sent here: the renderer pastes it into each prompt box once the session is
  * ready, and the person presses Enter in each.
  */
+const pendingFanOutPastes = new WeakSet<PtySession>()
 async function fanOutSessions(profile: WorkspaceProfile, label: string, count: number): Promise<FanOutResult> {
   if (profile.wsl) throw new Error('Fan out requires a local workspace.')
   if (fanOutRunning) throw new Error('A fan-out is already starting sessions; wait for it to finish')
@@ -3123,6 +3253,8 @@ async function fanOutSessions(profile: WorkspaceProfile, label: string, count: n
       const created = createdId === null ? undefined : tabsState.tabs.find((tab) => tab.id === createdId)
       if (!created) { stopped = 'The session tab could not be found after it started.'; break }
       tabIds.push(created.id)
+      const session = managedTabs.get(created.id)?.session
+      if (session && multipleDocuments) pendingFanOutPastes.add(session)
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === created.id ? { ...tab, fanOutLabel: label,fanOutGroupId:comparisonGroup } : tab) }
       syncTabState()
       broadcastState()
@@ -3282,7 +3414,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     tabsState = touchTab(tabsState, id)
     scheduleActivityBroadcast()
     observe(sessionLogs.write(id, chunk), 'Could not write session log')
-    const window = sessionWindows.get(id) ?? mainWindow
+    const window = terminalWindow(id)
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-output', { tabId: id, data: chunk, sequence })
   })
   session.on('session-id', (sessionId: string) => {
@@ -3337,7 +3469,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     syncTabState()
     persistProfileTabs()
     broadcastState()
-    const window = sessionWindows.get(id) ?? mainWindow
+    const window = terminalWindow(id)
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-exit', { tabId: id, exit })
   })
 }
@@ -3580,6 +3712,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   broadcastState()
   refreshMenus()
   wireSessionEvents(id, session)
+  openDocument(id)
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -3800,6 +3933,7 @@ async function startSessionTab(
   syncWorkspaceState()
   syncTabState()
   broadcastState()
+  openDocument(id, !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic && !onCreated)
   if (sideOptions.carryStandalonePeek) carryStandalonePeekToHost(profile.id, id)
   refreshMenus()
   wireSessionEvents(id, session)
@@ -4512,6 +4646,7 @@ async function startOtherCliTab(
   broadcastState()
   refreshMenus()
   wireSessionEvents(id, session)
+  openDocument(id, !options.scheduledSpawn)
   reportOtherCliFolder(id, session, cwd)
 
   try {
@@ -4627,6 +4762,12 @@ function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessio
 }
 
 function activateSessionTab(tabId: string): DesktopState {
+  const tab = tabsState.tabs.find(entry => entry.id === tabId)
+  if (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer) {
+    selectSessionInMain(tabId, false)
+    openDocument(tabId)
+    return snapshot()
+  }
   const popout = sessionWindows.get(tabId)
   if (popout) {
     focusSessionWindow(popout)
@@ -4635,7 +4776,7 @@ function activateSessionTab(tabId: string): DesktopState {
   return selectSessionInMain(tabId)
 }
 
-function selectSessionInMain(tabId: string): DesktopState {
+function selectSessionInMain(tabId: string, raise = true): DesktopState {
   const target = tabsState.tabs.find((tab) => tab.id === tabId)
   if (target?.tempReviewer) {
     const previous = tabsState.activeTabId
@@ -4682,7 +4823,7 @@ function selectSessionInMain(tabId: string): DesktopState {
   // The saved tabs mark the one on screen, which a restart shows again.
   if (tabsState.activeTabId !== previous) persistProfileTabs()
   followActiveTabWorkspace()
-  restoreMainWindow()
+  if (raise) restoreMainWindow()
   broadcastState()
   refreshMenus()
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -10456,7 +10597,8 @@ async function unloadSessionTab(tabId: string, update?: {
         ? { ...candidate, status, processId: null, activity: null, activityDetail: null,
             ...(update?.target.holdSideChat ? { withholdAutoStart: true as const } : {}) }
         : candidate) }
-      sessionWindows.get(tabId)?.close()
+      if (multipleDocuments) destroySessionWindow(tabId)
+      else sessionWindows.get(tabId)?.close()
       syncTabState()
       persistProfileTabs()
       broadcastState()
@@ -10597,9 +10739,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       }
       syncTabState()
       followActiveTabWorkspace()
-      const popout = sessionWindows.get(tabId)
-      sessionWindows.delete(tabId)
-      popout?.destroy()
+      destroySessionWindow(tabId)
       persistProfileTabs()
       await sessionLogs.settled(tabId)
       sessionLogs.forget(tabId)
@@ -10734,6 +10874,12 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     broadcastState()
     throw error
   }
+}
+
+function restartFromWindow(tabId: string): Promise<DesktopState> {
+  // A restart requested from the launcher or menu also brings the session back on screen.
+  if (multipleDocuments && !sessionWindows.has(tabId)) openDocument(tabId)
+  return restartSessionTab(tabId)
 }
 
 async function restartSessionTab(tabId: string, catalogResume?: { id: string; cwd: string; workspacePath: string }): Promise<DesktopState> {
@@ -12287,6 +12433,7 @@ function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): v
   syncTabState()
   persistProfileTabs()
   broadcastState()
+  if (tabId && mainWindow?.isVisible()) openDocument(tabId, false)
   if (tabId) carryStandalonePeekToHost(profile.id, tabId)
   refreshMenus()
 }
@@ -12540,9 +12687,12 @@ async function activateProfile(profileId: string, { allowFreshSession = true } =
       mainWindow.webContents.send('desktop:clear-peek-focus-request', tabsState.activeTabId)
     }
   } else if (profileTab) {
-    selectSessionInMain(profileTab.id)
-    const popout = sessionWindows.get(profileTab.id)
-    if (popout) focusSessionWindow(popout)
+    if (multipleDocuments) activateSessionTab(profileTab.id)
+    else {
+      selectSessionInMain(profileTab.id)
+      const popout = sessionWindows.get(profileTab.id)
+      if (popout) focusSessionWindow(popout)
+    }
   }
   await persistConfig()
   if (needsRestore && desktopConfig.activeProfileId === profile.id && !activeWorkspaceRegularTabId()) {
@@ -13110,7 +13260,7 @@ function installApplicationMenu(): void {
           label: 'Restart Active Session',
           accelerator: 'CmdOrCtrl+Shift+R',
           enabled: !shuttingDown() && tabsState.tabs.some(tab => tab.id === menuTabId && !tab.remote && !tab.tempReviewer && !tab.reviewer),
-          click: () => menuTabId && observe(restartSessionTab(menuTabId), 'Could not restart session tab'),
+          click: () => menuTabId && observe(restartFromWindow(menuTabId), 'Could not restart session tab'),
         },
         {
           label: 'Session History…',
@@ -13241,6 +13391,11 @@ function createWindow(
       if (!mainFrameLoadFailed) packageSmokeCallbacks.didFinishLoad()
     })
   }
+  waitingForLauncher = true
+  window.once('show', () => {
+    waitingForLauncher = false
+    if (tabsState.activeTabId) openDocument(tabsState.activeTabId, false)
+  })
   if (showOnReady) revealOnStartup(window)
   window.on('focus', refreshMenus)
   window.on('focus', () => {
@@ -13252,13 +13407,7 @@ function createWindow(
     recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
   })
-  // Ctrl+Shift+G toggles the Git panel. Handled here, before the page sees the key, so the terminal never receives ^G.
-  window.webContents.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !input.shift || !(input.control || input.meta)) return
-    if (input.key.toLowerCase() !== 'g') return
-    event.preventDefault()
-    toggleGitPanel()
-  })
+  installGitShortcut(window)
   window.on('minimize', () => {
     recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
@@ -13444,6 +13593,7 @@ function settingsPreferences(): DesktopPreferences {
     meetingMaxRounds: desktopConfig.meetingMaxRounds,
     meetingRoundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes,
     meetingDiscussion: desktopConfig.meetingDiscussion,
+    multipleDocuments: desktopConfig.multipleDocuments,
     maxSessionTabs: desktopConfig.maxSessionTabs,
     desktopControl: desktopConfig.desktopControl,
     openFilesOutsideWorkspace: desktopConfig.openFilesOutsideWorkspace,
@@ -13622,24 +13772,47 @@ async function stopAllSessions(): Promise<void> {
 }
 
 // --- IPC: main window -------------------------------------------------
+// The renderer cannot name its document. Bind each request to the live window registry,
+// including when the launcher is showing a different project.
+function documentActor(sender: { id: number }) {
+  if (!multipleDocuments) return undefined
+  for (const [id, window] of sessionWindows) {
+    if (window.isDestroyed() || window.webContents !== sender) continue
+    const tab = tabsState.tabs.find(item => item.id === id)
+    if (!tab || tab.tempReviewer || tab.reviewer || tab.remote || tab.sideChat) return undefined
+    return { document: true, sessionId: id, profileId: tab.workspaceProfileId, ownerId: tab.browserProfileId ?? id }
+  }
+  return undefined
+}
+
+function panelActor(event: IpcMainInvokeEvent, profileId?: unknown) {
+  if (event.sender === mainWindow?.webContents) return undefined
+  const actor = documentActor(event.sender)
+  if (!actor || (profileId !== undefined && profileId !== actor.profileId)) throw new Error('This panel belongs to another window')
+  return actor
+}
+
 function browserForSender(event: IpcMainInvokeEvent, tabId: unknown): BrowserDebug {
   assertTrustedIpcSender(event)
   if (!mainWindow || event.sender !== mainWindow.webContents || typeof tabId !== 'string') throw new Error('Browser controls belong to the main window')
   const resource = projectTools().resource(tabId)
+  if (multipleDocuments && resource.tab.ownerId) throw new Error('Session pages use their own windows')
   if (resource.browser.snapshot.activePageId !== resource.tab.pageId) throw new Error('Select this Browser tab first')
   return resource.browser
 }
 
 ipcMain.handle('desktop:tools-state', (event, width: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents) throw new Error('Tools belong to the main window')
-  projectTools().showProject(desktopConfig.activeProfileId, typeof width === 'number' ? width : undefined)
-  return projectTools().state()
+  const actor = panelActor(event)
+  const initialWidth = typeof width === 'number' ? width : undefined
+  if (actor) projectTools().showDocument(actor.profileId, initialWidth)
+  else projectTools().showProject(desktopConfig.activeProfileId, initialWidth)
+  return projectTools().panelState(actor)
 })
 ipcMain.handle('desktop:tools-action', async (event, profileId: unknown, action: unknown) => {
   assertTrustedIpcSender(event)
   const windowed = toolWindows.forSender(event.sender)
-  if ((event.sender !== mainWindow?.webContents && !windowed) || typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
+  if (typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
   if (windowed) {
     // A tab's own window returns, renames or closes that tab only.
     const request = action as { type: string; id?: unknown }
@@ -13649,7 +13822,9 @@ ipcMain.handle('desktop:tools-action', async (event, profileId: unknown, action:
     await projectTools().action(profileId, own as ToolsAction, toolWindowActor(windowed.tabId))
     return null
   }
-  return projectTools().action(profileId, action as ToolsAction)
+  const actor = panelActor(event, profileId)
+  await projectTools().action(profileId, action as ToolsAction, actor)
+  return projectTools().panelState(panelActor(event, profileId))
 })
 ipcMain.handle('desktop:tool-window-state', (event) => {
   assertTrustedIpcSender(event)
@@ -13702,23 +13877,26 @@ ipcMain.handle('desktop:tool-terminal', (event, profileId: unknown, request: unk
     if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
     return projectTools().terminalAction(windowed.profileId, request, toolWindowActor(windowed.tabId))
   }
-  if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || (profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
-  return projectTools().terminalAction(profileId, request)
+  const actor = panelActor(event, profileId)
+  if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
+  return projectTools().terminalAction(profileId, request, actor)
 })
-ipcMain.handle('desktop:myterminal', (event, profileId: unknown, method: unknown, args: unknown) => {
+ipcMain.handle('desktop:myterminal', async (event, profileId: unknown, method: unknown, args: unknown) => {
   assertTrustedIpcSender(event)
   const windowed = toolWindows.forSender(event.sender)
   if (windowed) {
     if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
     return projectTools().terminalFeature(windowed.profileId, method, args, windowed.tabId, windowed.window)
   }
-  if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
-  return projectTools().terminalFeature(profileId, method, args, undefined, mainWindow)
+  const actor = panelActor(event, profileId)
+  if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId) || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
+  const result = await projectTools().terminalFeature(profileId, method, args, undefined, BrowserWindow.fromWebContents(event.sender), actor)
+  return method === 'sessions:connectTemporary' ? projectTools().panelState(panelActor(event, profileId)) : result
 })
 ipcMain.handle('desktop:myterminal-drop', (event, profileId: unknown, paths: unknown) => {
   assertTrustedIpcSender(event)
   const windowed = toolWindows.forSender(event.sender)
-  if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (event.sender !== mainWindow?.webContents || profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
+  if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (!panelActor(event, profileId) && profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
   projectTools().terminalDrop(profileId, paths)
 })
 ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
@@ -13728,6 +13906,13 @@ ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
   if (tab.tempReviewer) throw new Error('Temporary reviewer sessions do not have a tools panel or browser')
   if (tab.reviewer) throw new Error('Sandboxed PR review sessions do not have a tools panel or browser')
   if (projectTools().showSessionWindow(tab.id)) return
+  if (multipleDocuments) {
+    const actor = panelActor(event, tab.workspaceProfileId)
+    if (!actor || actor.sessionId !== tabId) throw new Error('Open the browser from its session window.')
+    const page = projectTools().panelState(actor).projects[0]?.tabs.find(entry => entry.kind === 'browser')
+    await projectTools().action(actor.profileId, page ? { type: 'select', id: page.id } : { type: 'add', kind: 'browser' }, actor)
+    return
+  }
   await activateProfile(tab.workspaceProfileId)
   lastDockedToolSession.set(tab.workspaceProfileId, tab.id)
   selectSessionInMain(tab.id)
@@ -13847,19 +14032,29 @@ registerGitIpc({
   // A Git tab's own window reaches its own workspace only.
   isGitWindowSender: (event: GitIpcEvent, profileId: string) => {
     const entry = toolWindows.forSender(event.sender)
-    return Boolean(entry && entry.kind === 'git' && entry.profileId === profileId)
+    return documentActor(event.sender)?.profileId === profileId || Boolean(entry && entry.kind === 'git' && entry.profileId === profileId)
   },
   // The Turns tab reads the store only while the feature is on: turning it off deletes the snapshots.
   checkpoints: async () => desktopConfig.turnCheckpoints ? (await turnCheckpointRuntime())?.store ?? null : null,
 })
+ipcMain.handle('desktop:new-session-from-window', event => {
+  assertTrustedIpcSender(event)
+  const id = sessionWindowId(event.sender)
+  if (!multipleDocuments || !id || shuttingDown()) return
+  if (tabsState.activeTabId !== id) selectSessionInMain(id, false)
+  requestNewSession(false)
+})
 ipcMain.handle('desktop:pop-out-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
-  return popOutSessionTab(tabId)
+  assertSessionCommandSender(event, tabId)
+  popOutSessionTab(tabId)
+  return snapshot()
 })
 ipcMain.handle('desktop:dock-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+  assertSessionCommandSender(event, tabId)
   return dockSessionTab(tabId)
 })
 /** Ask the person whether Copilot may control an app (or capture a whole display) in a session. */
@@ -14048,6 +14243,9 @@ ipcMain.handle('desktop:create-general-workspace', (event, name: unknown) => {
 ipcMain.handle('desktop:activate-profile', (event, profileId: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+  if (multipleDocuments && tabsState.activeTabId && tabsState.tabs.some(tab => tab.id === tabsState.activeTabId && tab.workspaceProfileId === profileId)) {
+    openDocument(tabsState.activeTabId)
+  }
   return activateProfile(profileId)
 })
 ipcMain.handle('desktop:remove-profile', async (event, profileId: unknown) => {
@@ -14125,7 +14323,7 @@ ipcMain.handle('desktop:navigate-session', (event, direction: unknown) => {
     throw new Error('Invalid session navigation request')
   }
   const tabId = sessionNavigation.move(direction, navigableSessionIds())
-  return tabId === null ? snapshot() : selectSessionInMain(tabId)
+  return tabId === null ? snapshot() : activateSessionTab(tabId)
 })
 ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => {
   assertTrustedIpcSender(event)
@@ -14135,6 +14333,7 @@ ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => 
 ipcMain.handle('desktop:close-tab', (event, tabId: unknown, summaryToken: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+  assertSessionCommandSender(event, tabId)
   if (summaryToken === undefined) return closeSessionTab(tabId)
   if (event.sender !== mainWindow?.webContents || !isForkSessionId(summaryToken)) throw new Error('Invalid session summary preview')
   return closeSessionTab(tabId, { summaryToken })
@@ -14325,12 +14524,14 @@ ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
 ipcMain.handle('desktop:unload-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+  assertSessionCommandSender(event, tabId)
   return unloadSessionTab(tabId)
 })
 ipcMain.handle('desktop:restart-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  return restartSessionTab(tabId)
+  assertSessionCommandSender(event, tabId)
+  return restartFromWindow(tabId)
 })
 ipcMain.handle('desktop:choose-tab-folder', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
@@ -15308,6 +15509,7 @@ ipcMain.handle('desktop:resize-tab', (event, tabId: unknown, cols: unknown, rows
 ipcMain.handle('desktop:get-tab-backlog', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+  if (multipleDocuments && !ownsSessionTerminal(event, tabId)) throw new Error('This terminal belongs to another window')
   return managedTabs.get(tabId)?.session.recentOutputText ?? ''
 })
 // One small answer per poll: the page used to fetch the whole application state and the session's whole output for it.
@@ -15315,11 +15517,24 @@ ipcMain.handle('desktop:fan-out-readiness', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
   const managed = managedTabs.get(tabId)
-  return fanOutReadiness(managed ? { poppedOut: sessionWindows.has(tabId), recentOutput: managed.session.recentOutputText } : null)
+  return fanOutReadiness(managed ? { poppedOut: sessionWindows.has(tabId) && !multipleDocuments, recentOutput: managed.session.recentOutputText } : null)
+})
+// The launcher has no terminal pane in Multiple mode. Only a just-created fan-out process can
+// receive this one unsent paste, and only while the prompt is ready and its document is open.
+ipcMain.handle('desktop:fan-out-paste', (event, tabId: unknown, prompt: unknown) => {
+  assertMainWindowSender(event)
+  if (!multipleDocuments || !isSessionTabId(tabId) || typeof prompt !== 'string' || !sessionWindows.has(tabId)) return false
+  const session = managedTabs.get(tabId)?.session
+  if (!session || !pendingFanOutPastes.delete(session) || !session.acceptsInput || !session.bracketedPaste
+    || heldInput.has(tabId) || sessionDialogMayBeOpen(tabId)
+    || fanOutReadiness({ poppedOut: false, recentOutput: session.recentOutputText }) !== 'ready') return false
+  writePromptPaste(tabId, session, taskPasteSequence(prompt))
+  return true
 })
 ipcMain.handle('desktop:get-tab-snapshot', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+  if (multipleDocuments && !ownsSessionTerminal(event, tabId)) throw new Error('This terminal belongs to another window')
   return { data: managedTabs.get(tabId)?.session.recentOutputText ?? '', sequence: sessionOutputSequences.get(tabId) ?? 0 }
 })
 ipcMain.handle('desktop:open-settings', (event) => {
@@ -15507,7 +15722,7 @@ async function locateInRealRoots(roots: readonly string[], real: string): Promis
 }
 function assertMainWindowSender(event: IpcMainInvokeEvent): void {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents) throw new Error('File tabs belong to the main window')
+  if (event.sender !== mainWindow?.webContents) throw new Error('This action belongs to the main window')
 }
 /** A File tab's request comes from the window that shows it: the main window while docked, its own window once detached. */
 function assertFileTabSender(event: IpcMainInvokeEvent, profileId: unknown, toolTabId: unknown): void {
@@ -15526,14 +15741,15 @@ function showFileInPanel(profileId: string, file: ToolFile, options?: Parameters
 }
 
 function workspaceFolderContext(event: IpcMainInvokeEvent, profileId: unknown, tabId: unknown) {
-  assertMainWindowSender(event)
-  if (typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof tabId !== 'string') {
+  assertTrustedIpcSender(event)
+  const actor = panelActor(event, profileId)
+  if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId) || typeof tabId !== 'string') {
     throw new Error('This workspace folder tab is no longer selected.')
   }
   const profile = desktopConfig.profiles.find(profile => profile.id === profileId)
   if (!profile || (!profile.wsl && !isWorkspaceFolderRoot(profile.path))) throw new Error('The workspace folder is unavailable.')
   const root = profile.wsl ? wslKey(profile.wsl) : profile.path
-  return { profileId, tabId, root, guest: profile.wsl, ...projectTools().workspaceFolderSelection(profileId, tabId) }
+  return { profileId, tabId, root, guest: profile.wsl, ...projectTools().workspaceFolderSelection(profileId, tabId, 'folder', actor?.ownerId) }
 }
 
 function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>, checkSelection = false): boolean {
@@ -15586,7 +15802,7 @@ ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown
     const file = await wsl.forProfile(context.profileId).call({ op: 'open', path: relative })
     if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
     if (!file.ok) return file
-    return showFileInPanel(context.profileId, { root: context.root, path: file.path }, { dock: true, originFolderId: context.tabId })
+    return showFileInPanel(context.profileId, { root: context.root, path: file.path }, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, originFolderId: context.tabId })
   }
   const file = await workspaceFolderEntry(context.root, relative, 'file')
   if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
@@ -15594,7 +15810,7 @@ ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown
   const location = { root: hostPath.resolve(context.root), path: file.canonical }
   const equivalent = await equivalentFileLocations(context.root, location, file.realRoot)
   if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
-  const opened = showFileInPanel(context.profileId, location, { dock: true, equivalent, originFolderId: context.tabId })
+  const opened = showFileInPanel(context.profileId, location, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, equivalent, originFolderId: context.tabId })
   return opened.ok ? { ok: true } : opened
 })
 
@@ -15612,11 +15828,12 @@ async function openWslFile(event: IpcMainInvokeEvent, profile: WorkspaceProfile,
   if (windowed && windowed.profileId === profile.id) {
     await activateToolProject(profile.id, projectTools().detachedTab(windowed.profileId, windowed.tabId)?.ownerId)
   }
-  if (profile.id !== desktopConfig.activeProfileId || desktopConfig.profiles.find(p => p.id === profile.id)?.wsl?.guid !== target.guid) {
+  const ownerId = documentActor(event.sender)?.ownerId ?? (multipleDocuments && windowed ? projectTools().detachedTab(profile.id, windowed.tabId)?.ownerId : undefined)
+  if ((!ownerId && profile.id !== desktopConfig.activeProfileId) || desktopConfig.profiles.find(p => p.id === profile.id)?.wsl?.guid !== target.guid) {
     throw new Error('Select the WSL workspace to view this file.')
   }
-  const opened = showFileInPanel(profile.id, { root: wslKey(target), path: file.path, ...filePosition(where) })
-  if (opened.ok && !opened.windowed && event.sender !== mainWindow?.webContents && mainWindow && !mainWindow.isDestroyed()) {
+  const opened = showFileInPanel(profile.id, { root: wslKey(target), path: file.path, ...filePosition(where) }, ownerId ? { ownerId } : {})
+  if (!ownerId && opened.ok && !opened.windowed && event.sender !== mainWindow?.webContents && mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
@@ -15645,7 +15862,7 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   if (from.tabId !== undefined) {
     if (!isSessionTabId(from.tabId)) throw new Error('Invalid session tab')
     const tab = tabsState.tabs.find(item => item.id === from.tabId)
-    if (!tab) throw new Error('Invalid session tab')
+    if (!tab || (multipleDocuments && !ownsSessionTerminal(event, tab.id))) throw new Error('Invalid session tab')
     profile = desktopConfig.profiles.find(item => item.id === tab.workspaceProfileId)
     if (!profile) throw new Error('The session workspace is unavailable')
     if (profile.wsl) {
@@ -15659,7 +15876,8 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   } else {
     // A link in a File tab's or Git tab's own window opens in its workspace's panel, as from the main window.
     const windowed = toolWindows.forSender(event.sender)
-    if ((event.sender !== mainWindow?.webContents && !(windowed && windowed.profileId === from.profileId && (typeof from.fileTabId !== 'string' || from.fileTabId === windowed.tabId)))
+    if (typeof from.fileTabId === 'string') assertFileTabSender(event, from.profileId, from.fileTabId)
+    if ((event.sender !== mainWindow?.webContents && documentActor(event.sender)?.profileId !== from.profileId && !(windowed && windowed.profileId === from.profileId && (typeof from.fileTabId !== 'string' || from.fileTabId === windowed.tabId)))
       || typeof from.profileId !== 'string') throw new Error('Invalid file request')
     profile = desktopConfig.profiles.find(item => item.id === from.profileId)
     if (!profile) throw new Error('The workspace is unavailable')
@@ -15698,7 +15916,8 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   const file = { root: located.root, path: resolved.canonical }
   const equivalent = info.isFile() && where?.reveal !== true ? await equivalentFileLocations(localFolder(profile), file) : []
   const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
-  if (!info.isFile() || where?.reveal === true || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
+  const ownerId = documentActor(event.sender)?.ownerId ?? (multipleDocuments && fromToolWindow ? projectTools().detachedTab(profile.id, fromToolWindow.tabId)?.ownerId : undefined)
+  if (!info.isFile() || where?.reveal === true || (!ownerId && !fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
     shell.showItemInFolder(resolved.absolute)
     return { ok: true, revealed: true }
   }
@@ -15707,9 +15926,9 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
   }
   // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-  const opened = showFileInPanel(profile.id, { ...file, ...filePosition(where) }, { equivalent })
+  const opened = showFileInPanel(profile.id, { ...file, ...filePosition(where) }, { equivalent, ...(ownerId ? { ownerId } : {}) })
   if (!opened.ok) return opened
-  if (fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
+  if (!ownerId && fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show(); mainWindow.focus()
   }
@@ -15719,18 +15938,19 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
 const quoteTrust = new WeakMap<PtySession, TrustScreenTracker>()
 
 function quoteDestination(event: IpcMainInvokeEvent, profileId: string, fileId: string, quote: FileQuote) {
-  assertMainWindowSender(event)
-  const id = activeWorkspaceRegularTabId()
+  assertTrustedIpcSender(event)
+  const actor = panelActor(event, profileId)
+  const id = actor?.sessionId ?? activeWorkspaceRegularTabId()
   const tab = tabsState.tabs.find(item => item.id === id)
   const profile = desktopConfig.profiles.find(item => item.id === profileId)
   const session = id && managedTabs.get(id)?.session
   if (!id || !profile || !tab || !session || tab.workspaceProfileId !== profileId || id !== quote.target.id
     || activeFocusedPeekTabId() || tab.wslDistro || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer
-    || sessionWindows.has(id) || !ownsSessionTerminal(event, id) || session.processId === null
+    || !ownsSessionTerminal(event, id) || session.processId === null
     || quote.target.processId !== session.processId || !sameSessionRecipient(id, session, quote.target.lastSessionId)) {
     throw new Error('Select the text again with the intended local session open in this window.')
   }
-  const selection = projectTools().workspaceFolderSelection(profileId, fileId, 'file')
+  const selection = projectTools().workspaceFolderSelection(profileId, fileId, 'file', actor?.ownerId)
   const file = projectTools().fileTab(profileId, fileId)
   if (file.root !== quote.root || file.path !== quote.path) throw new Error('The file changed. Select the text again.')
   const other = tab.cli ? otherCliInput.get(id) : undefined
@@ -15752,10 +15972,11 @@ function quoteDestination(event: IpcMainInvokeEvent, profileId: string, fileId: 
 }
 
 ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: string, quote: FileQuote): Promise<string> => {
-  assertMainWindowSender(event)
+  assertTrustedIpcSender(event)
+  panelActor(event, profileId)
   if (!mainWindow || typeof profileId !== 'string' || typeof fileId !== 'string' || typeof quote?.target?.id !== 'string'
     || typeof quote.root !== 'string' || typeof quote.path !== 'string' || !quote.selection) throw new Error('Invalid file selection.')
-  const window = mainWindow
+  const window = BrowserWindow.fromWebContents(event.sender) ?? mainWindow
   if (requestingToolPrompts.has(window.id)) return 'A prompt confirmation is already open.'
   const key = window.id
   requestingToolPrompts.add(key)
@@ -15814,13 +16035,13 @@ ipcMain.handle('desktop:file-asset', async (event, profileId: unknown, toolTabId
 })
 ipcMain.handle('desktop:viewer-asset', async (event, kind: unknown, filename: unknown): Promise<Uint8Array> => {
   // PDF resources, for a File tab in the main window or in its own window.
-  if (toolWindows.forSender(event.sender)?.kind === 'file') assertTrustedIpcSender(event)
-  else assertMainWindowSender(event)
+  assertTrustedIpcSender(event)
+  if (toolWindows.forSender(event.sender)?.kind !== 'file') panelActor(event)
   return readViewerAsset(rendererPath('pdf'), kind, filename)
 })
 ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId: unknown, on: unknown): Promise<void> => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents && !toolWindows.forSender(event.sender)) throw new Error('File tabs belong to the window that shows them')
+  if (event.sender !== mainWindow?.webContents && !documentActor(event.sender) && !toolWindows.forSender(event.sender)) throw new Error('File tabs belong to the window that shows them')
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
   // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed. Main ignores a
   // start or stop from a window that no longer shows the tab, and checks again once the file is resolved.
@@ -15907,6 +16128,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     'meetingMaxRounds',
     'meetingRoundTimeoutMinutes',
     'meetingDiscussion',
+    'multipleDocuments',
     'maxSessionTabs',
     'desktopControl',
     'openFilesOutsideWorkspace',
@@ -15941,6 +16163,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     || ('meetingMaxRounds' in values && !isMeetingMaxRounds(values.meetingMaxRounds))
     || ('meetingRoundTimeoutMinutes' in values && !isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes))
     || ('meetingDiscussion' in values && typeof values.meetingDiscussion !== 'boolean')
+    || ('multipleDocuments' in values && typeof values.multipleDocuments !== 'boolean')
     || ('maxSessionTabs' in values && !isMaxSessionTabs(values.maxSessionTabs))
     || ('desktopControl' in values && typeof values.desktopControl !== 'boolean')
     || ('openFilesOutsideWorkspace' in values && typeof values.openFilesOutsideWorkspace !== 'boolean')
@@ -16010,6 +16233,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     if (isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes)) desktopConfig.meetingRoundTimeoutMinutes = values.meetingRoundTimeoutMinutes
     // Read when a round's reviews are all in, so it applies to open meetings from their next round.
     if (typeof values.meetingDiscussion === 'boolean') desktopConfig.meetingDiscussion = values.meetingDiscussion
+    if (typeof values.multipleDocuments === 'boolean') desktopConfig.multipleDocuments = values.multipleDocuments
     // Tabs already open stay open when the limit is lowered; only opening more is refused.
     maxTabsChanged = isMaxSessionTabs(values.maxSessionTabs) && values.maxSessionTabs !== desktopConfig.maxSessionTabs
     if (isMaxSessionTabs(values.maxSessionTabs)) desktopConfig.maxSessionTabs = values.maxSessionTabs
@@ -16052,6 +16276,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
   })
   broadcastSettingsPreferences()
   if (overridesChanged) broadcastState()
+  if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {
     if (!desktopConfig.desktopControl) await desktopControl?.disableAll('Turned off: desktop control was turned off in Settings.')

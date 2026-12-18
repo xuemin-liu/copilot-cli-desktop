@@ -537,6 +537,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     meetingMaxRounds: config.meetingMaxRounds,
     meetingRoundTimeoutMinutes: config.meetingRoundTimeoutMinutes,
     meetingDiscussion: config.meetingDiscussion,
+    multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
     desktopControl: config.desktopControl,
     openFilesOutsideWorkspace: config.openFilesOutsideWorkspace,
@@ -934,4 +935,12 @@ test('invalid inactive launch settings block writes instead of silently losing p
     await writeFile(file, JSON.stringify({ profiles: [{ path: 'legacy', useDesktopDefaults: true }] }))
     assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason)
   })
+})
+
+test('multiple documents is opt-in and survives a settings round trip', () => {
+  for (const value of [undefined, null, 'true', 1, false]) {
+    assert.equal(normalizeDesktopConfig({ multipleDocuments: value }).multipleDocuments, false)
+  }
+  const saved = normalizeDesktopConfig({ multipleDocuments: true })
+  assert.equal(normalizeDesktopConfig(JSON.parse(JSON.stringify(saved))).multipleDocuments, true)
 })

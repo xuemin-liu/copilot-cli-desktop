@@ -131,7 +131,7 @@ export interface ToolTab {
   /** The current File tab's live folder opener. This is never saved to the workspace manifest. */
   originFolderId?: string
 }
-export interface PanelLayout { activeId: string | null; visible: boolean }
+export interface PanelLayout { activeId: string | null; visible: boolean; width?: number }
 /** Key of the shared workspace layout, used when no session owns the panel. */
 export const WORKSPACE_LAYOUT_KEY = 'workspace'
 /** Save the outgoing panel owner's selection stamp and return the incoming owner's (0 when it has none), so a dock
@@ -141,6 +141,8 @@ export function swapSelectionRevision(revisions: Record<string, number>, current
   return revisions[to] ?? 0
 }
 export interface ProjectTools extends PanelLayout {
+  /** A session document has its own strip. Shared tabs live in the launcher. */
+  documentPanel?: boolean
   /** In-memory stamp of the panel owner's last explicit dock selection, including reselecting the current tab. Stamps are
    * unique across owners and are kept per owner, so selecting a tool in one session leaves the others' stamps alone. */
   selectionRevision?: number
@@ -170,6 +172,7 @@ export type ToolsAction = { expectedOwnerId?: string | null } & (
 
 /** Workspace tabs precede the selected main session's tabs in the strip. */
 export function panelTabs(project: ProjectTools): ToolTab[] {
+  if (project.documentPanel) return project.tabs.filter(tab => tab.ownerId === project.ownerId)
   const shared = project.tabs.filter(tab => !tab.ownerId)
   return project.ownerId ? shared.concat(project.tabs.filter(tab => tab.ownerId === project.ownerId)) : shared
 }

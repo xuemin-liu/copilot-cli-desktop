@@ -40,6 +40,7 @@ interface SessionWorkspaceProps {
   toolsControl?: ReactNode
   onManageSkillPacks?: (tab: DesktopSessionTab) => void
   chatControl?: ReactNode
+  documentWindows?: string[] | null
   poppedOutTabIds?: string[]
   /** Native popovers paint above the app's overlays. Unmount them while a dialog or tools cover the session. */
   toolbarObscured?: boolean
@@ -74,7 +75,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, documentWindows, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const [terminalError, setTerminalError] = useState<{ id: string; message: string } | null>(null)
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
@@ -179,7 +180,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
               )}
               {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown(tab)}
                 aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => toggleKeepGoingPanel(tab.id)}>⟳</button>}
-              {onPopOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" title="Open in new window" aria-label={`Open ${tab.title} in new window`} onClick={() => onPopOut(tab.id)}>↗</button>}
+              {!documentWindows && onPopOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" title="Open in new window" aria-label={`Open ${tab.title} in new window`} onClick={() => onPopOut(tab.id)}>↗</button>}
               {tab.tempReviewer ? (
                 <>
                   <span className="side-chat-badge" title={`Temporary reviewer for ${tab.tempReviewer.repository} ${tab.tempReviewer.prLabel}`}>Temp reviewer</span>
@@ -238,7 +239,8 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
             {/* A popped-out session shows its terminal and its stopped notice in its own window only. */}
             {poppedOutTabIds.includes(tab.id) ? (
               <div className="session-terminal">
-                <div className="empty-state"><p>This session is open in another window.</p>
+                <div className="empty-state"><p>{documentWindows && !documentWindows.includes(tab.id)
+                  ? 'This session window is closed.' : 'This session is open in another window.'}</p>
                   <button type="button" onClick={() => onActivate(tab.id)}>Show session window</button>
                 </div>
               </div>

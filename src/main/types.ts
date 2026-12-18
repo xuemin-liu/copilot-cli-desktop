@@ -375,6 +375,7 @@ export interface DesktopState {
   tabs: DesktopSessionTab[]
   activeTabId: string | null
   sessionNavigation?: { back: boolean; forward: boolean }
+  multipleDocuments?: boolean
   maxSessionTabs: number
   recentLogs: string[]
   error: string | null

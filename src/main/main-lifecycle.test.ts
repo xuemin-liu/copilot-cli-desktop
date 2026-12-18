@@ -49,6 +49,7 @@ interface Harness {
   refreshAppMenu(): void
   /** The folder path a File tab is watched for, or null. */
   watchedFile(id: string): string | null
+  folderRevision(profileId: string, id: string, owner: string): number
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
   openSettings(platform: NodeJS.Platform): Promise<void>
@@ -289,6 +290,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           pageList(){return this.pages;}
           openerOf(){return null;}
           hasPage(id){return this.pages.some(p=>p.id===id);}
+          popOutPage(id){this.pages.find(page=>page.id===id).window=true;}
           selectUiPage(id){this.snapshot.activePageId=id;}
           createPage(){const id=this.pages.length+12;this.pages.push({id,title:"Browser",url:""});return id;}
           async closePage(id){if (refuseClose) { refuseClose = false; return false; } this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
@@ -327,6 +329,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
           webContents = Object.assign(new EventEmitter(), {
+            id: allWindows.length + 1, isLoading: () => true,
             isDestroyed: () => this.destroyed,
             getURL: () => this.url || '',
             send: (channel, payload) => this.messages.push({ channel, payload }),
@@ -335,7 +338,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           });
           setMenu(menu) { this.menu = menu; } setTitle(title) { this.title = title; }
           isDestroyed() { return this.destroyed; } isMinimized() { return false; } isFocused() { return false; } isVisible() { return true; }
-          show() {} focus() { this.focused++; this.emit('focus'); } restore() {} flashFrame() {}
+          showInactive() {} show() {} focus() { this.focused++; this.emit('focus'); } restore() {} flashFrame() {}
           async loadFile(path) {
             if (BrowserWindow.failLoad?.(path)) throw new Error('page load failed');
             this.loads++;
@@ -590,6 +593,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
+          folderRevision: (profileId, id, owner) => projectTools().workspaceFolderSelection(profileId, id, 'folder', owner).openRevision,
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
           startupWindow(hidden, platform) {
             mainWindow = createWindow(false);
@@ -707,7 +711,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           refreshCodexCatalog() {
             return modelCatalogs.get('codex', '', true, async () => [{ id: 'small', label: 'Small', efforts: ['low'] }])
           },
-          configure(config, capabilities) { desktopConfig = config; copilotCapabilities = capabilities;
+          configure(config, capabilities) { desktopConfig = config; multipleDocuments = config.multipleDocuments; copilotCapabilities = capabilities;
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
@@ -2765,6 +2769,105 @@ test('pop-out transfers terminal ownership, focuses one window, and docks withou
   const quitCalls = harness.quitCalls()
   harness.windowFor().close()
   assert.equal(harness.quitCalls(), quitCalls + 1, 'closing main with auxiliary windows still requests app quit')
+}))
+
+test('document mode switches live windows, keeps closed documents unowned and preserves processes', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = (await h.createMain()).activeTabId!
+  const mode = (multipleDocuments: unknown) => h.requestSettings('desktop-settings:update-preferences', { multipleDocuments })
+  await assert.rejects(mode('yes'), /Invalid desktop preferences/)
+  assert.equal((await h.request('desktop:get-state')).multipleDocuments, false)
+  await h.request('desktop:pop-out-tab', first)
+  const popout = h.windowFor(first)
+  await mode(true)
+  assert.equal(h.windowFor(first), popout, 'switching adopts an existing pop-out')
+  await h.flushConfig()
+  const path = join(directory, 'desktop.json')
+  const saved = await readFile(path, 'utf8')
+  await rm(path)
+  await mkdir(path)
+  await assert.rejects(mode(false))
+  assert.equal((await h.requestSettings('desktop-settings:get') as { multipleDocuments: boolean }).multipleDocuments, true)
+  assert.equal((await h.request('desktop:get-state')).multipleDocuments, true)
+  assert.equal(h.windowFor(first), popout, 'a failed save leaves window ownership alone')
+  await rm(path, { recursive: true })
+  await writeFile(path, saved)
+  const second = (await h.createMain()).activeTabId!
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [first, second])
+  const a = h.windowFor(first)
+  a.close()
+  h.spawns[0]!.emitData('still running')
+  await h.request('desktop:write-tab', first, 'stale input')
+  assert.deepEqual(h.spawns[0]!.written, [])
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [second])
+  await h.request('desktop:activate-tab', first)
+  assert.notEqual(h.windowFor(first), a)
+  assert.match(await h.requestIn(first, 'desktop:get-tab-backlog', first), /still running/)
+  await assert.rejects(async () => h.requestIn(second, 'desktop:get-tab-snapshot', first), /another window/)
+  await assert.rejects(async () => h.requestIn(second, 'desktop:dock-tab', first), /another window/)
+  await assert.rejects(async () => h.requestIn(second, 'desktop:restart-tab', first), /another window/)
+  await h.requestIn(second, 'desktop:write-tab', first, 'sibling input')
+  await h.requestIn(first, 'desktop:write-tab', first, 'owned')
+  assert.deepEqual(h.spawns[0]!.written, ['owned'])
+  h.windowFor(first).webContents.emit('render-process-gone')
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [second])
+  await mode(false)
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [])
+  assert.equal(h.spawns.length, 2)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  await h.request('desktop:write-tab', first, 'docked')
+  assert.deepEqual(h.spawns[0]!.written, ['owned', 'docked'])
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+}))
+
+test('document panels isolate same-project sessions, browser connections and background workspaces', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile(directory)
+  const other = join(directory, 'other')
+  await mkdir(other)
+  const next = createWorkspaceProfile(other)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), multipleDocuments: true, profiles: [profile, next], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const a = (await h.createMain()).activeTabId!
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [], 'background launch')
+  h.windowFor().emit('show')
+  const b = (await h.createMain()).activeTabId!
+  const action = (id: string, request: unknown) => h.requestIn(id, 'desktop:tools-action', profile.id, request)
+  const shared = (await h.request<any>('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })).projects[0].tabs[0]
+  const first = await action(a, { type: 'add', kind: 'browser' })
+  const own = first.projects[0].tabs[0]
+  assert.ok(own.detached)
+  assert.notEqual(own.pageId, shared.pageId)
+  assert.equal(first.connections[0].pageId, own.pageId)
+  const another = await action(a, { type: 'add', kind: 'browser' })
+  assert.equal(another.connections[0].pageId, another.projects[0].tabs[1].pageId)
+  assert.equal((await action(a, { type: 'select', id: own.id })).connections[0].pageId, own.pageId)
+  const second = await action(b, { type: 'add', kind: 'git' })
+  assert.equal(second.connections[0].pageId, null)
+  assert.deepEqual(second.projects[0].tabs.map((tab: { kind: string }) => tab.kind), ['git'])
+  await assert.rejects(action(b, { type: 'close', id: own.id }), /unavailable/)
+  await assert.rejects(action(a, { type: 'select', id: shared.id }), /unavailable/)
+  const folder = (await action(a, { type: 'add', kind: 'folder' })).projects[0]
+  const folderRevision = () => h.folderRevision(profile.id, folder.activeId, folder.ownerId)
+  const before = folderRevision()
+  await action(b, { type: 'visible', visible: false })
+  await action(b, { type: 'width', width: 631 })
+  assert.equal((await h.requestIn(a, 'desktop:tools-state')).projects[0].width, folder.width)
+  assert.equal((await h.requestIn(b, 'desktop:tools-state')).projects[0].width, 631)
+  const c = (await h.request('desktop:create-tab', null, next.id)).activeTabId!
+  await assert.rejects(action(c, { type: 'add', kind: 'git' }), /another window/)
+  assert.equal(folderRevision(), before, 'another window does not cancel this file lookup')
+  await action(a, { type: 'cancel-folder-open', id: folder.activeId })
+  assert.notEqual(folderRevision(), before)
+  await action(a, { type: 'add', kind: 'folder' })
+  assert.equal((await h.requestIn(b, 'desktop:tools-state')).projects[0].activeId, second.projects[0].activeId)
+  assert.equal((await h.request('desktop:get-state')).activeProfileId, next.id)
+  await h.request('desktop:unload-tab', c)
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [a, b])
+  await h.request('desktop:restart-tab', c)
+  assert.deepEqual((await h.request('desktop:get-state')).poppedOutTabIds, [a, b, c])
 }))
 
 test('multiple pop-outs isolate input and survive sibling close, restart, and renderer crash', async () => fixture(async (harness, directory) => {

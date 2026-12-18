@@ -54,10 +54,10 @@ export function ToolPanelWorkspace({ children, desktop, tools, open, chatTab, ob
   // into full-window takeover mode. SessionWorkspace handles narrow widths with its compact switcher.
   const { main, side } = visibleSessionTabs({ tabs: desktop.tabs, activeTabId: desktop.activeTabId }, null, desktop.activeProfileId)
   return <div className="tool-panel-workspace">
-    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side)} {...(onDockLayout ? { onLayout: onDockLayout } : {})}
+    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side && !desktop.windowSessionId)} {...(onDockLayout ? { onLayout: onDockLayout } : {})}
       onWidthChange={width => { if (project) act(project.profileId, { type: 'width', width }) }}
       panel={({ takeover }) => <>
-        {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId} project={entry} desktop={desktop} tools={tools}
+        {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId + (desktop.multipleDocuments ? ':multiple' : '')} project={entry} desktop={desktop} tools={tools}
           chatTab={entry.profileId === desktop.activeProfileId ? chatTab : null}
           visibleMain={main} shown={entry.profileId === desktop.activeProfileId && open} obscured={obscured} takeover={takeover} act={act}
           {...(reportError ? { reportError } : {})} />)}
@@ -76,7 +76,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
   const nextViews = reconcileGitViews(gitViews, project, sessions)
   if (nextViews !== gitViews) setGitViews(nextViews)
-  const prompt = profile?.wsl ? null : resolveToolPanelPromptTarget({
+  const prompt = profile?.wsl || (desktop.multipleDocuments && !desktop.windowSessionId) ? null : resolveToolPanelPromptTarget({
     projectProfileId: project.profileId,
     activeProfileId: desktop.activeProfileId,
     activeTabId: desktop.activeTabId,
@@ -193,11 +193,11 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       <p>No tabs</p>
       <button type="button" onClick={() => action({ type: 'add', kind: 'new' })}>New tab</button>
     </div>}
-    {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} tabId={tab.id}
+    {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} documentPanel={Boolean(project.documentPanel)} tabId={tab.id}
       profileId={project.profileId} folder={profile?.path ?? undefined} wsl={profile?.wsl?.name} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
-    {selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
-    {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
+    {selected?.kind === 'browser' && (!selected.resource || project.documentPanel) && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
+    {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource && !project.documentPanel).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent promptTargetId={prompt?.id ?? null}
         active={shown && project.visible && selected?.id === tab.id} obscured={obscured || tabMenuOpen} dock={{
           openInWindow: () => action({ type: 'pop-out', id: tab.id }),
@@ -241,8 +241,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   </aside>
 }
 
-function ToolLauncher({ tabId, profileId, folder, wsl, general, recent, shown, action }: {
-  tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
+function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, general, recent, shown, action }: {
+  documentPanel: boolean; tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
 }): JSX.Element | null {
   const terminalProject = useMemo(() => projectTerminal(profileId), [profileId])
   const [distros, setDistros] = useState<string[]>([])
@@ -263,7 +263,7 @@ function ToolLauncher({ tabId, profileId, folder, wsl, general, recent, shown, a
       <input aria-label="New browser URL" placeholder="localhost:3000 or example.com" value={address} onChange={event => setAddress(event.target.value)} />
       <button type="submit">Open browser</button>
     </form>
-    <div className="tool-launcher-types">{TOOL_TYPES.filter(type => !wsl || type.kind !== 'local').map(type => <button type="button" key={type.kind}
+    <div className="tool-launcher-types">{TOOL_TYPES.filter(type => (!wsl || type.kind !== 'local') && (!documentPanel || type.kind !== 'sessions')).map(type => <button type="button" key={type.kind}
       disabled={(type.kind === 'git' && general) || (type.kind === 'folder' && !hasLocalFolder)}
       title={type.kind === 'git' && general ? 'Git requires a project folder' : type.kind === 'folder' && !hasLocalFolder ? 'Workspace Folder requires a local workspace folder' : type.description}
       onClick={() => {

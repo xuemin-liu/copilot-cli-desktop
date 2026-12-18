@@ -1617,6 +1617,7 @@ button:disabled {
 .wsl-toolbar-actions { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; color: #dbe8f4; }
 .wsl-toolbar-actions > span { display: flex; align-items: center; gap: 5px; }
 .session-terminal { flex: 1; position: relative; min-height: 0; }
+.session-window .session-pane-header { flex-wrap: wrap; }
 .session-window { display: flex; flex-direction: column; height: 100vh; min-width: 0; }
 .detached-session-workspace { height: 100vh; }
 .side-chat-divider { grid-column: 2; grid-row: 1; background: #292d35; cursor: col-resize; touch-action: none; }
@@ -2419,6 +2420,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workflow-tasks input, .workflow-tasks select { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
 
 /* Optional tool tabs: the panel itself never reserves space while hidden. */
+#root > .tool-panel-workspace { height: 100%; }
 .tool-panel-workspace { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
 .session-tools-toggle { flex:none; white-space:nowrap; }
 .workspace-tools[hidden], .tool-browser-host[hidden], .tool-git-host[hidden] { display:none; }
