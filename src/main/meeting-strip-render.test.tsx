@@ -3,6 +3,7 @@ import test from 'node:test'
 import { isValidElement, type JSX, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { joinRequest, type MeetingView } from './meeting.js'
+import { canCopyWslSkills } from './session-tools-policy.js'
 import type { DesktopSessionTab, TempReviewerGroupView } from './types.js'
 import { HistoryDetails, MeetingDetails, MeetingStrip, chipsThatFit, type StripActions, type StripDrafts } from '../renderer/components/MeetingStrip.js'
 import {
@@ -85,6 +86,12 @@ test('a WSL Copilot tab is offered the join request only with shell access, a ru
     { sideChat: true }, { status: 'dormant' }, { status: 'completed' }, { status: 'crashed' }, { wslDistro: '' },
   ]
   for (const extra of excluded) assert.equal(wslJoinEligible(wslTab('w', extra)), false, JSON.stringify(extra))
+  // The rule is the WSL session tools' own, including what it excludes for another CLI's settings.
+  const otherCli = { ...wslTab('w'), otherCliConfig: {} as NonNullable<DesktopSessionTab['otherCliConfig']> }
+  assert.equal(wslJoinEligible(otherCli), false)
+  for (const candidate of [wslTab('w'), otherCli, ...excluded.map((extra) => wslTab('w', extra))]) {
+    assert.equal(wslJoinEligible(candidate), canCopyWslSkills(candidate))
+  }
   assert.equal(wslJoinEligible({ ...wslTab('w'), reviewer: {} as NonNullable<DesktopSessionTab['reviewer']> }), false)
   assert.equal(wslJoinEligible({ ...wslTab('w'), tempReviewer: {} as NonNullable<DesktopSessionTab['tempReviewer']> }), false)
   assert.equal(wslJoinEligible(tab('local', 'windows session', { sessionPermissionPreset: 'default' })), false)
@@ -133,6 +140,9 @@ test('Copy WSL join request shows for an eligible WSL tab, copies only text, and
   // A WSL guest in this meeting, or hosting another open one, is already in a meeting.
   const joined: MeetingView = { ...meeting, participants: [...meeting.participants, { tabId: 'guest-1', desktopTabId: 'tab-wsl', title: 'WSL · linux session', role: null, replied: false, guest: { lastSeenAt: 0, waiting: true, holding: false } }] }
   assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], joined), /Copy WSL join request/)
+  // Once it has joined, a note about the request copied for it would have nothing left to dismiss it.
+  assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], joined, { joinCopied: 'K7QF' }), /Join request copied/)
+  assert.doesNotMatch(render(hosts, meeting, { joinCopied: 'K7QF' }), /Join request copied/)
   assert.match(render([...hosts, wslTab('tab-wsl'), tab('tab-ready', 'ready reviewer')]), /Add session….*Copy WSL join request/s)
   assert.match(render([...hosts, wslTab('tab-wsl')], meeting, { joinCopied: 'K7QF' }),
     /role="status">Join request copied\. Paste it into the WSL Copilot tab and send it\.</)

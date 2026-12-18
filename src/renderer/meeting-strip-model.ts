@@ -1,5 +1,6 @@
 import { guestStalled } from '../main/meeting-contact.js'
 import type { MeetingView } from '../main/meeting.js'
+import { canCopyWslSkills, type SessionToolsPolicy } from '../main/session-tools-policy.js'
 import type { DesktopSessionTab, TempReviewerGroupView } from '../main/types.js'
 
 /**
@@ -23,17 +24,14 @@ export function outsideHostedWithoutTabs(meeting: MeetingView, tabs: readonly De
   return true
 }
 
-const WSL_JOIN_PRESETS: ReadonlySet<unknown> = new Set(['default', 'trusted-directory', 'full-auto', 'full-access'])
 const MAX_JOIN_ROLE_CHARS = 60
 
 /**
- * A WSL Copilot tab that can run the Linux meeting helper: shell access (the same presets as the WSL session tools) and
- * a running CLI. The person pastes the join request there; the desktop never joins or types for a WSL tab.
+ * A WSL Copilot tab that can run the Linux meeting helper: the WSL session tools' own rule, so the two cannot drift
+ * apart. The person pastes the join request there; the desktop never joins or types for a WSL tab.
  */
-export function wslJoinEligible(tab: Pick<DesktopSessionTab, 'wslDistro' | 'cli' | 'remote' | 'sideChat' | 'reviewer' | 'tempReviewer'
-  | 'sessionPermissionPreset' | 'status'>): boolean {
-  return Boolean(tab.wslDistro && !tab.cli && !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
-    && WSL_JOIN_PRESETS.has(tab.sessionPermissionPreset) && (tab.status === 'running' || tab.status === 'approval-needed'))
+export function wslJoinEligible(tab: SessionToolsPolicy & Pick<DesktopSessionTab, 'status'>): boolean {
+  return canCopyWslSkills(tab)
 }
 
 /** The one-line request a person sends in a WSL Copilot tab to join: "join meeting K7QF", or "... as tester" with a role. */

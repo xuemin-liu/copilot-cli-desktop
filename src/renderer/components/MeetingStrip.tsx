@@ -186,7 +186,8 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
           </button>
         )}
       </div>
-      {open && drafts.joinCopied === meeting.id && (
+      {/* Only while the request can still be used: once the WSL tab has joined, the button and this note both go. */}
+      {open && wslJoin && drafts.joinCopied === meeting.id && (
         <p className="meeting-bar-note" role="status">Join request copied. Paste it into the WSL Copilot tab and send it.</p>
       )}
       {open && meeting.undelivered?.map((delivery) => (
@@ -563,6 +564,8 @@ export function MeetingStrip({
   const openItem = openKey && openKey !== OVERFLOW_KEY && openKey !== HISTORY_KEY ? [...live, ...history].find((item) => item.key === openKey) ?? null : null
   const openGone = openKey !== null && (openKey === OVERFLOW_KEY ? overflow.length === 0 : openKey === HISTORY_KEY ? history.length === 0 : openItem === null)
   useEffect(() => { if (openGone || !mounted) setOpenKey(null) }, [openGone, mounted])
+  // "Copied" is about the details as they were when the button was pressed: closing or changing them withdraws it.
+  useEffect(() => { setJoinCopied(null) }, [openKey])
   // A switch between side by side and the tools panel taking over the window closes the details.
   const takeoverRef = useRef(dock.takeover)
   useEffect(() => {
