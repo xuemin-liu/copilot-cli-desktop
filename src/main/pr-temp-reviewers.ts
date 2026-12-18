@@ -1,3 +1,4 @@
+import { evidenceTarget } from './pr-test-evidence.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -1276,6 +1277,7 @@ export class TempReviewerRegistry {
       prLabel: group.prLabel,
       prNumber: group.prNumber,
       prUrl: group.prUrl,
+      hasTestEvidenceSource: !!evidenceTarget(group),
       round: group.round,
       head: group.head,
       base: group.base,

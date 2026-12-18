@@ -213,6 +213,7 @@ export interface CopilotDesktopBridge {
   saveFollowupDefault(projectId:string,url:string,reviewers:string[],checks:boolean,completeOnMerge:boolean):Promise<void>
   removeFollowupDefault(projectId:string):Promise<void>
   pauseFollowup(id:string):Promise<void>
+  readTestEvidence(id: string, head: string): Promise<import('../main/pr-test-evidence.js').TestEvidence | null>
   tempReviewerAction(
     groupId: string,
     action: 'stop' | 'retry' | 'dismiss' | 'dismiss-ended',
