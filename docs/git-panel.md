@@ -247,15 +247,24 @@ so later prompts do not reuse it. If context cannot be attached, the panel says 
 views or branches, or a changed diff clears it. No inline comment is required. Credential-like values and private keys are
 redacted, and contents of files named for secrets are withheld, just as with **Add to prompt**.
 
-Automatic context accompanies ordinary prompts in a local, idle CLI with bracketed paste enabled. Slash commands, shell
+Automatic context accompanies ordinary prompts in an idle Copilot CLI with bracketed paste enabled. Slash commands, shell
 commands (`!`), approvals, the resume picker, and empty Enter presses keep their normal behavior. If prompt navigation or an
 unrecognized editing key makes the caret position uncertain, that submission is left alone; a fresh prompt can attach context.
+
+In WSL, the docked Git panel uses the active session in the same workspace and distribution. Desktop must recognize
+an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
+command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
+when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
+comments and commit-message requests for review. Automatic tasks remain unavailable in WSL.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
-- **Comments on diff lines.** Hover a line of the diff and select the **+** in its gutter to write a comment under it
-  (Ctrl+Enter saves, Esc cancels; an existing comment shows **✎** and can be edited or removed). Comments collect under
+- **Ask about one line.** Select **+** beside the line, type your question and choose **Add to prompt** in the editor.
+  This saves the comment and puts the question, file, line number and nearby code in the CLI prompt. Review it and
+  press Enter to send. **Add comments to prompt** includes this comment again along with the others saved for the file.
+- **Comments on diff lines.** Choose **Save** or press Ctrl+Enter to collect comments for later. Esc cancels the edit.
+  An existing comment shows **✎** and can be edited or removed. Comments collect under
   the diff with a count, **Add comments to prompt** and **Clear**. **Add comments to prompt** puts a numbered list in the
   prompt box, each item naming its line ("Line 45" in the new file, "Old line 12" for a deleted line) and quoting the diff
   line as it was shown. Nothing is sent. Choosing another file keeps the comments until you return. When a file moves
@@ -363,6 +372,8 @@ error and is never opened. This is checked again before every command, not only 
 - `pnpm git:check` runs the real main process and the real bridge against throwaway repositories.
 - `pnpm git-panel:check` renders the real panel in Electron against a real service and saves screenshots under
   `test-results/git-panel/`.
+- On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks both ways of asking about a line
+  with Linux Copilot and a local mock model. Replace `Rocky10` with your distribution.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,
   `Ctrl+Shift+G` with the terminal focused, persistence across a reload, the narrow-window takeover, and that the terminal is
   never remounted. It starts a real session, so like the other real-session checks it is run by hand.

@@ -32,12 +32,19 @@ if (!process.versions.electron) {
     window.__inserted = [];
     window.__cursorContext = tabId => readGitCursorContext(tabId);
     window.__cursorRequest = tabId => requestGitCursorContext(tabId);
-    window.addEventListener('copilot-desktop:insert-prompt', event => { event.preventDefault(); window.__inserted.push(event.detail); });
+    window.addEventListener('copilot-desktop:insert-prompt', event => {
+      if (window.__refuseInsert) { event.stopImmediatePropagation(); return; }
+      event.preventDefault(); window.__inserted.push(event.detail);
+    });
     function Harness() {
       const [open, setOpen] = useState(true);
       const [target, setTarget] = useState('tab-1');
       const [terminal, setTerminal] = useState(false);
       const [availability, setAvailability] = useState('running');
+      const [linux, setLinux] = useState(null);
+      window.__setLinux = setLinux;
+      const [host, setHost] = useState('single');
+      window.__setHost = setHost;
       const [sessionWorktree, setSessionWorktree] = useState(null);
       const [tool, setTool] = useState('git');
       const [profile, setProfile] = useState('${PROFILE}');
@@ -47,9 +54,10 @@ if (!process.versions.electron) {
       window.__setWorktree = setSessionWorktree;
       window.__setTool = setTool;
       window.__showTerminal = () => setTerminal(true);
-      if (${activeSession}) return <ToolPanelWorkspace
-        desktop={{activeProfileId:profile, activeTabId:target, profiles:[{id:'${PROFILE}',name:'Project',path:null}],
-          tabs:['tab-1','tab-2','other-project'].map(id=>({id,title:id,status:id===target && availability!=='popped'?availability:'running',workspaceProfileId:id==='other-project'?'other':'${PROFILE}'})),
+      if (${activeSession}) return <ToolPanelWorkspace open chatTab={null}
+        desktop={{activeProfileId:profile, activeTabId:target, profiles:[{id:'${PROFILE}',name:'Project',path:linux ? null : '/tmp/project',wsl:linux && {name:'Ubuntu',root:'/tmp/project'}}],
+          tabs:['tab-1','tab-2','other-project'].map(id=>({id,title:id,...linux,status:id===target && availability!=='popped'?availability:'running',workspaceProfileId:id==='other-project'?'other':'${PROFILE}'})),
+          multipleDocuments:host!=='single', windowSessionId:host==='document'?target:undefined,
           poppedOutTabIds:availability==='popped'?[target]:[]}}
         tools={{projects:[{profileId:'${PROFILE}',browserProfileId:'profile',overrides:'shared',visible:true,width:600,activeId:tool,
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
@@ -375,6 +383,30 @@ ${point.missing}`)
       assert.equal(await ui('window.__inserted.length'), 4)
       await ui('window.__setTool("git")')
       await screenshot('git-current-session.png')
+      await ui('window.__setTarget("tab-1");window.__setLinux({wslDistro:"Ubuntu",cli:"codex"})')
+      await until('document.querySelector(".git-group") && !document.querySelector(".git-tabs").innerText.includes("Turns") && document.querySelector("[data-active-session]").dataset.activeSession==="tab-1"', 'WSL session selected')
+      await clickByText('.git-entry', 'a.txt')
+      await until('!!document.querySelector(".git-diff-add")', 'WSL Git diff visible')
+      await click('.git-diff-add')
+      await until('document.querySelector(".git-cursor-status")?.innerText.includes("Add to prompt")', 'manual context for other Linux CLIs')
+      assert.equal(await ui('window.__cursorContext("tab-1")'), undefined)
+      await clickByText('.git-cursor-status button', 'Add to prompt')
+      await until('window.__inserted.length === 5', 'Linux session receives an explicit excerpt')
+      assert.match(await ui('window.__inserted.at(-1).text'), /Cursor: new line 2/)
+      await ui('window.__setHost("launcher"); window.__setLinux({wslDistro:"Ubuntu"})')
+      await until('document.querySelector(".git-diff-add-prompt").disabled', 'the launcher has no prompt target')
+      await ui('window.__setHost("document")')
+      await until('!document.querySelector(".git-diff-add-prompt").disabled', 'WSL Git in a document has its own target')
+      await click('.git-diff-add')
+      await until('window.__cursorContext("tab-1")?.includes("Cursor: new line 2")', 'document Git context reaches its WSL session')
+      assert.equal(await ui('window.__cursorContext("tab-2")'), undefined)
+      await ui('window.__setLinux({wslDistro:"Rocky10"})')
+      await until('document.querySelector(".git-diff-add-prompt").disabled', 'mismatched distribution blocked')
+      await ui('window.__setHost("single"); window.__setLinux({wslDistro:"Ubuntu"}); window.__setTool("browser")')
+      await until('!!document.querySelector(".tool-browser-host:not([hidden])")', 'Linux browser visible')
+      await clickBrowserContext('Add console errors to the prompt')
+      await until('document.body.innerText.includes("Open or resume a session")', 'WSL browser still has no prompt target')
+      assert.equal(await ui('window.__inserted.length'), 5)
       await service.dispose()
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, activeSession: true, noPicker: true, retainedGit: true, unavailableGuards: true }, null, 2))
       app.quit()
@@ -474,6 +506,7 @@ ${point.missing}`)
       await click('.git-diff-add')
       await until('/Change: staged/.test(window.__cursorContext("tab-2") || "")', 'staged line selected')
       await click('.git-diff-whole-file')
+      await until('document.querySelector(".git-diff-whole-file").ariaPressed === "true"', 'whole-file view selected')
       assert.equal(await ui('window.__cursorContext("tab-2")'), undefined, 'switching views clears context')
       await until('/ bee/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'whole-file view loaded')
       await click('.git-diff-add')
@@ -484,6 +517,21 @@ ${point.missing}`)
       assert.equal(await ui('window.__cursorContext("tab-2")'), undefined, 'a changed diff clears context')
       await click('.git-diff-del')
       await until('/Cursor: old line 1[\\s\\S]*> -bee/.test(window.__cursorContext("tab-2") || "")', 'deleted code points to the old file line')
+      await click('.git-diff-add .git-diff-gutter')
+      await until('!!document.querySelector(".git-diff-comment-input")', 'inline question editor')
+      assert.match(await ui('window.__cursorContext("tab-2")'), /Cursor: old line 1/, 'opening the editor leaves the selection alone')
+      window.webContents.insertText('Why replace this line?')
+      await ui('window.__refuseInsert = true')
+      await clickByText('.git-diff-comment-actions button', 'Add to prompt')
+      await until('document.body.innerText.includes("CLI prompt is unavailable")', 'missing terminal reported')
+      assert.equal(await ui('document.querySelector(".git-diff-comment-input").value'), 'Why replace this line?')
+      assert.match(await ui('window.__cursorContext("tab-2")'), /Cursor: old line 1/)
+      await ui('window.__refuseInsert = false')
+      await clickByText('.git-diff-comment-actions button', 'Add to prompt')
+      await until('window.__inserted.length === 1 && !window.__cursorContext("tab-2")', 'explicit question replaces pending context')
+      const question = await ui('window.__inserted[0]')
+      assert.equal(question.tabId, 'tab-2')
+      assert.match(question.text, /^Why replace this line\?[\s\S]*Change: staged[\s\S]*Cursor: new line 1[\s\S]*> \+new diff content/)
       await click('.git-diff-add')
       await click('button[aria-label="Close Git panel"]')
       await until('!!document.querySelector("#closed")', 'panel closed')

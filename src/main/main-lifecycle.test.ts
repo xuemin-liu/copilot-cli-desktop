@@ -115,6 +115,7 @@ interface Harness {
   refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
+  createWslCopilot(profileId: string): Promise<string>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
@@ -726,6 +727,18 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
+          async createWslCopilot(profileId) {
+            const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
+            const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
+              sessionId, screenCli: 'copilot', monitorSessionPermissions: false, detectApprovals: true });
+            tabsState = createTab(tabsState, { id, title: 'WSL Copilot', wslDistro: 'Ubuntu', workspaceProfileId: profileId,
+              remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
+              permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false }, desktopConfig.maxSessionTabs);
+            managedTabs.set(id, { session });
+            wireSessionEvents(id, session);
+            await session.start();
+            return id;
+          },
           async scheduleBeforeRestore(projectId, cli, cancel) {
             if (cli !== 'copilot') state.resolution.version = null;
             const { snapshot } = projectTarget(projectId, cli);
@@ -6854,6 +6867,87 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   const approval = spawn.written.length
   assert.deepEqual(await harness.request('desktop:write-tab', id, '\r', context), { gitCursorContextAttached: false })
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
+}))
+
+test('only the owning document can submit Git context to a WSL session', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = await h.createWslCopilot(profile.id)
+  const second = await h.createWslCopilot(profile.id)
+  await h.requestSettings('desktop-settings:update-preferences', { multipleDocuments: true })
+  const spawn = h.spawns[0]!
+  const rule = '─'.repeat(32)
+  spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H' + [rule, '❯', rule, '← open sidebar · Interactive · Manual Approval · / commands'].join('\r\n'))
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === first)?.screenActivity,
+    value => value === 'idle', 'first WSL prompt ready')
+  await h.requestIn(first, 'desktop:write-tab', first, 'Explain this line')
+  const enter = ['\r', 'Git context']
+  assert.deepEqual(await h.request('desktop:write-tab', first, ...enter), { gitCursorContextAttached: false })
+  assert.deepEqual(await h.requestIn(second, 'desktop:write-tab', first, ...enter), { gitCursorContextAttached: false })
+  assert.deepEqual(spawn.written, ['Explain this line'])
+  assert.deepEqual(await h.requestIn(first, 'desktop:write-tab', first, ...enter), { gitCursorContextAttached: true })
+  await waitFor(() => spawn.written.at(-1), value => value === '\r', 'only the owning CLI submits')
+  assert.match(spawn.written.join(''), /Git context/)
+  assert.deepEqual(h.spawns[1]!.written, [])
+}))
+
+test('WSL Git context requires a current idle Copilot prompt and survives neither approvals nor recipient changes', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const id = await h.createWslCopilot(profile.id)
+  const spawn = h.spawns[0]!
+  const write = (data: string) => h.request('desktop:write-tab', id, data)
+  const enter = () => h.request('desktop:write-tab', id, '\r', 'Git context')
+  const rule = '─'.repeat(32)
+  const redraw = async (footer: string, expected: string | undefined) => {
+    spawn.emitData('\x1b[2J\x1b[H' + [rule, '❯', rule, footer].join('\r\n'))
+    await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
+      value => value === expected, 'Linux Copilot screen ' + footer)
+  }
+  const idle = '← open sidebar · Interactive · Manual Approval · / commands'
+  const refused = async () => {
+    await write('draft')
+    const before = spawn.written.length
+    assert.deepEqual(await enter(), { gitCursorContextAttached: false })
+    assert.deepEqual(spawn.written.slice(before), ['\r'])
+  }
+  spawn.emitData('\x1b[?2004h')
+  await redraw(idle, 'idle')
+  await redraw('Thinking (Esc to cancel)', undefined)
+  await refused()
+  await redraw('● Working esc esc edit prompt', 'working')
+  await redraw(idle, 'idle')
+  await write('\x1b[A')
+  assert.deepEqual(await enter(), { gitCursorContextAttached: false }, 'history recall keeps its native Enter')
+  await redraw('● Working esc esc edit prompt', 'working')
+  await redraw(idle, 'idle')
+  await write('fresh question after history recall')
+  assert.deepEqual(await enter(), { gitCursorContextAttached: true })
+  await waitFor(() => spawn.written.at(-1), value => value === '\r', 'fresh prompt submitted')
+  await redraw('● Working esc esc edit prompt', 'working')
+  await redraw(idle, 'idle')
+  spawn.emitData('\x1b[?2004l')
+  await refused()
+  spawn.emitData('\x1b[?2004h')
+  await redraw('● Working esc esc edit prompt', 'working')
+  await redraw(idle, 'idle')
+  await write('/model')
+  assert.deepEqual(await enter(), { gitCursorContextAttached: false })
+  await redraw('Enter to select · Esc to cancel', undefined)
+  await refused()
+  await write('\x03')
+  await redraw('● Working esc esc edit prompt', 'working')
+  h.updateSession(id, 'approval')
+  await write('y')
+  await redraw(idle, 'idle')
+  await write('question after approval')
+  assert.deepEqual(await enter(), { gitCursorContextAttached: true })
+  assert.equal(spawn.written.at(-1), '\x1b[200~\n\nGit context\x1b[201~')
+  await write('held keys')
+  h.updateSessionId(id, FORK)
+  await pause(400)
+  assert.equal(spawn.written.at(-1), '\x1b[200~\n\nGit context\x1b[201~', 'no Enter or replay to another recipient')
 }))
 
 test('a process restart during a Git context paste cannot submit or replay input into the replacement process', async () => fixture(async (harness, directory) => {

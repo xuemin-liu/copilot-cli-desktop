@@ -87,7 +87,12 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
     case 'copilot':
-      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer) ? 'idle' : null
+      // Beside the Git panel Copilot shortens its footer, then swaps the command hints for file hints while typing.
+      if (/^[●◉⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
+      if (/\b(?:thinking|working|esc to cancel)\b/i.test(footer)) return null
+      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
+        || /^(?:← )?open sidebar · (?:Interactive|Plan|Autopilot) · [\w -]+ · \/ commands(?: |$)/i.test(footer)
+        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · @ files · # issues(?: |$)/i.test(footer) ? 'idle' : null
   }
 }
 
@@ -115,6 +120,16 @@ export class TerminalActivity {
   }
 
   get activity(): ScreenActivity | null { return this.value }
+
+  /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
+  get idleCopilotPrompt(): 'empty' | 'draft' | null {
+    if (this.cli !== 'copilot' || this.value !== 'idle' || this.disposed || this.writing || this.queue.length
+      || this.term.modes.synchronizedOutputMode) return null
+    const lines = this.logicalTail().map(row => row.trim())
+    if (classifyScreen('copilot', lines) !== 'idle') return null
+    const bottom = lines.findLastIndex(line => divider.test(line))
+    return lines[bottom - 1] === '❯' && divider.test(lines[bottom - 2] ?? '') ? 'empty' : 'draft'
+  }
 
   /** Only a complete, current frame can identify the selected option in a startup dialog. */
   currentRows(): string[] | null {
@@ -191,6 +206,21 @@ export class TerminalActivity {
     } catch { this.dispose() }
   }
 
+  private logicalTail(): string[] {
+    const screen = this.term.buffer.active
+    const rows: string[] = []
+    for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
+      const line = screen.getLine(i)
+      if (!line) break
+      let text = line.translateToString(true)
+      while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
+        text = (screen.getLine(--i)?.translateToString(false) ?? '') + text
+      }
+      if (text.trim()) rows.unshift(text)
+    }
+    return rows
+  }
+
   private schedule(): void {
     if (this.timer) return
     this.timer = setTimeout(() => {
@@ -198,18 +228,7 @@ export class TerminalActivity {
       if (this.disposed) return
       try {
         if (this.term.modes.synchronizedOutputMode) return this.publish(null)
-        const screen = this.term.buffer.active
-        const rows: string[] = []
-        for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
-          const line = screen.getLine(i)
-          if (!line) break
-          let text = line.translateToString(true)
-          while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-            text = (screen.getLine(--i)?.translateToString(false) ?? '') + text
-          }
-          if (text.trim()) rows.unshift(text)
-        }
-        const result = classifyScreen(this.cli, rows)
+        const result = classifyScreen(this.cli, this.logicalTail())
         if (result === 'working' || result === 'approval-needed') this.submitted = false
         this.publish(this.submitted && result === 'idle' ? null : result)
       } catch { this.dispose() }

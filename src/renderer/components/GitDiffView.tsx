@@ -89,6 +89,8 @@ export interface DiffCommentsProps {
   items: ReadonlyMap<string, string>
   /** `text` null removes the comment. */
   onChange(key: string, anchor: DiffCommentAnchor, text: string | null): void
+  onAddToPrompt?(anchor: DiffCommentAnchor, text: string): Promise<boolean>
+  promptUnavailable?: string | undefined
 }
 
 const NOTICE: Record<string, string> = {
@@ -100,12 +102,15 @@ const NOTICE: Record<string, string> = {
 
 const MAX_COMMENT_INPUT = 2_000
 
-function CommentEditor({ initial, onSave, onCancel, onRemove }: { initial: string; onSave(text: string): void; onCancel(): void; onRemove: (() => void) | null }): JSX.Element {
+function CommentEditor({ initial, onSave, onCancel, onRemove, promptUnavailable }: {
+  initial: string; onSave(text: string, addToPrompt?: boolean): void; onCancel(): void; onRemove: (() => void) | null
+  promptUnavailable: string | undefined
+}): JSX.Element {
   const [draft, setDraft] = useState(initial)
   return (
     <span className="git-diff-comment-editor">
       <textarea className="git-diff-comment-input" value={draft} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
-        aria-label="Comment on this line" placeholder="What should change here?"
+        aria-label="Comment on this line" placeholder="Ask a question or suggest a change"
         onChange={event => setDraft(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Escape') { event.preventDefault(); onCancel() }
@@ -113,6 +118,8 @@ function CommentEditor({ initial, onSave, onCancel, onRemove }: { initial: strin
         }} />
       <span className="git-diff-comment-actions">
         <button type="button" onClick={() => onSave(draft)} title="Save this comment (Ctrl+Enter)">Save</button>
+        <button type="button" disabled={!draft.trim() || !!promptUnavailable} onClick={() => onSave(draft, true)}
+          title={promptUnavailable ?? 'Save this comment and put it with the selected code in the CLI prompt'}>Add to prompt</button>
         <button type="button" onClick={onCancel} title="Discard the edit (Esc)">Cancel</button>
         {onRemove && <button type="button" onClick={onRemove} title="Remove this comment">Remove</button>}
       </span>
@@ -148,13 +155,18 @@ export function GitDiffView({ diff, comments, cursorKey, onCursor }: {
                 onClick={() => { if (key !== null) onCursor?.(anchor()) }}>
                 {key !== null && comments && (
                   <button type="button" className="git-diff-gutter" aria-label={`Comment on ${where}`} title={existing !== undefined ? 'Edit the comment on this line' : 'Comment on this line'}
-                    onClick={() => setEditing(current => current === key ? null : key)}>{existing !== undefined ? '✎' : '+'}</button>
+                    onClick={event => { event.stopPropagation(); setEditing(current => current === key ? null : key) }}>{existing !== undefined ? '✎' : '+'}</button>
                 )}
                 {line.text === '' ? ' ' : line.text}{'\n'}
               </span>
               {key !== null && comments && editing === key && (
-                <CommentEditor initial={existing ?? ''}
-                  onSave={text => { comments.onChange(key, anchor(), text.trim() === '' ? null : text); setEditing(null) }}
+                <CommentEditor initial={existing ?? ''} promptUnavailable={comments.onAddToPrompt ? undefined : comments.promptUnavailable ?? 'Open a session first'}
+                  onSave={async (text, addToPrompt) => {
+                    const location = anchor()
+                    comments.onChange(key, location, text.trim() === '' ? null : text)
+                    if (addToPrompt && !await comments.onAddToPrompt?.(location, text.trim())) return
+                    setEditing(current => current === key ? null : current)
+                  }}
                   onCancel={() => setEditing(null)}
                   onRemove={existing !== undefined ? () => { comments.onChange(key, anchor(), null); setEditing(null) } : null} />
               )}

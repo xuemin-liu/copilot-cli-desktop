@@ -74,19 +74,25 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   // A Git view keeps its draft and running operation after its tab closes. Reuse
   // that view when its owner reopens Git, and carry the same view through promotion.
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
-  // Shared Git views stay mounted in the launcher during mode switches. Only session views move.
-  const nextViews = reconcileGitViews(gitViews, project, desktop.multipleDocuments && !desktop.windowSessionId ? [] : sessions)
+  // The launcher keeps shared Git views mounted, but has no CLI of its own.
+  const launcher = desktop.multipleDocuments && !desktop.windowSessionId
+  const nextViews = reconcileGitViews(gitViews, project, launcher ? [] : sessions)
   if (nextViews !== gitViews) setGitViews(nextViews)
-  const prompt = profile?.wsl || (desktop.multipleDocuments && !desktop.windowSessionId) ? null : resolveToolPanelPromptTarget({
+  const gitSession = launcher ? null : resolveToolPanelPromptTarget({
     projectProfileId: project.profileId,
     activeProfileId: desktop.activeProfileId,
     activeTabId: desktop.activeTabId,
     sessions,
     visibleMain,
     poppedOutTabIds: desktop.poppedOutTabIds,
+    wslDistro: profile?.wsl?.name,
   })
-  const promptTarget = prompt ? { id: prompt.id, title: prompt.title, cwd: prompt.sessionCwd ?? profile?.path ?? null,
-    taskBlocker: sessionTaskBlocker({ cli: prompt.cli, status: prompt.status, preset: prompt.sessionPermissionPreset, sideChat: prompt.sideChat === true, remote: prompt.remote }) } : null
+  // Git can paste Linux diff text into the workspace's CLI. Other tools still require a host session.
+  const prompt = profile?.wsl ? null : gitSession
+  const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: gitSession.sessionCwd ?? profile?.wsl?.root ?? profile?.path ?? null,
+    manualOnly: !!profile?.wsl && !!gitSession.cli,
+    taskBlocker: profile?.wsl ? 'Automatic tasks are unavailable for WSL sessions.'
+      : sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   const terminalProject = useMemo(() => projectTerminal(project.profileId), [project.profileId])
   const [tabMenuOpen, setTabMenuOpen] = useState(false)
   useEffect(() => {
