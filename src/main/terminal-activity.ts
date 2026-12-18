@@ -87,7 +87,12 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
     case 'copilot':
-      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer) ? 'idle' : null
+      // Beside the Git panel Copilot shortens its footer, then swaps the command hints for file hints while typing.
+      if (/^[●◉⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
+      if (/\b(?:thinking|working|esc to cancel)\b/i.test(footer)) return null
+      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
+        || /^(?:← )?open sidebar · Interactive · [\w -]+ · \/ commands(?: |$)/i.test(footer)
+        || /^(?:(?:← )?open sidebar · )?Interactive · [\w -]+ · @ files · # issues(?: |$)/i.test(footer) ? 'idle' : null
   }
 }
 

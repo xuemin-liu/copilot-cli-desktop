@@ -91,13 +91,18 @@ export function resolveToolPanelPromptTarget(input: {
   sessions: readonly DesktopSessionTab[]
   visibleMain: DesktopSessionTab | null
   poppedOutTabIds?: readonly string[] | undefined
+  /** Only the docked Git panel accepts a Linux destination. */
+  wslDistro?: string | undefined
 }): DesktopSessionTab | undefined {
   if (input.activeProfileId !== input.projectProfileId) return undefined
   const activeSession = input.sessions.find((tab) => tab.id === input.activeTabId)
   const candidate = activeSession?.tempReviewer
     ? (input.visibleMain && !input.visibleMain.tempReviewer && !input.visibleMain.reviewer && input.visibleMain.workspaceProfileId === input.projectProfileId ? input.visibleMain : undefined)
     : activeSession
-  if (!candidate || candidate.tempReviewer || candidate.reviewer) return undefined
+  if (!candidate || candidate.tempReviewer || candidate.reviewer || candidate.workspaceProfileId !== input.projectProfileId) return undefined
+  if (candidate.wslDistro !== input.wslDistro) return undefined
+  if (input.wslDistro && (candidate !== activeSession || candidate.remote || candidate.sideChat
+    || candidate.status !== 'running' || candidate.screenActivity === 'approval-needed')) return undefined
   if (['dormant', 'completed', 'crashed'].includes(candidate.status)) return undefined
   if ((input.poppedOutTabIds ?? []).includes(candidate.id)) return undefined
   return candidate

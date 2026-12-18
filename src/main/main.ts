@@ -3192,7 +3192,16 @@ function wireSessionEvents(id: string, session: PtySession): void {
     meetingReader(id).reset(reason)
   })
   session.on('screen-activity', () => {
-    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
+    if (managedTabs.get(id)?.session !== session) return
+    // Linux Copilot has no host event log to end approval suppression.
+    if (wiredTab?.wslDistro && !wiredTab.cli) {
+      const draft = promptDrafts.get(id)
+      if (session.screenActivity === 'approval-needed') draft?.suppressContext()
+      // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
+      if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())
+      else if (session.screenActivity === 'idle') draft?.approvalEnded()
+    }
+    scheduleActivityBroadcast()
   })
   session.on('display-ready', () => {
     if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
@@ -14353,6 +14362,23 @@ ipcMain.handle('desktop:fork-side-chat', (event, tabId: unknown, sourceSessionId
   }
   return forkSideChat(tabId, sourceSessionId, title)
 })
+
+function gitCursorDraft(tab: DesktopSessionTab, session: PtySession): PromptDraft | undefined {
+  if (tab.remote || tab.tempReviewer || tab.reviewer || tab.status !== 'running' || !session.acceptsInput
+    || !session.bracketedPaste || inputTransitionPending(tab.id)) return
+  const draft = promptDrafts.get(tab.id)
+  // A footer in scrollback can predate a running turn. Only attach to the live Linux Copilot composer.
+  if (tab.wslDistro) {
+    if (tab.cli || tab.sideChat || !tab.lastSessionId || !sameSessionRecipient(tab.id, session, tab.lastSessionId)
+      || !session.idleCopilotPrompt || draft?.panelMayBeOpen || sessionDialogMayBeOpen(tab.id)
+      || quoteTrust.get(session)?.blocked() !== false) return
+    return draft
+  }
+  if (session.activity === 'idle' || (session.activity === null && session.recentOutputText.includes('open sidebar'))) {
+    return draft
+  }
+}
+
 ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
@@ -14360,16 +14386,15 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, data)
   const held = heldInput.get(tabId)
   if (held) { held.push(data); return { gitCursorContextAttached: false } }
-  const draft = promptDrafts.get(tabId)
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
-  const idle = session?.activity === 'idle' || (session?.activity === null && session.recentOutputText.includes('open sidebar'))
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)
   }
-  if (data === '\r' && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
-    && !inputTransitionPending(tabId) && draft?.canAttachContext && tab?.status === 'running' && !tab.wslDistro && !tab.remote && !tab.tempReviewer && !tab.reviewer && session?.bracketedPaste && idle) {
+  const draft = data === '\r' && tab && session && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
+    ? gitCursorDraft(tab, session) : undefined
+  if (tab && session && draft?.canAttachContext) {
     // This Enter belongs to the person. Append one bracketed excerpt to their existing draft, then submit once it has
     // landed, holding subsequent input just as sendSessionTask does. No cursor movement or draft replacement is needed.
     const paste = taskPasteSequence(`\n\n${gitCursorContext}`)

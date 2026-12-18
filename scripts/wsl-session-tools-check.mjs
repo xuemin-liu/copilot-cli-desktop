@@ -140,7 +140,16 @@ function serve() {
   const model = createCheckModelServer({ reply(request) {
     const messages = request.messages ?? []
     const index = messages.findLastIndex(m => m.role === 'user')
-    const key = JSON.stringify(messages[index]?.content ?? '').match(/wsl-(?:tools|pane)-(?:open|restart|restore)/)?.[0]
+    const content = JSON.stringify(messages[index]?.content ?? '')
+    if (content.includes('wsl-busy-turn')) return { hang: true }
+    const question = content.match(/wsl-(?:cursor|inline)/)?.[0]
+    if (question) {
+      const valid = content.includes(question === 'wsl-cursor' ? 'What is this code?' : 'Why add this value?')
+        && content.includes('/tmp/desktop-wsl-') && content.includes('A.txt') && content.includes('working tree') && content.includes('Cursor: new line 2')
+        && content.split('> +return counter + 42').length === 2
+      return { role: 'assistant', content: (valid ? 'verified-' : 'missing-code-') + question }
+    }
+    const key = content.match(/wsl-(?:tools|pane)-(?:open|restart|restore)/)?.[0]
     const result = messages.slice(index + 1).find(m => m.role === 'tool')
     if (key?.startsWith('wsl-pane-') && result) {
       const marker = JSON.stringify(result.content).match(/Listing contains (\.(?:open|restart|restore)-[a-f0-9]{8})/)?.[1]

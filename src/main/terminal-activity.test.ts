@@ -25,6 +25,17 @@ test('recognizes controls even when the composer remains visible during work', (
   assert.equal(classifyScreen('copilot', box('❯', '◉ Working ctrl+c interrupt   ui-check-model')), 'working')
 })
 
+test('compact Linux Copilot controls distinguish an empty prompt, a draft and a running turn', () => {
+  const idle = '← open sidebar · Interactive · Manual Approval · / commands      ui-check-model'
+  const draft = 'Interactive · Manual Approval · @ files · # issues      ui-check-model'
+  assert.equal(classifyScreen('copilot', box('❯', idle)), 'idle')
+  assert.equal(classifyScreen('copilot', box('❯ Why?', draft)), 'idle')
+  assert.equal(classifyScreen('copilot', box('❯', '● Working esc esc edit prompt     ui-check-model')), 'working')
+  assert.equal(classifyScreen('copilot', [...box('❯', idle), 'Thinking (Esc to cancel)']), null)
+  assert.equal(classifyScreen('copilot', ['Do you trust this folder?', ...box('❯', draft)]), null)
+  assert.equal(classifyScreen('copilot', [...box('❯', draft), 'Enter to select · Esc to cancel']), null)
+})
+
 test('Codex queued messages separate the active turn from the still-visible idle footer', () => {
   const composer = box('› Ask Codex to do anything', '← for agents · ? for shortcuts')
   const queued = ['• Queued follow-up inputs', '↳ a followup', 'shift+← edit last queued message']

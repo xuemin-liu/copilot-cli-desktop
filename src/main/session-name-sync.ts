@@ -338,6 +338,8 @@ export class PromptDraft {
    * Enter, which answers the approval, from counting as a prompt sent. */
   suppressContext(): void { this.contextText = null; this.answeringApproval = true }
 
+  get approvalPending(): boolean { return this.answeringApproval }
+
   /** The turn that asked for an approval ended without it being answered here: the next Enter sends a prompt again. */
   approvalEnded(): void { this.endApproval() }
 
