@@ -5,6 +5,7 @@ import test from 'node:test'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import type { GitRunOptions, GitRunResult } from './git-runner.js'
 import { createLinuxWorktree, WSL_WORKTREE_ROOT_REQUIRED, WSL_WORKTREE_TRUST_REQUIRED, type LinuxWorktreeChecks } from './wsl-linux-worktree.js'
+import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 const name = 'desktop-fix-login-abcdef'
 const root = '/home/u/repo'
@@ -106,16 +107,29 @@ test('a submodule, an unreadable listing and a failed checkout stop with a reaso
     await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, unreadable.git, trusted, unreadable.checks), /Could not locate the main Git checkout/)
     assert.equal(unreadable.calls.length, 2, 'nothing is created')
   }
-  for (const [result, reason] of [[{ ...success(), exitCode: 128, stderr: 'fatal: a branch named x already exists' }, /already exists/],
-    [{ ...success(), exitCode: null, timedOut: true }, /timed out/]] as const) {
+  // Git stopped by a kill leaves a folder, a branch and a locked entry behind. The message says so, and what to look at,
+  // like the one for a lost answer: a bare "timed out" would only invite another try and another half checkout.
+  assert.match(WSL_WORKTREE_PARTIAL, /^It may be partly created\. In a WSL terminal, check "git worktree list" and .*remove what remains before trying again\.$/)
+  const failures = [
+    [{ ...success(), exitCode: null, timedOut: true },
+      `Git timed out while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL} A large repository may need a longer worktree timeout in Settings.`],
+    [{ ...success(), exitCode: null, cancelled: true }, `Git was stopped while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL}`],
+    // Git that fails by itself cleans up after itself, and its own words say why.
+    [{ ...success(), exitCode: 128, stderr: 'fatal: a branch named x already exists' }, 'Could not create session worktree: fatal: a branch named x already exists'],
+  ] as const
+  for (const [result, message] of failures) {
     const failing = fake()
     const answer = failing.git.runner.run
     failing.git.runner.run = async request => request.args.includes('add') ? result : answer(request)
-    await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, failing.git, trusted, failing.checks), reason)
+    await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, failing.git, trusted, failing.checks), { message })
   }
-  // The folder Desktop is told about must be one it can open as a workspace.
+  // After Git succeeds the worktree exists, so a failure says where: the folder cannot be read, or cannot be a workspace.
+  const unread = fake(undefined, { resolve: async () => { throw new Error('EACCES: permission denied') } })
+  await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, unread.git, trusted, unread.checks),
+    { message: `The worktree ${name} was created at ${root}.worktrees/${name}, but its folder could not be read: EACCES: permission denied` })
   const odd = fake(undefined, { resolve: async () => 'relative/path' })
-  await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, odd.git, trusted, odd.checks), /cannot be a WSL workspace/)
+  await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, odd.git, trusted, odd.checks),
+    { message: `The worktree ${name} was created at ${root}.worktrees/${name}, but that folder cannot be a WSL workspace.` })
 })
 
 // Linux paths and links: the Windows runners check the rules above with the answers of a pretend repository.

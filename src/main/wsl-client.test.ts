@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslDiscardHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
-import { encodeFrame, FrameReader } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 const target = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
 const bundle = Buffer.from('workspace helper')
@@ -375,8 +375,9 @@ test('a change that times out or loses its connection reports an unknown result 
 test('creating a worktree waits as long as worktrees are allowed, and an unknown result says what to look at', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const name = 'desktop-fix-login-abcdef'
-  const lost = (ending: string) => new RegExp('^Error: WSL ' + ending + ' while creating the worktree ' + name
-    + '\\. It may be partly created\\. In a WSL terminal, check "git worktree list" and the repository\'s \\.worktrees folder before trying again\\.$')
+  // The same advice as the worker gives when Git itself is stopped part-way.
+  assert.match(WSL_WORKTREE_PARTIAL, /^It may be partly created\. In a WSL terminal, check "git worktree list" and the repository's \.worktrees folder, and remove what remains before trying again\.$/)
+  const lost = (ending: string) => ({ message: `WSL ${ending} while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL}` })
   for (const [timeoutMinutes, waits] of [[25, 26], [0, 11], [1e9, 11]] as const) {
     const { client, flush } = await connected(t)
     const made = client.call({ op: 'worktree', name, timeoutMinutes })

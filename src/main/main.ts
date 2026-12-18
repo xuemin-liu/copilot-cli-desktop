@@ -3446,16 +3446,30 @@ function bundledPrWorkflows(): { tools: string; state: string } {
   return { tools, state: join(app.getPath('userData'), 'pr-workflow-state') }
 }
 
-async function createSessionTab(...args: Parameters<typeof startSessionTab>): Promise<DesktopState> {
-  const profileId = (args[0] === undefined ? activeWorkspaceProfile(desktopConfig) : args[0])?.id
-  if (!profileId) return startSessionTab(...args)
+/**
+ * Counts a workspace as in use while a session is on its way to it, before any tab says so: it is neither dropped to make
+ * room nor removed by hand. Returns the release, which counts once however often it is called.
+ */
+function holdStartingWorkspace(profileId: string): () => void {
   startingWorkspaceSessions.set(profileId, (startingWorkspaceSessions.get(profileId) ?? 0) + 1)
-  try {
-    return await startSessionTab(...args)
-  } finally {
+  let held = true
+  return () => {
+    if (!held) return
+    held = false
     const remaining = (startingWorkspaceSessions.get(profileId) ?? 1) - 1
     if (remaining > 0) startingWorkspaceSessions.set(profileId, remaining)
     else startingWorkspaceSessions.delete(profileId)
+  }
+}
+
+async function createSessionTab(...args: Parameters<typeof startSessionTab>): Promise<DesktopState> {
+  const profileId = (args[0] === undefined ? activeWorkspaceProfile(desktopConfig) : args[0])?.id
+  if (!profileId) return startSessionTab(...args)
+  const release = holdStartingWorkspace(profileId)
+  try {
+    return await startSessionTab(...args)
+  } finally {
+    release()
   }
 }
 
@@ -3495,7 +3509,7 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
   ready()
   // Held for the whole flow, like a session that is starting: the project cannot be dropped to make room for its own
   // worktree or removed by hand, and an update waits.
-  startingWorkspaceSessions.set(source.id, (startingWorkspaceSessions.get(source.id) ?? 0) + 1)
+  const releases = [holdStartingWorkspace(source.id)]
   pendingSessionCreations++
   try {
     const full = workspaceRoomProblem(desktopConfig, workspacesInUse())
@@ -3513,6 +3527,9 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
       const project = ready()
       const known = new Set(desktopConfig.profiles.map((profile) => profile.id))
       added = activateWorkspace(listing.target, { manualSessionStart: true })
+      // From here the new workspace is shown with no tab yet. Saving it waits on the disk, and until its session is on the
+      // way nothing else would keep it from being dropped for another workspace or removed.
+      releases.push(holdStartingWorkspace(added.id))
       if (!known.has(added.id)) continueProjectSettings(added, project, name)
     } catch (error) {
       throw new Error(`The worktree ${name} was created${path ? ` at ${path}` : ''}, but Desktop could not open it: ${reason(error)}. `
@@ -3528,9 +3545,7 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
     }
   } finally {
     pendingSessionCreations--
-    const remaining = (startingWorkspaceSessions.get(source.id) ?? 1) - 1
-    if (remaining > 0) startingWorkspaceSessions.set(source.id, remaining)
-    else startingWorkspaceSessions.delete(source.id)
+    for (const release of releases) release()
   }
 }
 

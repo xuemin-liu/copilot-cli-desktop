@@ -6,7 +6,7 @@ import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_TOOL_REPLY, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -51,8 +51,7 @@ const WRITE_UNKNOWN = 'Its result is unknown. Rescan before trying again.'
 function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
   // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
   if (request.op === 'worktree') {
-    return new Error(`WSL ${ending} while creating the worktree ${request.name}. It may be partly created. In a WSL terminal, check `
-      + '"git worktree list" and the repository\'s .worktrees folder before trying again.')
+    return new Error(`WSL ${ending} while creating the worktree ${request.name}. ${WSL_WORKTREE_PARTIAL}`)
   }
   return new Error(`WSL ${ending} during this change. ${WRITE_UNKNOWN}`)
 }

@@ -7,6 +7,7 @@ import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { addSessionWorktree, sessionWorktreeGit } from './session-worktree-launch.js'
 import { DESKTOP_WORKTREE_NAME } from './session-worktree-cleanup.js'
 import { validLinuxRoot } from './wsl-location.js'
+import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 export const WSL_WORKTREE_ROOT_REQUIRED = 'Open the repository root as the WSL workspace to start a worktree session.'
 export const WSL_WORKTREE_TRUST_REQUIRED = "Review this repository's Git settings in the Git panel first."
@@ -60,13 +61,26 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   if (main.split('/').includes('.git')) throw new Error(submodule)
   const target = posix.join(main + '.worktrees', name)
   if (!validLinuxRoot(target)) throw new Error('Could not name the session worktree folder.')
-  await addSessionWorktree(run, root, name, target, typeof timeoutMinutes === 'number' ? timeoutMinutes : undefined)
+  await addSessionWorktree(async options => {
+    const result = await git.runner.run(options)
+    // Git is stopped by a kill when its time is up, so it cannot undo what it made. A bare "timed out" would send the
+    // person to try again, and each try would leave another half checkout and branch.
+    if (result.timedOut || result.cancelled) {
+      throw new Error(`Git ${result.timedOut ? 'timed out' : 'was stopped'} while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL}`
+        + (result.timedOut ? ' A large repository may need a longer worktree timeout in Settings.' : ''))
+    }
+    return sessionWorktreeGit(async () => result)(options)
+  }, root, name, target, typeof timeoutMinutes === 'number' ? timeoutMinutes : undefined)
+  // From here the worktree exists, so a failure says where it is.
+  const made = `The worktree ${name} was created at ${target}`
   // Desktop opens exactly this folder, and a workspace root is always a physical path.
   const path = await (checks.resolve ?? (async folder => {
     const real = await realpath(folder)
-    if (!(await stat(real)).isDirectory()) throw new Error('The new worktree folder is missing.')
+    if (!(await stat(real)).isDirectory()) throw new Error('it is not a folder')
     return real
-  }))(target)
-  if (!validLinuxRoot(path)) throw new Error('The new worktree folder cannot be a WSL workspace.')
+  }))(target).catch((error: unknown) => {
+    throw new Error(`${made}, but its folder could not be read: ${error instanceof Error ? error.message : String(error)}`)
+  })
+  if (!validLinuxRoot(path)) throw new Error(`${made}, but that folder cannot be a WSL workspace.`)
   return { path }
 }

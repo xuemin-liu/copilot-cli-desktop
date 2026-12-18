@@ -63,6 +63,13 @@ export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
 export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
 
+/**
+ * What to do when making a session worktree was cut short, on either side: Git stopped by a kill cannot undo what it made,
+ * so a folder, its branch and a locked worktree entry can remain.
+ */
+export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal, check "git worktree list" and the repository\'s .worktrees folder, '
+  + 'and remove what remains before trying again.'
+
 export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }

@@ -1034,7 +1034,10 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   workspace must be the repository root, and repository Git settings that need review must be reviewed in the Git
   panel first. The new workspace asks for that review again. To use an existing worktree, open its folder with
   **Add workspace → WSL**. Desktop does not remove these worktrees: remove the workspace, then run
-  `git worktree remove <path>` and delete the branch in a WSL terminal. Submodules are not supported.
+  `git worktree remove <path>` and delete the branch in a WSL terminal. A checkout that times out or is interrupted
+  can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
+  `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
+  need a longer **Worktree timeout (minutes)** in Settings. Submodules are not supported.
 - **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
   project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
