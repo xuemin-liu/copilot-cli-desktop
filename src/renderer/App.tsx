@@ -256,8 +256,11 @@ export function App(): JSX.Element {
     if (!state.activeProfileId || (state.windowSessionId && !documentTools)) return
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [state.activeProfileId, state.windowSessionId, state.multipleDocuments, documentTools])
+  useEffect(() => {
+    if (documentTools) return window.copilotDesktop.onToolWindowNotice(setOperationError)
+  }, [documentTools])
   useEffect(() => window.copilotDesktop.onToolWindowFlush(id => {
-    const transfers = tools.projects.flatMap(project => project.tabs.filter(tab => !tab.detached)
+    const transfers = tools.projects.flatMap(project => project.tabs.filter(tab => tab.ownerId && !tab.detached)
       .map(tab => tab.kind === 'git' ? flushGitDrafts(tab.id) : flushTerminalHandoff(tab.id)))
     void Promise.all(transfers).then(() => window.copilotDesktop.toolWindowFlushed(id)).catch(() => {})
   }), [tools])

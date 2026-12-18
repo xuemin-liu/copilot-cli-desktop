@@ -89,6 +89,7 @@ interface Options {
   owner(): BrowserWindow | null
   multipleDocuments?(): boolean
   documentWindow?(profileId: string, ownerId: string): BrowserWindow | null
+  flushDocument?(sessionId: string): Promise<void>
   project(id: string): { name: string; path: string | null; wsl?: WslLocation } | undefined
   session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string }) | undefined
   currentSession(): string | null
@@ -311,6 +312,17 @@ export class ProjectToolService {
   }
 
   showDocument(profileId: string, width?: number): void { this.project(profileId, width) }
+
+  isReleasing(owner: string): boolean { return this.releasing.has(owner) }
+
+  /** Only docked, session-owned Git views move when the document mode changes. */
+  documentGitBusy(owner?: string): boolean {
+    for (const project of this.projects.values()) {
+      if (project.tabs.some(tab => tab.kind === 'git' && tab.ownerId && (!owner || owner === tab.ownerId) && !tab.detached)
+        && this.options.gitBusy?.(project.profileId)) return true
+    }
+    return false
+  }
 
   resetDocument(owner?: string): void {
     if (owner) this.broadcasts.delete(owner)
@@ -571,15 +583,27 @@ export class ProjectToolService {
     return true
   }
 
+  pageOwner(pageId: number): { profileId: string; ownerId: string | undefined } | undefined {
+    for (const project of this.projects.values()) {
+      const tab = project.tabs.find(tab => tab.pageId === pageId)
+      if (tab) return { profileId: project.profileId, ownerId: tab.ownerId }
+    }
+    return undefined
+  }
+
   private async moveSessionPage(sessionId: string, bridge: Bridge, group: Group, pageId: number, action: 'pop-out' | 'return') {
     const profileId = bridge.profileId
     const session = this.options.session(sessionId)
     const owner = this.ownerFor(sessionId, profileId)
     const project = this.projects.get(profileId)
     const tab = project?.tabs.find(entry => entry.pageId === pageId)
+    const multiple = this.options.multipleDocuments?.()
+    const document = multiple && owner ? this.options.documentWindow?.(profileId, owner) : null
+    const ownsPanel = multiple ? document && !document.isDestroyed()
+      : this.options.currentSession() === sessionId && this.shownProject === profileId && project?.ownerId === owner
     if (this.stopping || this.bridges.get(sessionId) !== bridge || !bridge.connected || !this.bridgeAllowed(session, bridge) || !liveSession(session?.status)
-      || this.options.currentSession() !== sessionId || this.shownProject !== profileId || this.groups.get(profileId) !== group
-      || !owner || project?.ownerId !== owner || this.releasing.has(owner) || this.options.ownerPanelShown?.(profileId, owner) === false
+      || !ownsPanel || this.groups.get(profileId) !== group
+      || !owner || this.releasing.has(owner) || this.options.ownerPanelShown?.(profileId, owner) === false
       || bridge.pageId !== pageId || tab?.ownerId !== owner || tab.kind !== 'browser' || !tab.resource) {
       throw new Error('Select an exclusively owned browser page in its active session before moving its window.')
     }
@@ -587,7 +611,8 @@ export class ProjectToolService {
     const before = group.browser.windowState(pageId)
     const window = action === 'pop-out'
     if (before.window === window) return { pageId, ...before, changed: false }
-    await this.action(profileId, { type: action, id: tab.id, expectedOwnerId: owner })
+    await this.action(profileId, { type: action, id: tab.id, expectedOwnerId: owner },
+      multiple ? { ownerId: owner, sessionId, document: true } : undefined)
     const state = group.browser.hasPage(pageId) ? group.browser.windowState(pageId) : { window, ready: false }
     return { pageId, ...state, ready: state.ready && bridge.pageId === pageId && this.bridges.get(sessionId) === bridge, changed: true }
   }
@@ -1142,13 +1167,20 @@ export class ProjectToolService {
       const tab = project.tabs.find(tab => tab.id === action.id); if (!tab || !this.canAccess(tab, owner, profileId)) throw new Error('Tab is unavailable in this panel')
       if (action.type === 'promote') {
         if (!tab.ownerId) throw new Error('Tab already belongs to the workspace')
+        if (project.documentPanel && tab.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
         if (tab.kind === 'folder' && project.tabs.some(entry => entry.kind === 'folder' && !entry.ownerId)) {
           throw new Error('The workspace already has a Workspace Folder tab')
         }
         delete tab.ownerId
-        if (project.documentPanel && tab.id === project.activeId) {
-          project.activeId = dockedNeighbor(panelTabs(project), 0)
-          project.visible = Boolean(project.activeId)
+        if (project.documentPanel) {
+          if (tab.id === project.activeId) {
+            project.activeId = dockedNeighbor(panelTabs(project), 0)
+            project.visible = Boolean(project.activeId)
+          }
+          root.broadcast = false
+          if (!root.activeId && !tab.detached) this.showDockedTab(root, tab)
+          this.fileWatchers.unwatch(tab.id)
+          delete tab.originFolderId
         }
         for (const child of this.splits.values()) if (child.parentId === tab.id) delete child.tab.ownerId
         project.broadcast = false
@@ -1871,7 +1903,8 @@ export class ProjectToolService {
     try {
       // A kept Git tab comes back with what its window holds when it closes, including an edit not yet sent (the frame close
       // does the same). Not while a Git write runs: the window that clears a committed message must see the write finish.
-      const keptGit = (): ToolTab[] => unload ? project.tabs.filter(tab => tab.ownerId === owner && tab.kind === 'git' && this.detachedTool(tab)) : []
+      const keptGit = (): ToolTab[] => unload ? project.tabs.filter(tab => tab.ownerId === owner && tab.kind === 'git'
+        && (this.detachedTool(tab) || (this.options.multipleDocuments?.() && this.options.documentWindow?.(profileId, owner)))) : []
       const refuseWhileWriting = (): void => { if (keptGit().length > 0 && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE) }
       refuseWhileWriting()
       const group = this.groups.get(profileId)
@@ -1888,7 +1921,9 @@ export class ProjectToolService {
       }
       // Saved after the session's pages close: the Git window stays editable while a page asks whether to leave.
       if (keptGit().length > 0) {
-        await Promise.all(keptGit().map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))
+        await Promise.all(keptGit().map(tab => this.detachedTool(tab)
+          ? this.options.windows?.flush?.(tab.id).catch(() => undefined)
+          : this.options.flushDocument?.(sessionId)))
         // A write can start meanwhile: check again right before the windows close.
         refuseWhileWriting()
       }

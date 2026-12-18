@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, webContents } from 'electron'
 
 export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows, p1, p2, workspace, directory }) {
   const state = () => ui('window.copilotDesktop.getState()')
@@ -94,6 +94,16 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   }
   assert.notEqual(pages[0].pageId, pages[1].pageId)
   await assert.rejects(action(b, { type: 'select', id: pages[0].id }), /unavailable/)
+  await action(a, { type: 'select', id: pages[0].id })
+  const page = webContents.fromId(pages[0].pageId)
+  // A newly created tab has no renderer for keyboard input until its first navigation.
+  await page.loadURL('about:blank')
+  await waitFor(() => { page.focus(); return page.isFocused() }, 'focus native browser page')
+  for (const type of ['keyDown', 'keyUp']) page.sendInputEvent({ type, keyCode: 'G', modifiers: ['control', 'shift'] })
+  await until('document.querySelector(".tool-git-host:not([hidden])")', 'browser shortcut targets owning session', a.webContents)
+  assert.ok(!(await project(win)).tabs.some(t => t.kind === 'git'))
+  assert.ok(!(await project(b)).tabs.some(t => t.kind === 'git'))
+  await action(a, { type: 'close', id: (await project(a)).activeId })
   await action(a, { type: 'close', id: pages[0].id })
   assert.ok((await project(b)).tabs.some(t => t.id === pages[1].id && t.detached))
   await action(b, { type: 'close', id: pages[1].id })
@@ -140,23 +150,48 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   const box = 'document.querySelector(\'.tool-git-host:not([hidden]) [aria-label="Commit message"]\')'
   await until(box, 'Git commit message', reopened.webContents)
   console.log('[documents] Git ready')
-  await run(reopened.webContents, `(() => {const input=${box};Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,'my unsaved draft');input.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+  const typeDraft = text => `const input=${box};Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(text)});input.dispatchEvent(new Event('input',{bubbles:true}))`
+  // A workspace terminal stays mounted in the launcher through both switches.
+  await action(win, { type: 'add', kind: 'local' })
+  const shared = (await project(win)).activeId
+  const sharedScreen = `document.querySelector('#tool-content-${shared} .xterm-screen')`
+  await until(sharedScreen, 'shared terminal mounted')
+  await ui(`window.sharedScreen = ${sharedScreen}; true`)
+  await run(reopened.webContents, `(() => {${typeDraft('my unsaved draft')}})()`)
   await writeFile(join(directory, 'document.png'), (await reopened.webContents.capturePage()).toPNG())
   await mode(false)
   await waitFor(() => toolWindows().length === 0, 'all docked')
   await invoke(win, 'activateTab', first.id)
   await until(`${box}?.value === 'my unsaved draft'`, 'draft returned to launcher')
+  assert.equal(await ui(`window.sharedScreen === ${sharedScreen}`), true)
   assert.equal((await read(win)).generation, generation)
   assert.equal((await state()).tabs.find(t => t.id === first.id).processId, pid)
   await mode(true)
   const again = await documentFor(first.id)
   await until(`${box}?.value === 'my unsaved draft'`, 'draft transferred to session', again.webContents)
+  assert.equal(await ui(`window.sharedScreen === ${sharedScreen}`), true)
+  await action(win, { type: 'close', id: shared })
+  const unloading = await documentFor(secondId)
+  await action(unloading, { type: 'add', kind: 'git' })
+  await until(box, 'second Git tab', unloading.webContents)
+  await run(unloading.webContents, `(() => {${typeDraft('saved by unload')}})()`)
+  await invoke(win, 'unloadTab', secondId)
+  await waitFor(() => unloading.isDestroyed(), 'unload closes document with Git')
+  await invoke(win, 'restartTab', secondId)
   const other = await documentFor(secondId)
+  await until(`${box}?.value === 'saved by unload'`, 'unload preserves Git draft', other.webContents)
+  console.log('[documents] shared terminal stays mounted and Git survives unload')
   other.webContents.forcefullyCrashRenderer()
   await waitFor(() => other.isDestroyed(), 'crash closes the window')
   await invoke(win, 'unloadTab', secondId)
   assert.equal(toolWindows().length, 1)
   await action(again, { type: 'close', id: terminal.id })
+  await run(again.webContents, `(() => {
+    ${typeDraft('edit immediately before moving')}
+    document.querySelector('[title="Move this tab to the shared workspace"]').click()
+  })()`)
+  await until(`${box}?.value === 'edit immediately before moving'`, 'latest edit transfers to workspace')
+  assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
   await shortcut(again, 'W')
   await waitFor(() => again.isDestroyed(), 'close shortcut closes the window')
   assert.equal((await state()).tabs.find(t => t.id === first.id).processId, pid)

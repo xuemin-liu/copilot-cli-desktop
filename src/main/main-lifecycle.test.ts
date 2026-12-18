@@ -50,6 +50,7 @@ interface Harness {
   /** The folder path a File tab is watched for, or null. */
   watchedFile(id: string): string | null
   folderRevision(profileId: string, id: string, owner: string): number
+  simulateDocumentGit(): { writing: boolean; writeDuringFlush: boolean; flushes: string[] }
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
   openSettings(platform: NodeJS.Platform): Promise<void>
@@ -57,7 +58,7 @@ interface Harness {
   /** Which window the system reports as focused: the main one, or none. */
   focusMainWindow(focused: boolean): void
   quitCalls(): number
-  windowFor(tabId?: string): { destroyed: boolean; focused: number; title: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string): void; webContents: { emit(name: string, ...args: unknown[]): void } }
+  windowFor(tabId?: string): { destroyed: boolean; focused: number; title: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
   /** Wait for every application log line written so far. */
   flushAppLog(): Promise<void>
   requestIn(tabId: string, name: string, ...args: unknown[]): Promise<any>
@@ -594,6 +595,16 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           folderRevision: (profileId, id, owner) => projectTools().workspaceFolderSelection(profileId, id, 'folder', owner).openRevision,
+          simulateDocumentGit() {
+            const state = { writing: false, writeDuringFlush: false, flushes: [] }
+            const options = projectTools().options
+            options.gitBusy = () => state.writing
+            options.flushDocument = async id => {
+              state.flushes.push(id)
+              state.writing = state.writeDuringFlush
+            }
+            return state
+          },
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
           startupWindow(hidden, platform) {
             mainWindow = createWindow(false);
@@ -2821,6 +2832,49 @@ test('document mode switches live windows, keeps closed documents unowned and pr
   await h.request('desktop:write-tab', first, 'docked')
   assert.deepEqual(h.spawns[0]!.written, ['owned', 'docked'])
   assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+}))
+
+test('document windows protect Git writes during close, promote, mode switch and unload', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  const window = h.windowFor(id)
+  const action = (request: unknown) => h.requestIn(id, 'desktop:tools-action', profile.id, request)
+  const git = (await action({ type: 'add', kind: 'git' })).projects[0].activeId
+  const write = h.simulateDocumentGit()
+  write.writing = true
+  window.emit('close', { preventDefault() {} })
+  assert.ok(window.messages.some(message => message.channel === 'desktop:tool-window-notice' && /Git operation/.test(message.payload)))
+  await assert.rejects(action({ type: 'promote', id: git }), /Git operation/)
+  await assert.rejects(h.requestSettings('desktop-settings:update-preferences', { multipleDocuments: false }), /Git operation/)
+  await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
+  assert.deepEqual(write.flushes, [])
+  write.writing = false
+  write.writeDuringFlush = true
+  await assert.rejects(h.request('desktop:unload-tab', id), /Git operation/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(h.windowFor(id), window)
+  write.writing = write.writeDuringFlush = false
+  await h.request('desktop:unload-tab', id)
+  assert.deepEqual(write.flushes, [id, id])
+  assert.equal(window.destroyed, true)
+}))
+
+test('a focused launcher does not own the CLI or suppress notifications for a closed document', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  h.windowFor(id).close()
+  Object.assign(h.windowFor(), { isFocused: () => true })
+  await assert.rejects(h.request('desktop:codex-terminal-access', id, true), /Invalid terminal access target/)
+  const notices = h.captureWorkflowNotifications()
+  h.spawns[0]!.emitExit()
+  await pause(50)
+  assert.ok(notices.some(notice => notice.title.includes('session finished')))
 }))
 
 test('document panels isolate same-project sessions, browser connections and background workspaces', async () => fixture(async (h, directory) => {

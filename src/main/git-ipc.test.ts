@@ -6,7 +6,7 @@ import type { GitService } from './git-service.js'
 
 type Handler = (event: GitIpcEvent, ...args: unknown[]) => unknown
 
-function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: boolean; gitWindow?: { id: number; profileId: string } } = {}) {
+function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: boolean; moving?: boolean; gitWindow?: { id: number; profileId: string } } = {}) {
   const handlers = new Map<string, Handler>()
   const calls: Array<[string, ...unknown[]]> = []
   const record = (name: string) => (...args: unknown[]): unknown => { calls.push([name, ...args]); return { name } }
@@ -23,6 +23,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     ipcMain: { handle: (channel, listener) => { handlers.set(channel, listener as unknown as Handler) } },
     service: () => service,
     assertTrustedSender: () => { if (options.untrusted) throw new Error('untrusted') },
+    assertCanWrite: () => { if (options.moving) throw new Error('moving panel') },
     isMainWindowSender: event => event.sender.id === (options.mainWindowId ?? 1),
     ...(options.gitWindow ? { isGitWindowSender: (event: GitIpcEvent, profileId: string) => event.sender.id === options.gitWindow!.id && profileId === options.gitWindow!.profileId } : {}),
   })
@@ -37,6 +38,16 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
 }
 
 const PROFILE = '0123456789abcdef'
+
+test('a moving panel can still read Git state and cancel work but cannot start a write', () => {
+  const { call, sender, calls } = setup({ moving: true, gitWindow: { id: 2, profileId: PROFILE } })
+  for (const name of ['stage', 'unstage', 'commit', 'commit-selected', 'sync', 'amend', 'discard', 'worktree-remove', 'branch']) {
+    assert.throws(() => call('desktop:git-' + name, sender(2), PROFILE), /moving panel/)
+  }
+  call('desktop:git-status', sender(2), PROFILE, 'repo-3')
+  call('desktop:git-cancel', sender(2), PROFILE, 'repo-3')
+  assert.deepEqual(calls.map(entry => entry[0]), ['getStatus', 'cancel'])
+})
 
 test('every channel is registered', () => {
   const { handlers } = setup()

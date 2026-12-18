@@ -221,7 +221,7 @@ export class BrowserDebug {
   private readonly tabId: string
   private readonly notifyShortcut: (name: 'find' | 'find-close') => void
   /** Returns whether the app took the shortcut; one it leaves goes on to the window (its menu, if it has one). */
-  private readonly appShortcut: ((name: 'git-toggle' | 'close-window') => boolean) | undefined
+  private readonly appShortcut: ((name: 'git-toggle' | 'close-window', pageId: number) => boolean) | undefined
   private readonly showMenu: (menu: Menu, window: BaseWindow) => void
   /** Asks whether to leave a popup window whose page holds unsaved changes (its beforeunload guard). */
   private readonly confirmLeave: (window: BaseWindow) => Promise<boolean>
@@ -247,7 +247,7 @@ export class BrowserDebug {
   }
 
   constructor(private owner: BrowserWindow, private readonly settingsPath: string,
-    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
+    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window', pageId: number) => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
     this.projectMode = options.projectMode === true
     this.changed = () => {
       if (!this.disposed) queueMicrotask(() => {
@@ -576,9 +576,9 @@ export class BrowserDebug {
         if (command && !input.shift && key === 'f') { this.notifyShortcut('find'); return true }
         if (key === 'escape' && this.findQuery) { this.stopFind(); this.notifyShortcut('find-close'); return true }
         // Ctrl+Shift+G belongs to the app (the Git panel). Find-next is Ctrl+G and F3; find-previous is Shift+F3.
-        if (command && input.shift && key === 'g' && this.appShortcut) { this.appShortcut('git-toggle'); return true }
+        if (command && input.shift && key === 'g' && this.appShortcut) { this.appShortcut('git-toggle', contents.id); return true }
         // In the browser's own window, Ctrl/Cmd+W returns the browser to its session, as from the window's header.
-        if (command && !input.shift && key === 'w' && this.appShortcut?.('close-window')) return true
+        if (command && !input.shift && key === 'w' && this.appShortcut?.('close-window', contents.id)) return true
         if (this.findQuery && (key === 'f3' || (command && !input.shift && key === 'g'))) { this.find(this.findQuery, !input.shift, true); return true }
         if (key === 'f12' || (command && input.shift && key === 'i')) { this.action('devtools'); return true }
         return false
@@ -957,6 +957,7 @@ export class BrowserDebug {
     if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !page.window) return false
     const key = input.key.toLowerCase()
     const command = input.control || input.meta
+    if (command && input.shift && key === 'g') return this.appShortcut?.('git-toggle', page.contents.id) ?? false
     if (key === 'f12' || (command && input.shift && key === 'i')) { this.toggleWindowDevtools(page); return true }
     if (command && !input.shift && key === 'l' && !fromDevtools) { page.chrome?.toolbar.focusAddress(); return true }
     if (command && !fromDevtools) {

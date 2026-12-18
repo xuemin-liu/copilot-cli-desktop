@@ -57,7 +57,7 @@ export function ToolPanelWorkspace({ children, desktop, tools, open, chatTab, ob
     <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side && !desktop.windowSessionId)} {...(onDockLayout ? { onLayout: onDockLayout } : {})}
       onWidthChange={width => { if (project) act(project.profileId, { type: 'width', width }) }}
       panel={({ takeover }) => <>
-        {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId + (desktop.multipleDocuments ? ':multiple' : '')} project={entry} desktop={desktop} tools={tools}
+        {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId} project={entry} desktop={desktop} tools={tools}
           chatTab={entry.profileId === desktop.activeProfileId ? chatTab : null}
           visibleMain={main} shown={entry.profileId === desktop.activeProfileId && open} obscured={obscured} takeover={takeover} act={act}
           {...(reportError ? { reportError } : {})} />)}
@@ -74,7 +74,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   // A Git view keeps its draft and running operation after its tab closes. Reuse
   // that view when its owner reopens Git, and carry the same view through promotion.
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
-  const nextViews = reconcileGitViews(gitViews, project, sessions)
+  // Shared Git views stay mounted in the launcher during mode switches. Only session views move.
+  const nextViews = reconcileGitViews(gitViews, project, desktop.multipleDocuments && !desktop.windowSessionId ? [] : sessions)
   if (nextViews !== gitViews) setGitViews(nextViews)
   const prompt = profile?.wsl || (desktop.multipleDocuments && !desktop.windowSessionId) ? null : resolveToolPanelPromptTarget({
     projectProfileId: project.profileId,
@@ -111,12 +112,13 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
     reorderTabs: (from: number, to: number) => { const move = dockedReorder(strip, from, to); if (move) action({ type: 'reorder', ...move }) },
     toggleBroadcast: () => action({ type: 'broadcast', enabled: !project.broadcast }),
   }
-  // Git, File and terminal tabs open in a window of their own, as a browser page can. A Git tab's drafts are kept in main
-  // first, so the window finds the last thing typed.
-  const openInWindow = (tab: ToolTab, atCursor = false): void => {
+  // Moving to the workspace also changes renderer in Multiple documents. Transfer the latest view before ownership changes.
+  const moveTab = (tab: ToolTab, move: ToolsAction): void => {
+    if (move.type === 'promote' && !project.documentPanel) { action(move); return }
     void (tab.kind === 'git' ? flushGitDrafts(tab.id) : isTerminalKind(tab.kind) ? flushTerminalHandoff(tab.id) : Promise.resolve())
-      .then(() => action({ type: 'pop-out', id: tab.id, atCursor }), error => reportError?.(errorMessage(error)))
+      .then(() => action(move), error => reportError?.(errorMessage(error)))
   }
+  const openInWindow = (tab: ToolTab, atCursor = false): void => moveTab(tab, { type: 'pop-out', id: tab.id, atCursor })
   const draggedTool = useRef<ToolTab | null>(null)
   useEffect(() => {
     const cancel = (event: KeyboardEvent): void => { if (event.key === 'Escape') draggedTool.current = null }
@@ -184,7 +186,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       }}>
       <WorkspaceTabBar host={{ ...terminalProject, tabState, active: shown, onMenu: setTabMenuOpen,
         saveConnection: async (id: string) => { await window.copilotDesktop.toolsAction(project.profileId, { type: 'save-connection', id, expectedOwnerId: project.ownerId ?? null }); await terminalProject.load() },
-        toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => action({ type: 'promote', id: selected.id })}>Move to workspace</button>}
+        toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => moveTab(selected, { type: 'promote', id: selected.id })}>Move to workspace</button>}
           {selected && !selected.detached && canOpenToolWindow(selected.kind) && <button type="button" aria-label={`Open ${selected.label || selected.title} in new window`} title="Open in new window" onClick={() => openInWindow(selected)}>↗</button>}
           <button type="button" aria-label="New tab" title="New tab" onClick={() => action({ type: 'add', kind: 'new' })}>+</button>
           <button type="button" aria-label="Hide tabs" title={takeover ? 'Hide tabs and return to CLI' : 'Hide tabs'} onClick={() => action({ type: 'visible', visible: false })}>▥</button></> }} />

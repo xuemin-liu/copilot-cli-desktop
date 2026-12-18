@@ -490,13 +490,18 @@ const COPILOT_RESOLUTION_REFRESH_DELAYS_MS = [10_000, 60_000, 5 * 60_000] as con
 
 let mainWindow: BrowserWindow | null = null
 let projectToolService: ProjectToolService | null = null
+function sessionForTools(profileId: string, ownerId: string) {
+  return tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId
+    && !tab.tempReviewer && !tab.reviewer && !tab.remote && !tab.sideChat)
+}
+
 function projectTools(): ProjectToolService {
   return projectToolService ??= new ProjectToolService({
     shuttingDown,
     userData: app.getPath('userData'), owner: () => mainWindow,
     multipleDocuments: () => multipleDocuments,
     documentWindow: (profileId, ownerId) => {
-      const tab = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId)
+      const tab = sessionForTools(profileId, ownerId)
       return tab ? sessionWindows.get(tab.id) ?? null : null
     },
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
@@ -523,7 +528,7 @@ function projectTools(): ProjectToolService {
     currentProject: () => desktopConfig.activeProfileId ?? null,
     activateProject: activateToolProject,
     ownerPanelShown: (profileId, ownerId) => {
-      const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+      const owner = sessionForTools(profileId, ownerId)
       return multipleDocuments || !owner || !sessionWindows.has(owner.id)
     },
     deliverPrompt: (window, profileId, sessionId, text, current) => {
@@ -539,10 +544,20 @@ function projectTools(): ProjectToolService {
         if (entry && !await requestToolWindowFlush(entry) && entry.kind === 'git') operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
       },
     },
+    flushDocument: async sessionId => {
+      const window = sessionWindows.get(sessionId)
+      if (window && !await requestToolWindowFlush({ window, kind: 'panel' })) {
+        throw new Error('Could not save the session’s Git draft. Try unloading again.')
+      }
+    },
     gitBusy: id => wsl.busy(id) || !!gitService?.hasPendingWrites(id),
     defaults: () => ({ shared: desktopConfig.browserProfile === 'shared', overrides: desktopConfig.browserOverrides }),
     browserOptions: () => ({ history: sharedBrowserHistory(), sitePermissions: sharedSitePermissions(), zoom: sharedBrowserZoom(), reportError: logBrowserError,
-      onAppShortcut: name => { if (name === 'git-toggle') { toggleGitPanel(); return true } return false } }),
+      onAppShortcut: (name, pageId) => {
+        if (name !== 'git-toggle') return false
+        observe(toggleBrowserGit(pageId), 'Could not open Git')
+        return true
+      } }),
     changed: () => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.panelState())
       if (multipleDocuments) for (const window of sessionWindows.values()) {
@@ -558,7 +573,7 @@ function projectTools(): ProjectToolService {
 /** Bring a workspace forward in the main window, with the session that owns a tool tab (its browser profile id), if any. */
 async function activateToolProject(id: string, ownerId?: string): Promise<void> {
   await activateProfile(id)
-  const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === id && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+  const owner = ownerId && sessionForTools(id, ownerId)
   if (owner) {
     lastDockedToolSession.set(id, owner.id)
     if (multipleDocuments) activateSessionTab(owner.id)
@@ -1031,10 +1046,29 @@ const wsl = new WslWorkspaces({
 
 let gitService: GitService | null = null
 let gitServiceStopped = false
-/** Ask the main window to open or close the Git panel (keyboard shortcut, including from the native browser view). */
-function toggleGitPanel(): void {
-  const window = mainWindow
-  if (window && !window.isDestroyed()) window.webContents.send('desktop:git-toggle')
+/** A native page can be in front while a different session is selected in the launcher. */
+async function toggleBrowserGit(pageId: number): Promise<void> {
+  const page = projectToolService?.pageOwner(pageId)
+  if (!page || shuttingDown()) return
+  let window = mainWindow
+  if (multipleDocuments && page.ownerId) {
+    const session = sessionForTools(page.profileId, page.ownerId)
+    if (!session) return
+    activateSessionTab(session.id)
+    window = sessionWindows.get(session.id) ?? null
+    // A newly opened document will read the selected Git tab with its initial state.
+    if (window?.webContents.isLoading()) {
+      const actor = documentActor(window.webContents)
+      if (actor) await projectTools().action(page.profileId, { type: 'add', kind: 'git' }, actor)
+      return
+    }
+  } else if (multipleDocuments && page.profileId !== desktopConfig.activeProfileId) {
+    await activateProfile(page.profileId)
+    if (desktopConfig.activeProfileId !== page.profileId) return
+  }
+  if (!window || window.isDestroyed()) return
+  if (multipleDocuments && window === mainWindow) restoreMainWindow()
+  window.webContents.send('desktop:git-toggle')
 }
 function installGitShortcut(window: BrowserWindow): void {
   // Intercept Ctrl+Shift+G before the CLI can receive ^G. Manual pop-outs have no Git panel.
@@ -2227,10 +2261,7 @@ const workflowResources=new WorkflowResources(async path=>{
   try{return (await stat(path)).isDirectory()}catch(error){return ['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code??'')?false:null}
 },()=>broadcastState())
 let workflowAttentionReady=false
-const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>{
-  const popout=sessionWindows.get(item.tabId),window=popout??mainWindow
-  return !window?.isFocused()||(!popout&&(activeFocusedPeekTabId()??activeWorkspaceRegularTabId())!==item.tabId)
-},notice=>showNotification(notice.title,notice.body,()=>{
+const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!sessionIsFocused(item.tabId),notice=>showNotification(notice.title,notice.body,()=>{
   const item=notice.items.length===1?notice.items[0]:undefined
   if(item?.sessionId){restoreMainWindow();void openSessionFromHistory(item.sessionId).catch(()=>{workflowNotice='The task session could not be opened. Its task record is retained.';broadcastState()})}
   else if(item&&tabsState.tabs.some(tab=>tab.id===item.tabId))activateSessionTab(item.tabId)
@@ -2383,6 +2414,11 @@ function terminalWindow(tabId: string): BrowserWindow | null {
   return sessionWindows.get(tabId) ?? (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer ? null : mainWindow)
 }
 
+function sessionIsFocused(tabId: string): boolean {
+  const window = terminalWindow(tabId)
+  return Boolean(window?.isFocused()) && (window !== mainWindow || (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()) === tabId)
+}
+
 function assertSessionCommandSender(event: IpcMainInvokeEvent, tabId: string): void {
   if (multipleDocuments && event.sender !== mainWindow?.webContents && sessionWindows.get(tabId)?.webContents !== event.sender) {
     throw new Error('This session belongs to another window')
@@ -2446,15 +2482,15 @@ let modeTransition = Promise.resolve()
 function changeDocumentMode(enabled: boolean): Promise<void> {
   const apply = async (): Promise<void> => {
     if (multipleDocuments === enabled || shuttingDown()) return
-    const sources = enabled ? [mainWindow] : [...sessionWindows.values()]
-    await Promise.all(sources.map(async window => {
-      if (window && !await requestToolWindowFlush({ window, kind: 'panel' })) {
-        operationNotice('Some terminal history or Git drafts could not be transferred.')
-      }
-    }))
-    if (shuttingDown()) return
     switchingDocuments = true
     try {
+      const sources = enabled ? [mainWindow] : [...sessionWindows.values()]
+      await Promise.all(sources.map(async window => {
+        if (window && !await requestToolWindowFlush({ window, kind: 'panel' })) {
+          operationNotice('Some terminal history or Git drafts could not be transferred.')
+        }
+      }))
+      if (shuttingDown()) return
       projectToolService?.resetDocument()
       multipleDocuments = enabled
       if (enabled) {
@@ -2513,14 +2549,21 @@ function popOutSessionTab(tabId: string, focus = true): void {
     else window.showInactive()
   })
   let closing = false
+  const busy = (): boolean => {
+    if (!projectToolService?.documentGitBusy(tab.browserProfileId ?? tabId)) return false
+    window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
+    return true
+  }
   window.on('close', event => {
     if (!multipleDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
     event.preventDefault()
-    if (closing) return
+    if (closing || busy()) return
     closing = true
     void requestToolWindowFlush({ window, kind: 'panel' }).then(saved => {
+      closing = false
+      if (window.isDestroyed() || busy()) return
       if (!saved) operationNotice('Some terminal history or Git drafts could not be transferred.')
-      if (!window.isDestroyed()) window.destroy()
+      window.destroy()
     })
   })
   window.on('closed', () => {
@@ -2966,10 +3009,7 @@ function handleDesktopEvent(tabId: string, event: DesktopEvent): void {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const title = attentionTitle(tab?.title ?? 'Copilot session')
   const product = tab?.cli ? sessionCliLabel(tab.cli) : 'Copilot'
-  const popout = sessionWindows.get(tabId)
-  const window = popout ?? mainWindow
-  const isFocusedOnThisTab = Boolean(window?.isFocused()) && (Boolean(popout) || (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()) === tabId)
-  if (isFocusedOnThisTab) return
+  if (sessionIsFocused(tabId)) return
   const openTab = (): void => {
     if (tabsState.tabs.some((candidate) => candidate.id === tabId)) {
       activateSessionTab(tabId)
@@ -14025,6 +14065,14 @@ ipcMain.handle('desktop:get-state', (event) => {
 registerGitIpc({
   ipcMain: ipcMain as unknown as Parameters<typeof registerGitIpc>[0]['ipcMain'],
   service: gitServiceInstance,
+  assertCanWrite: event => {
+    // A save can take time. Do not begin a Git write in a panel while its renderer is being transferred.
+    const actor = documentActor(event.sender)
+    if (actor && projectToolService?.isReleasing(actor.ownerId)) throw new Error('Session tools are closing')
+    if ((event.sender === mainWindow?.webContents || actor) && (desktopConfig.multipleDocuments !== multipleDocuments || switchingDocuments)) {
+      throw new Error('Wait for the document mode change to finish')
+    }
+  },
   workspaceGit: (profileId, sender, channel, args) => wsl.git(profileId, sender, channel, args),
   releaseWorkspaceGit: sender => wsl.unsubscribe(sender),
   assertTrustedSender: (event: GitIpcEvent) => assertTrustedIpcSender(event as unknown as IpcMainInvokeEvent),
@@ -14141,11 +14189,11 @@ const terminalPrompts = new Set<string>()
 ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabled: unknown) => {
   assertTrustedIpcSender(event)
   if (!isSessionTabId(id) || typeof enabled !== 'boolean') throw new Error('Invalid terminal access request')
-  const owner = sessionWindows.get(id) ?? mainWindow
+  const owner = terminalWindow(id)
   const session = managedTabs.get(id)?.session
   const validate = (): void => {
     assertTrustedIpcSender(event)
-    if (!owner || owner.isDestroyed() || owner !== (sessionWindows.get(id) ?? mainWindow) || event.sender !== owner.webContents
+    if (!owner || owner.isDestroyed() || owner !== terminalWindow(id) || event.sender !== owner.webContents
       || !session || managedTabs.get(id)?.session !== session) throw new Error('Invalid terminal access target')
   }
   validate()
@@ -15945,7 +15993,7 @@ function quoteDestination(event: IpcMainInvokeEvent, profileId: string, fileId: 
   const profile = desktopConfig.profiles.find(item => item.id === profileId)
   const session = id && managedTabs.get(id)?.session
   if (!id || !profile || !tab || !session || tab.workspaceProfileId !== profileId || id !== quote.target.id
-    || activeFocusedPeekTabId() || tab.wslDistro || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer
+    || (!actor && activeFocusedPeekTabId()) || tab.wslDistro || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer
     || !ownsSessionTerminal(event, id) || session.processId === null
     || quote.target.processId !== session.processId || !sameSessionRecipient(id, session, quote.target.lastSessionId)) {
     throw new Error('Select the text again with the intended local session open in this window.')
@@ -16204,6 +16252,8 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
       validateReviewerModelOverrides(validatedReviewerEntries, catalogs,
         reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli), 'Desktop defaults')
     }
+    if (typeof values.multipleDocuments === 'boolean' && values.multipleDocuments !== multipleDocuments
+      && projectToolService?.documentGitBusy()) throw new Error(GIT_BUSY_MESSAGE)
     before = settingsPreferences()
     updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
       && desktopConfig.automaticUpdateChecks !== values.automaticUpdateChecks
