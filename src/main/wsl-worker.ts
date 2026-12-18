@@ -43,7 +43,10 @@ async function browse(path: string | null): Promise<WslDirectory> {
     if (++count > 5000 || folders.length === 500) break
     if (entry.isDirectory() && validLinuxRoot(join(folder, entry.name))) folders.push(entry.name)
   }
-  return { path: folder, folders: folders.sort((a, b) => a.localeCompare(b)), truncated: count > 5000 || folders.length === 500 }
+  // Discard recovery uses the raw home folder and refuses it when it resolves elsewhere. The picker explains both limits.
+  const home = homedir()
+  const homeInfo = validLinuxRoot(home) ? { home, homeLinked: await realpath(home).then(real => real !== home, () => true) } : {}
+  return { path: folder, folders: folders.sort((a, b) => a.localeCompare(b)), truncated: count > 5000 || folders.length === 500, ...homeInfo }
 }
 
 async function verifyRoot(): Promise<void> {

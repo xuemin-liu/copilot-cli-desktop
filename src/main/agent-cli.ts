@@ -518,6 +518,8 @@ export interface CodexDiscoveryOptions {
   claim(sessionId: string): boolean
   /** True for a fork of this (lower-case) session that the desktop is making for a side chat right now: never taken. */
   skipFork?(forkedFromId: string): boolean
+  /** A snapshot recorded by an earlier instance (`snapshotEntries`) of the same launch, instead of reading the folder again. */
+  before?: readonly string[]
   now?(): number
   sleep?(ms: number): Promise<void>
   pollMs?: number
@@ -581,18 +583,33 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
   private readonly rejected = new Set<string>()
   private cancelled = false
   private foundId: string | null = null
+  private foundFile: string | null = null
   private inFlight: Promise<string | null> | null = null
   private readonly started: number
   private readonly snapshot: Promise<void>
 
   constructor(private readonly options: CodexDiscoveryOptions) {
     this.started = this.now()
-    this.snapshot = rolloutFiles(options.root, this.started).then((files) => { for (const file of files) this.before.add(file) })
+    const { before } = options
+    this.snapshot = before
+      ? Promise.resolve().then(() => { for (const file of before) this.before.add(file) })
+      : rolloutFiles(options.root, this.started).then((files) => { for (const file of files) this.before.add(file) })
   }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
 
   ready(): Promise<void> { return this.snapshot }
+
+  /** What existed before the spawn, for a later instance of this launch. Call after `ready()`. */
+  snapshotEntries(): string[] { return [...this.before] }
+
+  /** Another claimant already holds the found ID: forget it, never offer that file again, and keep searching. */
+  reject(id: string): void {
+    if (this.foundId !== id) return
+    if (this.foundFile) this.rejected.add(this.foundFile)
+    this.foundId = null
+    this.foundFile = null
+  }
 
   cancel(): void { this.cancelled = true }
 
@@ -607,6 +624,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
       if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
       this.foundId = id
+      this.foundFile = file
       return id
     }
     return null
@@ -641,6 +659,8 @@ export interface AntigravityDiscoveryOptions {
   cwd: string
   /** Called with a matching conversation's id; false when another tab already has it, and the search goes on. */
   claim(sessionId: string): boolean
+  /** A snapshot recorded by an earlier instance (`snapshotEntries`) of the same launch, instead of reading the store again. */
+  before?: readonly string[]
   now?(): number
   sleep?(ms: number): Promise<void>
   pollMs?: number
@@ -685,8 +705,10 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
 
   constructor(private readonly options: AntigravityDiscoveryOptions) {
     this.started = this.now()
+    const { before } = options
+    // A restored snapshot still resolves the folder, so a linked workspace keeps matching.
     this.snapshot = Promise.all([
-      existingAntigravityIds(options.root),
+      before ? Promise.resolve(before) : existingAntigravityIds(options.root),
       realpath(options.cwd).catch(() => null),
     ]).then(([ids, resolved]) => {
       for (const id of ids) this.before.add(id)
@@ -697,6 +719,16 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
   private now(): number { return this.options.now?.() ?? Date.now() }
 
   ready(): Promise<void> { return this.snapshot }
+
+  /** What existed before the spawn, for a later instance of this launch. Call after `ready()`. */
+  snapshotEntries(): string[] { return [...this.before] }
+
+  /** Another claimant already holds the found ID: forget it, never offer it again, and keep searching. */
+  reject(id: string): void {
+    if (this.foundId !== id) return
+    this.rejected.add(id)
+    this.foundId = null
+  }
 
   cancel(): void { this.cancelled = true }
 

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { WslClient, type WslRelayEndpoint, type WslDiscardHost } from './wsl-client.js'
+import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslDiscardHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader } from './wsl-protocol.js'
 
@@ -312,4 +312,101 @@ test('a dedicated meeting channel stays alive when idle, cancels one poll at a t
   assert.equal(closed, 1)
   await Promise.resolve()
   assert.equal(child.stdin.read(), null)
+})
+
+/** A workspace channel past startup, answering its first request. Frames go out in call order. */
+async function connected(t: { after(fn: () => void): void }) {
+  const fixture = await start('0123456789abcdef')
+  const { child, client, result } = fixture
+  t.after(() => client.close())
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdin.read()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  const answer = (id: number, value: unknown) => child.stdout.write(encodeFrame({ id, result: value }))
+  return { ...fixture, answer, flush: () => new Promise(resolve => setImmediate(resolve)) }
+}
+
+test('a read that times out fails alone; its one late answer is dropped and a second copy closes the channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const listing = client.call({ op: 'list', path: '/project' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(listing, (error: Error) => error instanceof WslReadTimeout && /did not answer in time\. Try again/.test(error.message))
+  assert.equal(client.closed, false)
+  const clis = client.call({ op: 'clis' })
+  await flush()
+  answer(2, { entries: [] })
+  answer(3, [])
+  assert.deepEqual(await clis, [])
+  assert.equal(client.closed, false)
+  answer(2, { entries: [] })
+  await flush()
+  assert.equal(client.closed, true)
+})
+
+test('an answer nobody asked for closes the channel', async t => {
+  const { client, answer, flush } = await connected(t)
+  answer(99, null)
+  await flush()
+  assert.equal(client.closed, true)
+})
+
+test('a change that times out or loses its connection reports an unknown result and closes the channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const ending of ['timeout', 'exit'] as const) {
+    const { client, exit, flush } = await connected(t)
+    const copy = client.call({ op: 'import-skills', skills: [], explicitOnly: false })
+    const read = client.call({ op: 'clis' })
+    await flush()
+    if (ending === 'timeout') t.mock.timers.tick(90_000)
+    else exit(1)
+    await assert.rejects(copy, ending === 'timeout'
+      ? /^Error: WSL timed out during this change\. Its result is unknown\. Rescan before trying again\.$/
+      : /^Error: WSL disconnected during this change\. Its result is unknown\. Rescan before trying again\.$/)
+    // Reads lose the connection as before: they changed nothing.
+    await assert.rejects(read, ending === 'timeout' ? /WSL timed out\. Check the Linux workspace/ : /WSL disconnected\. Reopen the tab/)
+    assert.equal(client.closed, true)
+  }
+})
+
+test('timed-out reads count against the busy limit, and one more past the expired limit closes the channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const first = Array.from({ length: 64 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const error of await Promise.all(first)) assert.ok(error instanceof WslReadTimeout)
+  assert.equal(client.closed, false)
+  const second = Array.from({ length: 64 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
+  await flush()
+  await assert.rejects(client.call({ op: 'clis' }), /WSL is busy/)
+  t.mock.timers.tick(90_000)
+  assert.equal(client.closed, true)
+  for (const error of await Promise.all(second)) assert.match(String(error), /WSL timed out\. Check the Linux workspace/)
+})
+
+test('a discovery check that times out keeps its scan, so the channel does not idle out until it is cancelled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const scan = { op: 'discovery', key: 'scan-1', cli: 'codex' } as const
+  const started = client.discovery({ ...scan, action: 'start' })
+  await flush()
+  answer(2, { snapshot: [] })
+  assert.deepEqual(await started, { snapshot: [] })
+  const check = client.discovery({ ...scan, action: 'check' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(check, WslReadTimeout)
+  t.mock.timers.tick(60_000)
+  assert.equal(client.closed, false)
+  const cancel = client.discovery({ ...scan, action: 'cancel' })
+  await flush()
+  answer(3, null)
+  answer(4, null)
+  assert.equal(await cancel, null)
+  t.mock.timers.tick(30_000)
+  assert.equal(client.closed, true)
 })

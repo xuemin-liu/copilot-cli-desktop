@@ -72,7 +72,8 @@ export type WslRequest =
   | { op: 'clis' }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
-  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[] }
+  /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
+  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[] }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
@@ -87,7 +88,8 @@ interface Responses {
   clis: SessionCliChoice[]
   'import-skills': CopyResult[]
   launch: LinuxCommand
-  discovery: string | null
+  /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
+  discovery: string | null | DiscoveryStart
   list: WorkspaceFolderListing
   open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
   read: FileViewResult
@@ -100,6 +102,19 @@ export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areI
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard'])
 export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
+
+export interface DiscoveryStart { snapshot: string[] | null }
+
+// A discovery snapshot travels to the host and back after a dropped channel. Far below the frame limit.
+export const MAX_SNAPSHOT_ENTRIES = 20_000
+export const MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+
+/** Checked on both sides: the host copy and a restore must stay small and well-formed. */
+export function validSnapshot(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= MAX_SNAPSHOT_ENTRIES
+    && value.every(entry => typeof entry === 'string' && entry.length > 0 && entry.length <= 4096 && !entry.includes('\0'))
+    && Buffer.byteLength(JSON.stringify(value)) <= MAX_SNAPSHOT_BYTES
+}
 
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024
 

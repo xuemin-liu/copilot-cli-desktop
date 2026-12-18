@@ -975,8 +975,15 @@ installing Copilot on Windows.
 Node.js, Git and the agent CLIs in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin` in order, without reading
 your shell profile. A login shell can find a different version. If the picker reports missing or outdated Node.js,
 link the native Linux executable for Node.js 24 or later as `~/.local/bin/node` for the distribution's default user.
-You can also link a CLI that's only available in your login shell into `~/.local/bin`. Choose **Retry** to browse
-the same folder again.
+For example, in a WSL terminal where `node --version` shows 24 or later, run
+`mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node`. The link stays on that version when nvm
+switches. You can also link a CLI that's only available in your login shell into `~/.local/bin`. Choose **Retry** to
+browse the same folder again.
+
+Sessions and the WSL terminal start with `PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin`. The terminal is an
+interactive shell that is not a login shell, so it reads `.bashrc` or `.zshrc` and can extend that path. Agent CLIs
+read neither file, so they do not see tools added there, such as nvm's Node.js. Link the tools they need into
+`~/.local/bin`.
 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
@@ -991,7 +998,9 @@ the same folder again.
   files. Review repository settings, includes and hooks before approving them. Approvals are separate for each
   distribution and folder. **↶ Discard** restores tracked files to the index and moves untracked items into
   [Linux recovery storage](docs/git-panel.md#discarding-changes). Find your copies under
-  `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them.
+  `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them. Discard is unavailable
+  in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
+  files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
   Use the WSL terminal to sync, amend or change branches.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
@@ -1009,7 +1018,7 @@ the same folder again.
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Desktop integrations** still unavailable include attachments, agent switching, worktree launches,
-  automation, turn checkpoints and the Windows session catalog.
+  automation, turn checkpoints, usage tracking and the Windows session catalog.
 
 Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
 normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until

@@ -14,7 +14,7 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice }
 import { copilotSessionRoot } from './session-fork.js'
 import { storedSessionCwd } from './session-catalog.js'
 import { isForkSessionId } from './copilot-rpc.js'
-import type { LinuxCommand, WslRequest, WslSession } from './wsl-protocol.js'
+import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 
 /** The bootstrap supplies only Linux bin directories. Also refuse symlinks back to Windows interop shims. */
 export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
@@ -92,28 +92,48 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   return { program, args, version, sessionId, warning: null }
 }
 
+/**
+ * Scans for the IDs of new Codex and Antigravity conversations. The host keeps a copy of each pre-launch snapshot, so a
+ * replacement worker can continue a scan after the channel drops. It never takes a new snapshot after the launch, which
+ * could already contain the conversation it is looking for.
+ */
 export class LinuxDiscoveries {
   private readonly pending = new Map<string, CodexSessionDiscovery | AntigravitySessionDiscovery>()
   private readonly taken = new Set<string>()
 
-  async run(cwd: string, request: Extract<WslRequest, { op: 'discovery' }>): Promise<string | null> {
+  private create(cwd: string, cli: 'codex' | 'antigravity', before?: string[]) {
+    const claim = (id: string) => {
+      if (this.taken.has(id)) return false
+      this.taken.add(id)
+      return true
+    }
+    const restored = before ? { before } : {}
+    return cli === 'codex' ? new CodexSessionDiscovery({ root: codexSessionsRoot(), cwd, claim, ...restored })
+      : new AntigravitySessionDiscovery({ root: antigravityDataRoot(), cwd, claim, ...restored })
+  }
+
+  async run(cwd: string, request: Extract<WslRequest, { op: 'discovery' }>): Promise<string | null | DiscoveryStart> {
     const { key, cli, action } = request
+    // IDs other tabs hold now, including ones claimed on a worker that has since gone away.
+    for (const id of request.taken ?? []) if (typeof id === 'string') this.taken.add(id.toLowerCase())
     if (action === 'start') {
-      for (const id of request.taken ?? []) this.taken.add(id.toLowerCase())
-      const claim = (id: string) => {
-        if (this.taken.has(id)) return false
-        this.taken.add(id)
-        return true
-      }
-      const scan = cli === 'codex' ? new CodexSessionDiscovery({ root: codexSessionsRoot(), cwd, claim })
-        : new AntigravitySessionDiscovery({ root: antigravityDataRoot(), cwd, claim })
+      const scan = this.create(cwd, cli)
       this.pending.set(key, scan)
       await scan.ready()
-      return null
+      const snapshot = scan.snapshotEntries()
+      return { snapshot: validSnapshot(snapshot) ? snapshot : null }
     }
-    const scan = this.pending.get(key)
+    let scan = this.pending.get(key)
     if (action === 'cancel') { scan?.cancel(); this.pending.delete(key); return null }
-    if (!scan) throw new Error('Linux session discovery disconnected.')
+    if (!scan) {
+      if (request.snapshot === undefined) throw new Error('Linux session discovery disconnected.')
+      if (!validSnapshot(request.snapshot)) throw new Error('Invalid Linux session discovery snapshot.')
+      const restored = this.create(cwd, cli, request.snapshot)
+      this.pending.set(key, restored)
+      await restored.ready()
+      scan = restored
+    }
+    if (typeof request.reject === 'string') scan.reject(request.reject)
     return scan.check()
   }
 }

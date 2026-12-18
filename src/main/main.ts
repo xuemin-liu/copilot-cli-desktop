@@ -3466,13 +3466,18 @@ function wslConversationIds(profileId: string): string[] {
   return tabsState.tabs.flatMap(tab => tab.workspaceProfileId === profileId && tab.lastSessionId ? [tab.lastSessionId] : [])
 }
 
+/** A Codex or Antigravity tab in WSL finds its new conversation through whichever connection the workspace has now. */
+function wslDiscovery(profileId: string) {
+  return wsl.discoverySource(profileId, () => wslConversationIds(profileId))
+}
+
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslConversationIds(profile.id), undefined, wslMeetingFor(profile, request.cli), wslWorkflows(), wslToolsFor(profile))
+    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslDiscovery(profile.id), undefined, wslMeetingFor(profile, request.cli), wslWorkflows(), wslToolsFor(profile))
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -10607,7 +10612,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslConversationIds(profile.id), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot'), wslWorkflows(), wslToolsFor(profile))
+  }, wslDiscovery(profile.id), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot'), wslWorkflows(), wslToolsFor(profile))
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')

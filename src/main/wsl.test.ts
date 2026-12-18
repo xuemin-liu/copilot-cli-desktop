@@ -19,7 +19,11 @@ import { isWslShare, localFolder, readWslLocation, workspaceLabel, wslKey, type 
 import { registeredDistributions, wslEnvironment, wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, MAX_FRAME_BYTES, wslGitCommands, type WslRequest, type WslResponse, type WslSession } from './wsl-protocol.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
-import { prepareWslSession, wslSessionDiscovery } from './wsl-session.js'
+import { prepareWslSession, wslSessionDiscovery, type WslDiscoverySource } from './wsl-session.js'
+import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
+
+/** A discovery source that always answers with one fixed client. */
+const fixedSource = (client: WslClient): WslDiscoverySource => ({ current: () => client, existing: () => client, taken: () => [], claims: new Set() })
 
 const distro = { name: 'Example-10.1', guid: '11111111-2222-3333-4444-555555555555' }
 const guest = { ...distro, root: "/home/Someone/Project & 'two' $HOME 世界" }
@@ -187,7 +191,8 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }
-  await assert.rejects(client.git(1, 'stage', [profileId]), /Reopen/)
+  // The marker lets the Git panel reopen its subscription instead of showing a dead end.
+  await assert.rejects(client.git(1, 'stage', [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   client.close()
   await assert.rejects(client.call({ op: 'clis' }), /disconnected/)
   const tab = { wslDistro: distro.name, remote: false, lastSessionId: 'native-id' }
@@ -239,7 +244,8 @@ test('refuse worktree flags, Windows executables and invalid conversation IDs be
         return { program: '/usr/bin/copilot', args: [], sessionId: request.id, version: '1', warning: null, ...invalid } as WslResponse<T>
       }
     }
-    await assert.rejects(prepareWslSession(new FakeClient(profileId, guest), request, []), /Invalid WSL launch response/)
+    const client = new FakeClient(profileId, guest)
+    await assert.rejects(prepareWslSession(client, request, fixedSource(client)), /Invalid WSL launch response/)
   }
 })
 
@@ -247,15 +253,16 @@ test('an immediate restart can still discover the Linux conversation, then relea
   const actions: string[] = []
   const saved = '45e2a568-f602-49c7-952b-00ce0012cd89'
   class FakeClient extends WslClient {
-    override async discovery(request: Extract<WslRequest, { op: 'discovery' }>) {
+    override async discovery<T extends Extract<WslRequest, { op: 'discovery' }>>(request: T): Promise<WslResponse<T>> {
       actions.push(request.action)
-      if (request.action !== 'check') return null
+      if (request.action === 'start') return { snapshot: [] } as WslResponse<T>
+      if (request.action !== 'check') return null as WslResponse<T>
       await new Promise(resolve => setImmediate(resolve))
       actions.push('found')
-      return saved
+      return saved as WslResponse<T>
     }
   }
-  const scan = wslSessionDiscovery(new FakeClient(profileId, guest), 'codex', [])
+  const scan = wslSessionDiscovery(fixedSource(new FakeClient(profileId, guest)), 'codex')
   await scan.ready()
   scan.cancel()
   assert.equal(await scan.check?.(), saved)
