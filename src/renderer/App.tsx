@@ -266,7 +266,7 @@ export function App(): JSX.Element {
   }), [tools])
   // A Show tabs click made on Chat while this session's own tools were not here yet: decided once they are.
   const pendingDockShow = useRef<string | null>(null)
-  const actOnTools = useCallback((profileId: string, action: ToolsAction): void => {
+  const actOnTools = useCallback((profileId: string, action: ToolsAction, applied?: () => void): void => {
     if (action.type === 'visible' && profileId === state.activeProfileId) {
       if (chatOwnerId) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
       pendingDockShow.current = action.visible && chatSelected && chatToolsSkewed ? chatOwnerId : null
@@ -277,7 +277,10 @@ export function App(): JSX.Element {
     // that session is no longer in front there.
     const expectedOwnerId = action.type === 'visible' && profileId === state.activeProfileId && chatToolsSkewed && chatOwner
       ? chatOwner.browserProfileId ?? chatOwner.id : toolsProject?.ownerId ?? null
-    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(setTools).catch(error => setOperationError(errorMessage(error)))
+    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(next => {
+      setTools(next)
+      applied?.()
+    }).catch(error => setOperationError(errorMessage(error)))
   }, [chatOwner, chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
   useEffect(() => {
     if (pendingDockShow.current === null || !toolsMatchChatOwner) return

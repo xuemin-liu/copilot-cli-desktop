@@ -41,7 +41,7 @@ interface Props {
   open: boolean
   chatTab: { active: boolean; content: ReactNode; select(): void; close(): void } | null
   obscured: boolean
-  act(profileId: string, action: ToolsAction): void
+  act(profileId: string, action: ToolsAction, applied?: () => void): void
   /** A failure that happens before an action is sent (a Git tab's drafts could not be kept). */
   reportError?(message: string): void
   /** The dock's layout, for the meeting strip above it. */
@@ -115,8 +115,11 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   // Moving to the workspace also changes renderer in Multiple documents. Transfer the latest view before ownership changes.
   const moveTab = (tab: ToolTab, move: ToolsAction): void => {
     if (move.type === 'promote' && !project.documentPanel) { action(move); return }
+    // A promoted tab has left this document. Its draft must not be reused like that of a closed tab.
+    const leaving = move.type === 'promote' && tab.kind === 'git' ? nextViews.find(view => view.tabId === tab.id) : null
+    const forget = leaving ? () => setGitViews(views => views.filter(view => view.key !== leaving.key)) : undefined
     void (tab.kind === 'git' ? flushGitDrafts(tab.id) : isTerminalKind(tab.kind) ? flushTerminalHandoff(tab.id) : Promise.resolve())
-      .then(() => action(move), error => reportError?.(errorMessage(error)))
+      .then(() => act(project.profileId, move, forget), error => reportError?.(errorMessage(error)))
   }
   const openInWindow = (tab: ToolTab, atCursor = false): void => moveTab(tab, { type: 'pop-out', id: tab.id, atCursor })
   const draggedTool = useRef<ToolTab | null>(null)
@@ -312,7 +315,8 @@ function reconcileGitViews(previous: GitToolView[], project: ProjectTools, sessi
   })
   for (const tab of tabs) {
     if (views.some(view => view.tabId === tab.id)) continue
-    const closed = views.findIndex(view => view.tabId === null && view.ownerId === tab.ownerId)
+    // A Git tab promoted from another renderer has its own selection key and saved draft.
+    const closed = !tab.ownerId && tab.gitSelectionKey ? -1 : views.findIndex(view => view.tabId === null && view.ownerId === tab.ownerId)
     if (closed >= 0) views[closed] = { ...views[closed]!, tabId: tab.id, selectionKey: tab.gitSelectionKey ?? project.profileId }
     else views.push({ key: tab.id, tabId: tab.id, ownerId: tab.ownerId, selectionKey: tab.gitSelectionKey ?? project.profileId })
   }

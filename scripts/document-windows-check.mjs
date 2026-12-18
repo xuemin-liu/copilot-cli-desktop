@@ -186,12 +186,23 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await invoke(win, 'unloadTab', secondId)
   assert.equal(toolWindows().length, 1)
   await action(again, { type: 'close', id: terminal.id })
-  await run(again.webContents, `(() => {
-    ${typeDraft('edit immediately before moving')}
-    document.querySelector('[title="Move this tab to the shared workspace"]').click()
-  })()`)
-  await until(`${box}?.value === 'edit immediately before moving'`, 'latest edit transfers to workspace')
-  assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
+  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab.
+  for (const message of ['first moved draft', 'second moved draft']) {
+    const id = (await project(again)).activeId
+    await run(again.webContents, `(() => {
+      ${typeDraft(message)}
+      document.querySelector('[title="Move this tab to the shared workspace"]').click()
+    })()`)
+    await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
+    assert.equal((await project(win)).activeId, id)
+    assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
+    assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
+    await action(again, { type: 'add', kind: 'git' })
+    await until(box, 'new session Git tab', again.webContents)
+    assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
+    await action(win, { type: 'close', id })
+    await until(`!${box}`, 'workspace Git tab closed')
+  }
   await shortcut(again, 'W')
   await waitFor(() => again.isDestroyed(), 'close shortcut closes the window')
   assert.equal((await state()).tabs.find(t => t.id === first.id).processId, pid)
