@@ -1,18 +1,27 @@
 import { execFile } from 'node:child_process'
 import { readdir, readFile, readlink, realpath } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { antigravityDataRoot, codexSessionsRoot } from './agent-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { ownedProcessIds } from './process-tree.js'
+import { windowsOwnedStoreIds } from './session-close-summary-windows.js'
 
 type StoreCli = 'codex' | 'antigravity'
 const run = promisify(execFile)
 
-function storedId(cli: StoreCli, root: string, file: string): string | null {
-  if (!isAbsolute(file)) return null
-  const parts = relative(root, file).split(sep)
-  const name = parts.at(-1)!
+/** GetFinalPathNameByHandle returns extended DOS and UNC paths. */
+function windowsNormalPath(file: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(file)) return '\\\\' + file.slice(8)
+  return file.startsWith('\\\\?\\') ? file.slice(4) : file
+}
+
+export function storedId(cli: StoreCli, root: string, file: string, platform = process.platform): string | null {
+  const windows = platform === 'win32'
+  const path = windows ? windowsNormalPath(file) : file
+  if (!(windows ? win32.isAbsolute(path) : isAbsolute(path))) return null
+  const parts = (windows ? win32.relative(windowsNormalPath(root), path) : relative(root, path)).split(windows ? win32.sep : sep)
+  const name = windows ? parts.at(-1)!.toLowerCase() : parts.at(-1)!
   let sessionId: string
   if (cli === 'codex') {
     if (parts.length !== 4 || !/^\d{4}$/.test(parts[0]!) || !parts.slice(1, 3).every(part => /^\d{2}$/.test(part))
@@ -67,10 +76,14 @@ async function macOwnedStores(pids: readonly number[], identify: (path: string) 
 
 /** Fresh tab discovery only knows the workspace. Confirm the native store is open for writing by this PTY's tree. */
 export async function ownsDiscoveredCloseSummary(cli: StoreCli, sessionId: string, pid: number | null, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<boolean> {
-  if (pid === null || !Number.isSafeInteger(pid) || pid <= 1 || (process.platform !== 'linux' && process.platform !== 'darwin')) return false
+  if (pid === null || !Number.isSafeInteger(pid) || pid <= 1 || !['linux', 'darwin', 'win32'].includes(process.platform)) return false
   try {
     signal?.throwIfAborted()
     const store = cli === 'codex' ? codexSessionsRoot(env) : join(antigravityDataRoot(env), 'conversations')
+    if (process.platform === 'win32') {
+      const ids = await windowsOwnedStoreIds(cli, store, pid, signal)
+      return !signal?.aborted && ids?.length === 1 && ids[0] === sessionId.toLowerCase()
+    }
     const root = await realpath(store)
     const identify = (path: string) => storedId(cli, root, path)
     const readOwners = process.platform === 'linux' ? linuxOwnedStores : macOwnedStores
