@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
 function mockProvider(quiet) {
@@ -29,6 +28,7 @@ function mockProvider(quiet) {
     // A local checkout can take longer than one helper call on a busy machine. Follow the same
     // retry instructions as the host, without retrying a refusal.
     const reviewStart = '(for attempt in 1 2 3 4; do ' + start + ' && exit 0; '
+      + (variant === '-patch' ? 'if grep -Fq "Run start again now with the same post" result-patch; then touch patch-waited; sleep 4; continue; fi; ' : '')
       + 'grep -Fq "Repeat the same command to finish" result' + variant + ' || exit 1; done; exit 1)'
     const reviewNext = '(for attempt in 1 2 3; do reply=$(' + run + 'next) || exit 1; '
       + 'case "$reply" in "Nothing yet."*) continue;; *) echo "$reply"; exit 0;; esac; done; exit 1)'
@@ -115,7 +115,7 @@ export async function checkHosting(ipc, tab, until) {
   console.log('Verified WSL-hosted meeting, two replies, proposal and agreed close.')
 }
 
-export async function checkReviewHosting(ipc, tab, until, mode) {
+export async function checkReviewHosting(ipc, tab, until, visiblePrompt, mode) {
   const topic = 'wsl-review-check' + (mode ? '-' + mode : '')
   await delay(1600)
   if (mode === 'code') {
@@ -124,8 +124,8 @@ export async function checkReviewHosting(ipc, tab, until, mode) {
     await delay(400)
     await ipc('writeTab', tab.id, topic)
   } else await ipc('writeTab', tab.id, (mode === 'repeat' ? 'Review the next changes too ' : '/review-meeting ') + topic)
-  // Copilot can paint a single visible topic in several colored terminal writes.
-  await until(async () => stripScreen((await ipc('getTabSnapshot', tab.id)).data).replace(/\s/g, '').includes(topic), 'review request in the Linux prompt')
+  // Cursor edits can build the visible topic without ever echoing it in one piece.
+  await until(async () => (await visiblePrompt()).includes(topic), 'review request in the rendered Linux prompt')
   await delay(800)
   await ipc('writeTab', tab.id, '\r')
   const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)

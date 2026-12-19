@@ -82,6 +82,33 @@ test('WSL grants honor denial cooldown, busy retries, cancellation and clearing 
   assert.equal(await h.grants.savedCheckout(linux, repository), undefined)
 })
 
+test('only a waiting WSL helper opens the question, and a visible Always choice survives a helper timeout', async t => {
+  const h = await setup(t)
+  let waiting = false
+  assert.equal(await h.grants.attachWslChanges(linux, async () => assert.fail(), live, () => waiting), 'busy')
+  waiting = true
+  assert.equal(await h.grants.attachWslChanges(linux, async () => {
+    waiting = false
+    return 'always'
+  }, live, () => waiting), 'allowed')
+  assert.equal(await h.make().attachWslChanges(linux, async () => assert.fail(), live), 'allowed')
+})
+
+test('a failed preference save keeps the current approval without granting a future checkout or patch', async t => {
+  const h = await setup(t)
+  // A regular file cannot be the parent directory of the grants file.
+  await writeFile(h.file, 'occupied')
+  let failures = 0
+  const grants = new MeetingGrants({ file: join(h.file, 'permissions.json'), canonical: async folder => folder,
+    ask: async () => assert.fail(), saveFailed: () => { failures++ } })
+  await grants.rememberCheckout(linux, repository, choice, live)
+  assert.equal(await grants.savedCheckout(linux, repository), undefined)
+  assert.equal(await grants.attachWslChanges(linux, async () => 'always', live), 'allowed')
+  assert.equal(failures, 2)
+  assert.equal(await grants.attachWslChanges(linux, async () => 'deny', live), 'denied')
+  await assert.rejects(grants.clear(), 'Settings must still report a failed revocation')
+})
+
 test('forgetting either workspace removes only the affected WSL grants, including after concurrent writes', async t => {
   const h = await setup(t)
   await Promise.all([

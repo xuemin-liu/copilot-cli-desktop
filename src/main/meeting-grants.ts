@@ -20,6 +20,7 @@ export interface GrantQuestion {
 }
 
 export type GrantAnswer = 'deny' | 'once' | 'always'
+type Ask = () => Promise<GrantAnswer | 'busy'>
 
 /**
  * What a request gets: the person allowed it, refused it (or could not be asked), or another question of the meeting tools
@@ -34,6 +35,8 @@ export interface MeetingGrantOptions {
   ask(question: GrantQuestion): Promise<GrantAnswer>
   /** The folder as the system names it, so two spellings of one folder are one answer. */
   canonical(folder: string): Promise<string>
+  /** Persistence is optional for an allowed meeting. A failed save has no effect on future meetings. */
+  saveFailed?(): void
   now?: () => number
 }
 
@@ -115,6 +118,12 @@ export class MeetingGrants {
     return this.update(empty)
   }
 
+  /** A live approval is still good for this meeting if saving its optional preference fails. */
+  private async remember(change: (old: Saved) => Saved, current: () => boolean): Promise<void> {
+    try { await this.update(change, current) }
+    catch { if (current()) this.options.saveFailed?.() }
+  }
+
   forgetWorkspace(id: string, target?: WslLocation): Promise<void> {
     const workspace = target && wslKey(target)
     return this.update(old => {
@@ -132,7 +141,7 @@ export class MeetingGrants {
 
   rememberCheckout(target: WslLocation, repository: string, choice: Pick<SavedCheckout, 'id' | 'fingerprint'>, wanted: () => boolean): Promise<void> {
     const entry = { workspace: wslKey(target), repository, id: choice.id, fingerprint: choice.fingerprint }
-    return this.update(old => {
+    return this.remember(old => {
       const others = old.checkouts.filter(c => c.workspace !== entry.workspace || c.repository !== repository)
       return { ...old, checkouts: [...others, entry].slice(-MAX_REMEMBERED) }
     }, this.guard(wanted))
@@ -142,7 +151,7 @@ export class MeetingGrants {
    * One question at a time, and none again soon after a "no". Anything that goes wrong is a "no". `wanted` is asked right
    * before the window opens: a request nobody waits for any more is not put, and nothing is recorded for it.
    */
-  private async put(key: string, ask: () => Promise<GrantAnswer>, wanted = () => true, valid = () => true): Promise<GrantAnswer | 'busy'> {
+  private async put(key: string, ask: Ask, wanted = () => true, valid = () => true): Promise<GrantAnswer | 'busy'> {
     const refusedAt = this.denied.get(key)
     if (refusedAt !== undefined && this.now() - refusedAt < GRANT_DENIAL_MS) return 'deny'
     // Another question is on screen: this one is not put and nothing is recorded, so it can be put once that one is answered.
@@ -151,6 +160,7 @@ export class MeetingGrants {
     try {
       const answer = await ask().catch(() => 'deny' as const)
       if (!valid()) return 'deny'
+      if (answer === 'busy') return 'busy'
       if (answer === 'deny') {
         this.denied.set(key, this.now())
         if (this.denied.size > 500) this.denied.delete(this.denied.keys().next().value as string)
@@ -167,20 +177,18 @@ export class MeetingGrants {
   }
 
   /** Only the owning Desktop profile supplies this identity. Linux roots are case-sensitive even on Windows. */
-  attachWslChanges(target: WslLocation, ask: () => Promise<GrantAnswer>, wanted: () => boolean): Promise<GrantOutcome> {
-    return this.attach('wslFolders', wslKey(target), ask, wanted)
+  attachWslChanges(target: WslLocation, ask: Ask, valid: () => boolean, wanted = valid): Promise<GrantOutcome> {
+    return this.attach('wslFolders', wslKey(target), ask, wanted, valid)
   }
 
-  private async attach(list: 'folders' | 'wslFolders', key: string, ask: () => Promise<GrantAnswer>, wanted = () => true): Promise<GrantOutcome> {
-    // Native grants belong to an open seat, even after the caller times out. A WSL
-    // question must also still have a live request from its originating session.
-    const current = this.guard(list === 'wslFolders' ? wanted : () => true)
+  private async attach(list: 'folders' | 'wslFolders', key: string, ask: Ask, wanted = () => true, valid = () => true): Promise<GrantOutcome> {
+    const current = this.guard(valid)
     await this.writes
     const remembered = await this.load()
     if (remembered[list].includes(key)) return current() ? 'allowed' : 'denied'
     const answer = await this.put(list + '\0' + key, ask, wanted, current)
     if (answer === 'always') {
-      await this.update(old => ({ ...old, [list]: [...new Set([...old[list], key])].slice(-MAX_REMEMBERED) }), current).catch(() => {})
+      await this.remember(old => ({ ...old, [list]: [...new Set([...old[list], key])].slice(-MAX_REMEMBERED) }), current)
       if (!current()) return 'denied'
     }
     return grantOutcome(answer)

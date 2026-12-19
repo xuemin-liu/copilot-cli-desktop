@@ -6538,14 +6538,15 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (request.command === 'share-changes') {
         const message = 'Share uncommitted Linux changes with this meeting?'
         if (!reviewPatches) return confirmWslAction(profile, message,
-          'Allow the host to share the Git patch, including new files, with participants for this meeting only.', current)
-        const outcome = await meetingGrants().attachWslChanges(profile.wsl!, async () => {
-          const answer = await wslQuestion(profile, message,
+          'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current())
+        const outcome = await meetingGrants().attachWslChanges(profile.wsl!, () => queueReviewerDecision(async () => {
+          if (!request.wanted()) return 'busy'
+          const answer = await showWslQuestion(profile, message,
             'Participants receive the Git patch, including new files. Desktop masks likely secrets but may miss some. '
             + 'Always allows future Copilot review meetings to share changes from this WSL folder without asking.',
             current, ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'])
           return answer === 2 ? 'always' : answer === 1 ? 'once' : 'deny'
-        }, current)
+        }), current, request.wanted)
         return outcome === 'busy' ? 'busy' : outcome === 'allowed'
       }
       if (request.command === 'join' && external) return confirmWslAction(profile, 'Join meeting ' + request.id + ' from WSL?',
@@ -6726,6 +6727,7 @@ function meetingGrants(): MeetingGrants {
     file: join(app.getPath('userData'), 'meeting-change-grants.json'),
     canonical: (folder) => realPathNative(folder),
     ask: askMeetingGrant,
+    saveFailed: () => { void writeAppLog('Could not save the meeting permission. Approval applies to this meeting only.').catch(() => {}) },
   })
   return sharedMeetingGrants
 }
