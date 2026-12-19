@@ -25,7 +25,11 @@ Never start reviewer CLIs yourself, and never answer for a reviewer.
 
 ## WSL sessions
 
-If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Desktop asks the person to allow the meeting. Configured reviewers run on Windows. For a plan, they can work in empty folders with the posts and approved patches. To include code, Desktop requires a trusted matching local project with the exact Linux commit reachable from its origin branches. Tell the person which mode was selected.
+If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Configured reviewers run on Windows.
+
+Add `-RequireCode` to `start -Reviewers` when reviewers must inspect the repository, for example to review commits. If that fails, report the reason and stop. Do not retry without the flag. For a plan or self-contained patch, omit it. Report the exact commit or tell the person why reviewers only have posts and approved patches.
+
+When **Ask before starting hidden reviewers** is off, a verified WSL Copilot `/review-meeting` starts without a dialog. Desktop can use a single trusted matching Windows clone with the Linux commit already on an origin branch. Other requests may need Desktop confirmation. Sharing uncommitted changes requires separate approval.
 
 Stay in this turn. If an approval or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
 

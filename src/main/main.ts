@@ -18,7 +18,8 @@ import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
-import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
+import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
+import { WslReviewIntent } from './wsl-review-intent.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
@@ -3370,6 +3371,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    wslReviewIntents.get(session)?.submit(null)
     deliveryGrants.delete(id)
     endDesktopSends(id, 'changed')
     followUpConfirmations.clear(id)
@@ -4927,6 +4929,7 @@ const terminalSizes = new Map<string, { cols: number; rows: number }>()
 /** Where each tab's session keeps its name, the prompt-draft state of its terminal, and the name last read from it. */
 const sessionNameRoots = new Map<string, string>()
 const promptDrafts = new Map<string, PromptDraft>()
+const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
  * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
  * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
@@ -6315,7 +6318,7 @@ function wslCheckoutOptions(runner: GitRunner, current: () => boolean) {
 
 const WSL_CHECKOUT_REQUIRED = 'Open a trusted Windows clone of the same origin as a local Desktop workspace. Check both Git panels and keep credentials outside the project configuration.'
 
-interface WslReviewPin { project: string; commit: string | null; checkout?: WslCheckout }
+interface WslReviewPin { project: string; commit: string | null; checkout?: WslCheckout; postsReason?: string }
 
 interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
@@ -6400,7 +6403,9 @@ function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli']): (sess
   const target = profile.wsl!
   return session => {
     const tabForLaunch = () => tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
-    const host = wslHostFor(profile, tabForLaunch, cli !== 'copilot')
+    const intent = cli === 'copilot' ? new WslReviewIntent() : undefined
+    if (intent) wslReviewIntents.set(session, intent)
+    const host = wslHostFor(profile, tabForLaunch, intent)
     return new WslMeeting(guestMailbox, guestDeps, () => {
       const tab = tabForLaunch()
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
@@ -6502,7 +6507,8 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
   }
 }
 
-function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, external: boolean): WslHost {
+function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, intent: WslReviewIntent | undefined): WslHost {
+  const external = !intent
   let pin: WslReviewPin = { project: '', commit: null }
   let approved: WslReviewerApproval | undefined
   const delivery = new WslDelivery(deliveryGrants)
@@ -6512,6 +6518,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
     external,
     prReviewers: pr.run,
     disconnect: () => {
+      intent?.submit(null)
       approved = undefined
       delivery.clear()
       pr.disconnect()
@@ -6532,9 +6539,11 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       approved = undefined
       delivery.clear()
       let approval: WslReviewerApproval | undefined
+      const submitted = intent?.take(request.prompt)
+      const quiet = !desktopConfig.reviewerStartPrompt && request.reviewers ? submitted : undefined
       const authorize = (decision: WslReviewerApproval) => {
         if (!current()) return false
-        if (!decision.current()) return 'Reviewer settings changed during approval. Start again.'
+        if (!decision.current()) return 'The request or reviewer settings changed. Start again.'
         approved = decision
         return true
       }
@@ -6545,7 +6554,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         const settings = () => {
           const p = workspace()
           return p && JSON.stringify([workspaceReviewerList(p, desktopConfig.reviewerEntries), p.launch, p.otherCli,
-            p.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider])
+            p.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider, desktopConfig.reviewerStartPrompt])
         }
         const snapshot = settings()
         const roster = await meetingRoster(live).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
@@ -6553,7 +6562,8 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (typeof roster === 'string') return roster
         const limit = meetingCapacityError(roster.reviewers.length, 0)
         if (limit) return limit
-        approval = { roster, request: JSON.stringify(request), hasChanges: request.changes, current: () => settings() === snapshot }
+        approval = { roster, request: JSON.stringify(request), hasChanges: request.changes,
+          current: () => settings() === snapshot && (!quiet || quiet()) }
       }
       if (request.prompt.intent === 'deliver-pr') {
         if (!approval) return false
@@ -6578,17 +6588,41 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (approval) {
         const decision = approval
         const posts = wslReviewerDetail(decision)
-        const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
-          'For code, choose Include code… and approve the matching Windows checkout and commit. Restarting this tab ends the meeting.\n\n'
-          + 'If you choose Review posts and patches\n' + posts + '\n\nTopic: ' + request.topic,
-          current, ['Don’t allow', 'Review posts and patches', 'Include code…'])
-        if (mode !== 2) return mode === 1 && authorize(decision)
-        const fallback = async (reason: string) => current() && await wslQuestion(profile, 'Review the posts and patches without a checkout?',
-          reason + '\n\nReviewers will start in empty folders and cannot inspect the repository.\n\n' + posts,
-          current, ['Cancel', 'Review posts and patches']) === 1 && authorize(decision)
+        if (!quiet && request.requireCode) {
+          // The checkout prompt comes after discovery. Ask before even looking through local projects.
+          const labels = decision.roster.reviewers.map(reviewer => reviewer.label).join(', ')
+          const check = await wslQuestion(profile, 'Check for a Windows checkout for this review meeting?',
+            'This review requires code. Desktop will look for a matching Windows project and ask you to approve the exact commit before starting reviewers.'
+            + '\n\nReviewers: ' + labels + '.\n\nTopic: ' + request.topic, current, ['Don’t allow', 'Check for checkout'])
+          if (check !== 1) return false
+        } else if (!quiet) {
+          const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
+            'For code, choose Include code… and approve the matching Windows checkout and commit. Restarting this tab ends the meeting.\n\n'
+            + 'If you choose Review posts and patches\n' + posts + '\n\nTopic: ' + request.topic,
+            current, ['Don’t allow', 'Review posts and patches', 'Include code…'])
+          if (mode !== 2) return mode === 1 && authorize(decision)
+        }
+        const fallback = async (reason: string) => {
+          if (!current()) return false
+          if (request.requireCode) return 'Code required. No meeting started. ' + reason
+          if (!quiet && await wslQuestion(profile, 'Review the posts and patches without a checkout?',
+            reason + '\n\nReviewers will start in empty folders and cannot inspect the repository.\n\n' + posts,
+            current, ['Cancel', 'Review posts and patches']) !== 1) return false
+          if (!current()) return false
+          pin.postsReason = reason
+          return authorize(decision)
+        }
         const revision = await readMeetingRevision(profile)
+        if (!current()) return false
         if (typeof revision === 'string') return fallback(revision)
-        const checkout = await approveWslCheckout(profile, revision, [revision.head], 'this review meeting', current, { meeting: true, approval })
+        let checkout: WslCheckout | CheckoutProblem
+        if (quiet) {
+          const runner = await meetingGitRunner()
+          if (!runner) return fallback(checkoutHelp('git'))
+          checkout = await localMeetingCheckout(wslCheckoutOptions(runner, () => current() && decision.current()), revision)
+        } else {
+          checkout = await approveWslCheckout(profile, revision, [revision.head], 'this review meeting', current, { meeting: true, approval })
+        }
         if (!current() || checkout === 'cancelled' || checkout === 'declined') return false
         if (checkout === 'changed') return checkoutHelp(checkout)
         if (typeof checkout === 'string') return fallback(checkoutHelp(checkout))
@@ -6602,6 +6636,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       return confirmWslAction(profile, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
         'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
     },
+    reviewersCurrent: request => approved?.request === JSON.stringify(request) && approved.current(),
     reviewers: async (seat, request, current) => {
       const approval = approved
       approved = undefined
@@ -6615,7 +6650,9 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       }
       const message = await startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null,
         hasChanges: request.changes, hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
-      return (pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. ' : 'Reviewers use the meeting material in empty folders. ') + message
+      const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
+        : 'Posts and approved patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
+      return scope + message
     },
     changes: async signal => {
       signal?.throwIfAborted()
@@ -14677,6 +14714,11 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   if (held) { held.push(data); return { gitCursorContextAttached: false } }
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
+  const intent = session && wslReviewIntents.get(session)
+  const noteInput = (input: string, dialogShown = false) => {
+    const submission = promptDrafts.get(tabId)?.note(input, Date.now(), dialogShown)
+    if (submission !== undefined) intent?.submit(desktopConfig.reviewerStartPrompt ? null : submission)
+  }
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)
@@ -14689,20 +14731,22 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     const paste = taskPasteSequence(`\n\n${gitCursorContext}`)
     const queued: string[] = []
     const recipientId=tab.lastSessionId
+    // This Enter supersedes the previous request even during the delay before the paste lands.
+    intent?.submit(null)
     heldInput.set(tabId, queued)
-    draft.note(paste)
+    noteInput(paste)
     session.write(paste)
     scheduleHeldInput(queued,() => {
       if (heldInput.get(tabId) !== queued) return
       if(!sameSessionRecipient(tabId,session,recipientId)){cancelHeldInput(tabId,true);return}
       heldInput.delete(tabId)
+      noteInput('\r')
       session.write('\r')
-      draft.note('\r')
-      for (const input of queued) { draft.note(input); session.write(input) }
+      for (const input of queued) { noteInput(input); session.write(input) }
     }, 300)
     return { gitCursorContextAttached: true }
   }
-  promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
+  noteInput(data, sessionDialogMayBeOpen(tabId))
   noteOtherCliInput(tabId, data)
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }

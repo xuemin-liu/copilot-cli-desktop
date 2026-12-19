@@ -145,10 +145,12 @@ export class PromptDraft {
   /** Still before the first Enter of a session that opened on the resume picker. */
   get beforeFirstEnter(): boolean { return this.pickerShowing }
 
-  /** `dialogShown`: a dialog's hints are on screen as this key is pressed, so an arrow key moves its selection. */
-  note(data: string, now = Date.now(), dialogShown = false): void {
+  /** When a dialog's hints are on screen, an arrow key moves its selection. Returns a known submission,
+   * null for an unknown submission or abort, and undefined for other input. */
+  note(data: string, now = Date.now(), dialogShown = false): string | null | undefined {
     const text = data.replace(NON_TEXT_INPUT, '')
     if (!text) return
+    let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
     this.noteContextText(text)
     this.lastInputAt = now
@@ -185,7 +187,7 @@ export class PromptDraft {
       const mayBeCommand = sentText === null
         ? this.lineStart !== 'other'
         : sentText.startsWith('/') && !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
-      if (last === '\x03') this.panelOpen = false
+      if (last === '\x03') { this.panelOpen = false; submission = null }
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
       this.lineStart = 'none'
@@ -194,6 +196,7 @@ export class PromptDraft {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
         if (submitted !== '') {
+          submission = this.panelOpen ? null : submitted
           const id = ++this.submissions
           this.unrecorded.push({ id, text: submitted })
           if (this.commandSubmitted) this.commandEntry = id
@@ -213,6 +216,7 @@ export class PromptDraft {
       if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
     }
     if (last === '\r') this.pickerShowing = false
+    return submission
   }
 
   /**

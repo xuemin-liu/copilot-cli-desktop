@@ -1581,10 +1581,14 @@ export function SettingsApp(): JSX.Element | null {
         <p className="settings-disclaimer">
           Even when this is off, Desktop asks if it cannot verify the PR as yours on GitHub (including PRs on other
           hosts), cannot verify a new GitHub revision, finds repo-local CLI or MCP configuration such as hooks, or
-          cannot scan the changes. WSL meetings always ask what to share. That decision also starts the listed
-          reviewers. Sharing uncommitted changes requires separate permission. If Copilot asks to trust a temporary
+          cannot scan the changes. Sharing uncommitted changes requires separate permission. If Copilot asks to trust a temporary
           folder, Desktop asks you once for that reviewer and session.
         </p>
+        {isWindows && <p className="settings-disclaimer">
+          With this off, a verified <code>/review-meeting</code> in WSL Copilot starts Windows reviewers
+          without asking. They get the exact commit from a single matching trusted Windows project if available,
+          otherwise only posts and approved patches. Turn this on to choose what to share. Other WSL CLIs still ask.
+        </p>}
         <div className="settings-row settings-deferral-row">
           <label className="settings-row-label">
             <input

@@ -11,6 +11,8 @@ import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
+import { reviewDigest, WslReviewIntent } from './wsl-review-intent.js'
+import { PromptDraft } from './session-name-sync.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
 import type { WslMeetingRequest } from './wsl-protocol.js'
@@ -65,7 +67,8 @@ test('WSL host authorization uses the active root request and keeps the user tex
     ['/review-meeting test', 'review-meeting'], ['/co-work task', 'co-work'], ['/host-meeting test', 'host-meeting']]) {
     const offset = (await lstat(path)).size
     await appendFile(path, ask(content) + record('user.message', { content: '/deliver-pr stale' }, { agentId: 'sub' }))
-    assert.deepEqual((await log.active())?.host, { offset, intent })
+    const expected = intent === 'review-meeting' ? { reviewDigest: reviewDigest(content!) } : {}
+    assert.deepEqual((await log.active())?.host, { offset, intent, ...expected })
     await appendFile(path, record('abort', {}))
     assert.equal(await log.active(), null)
   }
@@ -75,6 +78,59 @@ test('WSL host authorization uses the active root request and keeps the user tex
   assert.deepEqual((await log.active())?.host, { intent: 'review-and-fix-pr', offset, asked: { number: 11, repository: 'org/repo' } })
   await appendFile(path, ask('do not review and fix PR 11'))
   assert.equal((await log.active())?.host.intent, 'other')
+})
+
+test('a Linux log alone cannot authorize Windows reviewers, even during another active prompt', async t => {
+  const path = join(await directory(t), 'events.jsonl')
+  const log = new WslJoinLog(path)
+  await log.snapshot()
+  await writeFile(path, ask('run tests') + ask('/review-meeting plan'))
+  const forged = (await log.active())!.host
+  const intent = new WslReviewIntent()
+  assert.equal(intent.take(forged), undefined)
+  intent.submit('run tests')
+  assert.equal(intent.take(forged), undefined)
+  intent.submit('/review-meeting another plan')
+  assert.equal(intent.take(forged), undefined)
+  assert.equal(intent.take({ ...forged, reviewDigest: reviewDigest('/review-meeting another plan')! }), undefined)
+})
+
+test('only a known /review-meeting submission arms one start in this launch', () => {
+  const request = '/review-meeting plan'
+  const prompt = { intent: 'review-meeting', offset: 42, reviewDigest: reviewDigest(request)! } as const
+  const intent = new WslReviewIntent()
+  const draft = new PromptDraft()
+  const type = (data: string) => {
+    const text = draft.note(data)
+    if (text !== undefined) intent.submit(text)
+  }
+  type('\x1b[200~/review-meeting \x1b[201~') // Skills only inserts text
+  assert.equal(intent.take(prompt), undefined)
+  type('plan')
+  type('\r')
+  const valid = intent.take(prompt)
+  assert.ok(valid && valid())
+  assert.equal(intent.take(prompt), undefined)
+  type('unrelated\r')
+  assert.equal(valid(), false)
+  type(request + '\r')
+  const second = intent.take(prompt)
+  assert.ok(second && second())
+  type('\x03')
+  assert.equal(second(), false)
+  type(request + '\r')
+  type('\x1b')
+  assert.equal(intent.take(prompt), undefined)
+  for (const input of ['\x1b[A', '/rev\t', '/review-meeting plan\x1b[D', 'text\n/review-meeting plan']) {
+    type(input)
+    type('\r')
+    assert.equal(intent.take(prompt), undefined)
+  }
+  intent.submit(request, Date.now() - 600_000)
+  assert.equal(intent.take(prompt), undefined)
+  intent.submit(request)
+  assert.equal(intent.take({ ...prompt, intent: 'confirm' }), undefined)
+  assert.equal(new WslReviewIntent().take(prompt), undefined)
 })
 
 test('WSL host files stay on Linux and argument parsing refuses links, oversized posts and unrelated flags', { skip: process.platform !== 'linux' }, async t => {
@@ -88,6 +144,10 @@ test('WSL host files stay on Linux and argument parsing refuses links, oversized
   assert.deepEqual(await parse(...start, path), {
     command: 'start', topic: 'Check', text: 'Opening ✓', changes: true, coWork: false, reviewers: true, prompt,
   })
+  assert.deepEqual(await parse(...start, path, '-RequireCode'), { ...await parse(...start, path), requireCode: true })
+  await assert.rejects(parse('start', '-RequireCode', '-File', path))
+  await assert.rejects(parse(...start, path, '-RequireCode', '-CoWork'))
+  await assert.rejects(parse(...start, path, '-RequireCode', '-RequireCode'))
   assert.deepEqual(await parse('round', '-File', 'opening.md'), { command: 'round', text: 'Opening ✓', changes: false })
   assert.deepEqual(await parse('retry-reviewer', '-SeatId', 'test'), { command: 'retry-reviewer', seatId: 'test' })
   const command = 'pr-reviewers'

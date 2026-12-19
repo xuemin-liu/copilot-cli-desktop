@@ -7,7 +7,7 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import { GitTrustStore } from './git-trust.js'
 import { fullCommit, readReviewRepo, reviewRepository, validRevision } from './wsl-review-repo.js'
-import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
+import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
 
 test('WSL repository identity keeps scheme, port and path while dropping no embedded secrets', () => {
   const expected = 'https://github.com/org/app'
@@ -58,6 +58,44 @@ test('Windows reviewers require an approved matching Desktop project and recheck
   git('remote', 'set-url', 'origin', 'https://example.invalid/owner/project.git')
   git('config', 'http.extraHeader', 'test: placeholder')
   assert.equal(await chooseWslCheckout(options, revision, async () => assert.fail()), 'trust')
+})
+
+test('quiet meetings require exactly one trusted clone with the commit already on an origin branch', async t => {
+  const f = await createGitFixture()
+  if (!f) { t.skip('Git unavailable'); return }
+  t.after(() => f.cleanup())
+  const first = f.repo('first'), second = f.repo('second')
+  const trust = new GitTrustStore(join(f.root, 'trust.json'))
+  for (const folder of [first, second]) f.plain(folder, 'remote', 'add', 'origin', identity)
+  const { revision } = await readReviewRepo(second, f.runner, trust, { meeting: true })
+  const projects = [first, second].map((path, i) => ({ id: String(i), path }))
+  const options = { runner: f.runner, trust, current: () => true, projects: () => projects, meeting: true }
+  const run = f.runner.run.bind(f.runner)
+  const network: string[] = []
+  f.runner.run = async request => {
+    if (request.kind === 'network' || request.args.includes('fetch')) {
+      network.push(request.args.join(' '))
+      throw Error('Unexpected fetch')
+    }
+    return run(request)
+  }
+  assert.equal(await localMeetingCheckout({ ...options, projects: () => [] }, revision), 'no-project')
+  assert.equal(await localMeetingCheckout(options, { ...revision, repository: identity + 'Other' }), 'mismatch')
+  assert.equal(await localMeetingCheckout(options, revision), 'commit') // present as HEAD only
+  f.plain(second, 'update-ref', 'refs/remotes/origin/main', revision.head)
+  const selected = await localMeetingCheckout(options, revision)
+  assert.ok(typeof selected !== 'string')
+  assert.equal(selected.id, '1')
+  assert.equal(selected.localCommit, revision.head)
+  assert.equal(await sameWslCheckout(options, selected), true)
+  f.plain(first, 'fetch', '-q', second, 'main:refs/remotes/origin/main')
+  assert.equal(await localMeetingCheckout(options, revision), 'ambiguous')
+  f.plain(second, 'update-ref', '-d', 'refs/remotes/origin/main')
+  assert.equal(await sameWslCheckout(options, selected), false)
+  assert.equal(await localMeetingCheckout({ ...options, current: () => false }, revision), 'cancelled')
+  f.plain(first, 'config', 'http.extraHeader', 'test: placeholder')
+  assert.equal(await localMeetingCheckout({ ...options, projects: () => projects.slice(0, 1) }, revision), 'trust')
+  assert.deepEqual(network, [])
 })
 
 const identity = 'https://bitbucket.org/Team/Repo'

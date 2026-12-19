@@ -36,6 +36,8 @@ export interface LinuxCommand {
 export interface WslHostPrompt {
   intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
   offset: number
+  /** For a review meeting, match the active request to a submission observed by Desktop. */
+  reviewDigest?: string
   asked?: PrReviewAndFixRequest
 }
 
@@ -53,7 +55,7 @@ export type WslMeetingRequest =
   | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
   | { command: 'show'; name: string; round: number; offset: number }
-  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; prompt: WslHostPrompt }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; requireCode?: boolean; prompt: WslHostPrompt }
   | { command: 'round' | 'propose-close'; text: string; changes: boolean }
   | { command: 'retry-reviewer'; seatId: string }
 
