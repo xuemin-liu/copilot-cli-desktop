@@ -337,9 +337,32 @@ test('a point covered by another app or a blocked window is refused', async t =>
   h.native.list[0] = window('8', 'C:\\Program Files\\Paint\\paint.exe', { x: 100, y: 100, width: 50, height: 50 })
   await refused(h.control.handle('tab', 'click', { frameId, x: 10, y: 10 }), /another app’s window/)
   // A click-through window (the on-screen banner) is not in the way.
+  h.host.ownPid = 7
   h.native.list[0] = window('7', OWN, { x: 0, y: 0, width: 1000, height: 800 }, { clickThrough: true })
   await h.control.handle('tab', 'click', { frameId, x: 10, y: 10 })
   assert.deepEqual(h.native.actions, ['click 110,110 left 1'])
+})
+
+test('a click-through sibling can still paint over the target', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  h.native.list.unshift(window('12', NOTEPAD, h.native.list[0]!.bounds, { clickThrough: true, pid: 11 }))
+  const shot = await h.control.handle('tab', 'screenshot', { target: '11' })
+  assert.equal(shot.coverage, 'full')
+  await refused(h.control.handle('tab', 'click', { frameId: shot.frameId, x: 20, y: 20 }), /hidden|painted|covered|masked/i)
+  assert.deepEqual(h.native.actions, [])
+})
+
+test('a same-process focus change during the password check prevents keyboard dispatch', async t => {
+  const h = await harness(t)
+  const frameId = await notepadReady(h)
+  h.native.focused = async () => {
+    h.native.front = '12'
+    h.native.list.unshift(window('12', NOTEPAD, h.native.list[0]!.bounds, { pid: 11 }))
+    return { pid: 11, password: false, id: null }
+  }
+  await refused(h.control.handle('tab', 'type', { frameId, text: 'wrong document' }), /focused window|focus|screenshot/i)
+  assert.deepEqual(h.native.actions, [])
 })
 
 test('a click goes only to the window the frame showed at that point, not to another window of the same app', async t => {

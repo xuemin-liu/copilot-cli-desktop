@@ -529,7 +529,10 @@ export class DesktopControl {
   private blankFor(frameKind: 'window' | 'screen', windows: DesktopNativeWindow[], targetWindow: DesktopNativeWindow | null, targetKey: string | null): DesktopRect[] {
     if (frameKind === 'window' && targetWindow) {
       return windows.slice(0, windows.indexOf(targetWindow))
-        .filter(window => !window.clickThrough && !window.minimized && !this.inTarget(window, targetWindow, windows, targetKey))
+        // A transparent input region can still paint over the app. Only our own
+        // capture-excluded, click-through control banner is safe to disregard.
+        .filter(window => !window.minimized && !(window.clickThrough && window.pid === this.host.ownPid)
+          && !this.inTarget(window, targetWindow, windows, targetKey))
         .map(window => window.bounds)
     }
     return screenMaskRects(windows, window => this.blockReason(window) !== null)
@@ -801,12 +804,18 @@ export class DesktopControl {
       target = resolved
       // Before every keystroke batch: still the same window, and not a password field. A Tab or Enter can move the
       // focus, and any key (a letter, or Ctrl+V of a clipboard Copilot set) can enter text, so `key` is checked too.
-      const ready = async (): Promise<DesktopNativeFocus> => {
+      const verifyKeyboardWindow = async (): Promise<Target> => {
         const now = this.keyboardTarget(tabId, command, frame, await this.native.windows(), await this.native.foreground(), resolved.window.id)
         if (now.key !== resolved.key || !sameInstance(now.window, resolved.window)) throw this.refuse(tabId, command, now.name, 'The focused app changed; take a new screenshot.', 409)
+        return now
+      }
+      const ready = async (): Promise<DesktopNativeFocus> => {
+        const now = await verifyKeyboardWindow()
         const focused = await this.native.focused().catch(() => UNKNOWN_FOCUS)
         if (focused.pid !== now.window.pid) throw this.refuse(tabId, command, now.name, 'Desktop control could not tell which control has the keyboard focus, so it did not type.', 409)
         if (focused.password !== false) throw this.refuse(tabId, command, now.name, 'The focused control is a password field (or could not be checked), so desktop control did not type. Ask the user to enter it.', 403)
+        // UI Automation can take long enough for another document in this PID to take focus.
+        await verifyKeyboardWindow()
         this.alive(tabId, control)
         this.checkFrameAge(tabId, command, frame, control.approvalWaitMs)
         return focused
@@ -851,6 +860,9 @@ export class DesktopControl {
       // capture or an approval): each point is still on the window the frame showed there.
       const settled = async (points: Array<{ at: { x: number; y: number }; windowId: string }>): Promise<void> => {
         const now = await this.native.windows()
+        if (frame.kind === 'window' && !this.stableCrop(frame, now)) {
+          throw this.refuse(tabId, command, target.name, 'The screen changed; take a new screenshot.', 409)
+        }
         for (const { at, windowId } of points) {
           const hit = this.hitTest(now, at)
           const current = hit ? this.target(hit) : null
