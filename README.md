@@ -219,8 +219,8 @@ handle, only input/output/resize events.
   execution, JSONL output, custom agents, models, and transcript export.
 - Packaging via `electron-builder` (Windows NSIS installer, macOS dmg and zip,
   Linux AppImage and deb), post-package runtime auditing, and tag-triggered
-  Windows releases built as drafts that a person publishes, signed when the
-  `WINDOWS_CSC_LINK` certificate secret is set.
+  releases with optional automatic publication after verification on all three
+  platforms. Windows installers are signed when the `WINDOWS_CSC_LINK` certificate secret is set.
 
 ## Other CLIs in session tabs
 
@@ -1232,8 +1232,8 @@ tagged release is signed depends only on the GitHub Actions secret
 and `WINDOWS_CSC_KEY_PASSWORD`. If the certificate cannot be used, for example
 because its password is missing or wrong, the build fails and no draft release is
 created. When `WINDOWS_CSC_LINK` is not set, the release workflow notes it, builds
-an unsigned installer and puts it in a draft release named "(unsigned)", which
-nobody sees until a person publishes it. Packaging audits the archive, native
+an unsigned installer and marks the release "(unsigned)". The label stays
+visible after either automatic or manual publication. Packaging audits the archive, native
 `node-pty` addon, required executables, Electron fuses, and production-only files.
 
 ## macOS and Linux packaging
@@ -1247,11 +1247,22 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 ## Releases
 
-Cut a release with the release script, whether you are a person or an agent:
+To start a release from the current `origin/main`, run the release script once.
 
 ```bash
-pnpm release tag                 # tags the next version from current origin/main and pushes only that tag
-pnpm release publish v0.1.199    # waits for its builds, checks the draft, publishes it
+pnpm release tag
+```
+
+With the GitHub Actions repository variable `RELEASE_AUTO_PUBLISH` set to `true`, that tag push also publishes the
+release once all three platforms pass verification. This applies to signed and unsigned builds. A merge to `main`,
+a pull request or a manual workflow run cannot publish a release. To keep drafts for manual review, remove the
+variable or set it to `false` before pushing the tag. A queued run may already have the previous value.
+To stop a pending publication, cancel the Windows release run for that tag.
+
+For manual publication or recovery, use the actual tag printed by the first command.
+
+```bash
+pnpm release publish v0.1.221
 ```
 
 `pnpm release tag` reads the highest version tag on origin and adds one (`--version x.y.z` picks a higher one). It works
@@ -1261,21 +1272,27 @@ pushes the tag without force. It refuses to tag the same main commit as the newe
 first, the push is refused; run it again for the next number.
 
 Pushing the tag runs `.github/workflows/release.yml`, which builds the NSIS installer and puts it plus `latest.yml`
-(required by the in-app updater) in a draft GitHub release. Without the `WINDOWS_CSC_LINK` certificate the installer is
-unsigned and the draft's name ends in "(unsigned)". Then it dispatches `.github/workflows/release-unix.yml` (which also
-runs when a release is published), which builds the macOS and Linux packages from the tag and adds them, with
+(required by the in-app updater) in a draft GitHub release. Notes for a new draft cover changes since the highest
+published stable version. Without the `WINDOWS_CSC_LINK` certificate the installer is
+unsigned and the draft's name ends in "(unsigned)". Then it dispatches `.github/workflows/release-unix.yml`,
+which builds the macOS and Linux packages from the tag and adds them, with
 `latest-mac.yml` and `latest-linux.yml`, to the same release. macOS builds are signed and notarized when the
 `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` secrets are set,
 and unsigned otherwise. Each platform also uploads `SHA256SUMS-<platform>.txt`, made after checking its update metadata
 against the built files.
 
-`pnpm release publish vX` waits for that tag's own runs of both workflows (matched by event and commit; the wait allows
-for macOS runners queueing). It then checks that the draft holds one complete build per platform: every installer and
-blockmap `package.json` configures, update metadata for this version naming files of the right size, and every file's
-GitHub SHA-256 digest equal to its checksum file. Only then does it publish, making the release Latest only when it is
-the highest published release, and correct Latest afterwards if another publish got in between. It refuses while a build
-for the tag is still running, and it is safe to run again: it resumes waiting, or does nothing for a complete, published
-release.
+The `finalize` job waits for the exact macOS and Linux run started by the tag push. It allows up to three hours for
+queueing and builds, without blocking other tags from creating drafts. The local command waits for the tag's own
+workflows by event and commit. Both check every configured installer and blockmap, the version and file sizes in
+the updater metadata, and the uploaded files' SHA-256 digests against each platform's checksum file. They recheck
+the tag and the build runs before publishing. Only the highest published stable version becomes Latest.
+
+If a build fails, the draft stays private. For a transient error, rerun the failed build jobs first. If only
+`finalize` failed or was cancelled, `pnpm release publish` can resume after it confirms the order check, Windows
+build and draft creation succeeded. It still requires successful macOS and Linux builds and complete files. If
+the release is already public, including when publication finished while the command was waiting, the command
+verifies the files and corrects Latest if needed. It never replaces the files. Use this command for a failure
+after publication. A manual publication may also trigger a second macOS and Linux run that skips complete platforms.
 
 Several releases at about the same time are kept apart like this:
 

@@ -7,6 +7,8 @@
 //   pnpm release publish vX.Y.Z [--notes-file file]
 //       Waits for that tag's release builds, checks the draft holds one complete, consistent build per platform, and
 //       publishes it, making it Latest only when it is the highest release. Safe to run again: it resumes or does nothing.
+//   node scripts/release.mjs finalize
+//       Internal to the opted-in tag push. The workflow already serializes this job per tag.
 //
 // A lock in the repository's git directory makes runs from this clone and its worktrees take turns (best effort: a lost
 // lock is detected and the run stops before writing). Other clones are kept in order by GitHub itself: a tag name can be
@@ -27,16 +29,18 @@ import {
   highestVersionTag,
   isActiveRun,
   isVersionTag,
-  latestFlag,
   nextVersionTag,
+  onlyFinalizeFailed,
   parseLsRemoteTags,
   pickRun,
+  publishedStable,
   releaseForTag,
   setPackageVersion,
   shouldBeLatest,
   verifyReleaseAssets,
+  workflowRelease,
 } from './release-lib.mjs'
-import { gh, ghJson, listReleases } from './release-guard.mjs'
+import { gh, ghJson, listReleases, tagCommit } from './release-guard.mjs'
 
 const require = createRequire(import.meta.url)
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -223,7 +227,7 @@ async function tagCommand(options) {
     const pushed = (await remoteTags(root)).get(tag)
     if (pushed !== commit) throw new Error(`origin has ${tag} at ${pushed ?? 'nothing'}, not at ${commit}`)
     say(`pushed ${tag} at ${commit.slice(0, 12)}. The release workflow builds it into a draft.`)
-    say(`next: pnpm release publish ${tag}`)
+    say(`With RELEASE_AUTO_PUBLISH=true, GitHub publishes after verification. To publish manually or verify: pnpm release publish ${tag}`)
   } finally {
     if (worktree) {
       await git(['worktree', 'remove', '--force', worktree], { cwd: root }).catch(() => {})
@@ -236,65 +240,71 @@ async function tagCommand(options) {
 
 // --- publish ---------------------------------------------------------------------------------------------------------
 
-async function listRuns(workflow, tag) {
-  return ghJson([
-    'run',
-    'list',
-    '--workflow',
-    workflow,
-    '--branch',
-    tag,
-    '--limit',
-    '50',
-    '--json',
-    'databaseId,event,headSha,createdAt,status,conclusion,attempt,url',
+async function listRuns(repo, workflow, tag) {
+  const pages = await ghJson([
+    'api', '--paginate', '--slurp',
+    `repos/${repo}/actions/workflows/${workflow}/runs?branch=${encodeURIComponent(tag)}&per_page=100`,
   ])
+  return pages.flatMap((page) => page.workflow_runs).map((run) => {
+    if (run.path !== `.github/workflows/${workflow}` || run.head_branch !== tag) throw new Error('Unexpected release workflow or ref')
+    return {
+      databaseId: run.id, event: run.event, headSha: run.head_sha, createdAt: run.created_at,
+      status: run.status, conclusion: run.conclusion, attempt: run.run_attempt, url: run.html_url,
+    }
+  })
 }
 
-async function waitForRun(workflow, tag, { event, headSha, appearMs, finishMs }) {
-  const appearBy = Date.now() + appearMs
-  const finishBy = Date.now() + finishMs
+const github = { listRuns, listReleases, tagCommit, gh, ghJson, sleep, now: Date.now }
+const BUILD_WAIT = 180 * MINUTE
+
+async function waitForRun(api, { repo, tag, commit }, workflow, event, runId, finishBy = api.now() + BUILD_WAIT) {
+  const appearBy = api.now() + 10 * MINUTE
   let announced = null
   for (;;) {
-    const run = pickRun(await listRuns(workflow, tag), { event, headSha })
-    if (!run && Date.now() > appearBy) {
-      throw new Error(`No ${workflow} run (${event}) for ${tag} at ${headSha.slice(0, 12)} appeared. Run "pnpm release publish ${tag}" again to resume.`)
+    // Listing by ref also tolerates a newly dispatched run taking a moment to appear.
+    const runs = await api.listRuns(repo, workflow, tag)
+    const run = runId ? runs.find((r) => r.databaseId === runId) : pickRun(runs, { event, headSha: commit })
+    if (run && (run.event !== event || run.headSha !== commit)) throw new Error(`Wrong event or commit for ${run.url}`)
+    if (!run && api.now() >= appearBy) {
+      throw new Error(`No ${workflow} run (${event}) for ${tag} at ${commit.slice(0, 12)} appeared. Run "pnpm release publish ${tag}" again to resume.`)
     }
     if (run && !isActiveRun(run)) {
+      if (run.status !== 'completed') throw new Error(`Unexpected status for ${run.url}: ${run.status}`)
+      if (run.conclusion !== 'success' && workflow === 'release.yml') {
+        const { jobs } = await api.ghJson(['api', `repos/${repo}/actions/runs/${run.databaseId}/jobs?filter=latest&per_page=100`])
+        if (onlyFinalizeFailed(jobs, run)) {
+          say('Only final publication failed. Rechecking the completed builds for manual recovery.')
+          return run
+        }
+      }
       if (run.conclusion !== 'success') {
         throw new Error(
-          `${workflow} for ${tag} ended ${run.conclusion} (${run.url}); nothing was published. If a re-run can succeed ` +
+          `${workflow} for ${tag} ended ${run.conclusion} (${run.url}). If a re-run can succeed ` +
             `(a cancelled or flaky run), use "Re-run failed jobs" on it and then run "pnpm release publish ${tag}" again; ` +
             'otherwise fix the cause and release a new version.',
         )
       }
       return run
     }
-    if (Date.now() > finishBy) {
+    if (api.now() >= finishBy) {
       throw new Error(`${workflow} for ${tag} is still ${run?.status ?? 'missing'} (${run?.url ?? ''}). Run "pnpm release publish ${tag}" again to resume.`)
     }
     if (run && announced !== run.status) {
       say(`waiting for ${workflow}: ${run.status} (${run.url})`)
       announced = run.status
     }
-    await sleep(MINUTE)
+    await api.sleep(MINUTE)
   }
 }
 
-async function downloadAsset(repo, id) {
-  return gh(['api', `repos/${repo}/releases/assets/${id}`, '-H', 'Accept: application/octet-stream'])
-}
-
-async function checkAssets(repo, tag, release, build) {
+async function checkAssets(api, { repo, tag, build }, release) {
   const texts = {}
   for (const asset of release.assets) {
-    if (/^(latest.*\.yml|SHA256SUMS-.*\.txt)$/.test(asset.name)) texts[asset.name] = await downloadAsset(repo, asset.id)
+    if (/^(latest.*\.yml|SHA256SUMS-.*\.txt)$/.test(asset.name)) {
+      texts[asset.name] = await api.gh(['api', `repos/${repo}/releases/assets/${asset.id}`, '-H', 'Accept: application/octet-stream'])
+    }
   }
   return verifyReleaseAssets({ version: tag.slice(1), build, assets: release.assets, texts })
-}
-
-function publishedStable(releases) {
-  return releases.filter((release) => !release.draft && !release.prerelease && isVersionTag(release.tag_name)).map((release) => release.tag_name)
 }
 
 /**
@@ -302,21 +312,21 @@ function publishedStable(releases) {
  * before listing the releases, and checks again after every change, so a stale list cannot leave Latest pointing back:
  * whichever run changes Latest last also verifies it last.
  */
-async function ensureLatest(repo, lock) {
+async function ensureLatest(api, repo, checkWrite) {
   const MAX_EDITS = 5
   for (let edits = 0; ; edits += 1) {
-    const current = (await gh(['api', `repos/${repo}/releases/latest`, '--jq', '.tag_name'])).trim()
-    const highest = highestVersionTag(publishedStable(await listReleases(repo)))
+    const current = (await api.gh(['api', `repos/${repo}/releases/latest`, '--jq', '.tag_name'])).trim()
+    const highest = highestVersionTag(publishedStable(await api.listReleases(repo)))
     if (!highest || current === highest) {
       say(`Latest is ${current}`)
       return
     }
     // Checked after every edit, the last one included, before giving up.
     if (edits === MAX_EDITS) break
-    lock.check()
+    checkWrite()
     say(`Latest is ${current}, but the highest published release is ${highest}; making ${highest} Latest`)
-    await gh(['release', 'edit', highest, '--repo', repo, '--latest'])
-    await sleep((edits + 1) * 2000)
+    await api.gh(['release', 'edit', highest, '--repo', repo, '--latest'], { attempts: 1 })
+    await api.sleep((edits + 1) * 2000)
   }
   throw new Error('Latest kept changing while it was being checked; run "pnpm release publish <tag>" again to check it')
 }
@@ -328,52 +338,89 @@ async function publishCommand(tag, options) {
   if (!commit) throw new Error(`origin has no tag ${tag}`)
   await ensureCommit(commit, root)
   const build = JSON.parse(await git(['show', `${commit}:package.json`], { cwd: root })).build
-  const findRelease = async () => releaseForTag(await listReleases(repo), tag)
+  return publishRelease({ repo, tag, commit, build, commonDir, notesFile: options.notesFile })
+}
 
+// Re-read both run lists just before publication. Only the job finishing its own tag push may still be running.
+async function checkRuns(api, { repo, tag, commit, workflow }, windows, unix) {
+  const pushes = await api.listRuns(repo, 'release.yml', tag)
+  const builds = await api.listRuns(repo, 'release-unix.yml', tag)
+  const parent = pushes.find((run) => run.databaseId === (workflow?.runId ?? windows.databaseId))
+  const child = builds.find((run) => run.databaseId === unix.databaseId)
+  if (
+    parent?.event !== 'push' || parent.headSha !== commit ||
+    (workflow
+      ? parent.status !== 'in_progress' || parent.attempt !== workflow.attempt
+      : parent.status !== 'completed' || parent.attempt !== windows.attempt || parent.conclusion !== windows.conclusion)
+  ) throw new Error(`The originating release.yml push for ${tag} changed`)
+  if (
+    child?.event !== 'workflow_dispatch' || child.headSha !== commit || child.attempt !== unix.attempt ||
+    child.status !== 'completed' || child.conclusion !== 'success'
+  ) throw new Error(`The verified release-unix.yml run for ${tag} changed`)
+  const active = [...pushes, ...builds].filter((run) => run.databaseId !== workflow?.runId && run.status !== 'completed')
+  if (active.length) throw new Error(`Another build for ${tag} is still running (${active.map((run) => run.url).join(', ')})`)
+}
+
+/** Shared by the local publisher and the final step of a pushed tag. No dependency installation in the write job. */
+export async function publishRelease(context, api = github) {
+  const { repo, tag, commit, workflow, commonDir, notesFile } = context
+  const deadline = workflow ? api.now() + BUILD_WAIT : undefined
+  const findRelease = async () => releaseForTag(await api.listReleases(repo), tag)
   const existing = await findRelease()
-  if (existing && !existing.draft) {
-    const problems = await checkAssets(repo, tag, existing, build)
-    if (problems.length > 0) {
-      throw new Error(`${tag} is already published but is not complete or consistent:\n  - ${problems.join('\n  - ')}\nIt was not changed.`)
-    }
-    say(`${tag} is already published and complete`)
-    const lock = await Lock.take(commonDir)
-    try {
-      await ensureLatest(repo, lock)
-    } finally {
-      await lock.free()
-    }
-    return
+  let windows, unix
+  if (workflow || !existing || existing.draft) {
+    if (!workflow) windows = await waitForRun(api, context, 'release.yml', 'push')
+    unix = await waitForRun(api, context, 'release-unix.yml', 'workflow_dispatch', workflow?.unixId, deadline)
   }
 
-  await waitForRun('release.yml', tag, { event: 'push', headSha: commit, appearMs: 10 * MINUTE, finishMs: 3 * 60 * MINUTE })
-  await waitForRun('release-unix.yml', tag, { event: 'workflow_dispatch', headSha: commit, appearMs: 10 * MINUTE, finishMs: 3 * 60 * MINUTE })
-  const active = [
-    ...(await listRuns('release.yml', tag)).filter(isActiveRun),
-    ...(await listRuns('release-unix.yml', tag)).filter((run) => run.event !== 'release' && isActiveRun(run)),
-  ]
-  if (active.length > 0) {
-    throw new Error(`Another build for ${tag} is still running (${active.map((run) => run.url).join(', ')}). Run "pnpm release publish ${tag}" again once it ends.`)
+  // The workflow has per-tag concurrency. Local worktrees share a filesystem lock only during the write phase.
+  const lock = workflow ? null : await Lock.take(commonDir)
+  const checkWrite = () => {
+    lock?.check()
+    if (deadline !== undefined && api.now() >= deadline) throw new Error('Release publication deadline expired')
   }
-
-  const lock = await Lock.take(commonDir)
   try {
     const release = await findRelease()
     if (!release) throw new Error(`There is no release for ${tag}`)
-    if (!release.draft) throw new Error(`${tag} was published by someone else meanwhile; run "pnpm release publish ${tag}" again to check it`)
-    const problems = await checkAssets(repo, tag, release, build)
+    if (existing && existing.id !== release.id) throw new Error(`The release for ${tag} was replaced`)
+    const problems = await checkAssets(api, context, release)
     if (problems.length > 0) {
-      throw new Error(`The ${tag} draft is not complete or consistent, so it was not published:\n  - ${problems.join('\n  - ')}\nRelease a new version instead.`)
+      throw new Error(`The ${tag} release is not complete or consistent:\n  - ${problems.join('\n  - ')}\nIt was not changed.`)
     }
-    const latest = shouldBeLatest(tag, publishedStable(await listReleases(repo)))
-    const args = ['release', 'edit', tag, '--repo', repo, '--draft=false', latestFlag(latest)]
-    if (options.notesFile) args.push('--notes-file', options.notesFile)
-    lock.check()
-    await gh(args, { attempts: 1 })
-    say(`published ${tag}${latest ? ' as Latest' : ' (not Latest: a higher release is already published)'}`)
-    await ensureLatest(repo, lock)
+    if (workflow || release.draft) {
+      if (!unix || release.prerelease) throw new Error(`Unexpected draft state for ${tag}`)
+      await checkRuns(api, context, windows, unix)
+    }
+    const releases = await api.listReleases(repo)
+    const current = releaseForTag(releases, tag)
+    if (current?.id !== release.id || current.prerelease !== release.prerelease ||
+        JSON.stringify(current.assets) !== JSON.stringify(release.assets)) {
+      throw new Error(`The release for ${tag} changed during verification`)
+    }
+    if (await api.tagCommit(repo, tag) !== commit) throw new Error(`The tag ${tag} moved during verification`)
+    if (!current.draft) {
+      // This includes publication by the workflow while a local invocation was waiting.
+      say(`${tag} is already published and complete`)
+    } else {
+      if (!release.draft || !Number.isSafeInteger(current.id)) throw new Error(`Unexpected draft for ${tag}`)
+      const latest = shouldBeLatest(tag, publishedStable(releases))
+      // Updating a draft without tag_name can detach it from its tag. Bind both the request and the result.
+      const args = [
+        'api', '--method', 'PATCH', `repos/${repo}/releases/${current.id}`,
+        '-f', `tag_name=${tag}`, '-F', 'draft=false', '-f', `make_latest=${latest}`,
+        '--jq', '{id, tag_name, draft, prerelease}',
+      ]
+      if (notesFile) args.push('-F', `body=@${notesFile}`)
+      checkWrite()
+      const result = JSON.parse(await api.gh(args, { attempts: 1 }))
+      if (result.id !== current.id || result.tag_name !== tag || result.draft !== false || result.prerelease !== false) {
+        throw new Error(`GitHub did not confirm publication of release ${current.id} as ${tag}. Check the release before retrying.`)
+      }
+      say(`published ${tag}${latest ? ' as Latest' : ' (a higher release is already published)'}`)
+    }
+    await ensureLatest(api, repo, checkWrite)
   } finally {
-    await lock.free()
+    await lock?.free()
   }
 }
 
@@ -416,6 +463,10 @@ function parseArgs(argv) {
 
 async function main(argv) {
   const options = parseArgs(argv)
+  if (options.command === 'finalize' && options.positional.length === 0) {
+    const pkg = JSON.parse(await readFile('package.json', 'utf8'))
+    return publishRelease(workflowRelease(process.env, await git(['rev-parse', 'HEAD']), pkg))
+  }
   if (options.command === 'tag' && options.positional.length === 0) return tagCommand(options)
   if (options.command === 'publish' && options.positional.length === 1) return publishCommand(options.positional[0], options)
   if (!options.command || options.command === '--help' || options.command === 'help') {

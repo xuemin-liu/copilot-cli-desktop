@@ -1,8 +1,8 @@
 name: Windows release
 
-# A version tag builds the Windows installer here and creates a draft release with it; `pnpm release publish` (or a
-# person) publishes the draft. Without WINDOWS_CSC_LINK the installer is unsigned. A pull request that changes this
-# workflow, or a manual run, builds and checks the installer without creating a release.
+# A version tag builds the Windows installer and starts a draft. With RELEASE_AUTO_PUBLISH=true, the same tag push
+# publishes it after verification of all three platforms. Otherwise use `pnpm release publish`. Without WINDOWS_CSC_LINK
+# the installer is unsigned in either mode. Pull requests and manual runs only build and check the installer.
 #
 # Tags are cut with `pnpm release tag` (scripts/release.mjs). Whoever cuts one, a tag gets a draft only when it is in order
 # with every existing release (scripts/release-guard.mjs): higher than all of them, built from main, containing the newest
@@ -35,7 +35,9 @@ jobs:
         with:
           node-version: 24
       - name: Load the release checks
-        run: node scripts/release-guard.mjs --self-check
+        run: |
+          node scripts/release-guard.mjs --self-check
+          node scripts/release.mjs --help
       - name: Check the tag is in order with published releases
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
@@ -134,7 +136,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Only this job can write to the repository, and it runs only for a pushed version tag, never a manual run.
+  # Only a pushed tag can create a draft, dispatch its builds or publish it.
   publish:
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -142,7 +144,7 @@ jobs:
     timeout-minutes: 10
     # One tag at a time from the order check to the draft, so two tags cannot both pass and then both get drafts. A run
     # waits here rather than being cancelled, except that GitHub keeps one pending run per group: a third tag arriving
-    # cancels the pending one, which "Re-run failed jobs" restarts.
+    # cancels the pending one. A cancelled tag can retry only while no higher release or draft exists.
     concurrency:
       group: release-draft
       cancel-in-progress: false
@@ -151,6 +153,8 @@ jobs:
       actions: write
       id-token: write
       attestations: write
+    outputs:
+      unix_run_id: ${{ steps.dispatch.outputs.run_id }}
     steps:
       # The release action keeps an existing release's published state, so a rerun would replace public files in place.
       - name: Refuse to change a published release
@@ -212,7 +216,9 @@ jobs:
         with:
           draft: true
           name: Copilot CLI Desktop ${{ github.ref_name }}${{ needs.build.outputs.signed != 'true' && ' (unsigned)' || '' }}
-          generate_release_notes: true
+          # Each version bump is a separate commit off main. GitHub's inferred starting tag can be many releases old.
+          generate_release_notes: ${{ steps.windows.outputs.new_release == 'true' }}
+          previous_tag: ${{ steps.windows.outputs.previous }}
           # Never replace a file of an existing release (the action replaces by default).
           overwrite_files: false
           files: |
@@ -220,10 +226,44 @@ jobs:
             release/*.blockmap
             release/latest.yml
             release/SHA256SUMS-win.txt
-      # A release created with GITHUB_TOKEN starts no `release` workflows, but a dispatch does. The macOS and Linux builds
-      # land in the draft, so the person publishing it sees every platform first.
+      # Dispatch once. The versioned API returns the exact run to wait for, even if someone dispatches the tag again.
       - name: Add the macOS and Linux builds
+        id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh workflow run release-unix.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG" -f tag="$RELEASE_TAG"
+        run: |
+          run_id=$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/release-unix.yml/dispatches" \
+            -f "ref=$RELEASE_TAG" -f "inputs[tag]=$RELEASE_TAG" --jq '.workflow_run_id')
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || { echo "::error::No run ID returned for $RELEASE_TAG"; exit 1; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "Dispatched $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+
+  # Release the global draft lock before waiting for the other platforms. A GITHUB_TOKEN publication starts no
+  # release:published workflow. Every platform must already be complete and verified when the draft goes public.
+  finalize:
+    needs: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.RELEASE_AUTO_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    concurrency:
+      group: release-finalize-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Verify all three platforms and publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_AUTO_PUBLISH: ${{ vars.RELEASE_AUTO_PUBLISH }}
+          UNIX_RUN_ID: ${{ needs.publish.outputs.unix_run_id }}
+        run: node scripts/release.mjs finalize
