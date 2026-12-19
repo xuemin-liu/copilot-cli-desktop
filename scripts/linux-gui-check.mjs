@@ -144,6 +144,31 @@ export async function checkVirtualDisplays({ first, click, panel, enabled, setti
     assert.equal((await read(a.file)).text, 'Red42')
     console.log('[linux-gui] covered click, drag endpoint and wrong keyboard focus refused')
 
+    const restack = async order => {
+      await writeFile(a.file.replace(/\.json$/, '.stack'), order)
+      let clients
+      await waitFor(async () => {
+        clients = (await a.helper('windows')).windows
+        return clients.length === (order === 'close' ? 1 : 2)
+          && clients.findIndex(w => w.id === a.app.window && w.focused) === (order === 'above' ? 1 : 0)
+      }, 'restack without changing keyboard focus: ' + order)
+      return clients
+    }
+    const above = await restack('above')
+    const covered = await a.capture()
+    assert.deepEqual(rgb(a, covered), [217, 44, 65])
+    const below = await restack('below')
+    assert.deepEqual(below, [...above].reverse())
+    await assert.rejects(a.helper('click', covered.frameId, a.x, a.y), /display changed/i)
+    const raised = await a.capture()
+    assert.deepEqual(rgb(a, raised), rgb(a, covered))
+    assert.deepEqual(await restack('above'), above)
+    await assert.rejects(a.act(['type', raised.frameId], 'stale'), /display changed/i)
+    await restack('close')
+    assert.equal((await read(a.file)).clicks, 1)
+    assert.equal((await read(a.file)).text, 'Red42')
+    console.log('[linux-gui] pure stacking changes with identical pixels cancelled click and type')
+
     const shot = await a.capture()
     const preview = await invoke('desktopControlPreview', first, shot.frameId)
     assert.ok(preview.startsWith('data:image/png;base64,'))

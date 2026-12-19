@@ -251,6 +251,11 @@ class Controller:
                 result[window.id] = (identities[pid], origin.x, origin.y, geom.width, geom.height)
         return result
 
+    def same_layout(self, captured):
+        # The window map is in front-to-back order. Dict equality alone would
+        # miss two unchanged windows swapping places over identical pixels.
+        return tuple(captured.items()) == tuple(self.windows().items())
+
     @staticmethod
     def visible(window):
         attr = window.get_attributes()
@@ -373,7 +378,7 @@ class Controller:
         if command == "drag":
             coords.append((points[2], points[3]))
         with self.locked():
-            check(layout == self.windows(), "The display changed. Capture again.")
+            check(self.same_layout(layout), "The display changed. Capture again.")
             current = self.capture()
             for x, y in coords:
                 check(0 <= x < WIDTH and 0 <= y < HEIGHT and left <= x < left + width and top <= y < top + height,
@@ -410,7 +415,7 @@ class Controller:
         check(shift and all(strokes), "The virtual keyboard cannot type this text.")
         for code, shifted in strokes:
             with self.locked():
-                check(time.monotonic() - taken < 30 and self.windows() == layout and self.focused(target)
+                check(time.monotonic() - taken < 30 and self.same_layout(layout) and self.focused(target)
                       and self.d.get_input_focus().focus == focus, "Keyboard focus or display changed. Capture again.")
                 self.services.check()
                 if shifted:

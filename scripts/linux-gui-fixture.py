@@ -6,7 +6,7 @@ import sys
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk
+from gi.repository import Gtk, Gdk, GLib
 
 path = Path(sys.argv[1])
 marker = sys.argv[2]
@@ -62,6 +62,38 @@ def activate(application):
     window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window.add(Gtk.Label(label="Worktree test " + marker))
     window.show_all()
+    if marker == "red":
+        # A second surface of the same color can cover the click point without
+        # changing a single pixel in its patch or taking the keyboard focus.
+        overlay = Gtk.Window(type=Gtk.WindowType.POPUP)
+        overlay.set_default_size(120, 80)
+        overlay.set_accept_focus(False)
+        overlay.set_focus_on_map(False)
+        overlay.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        order = path.with_suffix(".stack")
+        previous = None
+
+        def restack():
+            nonlocal previous
+            if not order.exists():
+                return True
+            action = order.read_text()
+            if action == previous:
+                return True
+            if action == "above":
+                x, y = window.get_position()
+                overlay.move(x + 45, y + 20)
+                overlay.show_all()
+                overlay.get_window().raise_()
+            elif action == "below":
+                overlay.get_window().lower()
+            elif action == "close":
+                overlay.destroy()
+                return False
+            previous = action
+            return True
+
+        GLib.timeout_add(40, restack)
 
 
 app.connect("activate", activate)
