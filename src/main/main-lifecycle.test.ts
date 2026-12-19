@@ -28,6 +28,7 @@ import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-sessio
 import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import type { SessionCli } from './session-cli.js'
+import { reviewDigest, WslReviewIntent } from './wsl-review-intent.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -116,7 +117,7 @@ interface Harness {
   refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
-  createWslCopilot(profileId: string): Promise<string>
+  createWslCopilot(profileId: string, intent?: WslReviewIntent): Promise<string>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
@@ -735,7 +736,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
-          async createWslCopilot(profileId) {
+          async createWslCopilot(profileId, intent) {
             const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
               sessionId, screenCli: 'copilot', monitorSessionPermissions: false, detectApprovals: true });
@@ -743,6 +744,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
               permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false }, desktopConfig.maxSessionTabs);
             managedTabs.set(id, { session });
+            if (intent) wslReviewIntents.set(session, intent);
             wireSessionEvents(id, session);
             await session.start();
             return id;
@@ -6946,6 +6948,37 @@ test('only the owning document can submit Git context to a WSL session', async (
   await waitFor(() => spawn.written.at(-1), value => value === '\r', 'only the owning CLI submits')
   assert.match(spawn.written.join(''), /Git context/)
   assert.deepEqual(h.spawns[1]!.written, [])
+}))
+
+test('WSL Git context supersedes a review and tracks input held during the paste', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const intent = new WslReviewIntent()
+  const id = await h.createWslCopilot(profile.id, intent)
+  const spawn = h.spawns[0]!
+  const write = (text: string) => h.request('desktop:write-tab', id, text)
+  const take = (topic: string) => intent.take({ intent: 'review-meeting', offset: 42, reviewDigest: reviewDigest('/review-meeting ' + topic)! })
+  const rule = '─'.repeat(32)
+  const redraw = async (footer: string, activity: string) => {
+    spawn.emitData('\x1b[2J\x1b[H' + [rule, '❯', rule, footer].join('\r\n'))
+    await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
+      value => value === activity, 'WSL prompt ' + activity)
+  }
+  spawn.emitData('\x1b[?2004h')
+  await write('/review-meeting original\r')
+  const current = take('original')
+  assert.ok(current && current())
+  await redraw('● Working esc esc edit prompt', 'working')
+  await redraw('← open sidebar · Interactive · Manual Approval · / commands', 'idle')
+  await write('explain this diff')
+  assert.deepEqual(await h.request('desktop:write-tab', id, '\r', 'Git context'), { gitCursorContextAttached: true })
+  assert.equal(current(), false, 'the previous request expires before delayed Enter')
+  await write('/review-meeting queued\r')
+  assert.equal(take('queued'), undefined, 'held input has not reached the terminal')
+  await waitFor(() => spawn.written.at(-1), text => text === '/review-meeting queued\r', 'queued submission')
+  const queued = take('queued')
+  assert.ok(queued && queued())
+  await write('\x03')
+  assert.equal(queued(), false)
 }))
 
 test('WSL Git context requires a current idle Copilot prompt and survives neither approvals nor recipient changes', async () => fixture(async (h, directory) => {

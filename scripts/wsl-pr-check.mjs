@@ -110,7 +110,9 @@ export async function startReviewForge(workdir, linux, temporary) {
       const windowsOrigin = 'https://fixture-user@bitbucket.org/org/repo.git'
       git('remote', 'set-url', 'origin', windowsOrigin)
       try {
-        for (const mode of [process.env.WSL_CHECK_NO_START_PROMPT ? 'required' : 'cancel', 'mismatch', 'code']) {
+        const modes = ['required', 'mismatch', 'code']
+        if (!process.env.WSL_CHECK_NO_START_PROMPT) modes.unshift('cancel')
+        for (const mode of modes) {
           const slug = mode === 'code' ? 'repo' : 'other'
           linux('review-origin', temporary, 'ssh://git@altssh.bitbucket.org:443/org/' + slug + '.git')
           await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, JSON.stringify({ inspectHistory: mode }))

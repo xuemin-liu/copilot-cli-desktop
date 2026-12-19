@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
-function mockProvider() {
+function mockProvider(quiet) {
   const model = createCheckModelServer({ reply(request) {
     const messages = request.messages ?? []
     const user = messages.findLastIndex(m => m.role === 'user')
@@ -23,8 +23,14 @@ function mockProvider() {
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
     const action = run + 'pr-reviewers -Action '
     const start = run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"'
-      + (variant === '-required' ? ' -RequireCode' : variant === '-patch' ? ' -Changes' : '')
+      + (variant === '-required' || (quiet && variant === '-code') ? ' -RequireCode' : variant === '-patch' ? ' -Changes' : '')
       + ' 2>&1 | tee result' + variant
+    // A local checkout can take longer than one helper call on a busy machine. Follow the same
+    // retry instructions as the host, without retrying a refusal or consuming a second digest.
+    const reviewStart = '(for attempt in 1 2 3 4; do ' + start + ' && exit 0; '
+      + 'grep -Fq "Repeat the same command to finish" result' + variant + ' || exit 1; done; exit 1)'
+    const reviewNext = '(for attempt in 1 2 3; do reply=$(' + run + 'next) || exit 1; '
+      + 'case "$reply" in "Nothing yet."*) continue;; *) echo "$reply"; exit 0;; esac; done; exit 1)'
     const command = delivery || pull ? [
       'set -o pipefail', 'read -r url base head fixed delivery < "$COPILOT_HOME/targets"',
       ...(delivery ? [
@@ -40,11 +46,11 @@ function mockProvider() {
       action + 'wait -Wait 30 | grep -F \'"allApprovedCurrentHead":true\'',
       action + 'finish | grep -F \'"outcome":"approved"\'', delivery ? 'touch delivered' : 'touch pr-reviewed',
     ].join(' && ') : reviewing && (variant === '-cancel' || variant === '-required')
-      ? 'set -o pipefail && ' + start + ' || touch review-cancelled'
+      ? 'set -o pipefail && ' + reviewStart + ' || touch review-failed' + variant
       : reviewing ? [
-      'set -o pipefail', start,
-      run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
-      run + 'next | grep -i agreed', 'touch reviewed' + variant,
+      'set -o pipefail', reviewStart,
+      reviewNext + ' | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
+      reviewNext + ' | grep -i agreed', 'touch reviewed' + variant,
     ].join(' && ') : hosting ? [
       run + 'start -Topic wsl-host-check -File "$COPILOT_HOME/wsl-opening" -Changes',
       run + 'next | grep -F first-reply', run + 'round -File "$COPILOT_HOME/wsl-answer"',
@@ -62,7 +68,8 @@ function mockProvider() {
 
 export async function startMeetingModel(distro) {
   const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
-  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n;(' + mockProvider.toString() + ')()'])
+  const quiet = !!process.env.WSL_CHECK_NO_START_PROMPT
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n;(' + mockProvider.toString() + ')(' + quiet + ')'])
   const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
   const exited = once(child, 'exit')
   try {
@@ -121,9 +128,9 @@ export async function checkReviewHosting(ipc, tab, until, mode) {
   await ipc('writeTab', tab.id, '\r')
   const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
   if (mode === 'cancel' || mode === 'required') return
-  const host = await until(view, 'WSL review-meeting skill')
+  const host = await until(view, 'WSL review-meeting skill', 90_000)
   assert.equal(host.hostDesktopTabId, tab.id)
-  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 45_000)
+  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 120_000)
   console.log('Verified an isolated Windows reviewer joined and agreed to a meeting hosted in WSL.')
 }
 

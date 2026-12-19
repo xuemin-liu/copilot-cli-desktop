@@ -3371,6 +3371,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    wslReviewIntents.get(session)?.submit(null)
     deliveryGrants.delete(id)
     endDesktopSends(id, 'changed')
     followUpConfirmations.clear(id)
@@ -6587,7 +6588,14 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (approval) {
         const decision = approval
         const posts = wslReviewerDetail(decision)
-        if (!quiet && !request.requireCode) {
+        if (!quiet && request.requireCode) {
+          // The checkout prompt comes after discovery. Ask before even looking through local projects.
+          const labels = decision.roster.reviewers.map(reviewer => reviewer.label).join(', ')
+          const check = await wslQuestion(profile, 'Check for a Windows checkout for this review meeting?',
+            'This review requires code. Desktop will look for a matching Windows project and ask you to approve the exact commit before starting reviewers.'
+            + '\n\nReviewers: ' + labels + '.\n\nTopic: ' + request.topic, current, ['Don’t allow', 'Check for checkout'])
+          if (check !== 1) return false
+        } else if (!quiet) {
           const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
             'For code, choose Include code… and approve the matching Windows checkout and commit. Restarting this tab ends the meeting.\n\n'
             + 'If you choose Review posts and patches\n' + posts + '\n\nTopic: ' + request.topic,
@@ -14706,6 +14714,11 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   if (held) { held.push(data); return { gitCursorContextAttached: false } }
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
+  const intent = session && wslReviewIntents.get(session)
+  const noteInput = (input: string, dialogShown = false) => {
+    const submission = promptDrafts.get(tabId)?.note(input, Date.now(), dialogShown)
+    if (submission !== undefined) intent?.submit(desktopConfig.reviewerStartPrompt ? null : submission)
+  }
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)
@@ -14718,23 +14731,22 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     const paste = taskPasteSequence(`\n\n${gitCursorContext}`)
     const queued: string[] = []
     const recipientId=tab.lastSessionId
+    // This Enter supersedes the previous request even during the delay before the paste lands.
+    intent?.submit(null)
     heldInput.set(tabId, queued)
-    draft.note(paste)
+    noteInput(paste)
     session.write(paste)
     scheduleHeldInput(queued,() => {
       if (heldInput.get(tabId) !== queued) return
       if(!sameSessionRecipient(tabId,session,recipientId)){cancelHeldInput(tabId,true);return}
       heldInput.delete(tabId)
+      noteInput('\r')
       session.write('\r')
-      draft.note('\r')
-      for (const input of queued) { draft.note(input); session.write(input) }
+      for (const input of queued) { noteInput(input); session.write(input) }
     }, 300)
     return { gitCursorContextAttached: true }
   }
-  const submission = promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
-  if (session && submission !== undefined) {
-    wslReviewIntents.get(session)?.submit(desktopConfig.reviewerStartPrompt ? null : submission)
-  }
+  noteInput(data, sessionDialogMayBeOpen(tabId))
   noteOtherCliInput(tabId, data)
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }

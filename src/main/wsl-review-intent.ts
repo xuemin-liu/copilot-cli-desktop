@@ -24,6 +24,7 @@ export class WslReviewIntent {
     if (!intent || intent.used) return
     intent.used = true
     if (prompt.intent !== 'review-meeting' || intent.digest !== prompt.reviewDigest || Date.now() >= intent.expires) return
-    return () => this.pending === intent && Date.now() < intent.expires
+    // Freshness limits the first match. A slow checkout or patch consent can outlast that window.
+    return () => this.pending === intent
   }
 }

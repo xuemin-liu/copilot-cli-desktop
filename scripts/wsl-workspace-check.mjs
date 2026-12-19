@@ -168,7 +168,7 @@ function fixture() {
   if (action === 'review-result' && /^(-(?:code|mismatch|required|patch))?$/.test(process.argv[4] ?? '')) {
     return process.stdout.write(fs.readFileSync(root + '/result' + (process.argv[4] ?? ''), 'utf8'))
   }
-  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'reviewed-patch', 'review-cancelled'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
+  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'reviewed-patch', 'review-failed-cancel', 'review-failed-required'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-(?:meeting-\w{6}\/meeting|tools-\w{6}\/browser)\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -383,6 +383,13 @@ if (!process.versions.electron) {
         assert.match(options.detail, /Allow all permissions/)
         assert.equal(options.cancelId, 0)
         assert.equal(options.defaultId, 0)
+      }
+      if (options.message === 'Check for a Windows checkout for this review meeting?') {
+        assert.match(options.detail, /Topic: wsl-review-check-required/)
+        assert.match(options.detail, /Reviewers: Antigravity CLI/)
+        assert.equal(options.cancelId, 0)
+        assert.equal(options.defaultId, 0)
+        return { response: 1, checkboxChecked: false }
       }
       if (options.detail.includes('Topic: wsl-review-check-')) return { response: 2, checkboxChecked: false }
       if (options.message.startsWith('Review the posts and patches without')) {
@@ -657,20 +664,22 @@ if (!process.versions.electron) {
       cancelFallback = mode === 'cancel'
       await checkReviewHosting(ipc, tab, until, mode)
       if (cancelFallback || mode === 'required') {
-        await until(() => linux('review-cancelled', temporary) === 'true', 'Linux host received cancellation')
+        await until(() => linux('review-failed-' + mode, temporary) === 'true', 'Linux host received refusal', 90_000)
         assert.ok(!(await ipc('getState')).meetings.some(m => m.topic === 'wsl-review-check-' + mode))
         assert.ok(!(await ipc('getState')).tabs.some(t => t.tempReviewer))
       } else await until(() => linux('reviewed-' + mode, temporary) === 'true', 'Linux host received the closing vote')
-      if (quiet) {
+      if (quiet || mode === 'required') {
         const result = linux('review-result', temporary, '-' + mode)
         assert.doesNotMatch(result, /fixture-user/)
         if (mode === 'required') assert.match(result, /Code required\. No meeting started\. No Windows project matched/)
         if (mode === 'mismatch') assert.match(result, /Posts and approved patches only\. Reviewers have no checkout\. No Windows project matched/)
         if (mode === 'code') assert.match(result, /Reviewing Linux commit [0-9a-f]{40}/)
-        console.log('Verified quiet ' + mode + ' with no dialogs.')
       }
-      assert.deepEqual(approvals.slice(before), quiet ? [] : ['Host a meeting with Desktop reviewers?', mode === 'code'
-        ? 'Use this Windows checkout for this review meeting?' : 'Review the posts and patches without a checkout?'])
+      const expected = mode === 'required' ? ['Check for a Windows checkout for this review meeting?']
+        : ['Host a meeting with Desktop reviewers?', mode === 'code'
+          ? 'Use this Windows checkout for this review meeting?' : 'Review the posts and patches without a checkout?']
+      assert.deepEqual(approvals.slice(before), quiet ? [] : expected)
+      console.log('Verified ' + mode + ' review dialogs ' + JSON.stringify(approvals.slice(before)))
       await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'Bitbucket reviewer cleanup')
     })
   }

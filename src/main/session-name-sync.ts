@@ -150,7 +150,7 @@ export class PromptDraft {
   note(data: string, now = Date.now(), dialogShown = false): string | null | undefined {
     const text = data.replace(NON_TEXT_INPUT, '')
     if (!text) return
-    let submission: string | null | undefined
+    let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
     this.noteContextText(text)
     this.lastInputAt = now
