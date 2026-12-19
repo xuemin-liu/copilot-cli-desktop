@@ -1,6 +1,7 @@
 // Runs in the real Desktop app booted by tool-window-check, in a disposable profile with a loopback model.
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { readdir, writeFile } from 'node:fs/promises'
@@ -69,12 +70,14 @@ export async function checkDesktopSessions({ win, ui, run, until, waitFor, p1, w
   }
   try {
     const env = { ...process.env, COPILOT_DESKTOP_CONTROL_STATE: join(folder, 'desktop-control.json') }
-    const ok = async (...args) => {
+    const helper = async (id, ...args) => {
+      const session = join(root, launch, id)
       const result = await promisify(execFile)('powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(folder, 'desktop.ps1'), ...args],
-        { env, windowsHide: true, timeout: 30000 })
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(session, 'desktop.ps1'), ...args],
+        { env: { ...env, COPILOT_DESKTOP_CONTROL_STATE: join(session, 'desktop-control.json') }, windowsHide: true, timeout: 30000 })
       return JSON.parse(result.stdout)
     }
+    const ok = (...args) => helper(first, ...args)
     const { checkOverlap } = await import('./desktop-overlap-check.mjs')
     await checkOverlap({ folder: directory, ok,
       until: async (read, label) => { let found; await waitFor(async () => (found = await read()), label); return found },
@@ -85,8 +88,50 @@ export async function checkDesktopSessions({ win, ui, run, until, waitFor, p1, w
     await writeFile(join(directory, 'windows-panel.png'), (await win.webContents.capturePage()).toPNG())
     const second = await create()
     await click(second, 'Turn on')
-    await waitFor(async () => await enabled(second) && !await enabled(first), 'exclusive controller handoff')
+    const queue = async id => (await state()).desktopControl[id]?.queue
+    await waitFor(async () => (await queue(second))?.position === 2, 'second toolbar request waits')
+    await click(second, 'Cancel wait')
+    await waitFor(async () => !await queue(second), 'toolbar cancellation')
+    assert.ok(await enabled(first))
+    const events = []
+    const testWindow = async (id, inspect) => {
+      const turn = await helper(id, 'acquire')
+      assert.equal(turn.state, 'active')
+      const app = spawn(join(directory, 'WorktreeCheck.exe'), ['cover'], { cwd: directory, stdio: 'ignore' })
+      events.push('start ' + id)
+      try {
+        await inspect(app.pid)
+      } finally {
+        const exited = once(app, 'exit')
+        app.kill()
+        await exited
+        events.push('closed ' + id)
+        await helper(id, 'release', turn.ticket)
+      }
+    }
+    const visible = async (id, pid) => waitFor(async () => (await helper(id, 'windows')).windows
+      .some(w => w.pid === pid && w.title === 'Worktree check cover'), 'real test window ' + id)
+    let next
+    await testWindow(first, async pid => {
+      await visible(first, pid)
+      next = testWindow(second, async secondPid => {
+        await click(second, 'Turn on')
+        await waitFor(() => enabled(second), 'second session enables after admission')
+        await visible(second, secondPid)
+      })
+      next.catch(() => {})
+      await waitFor(async () => (await queue(second))?.position === 2, 'helper waits before launching')
+      assert.equal(await ui((await panel(second)) + '.querySelector(".desktop-control-error") === null'), true)
+      await writeFile(join(directory, 'windows-queue.png'), (await win.webContents.capturePage()).toPNG())
+      assert.equal((await helper(second, 'status')).queue.state, 'waiting')
+      assert.deepEqual(events, ['start ' + first])
+    })
+    await next
+    assert.deepEqual(events, ['start ' + first, 'closed ' + first, 'start ' + second, 'closed ' + second])
+    console.log('[desktop-session] Windows GUI queue', events.join(', '))
     assert.equal((await ok('status')).enabled, false)
+    await click(second, 'Turn on')
+    await waitFor(() => enabled(second), 'reactivate before revocation')
     await settings(false)
     await waitFor(async () => !await enabled(second), 'settings revoke control')
     console.log('[desktop-session] Windows app passed', directory)

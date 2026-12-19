@@ -328,6 +328,7 @@ export interface CopilotResolution {
 }
 
 export interface DesktopControlTabView {
+  queue?: import('./desktop-control.js').GuiQueueView
   virtual?: boolean
   /** Only metadata is broadcast. Each image is fetched from the owning session. */
   preview?: { id: string; at: string }

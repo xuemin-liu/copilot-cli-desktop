@@ -6,7 +6,7 @@ and other CLIs do not get the helper. Desktop control is unavailable on macOS.
 
 | When several worktrees open the same app | How to use it |
 |---|---|
-| [Windows 10 or 11](#windows) | One session controls the physical desktop. Identify the window, bring it forward and take a fresh screenshot. |
+| [Windows 10 or 11](#windows) | Wait in the shared queue before launching a visible test. Close test windows before releasing the desktop. |
 | [Native Linux](#linux) | Start a virtual X11 display in each session. Run the app through that session’s helper. The sessions can click and type in parallel. |
 
 ## Windows
@@ -27,8 +27,44 @@ While it is on, a red border and a banner show on every display:
 every screenshot.
 
 It turns off when you click **Turn off**, press **Ctrl+Alt+Shift+X** anywhere, turn the setting off, restart or close
-the session, after 30 minutes without an action, or when the computer sleeps. Turning it on in one session turns it off
-in any other: only one session controls the desktop at a time.
+the session, after 30 minutes without an action, or when the computer locks or sleeps.
+
+### The Windows GUI queue
+
+One FIFO queue covers **all workspaces, worktrees and Desktop processes in the same Windows sign-in session**.
+Each eligible Copilot session receives instructions to acquire a turn before opening a GUI test. The session panel
+shows the position (1 is the owner) and lets you cancel a wait. **Turn on** and requests for desktop actions
+also wait their turn before showing approval dialogs. Reserving the desktop gives no permission to see or
+control apps. **Allow once** still ends after one action, while the reservation continues through test cleanup.
+
+For example, in a session's PowerShell tool, run a visible test with its usual shell permissions.
+
+```powershell
+function Invoke-DesktopQueue {
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_CONTROL_HELPER" @args
+  if ($LASTEXITCODE -ne 0) { throw 'Desktop queue request failed' }
+}
+$turn = Invoke-DesktopQueue acquire | ConvertFrom-Json
+if ($turn.state -ne 'active') { throw 'Do not launch the GUI' }
+try {
+  # The test must wait for its windows to close, including on failure.
+  & .\run-gui-test.ps1
+} finally {
+  Invoke-DesktopQueue release $turn.ticket
+}
+```
+
+Allow enough shell time for the queue and test. The helper polls automatically for up to one hour.
+A waiting helper that stops polling loses its place after a minute. An active reservation expires after
+30 minutes without desktop actions. For longer tests, repeat `acquire` before expiry to renew the same turn.
+Checking `status` does not renew it. Close test apps before **Release** or **Turn off**. The stop key also
+ends reservations and waits in the Desktop process handling the shortcut. When Desktop exits, Windows
+reclaims its tickets. Other instances can proceed.
+
+Builds and headless tests can run in parallel. This is cooperative scheduling. Desktop cannot intercept
+unrelated shell launches or close arbitrary test windows left behind after a crash. A test that launches
+a separate Desktop instance to exercise its own desktop controller must avoid holding a second, outer
+reservation while the inner controller waits.
 
 ### What Copilot can do
 
@@ -37,7 +73,10 @@ apply to running it):
 
 | Command | Does |
 |---|---|
-| `status` | Whether control is on, the stop key, approved apps and the displays |
+| `status` | Queue state and position, whether control is on, the stop key, approved apps and the displays |
+| `acquire` | Wait for an exclusive GUI test turn, or renew the current one |
+| `cancel` | Leave the queue while waiting |
+| `release [ticket]` | End this session’s reservation and revoke control. Supplying the ticket prevents releasing a later turn. |
 | `windows` | Visible windows: id, app, title and whether each is approved, needs approval or is blocked |
 | `screenshot [window-id\|screen\|screen:N]` | A window (the one in front by default) or a whole display, saved as a PNG; answers with a `frameId` |
 | `focus <window-id>` | Bring an approved app's window to the front |
@@ -57,8 +96,7 @@ documents in the same process. A popup can be used in the crop only if its chain
 window in the same process instance. If ownership cannot be verified, as with some packaged apps and menus,
 target the dialog separately. The result gives `maskedPixels` and `coverage` (`clear`, `partial` or `full`).
 If the area you need is hidden, use `focus` with the target ID, verify it came to the front and take a fresh
-screenshot. Physical desktop control still belongs to one session at a time. Other sessions can keep running
-tests that interact directly with their own application.
+screenshot. Physical desktop control belongs to one session at a time.
 
 Every input names the screenshot it was planned from. Before acting, the app checks that the screenshot is less than
 30 seconds old when the input request starts and that the screen hasn't locked or changed since. Time spent in the

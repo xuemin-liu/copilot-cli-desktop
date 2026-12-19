@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { windowsGuiTicket, type GuiTicket } from './windows-gui-queue.js'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { DesktopControlError, DesktopEndpoint } from './desktop-endpoint.js'
 import { join, win32 } from 'node:path'
@@ -17,6 +19,7 @@ import { belongsToWindow, sameInstance, sameWindowStack, windowCoverage, type Wi
 
 /** What the renderer shows for one session. */
 export interface DesktopControlTabView {
+  queue?: GuiQueueView
   enabled: boolean
   promptsBlocked: boolean
   paused: boolean
@@ -82,7 +85,17 @@ interface Frame {
   epoch: number
 }
 
+export interface GuiQueueView { state: 'waiting' | 'active'; position: number }
+
+interface Turn extends GuiQueueView {
+  ticket: GuiTicket
+  id: string
+  explicit: boolean
+  deadline: number
+}
+
 interface TabControl {
+  turn?: Turn
   token: string
   scope: DesktopAccessScope
   promptsBlocked: boolean
@@ -102,6 +115,8 @@ interface TabControl {
 export { DesktopControlError } from './desktop-endpoint.js'
 
 const IDLE_MS = 30 * 60_000
+const WAIT_MS = 60 * 60_000
+const POLL_EXPIRY_MS = 60_000
 const RECENT_INPUT_MS = 1_500
 const MAX_FRAMES = 4
 const MAX_LOG = 200
@@ -110,7 +125,7 @@ const TYPE_CHUNK = 32
 const FOCUS_MOVE_MS = 1_000
 const FOCUS_POLL_MS = 50
 const UNKNOWN_FOCUS: DesktopNativeFocus = { pid: null, password: null, id: null }
-const COMMANDS = new Set(['status', 'windows', 'screenshot', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'focus'])
+const COMMANDS = new Set(['status', 'acquire', 'cancel', 'release', 'windows', 'screenshot', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'focus'])
 
 interface Target { window: DesktopNativeWindow; identity: DesktopAppIdentity; key: string; name: string }
 
@@ -132,7 +147,8 @@ export class DesktopControl {
   /** Turning control on or off, one at a time, so two sessions can't both become the owner. */
   private transitions: Promise<unknown> = Promise.resolve()
 
-  constructor(private readonly host: DesktopControlHost, private readonly native: DesktopNativeLayer, private readonly monitor: DesktopInputMonitor) {}
+  constructor(private readonly host: DesktopControlHost, private readonly native: DesktopNativeLayer, private readonly monitor: DesktopInputMonitor,
+    private readonly ticket: () => GuiTicket = windowsGuiTicket) {}
 
   isRegistered(tabId: string): boolean { return this.tabs.has(tabId) }
 
@@ -143,6 +159,7 @@ export class DesktopControl {
   view(tabId: string): DesktopControlTabView {
     const control = this.tabs.get(tabId)
     return {
+      ...(control?.turn ? { queue: { state: control.turn.state, position: control.turn.position } } : {}),
       enabled: this.isEnabled(tabId),
       promptsBlocked: control?.promptsBlocked ?? false,
       paused: control?.paused ?? false,
@@ -179,31 +196,35 @@ export class DesktopControl {
     await writeFileAtomic(desktopControlStatePath(this.host.sessionFolder(tabId)), JSON.stringify({ pid: process.pid, port, token }))
   }
 
-  enable(tabId: string): Promise<void> {
-    return this.serial(async () => {
-      const control = this.tabs.get(tabId)
-      if (!control) throw new DesktopControlError(this.host.sessionRefusal(tabId) ?? 'Restart this session to use desktop control.')
-      if (control.scope === 'session') return
-      if (control.action) await this.disableNow(tabId, 'The user turned on desktop control manually.')
-      const current = this.tabs.get(tabId)!
-      current.action = current.lifetime.signal
-      try { await this.enableNow(tabId, current, 'session') }
-      finally { current.action = null }
-    })
+  async enable(tabId: string): Promise<void> {
+    const control = this.tabs.get(tabId)
+    if (!control) throw new DesktopControlError(this.host.sessionRefusal(tabId) ?? 'Restart this session to use desktop control.')
+    if (control.scope === 'session') return
+    if (control.action || control.turn?.state === 'waiting') throw new DesktopControlError('A desktop request is already pending.', 409)
+    control.action = control.lifetime.signal
+    try {
+      await this.admit(tabId, control)
+      await this.serial(() => this.enableNow(tabId, control, 'session'))
+    } catch (error) {
+      // Canceling a toolbar wait is a normal UI outcome. Helper callers still need a failure.
+      if (!control.lifetime.signal.aborted || !(error instanceof DesktopControlError && error.status === 409)) throw error
+    } finally { this.finishAction(tabId, control) }
   }
 
   disable(tabId: string): Promise<void> {
     return this.serial(async () => {
       const control = this.tabs.get(tabId)
-      if (control) control.promptsBlocked = true
-      await this.disableNow(tabId, 'Desktop control turned off.')
+      const waiting = control?.turn?.state === 'waiting'
+      const reservation = control?.scope === 'off' && control.turn?.explicit && !control.action
+      if (control && !waiting && !reservation) control.promptsBlocked = true
+      await this.disableNow(tabId, waiting ? 'GUI queue wait canceled.' : reservation ? 'Desktop released.' : 'Desktop control turned off.')
     })
   }
 
   disableAll(message: string, stopPrompts = false): Promise<void> {
     return this.serial(async () => {
       await Promise.all([...this.tabs].map(([tabId, control]) => {
-        if (stopPrompts && (control.scope !== 'off' || control.action)) control.promptsBlocked = true
+        if (stopPrompts && (control.turn || control.action)) control.promptsBlocked = true
         return this.disableNow(tabId, message)
       }))
     })
@@ -213,10 +234,7 @@ export class DesktopControl {
     this.alive(tabId, control)
     const refusal = this.host.sessionRefusal(tabId)
     if (refusal) throw new DesktopControlError(refusal)
-    // Only one session controls the desktop at a time; turning it on here turns it off elsewhere.
-    for (const other of this.tabs.keys()) {
-      if (other !== tabId) await this.disableNow(other, 'Turned off: desktop control was turned on in another session.')
-    }
+    if (control.turn?.state !== 'active') throw new DesktopControlError('The desktop reservation ended.', 409)
     control.token = await this.newToken(tabId)
     if (!this.monitorRunning) {
       // Without the monitor, the person's own input would no longer pause control: fail closed.
@@ -230,10 +248,6 @@ export class DesktopControl {
       await this.disableNow(tabId, 'Desktop control activation was canceled.')
       throw new DesktopControlError('Desktop control activation was canceled.', 409)
     }
-    if (!this.host.stopKey(true, () => { void this.disableAll('Stopped with the stop key.', true) })) {
-      await this.disableNow(tabId, 'Turned off: the stop key could not be registered.')
-      throw new DesktopControlError(`The stop key (${this.host.stopKeyLabel}) is in use by another app, so desktop control stays off.`)
-    }
     control.promptsBlocked = false
     this.touch(tabId)
     this.record(tabId, { command: 'on', result: 'ok', message: 'Desktop control turned on.' })
@@ -241,36 +255,40 @@ export class DesktopControl {
     this.host.changed()
   }
 
-  private async disableNow(tabId: string, message: string, keepFrame?: Frame, closing = false): Promise<void> {
+  private async disableNow(tabId: string, message: string, keepFrame?: Frame, closing = false, onceEnded = false): Promise<void> {
     const control = this.tabs.get(tabId)
     if (!control) return
-    const rotate = control.scope !== 'off' || control.action !== null
+    const rotate = !!control.turn || control.scope !== 'off' || control.action !== null
     const next = inactiveControl(rotate ? randomBytes(32).toString('hex') : control.token)
     next.promptsBlocked = control.promptsBlocked
-    if (control.scope === 'once') next.listed = control.listed
+    if (onceEnded) {
+      next.listed = control.listed
+      if (control.turn?.explicit) next.turn = control.turn
+    }
     if (keepFrame) {
       next.frames.push(keepFrame)
-      next.idleTimer = setTimeout(() => { next.frames.length = 0 }, DESKTOP_FRAME_MAX_AGE_MS)
-      next.idleTimer.unref()
+      if (!next.turn) {
+        next.idleTimer = setTimeout(() => { next.frames.length = 0 }, DESKTOP_FRAME_MAX_AGE_MS)
+        next.idleTimer.unref()
+      }
     }
     if (closing) this.tabs.delete(tabId)
     else this.tabs.set(tabId, next)
     if (control.idleTimer) clearTimeout(control.idleTimer)
     control.lifetime.abort()
     control.frames.length = 0
+    if (next.turn) this.touch(tabId)
     if (closing) await removeStateFile(desktopControlStatePath(this.host.sessionFolder(tabId)), control.token)
     if (!rotate) {
       if (closing) this.host.changed()
       return
     }
     this.record(tabId, { command: 'off', result: 'ok', message })
-    if (control.scope !== 'off') {
-      this.host.stopKey(false, () => {})
-      if (this.monitorRunning) {
-        this.monitorRunning = false
-        await this.monitor.stop().catch(() => {})
-      }
+    if (control.scope !== 'off' && this.monitorRunning) {
+      this.monitorRunning = false
+      await this.monitor.stop().catch(() => {})
     }
+    if (!next.turn) this.dropTurn(control)
     this.refreshOverlay()
     this.host.changed()
     if (!closing) await this.publishToken(tabId, next.token)
@@ -319,12 +337,71 @@ export class DesktopControl {
     this.host.overlay({ active: controls.length > 0, paused: controls.some(control => control.paused) })
   }
 
-  private touch(tabId: string): void {
+  private touch(tabId: string, timeout = IDLE_MS): void {
     const control = this.tabs.get(tabId)
     if (!control) return
     if (control.idleTimer) clearTimeout(control.idleTimer)
-    control.idleTimer = setTimeout(() => { void this.serial(() => this.disableNow(tabId, 'Turned off after 30 minutes without an action.')) }, IDLE_MS)
-    control.idleTimer.unref()
+    const timer = setTimeout(() => {
+      void this.serial(async () => {
+        if (control.idleTimer === timer && this.tabs.get(tabId) === control) {
+          await this.disableNow(tabId, control.turn?.state === 'waiting' ? 'GUI queue wait expired.' : 'Turned off after 30 minutes without an action.')
+        }
+      })
+    }, timeout)
+    control.idleTimer = timer
+    timer.unref()
+  }
+
+  private dropTurn(control: TabControl): void {
+    const turn = control.turn
+    if (!turn) return
+    delete control.turn
+    if (turn.state === 'active') this.host.stopKey(false, () => {})
+    turn.ticket.close()
+  }
+
+  private finishAction(tabId: string, control: TabControl): void {
+    control.action = null
+    if (this.tabs.get(tabId) === control && control.turn && !control.turn.explicit && control.scope === 'off') {
+      this.dropTurn(control)
+      this.host.changed()
+    }
+  }
+
+  /** The helper polls explicit reservations with short requests. A toolbar or first-use action
+   * waits here, outside serial(), so the owner can always finish and waiters can be canceled. */
+  private async admit(tabId: string, control: TabControl, poll = false): Promise<Turn> {
+    const signal = AbortSignal.any([control.lifetime.signal, control.action!])
+    for (;;) {
+      this.alive(tabId, control)
+      const refusal = this.host.sessionRefusal(tabId)
+      if (refusal || this.host.locked()) throw new DesktopControlError(refusal ?? 'The desktop is locked.', 403)
+      const turn = control.turn ??= {
+        ticket: this.ticket(), id: randomBytes(12).toString('hex'), explicit: false,
+        state: 'waiting', position: 0, deadline: Date.now() + WAIT_MS,
+      }
+      if (turn.state === 'active') return turn
+      if (Date.now() >= turn.deadline) throw new DesktopControlError('GUI queue wait timed out.', 408)
+      const position = turn.ticket.position()
+      if (position === 1) {
+        if (!await this.native.desktopAvailable()) throw new DesktopControlError('The desktop is unavailable.', 409)
+        this.alive(tabId, control)
+        if (this.host.sessionRefusal(tabId) || this.host.locked()) throw new DesktopControlError('Desktop request canceled.', 409)
+        if (!this.host.stopKey(true, () => { void this.disableAll('Stopped with the stop key.', true) })) {
+          throw new DesktopControlError(`The stop key (${this.host.stopKeyLabel}) is in use by another app, so desktop control stays off.`)
+        }
+        turn.state = 'active'
+        turn.position = 1
+        this.host.changed()
+        return turn
+      }
+      if (turn.position !== position) {
+        turn.position = position
+        this.host.changed()
+      }
+      if (poll) return turn
+      await delay(250, undefined, { signal }).catch(() => this.alive(tabId, control))
+    }
   }
 
   private record(tabId: string, entry: Omit<DesktopControlLogEntry, 'at'>): void {
@@ -352,19 +429,42 @@ export class DesktopControl {
     if (!COMMANDS.has(command)) throw new DesktopControlError(`Unknown desktop command: ${command}`, 404)
     const refusal = this.host.sessionRefusal(tabId)
     if (refusal) throw new DesktopControlError(refusal, 403)
+    if (command === 'status') {
+      const status = control.scope === 'off' ? { enabled: false, canRequest: !control.promptsBlocked, session: this.host.sessionTitle(tabId) } : this.status(tabId, control)
+      return { ...status, queue: this.view(tabId).queue ?? null }
+    }
+    if (command === 'release' || command === 'cancel') {
+      const turn = control.turn
+      if (body.ticket !== undefined && turn?.id !== body.ticket) throw new DesktopControlError('This reservation has ended.', 409)
+      if (turn) await this.serial(async () => {
+        if (this.tabs.get(tabId)?.turn !== turn) return
+        if (command === 'cancel' && turn.state !== 'waiting') throw new DesktopControlError('Already active. Close the test windows and release.', 409)
+        await this.disableNow(tabId, command === 'cancel' ? 'GUI queue wait canceled.' : 'Desktop released.')
+      })
+      return { queue: null }
+    }
     if (control.scope === 'off') {
-      if (command === 'status') return { enabled: false, canRequest: !control.promptsBlocked, session: this.host.sessionTitle(tabId) }
       if (control.promptsBlocked) throw this.refuse(tabId, command, undefined, 'Desktop requests are stopped. Ask the user to turn on desktop control in the session panel or restart the session.', 403)
     }
-    if (control.scope !== 'off') this.touch(tabId)
-    if (command === 'status') return this.status(tabId, control)
     if (control.paused) throw this.refuse(tabId, command, undefined, 'Desktop control is paused because the user used the mouse or keyboard. Ask the user to click Resume in the session’s Desktop control panel.', 409)
     if (control.action) throw this.refuse(tabId, command, undefined, 'Another desktop action is still running; wait for it to finish.', 409)
+    if (command !== 'acquire' && control.turn?.state === 'waiting') throw new DesktopControlError('Wait for acquire before using the desktop.', 409)
+    if (command === 'acquire' && body.ticket !== undefined && body.ticket !== control.turn?.id) throw new DesktopControlError('GUI queue wait ended.', 409)
     control.action = signal
     control.approvalWaitMs = 0
     let keepFrame: Frame | undefined
     try {
-      if (this.host.locked() || !await this.native.desktopAvailable()) throw new DesktopControlError('The desktop isn’t available (it is locked, or a sign-in or administrator prompt is showing).', 409)
+      const alreadyActive = control.turn?.state === 'active'
+      const turn = await this.admit(tabId, control, command === 'acquire')
+      this.alive(tabId, control)
+      if (command === 'acquire') {
+        turn.explicit = true
+        this.touch(tabId, turn.state === 'waiting' ? Math.min(POLL_EXPIRY_MS, turn.deadline - Date.now()) : IDLE_MS)
+        return { state: turn.state, position: turn.position, ticket: turn.id }
+      }
+      if (turn.explicit || control.scope !== 'off') this.touch(tabId)
+      if (alreadyActive && (this.host.locked() || !await this.native.desktopAvailable())) throw new DesktopControlError('The desktop isn’t available (it is locked, or a sign-in or administrator prompt is showing).', 409)
+      this.alive(tabId, control)
       switch (command) {
         case 'windows': {
           if (control.scope === 'off') {
@@ -391,10 +491,10 @@ export class DesktopControl {
     } finally {
       if (control.scope === 'once') {
         await this.serial(async () => {
-          if (this.tabs.get(tabId) === control) await this.disableNow(tabId, 'One-time desktop access ended.', keepFrame)
+          if (this.tabs.get(tabId) === control) await this.disableNow(tabId, 'One-time desktop access ended.', keepFrame, false, true)
         })
       }
-      control.action = null
+      this.finishAction(tabId, control)
     }
   }
 
