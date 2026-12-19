@@ -100,12 +100,12 @@ handle, only input/output/resize events.
   secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
   nothing in a file can run or reach the network. The Git panel's diff has **Open file**.
-- **Desktop control** (Windows, off by default) lets a session see the screen and use the mouse
-  and keyboard in other apps, for tasks files, shell commands and the browser can't do. Eligible sessions ask
-  on first use. You can approve one action or grant session access, with approval for each app. It can never control this app, terminals, File Explorer,
-  Start, sign-in or password windows, or administrator windows, and it never types into password
-  fields. A banner shows while it is on, and Ctrl+Alt+Shift+X stops it anywhere. See
-  [Desktop control](docs/desktop-control.md).
+- **[Desktop control](docs/desktop-control.md)** is off by default. On Windows one local Copilot session at a time
+  can use approved apps on your screen. Window captures mask other windows, even another copy of the same app.
+  Bring a covered window forward and capture again. Ctrl+Alt+Shift+X stops control anywhere.
+  On native Linux you can start a separate virtual X11 display in each worktree session. Launch test apps through
+  that session’s helper so they can run side by side without covering each other. Use test data only. The Linux
+  helper cannot recognize password fields. **Stop** closes the apps on that display.
 - **Git panel** (Ctrl+Shift+G) shows the repositories in your project folder beside the
   session: branch, changed files, diffs and history, updated as Copilot works. It can
   add a diff, comments on its lines, or a request for a commit message, to the prompt box. It can stage and
@@ -900,6 +900,7 @@ The features are the same on all three platforms, except:
 | | Windows | macOS | Linux |
 |---|---|---|---|
 | Native local WSL workspaces | [Available](#wsl-workspaces) | — | — |
+| [Desktop control](docs/desktop-control.md) | One physical desktop, per-app approval | — | Separate opt-in Xvfb display per native Copilot session |
 | Copilot's browser and meeting helpers | `browser.ps1`, `meeting.ps1` (Windows PowerShell) | `browser.sh`, `meeting.sh` (`sh` and `curl`) | same as macOS |
 | Shortcut key | Ctrl | Cmd. Ctrl keys go to the terminal except Ctrl+Tab and Ctrl+Shift+Tab, which switch sessions. | Ctrl |
 | Saved secrets | DPAPI | Keychain | libsecret or KWallet; without one, saving is refused |

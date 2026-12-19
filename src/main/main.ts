@@ -357,7 +357,8 @@ import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
 import { SHARED_BROWSER_PROFILE_ID, browserProfilePaths, selectBrowserProfileId } from './browser-profile.js'
@@ -955,7 +956,7 @@ let settingsWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let credentialStore: SecureCredentialStore | null = null
 let updateController: DesktopUpdateController | null = null
-let desktopControl: DesktopControl | null = null
+let desktopControl: DesktopControl | LinuxDesktopControl | null = null
 let desktopOverlay: import('./desktop-capture.js').DesktopOverlay | null = null
 let desktopScreenLocked = false
 let updateCheckTimer: NodeJS.Timeout | null = null
@@ -1428,10 +1429,9 @@ function sessionToolEnv(tools: SessionToolLaunch | null, desktop: NodeJS.Process
 }
 
 /** A session gets desktop control's helper when Settings allows it and the session can run shell commands on this computer. */
-async function prepareDesktopControlEnvironment(tabId: string, preset: string | null, sideChat: boolean, environment: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv | null> {
-  if (!desktopControl || !desktopConfig.desktopControl || sideChat || preset === null || preset === 'read-only') {
-    return null
-  }
+async function prepareDesktopControlEnvironment(tabId: string, policy: SessionToolsPolicy, environment: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv | null> {
+  if (!desktopControl || !desktopConfig.desktopControl || !sessionDesktopAllowed(policy)) return null
+  if (desktopControl instanceof LinuxDesktopControl) return prepareLinuxDesktopSession(dirname(environment.COPILOT_DESKTOP_BROWSER_STATE!), environment)
   return prepareDesktopControlSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, DESKTOP_STOP_SHORTCUT_LABEL, environment)
 }
 
@@ -3913,7 +3913,9 @@ async function startSessionTab(
       }, plan.env).catch(sessionToolSetupFailed)
       if (sessionTools) plan.env = sessionTools.env
       plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), id).directory, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: Boolean(sideOptions.sideChat), remote: Boolean(connectSessionId), preset: sessionPermissionPreset }, bundledPrWorkflows())
-      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
+      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(id, {
+        sessionPermissionPreset, ...(sideOptions.sideChat ? { sideChat: true } : {}), remote: Boolean(connectSessionId),
+      }, plan.env)
       if (desktopEnvironment) plan.env = desktopEnvironment
     }
     if (sideOptions.checkSwitch) await sideOptions.checkSwitch(plan.cwd)
@@ -4006,7 +4008,7 @@ async function startSessionTab(
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
-      if (desktopEnvironment) await desktopControl!.register(id)
+      if (desktopEnvironment) await desktopControl!.register(id, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
       await session.start(sideOptions.checkSwitch)
       if (shuttingDown()) {
         await session.stop()
@@ -11263,7 +11265,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env).catch(handleToolSetupFailure)
       if (sessionTools) plan.env = sessionTools.env
       plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
-      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
+      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, { ...tab, sessionPermissionPreset }, plan.env)
     }
     if (desktopEnvironment) plan.env = desktopEnvironment
     await desktopControl?.unregister(tabId, 'Turned off: the session restarted.')
@@ -11397,7 +11399,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
 
     try {
       sessionTools?.bridge.activate()
-      if (desktopEnvironment) await desktopControl!.register(tabId)
+      if (desktopEnvironment) await desktopControl!.register(tabId, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
       await session.start()
       // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
       if (!resumeSessionId) {
@@ -14158,6 +14160,30 @@ const askDesktopApproval: DesktopControlHost['approve'] = async (request, signal
   return response === 2 ? 'session' : response === 1 ? 'once' : 'deny'
 }
 
+function desktopSessionRefusal(tabId: string): string | null {
+  const tab = tabsState.tabs.find(entry => entry.id === tabId)
+  if (!tab) return 'This session is not open.'
+  if (!desktopConfig.desktopControl) return 'Allow desktop control in Settings first.'
+  if (tab.wslDistro) return 'Desktop control is unavailable for WSL sessions.'
+  if (tab.remote) return 'A remote session runs on another computer, so it can’t control this one.'
+  if (tab.sideChat) return 'Side chats can’t use desktop control.'
+  if (tab.tempReviewer || tab.reviewer) return 'PR reviewer sessions are sandboxed and cannot use desktop control.'
+  if (tab.cli) return `Desktop control works with Copilot sessions, not ${sessionCliLabel(tab.cli)}.`
+  if (!sessionDesktopAllowed(tab) || !desktopControl?.isRegistered(tabId)) return 'Restart an eligible session with shell access to use desktop control.'
+  return null
+}
+
+function startLinuxDesktopControl(): void {
+  const controller = new LinuxDesktopControl({
+    sessionRefusal: desktopSessionRefusal, changed: broadcastState, locked: () => desktopScreenLocked,
+    log: message => { void writeAppLog(message).catch(() => {}) },
+  })
+  desktopControl = controller
+  powerMonitor.on('lock-screen', () => { desktopScreenLocked = true; void controller.disableAll('Screen locked.') })
+  powerMonitor.on('unlock-screen', () => { desktopScreenLocked = false })
+  powerMonitor.on('suspend', () => { void controller.disableAll('Computer suspended.') })
+}
+
 async function startDesktopControl(): Promise<void> {
   const [{ DesktopOverlay, captureDesktopArea, desktopDisplays, encodeDesktopPng }, { WindowsDesktopInputMonitor, WindowsDesktopNative }] = await Promise.all([
     import('./desktop-capture.js'),
@@ -14165,24 +14191,13 @@ async function startDesktopControl(): Promise<void> {
   ])
   const overlay = new DesktopOverlay(DESKTOP_STOP_SHORTCUT_LABEL)
   desktopOverlay = overlay
-  desktopControl = new DesktopControl({
+  const controller = new DesktopControl({
     ownProgramPath: process.execPath,
     ownPid: process.pid,
     reservedAccelerators: () => [GLOBAL_TOGGLE_SHORTCUT, DESKTOP_STOP_SHORTCUT],
     stopKeyLabel: DESKTOP_STOP_SHORTCUT_LABEL,
     sessionFolder: tabId => browserSessionPaths(browserSessionRoot(), tabId).directory,
-    sessionRefusal: tabId => {
-      const tab = tabsState.tabs.find(entry => entry.id === tabId)
-      if (!tab) return 'This session is not open.'
-      if (!desktopConfig.desktopControl) return 'Allow desktop control in Settings first.'
-      if (tab.wslDistro) return 'Desktop control is unavailable for WSL sessions.'
-      if (tab.remote) return 'A remote session runs on another computer, so it can’t control this one.'
-      if (tab.sideChat) return 'Side chats can’t use desktop control.'
-      if (tab.tempReviewer || tab.reviewer) return 'PR reviewer sessions are sandboxed and cannot use desktop control.'
-      if (tab.cli) return `Desktop control works with Copilot sessions, not ${sessionCliLabel(tab.cli)}.`
-      if (!desktopControl?.isRegistered(tabId)) return 'This session started before desktop control was allowed, or it is read-only. Restart it (with shell access) to use desktop control.'
-      return null
-    },
+    sessionRefusal: desktopSessionRefusal,
     sessionTitle: tabId => tabsState.tabs.find(tab => tab.id === tabId)?.title ?? 'Session',
     approve: askDesktopApproval,
     displays: desktopDisplays,
@@ -14197,13 +14212,14 @@ async function startDesktopControl(): Promise<void> {
     locked: () => desktopScreenLocked,
     log: message => { void writeAppLog(message).catch(() => {}) },
   }, new WindowsDesktopNative(), new WindowsDesktopInputMonitor())
+  desktopControl = controller
   // Frames from before a lock, sleep or display change are never used.
-  powerMonitor.on('lock-screen', () => { desktopScreenLocked = true; desktopControl?.invalidateFrames() })
-  powerMonitor.on('unlock-screen', () => { desktopScreenLocked = false; desktopControl?.invalidateFrames() })
-  powerMonitor.on('suspend', () => { desktopControl?.invalidateFrames(); void desktopControl?.disableAll('Turned off: the computer went to sleep.') })
-  screen.on('display-metrics-changed', () => desktopControl?.invalidateFrames())
-  screen.on('display-added', () => desktopControl?.invalidateFrames())
-  screen.on('display-removed', () => desktopControl?.invalidateFrames())
+  powerMonitor.on('lock-screen', () => { desktopScreenLocked = true; controller.invalidateFrames() })
+  powerMonitor.on('unlock-screen', () => { desktopScreenLocked = false; controller.invalidateFrames() })
+  powerMonitor.on('suspend', () => { controller.invalidateFrames(); void controller.disableAll('Turned off: the computer went to sleep.') })
+  screen.on('display-metrics-changed', () => controller.invalidateFrames())
+  screen.on('display-added', () => controller.invalidateFrames())
+  screen.on('display-removed', () => controller.invalidateFrames())
 }
 
 const terminalPrompts = new Set<string>()
@@ -14244,7 +14260,7 @@ function desktopControlTab(event: IpcMainInvokeEvent, tabId: unknown): string {
   if (!isSessionTabId(tabId) || !tabsState.tabs.some(tab => tab.id === tabId)) throw new Error('Invalid session tab')
   const own = sessionWindowId(event.sender)
   if (own !== undefined && own !== tabId) throw new Error('Invalid session tab')
-  if (!desktopControl) throw new Error('Desktop control is available on Windows only.')
+  if (!desktopControl) throw new Error('Desktop control is unavailable on this platform.')
   return tabId
 }
 ipcMain.handle('desktop:desktop-control-set', async (event, tabId: unknown, enabled: unknown) => {
@@ -14264,16 +14280,30 @@ ipcMain.handle('desktop:desktop-control-resume', (event, tabId: unknown) => {
   desktopControl!.resume(desktopControlTab(event, tabId))
   return snapshot(sessionWindowId(event.sender))
 })
+ipcMain.handle('desktop:desktop-control-pause', (event, tabId: unknown) => {
+  const id = desktopControlTab(event, tabId)
+  if (!(desktopControl instanceof LinuxDesktopControl)) throw new Error('No virtual display.')
+  desktopControl.pause(id)
+  return snapshot(sessionWindowId(event.sender))
+})
+ipcMain.handle('desktop:desktop-control-preview', (event, tabId: unknown, frame: unknown) => {
+  const id = desktopControlTab(event, tabId)
+  if (event.sender !== mainWindow?.webContents && sessionWindows.get(id)?.webContents !== event.sender) throw new Error('Invalid display owner.')
+  if (!(desktopControl instanceof LinuxDesktopControl) || typeof frame !== 'string') return null
+  return desktopControl.preview(id, frame)
+})
 ipcMain.handle('desktop:desktop-control-revoke', (event, tabId: unknown, key: unknown) => {
   const id = desktopControlTab(event, tabId)
   if (typeof key !== 'string' || key.length > 2048) throw new Error('Invalid app')
-  desktopControl!.revoke(id, key)
+  if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
+  desktopControl.revoke(id, key)
   return snapshot(sessionWindowId(event.sender))
 })
 ipcMain.handle('desktop:desktop-control-full-screen', (event, tabId: unknown, allowed: unknown) => {
   const id = desktopControlTab(event, tabId)
   if (typeof allowed !== 'boolean') throw new Error('Invalid full-screen choice')
-  desktopControl!.setFullScreen(id, allowed)
+  if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
+  desktopControl.setFullScreen(id, allowed)
   return snapshot(sessionWindowId(event.sender))
 })
 ipcMain.handle('desktop:sidebar-view-changed', (event, view: unknown) => {
@@ -17279,6 +17309,7 @@ if (!app.requestSingleInstanceLock()) {
       for (const cli of SESSION_CLIS) void getModelCatalog(cli)
     }
     if (process.platform === 'win32') await startDesktopControl()
+    if (process.platform === 'linux') startLinuxDesktopControl()
 
     await retryResolution(true)
     if (!guestsReady) {
@@ -17328,7 +17359,7 @@ app.on('before-quit', (event) => {
     return
   }
   clearTimeout(updateQuitTimer)
-  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService) return
+  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via

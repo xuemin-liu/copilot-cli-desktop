@@ -146,9 +146,13 @@ How it works:
   Allow once covers one command. If canRequest is false, the user must turn on desktop control in the panel or restart
   the session. If the user denies or stops control, stop the task until they ask to continue.
 - windows lists visible windows with an id, the app, its title and whether it is approved, needs approval or is blocked.
+  For eligible windows, match the launched instance using pid, processCreated, owner and bounds. Do not guess from a title.
 - screenshot saves a PNG and answers with its path, a frameId and its size. View the PNG to see the screen.
   With no argument it captures the window in front. screen (or screen:N) captures a whole display; the user approves
   that separately.
+  For window captures check coverage (clear, partial, full) and maskedPixels. Hidden pixels are unavailable, even
+  behind another instance of the same program. For partial or full coverage, focus the intended window id, check
+  that focus succeeded and take a fresh shot before using the covered area. Target separate dialogs by their own id.
 - Every click, move, drag, scroll, key and type names the frameId of the screenshot it was planned from, with x and y
   in that screenshot's pixels. A frame is used for 30 seconds. If the answer says the screen changed, take a new
   screenshot and plan again; never retry the same coordinates blindly.

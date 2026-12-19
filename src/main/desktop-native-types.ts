@@ -4,6 +4,8 @@ import type { DesktopRect } from './desktop-control-rules.js'
 export interface DesktopNativeWindow {
   id: string
   pid: number
+  /** Exact Windows FILETIME for the process represented by pid, including hosted apps. */
+  processCreated: string | null
   title: string
   className: string
   bounds: DesktopRect

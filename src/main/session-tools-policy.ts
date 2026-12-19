@@ -21,6 +21,12 @@ export function sessionBrowserAllowed(session: SessionToolsPolicy | undefined): 
   return session.otherCliConfig?.approval !== 'plan'
 }
 
+/** Both desktop backends require a local Copilot process with shell access. */
+export function sessionDesktopAllowed(session: SessionToolsPolicy | undefined): boolean {
+  return !!session && !session.cli && !session.otherCliConfig && sessionBrowserAllowed(session)
+    && ['default', 'trusted-directory', 'full-auto', 'full-access'].includes(session.sessionPermissionPreset ?? '')
+}
+
 /** Terminal input is executed by a Desktop-owned shell, outside the harness's native approval flow. */
 export function sessionTerminalAllowed(session: SessionToolsPolicy | undefined): boolean {
   return sessionBrowserAllowed(session) && (!session?.cli || session.otherCliConfig?.approval === 'allow-all')

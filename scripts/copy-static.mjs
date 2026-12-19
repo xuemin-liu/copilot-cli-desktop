@@ -10,6 +10,9 @@ async function copyIfExists(from, to) {
 
 await mkdir('dist/src/renderer', { recursive: true })
 await mkdir('dist/src/preload', { recursive: true })
+for (const name of ['display.py', 'desktop.py']) {
+  await copyIfExists(`src/main/linux-gui/${name}`, `dist/src/main/linux-gui/${name}`)
+}
 
 await copyIfExists('src/renderer/index.html', 'dist/src/renderer/index.html')
 await copyIfExists('src/renderer/settings.html', 'dist/src/renderer/settings.html')

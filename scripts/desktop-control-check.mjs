@@ -25,7 +25,7 @@ if (process.platform !== 'win32') {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit' })
-  const timer = setTimeout(() => child.kill(), 120000)
+  const timer = setTimeout(() => child.kill(), 180000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Desktop control check failed')
@@ -70,6 +70,7 @@ function save() { var fso = new ActiveXObject("Scripting.FileSystemObject"); var
     const STOP = 'Control+Alt+Shift+X'
     const control = new DesktopControl({
       ownProgramPath: process.execPath,
+      ownPid: process.pid,
       reservedAccelerators: () => ['CommandOrControl+Alt+H', STOP],
       stopKeyLabel: 'Ctrl+Alt+Shift+X',
       sessionFolder: () => folder,
@@ -212,6 +213,9 @@ function save() { var fso = new ActiveXObject("Scripting.FileSystemObject"); var
       shot = await ok('screenshot', window.id)
       control.invalidateFrames()
       await refusedWith(/screen changed/, 'click', shot.frameId, '5', '5')
+
+      const { checkOverlap } = await import('./desktop-overlap-check.mjs')
+      await checkOverlap({ folder, until, ok, refusedWith })
 
       // The stop key turns control off everywhere.
       await native.key([0x11, 0x12, 0x10, 0x58])

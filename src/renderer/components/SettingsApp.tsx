@@ -24,7 +24,7 @@ import type { LocalStorageResult } from '../../main/local-storage.js'
 import { UsageSettings } from './UsageSettings.js'
 import { MigrationSettings } from './MigrationSettings.js'
 import { LocalStorageSettings } from './LocalStorageSettings.js'
-import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
+import { isLinux, isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
@@ -1664,19 +1664,22 @@ export function SettingsApp(): JSX.Element | null {
           <input
             type="checkbox"
             checked={snapshot.desktopControl}
-            disabled={!isWindows}
+            disabled={!isWindows && !isLinux}
             onChange={(event) => updatePreference({ desktopControl: event.target.checked })}
           />
-          Let sessions request desktop control
+          {isLinux ? 'Allow virtual displays for Linux GUI tests' : 'Let sessions request desktop control'}
         </label>
-        <p className="settings-disclaimer">
-          {isWindows ? '' : 'Desktop control is available on Windows only. '}
+        {isLinux ? <p className="settings-disclaimer">
+          Start a separate X11 test display from each new local Copilot session. Apps run through the helper with a
+          private home folder. The session can capture that display and send test input, including to password fields.
+          Use test data only. Apps still run as your Linux user. Turning this off stops all virtual displays.
+        </p> : isWindows ? <p className="settings-disclaimer">
           New sessions ask when they first need desktop access. You can allow one action, allow access for the session,
           or turn it on from the session toolbar. Copilot sees and uses only apps you approve. It can never control this app, terminals,
           File Explorer, Start, sign-in or password windows, or administrator windows, and it never types into password fields.
           A banner shows while it is on, and Ctrl+Alt+Shift+X stops it anywhere. Turning this off turns desktop control off in
           every session. Off by default.
-        </p>
+        </p> : <p className="settings-disclaimer">Desktop control is available on Windows and Linux.</p>}
       </section>
 
       <section>

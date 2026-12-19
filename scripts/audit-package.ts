@@ -75,6 +75,13 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
+if (process.platform === 'linux') {
+  for (const name of ['display.py', 'desktop.py']) {
+    if (!archiveEntries.some(entry => entry === `/dist/src/main/linux-gui/${name}`)) {
+      throw new Error('Packaged application is missing the Linux display helper ' + name)
+    }
+  }
+}
 for (const name of ['wsl-worker', 'wsl-tool-helper']) {
   if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/main/${name}.bundle.mjs`)) {
     throw new Error('Packaged application is missing ' + name)

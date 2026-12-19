@@ -177,6 +177,8 @@ export interface CopilotDesktopBridge {
   /** Turn desktop control on or off for a session; only the person can, from this window. */
   desktopControlSet(tabId: string, enabled: boolean): Promise<DesktopState>
   desktopControlResume(tabId: string): Promise<DesktopState>
+  desktopControlPause(tabId: string): Promise<DesktopState>
+  desktopControlPreview(tabId: string, frame: string): Promise<string | null>
   desktopControlRevoke(tabId: string, appKey: string): Promise<DesktopState>
   desktopControlFullScreen(tabId: string, allowed: boolean): Promise<DesktopState>
   /** From a session's browser window: paste into that session's prompt box in the window that shows its terminal. */

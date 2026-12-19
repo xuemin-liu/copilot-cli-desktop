@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict'
 import net from 'node:net'
 import { spawn, execFileSync } from 'node:child_process'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const out = resolve('test-results/tool-window')
@@ -13,15 +14,28 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 if (!process.versions.electron) {
   await mkdir(out, { recursive: true })
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  const desktopRun = process.argv.includes('--desktop-control') ? await mkdtemp(join(out, 'desktop-')) : null
+  if (desktopRun) env.DESKTOP_CHECK_DIRECTORY = desktopRun
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), 240_000)
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
+  if (desktopRun) {
+    const result = JSON.parse(await readFile(join(desktopRun, 'result.json'), 'utf8'))
+    assert.equal(result.passed, true)
+    if (process.platform === 'linux') {
+      assert.ok(result.cleanup?.length)
+      for (let i = 0; i < 100 && result.cleanup.some(path => existsSync(path)); i++) await delay(50)
+      assert.deepEqual(result.cleanup.filter(path => existsSync(path)), [], 'Quit left a running display or app')
+      console.log('[linux-gui] quitting Desktop removed the last display, app and runtime')
+    }
+  }
 } else {
   const { app, BrowserWindow, dialog, ipcMain, screen } = await import('electron')
   // If the launcher is gone (a timeout killed it), its pipes are broken: stop the run rather than raise an error dialog for each write.
   for (const stream of [process.stdout, process.stderr]) stream.on('error', error => { if (error?.code === 'EPIPE') app.exit(1) })
-  const directory = join(out, `run-${Date.now()}`)
+  const directory = process.argv.includes('--desktop-control') && process.env.DESKTOP_CHECK_DIRECTORY || join(out, `run-${Date.now()}`)
+  delete process.env.DESKTOP_CHECK_DIRECTORY
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
   async function run() {
@@ -103,6 +117,18 @@ if (!process.versions.electron) {
     const closed = window => waitFor(() => window.isDestroyed(), 'window closes')
     const result = {}
     await until('document.querySelector(".session-pane")', 'initial CLI tab')
+    if (process.argv.includes('--desktop-control')) {
+      try {
+        const { checkDesktopSessions } = await import('./desktop-session-check.mjs')
+        const cleanup = await checkDesktopSessions({ win, ui, run, until, waitFor, p1, workspace, directory })
+        await writeFile(join(directory, 'result.json'), JSON.stringify({ passed: true, platform: process.platform, cleanup }))
+      } finally {
+        model.closeAllConnections()
+        model.close()
+        app.quit()
+      }
+      return
+    }
     if (process.argv.includes('--documents')) {
       try {
         const { checkDocuments } = await import('./document-windows-check.mjs')

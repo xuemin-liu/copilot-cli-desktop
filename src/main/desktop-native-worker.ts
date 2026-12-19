@@ -51,6 +51,7 @@ const CloseDesktop = user32.func('bool __stdcall CloseDesktop(intptr desktop)')
 const GetUserObjectInformationW = user32.func('bool __stdcall GetUserObjectInformationW(intptr object, int index, _Out_ uint16_t *info, uint32 length, _Out_ uint32_t *needed)')
 const GetCurrentThreadId = kernel32.func('uint32 __stdcall GetCurrentThreadId()')
 const OpenProcess = kernel32.func('intptr __stdcall OpenProcess(uint32 access, bool inherit, uint32 pid)')
+const GetProcessTimes = kernel32.func('bool __stdcall GetProcessTimes(intptr process, void *created, void *exited, void *kernel, void *user)')
 const CloseHandle = kernel32.func('bool __stdcall CloseHandle(intptr handle)')
 const QueryFullProcessImageNameW = kernel32.func('bool __stdcall QueryFullProcessImageNameW(intptr process, uint32 flags, _Out_ uint16_t *name, _Inout_ uint32_t *size)')
 const GetApplicationUserModelId = kernel32.func('int32 __stdcall GetApplicationUserModelId(intptr process, _Inout_ uint32_t *length, _Out_ uint16_t *id)')
@@ -106,12 +107,15 @@ function cloaked(hwnd: number): boolean {
   return DwmGetWindowFlag(hwnd, DWMWA_CLOAKED, value, 4) === 0 && value[0] !== 0
 }
 
-interface ProcessFacts { path: string | null; aumid: string | null; elevated: boolean | null }
+interface ProcessFacts { path: string | null; aumid: string | null; elevated: boolean | null; created: string | null }
 
 function processFacts(pid: number): ProcessFacts {
   const handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-  if (!handle) return { path: null, aumid: null, elevated: null }
+  if (!handle) return { path: null, aumid: null, elevated: null, created: null }
   try {
+    const start = Buffer.alloc(8)
+    const created = GetProcessTimes(handle, start, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))
+      ? start.readBigUInt64LE().toString() : null
     const nameBuffer = new Uint16Array(1024)
     const size = [1024]
     const path = QueryFullProcessImageNameW(handle, 0, nameBuffer, size) ? String.fromCharCode(...nameBuffer.subarray(0, size[0])) : null
@@ -128,7 +132,7 @@ function processFacts(pid: number): ProcessFacts {
       if (GetTokenInformation(token[0]!, TOKEN_ELEVATION, value, 4, returned)) elevated = value[0] !== 0
       CloseHandle(token[0]!)
     }
-    return { path, aumid, elevated }
+    return { path, aumid, elevated, created }
   } finally { CloseHandle(handle) }
 }
 
@@ -169,11 +173,12 @@ function listWindows(): DesktopNativeWindow[] {
     let packaged = false
     if (className === 'ApplicationFrameWindow') {
       const hosted = hostedAppPid(hwnd, pid)
-      if (hosted) { appPid = hosted; process = factsOf(hosted); packaged = true } else process = { path: null, aumid: null, elevated: process.elevated }
+      if (hosted) { appPid = hosted; process = factsOf(hosted); packaged = true } else process = { path: null, aumid: null, elevated: process.elevated, created: null }
     }
     windows.push({
       id: String(hwnd),
       pid: appPid,
+      processCreated: process.created,
       title: text16((buffer, length) => GetWindowTextW(hwnd, buffer, length), 512),
       className,
       bounds,
