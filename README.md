@@ -1148,25 +1148,37 @@ the attendee needs a new join message. Windows meeting credentials stay on the h
 ### Reviewing code and PRs from WSL
 
 In a WSL Copilot tab, type `/review-meeting` or insert it from **Skills**, describe the review and press
-Enter. With **Ask before starting hidden reviewers** off, Desktop starts the configured Windows reviewers
-without a dialog when it can match your submission to the active request. Sharing uncommitted changes
-still requires separate approval.
+Enter. With **Ask before starting hidden reviewers** off, a live WSL Copilot session can start the
+configured Windows reviewers without confirmation, including on follow-ups and edited or recalled
+commands. This trusts the session to request reviewers with your configured permissions even when
+Desktop cannot verify exactly what you typed. An active Copilot turn in the original tab is required.
 
 Desktop uses the exact Linux commit if one trusted Windows project matches the origin and already has
-that commit on a remote-tracking branch of origin. It does not fetch from the network. If no single checkout
-qualifies, the helper reports why reviewers have only posts and approved patches. For reviews that need
+that commit on a remote-tracking branch of origin. Automatic fetches require a saved checkout choice.
+If no single checkout qualifies, the helper reports why reviewers have only posts and approved patches.
+For reviews that need
 repository access, the WSL helper's `start -Reviewers -RequireCode` stops before opening the meeting
 if it cannot provide that checkout. Fetch the branch in the Windows clone and try again.
 
-Turn on **Ask before starting hidden reviewers** to choose what to share each time. Desktop also asks for
-other CLIs and when it cannot verify your submission, for example after a history recall. For a plan
-or patch review, choose **Review posts and patches** to give reviewers empty working folders.
+Turn on **Ask before starting hidden reviewers** to choose what to share each time. Other WSL CLIs
+always require confirmation to start reviewers. For a plan or patch review, choose
+**Review posts and patches** to give reviewers empty working folders.
 For a code review, choose **Include code…**. Open the same repository as a local Windows project in Desktop
 and review Git settings in both workspaces. Open the repository roots and use matching origins. Desktop
-asks before fetching origin branches. Reviewers use detached worktrees at
-the exact Linux commit. Push that commit to an origin branch first. If Desktop cannot match a clone
+offers **Allow once** or **Always use and fetch for this folder**. The latter lets future Copilot reviews
+with Ask off use that trusted Windows clone and fetch its origin branches if needed. It applies only to
+that WSL distribution, Linux folder, repository and Windows checkout with the same origin.
+Reviewers use detached worktrees at the exact Linux commit. Push that commit to an origin branch first.
+If Desktop cannot match a clone
 or verify the commit, it explains what to check. Choose **Cancel** to stop and fix the problem.
 Continuing without a checkout lets reviewers see only posts and shared patches.
+
+Sharing uncommitted changes with `-Changes` is a separate permission. The patch can include new
+files. Desktop masks likely secrets but can miss some. Choose **Allow for this meeting** or
+**Always allow for this folder** to skip this question on future Copilot reviews of the same folder.
+Each WSL distribution and case-sensitive Linux path has its own permission. In Settings,
+**Forget saved meeting permissions** clears all saved Windows and WSL patch permissions and
+checkout choices for future meetings. Meetings already running keep their permissions.
 
 For Bitbucket Cloud meetings, the following origins match the same repository.
 

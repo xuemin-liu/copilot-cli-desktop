@@ -7,7 +7,7 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import { GitTrustStore } from './git-trust.js'
 import { fullCommit, readReviewRepo, reviewRepository, validRevision } from './wsl-review-repo.js'
-import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
+import { checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
 
 test('WSL repository identity keeps scheme, port and path while dropping no embedded secrets', () => {
   const expected = 'https://github.com/org/app'
@@ -90,12 +90,53 @@ test('quiet meetings require exactly one trusted clone with the commit already o
   assert.equal(await sameWslCheckout(options, selected), true)
   f.plain(first, 'fetch', '-q', second, 'main:refs/remotes/origin/main')
   assert.equal(await localMeetingCheckout(options, revision), 'ambiguous')
+  const choice = checkoutChoice(selected)
+  assert.deepEqual(await localMeetingCheckout(options, revision, choice), selected)
+  assert.equal(await localMeetingCheckout(options, revision, { ...choice, id: '0' }), 'ambiguous')
+  assert.equal(await localMeetingCheckout(options, revision, checkoutChoice({ ...selected, privateHistory: true })), 'ambiguous')
   f.plain(second, 'update-ref', '-d', 'refs/remotes/origin/main')
   assert.equal(await sameWslCheckout(options, selected), false)
   assert.equal(await localMeetingCheckout({ ...options, current: () => false }, revision), 'cancelled')
   f.plain(first, 'config', 'http.extraHeader', 'test: placeholder')
   assert.equal(await localMeetingCheckout({ ...options, projects: () => projects.slice(0, 1) }, revision), 'trust')
   assert.deepEqual(network, [])
+})
+
+test('only a still matching remembered checkout can fetch missing origin branches for a quiet review', async t => {
+  const f = await createGitFixture()
+  if (!f) { t.skip('Git unavailable'); return }
+  t.after(() => f.cleanup())
+  const path = f.repo('saved')
+  const trust = new GitTrustStore(join(f.root, 'trust.json'))
+  const origin = 'https://fixture-user@bitbucket.org/org/repo.git'
+  f.plain(path, 'remote', 'add', 'origin', origin)
+  const { revision } = await readReviewRepo(path, f.runner, trust, { meeting: true })
+  const options = { runner: f.runner, trust, current: () => true, projects: () => [{ id: 'saved', path }], meeting: true }
+  const selected = await chooseWslCheckout(options, revision, async () => true)
+  assert.ok(typeof selected !== 'string')
+  const choice = checkoutChoice(selected)
+  assert.doesNotMatch(JSON.stringify(choice), /fixture-user/)
+  const run = f.runner.run.bind(f.runner)
+  const fetches: string[][] = []
+  f.runner.run = async request => {
+    if (request.kind === 'network' || request.args.includes('fetch')) {
+      fetches.push([...request.args])
+      f.plain(path, 'update-ref', 'refs/remotes/origin/main', revision.head)
+      return run({ ...request, kind: 'read', args: ['rev-parse', 'HEAD'] })
+    }
+    return run(request)
+  }
+  for (const bad of [{ ...selected, origin: origin.replace('fixture-user', 'someone') }, { ...selected, project: path + 'other' },
+    { ...selected, id: 'old' }, { ...selected, privateHistory: false }]) {
+    assert.equal(await localMeetingCheckout(options, revision, checkoutChoice(bad)), 'commit')
+  }
+  assert.equal(await localMeetingCheckout(options, revision), 'commit')
+  assert.deepEqual(fetches, [])
+  assert.deepEqual(await localMeetingCheckout(options, revision, choice), { ...selected, localCommit: revision.head })
+  assert.deepEqual(fetches, [['fetch', '--quiet', '--no-tags', '--', origin, '+refs/heads/*:refs/remotes/origin/*']])
+  f.plain(path, 'config', 'http.extraHeader', 'test: placeholder')
+  assert.equal(await localMeetingCheckout(options, revision, choice), 'trust')
+  assert.equal(fetches.length, 1)
 })
 
 const identity = 'https://bitbucket.org/Team/Repo'

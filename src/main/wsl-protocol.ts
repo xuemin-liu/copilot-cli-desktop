@@ -36,8 +36,6 @@ export interface LinuxCommand {
 export interface WslHostPrompt {
   intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
   offset: number
-  /** For a review meeting, match the active request to a submission observed by Desktop. */
-  reviewDigest?: string
   asked?: PrReviewAndFixRequest
 }
 

@@ -28,8 +28,7 @@ function validRequest(value: unknown): value is WslMeetingRequest {
         && typeof request.changes === 'boolean' && typeof request.reviewers === 'boolean' && typeof request.coWork === 'boolean'
         && !(request.coWork && request.reviewers) && Number.isSafeInteger(request.prompt?.offset) && request.prompt.offset >= 0
         && (request.requireCode === undefined || (typeof request.requireCode === 'boolean' && request.reviewers && request.prompt.intent !== 'deliver-pr'))
-        && (request.prompt.reviewDigest === undefined || (request.prompt.intent === 'review-meeting'
-          && typeof request.prompt.reviewDigest === 'string' && /^[a-f0-9]{64}$/.test(request.prompt.reviewDigest)))
+        && !('reviewDigest' in request.prompt)
         && ['host-meeting', 'review-meeting', 'co-work', 'deliver-pr', 'other', 'confirm'].includes(request.prompt.intent)
     case 'propose-close': case 'round':
       return validPost(request.text) && typeof request.changes === 'boolean' && (!request.changes || request.command === 'round')
@@ -104,11 +103,14 @@ export class WslMeeting implements WslRelayEndpoint {
         return deps.start(...args)
       },
       post: (...args) => this.live() ? deps.post(...args) : refuse('This launch ended.'),
-      // Never fall through to Desktop's local changes reader or its persistent folder grants.
+      // A Linux patch must come from the same live session. Busy is retried by the mailbox.
       approveChanges: async (seat, wanted) => {
         const current = () => this.live() && (wanted?.() ?? true)
-        return current() && await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId }, current) === true
-          && current() ? 'allowed' : 'denied'
+          && (!opening?.reviewers || this.host?.reviewersCurrent?.(opening) !== false)
+        if (!current()) return 'denied'
+        const answer = await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId }, current)
+        if (!current()) return 'denied'
+        return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
       },
       changes: async (_seat, signal) => {
         if (!this.host || signal?.aborted || !this.live()) throw new Error('This WSL session ended.')
@@ -145,6 +147,9 @@ export class WslMeeting implements WslRelayEndpoint {
     }
     const { seat } = this.starting
     const result = await handleGuestRequest(this.mailbox, this.hostDeps(value), seat, 'start', { topic, text, changes, coWork }, signal)
+    if (!result.ok && reviewers && this.host.reviewersCurrent?.(value) === false) {
+      return refuse('The request or reviewer settings changed. Ask again in a new message.')
+    }
     if (!result.ok || !seat.meetingId) return result
     this.starting = undefined
     this.seat = seat

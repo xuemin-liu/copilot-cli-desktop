@@ -28,6 +28,88 @@ async function setup(t: test.TestContext, onAsk?: () => void) {
 }
 
 const PROJECT = resolve('/work/project')
+const linux = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/work/Project' }
+const repository = 'https://bitbucket.org/org/repo'
+const choice = { id: 'windows', fingerprint: 'a'.repeat(64) }
+const live = () => true
+
+test('WSL permissions survive restart, preserve Windows v1 grants and distinguish distro and root case', async t => {
+  const h = await setup(t)
+  await writeFile(h.file, JSON.stringify({ version: 1, folders: ['existing'] }))
+  const otherDistro = { ...linux, guid: '22222222-2222-3333-4444-555555555555' }
+  const otherRoot = { ...linux, root: '/work/project' }
+  assert.equal(await h.grants.attachWslChanges(linux, async () => 'once', live), 'allowed')
+  let count = 0
+  assert.equal(await h.grants.attachWslChanges(linux, async () => { count++; return 'always' }, live), 'allowed')
+  assert.equal(count, 1)
+  await h.grants.rememberCheckout(linux, repository, choice, live)
+  const reopened = h.make()
+  assert.deepEqual(await reopened.rememberedFolders(), ['existing'])
+  assert.equal(await reopened.attachWslChanges(linux, async () => assert.fail(), live), 'allowed')
+  assert.equal(await reopened.attachWslChanges(linux, async () => assert.fail(), () => false), 'denied')
+  assert.equal((await reopened.savedCheckout(linux, repository))?.fingerprint, choice.fingerprint)
+  assert.equal(await reopened.savedCheckout(linux, repository + 'B'), undefined)
+  for (const target of [otherDistro, otherRoot]) {
+    assert.equal(await reopened.attachWslChanges(target, async () => 'deny', live), 'denied')
+    assert.equal(await reopened.savedCheckout(target, repository), undefined)
+  }
+  await reopened.clear()
+  const cleared = h.make()
+  assert.deepEqual(await cleared.rememberedFolders(), [])
+  assert.equal(await cleared.savedCheckout(linux, repository), undefined)
+  assert.equal(await cleared.attachWslChanges(linux, async () => 'deny', live), 'denied')
+})
+
+test('WSL grants honor denial cooldown, busy retries, cancellation and clearing during a question', async t => {
+  const h = await setup(t)
+  const request = (ask: () => Promise<GrantAnswer>, current = live) => h.grants.attachWslChanges(linux, ask, current)
+  assert.equal(await request(async () => 'deny'), 'denied')
+  assert.equal(await request(async () => assert.fail()), 'denied')
+  h.advance(GRANT_DENIAL_MS)
+  let current = true
+  assert.equal(await request(async () => {
+    assert.equal(await h.grants.attachChanges('Other', PROJECT), 'busy')
+    current = false
+    return 'always'
+  }, () => current), 'denied')
+  assert.equal(await request(async () => {
+    await h.grants.clear()
+    return 'always'
+  }), 'denied')
+  assert.equal(await request(async () => 'once'), 'allowed')
+  assert.equal(await h.make().attachWslChanges(linux, async () => 'deny', live), 'denied')
+  await h.grants.rememberCheckout(linux, repository, choice, () => false)
+  assert.equal(await h.grants.savedCheckout(linux, repository), undefined)
+})
+
+test('forgetting either workspace removes only the affected WSL grants, including after concurrent writes', async t => {
+  const h = await setup(t)
+  await Promise.all([
+    h.grants.rememberCheckout(linux, repository, choice, live),
+    h.grants.rememberCheckout(linux, repository + 'B', { ...choice, id: 'other' }, live),
+    h.grants.attachWslChanges(linux, async () => 'always', live),
+  ])
+  await h.grants.forgetWorkspace(choice.id)
+  const removed = h.make()
+  assert.equal(await removed.savedCheckout(linux, repository), undefined)
+  assert.equal((await removed.savedCheckout(linux, repository + 'B'))?.id, 'other')
+  assert.equal(await removed.attachWslChanges(linux, async () => assert.fail(), live), 'allowed')
+  await removed.forgetWorkspace('linux', linux)
+  assert.equal(await h.make().savedCheckout(linux, repository + 'B'), undefined)
+  assert.equal(await h.make().attachWslChanges(linux, async () => 'deny', live), 'denied')
+})
+
+test('malformed or legacy data cannot authorize WSL permissions', async t => {
+  const h = await setup(t)
+  const workspace = 'wsl:' + linux.guid + ':' + linux.root
+  for (const version of [1, 2, 3]) {
+    await writeFile(h.file, JSON.stringify({ version, folders: [workspace], wslFolders: version === 2 ? [true] : [workspace],
+      checkouts: [{ workspace, repository, ...choice, fingerprint: version === 2 ? 'bad' : choice.fingerprint }] }))
+    const reopened = h.make()
+    assert.equal(await reopened.savedCheckout(linux, repository), undefined)
+    assert.equal(await reopened.attachWslChanges(linux, async () => 'deny', live), 'denied')
+  }
+})
 
 test('attaching a folder\'s changes is asked of the person, and "always" is remembered for that folder only', async (t) => {
   const h = await setup(t)
@@ -47,6 +129,15 @@ test('attaching a folder\'s changes is asked of the person, and "always" is reme
   assert.equal(await h.grants.attachChanges('Claude Code', resolve('/work/other')), 'denied')
   assert.equal(h.asked.length, 3)
   assert.equal(h.asked[2]?.folder, resolve('/work/other'))
+})
+
+test('a native seat keeps its grant when the helper times out after asking', async t => {
+  let waiting = true
+  const h = await setup(t, () => { waiting = false })
+  h.answers.push('always')
+  assert.equal(await h.grants.attachChanges('Agent', PROJECT, () => waiting), 'allowed')
+  assert.equal(await h.make().attachChanges('Agent', PROJECT), 'allowed')
+  assert.equal(h.asked.length, 1)
 })
 
 test('a "no" stands for a while without asking again, then the person can be asked again', async (t) => {
