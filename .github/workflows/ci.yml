@@ -50,7 +50,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11 openbox python3-xlib python3-pil python3-gi gir1.2-gtk-3.0 x11-utils xterm
           npm install --prefix "$RUNNER_TEMP/gui-cli" --no-fund --no-audit @github/copilot@1.0.129
           export PATH="$RUNNER_TEMP/gui-cli/node_modules/.bin:$PATH"
-          NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" node scripts/tool-window-check.mjs --desktop-control
+          # The hosted runner cannot use the sandbox helper in the npm Electron build.
+          # Limit the override to this test process on the disposable runner.
+          ELECTRON_DISABLE_SANDBOX=1 NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" node scripts/tool-window-check.mjs --desktop-control
       - name: Package (unsigned)
         if: runner.os != 'Windows'
         env:
