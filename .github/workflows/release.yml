@@ -1,6 +1,6 @@
 name: Windows release
 
-# A version tag builds the Windows installer and starts a draft. With RELEASE_AUTO_PUBLISH=true, the same tag push
+# A version tag builds the Windows installer and starts a draft. With RELEASE_AUTO_PUBLISH=true, the release run
 # publishes it after verification of all three platforms. Otherwise use `pnpm release publish`. Without WINDOWS_CSC_LINK
 # the installer is unsigned in either mode. Pull requests and manual runs only build and check the installer.
 #
@@ -16,6 +16,11 @@ on:
     paths:
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      release_commit:
+        description: Reserved for the main CI job. Leave blank for a build check.
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -27,7 +32,13 @@ jobs:
   order:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      release: ${{ steps.target.outputs.release }}
     steps:
+      - name: Identify a pushed tag or the exact tag dispatched by main CI
+        id: target
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' && inputs.release_commit == github.sha && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'))
+        run: echo 'release=true' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: scripts
@@ -39,7 +50,7 @@ jobs:
           node scripts/release-guard.mjs --self-check
           node scripts/release.mjs --help
       - name: Check the tag is in order with published releases
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: steps.target.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -68,13 +79,13 @@ jobs:
       - name: Check signing certificate
         id: signing
         env:
-          CSC_LINK: ${{ github.event_name == 'push' && secrets.WINDOWS_CSC_LINK || '' }}
+          CSC_LINK: ${{ needs.order.outputs.release == 'true' && secrets.WINDOWS_CSC_LINK || '' }}
         run: |
           if ($env:CSC_LINK) {
             'signed=true' >> $env:GITHUB_OUTPUT
           } else {
             'signed=false' >> $env:GITHUB_OUTPUT
-            Write-Output '::notice title=Unsigned Windows build::WINDOWS_CSC_LINK is not set (or this is not a tag push), so the installer is not signed. Windows SmartScreen warns before running it.'
+            Write-Output '::notice title=Unsigned Windows build::No signing certificate is available for this run. Windows SmartScreen warns before running the unsigned installer.'
           }
       - name: Enable pinned pnpm
         run: corepack enable
@@ -90,8 +101,8 @@ jobs:
           corepack pnpm cli:smoke
       - name: Build Windows installer
         env:
-          WINDOWS_CSC_LINK: ${{ github.event_name == 'push' && secrets.WINDOWS_CSC_LINK || '' }}
-          WINDOWS_CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.WINDOWS_CSC_KEY_PASSWORD || '' }}
+          WINDOWS_CSC_LINK: ${{ needs.order.outputs.release == 'true' && secrets.WINDOWS_CSC_LINK || '' }}
+          WINDOWS_CSC_KEY_PASSWORD: ${{ needs.order.outputs.release == 'true' && secrets.WINDOWS_CSC_KEY_PASSWORD || '' }}
         # electron-builder treats a CSC_LINK that is set but empty as a certificate path (the project folder), so the signing
         # variables are set only when the Windows secrets exist.
         run: |
@@ -136,10 +147,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Only a pushed tag can create a draft, dispatch its builds or publish it.
+  # Manual checks and pull requests cannot create or publish drafts.
   publish:
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [order, build]
+    if: needs.order.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # One tag at a time from the order check to the draft, so two tags cannot both pass and then both get drafts. A run
@@ -244,7 +255,7 @@ jobs:
   # release:published workflow. Every platform must already be complete and verified when the draft goes public.
   finalize:
     needs: publish
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.RELEASE_AUTO_PUBLISH == 'true'
+    if: needs.publish.result == 'success' && vars.RELEASE_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 200
     concurrency:
@@ -265,5 +276,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_AUTO_PUBLISH: ${{ vars.RELEASE_AUTO_PUBLISH }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          RELEASE_ON_MAIN: ${{ vars.RELEASE_ON_MAIN }}
           UNIX_RUN_ID: ${{ needs.publish.outputs.unix_run_id }}
         run: node scripts/release.mjs finalize

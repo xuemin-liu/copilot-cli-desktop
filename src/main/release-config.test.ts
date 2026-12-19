@@ -53,10 +53,9 @@ test('release workflows build on GitHub, attest their files and always create a 
   assert.match(workflow, /Get-AuthenticodeSignature/)
   assert.match(workflow, /'Valid' } else { 'NotSigned' }/)
   assert.match(workflow, /latest\.yml does not contain/)
-  // The build job cannot write to the repository. Only a pushed tag publishes or signs, never a manual run on a tag, and a
-  // published release is never changed in place.
+  // Only the checked release target can publish or sign. A published release is never changed in place.
   assert.match(workflow, /^permissions:\r?\n {2}contents: read\r?\n/m)
-  assert.match(workflow, /publish:\r?\n {4}needs: build\r?\n {4}if: github\.event_name == 'push' && github\.ref_type == 'tag'\r?\n/)
+  assert.match(workflow, /needs\.order\.outputs\.release == 'true' && secrets\.WINDOWS_CSC_LINK/)
   assert.doesNotMatch(workflow, /github\.ref_type == 'tag' && secrets\./)
   assert.match(workflow, /Refuse to change a published release/)
   assert.match(workflow, /Could not list releases to check/)
@@ -70,22 +69,41 @@ test('release workflows build on GitHub, attest their files and always create a 
   }
 })
 
-test('automatic publication is confined to the opted-in tag push and follows the exact dispatched builds', async () => {
+test('main tagging waits for all CI platforms and only runs on opted-in main pushes', async () => {
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
+    jobs: Record<string, { needs: string; if: string; permissions: unknown; concurrency: unknown; steps: { run?: string }[] }>
+  }
+  const release = ci.jobs['release-main']!
+  assert.equal(release.needs, 'test')
+  assert.equal(release.if, "github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'")
+  assert.deepEqual(release.permissions, { contents: 'write', actions: 'write' })
+  assert.deepEqual(release.concurrency, { group: 'release-main', 'cancel-in-progress': false })
+  assert.match(release.steps.at(-1)!.run!, /node scripts\/release.mjs release-main/)
+  assert.doesNotMatch(JSON.stringify(release.steps), /pnpm install|download-artifact/)
+})
+
+test('automatic publication is confined to pushed tags or exact CI dispatches and follows the verified builds', async () => {
   type Job = {
     needs: string
     if: string
     outputs: Record<string, string>
     permissions: Record<string, string>
     concurrency: { group: string }
-    steps: Array<{ id?: string; run?: string; env?: Record<string, string> }>
+    steps: Array<{ id?: string; if?: string; run?: string; env?: Record<string, string> }>
     'timeout-minutes': number
   }
   const workflow = load(await readFile('.github/workflows/release.yml', 'utf8')) as {
     on: { push: unknown }
-    jobs: { publish: Job; finalize: Job }
+    jobs: { order: Job; publish: Job; finalize: Job }
   }
   const { publish, finalize } = workflow.jobs
   assert.deepEqual(workflow.on.push, { tags: ['v*'] })
+  const { order } = workflow.jobs
+  assert.equal(order.steps.find(step => step.id === 'target')?.if,
+    "github.ref_type == 'tag' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' && inputs.release_commit == github.sha && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'))")
+  assert.equal(order.outputs.release, '${{ steps.target.outputs.release }}')
+  assert.deepEqual(publish.needs, ['order', 'build'])
+  assert.equal(publish.if, "needs.order.outputs.release == 'true'")
   assert.equal(publish.concurrency.group, 'release-draft')
   assert.equal(publish['timeout-minutes'], 10)
   const dispatch = publish.steps.find(step => step.id === 'dispatch')?.run ?? ''
@@ -94,13 +112,15 @@ test('automatic publication is confined to the opted-in tag push and follows the
   assert.match(dispatch, /\.workflow_run_id/)
   assert.equal(publish.outputs.unix_run_id, '${{ steps.dispatch.outputs.run_id }}')
   assert.equal(finalize.needs, 'publish')
-  assert.equal(finalize.if, "github.event_name == 'push' && github.ref_type == 'tag' && vars.RELEASE_AUTO_PUBLISH == 'true'")
+  assert.equal(finalize.if, "needs.publish.result == 'success' && vars.RELEASE_AUTO_PUBLISH == 'true'")
   assert.equal(finalize.concurrency.group, 'release-finalize-${{ github.ref_name }}')
   assert.ok(finalize['timeout-minutes'] >= 195)
   assert.deepEqual(finalize.permissions, { contents: 'write', actions: 'read' })
   const finish = finalize.steps.at(-1)
   assert.equal(finish?.env?.UNIX_RUN_ID, '${{ needs.publish.outputs.unix_run_id }}')
   assert.equal(finish?.env?.RELEASE_AUTO_PUBLISH, '${{ vars.RELEASE_AUTO_PUBLISH }}')
+  assert.equal(finish?.env?.RELEASE_COMMIT, '${{ inputs.release_commit }}')
+  assert.equal(finish?.env?.RELEASE_ON_MAIN, '${{ vars.RELEASE_ON_MAIN }}')
   assert.equal(finish?.run, 'node scripts/release.mjs finalize')
   assert.doesNotMatch(JSON.stringify(finalize.steps), /gh release (create|upload)|action-gh-release|pnpm install/)
 })

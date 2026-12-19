@@ -7,8 +7,8 @@
 //   pnpm release publish vX.Y.Z [--notes-file file]
 //       Waits for that tag's release builds, checks the draft holds one complete, consistent build per platform, and
 //       publishes it, making it Latest only when it is the highest release. Safe to run again: it resumes or does nothing.
-//   node scripts/release.mjs finalize
-//       Internal to the opted-in tag push. The workflow already serializes this job per tag.
+//   node scripts/release.mjs release-main | finalize
+//       Internal to the serialized main CI and release jobs.
 //
 // A lock in the repository's git directory makes runs from this clone and its worktrees take turns (best effort: a lost
 // lock is detected and the run stops before writing). Other clones are kept in order by GitHub itself: a tag name can be
@@ -149,12 +149,17 @@ export async function localReleaseBase(tag, sha, root) {
 
 async function tagCommand(options) {
   const { root, commonDir, repo } = await repoContext()
-  const lock = await Lock.take(commonDir)
+  // Each main job has a fresh clone and the GitHub concurrency group serializes writers.
+  const lock = options.testedSha ? null : await Lock.take(commonDir)
   let worktree = null
   try {
     const mainLine = await git(['ls-remote', 'origin', 'refs/heads/main'], { cwd: root })
     const base = mainLine.split(/\s+/)[0]
     if (!/^[0-9a-f]{40}$/.test(base ?? '')) throw new Error('Could not read origin main')
+    if (options.testedSha && options.testedSha !== base) {
+      say('Newer main commit detected. Its own CI run will release it.')
+      return
+    }
     await git(['fetch', '--no-tags', '--quiet', 'origin', base], { cwd: root })
 
     const tags = await remoteTags(root)
@@ -188,6 +193,11 @@ async function tagCommand(options) {
       const highestTag = highestVersionTag([...tags.keys()])
       for (const name of new Set([highestRelease, highestTag].filter(Boolean))) {
         if ((await baseOfTag(name)) === base) {
+          if (options.testedSha) {
+            say(`${name} already exists for this commit`)
+            if (releaseTags.includes(name)) return
+            return { repo, tag: name, commit: tags.get(name) }
+          }
           throw new Error(
             `${name} is already ${releaseTags.includes(name) ? 'released' : 'being built'} from this main commit (${base.slice(0, 12)}). ` +
               'Merge something first, or pass --allow-same-base to release the same code again.',
@@ -213,7 +223,11 @@ async function tagCommand(options) {
     await git(['add', '--', 'package.json'], { cwd: worktree })
     await git(['commit', '--quiet', '-m', `chore: release ${tag}`], { cwd: worktree })
     const commit = await git(['rev-parse', 'HEAD'], { cwd: worktree })
-    lock.check()
+    lock?.check()
+    if (options.testedSha && await git(['ls-remote', 'origin', 'refs/heads/main'], { cwd: root }) !== mainLine) {
+      say('Main advanced during release preparation. Skipping the older commit.')
+      return
+    }
     try {
       await git(['push', '--quiet', 'origin', `${commit}:refs/tags/${tag}`], { cwd: root })
     } catch (error) {
@@ -228,14 +242,38 @@ async function tagCommand(options) {
     if (pushed !== commit) throw new Error(`origin has ${tag} at ${pushed ?? 'nothing'}, not at ${commit}`)
     say(`pushed ${tag} at ${commit.slice(0, 12)}. The release workflow builds it into a draft.`)
     say(`With RELEASE_AUTO_PUBLISH=true, GitHub publishes after verification. To publish manually or verify: pnpm release publish ${tag}`)
+    return { repo, tag, commit }
   } finally {
     if (worktree) {
       await git(['worktree', 'remove', '--force', worktree], { cwd: root }).catch(() => {})
       await rm(worktree, { recursive: true, force: true }).catch(() => {})
       await git(['worktree', 'prune'], { cwd: root }).catch(() => {})
     }
-    await lock.free()
+    await lock?.free()
   }
+}
+
+// Never retag on a retry. If the dispatch response was lost, first look for the original run.
+export async function releaseMain(env, head, cut = tagCommand, runs = listRuns, send = gh) {
+  if (env.GITHUB_ACTIONS !== 'true' || env.GITHUB_JOB !== 'release-main' || env.GITHUB_EVENT_NAME !== 'push' ||
+      env.GITHUB_REF !== 'refs/heads/main' || !/^[a-f0-9]{40}$/.test(head) || env.GITHUB_SHA !== head) {
+    throw new Error('Expected a checked-out main CI push')
+  }
+  const target = await cut({ testedSha: head })
+  if (!target) return
+  const { repo, tag, commit } = target
+  const previous = (await runs(repo, 'release.yml', tag)).find(run => run.headSha === commit && windowsReleaseRun(run))
+  if (previous) {
+    say(`Already started ${tag}: ${previous.url}. Retry failed jobs there if needed.`)
+    return
+  }
+  const id = (await send([
+    'api', '--method', 'POST', '-H', 'X-GitHub-Api-Version: 2026-03-10',
+    `repos/${repo}/actions/workflows/release.yml/dispatches`,
+    '-f', `ref=${tag}`, '-f', `inputs[release_commit]=${commit}`, '--jq', '.workflow_run_id',
+  ], { attempts: 1 })).trim()
+  if (!/^[1-9]\d*$/.test(id)) throw new Error(`No release run ID returned for ${tag}`)
+  say(`Started ${tag} at ${commit}: https://github.com/${repo}/actions/runs/${id}`)
 }
 
 // --- publish ---------------------------------------------------------------------------------------------------------
@@ -248,7 +286,7 @@ async function listRuns(repo, workflow, tag) {
   return pages.flatMap((page) => page.workflow_runs).map((run) => {
     if (run.path !== `.github/workflows/${workflow}` || run.head_branch !== tag) throw new Error('Unexpected release workflow or ref')
     return {
-      databaseId: run.id, event: run.event, headSha: run.head_sha, createdAt: run.created_at,
+      databaseId: run.id, event: run.event, actor: run.actor?.login, headSha: run.head_sha, createdAt: run.created_at,
       status: run.status, conclusion: run.conclusion, attempt: run.run_attempt, url: run.html_url,
     }
   })
@@ -257,13 +295,21 @@ async function listRuns(repo, workflow, tag) {
 const github = { listRuns, listReleases, tagCommit, gh, ghJson, sleep, now: Date.now }
 const BUILD_WAIT = 180 * MINUTE
 
+function windowsReleaseRun(run) {
+  return run.event === 'push' || (run.event === 'workflow_dispatch' && run.actor === 'github-actions[bot]')
+}
+
 async function waitForRun(api, { repo, tag, commit }, workflow, event, runId, finishBy = api.now() + BUILD_WAIT) {
   const appearBy = api.now() + 10 * MINUTE
   let announced = null
   for (;;) {
     // Listing by ref also tolerates a newly dispatched run taking a moment to appear.
     const runs = await api.listRuns(repo, workflow, tag)
-    const run = runId ? runs.find((r) => r.databaseId === runId) : pickRun(runs, { event, headSha: commit })
+    if (workflow === 'release.yml' && runs.some(r => r.headSha === commit && windowsReleaseRun(r) && r.event === 'workflow_dispatch')) {
+      event = 'workflow_dispatch'
+    }
+    const candidates = workflow === 'release.yml' ? runs.filter(windowsReleaseRun) : runs
+    const run = runId ? candidates.find((r) => r.databaseId === runId) : pickRun(candidates, { event, headSha: commit })
     if (run && (run.event !== event || run.headSha !== commit)) throw new Error(`Wrong event or commit for ${run.url}`)
     if (!run && api.now() >= appearBy) {
       throw new Error(`No ${workflow} run (${event}) for ${tag} at ${commit.slice(0, 12)} appeared. Run "pnpm release publish ${tag}" again to resume.`)
@@ -348,11 +394,11 @@ async function checkRuns(api, { repo, tag, commit, workflow }, windows, unix) {
   const parent = pushes.find((run) => run.databaseId === (workflow?.runId ?? windows.databaseId))
   const child = builds.find((run) => run.databaseId === unix.databaseId)
   if (
-    parent?.event !== 'push' || parent.headSha !== commit ||
+    !parent || !windowsReleaseRun(parent) || parent.event !== (workflow?.event ?? windows?.event) || parent.headSha !== commit ||
     (workflow
       ? parent.status !== 'in_progress' || parent.attempt !== workflow.attempt
       : parent.status !== 'completed' || parent.attempt !== windows.attempt || parent.conclusion !== windows.conclusion)
-  ) throw new Error(`The originating release.yml push for ${tag} changed`)
+  ) throw new Error(`The originating release.yml run for ${tag} changed`)
   if (
     child?.event !== 'workflow_dispatch' || child.headSha !== commit || child.attempt !== unix.attempt ||
     child.status !== 'completed' || child.conclusion !== 'success'
@@ -463,6 +509,9 @@ function parseArgs(argv) {
 
 async function main(argv) {
   const options = parseArgs(argv)
+  if (options.command === 'release-main' && options.positional.length === 0) {
+    return releaseMain(process.env, await git(['rev-parse', 'HEAD']))
+  }
   if (options.command === 'finalize' && options.positional.length === 0) {
     const pkg = JSON.parse(await readFile('package.json', 'utf8'))
     return publishRelease(workflowRelease(process.env, await git(['rev-parse', 'HEAD']), pkg))

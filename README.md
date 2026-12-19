@@ -1247,19 +1247,30 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 ## Releases
 
-To start a release from the current `origin/main`, run the release script once.
+For automatic releases after merges, set both GitHub Actions repository variables
+`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. After a push to `main` passes CI on all three
+platforms, the `release-main` job cuts the next patch tag from that tested commit and starts the
+Windows release workflow on the tag. It skips a superseded commit so a newer merge gets its own
+checks first. The version change stays on the tag and never creates another push to `main`.
+
+GitHub suppresses push events from the workflow token. CI therefore dispatches the new tag explicitly.
+If that dispatch fails, rerun the failed CI job. It reuses the existing tag for the same commit and
+checks for a release run before dispatching. If a release run already exists, retry failed jobs there.
+To return to manual tagging, turn off `RELEASE_ON_MAIN`.
+
+To start a release manually from the current `origin/main`, run the release script once.
 
 ```bash
 pnpm release tag
 ```
 
-With the GitHub Actions repository variable `RELEASE_AUTO_PUBLISH` set to `true`, that tag push also publishes the
-release once all three platforms pass verification. This applies to signed and unsigned builds. A merge to `main`,
-a pull request or a manual workflow run cannot publish a release. To keep drafts for manual review, remove the
-variable or set it to `false` before pushing the tag. A queued run may already have the previous value.
+With `RELEASE_AUTO_PUBLISH=true`, both automatically and manually created tags publish once all three
+platforms pass verification. This applies to signed and unsigned builds. Pull requests and ordinary
+manual workflow runs only check the build. To keep drafts for manual review, disable automatic tagging
+and set `RELEASE_AUTO_PUBLISH=false` before pushing a tag. A queued run may already have the previous value.
 To stop a pending publication, cancel the Windows release run for that tag.
 
-For manual publication or recovery, use the actual tag printed by the first command.
+For manual publication or recovery, use the actual tag from the release run.
 
 ```bash
 pnpm release publish v0.1.221
@@ -1281,7 +1292,7 @@ which builds the macOS and Linux packages from the tag and adds them, with
 and unsigned otherwise. Each platform also uploads `SHA256SUMS-<platform>.txt`, made after checking its update metadata
 against the built files.
 
-The `finalize` job waits for the exact macOS and Linux run started by the tag push. It allows up to three hours for
+The `finalize` job waits for the exact macOS and Linux run started by the Windows workflow. It allows up to three hours for
 queueing and builds, without blocking other tags from creating drafts. The local command waits for the tag's own
 workflows by event and commit. Both check every configured installer and blockmap, the version and file sizes in
 the updater metadata, and the uploaded files' SHA-256 digests against each platform's checksum file. They recheck
