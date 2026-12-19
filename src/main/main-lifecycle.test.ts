@@ -353,7 +353,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           close() { this.destroy(); }
           destroy() { if (!this.destroyed) { this.destroyed = true; this.emit('closed'); } }
         };
-        export const clipboard = {}, dialog = {}, globalShortcut = { isRegistered: () => false }, nativeImage = {}, safeStorage = {}, Tray = {};
+        export const clipboard = {}, dialog = {}, globalShortcut = { isRegistered: () => false, register: () => true, unregister() {} }, nativeImage = {}, safeStorage = {}, Tray = {};
         export class Notification extends EventEmitter { static enabled=false;static shown=[];static isSupported(){return this.enabled} constructor(options){super();this.options=options}show(){Notification.shown.push(this.options)} }
         // Desktop control starts only on Windows and is exercised by its own tests and desktop-control-check.mjs.
         export const powerMonitor = { on() {} }, screen = { on() {}, off() {} }, desktopCapturer = {};
@@ -622,6 +622,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           async flushAppLog() { await Promise.allSettled(diagnosticWrites); await appLogWriteQueue; },
           async startTestDesktopControl() {
             await startDesktopControl();
+            desktopControl.ticket = () => ({ position: () => 1, close() {} });
             desktopControl.native.desktopAvailable = async () => true;
             desktopControl.native.foreground = async () => null;
           },

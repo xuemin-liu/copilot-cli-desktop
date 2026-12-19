@@ -14214,7 +14214,7 @@ async function startDesktopControl(): Promise<void> {
   }, new WindowsDesktopNative(), new WindowsDesktopInputMonitor())
   desktopControl = controller
   // Frames from before a lock, sleep or display change are never used.
-  powerMonitor.on('lock-screen', () => { desktopScreenLocked = true; controller.invalidateFrames() })
+  powerMonitor.on('lock-screen', () => { desktopScreenLocked = true; controller.invalidateFrames(); void controller.disableAll('Screen locked.') })
   powerMonitor.on('unlock-screen', () => { desktopScreenLocked = false; controller.invalidateFrames() })
   powerMonitor.on('suspend', () => { controller.invalidateFrames(); void controller.disableAll('Turned off: the computer went to sleep.') })
   screen.on('display-metrics-changed', () => controller.invalidateFrames())

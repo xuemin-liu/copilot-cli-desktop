@@ -16,6 +16,8 @@ test('a session gets the helper, the instructions and the state path, keeping ot
   assert.equal(await readFile(join(folder, 'desktop.ps1'), 'utf8'), DESKTOP_CONTROL_HELPER)
   const instructions = await readFile(join(folder, '.github', 'instructions', 'desktop.instructions.md'), 'utf8')
   assert.match(instructions, /Ctrl\+Alt\+Shift\+X/)
+  assert.match(instructions, /GUI queue across all workspaces/)
+  assert.match(instructions, /acquire[^]*state -ne 'active'[^]*finally[^]*release \$turn.ticket/)
 })
 
 test('the helper keeps the token out of command lines and URLs, and the instructions name the rules', () => {

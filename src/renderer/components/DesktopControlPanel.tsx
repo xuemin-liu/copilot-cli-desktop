@@ -52,6 +52,8 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
   }
   const enabled = view?.enabled === true
   const virtual = view?.virtual === true
+  const queue = view?.queue
+  const waiting = queue?.state === 'waiting'
   const log = [...(view?.log ?? [])].reverse().slice(0, 20)
   const unavailable = !allowed
     ? 'Allow desktop control in Settings → Desktop control first. It is off by default.'
@@ -66,9 +68,15 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
       <span className="desktop-control-spacer" />
       {virtual && enabled && !view!.paused && <button type="button" disabled={pending} onClick={() => run(() => window.copilotDesktop.desktopControlPause(tab.id))}>Pause</button>}
       {enabled && view!.paused && <button type="button" disabled={pending} onClick={() => run(() => window.copilotDesktop.desktopControlResume(tab.id))}>Resume</button>}
-      <button type="button" className={enabled ? 'danger-button' : ''} disabled={pending || (!enabled && unavailable !== null)}
-        onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, !enabled))}>{virtual ? enabled ? 'Stop' : 'Start display' : enabled ? 'Turn off' : 'Turn on'}</button>
+      {queue && !enabled && <button type="button" disabled={pending && !waiting} onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, false))}>
+        {waiting ? 'Cancel wait' : 'Release'}
+      </button>}
+      {!waiting && <button type="button" className={enabled ? 'danger-button' : ''} disabled={pending || (!enabled && unavailable !== null)}
+        onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, !enabled))}>{virtual ? enabled ? 'Stop' : 'Start display' : enabled ? 'Turn off' : 'Turn on'}</button>}
     </div>
+    {queue && <p className="desktop-control-note" role="status">{waiting
+      ? `Waiting for the Windows desktop · position ${queue.position} in the shared queue`
+      : 'This session holds the Windows desktop. Close test windows before releasing it.'}</p>}
     {unavailable && !enabled
       ? <p className="desktop-control-note">{unavailable}</p>
       : virtual ? <p className="desktop-control-note">
