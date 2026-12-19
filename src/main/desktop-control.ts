@@ -13,6 +13,7 @@ import {
 } from './desktop-control-rules.js'
 import type { DesktopInputMonitor, DesktopNativeLayer } from './desktop-native.js'
 import type { DesktopNativeFocus, DesktopNativeWindow } from './desktop-native-types.js'
+import { belongsToWindow, sameInstance, sameWindowStack, windowCoverage, type WindowPosition } from './desktop-window.js'
 
 /** What the renderer shows for one session. */
 export interface DesktopControlTabView {
@@ -76,7 +77,7 @@ interface Frame {
   bitmap: Buffer
   blank: DesktopRect[]
   /** The windows that could be under a point when the frame was taken, front to back. */
-  layout: Array<{ id: string; pid: number; bounds: DesktopRect; opaque: boolean }>
+  layout: WindowPosition[]
   createdAt: number
   epoch: number
 }
@@ -92,6 +93,7 @@ interface TabControl {
   paused: boolean
   action: AbortSignal | null
   frames: Frame[]
+  listed: Map<string, Pick<DesktopNativeWindow, 'id' | 'pid' | 'processCreated'>>
   lifetime: AbortController
   idleTimer: NodeJS.Timeout | null
   limiter: DesktopRateLimiter
@@ -116,7 +118,7 @@ const COMMANDS = new Set(['status', 'windows', 'screenshot', 'click', 'move', 'd
 interface Target { window: DesktopNativeWindow; identity: DesktopAppIdentity; key: string; name: string }
 
 function inactiveControl(token: string): TabControl {
-  return { token, scope: 'off', promptsBlocked: false, approvalWaitMs: 0, grants: new Map(), fullScreen: false, paused: false, action: null, frames: [],
+  return { token, scope: 'off', promptsBlocked: false, approvalWaitMs: 0, grants: new Map(), fullScreen: false, paused: false, action: null, frames: [], listed: new Map(),
     lifetime: new AbortController(), idleTimer: null, limiter: new DesktopRateLimiter(10) }
 }
 
@@ -249,6 +251,7 @@ export class DesktopControl {
     const rotate = control.scope !== 'off' || control.action !== null
     const next = inactiveControl(rotate ? randomBytes(32).toString('hex') : control.token)
     next.promptsBlocked = control.promptsBlocked
+    if (control.scope === 'once') next.listed = control.listed
     if (keepFrame) {
       next.frames.push(keepFrame)
       next.idleTimer = setTimeout(() => { next.frames.length = 0 }, DESKTOP_FRAME_MAX_AGE_MS)
@@ -437,6 +440,7 @@ export class DesktopControl {
 
   private blockReason(window: DesktopNativeWindow): DesktopBlockReason | null {
     return desktopBlockReason({ identity: this.identityOf(window), className: window.className, elevated: window.elevated, pid: window.pid }, this.host.ownProgramPath, this.host.ownPid)
+      ?? (window.processCreated ? null : 'unidentified')
   }
 
   private target(window: DesktopNativeWindow): Target | { blocked: DesktopBlockReason; window: DesktopNativeWindow } {
@@ -488,8 +492,10 @@ export class DesktopControl {
   }
 
   private async windows(tabId: string): Promise<Record<string, unknown>> {
-    const windows = await this.native.windows()
     const control = this.tabs.get(tabId)
+    const windows = await this.native.windows()
+    if (control) control.listed = new Map(windows.map(({ id, pid, processCreated }) => [id, { id, pid, processCreated }]))
+    const eligible = new Set(windows.filter(window => !this.blockReason(window) && !window.clickThrough).map(window => window.id))
     return {
       windows: windows.filter(window => !window.clickThrough && (window.title || !window.toolWindow)).map(window => {
         const target = this.target(window)
@@ -501,21 +507,29 @@ export class DesktopControl {
           title: blocked ? '' : window.title.slice(0, 160),
           status: blocked ? `blocked: ${DESKTOP_BLOCK_MESSAGES[target.blocked]}` : control?.grants.has(target.key) ? 'approved' : 'needs approval',
           minimized: window.minimized,
+          ...(!blocked ? { pid: window.pid, processCreated: window.processCreated, bounds: window.bounds,
+            owner: window.owner && eligible.has(window.owner) ? window.owner : null } : {}),
         }
       }),
     }
   }
 
-  private windowsAbove(windows: DesktopNativeWindow[], id: string): DesktopNativeWindow[] {
-    const index = windows.findIndex(window => window.id === id)
-    return index < 0 ? [] : windows.slice(0, index)
+  private checkListed(control: TabControl, window: DesktopNativeWindow): void {
+    const listed = control.listed.get(window.id)
+    if (listed && !sameInstance(listed, window)) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
+  }
+
+  private inTarget(window: DesktopNativeWindow, target: DesktopNativeWindow, windows: DesktopNativeWindow[], key: string | null): boolean {
+    return belongsToWindow(window, target, windows, entry => {
+      const resolved = this.target(entry)
+      return !('blocked' in resolved) && resolved.key === key
+    })
   }
 
   private blankFor(frameKind: 'window' | 'screen', windows: DesktopNativeWindow[], targetWindow: DesktopNativeWindow | null, targetKey: string | null): DesktopRect[] {
     if (frameKind === 'window' && targetWindow) {
-      // Show the target and its own popups and menus; paint over every other app's window in front of it.
-      return this.windowsAbove(windows, targetWindow.id)
-        .filter(window => !window.clickThrough && !window.minimized && (() => { const t = this.target(window); return 'blocked' in t || t.key !== targetKey })())
+      return windows.slice(0, windows.indexOf(targetWindow))
+        .filter(window => !window.clickThrough && !window.minimized && !this.inTarget(window, targetWindow, windows, targetKey))
         .map(window => window.bounds)
     }
     return screenMaskRects(windows, window => this.blockReason(window) !== null)
@@ -554,21 +568,25 @@ export class DesktopControl {
       if (!window) throw new DesktopControlError('That window is not open or not visible; run windows again.')
       const target = this.target(window)
       if ('blocked' in target) throw this.refuse(tabId, 'screenshot', undefined, DESKTOP_BLOCK_MESSAGES[target.blocked], 403)
+      this.checkListed(control, window)
       if (window.minimized) throw new DesktopControlError(`${target.name} is minimized; focus it first.`)
       await this.approveApp(tabId, control, 'screenshot', target)
       // An approval prompt changes which windows are in front: read them again.
       const current = await this.native.windows()
       const shown = current.find(entry => entry.id === window.id)
       const currentTarget = shown && this.target(shown)
-      if (!shown || shown.minimized || !currentTarget || 'blocked' in currentTarget || currentTarget.key !== target.key || shown.pid !== window.pid) throw new DesktopControlError('That window changed or closed; run windows again.')
+      if (!shown || shown.minimized || shown.clickThrough || !currentTarget || 'blocked' in currentTarget || currentTarget.key !== target.key || !sameInstance(shown, window)) throw new DesktopControlError('That window changed or closed; run windows again.')
       const size = desktopFrameSize(shown.bounds)
       frame = { tabId, kind: 'window', windowId: shown.id, identity: target.key, bounds: shown.bounds, ...size, blank: this.blankFor('window', current, shown, target.key), layout: this.layout(current) }
       app = target.name
     }
     this.alive(tabId, control)
+    const epoch = this.epoch
     const bitmap = await this.host.capture(frame.bounds, { width: frame.width, height: frame.height }, frame.blank)
+    if (frame.windowId && !this.stableCrop(frame, await this.native.windows())) throw new DesktopControlError('The window changed during capture; take a new screenshot.', 409)
     this.alive(tabId, control)
-    const stored: Frame = { ...frame, bitmap, id: `f${randomBytes(6).toString('hex')}`, createdAt: Date.now(), epoch: this.epoch }
+    if (epoch !== this.epoch || this.host.locked()) throw new DesktopControlError('The screen changed; take a new screenshot.', 409)
+    const stored: Frame = { ...frame, bitmap, id: `f${randomBytes(6).toString('hex')}`, createdAt: Date.now(), epoch }
     control.frames.push(stored)
     if (control.frames.length > MAX_FRAMES) control.frames.splice(0, control.frames.length - MAX_FRAMES)
     const png = this.host.encodePng(bitmap, { width: frame.width, height: frame.height })
@@ -579,7 +597,8 @@ export class DesktopControl {
     await writeFile(output, png, { flag: 'wx' })
     this.record(tabId, { command: 'screenshot', app, result: 'ok', message: `${frame.width}×${frame.height} frame ${stored.id}` })
     this.host.changed()
-    return { frameId: stored.id, width: frame.width, height: frame.height, path: output, kind: frame.kind, ...(frame.windowId ? { windowId: frame.windowId } : {}) }
+    return { frameId: stored.id, width: frame.width, height: frame.height, path: output, kind: frame.kind,
+      ...(frame.windowId ? { windowId: frame.windowId, ...windowCoverage(frame, frame.blank) } : {}) }
   }
 
   private async focus(tabId: string, control: TabControl, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -588,16 +607,20 @@ export class DesktopControl {
     if (!window) throw new DesktopControlError('That window is not open or not visible; run windows again.')
     const target = this.target(window)
     if ('blocked' in target) throw this.refuse(tabId, 'focus', undefined, DESKTOP_BLOCK_MESSAGES[target.blocked], 403)
+    this.checkListed(control, window)
     if (!control.limiter.take()) throw new DesktopControlError('Too many desktop actions; at most 10 a second.', 429)
     await this.approveApp(tabId, control, 'focus', target)
     const current = (await this.native.windows()).find(entry => entry.id === window.id)
     const checkedTarget = current && this.target(current)
-    if (!checkedTarget || 'blocked' in checkedTarget || checkedTarget.key !== target.key || current?.pid !== window.pid) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
+    if (!checkedTarget || 'blocked' in checkedTarget || checkedTarget.key !== target.key || !sameInstance(current, window)) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
     this.alive(tabId, control)
     const front = await this.native.focus(window.id)
+    const focused = (await this.native.windows()).find(entry => entry.id === window.id)
+    this.alive(tabId, control)
+    if (!focused || !sameInstance(focused, window) || this.blockReason(focused)) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
     this.record(tabId, { command: 'focus', app: target.name, result: front ? 'ok' : 'failed', message: front ? 'Brought to the front.' : 'Windows did not bring it to the front.' })
     this.host.changed()
-    return { focused: front, ...(front ? {} : { hint: 'Windows kept another window in front. Take a screenshot and click the window instead.' }) }
+    return { focused: front, ...(front ? {} : { hint: 'Windows kept another window in front. Check the window list before retrying.' }) }
   }
 
   private frameFor(tabId: string, control: TabControl, command: string, frameId: unknown): Frame {
@@ -619,16 +642,30 @@ export class DesktopControl {
   }
 
   private layout(windows: DesktopNativeWindow[]): Frame['layout'] {
-    return windows.filter(window => !window.clickThrough && !window.minimized).map(window => ({ id: window.id, pid: window.pid, bounds: window.bounds, opaque: window.opaque === true }))
+    return windows.filter(window => !window.clickThrough && !window.minimized)
+      .map(({ id, pid, processCreated, owner, bounds, opaque }) => ({ id, pid, processCreated, owner, bounds, opaque: opaque === true }))
+  }
+
+  private stableCrop(frame: Pick<Frame, 'windowId' | 'identity' | 'bounds' | 'layout' | 'blank'>, windows: DesktopNativeWindow[]): boolean {
+    const target = windows.find(window => window.id === frame.windowId)
+    if (!target || !this.inTarget(target, target, windows, frame.identity) ||
+        !sameWindowStack(frame.layout, this.layout(windows), target.id, frame.bounds)) return false
+    const masks = this.blankFor('window', windows, target, frame.identity).filter(rect => intersectRect(rect, frame.bounds))
+    const before = frame.blank.filter(rect => intersectRect(rect, frame.bounds))
+    return before.length === masks.length && before.every((rect, i) => sameRect(rect, masks[i]!))
   }
 
   /**
    * The window under the point must be the one the frame showed there, unmoved: pixels alone can't tell two windows of
    * the same app apart (two documents' identical title bars), so a window that now covers the point needs a new screenshot.
    */
-  private sameWindowAt(frame: Frame, hit: DesktopNativeWindow, point: { x: number; y: number }): boolean {
+  private sameWindowAt(frame: Frame, windows: DesktopNativeWindow[], hit: DesktopNativeWindow, point: { x: number; y: number }): boolean {
     const shown = frame.layout.find(window => rectContains(window.bounds, point))
-    return shown !== undefined && shown.id === hit.id && shown.pid === hit.pid && sameRect(shown.bounds, hit.bounds)
+    if (!shown || !sameInstance(shown, hit) || !sameRect(shown.bounds, hit.bounds)) return false
+    if (frame.kind === 'screen') return true
+    const target = windows.find(window => window.id === frame.windowId)
+    return !!target && sameInstance(frame.layout.find(entry => entry.id === target.id), target) &&
+      sameRect(target.bounds, frame.bounds) && shown.owner === hit.owner && this.inTarget(hit, target, windows, frame.identity)
   }
 
   /** The window under a point must be an approved app that the frame showed; returns it, approving it if needed. */
@@ -644,7 +681,7 @@ export class DesktopControl {
     if (frame.kind === 'window' && target.key !== frame.identity) {
       throw this.refuse(tabId, command, target.name, `The point is on another app’s window (${target.name}); take a screenshot of that window first.`, 409)
     }
-    if (!this.sameWindowAt(frame, hit, point)) throw this.refuse(tabId, command, target.name, 'A different window is at that point now; take a new screenshot.', 409)
+    if (!this.sameWindowAt(frame, windows, hit, point)) throw this.refuse(tabId, command, target.name, 'A different window is at that point. Focus the target and take a new screenshot.', 409)
     // Before the person is asked about the app: a point that will be refused anyway must not cost them a prompt, or
     // leave a grant behind.
     this.refuseHidden(tabId, command, frame, point, framePoint, target.name)
@@ -661,6 +698,9 @@ export class DesktopControl {
     // the same place: if it is not, a blocked window moved, opened or was uncovered near the point.
     if (maskInPatch(frame, frame.blank, patch) !== maskInPatch(frame, blank, patch)) return false
     const now = await this.host.capture(frame.bounds, { width: frame.width, height: frame.height }, blank)
+    if (framed && !this.stableCrop({ ...frame, layout: this.layout(windows), blank }, await this.native.windows())) {
+      throw new DesktopControlError('The screen changed; take a new screenshot.', 409)
+    }
     return patchesMatch(frame.bitmap, now, frame, patch)
   }
 
@@ -686,13 +726,17 @@ export class DesktopControl {
     if (frame.kind === 'window' && resolved.key !== frame.identity) {
       throw this.refuse(tabId, command, resolved.name, `The keyboard focus is in another app (${resolved.name}); focus the window from the screenshot first.`, 409)
     }
-    if ((frame.kind === 'window' && (foreground.id !== frame.windowId || !sameRect(foreground.bounds, frame.bounds))) || (windowId !== null && foreground.id !== windowId)) {
+    if ((frame.kind === 'window' && (foreground.id !== frame.windowId || !sameRect(foreground.bounds, frame.bounds) ||
+        !sameInstance(frame.layout.find(window => window.id === frame.windowId), foreground))) || (windowId !== null && foreground.id !== windowId)) {
       throw this.refuse(tabId, command, resolved.name, 'The keyboard focus moved to another window, or the window moved; take a new screenshot.', 409)
+    }
+    if (frame.kind === 'window' && frame.blank.length && windowCoverage(frame, frame.blank).coverage === 'full') {
+      throw this.refuse(tabId, command, resolved.name, 'The focused window was completely covered in the screenshot; take a new screenshot.', 409)
     }
     if (frame.kind === 'screen') {
       const seenIndex = frame.layout.findIndex(window => window.id === foreground.id)
       const seen = seenIndex >= 0 ? frame.layout[seenIndex] : undefined
-      if (!seen || seen.pid !== foreground.pid || !sameRect(foreground.bounds, seen.bounds)) {
+      if (!seen || !sameInstance(seen, foreground) || !sameRect(foreground.bounds, seen.bounds)) {
         throw this.refuse(tabId, command, resolved.name, 'The focused window opened, moved or resized since the screenshot; take a new screenshot.', 409)
       }
       const insideDisplay = foreground.bounds.x >= frame.bounds.x
@@ -759,7 +803,7 @@ export class DesktopControl {
       // focus, and any key (a letter, or Ctrl+V of a clipboard Copilot set) can enter text, so `key` is checked too.
       const ready = async (): Promise<DesktopNativeFocus> => {
         const now = this.keyboardTarget(tabId, command, frame, await this.native.windows(), await this.native.foreground(), resolved.window.id)
-        if (now.key !== resolved.key || now.window.pid !== resolved.window.pid) throw this.refuse(tabId, command, now.name, 'The focused app changed; take a new screenshot.', 409)
+        if (now.key !== resolved.key || !sameInstance(now.window, resolved.window)) throw this.refuse(tabId, command, now.name, 'The focused app changed; take a new screenshot.', 409)
         const focused = await this.native.focused().catch(() => UNKNOWN_FOCUS)
         if (focused.pid !== now.window.pid) throw this.refuse(tabId, command, now.name, 'Desktop control could not tell which control has the keyboard focus, so it did not type.', 409)
         if (focused.password !== false) throw this.refuse(tabId, command, now.name, 'The focused control is a password field (or could not be checked), so desktop control did not type. Ask the user to enter it.', 403)
@@ -791,12 +835,12 @@ export class DesktopControl {
     } else {
       const point = checked(() => framePointToScreen(frame, body.x, body.y))
       target = await this.pointTarget(tabId, control, command, frame, windows, point, { x: body.x as number, y: body.y as number })
-      if (command === 'click' || command === 'scroll' || command === 'drag') {
+      if (command === 'click' || command === 'scroll' || command === 'drag' || command === 'move') {
         windows = await this.native.windows()
         this.alive(tabId, control)
         const hit = this.hitTest(windows, point)
         const current = hit && this.target(hit)
-        if (!current || 'blocked' in current || current.key !== target.key || !this.sameWindowAt(frame, current.window, point)) {
+        if (!current || 'blocked' in current || current.key !== target.key || !this.sameWindowAt(frame, windows, current.window, point)) {
           throw this.refuse(tabId, command, target.name, 'The screen changed; take a new screenshot.', 409)
         }
         if (!await this.patchUnchanged(frame, windows, body.x as number, body.y as number)) {
@@ -810,7 +854,7 @@ export class DesktopControl {
         for (const { at, windowId } of points) {
           const hit = this.hitTest(now, at)
           const current = hit ? this.target(hit) : null
-          if (!current || 'blocked' in current || current.window.id !== windowId || !this.sameWindowAt(frame, current.window, at)) {
+          if (!current || 'blocked' in current || current.window.id !== windowId || !this.sameWindowAt(frame, now, current.window, at)) {
             throw this.refuse(tabId, command, target.name, 'The screen changed; take a new screenshot.', 409)
           }
         }
@@ -842,7 +886,7 @@ export class DesktopControl {
         if (frame.kind === 'window' && endTarget.key !== frame.identity) {
           throw this.refuse(tabId, command, endTarget.name, `The drag would end on another app’s window (${endTarget.name}); take a screenshot of that window first.`, 409)
         }
-        if (!this.sameWindowAt(frame, endTarget.window, to)) throw this.refuse(tabId, command, endTarget.name, 'A different window is where the drag ends now; take a new screenshot.', 409)
+        if (!this.sameWindowAt(frame, windows, endTarget.window, to)) throw this.refuse(tabId, command, endTarget.name, 'A different window is where the drag ends now; take a new screenshot.', 409)
         this.refuseHidden(tabId, command, frame, to, { x: body.toX as number, y: body.toY as number }, endTarget.name, 'The point where the drag ends')
         await this.approveApp(tabId, control, command, endTarget)
         // After the approval, which may have waited for the person: a dialog can have opened inside either window in

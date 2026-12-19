@@ -14,7 +14,7 @@ const OWN = 'C:\\Program Files\\Copilot CLI Desktop\\Copilot CLI Desktop.exe'
 const NOTEPAD = 'C:\\Windows\\notepad.exe'
 
 function window(id: string, programPath: string, bounds: DesktopRect, extra: Partial<DesktopNativeWindow> = {}): DesktopNativeWindow {
-  return { id, pid: Number(id), title: `${id} title`, className: 'Window', bounds, minimized: false, clickThrough: false, toolWindow: false, owner: null, programPath, aumid: null, elevated: false, ...extra }
+  return { id, pid: Number(id), processCreated: '133700000000000001', title: `${id} title`, className: 'Window', bounds, minimized: false, clickThrough: false, toolWindow: false, owner: null, programPath, aumid: null, elevated: false, ...extra }
 }
 
 class FakeNative implements DesktopNativeLayer {
@@ -349,6 +349,99 @@ test('a click goes only to the window the frame showed at that point, not to ano
   h.native.list.unshift(window('12', NOTEPAD, { x: 100, y: 100, width: 400, height: 300 }, { className: 'Notepad', pid: 11 }))
   await refused(h.control.handle('tab', 'click', { frameId, x: 380, y: 20 }), /different window/)
   await refused(h.control.handle('tab', 'drag', { frameId, x: 380, y: 20, toX: 10, toY: 10 }), /different window/)
+  assert.deepEqual(h.native.actions, [])
+})
+
+test('a same-app sibling covering a window before capture is masked and cannot receive pointer actions', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  const target = h.native.list[0]!
+  const overlap = { x: 300, y: 100, width: 300, height: 300 }
+  let masks: DesktopRect[] = []
+  h.host.capture = async (_, size, blank) => { masks = blank; return Buffer.alloc(size.width * size.height * 4, 200) }
+  for (const pid of [11, 12]) {
+    h.native.list = [window('12', NOTEPAD, overlap, { pid }), target]
+    const shot = await h.control.handle('tab', 'screenshot', { target: target.id })
+    assert.deepEqual(masks, [overlap])
+    assert.equal(shot.coverage, 'partial')
+    assert.equal(shot.maskedPixels, 200 * 300)
+    assert.match(String(shot.hint), /focus/i)
+    const hidden = { frameId: shot.frameId, x: 300, y: 100 }
+    for (const command of ['click', 'move', 'scroll', 'drag']) {
+      await refused(h.control.handle('tab', command, { ...hidden, dy: 1, toX: 50, toY: 100 }), /different window/)
+    }
+    await refused(h.control.handle('tab', 'drag', { ...hidden, x: 50, toX: 300, toY: 100 }), /different window/)
+    assert.deepEqual(h.native.actions, [])
+    await h.control.handle('tab', 'click', { ...hidden, x: 50 })
+    assert.deepEqual(h.native.actions.splice(0), ['click 150,200 left 1'])
+    // Reset the action limiter between the two instances.
+    await h.control.disable('tab')
+    await notepadReady(h)
+  }
+  h.native.list = [window('12', NOTEPAD, overlap), window('13', NOTEPAD, { ...overlap, x: 50 }), target]
+  const shot = await h.control.handle('tab', 'screenshot', { target: target.id })
+  assert.equal(shot.coverage, 'full')
+  assert.equal(shot.maskedPixels, 400 * 300)
+  await refused(h.control.handle('tab', 'click', { frameId: shot.frameId, x: 1, y: 1 }), /different window/)
+  h.native.list = [target]
+  await refused(h.control.handle('tab', 'key', { frameId: shot.frameId, chord: 'a' }), /completely covered/)
+})
+
+test('only a verified owner chain to the target admits a popup, including on final dispatch', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  const target = h.native.list[0]!
+  const menu = window('20', NOTEPAD, { x: 150, y: 150, width: 80, height: 80 }, { pid: 11, owner: '21' })
+  const dialog = window('21', NOTEPAD, { x: 150, y: 250, width: 80, height: 80 }, { pid: 11, owner: '11' })
+  h.native.list = [menu, dialog, target]
+  const shot = await h.control.handle('tab', 'screenshot', { target: target.id })
+  assert.equal(shot.coverage, 'clear')
+  const point = { frameId: shot.frameId, x: 80, y: 80 }
+  await h.control.handle('tab', 'click', point)
+  assert.deepEqual(h.native.actions.splice(0), ['click 180,180 left 1'])
+  h.native.list = [menu, { ...dialog, owner: null }, target]
+  await refused(h.control.handle('tab', 'click', point), /different window/)
+  for (const extra of [{ owner: '20' }, { owner: '99' }, { pid: 22 }, { processCreated: '133700000000000002' },
+    { processCreated: null }, { className: 'ConsoleWindowClass' }]) {
+    h.native.list = [menu, { ...dialog, ...extra }, target]
+    assert.equal((await h.control.handle('tab', 'screenshot', { target: '11' })).coverage, 'partial')
+  }
+  h.native.list = [{ ...menu, owner: '99' }, { ...target, owner: '99' }]
+  assert.equal((await h.control.handle('tab', 'screenshot', { target: '11' })).coverage, 'partial')
+  h.native.list = [{ ...menu, owner: '11', aumid: 'Test.App' }, { ...target, aumid: 'Test.App' }]
+  h.answers.push('session')
+  assert.equal((await h.control.handle('tab', 'screenshot', { target: '11' })).coverage, 'partial')
+})
+
+test('a recycled process or a sibling arriving during capture invalidates the window frame', async t => {
+  const h = await harness(t)
+  const frameId = await notepadReady(h)
+  const target = h.native.list[0]!
+  h.native.list = [{ ...target, processCreated: '133700000000000002' }]
+  await refused(h.control.handle('tab', 'click', { frameId, x: 10, y: 20 }), /different window/)
+  await refused(h.control.handle('tab', 'key', { frameId, chord: 'a' }), /keyboard focus moved/)
+  assert.deepEqual(h.native.actions, [])
+  const capture = h.host.capture
+  h.host.capture = async (...args) => {
+    h.native.list.unshift(window('12', NOTEPAD, target.bounds))
+    return capture(...args)
+  }
+  await refused(h.control.handle('tab', 'screenshot', { target: '11' }), /changed during capture/)
+})
+
+test('window process metadata is withheld for blocked windows and blocked owners', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  const target = h.native.list[0]!
+  h.native.list = [{ ...target, owner: '12' }, window('12', OWN, target.bounds)]
+  const { windows } = await h.control.handle('tab', 'windows', {}) as { windows: Record<string, unknown>[] }
+  assert.equal(windows[0]!.pid, 11)
+  assert.equal(windows[0]!.owner, null)
+  assert.equal(windows[0]!.processCreated, target.processCreated)
+  for (const field of ['processCreated', 'pid', 'bounds', 'owner']) assert.equal(field in windows[1]!, false)
+  h.native.list = [{ ...target, processCreated: '133700000000000002' }]
+  await refused(h.control.handle('tab', 'focus', { windowId: target.id }), /run windows again/)
+  await refused(h.control.handle('tab', 'screenshot', { target: target.id }), /run windows again/)
   assert.deepEqual(h.native.actions, [])
 })
 

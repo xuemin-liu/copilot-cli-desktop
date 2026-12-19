@@ -62,6 +62,7 @@
     "cli": "npm run build && node dist/src/cli/cli.js",
     "cli:smoke": "npm run build && node dist/scripts/cli-smoke.js",
     "desktop-control:check": "npm run build && node scripts/desktop-control-check.mjs",
+    "desktop-session:check": "npm run build && node scripts/tool-window-check.mjs --desktop-control",
     "browser-certificate:check": "npm run build && node scripts/browser-certificate-check.mjs && node scripts/electron-side-chat-check.mjs --browser-certificate",
     "browser-discovery:check": "npm run build && node scripts/browser-discovery-check.mjs",
     "recording:check": "npm run build && node scripts/browser-recording-check.mjs",

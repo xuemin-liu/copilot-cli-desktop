@@ -213,6 +213,9 @@ function save() { var fso = new ActiveXObject("Scripting.FileSystemObject"); var
       control.invalidateFrames()
       await refusedWith(/screen changed/, 'click', shot.frameId, '5', '5')
 
+      const { checkOverlap } = await import('./desktop-overlap-check.mjs')
+      await checkOverlap({ folder, until, ok, refusedWith })
+
       // The stop key turns control off everywhere.
       await native.key([0x11, 0x12, 0x10, 0x58])
       await until(async () => control.enabledTabs().length === 0, 'stop key turns control off')

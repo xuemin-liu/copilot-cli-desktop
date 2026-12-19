@@ -103,6 +103,17 @@ if (!process.versions.electron) {
     const closed = window => waitFor(() => window.isDestroyed(), 'window closes')
     const result = {}
     await until('document.querySelector(".session-pane")', 'initial CLI tab')
+    if (process.argv.includes('--desktop-control')) {
+      try {
+        const { checkDesktopSessions } = await import('./desktop-session-check.mjs')
+        await checkDesktopSessions({ win, ui, run, until, waitFor, p1, workspace, directory })
+      } finally {
+        model.closeAllConnections()
+        model.close()
+        app.quit()
+      }
+      return
+    }
     if (process.argv.includes('--documents')) {
       try {
         const { checkDocuments } = await import('./document-windows-check.mjs')

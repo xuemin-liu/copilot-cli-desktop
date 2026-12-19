@@ -40,6 +40,21 @@ apply to running it):
 | `type <frameId> -File text.txt` | Type a file's text (UTF-8, at most 4 KiB) into the focused control |
 | `key <frameId> <chord>` | One key or chord, such as `enter` or `ctrl+s`, from a fixed list |
 
+### When two worktrees open the same program
+
+Use `windows` to identify the instance. Eligible windows include a process ID (`pid`), its creation time
+(`processCreated`, an exact Windows FILETIME string), screen bounds and an owner ID when available. These help
+match a known launch. A shared title or an app that forwards to another process can leave the choice ambiguous.
+Ask the user which window to use if you cannot distinguish them.
+
+A window screenshot crops what is on screen. Desktop paints over unrelated windows in front, including other
+documents in the same process. A popup can be used in the crop only if its chain of owners leads back to that
+window in the same process instance. If ownership cannot be verified, as with some packaged apps and menus,
+target the dialog separately. The result gives `maskedPixels` and `coverage` (`clear`, `partial` or `full`).
+If the area you need is hidden, use `focus` with the target ID, verify it came to the front and take a fresh
+screenshot. Physical desktop control still belongs to one session at a time. Other sessions can keep running
+tests that interact directly with their own application.
+
 Every input names the screenshot it was planned from. Before acting, the app checks that the screenshot is less than
 30 seconds old when the input request starts and that the screen hasn't locked or changed since. Time spent in the
 approval dialog is excluded for that request's final age check. For a point, it also checks that the window under
