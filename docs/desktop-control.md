@@ -47,7 +47,7 @@ function Invoke-DesktopQueue {
 $turn = Invoke-DesktopQueue acquire | ConvertFrom-Json
 if ($turn.state -ne 'active') { throw 'Do not launch the GUI' }
 try {
-  # The test must wait for its windows to close, including on failure.
+  # For a suite under 30 minutes that closes its windows even on failure.
   & .\run-gui-test.ps1
 } finally {
   Invoke-DesktopQueue release $turn.ticket
@@ -56,7 +56,11 @@ try {
 
 Allow enough shell time for the queue and test. The helper polls automatically for up to one hour.
 A waiting helper that stops polling loses its place after a minute. An active reservation expires after
-30 minutes without desktop actions. For longer tests, repeat `acquire` before expiry to renew the same turn.
+30 minutes without desktop actions. For longer tests, renew with the original ticket while waiting for the
+test process. For example, inside the `try` block use
+`while (-not $process.WaitForExit(60000)) { Invoke-DesktopQueue acquire $turn.ticket | Out-Null }`.
+Stop and clean up your test process in `finally` if renewal fails. A stale ticket cannot rejoin or release a
+newer turn. Lock, sleep or an emergency stop revokes the reservation and can leave unmanaged windows open.
 Checking `status` does not renew it. Close test apps before **Release** or **Turn off**. The stop key also
 ends reservations and waits in the Desktop process handling the shortcut. When Desktop exits, Windows
 reclaims its tickets. Other instances can proceed.
@@ -74,7 +78,7 @@ apply to running it):
 | Command | Does |
 |---|---|
 | `status` | Queue state and position, whether control is on, the stop key, approved apps and the displays |
-| `acquire` | Wait for an exclusive GUI test turn, or renew the current one |
+| `acquire [ticket]` | Wait for an exclusive GUI test turn. Supply the original ticket to renew only that turn. |
 | `cancel` | Leave the queue while waiting |
 | `release [ticket]` | End this session’s reservation and revoke control. Supplying the ticket prevents releasing a later turn. |
 | `windows` | Visible windows: id, app, title and whether each is approved, needs approval or is blocked |

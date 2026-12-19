@@ -68,7 +68,7 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
       <span className="desktop-control-spacer" />
       {virtual && enabled && !view!.paused && <button type="button" disabled={pending} onClick={() => run(() => window.copilotDesktop.desktopControlPause(tab.id))}>Pause</button>}
       {enabled && view!.paused && <button type="button" disabled={pending} onClick={() => run(() => window.copilotDesktop.desktopControlResume(tab.id))}>Resume</button>}
-      {queue && !enabled && <button type="button" onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, false))}>
+      {queue && !enabled && <button type="button" disabled={pending && !waiting} onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, false))}>
         {waiting ? 'Cancel wait' : 'Release'}
       </button>}
       {!waiting && <button type="button" className={enabled ? 'danger-button' : ''} disabled={pending || (!enabled && unavailable !== null)}

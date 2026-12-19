@@ -40,9 +40,9 @@ try {
   if ($PSBoundParameters.ContainsKey('File') -and $Command -ne 'type') { throw 'File is only used by type.' }
   $body = @{}
   switch ($Command) {
-    { $_ -in 'status','acquire','cancel' } { if ($Arguments.Count -ne 0) { Use $Command } }
-    'release' {
-      if ($Arguments.Count -gt 1) { Use 'release [ticket]' }
+    { $_ -in 'status','cancel' } { if ($Arguments.Count -ne 0) { Use $Command } }
+    { $_ -in 'acquire','release' } {
+      if ($Arguments.Count -gt 1) { Use ($Command + ' [ticket]') }
       if ($Arguments.Count) { $body.ticket = $Arguments[0] }
     }
     'windows' { if ($Arguments.Count -ne 0) { Use 'windows' } }
@@ -152,7 +152,8 @@ function Invoke-DesktopQueue {
 $turn = Invoke-DesktopQueue acquire | ConvertFrom-Json
 if ($turn.state -ne 'active') { throw 'Do not launch the GUI' }
 try {
-  # Launch the test here, inspect it and wait for completion.
+  # Launch the test here. Keep a blocking run under 30 minutes or renew while waiting:
+  # while (-not $process.WaitForExit(60000)) { Invoke-DesktopQueue acquire $turn.ticket | Out-Null }
 } finally {
   # Close only your test windows and wait for them to exit BEFORE releasing.
   Invoke-DesktopQueue release $turn.ticket
@@ -161,7 +162,8 @@ try {
 
 For interactive testing keep the same turn through screenshots and cleanup. Use status to check queue state,
 cancel to leave a wait and release after cleanup even on failure. A turn expires after 30 minutes without
-desktop actions. Repeat acquire to renew before expiry. A reservation grants no screen or input permissions.
+desktop actions. Renew with the original ticket. If renewal fails, the screen locks or the user stops
+the session, stop testing and clean up immediately. A reservation grants no screen or input permissions.
 If a harness already queues its own Desktop controller, let it acquire its turn. Holding an outer turn
 while waiting for that separate controller will deadlock the test.
 

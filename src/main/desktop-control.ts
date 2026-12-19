@@ -212,11 +212,13 @@ export class DesktopControl {
   }
 
   disable(tabId: string): Promise<void> {
+    const turn = this.tabs.get(tabId)?.turn
     return this.serial(async () => {
       const control = this.tabs.get(tabId)
-      const waiting = control?.turn?.state === 'waiting'
-      const reservation = control?.scope === 'off' && control.turn?.explicit && !control.action
-      if (control && !waiting && !reservation) control.promptsBlocked = true
+      if (!control || control.turn !== turn || (!turn && !control.action && control.scope === 'off')) return
+      const waiting = turn?.state === 'waiting'
+      const reservation = control.scope === 'off' && turn?.explicit
+      if (!waiting && !reservation) control.promptsBlocked = true
       await this.disableNow(tabId, waiting ? 'GUI queue wait canceled.' : reservation ? 'Desktop released.' : 'Desktop control turned off.')
     })
   }
@@ -427,7 +429,12 @@ export class DesktopControl {
     const control = this.tabs.get(tabId)
     if (!control) throw new DesktopControlError('Desktop control is unavailable for this session. Check Settings and restart an eligible session.', 409)
     if (!COMMANDS.has(command)) throw new DesktopControlError(`Unknown desktop command: ${command}`, 404)
-    const refusal = this.host.sessionRefusal(tabId)
+    // Cleanup after expiry, lock or stop must not fail the test or revoke a newer reservation.
+    if (command === 'release' && body.ticket !== undefined && body.ticket !== control.turn?.id) {
+      return { queue: this.view(tabId).queue ?? null, released: false }
+    }
+    // acquire validates eligibility inside admit so a refused poll can drop its waiting ticket.
+    const refusal = command === 'acquire' ? null : this.host.sessionRefusal(tabId)
     if (refusal) throw new DesktopControlError(refusal, 403)
     if (command === 'status') {
       const status = control.scope === 'off' ? { enabled: false, canRequest: !control.promptsBlocked, session: this.host.sessionTitle(tabId) } : this.status(tabId, control)
@@ -435,7 +442,6 @@ export class DesktopControl {
     }
     if (command === 'release' || command === 'cancel') {
       const turn = control.turn
-      if (body.ticket !== undefined && turn?.id !== body.ticket) throw new DesktopControlError('This reservation has ended.', 409)
       if (turn) await this.serial(async () => {
         if (this.tabs.get(tabId)?.turn !== turn) return
         if (command === 'cancel' && turn.state !== 'waiting') throw new DesktopControlError('Already active. Close the test windows and release.', 409)
@@ -453,8 +459,8 @@ export class DesktopControl {
     control.action = signal
     control.approvalWaitMs = 0
     let keepFrame: Frame | undefined
+    const alreadyActive = control.turn?.state === 'active'
     try {
-      const alreadyActive = control.turn?.state === 'active'
       const turn = await this.admit(tabId, control, command === 'acquire')
       this.alive(tabId, control)
       if (command === 'acquire') {
@@ -484,6 +490,12 @@ export class DesktopControl {
         default: return await this.input(tabId, control, command, body)
       }
     } catch (error) {
+      // A failed poll ends the helper. The inactivity timeout is only for callers that disappear.
+      if (command === 'acquire' && !alreadyActive && this.tabs.get(tabId) === control && control.turn) {
+        if (control.idleTimer) clearTimeout(control.idleTimer)
+        control.idleTimer = null
+        this.dropTurn(control)
+      }
       if (error instanceof DesktopControlError && !(error as { logged?: boolean }).logged) this.record(tabId, { command, result: 'refused', message: error.message })
       else if (!(error instanceof DesktopControlError)) this.record(tabId, { command, result: 'failed', message: error instanceof Error ? error.message : String(error) })
       this.host.changed()

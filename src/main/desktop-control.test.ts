@@ -297,7 +297,7 @@ test('a GUI reservation survives one-time access without granting or retaining d
   assert.deepEqual(await control.handle('b', 'acquire', { ticket: second.ticket }), second)
   await control.handle('tab', 'release', { ticket: first.ticket })
   assert.equal((await control.handle('b', 'acquire', { ticket: second.ticket })).state, 'active')
-  await refused(control.handle('b', 'release', { ticket: first.ticket }), /ended/)
+  assert.equal((await control.handle('b', 'release', { ticket: first.ticket })).released, false)
   assert.equal(control.view('b').queue?.state, 'active')
 })
 
@@ -313,6 +313,55 @@ test('canceling a middle ticket preserves FIFO and a stale poll cannot rejoin', 
   assert.equal((await control.handle('c', 'acquire', {})).position, 2)
   await control.forget('tab')
   assert.equal((await control.handle('c', 'acquire', {})).state, 'active')
+})
+
+test('a failed poll at the front releases the ticket immediately and leaves the next waiter eligible', async t => {
+  const { control, native } = await harness(t)
+  await control.register('b')
+  await control.register('c')
+  await control.handle('tab', 'acquire', {})
+  const b = await control.handle('b', 'acquire', {})
+  const c = await control.handle('c', 'acquire', {})
+  await control.handle('tab', 'release', {})
+  native.desktopAvailable = async () => false
+  await refused(control.handle('b', 'acquire', { ticket: b.ticket }), /unavailable/)
+  assert.equal(control.view('b').queue, undefined)
+  native.desktopAvailable = async () => true
+  assert.equal((await control.handle('c', 'acquire', { ticket: c.ticket })).state, 'active')
+})
+
+test('repeated panel release and cancel do not block future requests', async t => {
+  const { control } = await harness(t)
+  await control.register('b')
+  await control.handle('tab', 'acquire', {})
+  await control.handle('b', 'acquire', {})
+  await control.handle('b', 'cancel', {})
+  await control.disable('b')
+  assert.equal(control.view('b').promptsBlocked, false)
+  await control.handle('tab', 'release', {})
+  await control.disable('tab')
+  assert.equal((await control.handle('tab', 'acquire', {})).state, 'active')
+  await Promise.all([control.disable('tab'), control.disable('tab')])
+  assert.equal(control.view('tab').promptsBlocked, false)
+})
+
+test('a long test can renew only its own turn and late cleanup is harmless after lock or replacement', async t => {
+  const { control } = await harness(t)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const first = await control.handle('tab', 'acquire', {})
+  const original = { ticket: first.ticket }
+  t.mock.timers.tick(25 * 60_000)
+  assert.deepEqual(await control.handle('tab', 'acquire', original), first)
+  t.mock.timers.tick(10 * 60_000)
+  await control.register('tab')
+  assert.equal(control.view('tab').queue?.state, 'active')
+  await control.disableAll('Screen locked.')
+  assert.equal((await control.handle('tab', 'release', original)).released, false)
+  await refused(control.handle('tab', 'acquire', original), /ended/)
+  assert.equal(control.view('tab').queue, undefined)
+  const next = await control.handle('tab', 'acquire', {})
+  assert.equal((await control.handle('tab', 'release', original)).released, false)
+  assert.deepEqual(await control.handle('tab', 'acquire', {}), next)
 })
 
 test('abandoned helper waits expire separately from idle reservations', async t => {

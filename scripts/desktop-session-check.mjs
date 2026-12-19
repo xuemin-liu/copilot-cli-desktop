@@ -97,6 +97,7 @@ export async function checkDesktopSessions({ win, ui, run, until, waitFor, p1, w
     const testWindow = async (id, inspect) => {
       const turn = await helper(id, 'acquire')
       assert.equal(turn.state, 'active')
+      assert.deepEqual(await helper(id, 'acquire', turn.ticket), turn)
       const app = spawn(join(directory, 'WorktreeCheck.exe'), ['cover'], { cwd: directory, stdio: 'ignore' })
       events.push('start ' + id)
       try {
@@ -107,6 +108,7 @@ export async function checkDesktopSessions({ win, ui, run, until, waitFor, p1, w
         await exited
         events.push('closed ' + id)
         await helper(id, 'release', turn.ticket)
+        assert.equal((await helper(id, 'release', turn.ticket)).released, false)
       }
     }
     const visible = async (id, pid) => waitFor(async () => (await helper(id, 'windows')).windows
