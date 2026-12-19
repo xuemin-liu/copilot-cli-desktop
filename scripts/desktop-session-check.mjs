@@ -50,6 +50,10 @@ export async function checkDesktopSessions({ win, ui, run, until, waitFor, p1, w
   assert.ok(launch)
   const folder = join(root, launch, first)
   const enabled = async id => (await state()).desktopControl[id]?.enabled
+  if (process.platform === 'linux') {
+    const { checkVirtualDisplays } = await import('./linux-gui-check.mjs')
+    return checkVirtualDisplays({ first, click, panel, enabled, settings, create, state, invoke, waitFor, until, run, directory, win, workspace })
+  }
   await click(first, 'Turn on')
   await waitFor(() => enabled(first), 'turn on from the live panel')
   assert.equal(process.platform, 'win32')

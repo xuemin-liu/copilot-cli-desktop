@@ -2380,6 +2380,10 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .desktop-control-log-refused { color: #f2c25b; }
 .desktop-control-log-failed { color: #ffb3bb; }
 .desktop-control-panel .danger-button { background: #5a1f22; border-color: #7d2c30; color: #ffd0cc; }
+.desktop-control-evidence { display: grid; grid-template-columns: min(38%, 256px) minmax(0, 1fr); gap: 12px; align-items: start; }
+.desktop-control-evidence .desktop-control-log { max-height: 176px; }
+.desktop-control-preview { display: grid; gap: 3px; margin: 0; color: #9ca4b3; min-width: 0; }
+.desktop-control-preview img { display: block; width: 100%; max-height: 160px; object-fit: contain; object-position: left; }
 .needs-you, .workflow-automations { flex: 0 0 auto; max-height: 30vh; overflow: auto; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .workflow-automations ul { list-style: none; margin: 4px 0; padding: 0; }
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }

@@ -328,6 +328,9 @@ export interface CopilotResolution {
 }
 
 export interface DesktopControlTabView {
+  virtual?: boolean
+  /** Only metadata is broadcast. Each image is fetched from the owning session. */
+  preview?: { id: string; at: string }
   enabled: boolean
   promptsBlocked: boolean
   paused: boolean

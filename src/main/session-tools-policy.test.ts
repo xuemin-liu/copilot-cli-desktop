@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+
+test('desktop control requires a native local Copilot session with known shell permissions', () => {
+  for (const sessionPermissionPreset of ['default', 'trusted-directory', 'full-auto', 'full-access'] as const) {
+    assert.equal(sessionDesktopAllowed({ sessionPermissionPreset }), true)
+  }
+  const denied: SessionToolsPolicy[] = [{ cli: 'claude' }, { cli: 'codex' }, { cli: 'antigravity' },
+    { otherCliConfig: { approval: 'allow-all' } }, { wslDistro: 'Ubuntu' }, { remote: true }, { sideChat: true },
+    { reviewer: true }, { tempReviewer: { seatId: 'a' } as NonNullable<SessionToolsPolicy['tempReviewer']> }, { sessionPermissionPreset: 'read-only' }]
+  for (const extra of denied) assert.equal(sessionDesktopAllowed({ sessionPermissionPreset: 'default', ...extra }), false)
+  assert.equal(sessionDesktopAllowed({}), false)
+  assert.equal(sessionDesktopAllowed(undefined), false)
+})
 
 test('copying Windows skills requires a live, unrestricted Copilot session in WSL', () => {
   const tab = { status: 'running', wslDistro: 'Rocky10', sessionPermissionPreset: 'default' } as const

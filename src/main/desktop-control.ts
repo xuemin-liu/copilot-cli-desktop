@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { createServer, type IncomingMessage, type Server } from 'node:http'
+import { DesktopControlError, DesktopEndpoint } from './desktop-endpoint.js'
 import { join, win32 } from 'node:path'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { validateBrowserScreenshotPath } from '../cli/browser-control.js'
@@ -99,9 +99,7 @@ interface TabControl {
   limiter: DesktopRateLimiter
 }
 
-export class DesktopControlError extends Error {
-  constructor(message: string, readonly status = 400) { super(message) }
-}
+export { DesktopControlError } from './desktop-endpoint.js'
 
 const IDLE_MS = 30 * 60_000
 const RECENT_INPUT_MS = 1_500
@@ -112,7 +110,6 @@ const TYPE_CHUNK = 32
 const FOCUS_MOVE_MS = 1_000
 const FOCUS_POLL_MS = 50
 const UNKNOWN_FOCUS: DesktopNativeFocus = { pid: null, password: null, id: null }
-const MAX_BODY = 64 * 1024
 const COMMANDS = new Set(['status', 'windows', 'screenshot', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'focus'])
 
 interface Target { window: DesktopNativeWindow; identity: DesktopAppIdentity; key: string; name: string }
@@ -129,8 +126,7 @@ export function desktopControlStatePath(folder: string): string {
 export class DesktopControl {
   private readonly tabs = new Map<string, TabControl>()
   private readonly logs = new Map<string, DesktopControlLogEntry[]>()
-  private server: Server | null = null
-  private serverStart: Promise<number> | null = null
+  private readonly endpoint = new DesktopEndpoint(this, message => this.host.log(message))
   private epoch = 0
   private monitorRunning = false
   /** Turning control on or off, one at a time, so two sessions can't both become the owner. */
@@ -179,7 +175,7 @@ export class DesktopControl {
   }
 
   private async publishToken(tabId: string, token: string): Promise<void> {
-    const port = await this.startServer()
+    const port = await this.endpoint.start()
     await writeFileAtomic(desktopControlStatePath(this.host.sessionFolder(tabId)), JSON.stringify({ pid: process.pid, port, token }))
   }
 
@@ -314,10 +310,7 @@ export class DesktopControl {
 
   async dispose(): Promise<void> {
     await Promise.all([...this.tabs.keys()].map(id => this.forget(id)))
-    const server = this.server
-    this.server = null
-    this.serverStart = null
-    if (server) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) }
+    await this.endpoint.dispose()
     await this.native.dispose().catch(() => {})
   }
 
@@ -948,62 +941,6 @@ export class DesktopControl {
   tokenTab(authorization: string): string | null {
     for (const [tabId, control] of this.tabs) if (constantTimeTokenEqual(authorization, `Bearer ${control.token}`)) return tabId
     return null
-  }
-
-  private startServer(): Promise<number> {
-    if (this.serverStart) return this.serverStart
-    this.serverStart = new Promise<number>((resolve, reject) => {
-      const server = createServer((request, response) => { void this.serve(server, request, response) })
-      server.once('error', reject)
-      server.listen(0, '127.0.0.1', () => {
-        this.server = server
-        resolve((server.address() as { port: number }).port)
-      })
-    }).catch(error => { this.serverStart = null; throw error })
-    return this.serverStart
-  }
-
-  private async serve(server: Server, request: IncomingMessage, response: import('node:http').ServerResponse): Promise<void> {
-    const send = (status: number, body: unknown): void => {
-      if (response.headersSent || response.destroyed) return
-      response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      response.end(JSON.stringify(body))
-    }
-    const port = (server.address() as { port: number } | null)?.port
-    // No CORS; refuse browser-originated requests and DNS rebinding before authenticating.
-    if (request.headers.origin || request.headers.host !== `127.0.0.1:${port}`) { send(403, { message: 'Forbidden' }); return }
-    const tabId = this.tokenTab(request.headers.authorization ?? '')
-    if (!tabId) { send(401, { message: 'Desktop control is off for this session, or the request is not authorized.' }); return }
-    const control = this.tabs.get(tabId)!
-    const match = /^\/desktop\/([a-z]+)$/.exec(request.url ?? '')
-    if (!match) { send(404, { message: 'Unknown desktop route' }); return }
-    if (request.method !== 'POST') { send(405, { message: 'Desktop commands use POST.' }); return }
-    if (!/^application\/json\b/i.test(request.headers['content-type'] ?? '')) { send(415, { message: 'Desktop commands use JSON.' }); return }
-    const chunks: Buffer[] = []
-    let size = 0
-    for await (const chunk of request) {
-      size += (chunk as Buffer).length
-      if (size > MAX_BODY) { send(413, { message: 'Request too large.' }); return }
-      chunks.push(chunk as Buffer)
-    }
-    let body: unknown
-    try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {} }
-    catch { send(400, { message: 'Invalid JSON.' }); return }
-    if (!body || typeof body !== 'object' || Array.isArray(body)) { send(400, { message: 'Invalid request.' }); return }
-    const client = new AbortController()
-    response.once('close', () => client.abort())
-    if (response.destroyed) return
-    try {
-      this.alive(tabId, control)
-      if (this.tokenTab(request.headers.authorization ?? '') !== tabId) throw new DesktopControlError('Desktop control authorization changed.', 401)
-      send(200, await this.handle(tabId, match[1]!, body as Record<string, unknown>, client.signal))
-    } catch (error) {
-      if (error instanceof DesktopControlError) send(error.status, { message: error.message })
-      else {
-        this.host.log(`Desktop control failed: ${String(error)}`)
-        send(500, { message: error instanceof Error ? error.message : 'Desktop control failed.' })
-      }
-    }
   }
 }
 

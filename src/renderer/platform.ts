@@ -7,6 +7,7 @@ export const isMac = /Macintosh|Mac OS X/.test(agent) || nodePlatform === 'darwi
 
 /** Whether the app runs on Windows, the only platform with migration, DPAPI and an elevation check. */
 export const isWindows = /Windows/.test(agent) || nodePlatform === 'win32'
+export const isLinux = /Linux/.test(agent) || nodePlatform === 'linux'
 
 /** What the platform calls the place deleted files go. */
 export const TRASH_LABEL = isWindows ? 'Recycle Bin' : 'Trash'

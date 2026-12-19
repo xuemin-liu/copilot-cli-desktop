@@ -226,6 +226,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   setCodexTerminalAccess: (id, enabled) => ipcRenderer.invoke('desktop:codex-terminal-access', id, enabled),
   desktopControlSet: (tabId, enabled) => ipcRenderer.invoke('desktop:desktop-control-set', tabId, enabled),
   desktopControlResume: (tabId) => ipcRenderer.invoke('desktop:desktop-control-resume', tabId),
+  desktopControlPause: (tabId) => ipcRenderer.invoke('desktop:desktop-control-pause', tabId),
+  desktopControlPreview: (tabId, frame) => ipcRenderer.invoke('desktop:desktop-control-preview', tabId, frame),
   desktopControlRevoke: (tabId, key) => ipcRenderer.invoke('desktop:desktop-control-revoke', tabId, key),
   desktopControlFullScreen: (tabId, allowed) => ipcRenderer.invoke('desktop:desktop-control-full-screen', tabId, allowed),
   renameTab: (tabId, title) => ipcRenderer.invoke('desktop:rename-tab', tabId, title),
