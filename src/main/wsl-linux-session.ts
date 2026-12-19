@@ -5,8 +5,9 @@ import { join } from 'node:path'
 import { resolveCopilotBinary } from './resolve-copilot.js'
 import { discoverCopilotCapabilities } from './copilot-command.js'
 import { agentCliHelp, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
-  buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli } from './agent-cli.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields } from './agent-cli-settings.js'
+  buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
+  storedOtherCliConfig } from './agent-cli.js'
+import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableEffort } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { buildPermissionArgs, permissionCompatibilityWarning } from './permission-presets.js'
 import { checkedSessionLaunchArgs } from './session-launch.js'
@@ -75,9 +76,6 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     return { program, args, version, sessionId, warning: permissionCompatibilityWarning(session.preset, caps) }
   }
 
-  const help = cli === 'codex' || config ? await agentCliHelp(resolution) : null
-  const unsupported = incompatibleOtherCliFields(cli, config, help)
-  if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
   const sessionId = id ?? (cli === 'claude' ? randomUUID() : null)
   let stored = false
   if (id !== null) {
@@ -86,7 +84,14 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     stored = recorded === cwd
     if (!stored && !(cli === 'claude' && recorded === undefined)) throw new Error('Could not verify the saved Linux conversation in this folder.')
   }
-  const args = [...prefixArgs, ...buildOtherCliLaunchArgs(cli, config), ...buildAgentCliArgs(cli, {
+  // The saved model and effort are only for a new conversation: a stored one keeps what it last used.
+  const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
+  const wanted = resumed ?? config ?? {}
+  const help = cli === 'codex' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
+  const launchConfig = resumed ? withoutUnusableEffort(cli, resumed, help) : wanted
+  const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
+  if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
+  const args = [...prefixArgs, ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
     id: sessionId, stored, inlineCodex: !!help && helpListsFlag(help, '--no-alt-screen'),
   })]
   return { program, args, version, sessionId, warning: null }

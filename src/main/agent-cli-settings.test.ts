@@ -3,13 +3,16 @@ import test from 'node:test'
 import {
   AGENT_CLI_SETTINGS,
   buildOtherCliLaunchArgs,
+  claudeModelNotRestored,
   describeOtherCliPermissions,
   helpListsFlag,
   incompatibleOtherCliFields,
   otherCliModelsOnly,
   normalizeOtherCliConfig,
   normalizePerCliConfig,
+  resumeOtherCliConfig,
   validateOtherCliConfig,
+  withoutUnusableEffort,
 } from './agent-cli-settings.js'
 
 test('model effort survives settings validation and restore and uses the installed CLI’s launch flag', () => {
@@ -189,4 +192,52 @@ test('permission previews show unsupported settings and omit bypassed Codex sand
   assert.equal(describeOtherCliPermissions('codex', undefined), 'Use CLI settings')
   assert.equal(describeOtherCliPermissions('claude', { approval: 'future' }), 'future (unsupported)')
   assert.equal(describeOtherCliPermissions('antigravity', undefined), 'Use CLI settings')
+})
+
+test('resuming a stored conversation keeps its permissions and what it last used, not the saved model and effort', () => {
+  const codex = { approval: 'never', sandbox: 'read-only', model: 'gpt-x', reasoningEffort: 'high' }
+  assert.deepEqual(resumeOtherCliConfig('codex', codex), { approval: 'never', sandbox: 'read-only' })
+  assert.deepEqual(codex, { approval: 'never', sandbox: 'read-only', model: 'gpt-x', reasoningEffort: 'high' }, 'the saved settings are untouched')
+  const antigravity = { approval: 'plan', model: 'gemini-x' }
+  assert.deepEqual(resumeOtherCliConfig('antigravity', antigravity), antigravity)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) assert.deepEqual(resumeOtherCliConfig(cli, undefined), {})
+
+  const saved = { approval: 'plan', model: 'opus', reasoningEffort: 'low' }
+  const resumed = (effort: string | null, ultracode: 'on' | 'off' | null = null, reasoningEffort = 'low') =>
+    resumeOtherCliConfig('claude', { ...saved, reasoningEffort }, { effort, ultracode, modelChosen: false })
+  assert.deepEqual(resumed('max'), { approval: 'plan', reasoningEffort: 'max' })
+  assert.deepEqual(resumed(null), { approval: 'plan', reasoningEffort: 'low' }, 'nothing recorded: the saved effort stands')
+  assert.deepEqual(resumed('inherit'), { approval: 'plan' })
+  assert.deepEqual(resumeOtherCliConfig('claude', undefined, { effort: 'high', ultracode: null, modelChosen: false }), { reasoningEffort: 'high' })
+
+  // A transcript records ultracode as xhigh.
+  assert.equal(resumed('xhigh', null, 'ultracode').reasoningEffort, 'ultracode')
+  assert.equal(resumed('xhigh', 'off', 'ultracode').reasoningEffort, 'xhigh')
+  assert.equal(resumed('xhigh', 'on').reasoningEffort, 'ultracode')
+  assert.equal(resumed('xhigh').reasoningEffort, 'xhigh')
+  assert.equal(resumed('high', 'on', 'ultracode').reasoningEffort, 'high', 'the flag would raise the level')
+})
+
+test('a Claude Code model is passed again only where Claude Code does not restore it and the session chose none', () => {
+  const saved = { model: 'opus' }
+  const selection = { effort: null, ultracode: null, modelChosen: false } as const
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, selection, false), {})
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, selection, true), saved)
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...selection, modelChosen: true }, true), {})
+  for (const env of [
+    { ANTHROPIC_MODEL: 'haiku' }, { ANTHROPIC_DEFAULT_MODEL: 'x' }, { ANTHROPIC_DEFAULT_OPUS_MODEL: 'x' }, { anthropic_model: 'x' },
+    { CLAUDE_CODE_USE_BEDROCK: '1' }, { CLAUDE_CODE_USE_VERTEX: 'true' }, { CLAUDE_CODE_USE_FOUNDRY: '1' },
+  ]) assert.equal(claudeModelNotRestored(env), true, JSON.stringify(env))
+  for (const env of [
+    {}, { ANTHROPIC_MODEL: ' ' }, { ANTHROPIC_MODEL: undefined }, { ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: 'x' }, { ANTHROPIC_API_KEY: 'x' },
+    { CLAUDE_CODE_USE_BEDROCK: '0' },
+  ]) assert.equal(claudeModelNotRestored(env), false, JSON.stringify(env))
+})
+
+test('an effort the CLI cannot take is left out of a resume; permissions are not', () => {
+  const config = { approval: 'plan', reasoningEffort: 'high' }
+  assert.equal(withoutUnusableEffort('claude', config, '--permission-mode --effort'), config)
+  assert.deepEqual(withoutUnusableEffort('claude', config, '--permission-mode'), { approval: 'plan' })
+  assert.deepEqual(withoutUnusableEffort('claude', config, null), { approval: 'plan' })
+  assert.deepEqual(withoutUnusableEffort('claude', { ...config, reasoningEffort: 'ultra9' }, '--permission-mode --effort'), { approval: 'plan' })
 })

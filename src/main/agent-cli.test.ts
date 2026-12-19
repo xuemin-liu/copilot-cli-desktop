@@ -15,10 +15,12 @@ import {
   buildAgentCliArgs,
   claudeProjectTrusted,
   claudeSessionCwd,
+  claudeSessionSelection,
   claudeSessionStored,
   codexAcceptsMcpOverride,
   codexSessionCwd,
   resolveAgentCli,
+  storedOtherCliConfig,
 } from './agent-cli.js'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
 import { assertLocalSessionOptions, newSessionOptions } from './session-name.js'
@@ -426,6 +428,74 @@ test('claudeSessionCwd counts only a missing session as not stored, never one it
     await mkdir(join(root, 'projects', 'B--work-project'), { recursive: true })
     await writeFile(join(root, 'projects', 'B--work-project', `${ID}.jsonl`), `${JSON.stringify({ type: 'user', cwd: 'D:\\work\\project' })}\n`)
     assert.equal(await claudeSessionCwd(ID, env), 'D:\\work\\project')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('claudeSessionSelection reads the last effort and the commands that changed it, from this session only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-claude-'))
+  try {
+    const env = { CLAUDE_CONFIG_DIR: root }
+    const file = join(root, 'projects', 'D--work-project', `${ID}.jsonl`)
+    const nothing = { effort: null, ultracode: null, modelChosen: false }
+    assert.deepEqual(await claudeSessionSelection(ID, env), nothing)
+    assert.deepEqual(await claudeSessionSelection('../../etc/passwd', env), nothing)
+    await mkdir(join(root, 'projects', 'A--other'), { recursive: true })
+    await mkdir(join(root, 'projects', 'D--work-project'), { recursive: true })
+
+    const turn = (effort: string, more: object = {}) => ({ type: 'assistant', sessionId: ID, effort, message: { role: 'assistant', model: 'm' }, ...more })
+    const wrap = (text: string) => `<local-command-stdout>${text}</local-command-stdout>`
+    const ran = (command: string, text: string, more: object = {}) =>
+      ({ type: 'system', subtype: 'local_command', sessionId: ID, content: wrap(text), commandRun: { command, args: '' }, ...more })
+    const printed = (text: string, more: object = {}) => ({ type: 'user', sessionId: ID, message: { role: 'user', content: wrap(text) }, ...more })
+    const read = async (...records: (object | string)[]) => {
+      await writeFile(file, records.map((record) => typeof record === 'string' ? record : JSON.stringify(record)).join('\n') + '\n')
+      return claudeSessionSelection(ID, env)
+    }
+    const LOW = 'Set effort level to low (this session only): Quick'
+
+    assert.deepEqual(await read({ type: 'user', sessionId: ID }), nothing)
+    assert.deepEqual(await read(turn('low'), 'not json with "effort"', 'null', turn('max')), { ...nothing, effort: 'max' })
+    // Not this session's own turns.
+    assert.deepEqual(await read(turn('high'), turn('low', { isSidechain: true }), turn('low', { agentId: 'a' }), turn('low', { sessionId: OTHER_ID }),
+      turn('low', { message: { model: '<synthetic>' } })), { ...nothing, effort: 'high' })
+    assert.equal((await read(turn('high'), turn('ultra9'))).effort, 'inherit', 'a newer level never revives an older one')
+
+    // Commands after the last turn.
+    assert.deepEqual(await read(turn('high'), ran('effort', LOW)), { ...nothing, effort: 'low', ultracode: 'off' })
+    assert.equal((await read(turn('high'), printed(`\u001b[1m${LOW}\u001b[22m`))).effort, 'low')
+    assert.equal((await read(turn('high'), ran('effort', 'Effort level set to auto (this session only)'))).effort, 'inherit')
+    for (const refused of ['Unknown option: bogus. Options: low', 'Usage: /effort <low>']) {
+      assert.deepEqual(await read(turn('high'), ran('effort', refused)), { ...nothing, effort: 'high' })
+    }
+    const model = 'Set model to `Fable 5.2` and saved as your default for new sessions'
+    for (const record of [ran('model', model), printed(model)]) {
+      assert.deepEqual(await read(turn('high'), record), { effort: 'inherit', ultracode: null, modelChosen: true })
+    }
+    assert.deepEqual(await read(ran('model', model), turn('high')), { effort: 'high', ultracode: null, modelChosen: true })
+
+    // Ultracode leaves the level alone; a chosen level still counts after more turns.
+    assert.deepEqual(await read(turn('xhigh'), ran('effort', 'Ultracode on (this session only): x. Effort stays xhigh.')), { ...nothing, effort: 'xhigh', ultracode: 'on' })
+    assert.equal((await read(turn('xhigh'), ran('effort', 'Ultracode off. Effort stays xhigh.'))).ultracode, 'off')
+    assert.deepEqual(await read(ran('effort', 'Set effort level to xhigh: x'), turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
+
+    // Text in a prompt, another command's output, or another session's is not a change.
+    for (const record of [
+      printed(LOW, { promptSource: 'typed', permissionMode: 'default' }),
+      { type: 'user', sessionId: ID, message: { role: 'user', content: `Why does it say ${wrap(LOW)}?` } },
+      { type: 'user', sessionId: ID, message: { role: 'user', content: [{ type: 'text', text: wrap(LOW) }] } },
+      ran('context', LOW), ran('effort', LOW, { sessionId: OTHER_ID }), ran('effort', LOW, { isSidechain: true }),
+    ]) assert.deepEqual(await read(turn('high'), record), { ...nothing, effort: 'high' }, JSON.stringify(record))
+
+    // Only the end of a long transcript is read, from the first whole line.
+    const filler = JSON.stringify({ type: 'attachment', sessionId: ID, text: 'x'.repeat(1024 * 1024) })
+    assert.equal((await read(turn('low'), filler, filler, turn('max'), filler, filler)).effort, 'max')
+    assert.deepEqual(await read(turn('low'), filler, filler, filler, filler, filler), nothing)
+
+    // What the launch gets.
+    await read(turn('max'))
+    assert.deepEqual(await storedOtherCliConfig('claude', { approval: 'plan', model: 'opus', reasoningEffort: 'low' }, ID, env), { approval: 'plan', reasoningEffort: 'max' })
+    assert.deepEqual(await storedOtherCliConfig('claude', { model: 'opus' }, ID, { ...env, ANTHROPIC_MODEL: 'haiku' }), { model: 'opus', reasoningEffort: 'max' })
+    assert.deepEqual(await storedOtherCliConfig('codex', { approval: 'never', model: 'gpt-x' }, ID, env), { approval: 'never' })
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

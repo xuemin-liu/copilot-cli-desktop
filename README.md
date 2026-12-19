@@ -234,6 +234,14 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
   permission presets, flags or helpers, so the sidebar shows "Access set in Claude Code" instead of a preset.
 - The desktop saves and restores the tab. Claude Code, Codex CLI and Antigravity CLI reopen the saved conversation when
   the desktop has its session ID and the CLI has stored it.
+- A workspace's model and reasoning effort are for new sessions. A Claude Code or Codex CLI conversation that is resumed
+  or restarted keeps the model and effort it last used, including changes made in the session with `/model` or `/effort`.
+  Antigravity CLI is started again with the model saved when its tab was created.
+- Claude Code does not restore a session's model when `ANTHROPIC_MODEL` or a variable such as
+  `ANTHROPIC_DEFAULT_OPUS_MODEL` is set, or with Amazon Bedrock, Google Vertex AI or Microsoft Foundry. The desktop then
+  passes the tab's saved model again, unless `/model` was used recently in that session. It cannot see variables set only
+  in Claude Code's own settings; choose the default model there. Ultracode turned on with `/effort` stays on after a
+  restart only at `xhigh` effort.
 - Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.

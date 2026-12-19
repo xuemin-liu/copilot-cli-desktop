@@ -101,7 +101,7 @@ interface Harness {
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
   mockOtherCliSideChat(inlineHelp?: 'supported' | 'missing' | 'unavailable'): {
     folders: Map<string, string | null>
-    codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
+    codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; model?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
   }
   mockDormantCliQuotaResolution(): string[]
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
@@ -414,8 +414,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           codexSideChatFixture.calls.push({ kind: 'probe', configArgs: [...configArgs], cwd, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
           return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers.fixture.enabled=false'];
         }
-        export async function forkCodexThread(resolution, rootArgs, cwd, env, source) {
-          codexSideChatFixture.calls.push({ kind: 'fork', rootArgs: [...rootArgs], cwd, source, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
+        export async function forkCodexThread(resolution, rootArgs, cwd, env, source, model) {
+          codexSideChatFixture.calls.push({ kind: 'fork', rootArgs: [...rootArgs], cwd, source, model, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
           return codexSideChatFixture.fork(source);
         }
       `,
@@ -11186,7 +11186,7 @@ test('a Claude Code tab forks a side chat that keeps its restrictions, its fork 
   folders.set(`claude:${child}`, directory)
   profile.otherCli = { claude: { approval: 'allow-all' } }
   const restarted = await h.request('desktop:restart-tab', side.id)
-  assert.deepEqual(h.spawns.at(-1)!.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', child])
+  assert.deepEqual(h.spawns.at(-1)!.args, [...CLAUDE_RESTRICTIONS, '--resume', child], 'its own conversation keeps its own model')
   assertSideChatEnvironment(h.spawns.at(-1)!.env)
   const after = restarted.tabs.find((tab) => tab.id === side.id)!
   assert.equal(after.canFork, false)
@@ -11244,7 +11244,7 @@ test('a Claude Code tab with no prompt yet forks an empty side chat that stays e
   // Once used, it resumes its own session, and only one stored in its folder.
   folders.set(`claude:${child}`, directory)
   await h.request('desktop:restart-tab', side.id)
-  assert.deepEqual(h.spawns.at(-1)!.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', child])
+  assert.deepEqual(h.spawns.at(-1)!.args, [...CLAUDE_RESTRICTIONS, '--resume', child], 'its own conversation keeps its own model')
   const spawned = h.spawns.length
   folders.set(`claude:${child}`, join(directory, 'elsewhere'))
   await assert.rejects(h.request('desktop:restart-tab', side.id), /ran in .*elsewhere/)
@@ -11317,6 +11317,7 @@ test('a Codex side chat forks without the TUI flag and always resumes the fork i
   assert.deepEqual(probe!.configArgs, ['--model', 'gpt-x'], 'the parent\'s approval mode never reaches the side chat')
   assert.equal(probe!.cwd, directory)
   assert.equal(forked!.source, SOURCE)
+  assert.equal(forked!.model, 'gpt-x')
   assert.equal(forked!.cwd, directory)
   assert.ok(!probe!.prTools)
   assert.ok(!forked!.prTools)
@@ -11327,7 +11328,8 @@ test('a Codex side chat forks without the TUI flag and always resumes the fork i
   codex.calls.length = 0
   await h.request('desktop:restart-tab', side.id)
   assert.deepEqual(codex.calls.map((call) => call.kind), ['probe'], 'a restart checks the MCP servers again and never forks again')
-  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, '--no-alt-screen', 'resume', CODEX_FORK])
+  assert.deepEqual(codex.calls[0]!.configArgs, [], 'the fork keeps its own model')
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!.slice(2), '--no-alt-screen', 'resume', CODEX_FORK], 'the flags that were checked are the flags that run')
 }))
 
 test('a restored Claude Code side chat keeps its restrictions and pairing, and Antigravity cannot fork one', async () => fixture(async (h, directory) => {
@@ -11355,6 +11357,109 @@ test('a restored Claude Code side chat keeps its restrictions and pairing, and A
   assertSideChatEnvironment(sideSpawn.env)
   await assert.rejects(h.request('desktop:fork-side-chat', agy.id, CODEX_FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
   await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+}))
+
+/** Isolated CLI stores, and no model variables of this computer's own. `record` writes the end of a Claude Code transcript. */
+async function resumeFixture(run: (h: Harness, root: string, profile: WorkspaceProfile, record: (id: string, effort: string) => Promise<void>) => Promise<void>) {
+  const changesModel = Object.keys(process.env).filter((name) => /^(ANTHROPIC_(DEFAULT_.*)?MODEL|CLAUDE_CODE_USE_)/i.test(name))
+  const previous = changesModel.map((name) => process.env[name])
+  for (const name of changesModel) delete process.env[name]
+  try {
+    await switchFixture((h, root, profile) => run(h, root, profile, async (id, effort) => {
+      const folder = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'project')
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, `${id}.jsonl`), JSON.stringify({ type: 'assistant', sessionId: id, cwd: root, effort, message: { model: 'm' } }) + '\n')
+    }))
+  } finally { changesModel.forEach((name, index) => { process.env[name] = previous[index] }) }
+}
+
+const CLAUDE_SAVED = { approval: 'allow-all', model: 'opus', reasoningEffort: 'low' }
+const CLAUDE_ALLOW = '--dangerously-skip-permissions'
+
+test('a restarted Claude Code tab keeps the model and effort its conversation last used (#580)', () => resumeFixture(async (h, _root, profile, record) => {
+  profile.otherCli = { claude: CLAUDE_SAVED }
+  const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+  const tabId = created.activeTabId!
+  const id = created.tabs[0]!.lastSessionId!
+  const fresh = [CLAUDE_ALLOW, '--model', 'opus', '--effort', 'low', '--session-id', id]
+  assert.deepEqual(h.spawns.at(-1)!.args, fresh)
+  await h.request('desktop:restart-tab', tabId)
+  assert.deepEqual(h.spawns.at(-1)!.args, fresh, 'a conversation that was never stored starts with the saved settings')
+
+  // Its first prompt reaches the store only as the process ends.
+  h.blockSessionStop(tabId, record(id, 'high'), () => {})
+  await h.request('desktop:restart-tab', tabId)
+  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--effort', 'high', '--resume', id])
+  await record(id, 'max')
+  await h.request('desktop:restart-tab', tabId)
+  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--effort', 'max', '--resume', id])
+
+  // Claude Code would resume on the variable's model instead.
+  process.env.ANTHROPIC_MODEL = 'haiku'
+  try { await h.request('desktop:restart-tab', tabId) } finally { delete process.env.ANTHROPIC_MODEL }
+  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--model', 'opus', '--effort', 'max', '--resume', id])
+
+  await h.flushConfig()
+  const saved = JSON.parse(await readFile(join(_root, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.deepEqual(saved.profiles[0]!.tabs[0]!.otherCliConfig, CLAUDE_SAVED, 'the saved settings do not change')
+}))
+
+for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+  test(`a ${cli} tab restored at launch, and one opened from History, resumes with its own model and effort`, () => resumeFixture(async (h, root, profile, record) => {
+    const { folders } = h.mockOtherCliSideChat()
+    const config = {
+      claude: CLAUDE_SAVED,
+      codex: { approval: 'never', model: 'gpt-x', reasoningEffort: 'high' },
+      antigravity: { approval: 'allow-all', model: 'gemini-x' },
+    }[cli]
+    if (cli === 'claude') await record(SOURCE, 'high')
+    if (cli === 'antigravity') {
+      const store = join(root, 'ANTIGRAVITY_GEMINI_DIR', 'antigravity-cli')
+      await mkdir(join(store, 'conversations'), { recursive: true })
+      await writeFile(join(store, 'conversations', `${SOURCE}.db`), 'conversation')
+      await writeFile(join(store, 'history.jsonl'), JSON.stringify({ conversationId: SOURCE, workspace: root }) + '\n')
+    }
+    folders.set(`${cli}:${SOURCE}`, root)
+    const expected = {
+      claude: [CLAUDE_ALLOW, '--effort', 'high', '--resume', SOURCE],
+      codex: ['--ask-for-approval', 'never', '--no-alt-screen', 'resume', SOURCE],
+      antigravity: [CLAUDE_ALLOW, '--model', 'gemini-x', '--conversation', SOURCE],
+    }[cli]
+    profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE, cli, otherCliConfig: config }]
+    await h.restore()
+    await waitFor(async () => h.spawns.length, (count) => count === 1, 'the saved tab started')
+    assert.deepEqual(h.spawns[0]!.args, expected)
+
+    await h.request('desktop:close-tab', (await h.request('desktop:get-state')).tabs[0]!.id)
+    const query = { text: '', workspaceId: profile.id, cli: null, status: 'closed', offset: 0 }
+    const { rows } = await h.request('desktop:list-desktop-sessions', query) as unknown as DesktopSessionsPage
+    await h.request('desktop:open-desktop-session', rows[0]!.id)
+    assert.equal(h.spawns.length, 2)
+    assert.deepEqual(h.spawns[1]!.args, expected)
+  }))
+}
+
+test('a saved effort this build does not know blocks a new conversation, never a stored one; a saved approval blocks both', () => resumeFixture(async (h, _root, profile, record) => {
+  await record(SOURCE, 'ultra9')
+  const stale = { model: 'gpt-x', reasoningEffort: 'ultra9' }
+  profile.tabs = [
+    { title: 'Stored Claude', lastSessionId: SOURCE, cli: 'claude', otherCliConfig: stale },
+    { title: 'Unstored Claude', lastSessionId: FORK, cli: 'claude', otherCliConfig: stale },
+    { title: 'Codex', lastSessionId: SOURCE, cli: 'codex', otherCliConfig: stale },
+    { title: 'Approval', lastSessionId: FORK, cli: 'codex', otherCliConfig: { approval: 'sometimes' } },
+  ]
+  await h.restore()
+  const tab = async (title: string) => (await h.request('desktop:get-state')).tabs.find((candidate) => candidate.title === title)!
+  const restart = async (title: string) => h.request('desktop:restart-tab', (await tab(title)).id)
+  await restart('Stored Claude')
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--resume', SOURCE])
+  await restart('Codex')
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--no-alt-screen', 'resume', SOURCE])
+  const spawned = h.spawns.length
+  await assert.rejects(restart('Unstored Claude'), /Reasoning effort "ultra9"/)
+  await assert.rejects(restart('Approval'), /Approval "sometimes"/)
+  assert.equal(h.spawns.length, spawned)
+  assert.deepEqual((await tab('Approval')).otherCliBlocked?.map((field) => field.key), ['approval'])
 }))
 
 // Keep going and scheduled prompts (docs/keep-going.md, docs/scheduled-prompts.md).

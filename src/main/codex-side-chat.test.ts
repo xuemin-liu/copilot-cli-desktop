@@ -85,26 +85,30 @@ function appServer(answer: (method: string, params: Record<string, unknown>) => 
 test('a Codex side chat is forked by its app server, which answers the new session id', async () => {
   const { seen, exchange } = appServer((method) => method === 'initialize' ? { result: {} } : { result: { thread: { id: CHILD } } })
   const root = ['--model', 'gpt-x', ...RESTRICTIONS]
-  assert.equal(await forkCodexThread(resolution, root, 'D:\\project', { A: '1' }, SOURCE, exchange), CHILD)
+  assert.equal(await forkCodexThread(resolution, root, 'D:\\project', { A: '1' }, SOURCE, 'gpt-x', exchange), CHILD)
   assert.deepEqual(seen.args, [...root, 'app-server'])
   assert.equal(seen.cwd, 'D:\\project')
   assert.deepEqual(seen.sent.map((message) => message.method), ['initialize', 'initialized', 'thread/fork'])
-  assert.deepEqual(seen.sent[2]!.params, { threadId: SOURCE, cwd: 'D:\\project', sandbox: 'read-only', approvalPolicy: 'never', excludeTurns: true })
+  const params = { threadId: SOURCE, cwd: 'D:\\project', sandbox: 'read-only', approvalPolicy: 'never', excludeTurns: true }
+  assert.deepEqual(seen.sent[2]!.params, { ...params, model: 'gpt-x' }, 'the app-server ignores a root --model')
+  seen.sent.length = 0
+  await forkCodexThread(resolution, RESTRICTIONS, 'D:\\project', {}, SOURCE, undefined, exchange)
+  assert.deepEqual(seen.sent[2]!.params, params, 'no model is sent when none is saved')
 })
 
 test('a Codex that cannot fork for a side chat is named, and nothing is answered', async () => {
   for (const code of [-32601, -32602]) {
     const { exchange } = appServer((method) => method === 'initialize' ? { result: {} } : { error: { code, message: 'unknown variant' } })
-    await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, exchange), /^Error: Update Codex CLI to use side chats: it cannot fork/)
+    await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, undefined, exchange), /^Error: Update Codex CLI to use side chats: it cannot fork/)
   }
   const failed = appServer((method) => method === 'initialize' ? { result: {} } : { error: { code: -32000, message: 'thread not found' } })
-  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, failed.exchange), /^Error: Codex could not fork the session: thread not found$/)
+  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, undefined, failed.exchange), /^Error: Codex could not fork the session: thread not found$/)
   const ended = appServer(() => ({}))
-  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, async (...args) => {
+  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, undefined, async (...args) => {
     await ended.exchange(...args)
     throw new Error('Model catalog response ended')
   }), /Codex could not fork the session/)
   const noId = appServer((method) => method === 'initialize' ? { result: {} } : { result: { thread: { id: '--resume' } } })
-  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, noId.exchange), /did not say which session the fork is/)
-  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, '--last', noId.exchange), /full source session UUID/)
+  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, SOURCE, undefined, noId.exchange), /did not say which session the fork is/)
+  await assert.rejects(forkCodexThread(resolution, [], 'D:\\p', {}, '--last', undefined, noId.exchange), /full source session UUID/)
 })

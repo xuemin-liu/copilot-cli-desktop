@@ -5,6 +5,10 @@ import { basename, delimiter, isAbsolute, join, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
+import {
+  claudeModelNotRestored, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
+  type ClaudeSessionSelection, type PerCliConfig,
+} from './agent-cli-settings.js'
 import { samePath } from './host-path.js'
 import { findPosixExecutable } from './posix-executables.js'
 import {
@@ -342,6 +346,25 @@ async function readHeadOrThrow(path: string, bytes: number): Promise<string> {
   }
 }
 
+/** The whole lines in the last `bytes` of a file; undefined when it cannot be read. */
+async function readTail(path: string, bytes: number): Promise<string | undefined> {
+  try {
+    const handle = await open(path, 'r')
+    try {
+      const { size } = await handle.stat()
+      const start = Math.max(0, size - bytes)
+      const buffer = Buffer.alloc(size - start)
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start)
+      const text = buffer.subarray(0, bytesRead).toString('utf8')
+      return start === 0 ? text : text.slice(text.indexOf('\n') + 1)
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  } catch {
+    return undefined
+  }
+}
+
 /** The first `bytes` of a file as text; undefined when it cannot be opened. */
 async function readHead(path: string, bytes: number): Promise<string | undefined> {
   try {
@@ -349,6 +372,80 @@ async function readHead(path: string, bytes: number): Promise<string | undefined
   } catch {
     return undefined
   }
+}
+
+/** How much of the end of a transcript is read for the session's last effort: far more than one turn writes. */
+const SESSION_TAIL_BYTES = 4 * 1024 * 1024
+const COMMAND_OUTPUT = /^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/
+
+/**
+ * What a `/model` or `/effort` command printed, or null for any other record. Claude Code stores that output as a
+ * `local_command` system record, or as a user record that, unlike a prompt, has no `promptSource` or `permissionMode`:
+ * text someone pasted into a prompt never counts.
+ */
+function claudeCommandOutput(record: Record<string, unknown>): string | null {
+  let content: unknown
+  if (record.type === 'system' && record.subtype === 'local_command') {
+    const command = (record.commandRun as { command?: unknown } | null | undefined)?.command
+    if (command !== undefined && command !== 'effort' && command !== 'model') return null
+    content = record.content
+  } else if (record.type === 'user' && record.promptSource === undefined && record.permissionMode === undefined) {
+    content = (record.message as { content?: unknown } | null | undefined)?.content
+  }
+  if (typeof content !== 'string') return null
+  return COMMAND_OUTPUT.exec(content.trim())?.[1]?.replace(/\u001b\[[0-9;]*m/g, '').trim() ?? null
+}
+
+/**
+ * The effort, ultracode state and model choice a stored Claude Code session last recorded, from the end of its
+ * transcript: the `effort` of its own turns, and the `/effort` and `/model` commands around them. Nothing recorded, or a
+ * transcript that cannot be read, gives the empty answer.
+ */
+export async function claudeSessionSelection(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<ClaudeSessionSelection> {
+  const selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }
+  if (!UUID.test(sessionId)) return selection
+  const projects = join(claudeConfigRoot(env), 'projects')
+  let tail: string | undefined
+  for (const folder of await readdir(projects).catch(() => [])) {
+    tail = await readTail(join(projects, folder, `${sessionId}.jsonl`), SESSION_TAIL_BYTES)
+    if (tail !== undefined) break
+  }
+  const levels = otherCliReasoningEfforts('claude')
+  const known = (level: string): string => levels.includes(level) ? level : 'inherit'
+  for (const line of (tail ?? '').split('\n')) {
+    if (!line.includes('"effort"') && !line.includes('<local-command-stdout>')) continue
+    let record: Record<string, unknown> | null
+    try { record = JSON.parse(line) as Record<string, unknown> | null } catch { continue }
+    if (!record || record.sessionId !== sessionId || record.isSidechain || record.agentId || record.parentToolCallId) continue
+    if (record.type === 'assistant') {
+      const model = (record.message as { model?: unknown } | null | undefined)?.model
+      if (typeof record.effort === 'string' && model !== '<synthetic>') selection.effort = known(record.effort)
+      continue
+    }
+    // Only output known to mean a change counts, by how it starts: a refused command prints something else.
+    const output = claudeCommandOutput(record)
+    if (output === null) continue
+    const chosen = /^(?:Set effort level to|Effort level set to) ([\w-]+)/.exec(output)?.[1]
+    if (chosen) {
+      selection.effort = known(chosen)
+      selection.ultracode = 'off'
+    } else if (/^Ultracode (?:on|off)\b/.test(output)) {
+      selection.ultracode = output.startsWith('Ultracode on') ? 'on' : 'off'
+    } else if (output.startsWith('Set model to ')) {
+      // The effort before it belonged to the previous model.
+      selection.effort = 'inherit'
+      selection.modelChosen = true
+    }
+  }
+  return selection
+}
+
+/** The settings to resume a stored conversation with: the tab's saved ones, with the model and effort it last used. */
+export async function storedOtherCliConfig(
+  cli: OtherCli, config: PerCliConfig | undefined, sessionId: string, env: NodeJS.ProcessEnv = process.env,
+): Promise<PerCliConfig> {
+  if (cli !== 'claude') return resumeOtherCliConfig(cli, config)
+  return resumeOtherCliConfig(cli, config, await claudeSessionSelection(sessionId, env), claudeModelNotRestored(env))
 }
 
 /**

@@ -8,7 +8,8 @@ import { OTHER_CLIS, type OtherCli } from './session-cli.js'
  * desktop observes from an event stream — the other CLIs expose no such stream, so "permission" here is a set of
  * launch flags only. Every field is optional; an absent field means "inherit": emit no flag and let the CLI use its
  * own default. A tab snapshots the workspace's config at creation (see RestoredTab.otherCliConfig) so a later profile
- * edit never changes how an already-created tab relaunches.
+ * edit never changes how an already-created tab relaunches. Model and effort are only where a session starts: once its
+ * conversation is stored, a relaunch follows `resumeOtherCliConfig` instead.
  */
 export type PerCliConfig = Record<string, string>
 export type OtherCliConfig = Partial<Record<OtherCli, PerCliConfig>>
@@ -293,6 +294,65 @@ export function buildOtherCliLaunchArgs(cli: OtherCli, config: PerCliConfig | un
     else args.push('--effort', effort)
   }
   return args
+}
+
+/** What a stored Claude Code session last recorded about its model and effort. */
+export interface ClaudeSessionSelection {
+  /** The last effort. `inherit` when the session left it to Claude Code after that; null when none is recorded. */
+  effort: string | null
+  /** Whether ultracode was last turned on or off, or ruled out by choosing an effort; null when nothing says. */
+  ultracode: 'on' | 'off' | null
+  /** Whether a model was chosen in the session. */
+  modelChosen: boolean
+}
+
+/** Nothing is known about the session: its saved settings are the best guess. */
+export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = { effort: null, ultracode: null, modelChosen: false }
+
+/**
+ * Whether this environment makes Claude Code resume on another model than the session's own: one of its model variables
+ * is set, or a provider whose deployment IDs it does not restore is in use.
+ */
+export function claudeModelNotRestored(env: Readonly<Record<string, string | undefined>>): boolean {
+  return Object.entries(env).some(([name, value]) => {
+    if (!value?.trim()) return false
+    const key = name.toUpperCase()
+    if (key === 'ANTHROPIC_MODEL' || /^ANTHROPIC_DEFAULT_(?:[A-Z]+_)?MODEL$/.test(key)) return true
+    return /^CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$/.test(key) && /^(?:1|true|yes|on)$/i.test(value.trim())
+  })
+}
+
+/**
+ * The settings for resuming a stored conversation. Its permissions stay the tab's own. Its model and effort are the ones
+ * the session last used, not the ones it was started with:
+ * - Codex restores both itself.
+ * - Claude Code restores its model, except where `claudeModelNotRestored` says otherwise, but not its effort, which
+ *   therefore comes from its transcript. The transcript records ultracode as `xhigh`, so a saved `ultracode` stands
+ *   until the session says it changed.
+ * - Antigravity keeps the saved model: whether it restores the conversation's own is not established.
+ */
+export function resumeOtherCliConfig(
+  cli: OtherCli,
+  config: PerCliConfig | undefined,
+  selection: Readonly<ClaudeSessionSelection> = NO_CLAUDE_SELECTION,
+  modelNotRestored = false,
+): PerCliConfig {
+  if (cli === 'antigravity') return { ...config }
+  const { [MODEL_FIELD]: model, [EFFORT_FIELD]: savedEffort, ...result } = config ?? {}
+  if (cli === 'codex') return result
+  if (model && modelNotRestored && !selection.modelChosen) result[MODEL_FIELD] = model
+  const { effort: recorded, ultracode } = selection
+  const keepsUltracode = recorded === 'xhigh' && (ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode'))
+  const effort = keepsUltracode ? 'ultracode' : recorded ?? savedEffort
+  if (effort && effort !== 'inherit') result[EFFORT_FIELD] = effort
+  return result
+}
+
+/** The config without an effort this build or the installed CLI cannot take: losing it must not stop a resume. */
+export function withoutUnusableEffort(cli: OtherCli, config: PerCliConfig, help: string | null): PerCliConfig {
+  if (!incompatibleOtherCliFields(cli, config, help).some((field) => field.key === EFFORT_FIELD)) return config
+  const { [EFFORT_FIELD]: _unusable, ...rest } = config
+  return rest
 }
 
 /**

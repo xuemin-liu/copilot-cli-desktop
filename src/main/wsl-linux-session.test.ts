@@ -33,7 +33,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await mkdir(cwd)
   for (const name of ['copilot', 'claude', 'codex', 'agy']) await write(join(bin, name), [
     '#!/bin/sh', 'case "$1" in', '  --version) echo 1.2.3 ;;',
-    '  --help) echo "--session-id --name --model --no-alt-screen --available-tools"; echo "-C <directory>" ;;',
+    '  --help) echo "--session-id --name --model --effort --no-alt-screen --available-tools"; echo "-C <directory>" ;;',
     '  *) exit 1 ;;', 'esac', '',
   ].join('\n'))
   await write(join(bin, 'windows.exe'), '#!/bin/sh\nexit 1\n')
@@ -67,6 +67,16 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await write(join(claudeConfigRoot(), 'projects', 'folder', claude.sessionId + '.jsonl'), JSON.stringify({ cwd }) + '\n')
   assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--resume', claude.sessionId])
   await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', config: { approval: 'plan' } }), /settings/)
+  // A stored conversation keeps what it last used, with or without saved settings.
+  await write(join(claudeConfigRoot(), 'projects', 'folder', claude.sessionId + '.jsonl'),
+    JSON.stringify({ type: 'assistant', sessionId: claude.sessionId, cwd, effort: 'high', message: { model: 'm' } }) + '\n')
+  for (const config of [undefined, { model: 'test-model', reasoningEffort: 'low' }]) {
+    const saved = await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId, ...(config ? { config } : {}) })
+    assert.deepEqual(saved.args, ['--effort', 'high', '--resume', claude.sessionId])
+  }
+  await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId, config: { approval: 'plan' } }), /settings/)
+  await write(join(bin, 'claude'), '#!/bin/sh\ncase "$1" in\n  --version) echo 1.2.4 ;;\n  --help) echo "--session-id --model" ;;\nesac\n')
+  assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--resume', claude.sessionId])
 
   const scans = new LinuxDiscoveries()
   for (const cli of ['codex', 'antigravity'] as const) {
@@ -91,7 +101,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
     assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), id)
     await scans.run(cwd, { ...scan, action: 'cancel' })
     await assert.rejects(scans.run(cwd, { ...scan, action: 'check' }), /disconnected/)
-    const saved = await linuxSession(cwd, { ...request, cli, id })
+    const saved = await linuxSession(cwd, { ...request, cli, id, ...(cli === 'codex' ? { config: { model: 'test-model' } } : {}) })
     assert.deepEqual(saved.args, cli === 'codex' ? ['--no-alt-screen', 'resume', id] : ['--conversation', id])
     await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, cli, id }), /could not verify/i)
   }

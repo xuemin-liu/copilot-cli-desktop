@@ -187,7 +187,7 @@ import {
   type CopilotProviderConfig,
 } from './provider-config.js'
 import { PtySession, type PtySessionExit } from './pty-session.js'
-import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
+import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, storedOtherCliConfig, type AgentCliResolution } from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
 import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
@@ -253,7 +253,7 @@ import {
   type MeetingReviewerGroup, type MeetingReviewerSeat,
 } from './meeting-reviewers.js'
 import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableEffort, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
@@ -4272,7 +4272,12 @@ class OtherCliSettingsError extends Error {
  */
 async function otherCliLaunchArgs(cli: OtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined): Promise<string[]> {
   if (!config || Object.keys(config).length === 0) return []
-  const fields = incompatibleOtherCliFields(cli, config, await otherCliHelp(resolution))
+  return checkedOtherCliArgs(cli, config, await otherCliHelp(resolution))
+}
+
+/** The same for help text already read, so a restart that has stopped its process starts nothing more to build them. */
+function checkedOtherCliArgs(cli: OtherCli, config: PerCliConfig | undefined, help: string | null): string[] {
+  const fields = incompatibleOtherCliFields(cli, config, help)
   if (fields.length > 0) {
     throw new OtherCliSettingsError(`${sessionCliLabel(cli)} cannot use ${fields.map((field) => `${field.label} "${field.value}" (${field.reason})`).join('; ')}.`, fields)
   }
@@ -4379,8 +4384,9 @@ function otherCliCanFork(cli: OtherCli): boolean {
 
 /**
  * The root flags of a side chat of another CLI, built the same way for its fork, its first launch, a restart and a
- * restore: the parent's model and effort, never its approval or sandbox settings, then the CLI's read-only
- * restrictions. No meeting-tools address: a side chat only reads and discusses.
+ * restore: `config`'s model and effort (the parent's until the side chat has a conversation of its own), never its
+ * approval or sandbox settings, then the CLI's read-only restrictions. No meeting-tools address: a side chat only reads
+ * and discusses.
  */
 async function otherCliSideChatArgs(cli: SideChatOtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined, cwd: string): Promise<string[]> {
   assertSideChatFlags(cli, await otherCliHelp(resolution))
@@ -4467,7 +4473,7 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
     const source = sourceSessionId.toLowerCase()
     pendingCodexSideForks.set(source, (pendingCodexSideForks.get(source) ?? 0) + 1)
     try {
-      sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId)
+      sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId, config?.model)
       claimOtherCliSession(sessionId.toLowerCase())
     } finally {
       const left = (pendingCodexSideForks.get(source) ?? 1) - 1
@@ -11072,18 +11078,31 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       const cwd = catalogResume?.cwd ?? sideFolder?.cwd ?? linked?.root ?? savedProfile.path
       // Build the permission/model args from the tab's own saved snapshot (never the profile's current settings) and
       // check them against the resolved binary BEFORE stopping the live process, so a saved value this installation
-      // cannot apply leaves the session running and names the fields the user can clear.
+      // cannot apply leaves the session running and names the fields the user can clear. The saved model and effort are
+      // only for a new conversation: a stored one keeps what it last used, so it is checked without them.
+      const savedConfig = sideCli ? otherCliModelSelection(tab.otherCliConfig) : tab.otherCliConfig
+      const help = await otherCliHelp(resolution)
+      const configFor = async (id: string | null, resumes: boolean): Promise<PerCliConfig | undefined> => (
+        id !== null && resumes ? withoutUnusableEffort(cli, await storedOtherCliConfig(cli, savedConfig, id), help) : savedConfig
+      )
+      const isStored = async (id: string | null): Promise<boolean> => id !== null && (
+        cli === 'codex'
+        || (cli === 'claude' && await claudeSessionStored(id))
+        || (cli === 'antigravity' && await antigravitySessionStored(id))
+      )
+      const runningId = managed?.session.lastSessionId ?? tab.lastSessionId ?? null
+      const knownStored = catalogResume !== undefined || (sideCli === 'claude' && runningId !== null
+        ? typeof await claudeSessionCwd(runningId) === 'string' : await isStored(runningId))
       let configArgs: string[]
       try {
-        configArgs = sideCli
-          ? await otherCliSideChatArgs(sideCli, resolution, tab.otherCliConfig, cwd)
-          : await otherCliLaunchArgs(cli, resolution, tab.otherCliConfig)
+        const config = await configFor(runningId, knownStored)
+        configArgs = sideCli ? await otherCliSideChatArgs(sideCli, resolution, config, cwd) : checkedOtherCliArgs(cli, config, help)
       } catch (error) {
         if (error instanceof OtherCliSettingsError) setOtherCliBlocked(tabId, error.fields)
         throw error
       }
       setOtherCliBlocked(tabId, null)
-      if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
+      const meetingArgs = sideCli ? [] : await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)
       const inlineCodex = await supportsCodexInline(resolution)
       sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab).catch(handleToolSetupFailure)
       stopRequested = true
@@ -11136,11 +11155,15 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
           return failStopped(error)
         }
       } else {
-        stored = sessionId !== null && (
-          cli === 'codex'
-          || (cli === 'claude' && await claudeSessionStored(sessionId))
-          || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
-        )
+        stored = await isStored(sessionId)
+      }
+      // The stopped process may have stored its conversation, or a last effort, only as it ended. A Codex side chat always
+      // resumes, so its flags are final already, and they must stay the ones its MCP servers were checked with.
+      if (sideCli !== 'codex') {
+        try {
+          const config = await configFor(sessionId, stored)
+          configArgs = [...checkedOtherCliArgs(cli, config, help), ...(sideCli ? CLAUDE_SIDE_CHAT_ARGS : meetingArgs)]
+        } catch (error) { return failStopped(error) }
       }
       let quotaSpawn: PreparedStatusLineSpawn | null = null
       let quotaSkipReason: StatusLineBridgeSkipReason | null = null
@@ -11153,7 +11176,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
             cli,
             cwd,
             trustFolders: linked ? [cwd, savedProfile.path] : [cwd],
-            helpText: await otherCliHelp(resolution),
+            helpText: help,
             existingArgs: configArgs,
             deferDiagnostic: true,
           }).catch(() => ({ prepared: null, skipReason: null }))
