@@ -2,7 +2,7 @@
 import type { GitRunner } from './git-runner.js'
 import type { GitTrustStore } from './git-trust.js'
 import { isLocalFilesystemPath } from './external-targets.js'
-import { ensureOriginBranchCommit, projectCredentialSettings } from './pr-review-launch.js'
+import { ensureOriginBranchCommit, isOnOriginBranch, projectCredentialSettings } from './pr-review-launch.js'
 import { bitbucketUsernameOrigin, readReviewRepo, fullCommit, reviewProblem, validRevision, type WslRevision } from './wsl-review-repo.js'
 
 export interface WslCheckout {
@@ -11,6 +11,8 @@ export interface WslCheckout {
   repository: string
   origin: string
   privateHistory: boolean
+  /** A quiet meeting may only use a commit already on a local origin tracking branch. */
+  localCommit?: string
 }
 
 interface CheckoutOptions {
@@ -25,7 +27,7 @@ interface CheckoutOptions {
 // workspace matches without reading its origin, so do not claim that it does.
 const problems = ['no-project', 'root', 'git', 'head', 'mismatch', 'origin', 'trust', 'credentials', 'declined'] as const
 type CandidateProblem = typeof problems[number]
-export type CheckoutProblem = CandidateProblem | 'changed' | 'commit' | 'cancelled'
+export type CheckoutProblem = CandidateProblem | 'changed' | 'commit' | 'cancelled' | 'ambiguous'
 
 export function checkoutHelp(problem: CheckoutProblem): string {
   switch (problem) {
@@ -41,6 +43,7 @@ export function checkoutHelp(problem: CheckoutProblem): string {
     case 'changed': return 'The approved Windows project or its Git settings changed. Check the clone and start again.'
     case 'commit': return 'Desktop could not verify the WSL commit on an origin branch. Push it to an origin branch, check Windows Git access and fetch the branch in the matching clone.'
     case 'cancelled': return 'This session ended.'
+    case 'ambiguous': return 'Several Windows projects have this origin and commit. Turn on Ask before starting hidden reviewers to choose a project.'
   }
 }
 
@@ -71,19 +74,39 @@ async function local(options: CheckoutOptions, id: string, repository: string): 
 
 export async function chooseWslCheckout(options: CheckoutOptions, revision: WslRevision,
   approve: (candidate: WslCheckout) => Promise<boolean>): Promise<WslCheckout | CheckoutProblem> {
+  return selectCheckout(options, revision, approve)
+}
+
+/** No network fetch or first-match selection. This path is only for a user-submitted review meeting. */
+export async function localMeetingCheckout(options: CheckoutOptions, revision: WslRevision): Promise<WslCheckout | CheckoutProblem> {
+  return selectCheckout({ ...options, meeting: true }, revision, null)
+}
+
+async function selectCheckout(options: CheckoutOptions, revision: WslRevision,
+  approve: ((candidate: WslCheckout) => Promise<boolean>) | null): Promise<WslCheckout | CheckoutProblem> {
   if (!validRevision(revision, options.meeting)) return 'mismatch'
   let reason: CandidateProblem = 'no-project'
+  let matched = false
+  let selected: WslCheckout | undefined
   for (const entry of options.projects()) {
     if (!options.current()) return 'cancelled'
     const candidate = await local(options, entry.id, revision.repository)
     if (!options.current()) return 'cancelled'
     if (typeof candidate === 'string') {
       if (problems.indexOf(candidate) > problems.indexOf(reason)) reason = candidate
-    } else if (await approve(candidate)) {
-      return options.current() ? candidate : 'cancelled'
-    } else reason = 'declined'
+    } else if (approve) {
+      if (await approve(candidate)) return options.current() ? candidate : 'cancelled'
+      reason = 'declined'
+    } else {
+      matched = true
+      if (!await isOnOriginBranch(options.runner, candidate.project, [], revision.head)) continue
+      if (selected) return 'ambiguous'
+      selected = { ...candidate, localCommit: revision.head }
+    }
   }
-  return reason
+  if (!options.current()) return 'cancelled'
+  if (selected) return await sameWslCheckout(options, selected) ? selected : 'changed'
+  return matched ? 'commit' : reason
 }
 
 export async function sameWslCheckout(options: CheckoutOptions, approved: WslCheckout): Promise<boolean> {
@@ -91,6 +114,7 @@ export async function sameWslCheckout(options: CheckoutOptions, approved: WslChe
   const repo = await local(options, approved.id, approved.repository)
   return options.current() && typeof repo !== 'string' && repo.project === approved.project && repo.origin === approved.origin
     && repo.privateHistory === approved.privateHistory
+    && (!approved.localCommit || await isOnOriginBranch(options.runner, repo.project, [], approved.localCommit) && options.current())
 }
 
 /** Only fetch branch refs from the independently resolved and approved local origin. Check before

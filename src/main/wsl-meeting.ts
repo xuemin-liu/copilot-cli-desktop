@@ -27,6 +27,9 @@ function validRequest(value: unknown): value is WslMeetingRequest {
         && request.topic.length <= MAX_MEETING_TOPIC_CHARS && !/[\p{Cc}\p{Cf}]/u.test(request.topic)
         && typeof request.changes === 'boolean' && typeof request.reviewers === 'boolean' && typeof request.coWork === 'boolean'
         && !(request.coWork && request.reviewers) && Number.isSafeInteger(request.prompt?.offset) && request.prompt.offset >= 0
+        && (request.requireCode === undefined || (typeof request.requireCode === 'boolean' && request.reviewers && request.prompt.intent !== 'deliver-pr'))
+        && (request.prompt.reviewDigest === undefined || (request.prompt.intent === 'review-meeting'
+          && typeof request.prompt.reviewDigest === 'string' && /^[a-f0-9]{64}$/.test(request.prompt.reviewDigest)))
         && ['host-meeting', 'review-meeting', 'co-work', 'deliver-pr', 'other', 'confirm'].includes(request.prompt.intent)
     case 'propose-close': case 'round':
       return validPost(request.text) && typeof request.changes === 'boolean' && (!request.changes || request.command === 'round')
@@ -44,6 +47,7 @@ export interface WslHost {
   disconnect?(): void
   approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string }, current: () => boolean): Promise<boolean | string>
   changes(signal?: AbortSignal): Promise<string>
+  reviewersCurrent?(request: Start): boolean
   reviewers?(seat: GuestSeat, request: Start, current: () => boolean): Promise<string>
 }
 
@@ -82,16 +86,23 @@ export class WslMeeting implements WslRelayEndpoint {
       if (this.question === question) this.question = undefined
       return refuse('This request was cancelled.')
     }
-    if (answer === null) return refuse('Waiting for the person in Desktop. Repeat the same command to finish. Do not run next yet.')
+    if (answer === null) return refuse('Desktop is still preparing the request or waiting for approval. Repeat the same command to finish. Do not run next yet.')
     this.question = undefined
     return answer === true ? null : refuse(typeof answer === 'string' ? answer : 'The person did not allow this action in Desktop.')
   }
 
-  private hostDeps(): GuestDeps {
+  private hostDeps(opening?: Start): GuestDeps {
     const deps = this.deps
     return {
       ...deps,
-      start: (...args) => this.live() ? deps.start(...args) : { error: 'This launch ended.' },
+      start: (...args) => {
+        if (!this.live()) return { error: 'This launch ended.' }
+        // Patch consent or an identical retry can delay the actual start past the initial decision.
+        if (opening?.reviewers && this.host?.reviewersCurrent?.(opening) === false) {
+          return { error: 'The request or reviewer settings changed. Ask again in a new message.' }
+        }
+        return deps.start(...args)
+      },
       post: (...args) => this.live() ? deps.post(...args) : refuse('This launch ended.'),
       // Never fall through to Desktop's local changes reader or its persistent folder grants.
       approveChanges: async (seat, wanted) => {
@@ -133,7 +144,7 @@ export class WslMeeting implements WslRelayEndpoint {
       this.starting = { key, seat }
     }
     const { seat } = this.starting
-    const result = await handleGuestRequest(this.mailbox, this.hostDeps(), seat, 'start', { topic, text, changes, coWork }, signal)
+    const result = await handleGuestRequest(this.mailbox, this.hostDeps(value), seat, 'start', { topic, text, changes, coWork }, signal)
     if (!result.ok || !seat.meetingId) return result
     this.starting = undefined
     this.seat = seat

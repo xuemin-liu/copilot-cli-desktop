@@ -14,6 +14,7 @@ import { storedSessionCwd } from './session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
+import { reviewDigest } from './wsl-review-intent.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
 
@@ -21,7 +22,8 @@ function hostPrompt(content: string, offset: number): WslHostPrompt {
   const first = content.trimStart().split(/\r?\n/, 1)[0]!
   if (/^\/deliver-pr(?=\s|$)/i.test(first)) return { intent: 'deliver-pr', offset }
   if (/^(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(first)) return { intent: 'co-work', offset }
-  if (/^\/review-meeting(?=\s|$)/i.test(first)) return { intent: 'review-meeting', offset }
+  const digest = reviewDigest(content)
+  if (digest) return { intent: 'review-meeting', offset, reviewDigest: digest }
   if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
   const asked = prReviewAndFixRequest(content)
   if (asked && !/[?#%\\\s]/.test(asked.prUrl ?? '')) return { intent: 'review-and-fix-pr', offset, asked }

@@ -938,6 +938,8 @@ commits, terminal and CLI working folders, restart, restoration and process clea
 session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
 and PR workflows with the real Linux CLI, a mock model, a disposable Windows clone and a loopback forge.
 This option also needs Windows Git and a .NET Framework C# compiler for the reviewer fixture.
+For just the hosted meeting checks, use `--review-meetings` instead. Run once with
+`WSL_CHECK_NO_START_PROMPT=1` for quiet reviews and once with it unset for interactive approvals.
 
 ## First run and the credential vault
 
@@ -1117,7 +1119,7 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 
 To host, choose **Skills → host-meeting** to invite people by ID, **co-work** to coordinate work, or
 **review-meeting** to start the reviewers configured in Desktop. Describe the goal and send the prompt.
-Approve the meeting and any request to share uncommitted Linux changes in Desktop. Share the ID the host
+Answer any Desktop confirmation and approve uncommitted Linux changes separately. Share the ID the host
 returns. The meeting strip shows participants, reviewer status and the closing vote.
 
 In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
@@ -1145,14 +1147,23 @@ the attendee needs a new join message. Windows meeting credentials stay on the h
 
 ### Reviewing code and PRs from WSL
 
-WSL always asks what to share. The question lists the reviewers, their access and what they receive.
-Your decision starts those reviewers without a second start confirmation, even when **Ask before
-starting hidden reviewers** is on. Sharing uncommitted changes still requires separate approval.
+In a WSL Copilot tab, type `/review-meeting` or insert it from **Skills**, describe the review and press
+Enter. With **Ask before starting hidden reviewers** off, Desktop starts the configured Windows reviewers
+without a dialog when it can match your submission to the active request. Sharing uncommitted changes
+still requires separate approval.
 
-For a plan or patch review, choose **Review posts and patches** to give reviewers empty working folders.
+Desktop uses the exact Linux commit if one trusted Windows project matches the origin and already has
+that commit on a remote-tracking branch of origin. It does not fetch from the network. If no single checkout
+qualifies, the helper reports why reviewers have only posts and approved patches. For reviews that need
+repository access, the WSL helper's `start -Reviewers -RequireCode` stops before opening the meeting
+if it cannot provide that checkout. Fetch the branch in the Windows clone and try again.
+
+Turn on **Ask before starting hidden reviewers** to choose what to share each time. Desktop also asks for
+other CLIs and when it cannot verify your submission, for example after a history recall. For a plan
+or patch review, choose **Review posts and patches** to give reviewers empty working folders.
 For a code review, choose **Include code…**. Open the same repository as a local Windows project in Desktop
 and review Git settings in both workspaces. Open the repository roots and use matching origins. Desktop
-asks before using the Windows clone and fetching origin branches. Reviewers use detached worktrees at
+asks before fetching origin branches. Reviewers use detached worktrees at
 the exact Linux commit. Push that commit to an origin branch first. If Desktop cannot match a clone
 or verify the commit, it explains what to check. Choose **Cancel** to stop and fix the problem.
 Continuing without a checkout lets reviewers see only posts and shared patches.

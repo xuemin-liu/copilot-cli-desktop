@@ -481,7 +481,7 @@ function isRepoAgentExecConfigPath(path: string): boolean {
   return ROOT_REPO_AGENT_EXEC_CONFIG_RE.test(path) || ANY_DEPTH_REPO_AGENT_EXEC_CONFIG_RE.test(path)
 }
 
-async function isOnOriginBranch(
+export async function isOnOriginBranch(
   runner: GitRunner,
   cwd: string,
   prefix: readonly string[],

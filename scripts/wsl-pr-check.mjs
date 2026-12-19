@@ -110,12 +110,12 @@ export async function startReviewForge(workdir, linux, temporary) {
       const windowsOrigin = 'https://fixture-user@bitbucket.org/org/repo.git'
       git('remote', 'set-url', 'origin', windowsOrigin)
       try {
-        for (const mode of ['cancel', 'mismatch', 'code']) {
+        for (const mode of [process.env.WSL_CHECK_NO_START_PROMPT ? 'required' : 'cancel', 'mismatch', 'code']) {
           const slug = mode === 'code' ? 'repo' : 'other'
           linux('review-origin', temporary, 'ssh://git@altssh.bitbucket.org:443/org/' + slug + '.git')
           await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, JSON.stringify({ inspectHistory: mode }))
           await review(mode)
-          if (mode === 'cancel') continue
+          if (mode === 'cancel' || mode === 'required') continue
           const actual = await readFile(join(process.env.E2E_STUB_DUMP_DIR, mode + '.json'), 'utf8')
           assert.deepEqual(JSON.parse(actual), mode === 'code' ? history : [])
           assert.equal(git('remote', 'get-url', 'origin'), windowsOrigin)

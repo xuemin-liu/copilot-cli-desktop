@@ -81,8 +81,12 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
     return { command, name: options.get('-Name') ?? '', round: number('-Round', '1'), offset: number('-Offset', '0') }
   }
   if (command === 'start' && prompt) {
-    const options = flags(args, ['-File', '-Topic'], ['-Changes', '-Reviewers', '-CoWork'])
+    const options = flags(args, ['-File', '-Topic'], ['-Changes', '-Reviewers', '-CoWork', '-RequireCode'])
+    if (options.has('-RequireCode') && (!options.has('-Reviewers') || options.has('-CoWork') || prompt.intent === 'deliver-pr')) {
+      throw new WslCommandError('Use -RequireCode only with -Reviewers for a review meeting.')
+    }
     return { command, topic: options.get('-Topic') ?? '', text: await post(root, options.get('-File')),
+      ...(options.has('-RequireCode') ? { requireCode: true } : {}),
       reviewers: options.has('-Reviewers'), changes: options.has('-Changes'), coWork: options.has('-CoWork'), prompt }
   }
   if (command === 'round' || command === 'propose-close') {

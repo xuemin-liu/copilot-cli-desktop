@@ -337,6 +337,9 @@ test('WSL hosting requires live permission, one matching request, and a fresh ho
   const { start, send, hub, approvals, endpoint } = wslHost()
   const coWork = { ...start, coWork: true, prompt: { intent: 'co-work', offset: 1 } }
   for (const invalid of [{ ...start, coWork: true }, { ...coWork, reviewers: true }, { ...start, prompt: {} },
+    { ...start, requireCode: true }, { ...start, reviewers: true, requireCode: 'yes' },
+    { ...start, prompt: { ...start.prompt, reviewDigest: 'a'.repeat(64) } },
+    { ...start, prompt: { intent: 'review-meeting', offset: 1, reviewDigest: 'bad' } },
     { ...start, topic: 'two\nlines' }, { ...start, text: '' }, { ...start, text: 'x'.repeat(262145) },
     { ...start, reviewers: true }, { ...start, changes: 1 }]) assert.equal((await send(invalid)).ok, false)
   assert.deepEqual(approvals, [])
@@ -353,6 +356,27 @@ test('WSL hosting requires live permission, one matching request, and a fresh ho
   interrupted.replace()
   assert.equal((await opening).ok, false)
   assert.deepEqual(interrupted.hub.views(), [])
+})
+
+test('WSL reviewer approval is rechecked after patch consent and before opening a meeting', async () => {
+  const { mailbox, deps, start, hub } = wslHost()
+  let ask = false
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    approve: async request => {
+      if (request.command === 'share-changes') ask = true
+      return true
+    },
+    changes: async () => 'changed',
+    reviewersCurrent: () => !ask,
+    reviewers: async () => assert.fail('Reviewer started after Ask was enabled'),
+  })
+  const opening = { ...start, prompt: { intent: 'review-meeting', offset: 42 }, changes: true, reviewers: true }
+  const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
+  assert.match((await send({ ...opening, requireCode: 'yes' })).message, /Invalid WSL meeting command/)
+  assert.match((await send(opening)).message, /settings changed/)
+  assert.match((await send(opening)).message, /settings changed/)
+  assert.deepEqual(hub.views(), [])
+  endpoint.close()
 })
 
 test('WSL permissions belong to the actual CLI and expire on disconnect, cancellation and reuse', async () => {
