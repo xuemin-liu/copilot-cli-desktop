@@ -275,6 +275,26 @@ test('every bundled skill ships a SKILL.md and both meeting skills use the corre
   assert.doesNotMatch(host, /-Reviewers|reviewers: true/)
 })
 
+test('delivery and PR review skills default to targeted testing while preserving required checks', async () => {
+  for (const name of ['deliver-pr', 'fix-pr', 'review-pr', 'review-and-fix-pr']) {
+    const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
+    assert.match(guide, /Run only tests relevant to the changed functionality by default/, name)
+    assert.match(guide, /After a minor review fix, rerun only tests affected by that fix/, name)
+    assert.match(guide, /Run full regression suites locally only when explicitly requested, explicitly required by the repository for local validation, or justified by changes to shared infrastructure/, name)
+    assert.match(guide, /State the justification/, name)
+    assert.match(guide, /A documented default test command alone does not require a full local suite/, name)
+    assert.match(guide, /Confirm unrelated pre-existing test failures with evidence/, name)
+    assert.match(guide, /Avoid repeated investigation unless the failure, affected code or evidence changes/, name)
+    assert.match(guide, /Required CI checks and merge protections remain enforced/, name)
+  }
+  const delivery = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
+  assert.match(delivery, /non-optional CI applicable to the PR's exact current head to complete successfully/)
+  const review = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-pr', 'SKILL.md'), 'utf8')
+  assert.match(review, /validation policy in every round, including Desktop-managed rounds/)
+  const combined = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-and-fix-pr', 'SKILL.md'), 'utf8')
+  assert.match(combined, /Include this record and any broader-run justification in each round summary/)
+})
+
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
   const tools = resolve('resources/pr-workflows')
   const scripts = ['pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs'] as const

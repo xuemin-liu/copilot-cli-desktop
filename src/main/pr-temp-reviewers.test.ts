@@ -170,6 +170,7 @@ test('buildReviewerBrief instructs every reviewer CLI to run review-pr directly 
     assert.ok(brief.includes(`\`${tag}\` on its own line, followed by your validation note`), 'documents pr-approve.mjs base-bound tagged format')
     assert.ok(brief.includes('pr-seat-receipt.mjs'), 'documents seat completion receipt helper')
     assert.ok(brief.includes('Prior Round Context'), 'includes prior round summary')
+    assert.match(brief, /follow the `review-pr` validation policy when eligible, using Prior Round Context to verify earlier coverage and evidence of unrelated failures/)
     assert.match(brief, /Do NOT start `pr-poll\.mjs --watch-head`/, 'managed single-round brief forbids background poll loop')
     assert.doesNotMatch(brief, /--invert --watch-head --wait/, 'managed single-round brief never gives reviewer a watch-head wait command')
     assert.doesNotMatch(brief, /copilot-pr-reviewer|pr_review\(|pr-review -File/, 'never uses local review endpoints')
