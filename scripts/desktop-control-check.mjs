@@ -70,6 +70,7 @@ function save() { var fso = new ActiveXObject("Scripting.FileSystemObject"); var
     const STOP = 'Control+Alt+Shift+X'
     const control = new DesktopControl({
       ownProgramPath: process.execPath,
+      ownPid: process.pid,
       reservedAccelerators: () => ['CommandOrControl+Alt+H', STOP],
       stopKeyLabel: 'Ctrl+Alt+Shift+X',
       sessionFolder: () => folder,
