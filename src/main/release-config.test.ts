@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { load } from 'js-yaml'
 
 interface PackageBuildConfig {
   scripts?: Record<string, unknown>
@@ -39,12 +40,14 @@ test('release configuration keeps the GitHub updater feed, asset name, and packa
   assert.ok(manifest.build?.files?.includes('!dist/**/*.map'))
 })
 
-test('release workflows build on GitHub, attest their files and leave publishing to a person', async () => {
+test('release workflows build on GitHub, attest their files and always create a draft first', async () => {
   const workflow = await readFile('.github/workflows/release.yml', 'utf8')
   const unix = await readFile('.github/workflows/release-unix.yml', 'utf8')
-  // An unsigned installer is released only as a draft, after its signature status and update metadata are checked.
+  // The signature status and update metadata must be checked even when the build is unsigned.
   assert.match(workflow, /draft: true/)
   assert.doesNotMatch(workflow, /draft: false/)
+  assert.match(workflow, /overwrite_files: false/)
+  assert.doesNotMatch(unix, /gh release upload .*--clobber/)
   assert.match(workflow, /Get-AuthenticodeSignature/)
   assert.match(workflow, /'Valid' } else { 'NotSigned' }/)
   assert.match(workflow, /latest\.yml does not contain/)
@@ -63,6 +66,41 @@ test('release workflows build on GitHub, attest their files and leave publishing
     assert.match(file, /uses: actions\/attest@[0-9a-f]{40}/)
     assert.doesNotMatch(file, /uses:\s+[^\s]+@v\d/)
   }
+})
+
+test('automatic publication is confined to the opted-in tag push and follows the exact dispatched builds', async () => {
+  type Job = {
+    needs: string
+    if: string
+    outputs: Record<string, string>
+    permissions: Record<string, string>
+    concurrency: { group: string }
+    steps: Array<{ id?: string; run?: string; env?: Record<string, string> }>
+    'timeout-minutes': number
+  }
+  const workflow = load(await readFile('.github/workflows/release.yml', 'utf8')) as {
+    on: { push: unknown }
+    jobs: { publish: Job; finalize: Job }
+  }
+  const { publish, finalize } = workflow.jobs
+  assert.deepEqual(workflow.on.push, { tags: ['v*'] })
+  assert.equal(publish.concurrency.group, 'release-draft')
+  assert.equal(publish['timeout-minutes'], 10)
+  const dispatch = publish.steps.find(step => step.id === 'dispatch')?.run ?? ''
+  assert.match(dispatch, /X-GitHub-Api-Version: 2026-03-10/)
+  assert.match(dispatch, /release-unix\.yml\/dispatches/)
+  assert.match(dispatch, /\.workflow_run_id/)
+  assert.equal(publish.outputs.unix_run_id, '${{ steps.dispatch.outputs.run_id }}')
+  assert.equal(finalize.needs, 'publish')
+  assert.equal(finalize.if, "github.event_name == 'push' && github.ref_type == 'tag' && vars.RELEASE_AUTO_PUBLISH == 'true'")
+  assert.equal(finalize.concurrency.group, 'release-finalize-${{ github.ref_name }}')
+  assert.ok(finalize['timeout-minutes'] >= 195)
+  assert.deepEqual(finalize.permissions, { contents: 'write', actions: 'read' })
+  const finish = finalize.steps.at(-1)
+  assert.equal(finish?.env?.UNIX_RUN_ID, '${{ needs.publish.outputs.unix_run_id }}')
+  assert.equal(finish?.env?.RELEASE_AUTO_PUBLISH, '${{ vars.RELEASE_AUTO_PUBLISH }}')
+  assert.equal(finish?.run, 'node scripts/release.mjs finalize')
+  assert.doesNotMatch(JSON.stringify(finalize.steps), /gh release (create|upload)|action-gh-release|pnpm install/)
 })
 
 
