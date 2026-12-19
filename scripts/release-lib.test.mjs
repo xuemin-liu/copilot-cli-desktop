@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { localReleaseBase, publishRelease } from './release.mjs'
+import { localReleaseBase, publishRelease, releaseMain } from './release.mjs'
 import { test } from 'node:test'
 import {
   checkReleaseCommitShape,
@@ -467,8 +467,37 @@ const pushed = {
 }
 const workflowContext = (changes = {}) => workflowRelease({ ...pushed, ...changes }, pushed.GITHUB_SHA, { version: V, build })
 
+test('main CI releases only the tested commit and resumes an interrupted tag without a second dispatch', async () => {
+  const env = { ...pushed, GITHUB_JOB: 'release-main', GITHUB_REF: 'refs/heads/main', GITHUB_REF_TYPE: 'branch' }
+  const head = env.GITHUB_SHA
+  const target = { repo: env.GITHUB_REPOSITORY, tag: 'v1.2.3', commit: 'c'.repeat(40) }
+  const cut = async options => { assert.deepEqual(options, { testedSha: head }); return target }
+  const runs = []
+  const calls = []
+  const send = async (args, options) => {
+    calls.push(args)
+    assert.equal(options.attempts, 1)
+    return '12345\n'
+  }
+  const start = (changes = {}, tag = cut) => releaseMain({ ...env, ...changes }, head, tag, async () => runs, send)
+  for (const changes of [{ GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REF: 'refs/heads/other' },
+    { GITHUB_SHA: target.commit }, { GITHUB_JOB: 'test' }, { GITHUB_ACTIONS: '' }]) {
+    await assert.rejects(start(changes), /main CI push/)
+  }
+  await start({}, async () => undefined)
+  assert.equal(calls.length, 0)
+  runs.push({ event: 'workflow_dispatch', actor: 'person', headSha: target.commit })
+  await start()
+  assert.ok(calls[0].includes('repos/owner/name/actions/workflows/release.yml/dispatches'))
+  assert.ok(calls[0].includes('ref=v1.2.3'))
+  assert.ok(calls[0].includes('inputs[release_commit]=' + target.commit))
+  runs.push({ event: 'workflow_dispatch', actor: 'github-actions[bot]', headSha: target.commit })
+  await start()
+  assert.equal(calls.length, 1)
+})
+
 test('the final job can only target the checked-out, opted-in version tag push and its dispatch', () => {
-  assert.deepEqual(workflowContext().workflow, { runId: 101, attempt: 2, unixId: 202 })
+  assert.deepEqual(workflowContext().workflow, { event: 'push', runId: 101, attempt: 2, unixId: 202 })
   for (const changes of [
     { GITHUB_ACTIONS: '' }, { GITHUB_JOB: 'build' }, { RELEASE_AUTO_PUBLISH: '' }, { RELEASE_AUTO_PUBLISH: 'false' },
     { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_EVENT_NAME: 'workflow_dispatch' }, { GITHUB_REF_TYPE: 'branch' },
@@ -476,6 +505,22 @@ test('the final job can only target the checked-out, opted-in version tag push a
     { GITHUB_REF_NAME: 'v0.1.198', GITHUB_REF: 'refs/tags/v0.1.198' }, { GITHUB_RUN_ATTEMPT: '0' },
     { GITHUB_RUN_ID: '1.2' }, { UNIX_RUN_ID: 'null' }, { UNIX_RUN_ID: '' }, { UNIX_RUN_ID: '99999999999999999' },
   ]) assert.throws(() => workflowContext(changes), undefined, JSON.stringify(changes))
+})
+
+test('a main CI release must match the bot, opted-in tag, commit and actual originating workflow', async () => {
+  const dispatch = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_ACTOR: 'github-actions[bot]',
+    RELEASE_COMMIT: pushed.GITHUB_SHA, RELEASE_ON_MAIN: 'true' }
+  for (const invalid of [{ GITHUB_ACTOR: 'person' }, { RELEASE_COMMIT: 'f'.repeat(40) }, { RELEASE_ON_MAIN: '' }]) {
+    assert.throws(() => workflowContext({ ...dispatch, ...invalid }))
+  }
+  const f = publication()
+  f.context.workflow = workflowContext(dispatch).workflow
+  await assert.rejects(f.run(), /originating/)
+  f.push.event = 'workflow_dispatch'
+  await assert.rejects(f.run(), /originating/)
+  f.push.actor = 'github-actions[bot]'
+  await f.run()
+  assert.equal(f.writes.length, 1)
 })
 
 function publication() {

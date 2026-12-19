@@ -58,3 +58,32 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: corepack pnpm ${{ runner.os == 'macOS' && 'dist:mac' || 'dist:linux' }}
+
+  # Only the tested main commit can cut a tag. No dependency install or artifact from the test jobs
+  # runs with write access. The release command explicitly dispatches the new tag because a push
+  # made with GITHUB_TOKEN does not start another push workflow.
+  release-main:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RELEASE_ON_MAIN == 'true' && vars.RELEASE_AUTO_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Tag the tested main commit and start its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          node scripts/release.mjs release-main

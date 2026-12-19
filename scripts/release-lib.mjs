@@ -474,16 +474,19 @@ export function onlyFinalizeFailed(jobs, run) {
     ['failure', 'cancelled'].includes(conclusions.get('finalize'))
 }
 
-/** The final job has no command-line target. Bind it to the tag push and the run ID returned by its own dispatch. */
+/** Bind the final job to the exact tag and the run ID returned by its own dispatch. */
 export function workflowRelease(env, head, pkg) {
   const tag = env.GITHUB_REF_NAME
   const commit = env.GITHUB_SHA
   const repo = env.GITHUB_REPOSITORY
+  const event = env.GITHUB_EVENT_NAME
+  const fromMain = event === 'workflow_dispatch' && env.GITHUB_ACTOR === 'github-actions[bot]' &&
+    env.RELEASE_ON_MAIN === 'true' && env.RELEASE_COMMIT === commit
   if (
     env.GITHUB_ACTIONS !== 'true' || env.GITHUB_JOB !== 'finalize' || env.RELEASE_AUTO_PUBLISH !== 'true' ||
-    env.GITHUB_EVENT_NAME !== 'push' || env.GITHUB_REF_TYPE !== 'tag' || !isVersionTag(tag) ||
+    (event !== 'push' && !fromMain) || env.GITHUB_REF_TYPE !== 'tag' || !isVersionTag(tag) ||
     env.GITHUB_REF !== `refs/tags/${tag}` || !/^[\w.-]+\/[\w.-]+$/.test(repo)
-  ) throw new Error('Automatic publication requires an opted-in version tag push')
+  ) throw new Error('Automatic publication requires an opted-in release tag')
   if (!/^[a-f0-9]{40}$/.test(commit) || head !== commit || `v${pkg.version}` !== tag) {
     throw new Error('Checkout, package version and pushed release tag must match')
   }
@@ -491,6 +494,6 @@ export function workflowRelease(env, head, pkg) {
     if (!/^[1-9]\d*$/.test(env[name]) || !Number.isSafeInteger(Number(env[name]))) throw new Error(`Invalid ${name}`)
     return Number(env[name])
   }
-  const workflow = { runId: id('GITHUB_RUN_ID'), attempt: id('GITHUB_RUN_ATTEMPT'), unixId: id('UNIX_RUN_ID') }
+  const workflow = { event, runId: id('GITHUB_RUN_ID'), attempt: id('GITHUB_RUN_ATTEMPT'), unixId: id('UNIX_RUN_ID') }
   return { repo, tag, commit, build: pkg.build, workflow }
 }
