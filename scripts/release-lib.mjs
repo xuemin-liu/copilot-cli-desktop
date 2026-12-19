@@ -444,6 +444,10 @@ export function shouldBeLatest(tag, publishedStableTags) {
   return others.every((name) => compareVersionTags(tag, name) > 0)
 }
 
+export function publishedStable(releases) {
+  return releases.filter((release) => !release.draft && !release.prerelease && isVersionTag(release.tag_name)).map((release) => release.tag_name)
+}
+
 /**
  * The workflow run that belongs to a release tag: event and head commit must match; the newest by creation wins (a
  * person may have dispatched it again). Runs are `gh run list --json databaseId,event,headSha,createdAt,status,conclusion`.

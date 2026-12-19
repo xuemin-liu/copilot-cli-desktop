@@ -25,10 +25,12 @@ import {
   existingReleaseBase,
   expectedInventory,
   formatSha256Sums,
+  highestVersionTag,
   isVersionTag,
   parseUpdateMetadata,
   platformFiles,
   platformState,
+  publishedStable,
   releaseForTag,
 } from './release-lib.mjs'
 
@@ -162,7 +164,8 @@ async function platformStateCommand({ repo, tag, platform, githubOutput, allowMi
   const pkg = JSON.parse(await readFile('package.json', 'utf8'))
   if (`v${pkg.version}` !== tag) throw new Error(`package.json here is version ${pkg.version}, not ${tag}`)
   const expected = expectedInventory(pkg.version, pkg.build)[platform]
-  const release = releaseForTag(await listReleases(repo), tag)
+  const releases = await listReleases(repo)
+  const release = releaseForTag(releases, tag)
   if (!release && !allowMissing) throw new Error(`No release for ${tag} is visible to this token`)
   const state = release ? platformState(release.assets, platform, expected) : 'empty'
   const label = !release ? 'missing' : release.draft ? 'draft' : 'published'
@@ -181,6 +184,10 @@ async function platformStateCommand({ repo, tag, platform, githubOutput, allowMi
   if (githubOutput) {
     if (!process.env.GITHUB_OUTPUT) throw new Error('GITHUB_OUTPUT is not set')
     await appendFile(process.env.GITHUB_OUTPUT, `skip=${state === 'complete'}\n`)
+    if (!release) {
+      const previous = highestVersionTag(publishedStable(releases))
+      await appendFile(process.env.GITHUB_OUTPUT, `new_release=true\nprevious=${previous ?? ''}\n`)
+    }
   }
 }
 

@@ -22,6 +22,7 @@ import {
   parseUpdateMetadata,
   pickRun,
   platformState,
+  publishedStable,
   releaseForTag,
   setPackageVersion,
   shouldBeLatest,
@@ -439,6 +440,15 @@ test('Latest is set only for the highest published release, and always explicitl
   assert.equal(shouldBeLatest('v0.1.199', ['v0.1.199', 'v0.1.100']), true)
 })
 
+test('the comparison tag for release notes skips drafts, preview builds and non-version tags', () => {
+  const releases = [
+    { tag_name: 'v0.1.9' }, { tag_name: 'v0.1.11', draft: true }, { tag_name: 'v2.0.0', prerelease: true },
+    { tag_name: 'v0.1.10' }, { tag_name: 'nightly' },
+  ]
+  assert.equal(highestVersionTag(publishedStable(releases)), 'v0.1.10')
+  assert.equal(highestVersionTag(publishedStable([])), null)
+})
+
 test('the run for a tag matches event and commit, newest first', () => {
   const runs = [
     { databaseId: 1, event: 'workflow_dispatch', headSha: 'abc', createdAt: '2026-12-10T10:00:00Z', status: 'completed' },
@@ -504,6 +514,7 @@ function publication() {
       if (args[1] === 'repos/owner/name/releases/latest') return context.tag
       writes.push({ args, attempts: options?.attempts })
       release.draft = false
+      return JSON.stringify(release)
     },
   }
   return { api, context, release, push, child, runs, jobs, writes, run: () => publishRelease(context, api) }
@@ -523,10 +534,24 @@ test('wait for the exact dispatch to appear and succeed before publishing the ve
   await run()
   assert.equal(polls, 2)
   assert.deepEqual(writes, [{
-    args: ['api', '--method', 'PATCH', 'repos/owner/name/releases/77', '-F', 'draft=false', '-f', 'make_latest=true', '--silent'],
+    args: [
+      'api', '--method', 'PATCH', 'repos/owner/name/releases/77', '-f', `tag_name=v${V}`,
+      '-F', 'draft=false', '-f', 'make_latest=true', '--jq', '{id, tag_name, draft, prerelease}',
+    ],
     attempts: 1,
   }])
   await run()
+  assert.equal(writes.length, 1)
+})
+
+test('an unexpected publication response fails without a second write or changing Latest', async () => {
+  const { api, run, writes } = publication()
+  const perform = api.gh
+  api.gh = async (args, options) => {
+    const result = await perform(args, options)
+    return args[2] === 'PATCH' ? JSON.stringify({ ...JSON.parse(result), tag_name: 'untagged' }) : result
+  }
+  await assert.rejects(run(), /did not confirm publication/)
   assert.equal(writes.length, 1)
 })
 

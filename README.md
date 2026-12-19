@@ -1272,7 +1272,8 @@ pushes the tag without force. It refuses to tag the same main commit as the newe
 first, the push is refused; run it again for the next number.
 
 Pushing the tag runs `.github/workflows/release.yml`, which builds the NSIS installer and puts it plus `latest.yml`
-(required by the in-app updater) in a draft GitHub release. Without the `WINDOWS_CSC_LINK` certificate the installer is
+(required by the in-app updater) in a draft GitHub release. Notes for a new draft cover changes since the highest
+published stable version. Without the `WINDOWS_CSC_LINK` certificate the installer is
 unsigned and the draft's name ends in "(unsigned)". Then it dispatches `.github/workflows/release-unix.yml`,
 which builds the macOS and Linux packages from the tag and adds them, with
 `latest-mac.yml` and `latest-linux.yml`, to the same release. macOS builds are signed and notarized when the

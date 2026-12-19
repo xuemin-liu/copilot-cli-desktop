@@ -47,6 +47,8 @@ test('release workflows build on GitHub, attest their files and always create a 
   assert.match(workflow, /draft: true/)
   assert.doesNotMatch(workflow, /draft: false/)
   assert.match(workflow, /overwrite_files: false/)
+  assert.ok(workflow.includes("generate_release_notes: ${{ steps.windows.outputs.new_release == 'true' }}"))
+  assert.ok(workflow.includes('previous_tag: ${{ steps.windows.outputs.previous }}'))
   assert.doesNotMatch(unix, /gh release upload .*--clobber/)
   assert.match(workflow, /Get-AuthenticodeSignature/)
   assert.match(workflow, /'Valid' } else { 'NotSigned' }/)

@@ -216,7 +216,9 @@ jobs:
         with:
           draft: true
           name: Copilot CLI Desktop ${{ github.ref_name }}${{ needs.build.outputs.signed != 'true' && ' (unsigned)' || '' }}
-          generate_release_notes: true
+          # Each version bump is a separate commit off main. GitHub's inferred starting tag can be many releases old.
+          generate_release_notes: ${{ steps.windows.outputs.new_release == 'true' }}
+          previous_tag: ${{ steps.windows.outputs.previous }}
           # Never replace a file of an existing release (the action replaces by default).
           overwrite_files: false
           files: |

@@ -33,6 +33,7 @@ import {
   onlyFinalizeFailed,
   parseLsRemoteTags,
   pickRun,
+  publishedStable,
   releaseForTag,
   setPackageVersion,
   shouldBeLatest,
@@ -306,10 +307,6 @@ async function checkAssets(api, { repo, tag, build }, release) {
   return verifyReleaseAssets({ version: tag.slice(1), build, assets: release.assets, texts })
 }
 
-function publishedStable(releases) {
-  return releases.filter((release) => !release.draft && !release.prerelease && isVersionTag(release.tag_name)).map((release) => release.tag_name)
-}
-
 /**
  * Makes releases/latest the highest published stable release, as another clone may have published meanwhile. Reads Latest
  * before listing the releases, and checks again after every change, so a stale list cannot leave Latest pointing back:
@@ -407,10 +404,18 @@ export async function publishRelease(context, api = github) {
     } else {
       if (!release.draft || !Number.isSafeInteger(current.id)) throw new Error(`Unexpected draft for ${tag}`)
       const latest = shouldBeLatest(tag, publishedStable(releases))
-      const args = ['api', '--method', 'PATCH', `repos/${repo}/releases/${current.id}`, '-F', 'draft=false', '-f', `make_latest=${latest}`, '--silent']
+      // Updating a draft without tag_name can detach it from its tag. Bind both the request and the result.
+      const args = [
+        'api', '--method', 'PATCH', `repos/${repo}/releases/${current.id}`,
+        '-f', `tag_name=${tag}`, '-F', 'draft=false', '-f', `make_latest=${latest}`,
+        '--jq', '{id, tag_name, draft, prerelease}',
+      ]
       if (notesFile) args.push('-F', `body=@${notesFile}`)
       checkWrite()
-      await api.gh(args, { attempts: 1 })
+      const result = JSON.parse(await api.gh(args, { attempts: 1 }))
+      if (result.id !== current.id || result.tag_name !== tag || result.draft !== false || result.prerelease !== false) {
+        throw new Error(`GitHub did not confirm publication of release ${current.id} as ${tag}. Check the release before retrying.`)
+      }
       say(`published ${tag}${latest ? ' as Latest' : ' (a higher release is already published)'}`)
     }
     await ensureLatest(api, repo, checkWrite)
