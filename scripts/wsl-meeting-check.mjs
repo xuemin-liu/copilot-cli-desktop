@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
 function mockProvider(quiet) {
@@ -123,7 +124,8 @@ export async function checkReviewHosting(ipc, tab, until, mode) {
     await delay(400)
     await ipc('writeTab', tab.id, topic)
   } else await ipc('writeTab', tab.id, (mode === 'repeat' ? 'Review the next changes too ' : '/review-meeting ') + topic)
-  await until(async () => (await ipc('getTabSnapshot', tab.id)).data.includes(topic), 'review request in the Linux prompt')
+  // Copilot can paint a single visible topic in several colored terminal writes.
+  await until(async () => stripScreen((await ipc('getTabSnapshot', tab.id)).data).replace(/\s/g, '').includes(topic), 'review request in the Linux prompt')
   await delay(800)
   await ipc('writeTab', tab.id, '\r')
   const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
