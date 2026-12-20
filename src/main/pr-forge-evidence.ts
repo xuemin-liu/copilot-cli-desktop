@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ExecException } from 'node:child_process'
+import { runGithubRead } from './background-exec.js'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -634,28 +635,13 @@ export function ghPagedItems(value: unknown): unknown[] {
   return value.every((page) => Array.isArray(page)) ? value.flat() : value
 }
 
-function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
-  return new Promise((resolveJson, rejectJson) => {
-    const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
-    const child = execFile(
-      'gh',
-      args,
-      { env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          rejectJson(new Error(String(stderr || err.message).trim()))
-          return
-        }
-        const parsed = String(stdout).trim() ? JSON.parse(String(stdout)) : null
-        if (paginate && Array.isArray(parsed)) {
-          resolveJson(parsed.flat())
-          return
-        }
-        resolveJson(parsed)
-      },
-    )
-    child.stdin?.end()
-  })
+async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
+  const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
+  const { stdout } = await runGithubRead('gh', args, {
+    env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, closeStdin: true,
+  }).catch((error: ExecException) => { throw new Error(String(error.stderr || error.message).trim()) })
+  const parsed = stdout.trim() ? JSON.parse(stdout) : null
+  return paginate && Array.isArray(parsed) ? parsed.flat() : parsed
 }
 
 /**

@@ -5,6 +5,7 @@ import { mkdir } from 'node:fs/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { posix, win32 } from 'node:path'
 import { hostPath } from './host-path.js'
+import { runProbe } from './background-exec.js'
 import { POSIX_PROBE_DIRECTORY, findPosixExecutable } from './posix-executables.js'
 import { assertGitArgument, buildGitEnvironment, gitArgsPrefix } from './git-env.js'
 import type { GitCommandKind, GitEnvironmentOptions } from './git-env.js'
@@ -31,14 +32,13 @@ export interface GitExecutable {
 
 const VERSION_PROBE_TIMEOUT_MS = 8_000
 
-function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<GitVersion | null> {
-  return new Promise(resolve => {
-    // The working directory is System32 (or the root folder), never a workspace, so a planted `git.exe` cannot win a lookup.
-    const cwd = process.platform === 'win32' ? windowsSystemDirectory(env) : POSIX_PROBE_DIRECTORY
-    execFile(path, ['--version'], { cwd, env: buildGitEnvironment(env), timeout: VERSION_PROBE_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
-      resolve(error ? null : parseGitVersion(String(stdout)))
-    })
-  })
+async function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<GitVersion | null> {
+  // The working directory is System32 (or the root folder), never a workspace, so a planted `git.exe` cannot win a lookup.
+  const cwd = process.platform === 'win32' ? windowsSystemDirectory(env) : POSIX_PROBE_DIRECTORY
+  const result = await runProbe(path, ['--version'], {
+    cwd, env: buildGitEnvironment(env), timeout: VERSION_PROBE_TIMEOUT_MS, windowsHide: true,
+  }).catch(() => null)
+  return result ? parseGitVersion(result.stdout) : null
 }
 
 export interface ResolveGitOptions {

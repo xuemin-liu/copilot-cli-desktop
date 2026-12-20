@@ -311,7 +311,8 @@ import {
   assertSideChatFlags, CLAUDE_SIDE_CHAT_ARGS, isSideChatOtherCli, otherCliSideChatWarning, sideChatProfile, SIDE_CHAT_PERMISSION_WARNING,
   type SideChatOtherCli,
 } from './side-chat.js'
-import { resolveCopilotBinary, withCopilotPathAdditions } from './resolve-copilot.js'
+import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
+import { runProbe, stopBackgroundExec } from './background-exec.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
@@ -17517,6 +17518,10 @@ if (!app.requestSingleInstanceLock()) {
             cliQuotaService = null
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
+              // Exercise a real worker launch from app.asar without requiring a CLI installation.
+              await runProbe(windowsSystemExecutable('where.exe'), ['where.exe'], {
+                cwd: windowsSystemDirectory(), env: process.env, windowsHide: true, timeout: 8_000,
+              })
               const { WindowsDesktopInputMonitor, WindowsDesktopNative } = await import('./desktop-native.js')
               const native = new WindowsDesktopNative()
               try { await native.windows() } finally { await native.dispose() }
@@ -17594,7 +17599,8 @@ app.on('before-quit', (event) => {
     return
   }
   clearTimeout(updateQuitTimer)
-  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
+  const commandsStopped = stopBackgroundExec()
+  if (!commandsStopped && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -17612,7 +17618,7 @@ app.on('before-quit', (event) => {
       wsl.dispose()
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
-      await Promise.allSettled([projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))
