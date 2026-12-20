@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFile, type ExecException } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -9,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { Worker } from 'node:worker_threads'
 import { agentCliHelp } from './agent-cli.js'
-import { BackgroundExec } from './background-exec.js'
+import { BackgroundExec, launchThread } from './background-exec.js'
 import { resolveWindowsCommand, tryVersion } from './resolve-copilot.js'
 import { readFailure } from './workflow-github.js'
 
@@ -29,7 +30,7 @@ test('a synchronous launch stall leaves main timers running, limits the burst an
   // Stall the real execFile launch in the worker before it can return a ChildProcess.
   // Only a main-thread timer can release it. A slow child alone would not test this.
   const state = new Int32Array(new SharedArrayBuffer(12))
-  const pool = new BackgroundExec(2, () => new Worker(`
+  const pool = new BackgroundExec(2, () => launchThread(new Worker(`
     const { workerData: { entry, state }, threadId } = require('node:worker_threads')
     const { ChildProcess } = require('node:child_process')
     const spawn = ChildProcess.prototype.spawn
@@ -40,7 +41,7 @@ test('a synchronous launch stall leaves main timers running, limits the burst an
       return spawn.apply(this, args)
     }
     import(entry)
-  `, { eval: true, workerData: { entry: entry.href, state } }))
+  `, { eval: true, workerData: { entry: entry.href, state } })))
   const release = () => { Atomics.store(state, 2, 1); Atomics.notify(state, 2) }
   t.after(async () => { release(); await pool.stop() })
   const controllers = Array.from({ length: 5 }, () => new AbortController())
@@ -85,7 +86,7 @@ test('shutdown settles a full queue before a blocked worker can reply', async t 
     })
   `, { eval: true, workerData: state })
   const sent = t.mock.method(worker, 'postMessage')
-  const pool = new BackgroundExec(2, () => worker)
+  const pool = new BackgroundExec(2, () => launchThread(worker))
   t.after(async () => { await worker.terminate() })
   const calls = Array.from({ length: 5 }, () => pool.run(node, [], options))
   await until(() => Atomics.load(state, 0) === 1)
@@ -129,7 +130,7 @@ test('pre-abort starts no worker, abort and shutdown reap running children and r
   const cwd = await mkdtemp(join(tmpdir(), 'cli-cancel-'))
   const pidFile = join(cwd, 'pid')
   let starts = 0
-  const pool = new BackgroundExec(1, () => { starts++; return new Worker(entry) })
+  const pool = new BackgroundExec(1, () => { starts++; return launchThread() })
   t.after(async () => { await pool.stop(); await rm(cwd, { recursive: true, force: true }) })
   await assert.rejects(pool.run(node, [], { ...options, signal: AbortSignal.abort() }), { name: 'AbortError' })
   assert.equal(starts, 0)
@@ -163,9 +164,9 @@ test('startup error and exit without reply reject outstanding calls without inli
   let starts = 0
   const pool = new BackgroundExec(2, () => {
     if (++starts === 1) throw new Error('startup failed')
-    if (starts === 2) return new Worker("throw Error('broken')", { eval: true })
-    if (starts === 3) return new Worker('process.exit(0)', { eval: true })
-    return new Worker(entry)
+    if (starts === 2) return launchThread(new Worker("throw Error('broken')", { eval: true }))
+    if (starts === 3) return launchThread(new Worker('process.exit(0)', { eval: true }))
+    return launchThread()
   })
   t.after(() => pool.stop())
   const request = () => pool.run(node, ['-e', 'console.log(1)'], options)
@@ -182,7 +183,7 @@ test('an unresponsive worker cannot keep slots after cancellation or interfere w
   const silent = new Worker("require('node:worker_threads').parentPort.on('message', () => {})", { eval: true })
   const exited = new Promise<void>(resolve => silent.once('exit', () => resolve()))
   let starts = 0
-  const pool = new BackgroundExec(2, () => ++starts === 1 ? silent : new Worker(entry))
+  const pool = new BackgroundExec(2, () => ++starts === 1 ? launchThread(silent) : launchThread())
   t.after(async () => { await silent.terminate(); await pool.stop() })
   const controller = new AbortController()
   const first = pool.run(node, [], { ...options, timeout: 100, signal: controller.signal })
@@ -211,4 +212,49 @@ test('a pending request answers and an idle worker lets a standalone process exi
     })
   `], { timeout: 30_000, windowsHide: true })
   assert.equal(stdout.trim(), '42')
+})
+
+test('Windows Electron isolates concurrent reads from long-lived probe and UI children', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'cli-overlap-'))
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }))
+  const main = join(dir, 'overlap.mjs')
+  await writeFile(main, `
+    import { app } from 'electron'
+    import assert from 'node:assert/strict'
+    import { spawn } from 'node:child_process'
+    import { runProbe, runGithubRead, stopBackgroundExec } from ${JSON.stringify(new URL('./background-exec.js', import.meta.url).href)}
+    import { resolveWindowsCommand } from ${JSON.stringify(new URL('./resolve-copilot.js', import.meta.url).href)}
+    app.setPath('userData', ${JSON.stringify(dir)})
+    app.disableHardwareAcceleration()
+    app.whenReady().then(async () => {
+      const node = ${JSON.stringify(node)}
+      const options = { env: process.env, windowsHide: true, timeout: 30000 }
+      // Verify handle-table isolation even when the scheduler happens to serialize the launches.
+      const parent = async run => Number((await run(node, ['-p', 'process.ppid'], options)).stdout)
+      const [github, probe] = await Promise.all([parent(runGithubRead), parent(runProbe)])
+      assert.ok(github > 0 && probe > 0)
+      assert.equal(new Set([github, probe, process.pid]).size, 3)
+      const hold = ['-e', 'setTimeout(() => {}, 60000)']
+      const controller = new AbortController()
+      const reads = Promise.all(Array.from({ length: 5 }, () =>
+        resolveWindowsCommand('nonexistent-cli-overlap-fixture', process.env, runGithubRead)))
+      const cancelled = assert.rejects(runProbe(node, hold, { ...options, signal: controller.signal }), { name: 'AbortError' })
+      const other = spawn(node, hold, { windowsHide: true, timeout: 60000 })
+      try {
+        for (const result of await reads) {
+          assert.equal(result.lookupFailed, false)
+          assert.equal(result.error.code, 1)
+        }
+        assert.equal(other.exitCode, null)
+      } finally {
+        other.kill()
+        controller.abort()
+        await cancelled
+      }
+      await stopBackgroundExec()
+      app.exit(0)
+    }).catch(error => { console.error(error); stopBackgroundExec(); app.exit(1) })
+  `)
+  const electron = createRequire(import.meta.url)('electron') as string
+  await promisify(execFile)(electron, [main], { windowsHide: true, timeout: 90_000 })
 })

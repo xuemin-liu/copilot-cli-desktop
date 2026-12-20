@@ -75,8 +75,10 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
-if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === '/dist/src/main/background-exec-worker.js')) {
-  throw new Error('Packaged application is missing the background CLI worker')
+for (const name of ['background-exec-host', 'background-exec-worker']) {
+  if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/main/${name}.js`)) {
+    throw new Error('Packaged application is missing ' + name)
+  }
 }
 if (process.platform === 'linux') {
   for (const name of ['display.py', 'desktop.py']) {
