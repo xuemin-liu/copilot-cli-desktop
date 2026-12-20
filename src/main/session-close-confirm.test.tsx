@@ -151,6 +151,9 @@ test('hasLiveMainSession, mayAutoRemoveSessionWorktree, and buildSessionClosePro
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-2', 'Existing WT', { worktree, launchWorktree: true, launchWorktreePath: worktree.path })), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-3', 'No launch flag', { worktree, launchWorktree: false })), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-4', 'Side WT', { worktree, launchWorktree: true, sideChat: true })), false)
+  const dormant = makeTab('w-cli', 'Owned', { cli: 'claude', status: 'dormant', launchWorktreePath: worktree.path, ownsLaunchWorktree: true })
+  assert.match(describeSessionClosePrompt(dormant).message, /Desktop-created worktree/i)
+  assert.equal(mayAutoRemoveSessionWorktree({ ...dormant, sideChat: true }), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-5', 'Remote WT', { worktree, launchWorktree: true, remote: true })), false)
 })
 

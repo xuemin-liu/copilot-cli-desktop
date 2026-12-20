@@ -1,3 +1,4 @@
+import { ownedSessionWorktree } from '../main/session-tab-machine.js'
 import type { MeetingView } from '../main/meeting.js'
 import type { DesktopSessionTab, SessionLifecycleStatus, TempReviewerGroupView } from '../main/types.js'
 
@@ -89,9 +90,9 @@ export function buildSessionClosePromptContext(
 
 /** Matches `cleanUpSessionWorktree` eligibility for Desktop-created worktrees that may be removed automatically. */
 export function mayAutoRemoveSessionWorktree(
-  tab: Pick<DesktopSessionTab, 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'sideChat' | 'remote'>,
+  tab: Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>,
 ): boolean {
-  return Boolean(tab.worktree?.path && tab.launchWorktree === true && !tab.launchWorktreePath && !tab.sideChat && !tab.remote)
+  return Boolean(ownedSessionWorktree(tab))
 }
 
 export function sessionCloseButtonTitle(
@@ -110,7 +111,7 @@ export function sessionCloseButtonTitle(
 }
 
 export function describeSessionClosePrompt(
-  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'worktree' | 'launchWorktree' | 'launchWorktreePath'>,
+  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree'>,
   context: SessionClosePromptContext = {},
 ): SessionClosePromptCopy {
   let title: string

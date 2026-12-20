@@ -10,6 +10,16 @@ import { DEFAULT_MAX_SESSION_TABS, MAX_TEMP_REVIEWER_TABS } from './session-tab-
 export const MAX_SESSION_TABS = DEFAULT_MAX_SESSION_TABS
 export { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
 
+type WorktreeTab = Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>
+
+/** Shared by close confirmation and cleanup. Copilot can inherit launchWorktree even with an existing path.
+ * Other CLIs have no session log to supply a dormant tab's folder, so keep their explicit path and ownership. */
+export function ownedSessionWorktree(tab: WorktreeTab): string | undefined {
+  if (tab.sideChat || tab.remote) return
+  if (tab.cli) return tab.ownsLaunchWorktree ? tab.launchWorktreePath : undefined
+  return tab.launchWorktree && !tab.launchWorktreePath ? tab.worktree?.path : undefined
+}
+
 export interface TabsState {
   tabs: DesktopSessionTab[]
   activeTabId: string | null
@@ -48,6 +58,7 @@ export interface NewTabInput {
   moveOnResume?: boolean
   launchWorktree?: boolean
   launchWorktreePath?: string
+  ownsLaunchWorktree?: true
   privateOverrides?: boolean
   tempReviewer?: TempReviewerTabInfo
   reviewer?: true
@@ -120,6 +131,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
     ...(input.launchWorktree !== undefined ? { launchWorktree: input.launchWorktree } : {}),
     ...(input.launchWorktreePath ? { launchWorktreePath: input.launchWorktreePath } : {}),
+    ...(input.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
     ...(input.privateOverrides ? { privateOverrides: true as const } : {}),
     ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),
     ...(input.renamePending ? { renamePending: true as const } : {}),

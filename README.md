@@ -226,8 +226,11 @@ handle, only input/output/resize events.
 
 A session tab normally runs Copilot CLI. In the new-session dialog, **Run** also offers Claude Code
 (`npm install -g @anthropic-ai/claude-code`), Codex CLI (`npm install -g @openai/codex`), and Antigravity CLI (`agy`).
-An uninstalled CLI appears as **not found**. The tab opens the CLI's own terminal UI in the project folder or an
-existing worktree you choose under **Start in**, with a chip naming the CLI on the tab and in the sidebar.
+An uninstalled CLI appears as **not found**. The tab opens the CLI's own terminal UI. A chip on the tab and in the
+sidebar names the CLI. Local sessions default to the project folder, even if Copilot starts in a worktree.
+Under **Start in**, choose an existing worktree or **A new Git worktree** to create a branch from the current
+commit. Restarting the tab uses the same folder. The normal worktree cleanup setting applies when the creating
+tab closes. If another tab still uses the worktree, Desktop keeps it even after that other tab closes.
 See [Google's Antigravity installation guide](https://antigravity.google/docs/getting-started?tab=cli).
 
 - The CLI keeps its own sign-in, settings and approvals. The desktop passes it none of Copilot's credentials,
@@ -246,9 +249,8 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 - Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
-- Features built on Copilot's event log and flags are for Copilot tabs only, including new
-  worktrees made by the desktop, attachments, side chats, tasks and follow-ups, desktop control, History, usage and
-  fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
+- Features built on Copilot's event log and flags are for Copilot tabs only, including
+  attachments, side chats, tasks and follow-ups, desktop control, History, usage and fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
   ask it to join by the meeting id.
 - Claude Code, Codex CLI and Antigravity CLI tabs resume the session ID the desktop originally associated with the tab.
   Two new Codex or Antigravity tabs opened in one folder before either has a prompt cannot be told
