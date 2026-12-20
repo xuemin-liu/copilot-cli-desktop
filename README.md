@@ -316,7 +316,7 @@ newly discovered live Codex and Antigravity conversations on Windows, where Desk
 ## Bundled skills picker
 
 In a local or WSL project session, the **Skills** menu lists the bundled skills for your CLI, including
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr`,
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `review-and-fix-local`, `host-meeting`, `co-work`, `deliver-pr`,
 `report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
 request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
 `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
@@ -605,6 +605,26 @@ The tiered review sends the diff and relevant code to the selected providers for
 Tasks shows reviewer progress, findings, votes, verification evidence, and usage when available.
 It marks results as stale if the PR revision changes during the review. Automatic PR watching and
 the review-and-fix approval workflow continue to use their existing settings.
+
+### Private pre-commit review
+
+Choose **Skills → review-and-fix-local** in a local Claude Code, Codex or Antigravity session. For example,
+`$review-and-fix-local review my changes, include new.test.ts and fix confirmed bugs in login.ts` in Codex.
+Use `/review-and-fix-local` in Claude Code or Antigravity. A Git checkout with a commit is enough, even with
+no remote or a read-only Bitbucket remote. For review alone, use `/review-meeting`.
+
+Desktop sends the configured reviewers separate staged, unstaged and combined patches, plus only the new files
+you name. Each round verifies the snapshot and the pages served to each reviewer. Only the host can apply
+authorized working-tree fixes. It leaves the index alone, runs relevant checks and sends the changes back for
+review within the meeting round limit. The private report lists evidence, fixes, outstanding findings and gaps.
+**Staged review pending** means the working copy differs from what you would commit. Stage the hunks you want
+yourself and rerun to check that exact index. The workflow never publishes or writes to a remote. The approved
+changes still go to your configured model providers and Desktop keeps the meeting record locally.
+
+Use Desktop MCP tools for the host and all reviewers. WSL and helper-only sessions, including file-only Copilot
+reviewers, cannot attest page delivery. Missing seats or changes, filtered secrets, binary files, unsupported index
+entries and oversized patches block automatic fixes and sign-off. The combined attachment must fit in five million
+characters. Select up to 100 new regular files of at most 512 KiB each.
 
 ### Hidden reviewers the desktop starts
 

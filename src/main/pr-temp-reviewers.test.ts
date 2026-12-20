@@ -1404,3 +1404,9 @@ test('legacy Codex reviewers keep root approval flags out of exec for PR and mee
     ['exec', ...model, '--config', 'approval_policy="never"', ...sandbox, ...meeting, ...tail])
   assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, oneShot: false }), [...options.configArgs, ...tail])
 })
+
+test('private local review cannot authorize a PR review', () => {
+  for (const prompt of ['/review-and-fix-local', '$review-and-fix-local', 'review and fix my local changes', '/review-and-fix-local check #42']) {
+    assert.equal(prReviewAndFixRequest(prompt), null)
+  }
+})

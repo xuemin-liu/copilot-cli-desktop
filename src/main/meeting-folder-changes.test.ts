@@ -7,26 +7,7 @@ import test from 'node:test'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import { folderChanges } from './meeting-folder-changes.js'
-
-/** A repository with one committed file, and the hardened runner and trust store the desktop uses. */
-async function repository(): Promise<{ folder: string; git(...args: string[]): string; runner: GitRunner; trust: GitTrustStore; cleanup(): Promise<void> }> {
-  const base = await mkdtemp(join(tmpdir(), 'meeting-folder-'))
-  const folder = join(base, 'repo')
-  const env = {
-    ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(base, 'gitconfig'),
-    GIT_AUTHOR_NAME: 'Check', GIT_AUTHOR_EMAIL: 'check@example.com', GIT_COMMITTER_NAME: 'Check', GIT_COMMITTER_EMAIL: 'check@example.com',
-  }
-  await writeFile(join(base, 'gitconfig'), '[core]\n\tautocrlf = false\n')
-  execFileSync('git', ['init', '-q', folder], { env })
-  const git = (...args: string[]): string => execFileSync('git', args, { cwd: folder, env, encoding: 'utf8' })
-  await writeFile(join(folder, 'login.cfg'), 'retry = 1\n')
-  git('add', 'login.cfg')
-  git('commit', '-q', '-m', 'init')
-  const executable = await resolveGitExecutable()
-  assert.ok(executable, 'git is installed')
-  const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(base, 'no-hooks'), trackProcess: null, baseEnvironment: env })
-  return { folder, git, runner, trust: new GitTrustStore(join(base, 'trust.json')), cleanup: () => rm(base, { recursive: true, force: true }) }
-}
+import { repository } from './test/meeting-repository.js'
 
 test('a folder\'s changes: tracked edits and new files as one patch, no changes said so, and no repository refused', async () => {
   const repo = await repository()

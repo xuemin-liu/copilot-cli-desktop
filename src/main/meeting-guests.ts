@@ -1,3 +1,5 @@
+import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { LocalReviewDelivery, validLocalReview, type ReviewRound } from './local-review-delivery.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { cleanRole, CO_WORK_SCOPE, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MEETING_HELPER_COMMAND, roundPaths } from './meeting-messages.js'
@@ -164,6 +166,7 @@ export function guestSeatFolder(root: string, seatId: string): string {
  * only as hashes.
  */
 export class GuestMailbox {
+  readonly localReview = new LocalReviewDelivery()
   private readonly seats = new Map<string, GuestSeat>()
   private readonly queues = new Map<string, Queue>()
   /** At most one waiting `next` per seat: a newer call takes over from an older one. */
@@ -897,7 +900,8 @@ export interface GuestDeps {
   /** Whom its meeting waits for, in a sentence; null when that is not known. */
   waitingOn(seat: GuestSeat): string | null
   /** The uncommitted changes of the host's folder (`seat.folder`). Throws with a message to show. `signal` stops the read. */
-  changes(seat: GuestSeat, signal?: AbortSignal): Promise<string>
+  changes(seat: GuestSeat, signal?: AbortSignal, local?: LocalReview): Promise<string>
+  reviewRound?(id: string): ReviewRound | null
   /**
    * Asks the person whether a host that named its own folder may attach that folder's uncommitted changes. Left out,
    * the answer is no. `busy`: another question is on the person's screen, so this one was not put.
@@ -1014,6 +1018,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (text.length > MAX_MEETING_REPLY_CHARS) return { ok: false, message: `The reply is longer than ${MAX_MEETING_REPLY_CHARS} characters; shorten it.` }
       const delivery = mailbox.answer(seat.id)
       if (!delivery) return { ok: false, message: `There is no message to answer. ${nextStep(via)}.` }
+      if (delivery.kind === 'post') mailbox.localReview.reply(seat, delivery.round)
       deps.turnCompleted(seat, delivery, text)
       return { ok: true, message: `Reply sent. ${nextStep(via)} for the next message; ${GUEST_STAY_IN_TURN}.` }
     }
@@ -1057,8 +1062,13 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         }
         if (late()) return later('the person has not answered yet whether you may read the changes this meeting shares')
       }
+      if (fields.verifySnapshot !== undefined) {
+        if (name !== 'changes' || seat.kind !== 'host' || offset !== 0) return { ok: false, message: 'Only the host can verify a changes attachment.' }
+        return mailbox.localReview.verify(mailbox, seat, deps.reviewRound?.(seat.meetingId) ?? null, round, text, fields.verifySnapshot)
+      }
       const page = text.slice(offset, offset + GUEST_PAGE_CHARS)
       const end = offset + page.length
+      if (name === 'changes' && via === 'mcp' && !signal?.aborted) mailbox.localReview.page(seat, round, text, offset, end)
       const more = end < text.length ? `\n[${text.length - end} more characters: ${guestMaterialCall(via, name, round, end)}]` : '\n[end]'
       return { ok: true, message: page + more }
     }
@@ -1073,7 +1083,10 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       // Only the newest call posts, and only within its own time: a call the agent gave up on never posts after its retry.
       // A round that waits (on the person, on Git) holds a ticket from its start. One that posts at once takes its ticket
       // only once its post was accepted: a refused close proposal must not supersede a round still under way.
-      const waits = command === 'round' && wantsChanges(fields.changes)
+      if (command === 'round' && mailbox.localReview.active(seat) !== (fields.localReview !== undefined)) {
+        return { ok: false, message: 'Keep the same attachment mode. Each local review round needs a fresh local_review snapshot.' }
+      }
+      const waits = command === 'round' && (wantsChanges(fields.changes) || fields.localReview !== undefined)
       const ticket = waits ? mailbox.takeTicket(seat.id) : null
       const deadline = mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via))
       let changes: string | null = null
@@ -1100,6 +1113,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
       const answer = deps.post(seat, command, text, changes)
       if (!answer.ok) return { ok: false, message: outsideHostWords(answer.message, via) }
+      if (validLocalReview(fields.localReview)) mailbox.localReview.attach(seat, fields.localReview.snapshot)
       // Posted: any round still under way from before is superseded now.
       if (ticket === null) mailbox.takeTicket(seat.id)
       // A read of the changes was for this post or one before it: the next round reads afresh.
@@ -1108,7 +1122,8 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       const answered = mailbox.answer(seat.id)
       mailbox.dropHostNotices(seat.id, seat.meetingId)
       if (answered) deps.turnCompleted(seat, answered, '')
-      return { ok: true, message: outsideHostWords(answer.message, via) }
+      const note = validLocalReview(fields.localReview) ? ' Local snapshot ' + fields.localReview.snapshot : ''
+      return { ok: true, message: outsideHostWords(answer.message, via) + note }
     }
     case 'end':
       return deps.end(seat)
@@ -1172,7 +1187,11 @@ function hostChangesFolder(seat: GuestSeat): string | null {
  * by the seat's calls, so a retry joins them; a call stops waiting at its deadline, and the work goes on for its retry.
  */
 async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, call: ChangesCall): Promise<ChangesOutcome> {
-  if (!wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
+  const local = fields.localReview
+  if (local !== undefined && (!validLocalReview(local) || fields.changes !== undefined || call.via !== 'mcp' || seat.wsl)) {
+    return { kind: 'refused', response: { ok: false, message: 'Pass local_review with a snapshot and untracked list on local MCP, without changes.' } }
+  }
+  if (!local && !wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
   const folder = hostChangesFolder(seat)
   if (folder === null) return { kind: 'refused', response: { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' } }
   // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
@@ -1198,11 +1217,15 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if ((call.deadline !== null && mailbox.now() >= call.deadline) || call.signal?.aborted) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${folder}`)
   let read: Awaited<ReturnType<typeof mailbox.hold<string>>>
-  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal, true) }
+  const key = local ? call.key + ':' + postKey(JSON.stringify(local)) : call.key
+  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, key, (signal) => deps.changes(seat, signal, local)), call.deadline, call.signal, true) }
   finally { mailbox.setStartStage(seat.id, null) }
   if (seat.closed !== null) return { kind: 'closed' }
   if (!read.done) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   if ('error' in read) return { kind: 'refused', response: { ok: false, message: read.error instanceof Error ? read.error.message : String(read.error) } }
+  if (local && localSnapshotId(read.value) !== local.snapshot) {
+    return { kind: 'refused', response: { ok: false, message: 'The supplied snapshot does not match the captured local changes.' } }
+  }
   return { kind: 'ready', changes: read.value }
 }
 
@@ -1236,10 +1259,11 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     const started = coWork ? deps.start(seat, topic, text, got.changes, true) : deps.start(seat, topic, text, got.changes)
     if ('error' in started) return { ok: false, message: started.error }
     mailbox.started(seat, started.meetingId)
+    if (validLocalReview(fields.localReview)) mailbox.localReview.attach(seat, fields.localReview.snapshot)
     mailbox.dropRead(seat.id)
     return {
       ok: true,
-      message: `${coWork ? 'Co-work meeting' : 'Meeting'} ${started.meetingId} is open. Tell the person its id now, in a message that does not end your turn: they add ${coWork ? 'attendees' : 'reviewers'} by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
+      message: `${coWork ? 'Co-work meeting' : 'Meeting'} ${started.meetingId} is open.${validLocalReview(fields.localReview) ? ' Local snapshot ' + fields.localReview.snapshot + '.' : ''} Tell the person its id now, in a message that does not end your turn: they add ${coWork ? 'attendees' : 'reviewers'} by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
     }
   } finally {
     mailbox.endStartRun(seat.id, owner)
