@@ -194,6 +194,8 @@ test('permission previews show unsupported settings and omit bypassed Codex sand
   assert.equal(describeOtherCliPermissions('antigravity', undefined), 'Use CLI settings')
 })
 
+const NONE = { effort: null, ultracode: null, model: null, modelRestored: true } as const
+
 test('resuming a stored conversation keeps its permissions and what it last used, not the saved model and effort', () => {
   const codex = { approval: 'never', sandbox: 'read-only', model: 'gpt-x', reasoningEffort: 'high' }
   assert.deepEqual(resumeOtherCliConfig('codex', codex), { approval: 'never', sandbox: 'read-only' })
@@ -204,11 +206,11 @@ test('resuming a stored conversation keeps its permissions and what it last used
 
   const saved = { approval: 'plan', model: 'opus', reasoningEffort: 'low' }
   const resumed = (effort: string | null, ultracode: 'on' | 'off' | null = null, reasoningEffort = 'low') =>
-    resumeOtherCliConfig('claude', { ...saved, reasoningEffort }, { effort, ultracode, modelChosen: false })
+    resumeOtherCliConfig('claude', { ...saved, reasoningEffort }, { ...NONE, effort, ultracode })
   assert.deepEqual(resumed('max'), { approval: 'plan', reasoningEffort: 'max' })
   assert.deepEqual(resumed(null), { approval: 'plan', reasoningEffort: 'low' }, 'nothing recorded: the saved effort stands')
   assert.deepEqual(resumed('inherit'), { approval: 'plan' })
-  assert.deepEqual(resumeOtherCliConfig('claude', undefined, { effort: 'high', ultracode: null, modelChosen: false }), { reasoningEffort: 'high' })
+  assert.deepEqual(resumeOtherCliConfig('claude', undefined, { ...NONE, effort: 'high' }), { reasoningEffort: 'high' })
 
   // A transcript records ultracode as xhigh.
   assert.equal(resumed('xhigh', null, 'ultracode').reasoningEffort, 'ultracode')
@@ -216,14 +218,21 @@ test('resuming a stored conversation keeps its permissions and what it last used
   assert.equal(resumed('xhigh', 'on').reasoningEffort, 'ultracode')
   assert.equal(resumed('xhigh').reasoningEffort, 'xhigh')
   assert.equal(resumed('high', 'on', 'ultracode').reasoningEffort, 'high', 'the flag would raise the level')
+  // Without a recorded level, what ultracode was last set to still counts.
+  assert.equal(resumed(null, 'off', 'ultracode').reasoningEffort, 'xhigh')
+  assert.equal(resumed(null, 'on', 'ultracode').reasoningEffort, 'ultracode')
+  assert.equal(resumed(null, 'on', 'xhigh').reasoningEffort, 'ultracode')
 })
 
-test('a Claude Code model is passed again only where Claude Code does not restore it and the session chose none', () => {
+test('a Claude Code model is passed only where Claude Code does not restore it: the one chosen in the session, else the saved one', () => {
   const saved = { model: 'opus' }
-  const selection = { effort: null, ultracode: null, modelChosen: false } as const
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, selection, false), {})
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, selection, true), saved)
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...selection, modelChosen: true }, true), {})
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, NONE, false), {})
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, modelRestored: false }, false), saved, 'a skill answered last, on a model of its own')
+  // A choice the session has not used yet is not restored; a used one is, unless the environment wins.
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'sonnet', modelRestored: false }, false), { model: 'sonnet' })
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'sonnet' }, false), {})
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'sonnet' }, true), { model: 'sonnet' })
+  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'inherit' }, true), {}, 'never the model it was started with')
   for (const env of [
     { ANTHROPIC_MODEL: 'haiku' }, { ANTHROPIC_DEFAULT_MODEL: 'x' }, { ANTHROPIC_DEFAULT_OPUS_MODEL: 'x' }, { anthropic_model: 'x' },
     { CLAUDE_CODE_USE_BEDROCK: '1' }, { CLAUDE_CODE_USE_VERTEX: 'true' }, { CLAUDE_CODE_USE_FOUNDRY: '1' },

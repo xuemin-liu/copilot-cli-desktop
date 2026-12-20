@@ -104,6 +104,8 @@ interface Harness {
     codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; model?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
   }
   mockDormantCliQuotaResolution(): string[]
+  /** Give tabs of other CLIs a fixed meeting tools address, and count how often one is prepared. */
+  mockMeetingArgs(args: string[]): { count: number }
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
   /** Dormant tabs' reads of their saved session's folder wait for `work`. */
@@ -701,6 +703,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             cliQuotaService = null;
             return { folders: sessionFolders, codex: codexSideChatFixture };
           },
+          mockMeetingArgs(args) { const calls = { count: 0 }; otherCliMeetingArgs = async () => { calls.count++; return [...args]; }; return calls; },
           mockDormantCliQuotaResolution() {
             const lookedUp = [];
             cliQuotaService = new CliQuotaService({
@@ -5860,6 +5863,13 @@ test('session transfer respects trust screens, drafts, approvals, dismissal and 
   h.spawns.at(-1)!.emitData('\x1b[?2004h')
   await assert.rejects(restarted.paste(), /changed/)
 }))
+
+/** Run without this computer's own Claude Code model variables, which decide whether a resume passes a model. */
+async function withoutModelVariables(run: () => Promise<void>): Promise<void> {
+  const removed = Object.entries(process.env).filter(([name]) => /^(ANTHROPIC_(DEFAULT_.*)?MODEL|CLAUDE_CODE_USE_)/i.test(name))
+  for (const [name] of removed) delete process.env[name]
+  try { await run() } finally { for (const [name, value] of removed) process.env[name] = value }
+}
 
 async function switchFixture(run: (h: Harness, root: string, profile: WorkspaceProfile, clipboard: ReturnType<Harness['mockSwitchClis']>) => Promise<void>) {
   await fixture(async (h, root) => {
@@ -11147,7 +11157,7 @@ function assertSideChatEnvironment(env: NodeJS.ProcessEnv | undefined): void {
   assert.ok(!env?.COPILOT_DESKTOP_PR_STATE)
 }
 
-test('a Claude Code tab forks a side chat that keeps its restrictions, its fork and its folder on every restart', async () => fixture(async (h, directory) => {
+test('a Claude Code tab forks a side chat that keeps its restrictions, its fork and its folder on every restart', () => withoutModelVariables(() => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   const { folders } = h.mockOtherCliSideChat()
   profile.otherCli = { claude: { approval: 'allow-all', model: 'opus' } }
@@ -11215,9 +11225,9 @@ test('a Claude Code tab forks a side chat that keeps its restrictions, its fork 
   folders.delete(`claude:${source}`)
   await assert.rejects(h.request('desktop:restart-tab', side.id), /never used and its source session is no longer stored/)
   assert.equal(h.spawns.length, spawned)
-}))
+})))
 
-test('a Claude Code tab with no prompt yet forks an empty side chat that stays empty until used', async () => fixture(async (h, directory) => {
+test('a Claude Code tab with no prompt yet forks an empty side chat that stays empty until used', () => withoutModelVariables(() => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   const { folders } = h.mockOtherCliSideChat()
   profile.otherCli = { claude: { approval: 'allow-all', model: 'opus' } }
@@ -11255,7 +11265,7 @@ test('a Claude Code tab with no prompt yet forks an empty side chat that stays e
   const savedSide = saved.profiles[0]!.tabs.find((tab) => tab.sideChat)!
   assert.equal(savedSide.sideParentSessionId, source)
   assert.equal('sideForkSourceId' in savedSide, false)
-}))
+})))
 
 test('a restored Claude Code side chat that was opened empty starts empty again beside its parent', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
@@ -11359,24 +11369,19 @@ test('a restored Claude Code side chat keeps its restrictions and pairing, and A
   await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
 }))
 
-/** Isolated CLI stores, and no model variables of this computer's own. `record` writes the end of a Claude Code transcript. */
+/** Isolated CLI stores. `record` writes the end of a Claude Code transcript. */
 async function resumeFixture(run: (h: Harness, root: string, profile: WorkspaceProfile, record: (id: string, effort: string) => Promise<void>) => Promise<void>) {
-  const changesModel = Object.keys(process.env).filter((name) => /^(ANTHROPIC_(DEFAULT_.*)?MODEL|CLAUDE_CODE_USE_)/i.test(name))
-  const previous = changesModel.map((name) => process.env[name])
-  for (const name of changesModel) delete process.env[name]
-  try {
-    await switchFixture((h, root, profile) => run(h, root, profile, async (id, effort) => {
-      const folder = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'project')
-      await mkdir(folder, { recursive: true })
-      await writeFile(join(folder, `${id}.jsonl`), JSON.stringify({ type: 'assistant', sessionId: id, cwd: root, effort, message: { model: 'm' } }) + '\n')
-    }))
-  } finally { changesModel.forEach((name, index) => { process.env[name] = previous[index] }) }
+  await withoutModelVariables(() => switchFixture((h, root, profile) => run(h, root, profile, async (id, effort) => {
+    const folder = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'project')
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, `${id}.jsonl`), JSON.stringify({ type: 'assistant', sessionId: id, cwd: root, effort, message: { model: 'm' } }) + '\n')
+  })))
 }
 
 const CLAUDE_SAVED = { approval: 'allow-all', model: 'opus', reasoningEffort: 'low' }
 const CLAUDE_ALLOW = '--dangerously-skip-permissions'
 
-test('a restarted Claude Code tab keeps the model and effort its conversation last used (#580)', () => resumeFixture(async (h, _root, profile, record) => {
+test('a restarted Claude Code tab keeps the model and effort its conversation last used (#580)', () => resumeFixture(async (h, root, profile, record) => {
   profile.otherCli = { claude: CLAUDE_SAVED }
   const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
   const tabId = created.activeTabId!
@@ -11399,8 +11404,14 @@ test('a restarted Claude Code tab keeps the model and effort its conversation la
   try { await h.request('desktop:restart-tab', tabId) } finally { delete process.env.ANTHROPIC_MODEL }
   assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--model', 'opus', '--effort', 'max', '--resume', id])
 
+  // The flags are built again after the stop, but not the meeting address, which can run the CLI.
+  const meeting = h.mockMeetingArgs(['--mcp-config', 'tab.json'])
+  await h.request('desktop:restart-tab', tabId)
+  assert.deepEqual(h.spawns.at(-1)!.args, [CLAUDE_ALLOW, '--effort', 'max', '--mcp-config', 'tab.json', '--resume', id])
+  assert.equal(meeting.count, 1)
+
   await h.flushConfig()
-  const saved = JSON.parse(await readFile(join(_root, 'desktop.json'), 'utf8')) as DesktopConfig
+  const saved = JSON.parse(await readFile(join(root, 'desktop.json'), 'utf8')) as DesktopConfig
   assert.deepEqual(saved.profiles[0]!.tabs[0]!.otherCliConfig, CLAUDE_SAVED, 'the saved settings do not change')
 }))
 

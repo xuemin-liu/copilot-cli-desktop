@@ -302,33 +302,43 @@ export interface ClaudeSessionSelection {
   effort: string | null
   /** Whether ultracode was last turned on or off, or ruled out by choosing an effort; null when nothing says. */
   ultracode: 'on' | 'off' | null
-  /** Whether a model was chosen in the session. */
-  modelChosen: boolean
+  /** The model last chosen in the session. `inherit` when its name does not say which one; null when none was chosen. */
+  model: string | null
+  /**
+   * Whether Claude Code restores the session's model by itself: it resumes on the model that last answered. That is
+   * another one until a choice is used, or when a skill used its own model for the last turn.
+   */
+  modelRestored: boolean
 }
 
 /** Nothing is known about the session: its saved settings are the best guess. */
-export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = { effort: null, ultracode: null, modelChosen: false }
+export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = { effort: null, ultracode: null, model: null, modelRestored: true }
+
+/** Whether Claude Code uses a provider with deployment IDs of its own, which the model names in a transcript need not be. */
+export function claudeProviderInUse(env: Readonly<Record<string, string | undefined>>): boolean {
+  return Object.entries(env).some(([name, value]) => (
+    /^CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$/i.test(name) && /^(?:1|true|yes|on)$/i.test(value?.trim() ?? '')
+  ))
+}
 
 /**
  * Whether this environment makes Claude Code resume on another model than the session's own: one of its model variables
  * is set, or a provider whose deployment IDs it does not restore is in use.
  */
 export function claudeModelNotRestored(env: Readonly<Record<string, string | undefined>>): boolean {
-  return Object.entries(env).some(([name, value]) => {
-    if (!value?.trim()) return false
-    const key = name.toUpperCase()
-    if (key === 'ANTHROPIC_MODEL' || /^ANTHROPIC_DEFAULT_(?:[A-Z]+_)?MODEL$/.test(key)) return true
-    return /^CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$/.test(key) && /^(?:1|true|yes|on)$/i.test(value.trim())
-  })
+  return claudeProviderInUse(env) || Object.entries(env).some(([name, value]) => (
+    /^ANTHROPIC_(?:DEFAULT_(?:[A-Z]+_)?)?MODEL$/i.test(name) && !!value?.trim()
+  ))
 }
 
 /**
  * The settings for resuming a stored conversation. Its permissions stay the tab's own. Its model and effort are the ones
  * the session last used, not the ones it was started with:
  * - Codex restores both itself.
- * - Claude Code restores its model, except where `claudeModelNotRestored` says otherwise, but not its effort, which
- *   therefore comes from its transcript. The transcript records ultracode as `xhigh`, so a saved `ultracode` stands
- *   until the session says it changed.
+ * - Claude Code restores the model that last answered. The session's model is passed when that is another one, or when
+ *   `claudeModelNotRestored` says the environment wins. It does not restore effort, which therefore comes from its
+ *   transcript. The transcript records ultracode as `xhigh`, so a saved `ultracode` stands until the session says it
+ *   changed.
  * - Antigravity keeps the saved model: whether it restores the conversation's own is not established.
  */
 export function resumeOtherCliConfig(
@@ -340,10 +350,12 @@ export function resumeOtherCliConfig(
   if (cli === 'antigravity') return { ...config }
   const { [MODEL_FIELD]: model, [EFFORT_FIELD]: savedEffort, ...result } = config ?? {}
   if (cli === 'codex') return result
-  if (model && modelNotRestored && !selection.modelChosen) result[MODEL_FIELD] = model
+  const wantedModel = selection.model ?? model
+  if (wantedModel && wantedModel !== 'inherit' && (modelNotRestored || !selection.modelRestored)) result[MODEL_FIELD] = wantedModel
   const { effort: recorded, ultracode } = selection
-  const keepsUltracode = recorded === 'xhigh' && (ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode'))
-  const effort = keepsUltracode ? 'ultracode' : recorded ?? savedEffort
+  const level = recorded ?? (savedEffort === 'ultracode' && ultracode !== null ? 'xhigh' : savedEffort)
+  const keepsUltracode = level === 'xhigh' && (ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode'))
+  const effort = keepsUltracode ? 'ultracode' : level
   if (effort && effort !== 'inherit') result[EFFORT_FIELD] = effort
   return result
 }

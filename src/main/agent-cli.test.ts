@@ -436,7 +436,7 @@ test('claudeSessionSelection reads the last effort and the commands that changed
   try {
     const env = { CLAUDE_CONFIG_DIR: root }
     const file = join(root, 'projects', 'D--work-project', `${ID}.jsonl`)
-    const nothing = { effort: null, ultracode: null, modelChosen: false }
+    const nothing = { effort: null, ultracode: null, model: null, modelRestored: true }
     assert.deepEqual(await claudeSessionSelection(ID, env), nothing)
     assert.deepEqual(await claudeSessionSelection('../../etc/passwd', env), nothing)
     await mkdir(join(root, 'projects', 'A--other'), { recursive: true })
@@ -454,7 +454,7 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     const LOW = 'Set effort level to low (this session only): Quick'
 
     assert.deepEqual(await read({ type: 'user', sessionId: ID }), nothing)
-    assert.deepEqual(await read(turn('low'), 'not json with "effort"', 'null', turn('max')), { ...nothing, effort: 'max' })
+    assert.deepEqual(await read(turn('low'), 'not json with "assistant"', 'null', turn('max')), { ...nothing, effort: 'max' })
     // Not this session's own turns.
     assert.deepEqual(await read(turn('high'), turn('low', { isSidechain: true }), turn('low', { agentId: 'a' }), turn('low', { sessionId: OTHER_ID }),
       turn('low', { message: { model: '<synthetic>' } })), { ...nothing, effort: 'high' })
@@ -467,16 +467,71 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     for (const refused of ['Unknown option: bogus. Options: low', 'Usage: /effort <low>']) {
       assert.deepEqual(await read(turn('high'), ran('effort', refused)), { ...nothing, effort: 'high' })
     }
-    const model = 'Set model to `Fable 5.2` and saved as your default for new sessions'
-    for (const record of [ran('model', model), printed(model)]) {
-      assert.deepEqual(await read(turn('high'), record), { effort: 'inherit', ultracode: null, modelChosen: true })
-    }
-    assert.deepEqual(await read(ran('model', model), turn('high')), { effort: 'high', ultracode: null, modelChosen: true })
 
-    // Ultracode leaves the level alone; a chosen level still counts after more turns.
+    // Ultracode names the level it leaves alone; a chosen level still counts after more turns.
     assert.deepEqual(await read(turn('xhigh'), ran('effort', 'Ultracode on (this session only): x. Effort stays xhigh.')), { ...nothing, effort: 'xhigh', ultracode: 'on' })
-    assert.equal((await read(turn('xhigh'), ran('effort', 'Ultracode off. Effort stays xhigh.'))).ultracode, 'off')
+    assert.deepEqual(await read(ran('effort', 'Ultracode off. Effort stays medium.')), { ...nothing, effort: 'medium', ultracode: 'off' })
     assert.deepEqual(await read(ran('effort', 'Set effort level to xhigh: x'), turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
+    assert.deepEqual(await read(ran('effort', 'Set effort level to ultracode: x'), turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'on' })
+
+    // A model choice, typed or picked, keeps the effort and ultracode unless it names a new effort.
+    const typed = (args: string) => ({ type: 'user', sessionId: ID, message: { role: 'user', content: `<command-name>/model</command-name>\n  <command-message>model</command-message>\n  <command-args>${args}</command-args>` } })
+    const saved = ' and saved as your default for new sessions'
+    const chose = async (args: string, text: string) => (await read(turn('high'), typed(args), printed(text))).model
+    const ultra = ran('effort', 'Ultracode on (this session only): x. Effort stays xhigh.')
+    const sonnet = [typed('sonnet'), printed('Set model to `Sonnet 5.5`' + saved)]
+    assert.deepEqual(await read(turn('xhigh'), ultra, ...sonnet), { effort: 'xhigh', ultracode: 'on', model: 'sonnet', modelRestored: false })
+    assert.deepEqual(await read(turn('low'), ...sonnet, turn('low')), { effort: 'low', ultracode: null, model: 'sonnet', modelRestored: true })
+    assert.deepEqual(await read(turn('low'), ran('model', 'Set model to `Opus 5.5` for this session only', { commandRun: { command: 'model', args: 'opus' } })),
+      { effort: 'low', ultracode: null, model: 'opus', modelRestored: false })
+    assert.deepEqual(await read(turn('xhigh'), ultra, typed(''), printed(`Set model to \`Fable 5.2\`${saved} with \`medium\` effort`)),
+      { effort: 'medium', ultracode: 'off', model: 'fable', modelRestored: false })
+    assert.equal(await chose('claude-sonnet-5-5', 'Set model to `Sonnet 5.5`' + saved), 'claude-sonnet-5-5')
+    assert.equal(await chose('sonnet[1m]', 'Set model to `Sonnet 5.5`' + saved), 'sonnet[1m]')
+    assert.equal(await chose('', 'Set model to `Opus 5.5 (1M context)`' + saved), 'opus[1m]')
+    assert.equal(await chose('', 'Set model to `Opus 5.5 (default)`' + saved), 'default')
+    assert.equal(await chose('', 'Set model to \u001b[1mHaiku 5.5\u001b[22m'), 'haiku')
+    assert.equal(await chose('', 'Set model to `my-gateway/model`' + saved + "\nClaude Code doesn't recognize the model"), 'my-gateway/model')
+    assert.equal(await chose('', 'Set model to `Our own model`' + saved), 'inherit')
+    assert.equal(await chose('--settings x', 'Set model to `Our own model`' + saved), 'inherit', 'never another flag')
+    assert.equal(await chose('sonnet', 'Kept model as `Opus 5.5`'), null)
+    // Claude Code can leave a choice out of the transcript: the turns still show it.
+    const on = (model: string) => turn('low', { message: { model } })
+    assert.deepEqual(await read(on('claude-opus-5-5'), on('claude-sonnet-5-5')), { ...nothing, effort: 'low', model: 'claude-sonnet-5-5' })
+    assert.equal((await read(on('claude-opus-5-5'), on('claude-opus-5-5'))).model, null)
+    assert.equal((await read(on('claude-opus-5-5'), ...sonnet, on('claude-sonnet-5-5'))).model, 'sonnet', 'a recorded choice is kept as it was made')
+    assert.equal((await read(on('claude-opus-5-5'), ...sonnet, on('claude-sonnet-5-5'), on('claude-haiku-5-5'))).model, 'claude-haiku-5-5')
+    await read(on('claude-opus-5-5'), on('claude-sonnet-5-5'))
+    assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).model, null, 'not a deployment ID')
+
+    // What a skill or `ultrathink` uses for one turn is not the session's.
+    const prompt = { type: 'user', sessionId: ID, promptSource: 'typed', message: { role: 'user', content: 'next' } }
+    const result = { type: 'user', sessionId: ID, message: { role: 'user', content: [{ type: 'tool_result', content: 'x' }] } }
+    const attached = (attachment: object) => ({ type: 'attachment', sessionId: ID, attachment })
+    const ultrathink = attached({ type: 'ultrathink_effort' })
+    const skill = (model?: string) => [{ type: 'user', sessionId: ID, message: { role: 'user', content: '<command-message>s</command-message>\n<command-name>/s</command-name>' } },
+      { type: 'user', sessionId: ID, isMeta: true, message: { role: 'user', content: [{ type: 'text', text: 'Skill text' }] } },
+      attached({ type: 'command_permissions', allowedTools: [], ...(model ? { model } : {}) })]
+    const opus = { message: { model: 'claude-opus-5-5' } }
+    const haiku = { attributionSkill: 's', message: { model: 'claude-haiku-5-5' } }
+    assert.equal((await read(turn('low'), ...skill(), turn('max', { attributionSkill: 's' }))).effort, 'low')
+    assert.equal((await read(...skill(), turn('max', { attributionSkill: 's' }))).effort, null, 'the saved effort stands')
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'), result, ...sonnet, turn('xhigh'))).effort, 'low')
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'), prompt, turn('high'))).effort, 'high')
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'), ...skill(), prompt, turn('high'))).effort, 'high')
+    // Claude Code would resume on the skill's model, so the session's own is passed.
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', haiku)), { ...nothing, effort: 'low', model: 'claude-opus-5-5', modelRestored: false })
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', haiku), prompt, turn('low', opus)), { ...nothing, effort: 'low' })
+    assert.deepEqual(await read(...skill('claude-haiku-5-5'), turn('low', haiku)), { ...nothing, modelRestored: false }, 'the saved model stands')
+    assert.deepEqual(await read(turn('low', opus), ...sonnet, ...skill('claude-haiku-5-5'), turn('low', haiku)), { ...nothing, effort: 'low', model: 'sonnet', modelRestored: false })
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', { ...opus, attributionSkill: 's' })), { ...nothing, effort: 'low' }, 'a skill the model calls keeps the session model')
+    assert.equal((await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', haiku), prompt, on('claude-sonnet-5-5'))).model, 'claude-sonnet-5-5')
+    await read(on('claude-opus-5-5'), ...skill('claude-haiku-5-5'), turn('low', haiku))
+    assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).model, null, 'the saved model stands')
+
+    // A cancelled choice does not name the next one, and text typed as a prompt names none.
+    assert.equal((await read(typed('sonnet'), typed(''), printed('Set model to `Haiku 5.5`' + saved))).model, 'haiku')
+    assert.equal((await read({ ...typed('sonnet'), promptSource: 'typed' }, printed('Set model to `Haiku 5.5`' + saved))).model, 'haiku')
 
     // Text in a prompt, another command's output, or another session's is not a change.
     for (const record of [
@@ -489,13 +544,20 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     // Only the end of a long transcript is read, from the first whole line.
     const filler = JSON.stringify({ type: 'attachment', sessionId: ID, text: 'x'.repeat(1024 * 1024) })
     assert.equal((await read(turn('low'), filler, filler, turn('max'), filler, filler)).effort, 'max')
-    assert.deepEqual(await read(turn('low'), filler, filler, filler, filler, filler), nothing)
+    const long = [filler, filler, filler, filler, filler]
+    assert.equal((await read(turn('low'), ...long, turn('max'))).effort, 'max')
+    assert.equal((await read(turn('low'), ...long, turn('max', { attributionSkill: 's' }))).effort, 'low', 'more is read when the end is one long skill turn')
 
     // What the launch gets.
     await read(turn('max'))
     assert.deepEqual(await storedOtherCliConfig('claude', { approval: 'plan', model: 'opus', reasoningEffort: 'low' }, ID, env), { approval: 'plan', reasoningEffort: 'max' })
     assert.deepEqual(await storedOtherCliConfig('claude', { model: 'opus' }, ID, { ...env, ANTHROPIC_MODEL: 'haiku' }), { model: 'opus', reasoningEffort: 'max' })
     assert.deepEqual(await storedOtherCliConfig('codex', { approval: 'never', model: 'gpt-x' }, ID, env), { approval: 'never' })
+    await read(turn('low'), ...sonnet)
+    assert.deepEqual(await storedOtherCliConfig('claude', { model: 'opus' }, ID, env), { model: 'sonnet', reasoningEffort: 'low' }, 'restarted before the next turn')
+    await read(turn('low'), ...sonnet, turn('low'))
+    assert.deepEqual(await storedOtherCliConfig('claude', { model: 'opus' }, ID, env), { reasoningEffort: 'low' })
+    assert.deepEqual(await storedOtherCliConfig('claude', { model: 'opus' }, ID, { ...env, ANTHROPIC_MODEL: 'haiku' }), { model: 'sonnet', reasoningEffort: 'low' })
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
