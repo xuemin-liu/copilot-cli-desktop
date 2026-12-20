@@ -177,20 +177,41 @@ export function privateKeyLineRanges(diffText: string): Array<[number, number]> 
 /** A small excerpt around the pointer, with redaction applied before selecting any private-key lines. */
 export function composeGitCursorContext(input: {
   folder: string; path: string; staged: boolean; diffText: string; order: number; side: 'new' | 'old'; line: number
+  block?: { end: number; label: string }
 }): string {
-  const label = (text: string): string => JSON.stringify(text.replace(CONTROL_CHARS, '').slice(0, 1_000))
-  const header = `Git panel cursor context (reference for the user's question):\nRepository: ${label(input.folder)}\nFile: ${label(input.path)}\nChange: ${input.staged ? 'staged' : 'working tree'}\nCursor: ${input.side === 'old' ? 'old' : 'new'} line ${input.line}\n`
+  const label = (text: string): string => {
+    let value = text.replace(CONTROL_CHARS, '').slice(0, 1_000)
+    while (JSON.stringify(value).length > 2_002) value = value.slice(0, Math.floor(value.length / 2))
+    return JSON.stringify(value)
+  }
+  const location = input.block ? `Selection: ${input.block.label}` : `Cursor: ${input.side} line ${input.line}`
+  const header = `Git panel cursor context (reference for the user's question):\nRepository: ${label(input.folder)}\nFile: ${label(input.path)}\nChange: ${input.staged ? 'staged' : 'working tree'}\n${location}\n`
   if (looksSensitivePath(input.path)) return `${header}(contents withheld: this file looks like it holds secrets)`
   const lines = input.diffText.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
   const ranges = privateKeyLineRanges(input.diffText)
-  const start = Math.max(0, input.order - 3)
-  const excerpt = lines.slice(start, input.order + 4).map((line, offset) => {
-    const index = start + offset
+  const intro = header + (input.block ? 'Selected diff rows:\n' : 'The line marked > is the code at the cursor. Nearby diff lines follow:\n')
+  const start = input.block ? input.order : Math.max(0, input.order - 3)
+  const end = Math.min(lines.length - 1, input.block?.end ?? input.order + 3)
+  const omitted = '[excerpt truncated]\n'
+  let excerpt = ''
+  let fence = FENCE
+  for (let index = start; index <= end; index++) {
+    const line = lines[index]!
     const safe = ranges.some(([from, to]) => index >= from && index <= to)
       ? '[REDACTED PRIVATE KEY]' : maskSecrets(line.replace(CONTROL_CHARS, '')).text
-    return `${index === input.order ? '> ' : '  '}${safe.length > 600 ? `${safe.slice(0, 600)}…` : safe}`
-  }).join('\n')
-  return `${header}The line marked > is the code at the cursor. Nearby diff lines follow:\n${FENCE}diff\n${excerpt}\n${FENCE}`
+    const prefix = input.block ? '' : index === input.order ? '> ' : '  '
+    const row = prefix + (safe.length > 600 ? safe.slice(0, 600) + '…' : safe) + '\n'
+    const rowFence = fenceFor(row)
+    const nextFence = rowFence.length > fence.length ? rowFence : fence
+    // desktop:write-tab accepts at most 8,000 characters including both fences.
+    if (intro.length + 2 * nextFence.length + 5 + excerpt.length + row.length + omitted.length > 8_000) {
+      excerpt += omitted
+      break
+    }
+    fence = nextFence
+    excerpt += row
+  }
+  return `${intro}${fence}diff\n${excerpt}${fence}`
 }
 
 const MAX_QUOTE_CHARS = 200
