@@ -31,6 +31,8 @@ if (!process.versions.electron) {
     const env = { ...process.env, CLI_DIR: directory, CLI_ARTIFACTS: artifacts, COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'), [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter) }
     delete env.ELECTRON_RUN_AS_NODE
+    // This computer's own Claude Code model settings decide whether a resume passes a model.
+    for (const name of Object.keys(env)) if (/^(ANTHROPIC_(DEFAULT_.*)?MODEL|CLAUDE_CODE_USE_)/i.test(name)) delete env[name]
     delete env.SHELL // Keep the fixture first when Electron constructs its POSIX PATH.
     if (process.platform === 'win32') await copyFile(process.execPath, agy)
     else await symlink(process.execPath, agy)
@@ -278,7 +280,8 @@ if (!process.versions.electron) {
 
     // Restart, session stored (staged: the file Claude Code writes with the first prompt): it resumes by id.
     await mkdir(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project'), { recursive: true })
-    await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project', `${claude.lastSessionId}.jsonl`), '')
+    await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project', `${claude.lastSessionId}.jsonl`),
+      JSON.stringify({ type: 'assistant', sessionId: claude.lastSessionId, effort: 'high', message: { role: 'assistant', model: 'claude-sonnet-5-5', content: [] } }) + '\n')
     const secondPid = claude.processId
     const restartedClaude = ui(`window.copilotDesktop.restartTab(${JSON.stringify(claude.id)}).then(() => true, () => false)`)
     let resumed = null
@@ -289,6 +292,8 @@ if (!process.versions.electron) {
     }
     await restartedClaude
     assert.ok(resumed?.includes(`--resume ${claude.lastSessionId}`), `a stored session is resumed by id: ${resumed}`)
+    assert.match(resumed, /--effort high\b/, 'a resumed session keeps the effort it last used')
+    assert.doesNotMatch(resumed, /--model\b/, 'a resumed session keeps its own model')
     results.claudeResumed = resumed
 
     // Restart, Codex: it resumes the session whose id the tab took.
