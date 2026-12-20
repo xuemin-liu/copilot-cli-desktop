@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import test from 'node:test'
 import { CodexSessionDiscovery } from './agent-cli.js'
 import { PtySession } from './pty-session.js'
 import { SessionPermissionMonitor } from './session-permission-monitor.js'
 import { MeetingTurnReader } from './meeting-turns.js'
+import { mockSessionLogStat } from './fixtures/session-log-stat.js'
 import { SessionBindingReader } from './session-binding.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
@@ -169,6 +170,46 @@ test('one PTY rebinds A to B to A from verified caller IDs without borrowing his
     assert.equal(session.monitorDiagnostic, null)
   } finally { await session.stop(); await rm(home, { recursive: true, force: true }) }
 })
+
+for (const change of ['appended', 'replaced', 'oversized'] as const) {
+  test(`a PTY checks the log before reusing a checkpoint after switching sessions (${change})`, async t => {
+    const home = await mkdtemp(join(tmpdir(), 'pty-log-id-'))
+    const a = '11111111-1111-4111-8111-111111111111', b = '22222222-2222-4222-8222-222222222222'
+    const path = (id: string) => join(home, 'session-state', id, 'events.jsonl')
+    const log = mockSessionLogStat(t, path(a))
+    const pty = new FakePty(); pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: [], cwd: home, env: { COPILOT_HOME: home },
+      spawnPty: fakeSpawnPty(pty), sessionId: a, monitorSessionPermissions: true,
+      sessionBindingReader: { read: async (current, hint) => ({
+        kind: 'bound', sessionId: hint ?? current ?? a, ownerPid: 11, deliveryReady: true,
+      }) } })
+    const reader = new MeetingTurnReader()
+    session.on('session-record', (record, live) => reader.consume(record, live))
+    session.on('session-record-reset', reason => reader.reset(reason))
+    const history = JSON.stringify({ type: 'session.start', data: { sessionId: a } }) + '\n'
+    const request = JSON.stringify({ type: 'user.message', data: { content: 'start a meeting', interactionId: 'away' } }) + '\n'
+    try {
+      for (const id of [a, b]) await mkdir(join(home, 'session-state', id), { recursive: true })
+      await writeFile(path(a), history)
+      await writeFile(path(b), '')
+      await session.start()
+      await session.refreshSessionRecords(b)
+      assert.equal(session.lastSessionId, b)
+
+      // Either file has a complete request at the old offset. Only an append to the original is live.
+      await appendFile(path(a), request)
+      const receipt = session.captureSessionRecordBoundary(a)
+      assert.ok(receipt)
+      if (change === 'replaced') log.ino++
+      if (change === 'oversized') log.size = BigInt(Number.MAX_SAFE_INTEGER) + 1n
+      await session.refreshSessionRecords(a)
+      assert.equal(receipt(Buffer.byteLength(history + request)), change === 'appended')
+      assert.equal(reader.answeringPerson, change === 'appended')
+      if (change === 'oversized') assert.equal(session.monitorDiagnostic, null)
+      else assert.equal(session.monitorDiagnostic?.replayHistory, Buffer.byteLength(change === 'appended' ? history : history + request))
+    } finally { await session.stop(); await rm(home, { recursive: true, force: true }) }
+  })
+}
 
 test('a binding lookup that finishes after process exit cannot attach a monitor or emit a new session ID', async () => {
   let release!: () => void
