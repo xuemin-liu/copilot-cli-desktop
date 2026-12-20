@@ -67,7 +67,7 @@ test('the worktree workspace continues its project\'s settings and still loads a
     const following = activateWorkspaceProfile(config, linux('/home/u/following'), new Set(), { manualSessionStart: true })
     const pinned = activateWorkspaceProfile(config, linux('/home/u/pinned'), new Set(), { manualSessionStart: true })
     Object.assign(pinned, { permissionPreset: 'read-only', overriddenFields: ['permissionPreset'], otherCli: undefined,
-      reviewerOverride: true, reviewerEntries: [{ id: 'r1', cli: 'claude' }] })
+      reviewerOverride: true, reviewerEntries: [{ id: 'r1', cli: 'claude' }], prVerificationMode: 'quick' })
     delete pinned.otherCli
     assert.equal(workspaceConfigProblem(JSON.parse(JSON.stringify(config)), normalizeDesktopConfig(JSON.parse(JSON.stringify(config)))), undefined, 'the sources are consistent')
 
@@ -76,6 +76,7 @@ test('the worktree workspace continues its project\'s settings and still loads a
       continueProjectSettings(added, source, name)
       assert.equal(added.name, `${source.name} · ${name}`)
       assert.equal(added.permissionPreset, source.permissionPreset)
+      assert.equal(added.prVerificationMode, source.prVerificationMode)
       assert.deepEqual(added.overriddenFields, source.overriddenFields)
       assert.deepEqual(added.launch, source.launch)
       assert.notEqual(added.launch, source.launch, 'a copy, so a later edit of one does not change the other')

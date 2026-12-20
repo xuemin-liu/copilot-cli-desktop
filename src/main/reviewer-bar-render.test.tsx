@@ -56,6 +56,41 @@ function makeTab(id: string, title: string, extra: Partial<DesktopSessionTab> = 
   }
 }
 
+test('PR verification shows reviewer totals, checks and frozen duration without inventing missing usage', () => {
+  const group: TempReviewerGroupView = {
+    id: 'run', hostTabId: null, profileId: PROFILE.id, repository: 'owner/repo', prLabel: 'PR #42', prNumber: 42,
+    prUrl: null, round: 2, head: 'a'.repeat(40), base: 'b'.repeat(40), stage: 'ended', outcome: 'approved', notice: null,
+    verificationMode: 'verified',
+    seats: [{
+      id: 'copilot', label: 'Copilot CLI', cli: 'copilot', tabId: null, verdict: 'approved',
+      checkedOut: 'a'.repeat(40), needsAttention: false, error: null, keptCheckoutPath: null,
+      verification: { startedAt: 1000, endedAt: 64_000, report: {
+        sequence: 3, identified: 2, verifying: 0, confirmed: 0, disproved: 1, inconclusive: 1,
+        tests: [{ name: 'Empty document', revision: 'head', result: 'passed' }, { name: 'Empty document', revision: 'base', result: 'blocked' }],
+      } },
+    }],
+  }
+  const render = () => renderToStaticMarkup(<RunDetails group={group} peekTabId={null} actions={noopActions} busy={false} />)
+  const html = render()
+  assert.match(html, /Verified Review/)
+  assert.match(html, /Reviewer reports · Base bbbbbbb · PR aaaaaaa/)
+  assert.match(html, /1m 3s elapsed · Tokens unavailable/)
+  assert.match(html, /Disproved<\/dt><dd>1/)
+  assert.match(html, /1 passed · 0 failed · 1 blocked/)
+  assert.match(html, /Empty document/)
+  const verification = group.seats[0]!.verification!
+  verification.report!.tokens = 0
+  assert.match(render(), /0 tokens/)
+  delete verification.report
+  assert.match(render(), /No verification report/)
+  assert.doesNotMatch(render(), /Disproved/)
+  group.meetingId = '67AA'
+  assert.doesNotMatch(render(), /Reviewer verification progress/)
+  delete group.meetingId
+  group.sessionChat = true
+  assert.doesNotMatch(render(), /Reviewer verification progress/)
+})
+
 test('reviewer run details show per-CLI seats, the needs-approval indicator, and Peek/Hide/Retry/Dismiss/Stop controls', () => {
   const group: TempReviewerGroupView = {
     id: '22222222-2222-4222-8222-222222222222',

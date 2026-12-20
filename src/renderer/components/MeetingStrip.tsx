@@ -1,5 +1,6 @@
 import { documentMeeting } from '../../main/meeting-windows.js'
 import { PrTestEvidence } from './PrTestEvidence.js'
+import { PrVerificationProgress } from './PrVerificationProgress.js'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, JSX, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -362,6 +363,9 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
           )
         })}
       </ul>
+      {!meeting && !group.sessionChat && group.verificationMode && (
+        <PrVerificationProgress key={group.id + ':' + group.round} group={group} />
+      )}
       {!meeting && !group.sessionChat && group.hasTestEvidenceSource && (
         <PrTestEvidence key={group.id + group.head} id={group.id} head={group.head} openUrl={actions.openUrl} />
       )}

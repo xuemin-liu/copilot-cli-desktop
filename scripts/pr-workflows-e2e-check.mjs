@@ -63,7 +63,7 @@ if (!process.versions.electron) {
       stubScript,
       [
         "import { execFileSync } from 'node:child_process'",
-        "import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'",
+        "import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'",
         "import { join } from 'node:path'",
         'const args = process.argv.slice(2)',
         "if (args[0] === 'models') process.exit(0)",
@@ -100,10 +100,29 @@ if (!process.versions.electron) {
         '    const prompt = args[args.indexOf("--print") + 1]',
         '    const briefPath = /"([^"]+reviewer-brief[.]md)"/.exec(prompt)?.[1]',
         '    const briefText = readFileSync(briefPath, "utf8")',
+        '    if (behavior.verify) {',
+        '      const cfg = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, "utf8"))',
+        '      const attempt = /pr-verify[.]mjs" ([a-f0-9]+) report/.exec(briefText)?.[1]',
+        '      if (!attempt || attempt !== cfg.attempt || cfg.verificationMode !== "deep") throw new Error("Wrong verification brief")',
+        '      const verify = (...args) => execFileSync(process.execPath, [join(process.env.COPILOT_DESKTOP_PR_TOOLS, "pr-verify.mjs"), attempt, ...args], { encoding: "utf8" })',
+        '      const { port, verificationMode, ...identity } = cfg',
+        '      const report = { sequence: 1, identified: 1, verifying: 1, confirmed: 0, disproved: 0, inconclusive: 0, tests: [] }',
+        '      for (const wrong of [{ seatToken: "0".repeat(64) }, { round: 0 }, { head: cfg.base }, { base: cfg.head }, { attempt: "stale" }, { generation: "stale" }, { kind: "approved" }]) {',
+        '        const answer = await fetch(`http://127.0.0.1:${port}/pr-seat-progress`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...identity, report, ...wrong }) })',
+        '        if (answer.status !== 400) throw new Error("Bad progress accepted")',
+        '      }',
+        '      verify("report", "1", "1", "1", "0", "0", "0")',
+        '      for (let i = 0; i < 400 && !existsSync(behavior.observed); i++) await new Promise(r => setTimeout(r, 50))',
+        '      if (!existsSync(behavior.observed)) throw new Error("Live verification never reached the renderer")',
+        '      const copy = JSON.parse(verify("prepare", "base"))',
+        '      if (copy.sha !== cfg.base || !readFileSync(join(copy.directory, "unrelated-main.ts"), "utf8").includes("mainExtra")) throw new Error("Did not get exact base tip")',
+        '      copyFileSync(behavior.verify, join(copy.directory, "test.asar"))',
+        '      writeFileSync(join(dumpDir, `scratch-${dumpPid}.json`), JSON.stringify(copy))',
+        '      verify("report", "2", "2", "0", "1", "1", "0", "--test", "base:passed:version", "--test", "head:failed:version", "--tokens", "17")',
+        '    }',
         '    if (dumpDir) writeFileSync(join(dumpDir, `brief-${dumpPid}.md`), briefText)',
         '    const tag = briefText.match(/\\[Antigravity CLI[^\\]]*\\]/)[0]',
         '    const followUp = behavior.followUp ? `\\nFollow-up: ${behavior.followUp}` : ""',
-        '    if (behavior.holdMs) await new Promise((r) => setTimeout(r, behavior.holdMs))',
         '    if (behavior.mode === "silent") {',
         '      return',
         '    }',
@@ -424,6 +443,7 @@ class AgyStub {
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(workspace, 'default', 'new')
+    project.prVerificationMode = 'deep'
     // A second workspace with its own override, which nothing below may change.
     const otherWorkspace = createWorkspaceProfile(join(directory, 'other-workspace'))
     Object.assign(otherWorkspace, { reviewerOverride: true, reviewerEntries: [{ id: 'other-only', cli: 'antigravity', model: 'other-model' }] })
@@ -437,6 +457,7 @@ class AgyStub {
       activeProfileId: project.id,
       reviewerAllowAll: true,
       reviewerStartPrompt: true,
+      prVerificationMode: 'quick',
       prReviewMaxRounds: 3,
       closeBehavior: 'quit',
       trayEnabled: false,
@@ -619,13 +640,15 @@ class AgyStub {
       const saved = await api.updatePreferences({ reviewerAllowAll: false, minorFindingDeferral: true, minorFindingDeferralRounds: 1 })
       const profile = saved.profiles.find((candidate) => candidate.id === ${JSON.stringify(project.id)})
       await api.updateWorkspaceProfile(profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode,
-        profile.launch, profile.otherCli, [{ id: 'changed', cli: 'antigravity', model: 'changed-model' }])
+        profile.launch, profile.otherCli, [{ id: 'changed', cli: 'antigravity', model: 'changed-model' }], undefined, undefined, undefined, 'quick')
     })()`)
     settings.close()
 
-    // 3b. Mode "findings" + holdMs 1500: Retry seat from UI; while running, verify pr_reviewers_round refuses premature advance; then verify 'findings' settles!
+    // 3b. Retry the seat, observe the running check before allowing the stub to post, then verify its verdict.
     const FOLLOW_UP = 'rename `version` to `serviceVersion` — cosmetic, no behaviour change (deferred at round 1)'
-    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, holdMs: 1200, followUp: FOLLOW_UP }))
+    const observed = join(dumpDir, 'live-verification-seen')
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, observed, followUp: FOLLOW_UP,
+      verify: join(process.resourcesPath, 'default_app.asar') }))
     await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`)
 
     let retryRunningTab = null
@@ -648,6 +671,13 @@ class AgyStub {
     assert.equal(reviewerDump1.allowHttpOrigin, giteaOrigin.toLowerCase())
     const worktreePath1 = reviewerDump1.cwd
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head1Sha)
+    const runChip = '.meeting-strip-chips button.meeting-strip-chip:not(.meeting-strip-history)'
+    await ui(`document.querySelector('${runChip}[aria-expanded="false"]')?.click()`)
+    const counters = '[...document.querySelectorAll(".pr-verification-seat dd")].map(cell => cell.textContent)'
+    for (let i = 0; i < 200 && !await ui(`(${counters}).length`); i++) await delay(50)
+    assert.deepEqual(await ui(counters), ['1', '1', '0', '0', '0'])
+    assert.equal(giteaIssueComments.length, 0)
+    await writeFile(observed, 'ready')
 
     // Wait for Round 1 findings to settle on Gitea!
     let findingsPayload = null
@@ -665,6 +695,27 @@ class AgyStub {
       await delay(100)
     }
     assert.ok(findingsPayload, 'Gitea findings + seat receipt settled seat as findings')
+    assert.equal(findingsPayload.group.seats[0].verification, undefined, 'progress stays out of author status')
+    const verifiedRun = (await getState()).tempReviewerGroups.find(group => group.id === groupId)
+    assert.equal(verifiedRun.verificationMode, 'deep', 'retry retained the approved depth after settings changed')
+    const verification = verifiedRun.seats[0].verification
+    assert.equal(verification.report.tokens, 17)
+    assert.deepEqual(verification.report.tests.map(test => test.result), ['passed', 'failed'])
+    assert.ok(verification.endedAt >= verification.startedAt)
+    const results = '.pr-verification-seat details'
+    for (let i = 0; i < 100 && !await ui(`!!document.querySelector('${results}')`); i++) await delay(50)
+    assert.deepEqual(await ui(counters), ['2', '0', '1', '1', '0'])
+    assert.match(await ui('document.querySelector(".pr-verification")?.innerText'), /Deep Review[\s\S]*17 tokens/)
+    await ui(`document.querySelector('${results} summary').click()`)
+    assert.deepEqual(await ui(`[...document.querySelectorAll('${results} li')].map(row => [...row.children].map(cell => cell.textContent))`),
+      [['Base', 'version', 'passed'], ['PR', 'version', 'failed']])
+    await ui(`document.querySelector('${results}').scrollIntoView({ block: 'center' })`)
+    await delay(100)
+    await writeFile(join(out, 'verification-results.png'), (await main.webContents.capturePage()).toPNG())
+    await ui(`document.querySelector('${runChip}[aria-expanded="true"]')?.click()`)
+    const copy = JSON.parse(await readFile(join(dumpDir, `scratch-${retryRunningTab.processId}.json`), 'utf8'))
+    for (let i = 0; i < 120 && await stat(copy.directory).catch(() => null); i++) await delay(100)
+    await assert.rejects(stat(copy.directory), { code: 'ENOENT' }, 'successful reviewer exit cleaned even an Electron archive')
     assert.equal(findingsPayload.allApprovedCurrentHead, false)
     assert.deepEqual(findingsPayload.minorDeferral, { afterRounds: 1, active: true }, 'status says deferral applies')
     assert.match(await readFile(join(dumpDir, `brief-${retryRunningTab.processId}.md`), 'utf8'), /## Deferring minor findings \(active from round 1; this is round 1\)/)
@@ -709,6 +760,8 @@ class AgyStub {
       mcpSessionId,
     )
     assert.equal(roundRes.json.result.isError, undefined, roundRes.json.result.content?.[0]?.text)
+    assert.equal((await getState()).tempReviewerGroups.find(group => group.id === groupId).seats[0].verification?.report,
+      undefined, 'new round clears results before worktree reuse')
 
     // Wait for Round 2 approval to settle!
     let approvedPayload = null

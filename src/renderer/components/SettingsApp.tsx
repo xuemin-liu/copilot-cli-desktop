@@ -29,6 +29,7 @@ import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
 import { MAX_PR_REVIEW_ROUNDS, MIN_PR_REVIEW_ROUNDS } from '../../main/pr-review-limit.js'
+import { PR_VERIFICATION_LABELS, type PrVerificationMode } from '../../main/pr-verification.js'
 import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
@@ -666,11 +667,34 @@ function DesktopDefaultsEditor({ snapshot, modelCatalogs, onSave, refresh }: {
   </div>
 }
 
+function VerificationDepth({ mode, inherited, disabled, onChange }: {
+  mode: PrVerificationMode | null
+  inherited?: PrVerificationMode
+  disabled?: boolean
+  onChange: (mode: PrVerificationMode | null) => void
+}): JSX.Element {
+  return <div className="settings-form-grid">
+    <label>PR verification depth
+      <select value={mode ?? ''} disabled={disabled} onChange={event => onChange((event.target.value || null) as PrVerificationMode | null)}>
+        {inherited && <option value="">Use Desktop default ({PR_VERIFICATION_LABELS[inherited]})</option>}
+        {Object.entries(PR_VERIFICATION_LABELS).map(([id, label]) =>
+          <option key={id} value={id}>{label} Review{id === 'verified' ? ' (recommended)' : ''}</option>)}
+      </select>
+    </label>
+    <p className="settings-disclaimer settings-grid-wide">
+      Quick checks the diff and callers. Verified adds temporary tests on the base and PR revisions.
+      Deep can also run the app and integration tests. New reviews keep required checks and existing permissions.
+      Unrestricted reviewers can run code as you.
+    </p>
+  </div>
+}
+
 function WorkspaceProfileEditor({
   profile,
   active,
   defaults,
   defaultReviewers,
+  defaultVerification,
   modelCatalogs,
   onSave,
 }: {
@@ -678,6 +702,7 @@ function WorkspaceProfileEditor({
   active: boolean
   defaults: WorkspaceDefaults
   defaultReviewers: readonly ReviewerEntry[]
+  defaultVerification: PrVerificationMode
   modelCatalogs: ModelCatalogs
   onSave: Save
 }): JSX.Element {
@@ -695,6 +720,7 @@ function WorkspaceProfileEditor({
   // means the workspace never had one. Then the override shows a copy of the global list, which becomes the workspace's
   // own only once it is edited or saved with the override on, so trying the switch leaves nothing behind.
   const [reviewerOverride, setReviewerOverride] = useState(profile.reviewerOverride === true)
+  const [verification, setVerification] = useState<PrVerificationMode | null>()
   const [ownReviewers, setOwnReviewers] = useState<ReviewerEntry[] | null>(() => {
     const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
     return own ? [...own] : null
@@ -758,6 +784,8 @@ function WorkspaceProfileEditor({
         {profile.general ? (
           <p className="settings-disclaimer reviewer-settings-general">Hidden reviewers start from project workspaces, not from General.</p>
         ) : <>
+        <VerificationDepth mode={verification === undefined ? profile.prVerificationMode ?? null : verification}
+          inherited={defaultVerification} disabled={saving} onChange={setVerification} />
         <label className="settings-row">
           <input
             type="checkbox"
@@ -813,10 +841,12 @@ function WorkspaceProfileEditor({
                 profile.general ? undefined : reviewerOverride,
                 follow ? {} : changes,
                 follow,
+                verification,
               ).then((next) => {
                 // Do not discard a draft edit made while the previous save was pending.
                 const saved = next.profiles.find(item => item.id === profile.id)
                 if (saved) setModeDraft(undefined)
+                if (saved) setVerification(undefined)
                 if (saved) setChanges(current => {
                   if (follow) return {}
                   const remaining = { ...current }
@@ -1267,6 +1297,7 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
+      'prVerificationMode' |
       keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
@@ -1531,6 +1562,7 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Reviewers</h2>
+        <VerificationDepth mode={snapshot.prVerificationMode} onChange={mode => { if (mode) updatePreference({ prVerificationMode: mode }) }} />
         <TieredReviewEditor snapshot={snapshot} catalogs={modelCatalogs} save={save} />
         <p className="settings-disclaimer">Default reviewer list for meetings and pull requests. A workspace can set its own list.</p>
         <ReviewerEditor
@@ -1827,6 +1859,7 @@ export function SettingsApp(): JSX.Element | null {
             defaults={snapshot.workspaceDefaults}
             active={profile.id === snapshot.activeProfileId}
             defaultReviewers={snapshot.reviewerEntries}
+            defaultVerification={snapshot.prVerificationMode}
             modelCatalogs={modelCatalogs}
             onSave={save}
           />

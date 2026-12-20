@@ -3,7 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { GithubReadFailed, readGithubPull, parseGithubPullUrl, validGithubRepository, type GithubApi, type GithubSnapshot,type GithubFeedback } from './workflow-github.js'
 import type { WorkflowTask } from './workflow-types.js'
 import {WorkflowDeliveryRejected,type WorkflowDeliveries,type WorkflowDelivery} from './workflow-deliveries.js'
-import {githubBatchInput} from './workflow-feedback-batch.js'
+import {githubBatchInput, type BatchRole} from './workflow-feedback-batch.js'
+import {isPrVerificationMode, type PrVerificationMode} from './pr-verification.js'
 import {approvalOfHead,DEFAULT_PR_MARKER,isMarked,PR_LOOP_EXTENSION,PR_LOOP_LIMIT,PR_LOOP_MAX_LIMIT,validMarker,type ApprovalEvidence,type PrLoopRole} from './pr-loop-rules.js'
 
 export interface FollowupDefault {
@@ -32,6 +33,7 @@ export interface FollowupGrant {
   /** Review loop: the head and base the reviewer last posted a review of, through the helper. */
   reviewedHead?: string|null
   reviewedBase?: string|null
+  prVerificationMode?: PrVerificationMode
   /** Review loop: the head the desktop checked out in the reviewer's own worktree, and the PR's base at that moment. */
   checkedOut?: string|null
   checkedOutBase?: string|null
@@ -43,6 +45,7 @@ export function headEvent(repository:string,number:number,snapshot:Pick<GithubSn
 }
 export interface EnrollOptions {
   role?: PrLoopRole
+  prVerificationMode?: PrVerificationMode
   /** Fix loop only: also take allowed reviewers' feedback that is already on the PR. */
   includeExisting?: boolean
   marker?: string
@@ -184,6 +187,7 @@ export class WorkflowFollowups {
     if(!uuid(taskId)||typeof url!=='string'||url.length>300||!Array.isArray(reviewerLogins)||reviewerLogins.length>10||typeof failedChecks!=='boolean'||typeof completeOnMerge!=='boolean')throw new Error('Invalid follow-up settings')
     if(!options||typeof options!=='object')throw new Error('Invalid follow-up settings')
     const role:PrLoopRole=options.role??'follow-up'
+    if(options.prVerificationMode!==undefined&&(role!=='reviewer'||!isPrVerificationMode(options.prVerificationMode)))throw new Error('Invalid PR verification mode')
     if(role!=='follow-up'&&role!=='author'&&role!=='reviewer')throw new Error('Invalid follow-up settings')
     const marker=options.marker??DEFAULT_PR_MARKER,includeExisting=options.includeExisting===true
     if(role==='author'&&!validMarker(marker))throw new Error('Invalid reply marker')
@@ -238,6 +242,7 @@ export class WorkflowFollowups {
       permissionKey,repository:pull.repository,number:pull.number,reviewers,failedChecks,completeOnMerge,enabled:true,activatedAt,
       seen:Object.fromEntries(seenEvents.filter(event=>!pending.has(event.source)).map(event=>[event.source,event.version])),head:snapshot.head,headCounts:{},total:0,health:'watching',checks:snapshot.checks,
       ...(role==='author'&&accountId!==undefined?{role,marker,accountId,limit:PR_LOOP_LIMIT,approval:null}:{}),
+      ...(options.prVerificationMode ? {prVerificationMode:options.prVerificationMode}:{}),
       ...(role==='reviewer'&&accountId!==undefined?{role,marker,accountId,limit:PR_LOOP_LIMIT,authorId:snapshot.author as number,reviewedHead:null,reviewedBase:null,checkedOut:snapshot.head,checkedOutBase:snapshot.base}:{})}
     // The uniqueness checks and the save commit together, so two enrollments racing for one PR cannot both land.
     this.db.exec('BEGIN IMMEDIATE')
@@ -449,9 +454,11 @@ export class WorkflowFollowups {
     }
     this.save(next)
   }
-  private batchRole(grant:FollowupGrant):{role:PrLoopRole;marker:string;repository:string;number:number;reviewedHead?:string|null}|undefined{
+  private batchRole(grant:FollowupGrant):BatchRole|undefined{
     const role=roleOf(grant)
-    return role==='follow-up'?undefined:{role,marker:grant.marker??DEFAULT_PR_MARKER,repository:grant.repository,number:grant.number,...(role==='reviewer'?{reviewedHead:grant.reviewedHead??null}:{})}
+    return role==='follow-up'?undefined:{role,marker:grant.marker??DEFAULT_PR_MARKER,repository:grant.repository,number:grant.number,
+      ...(role==='reviewer'?{reviewedHead:grant.reviewedHead??null}:{}),
+      ...(grant.prVerificationMode ? {prVerificationMode:grant.prVerificationMode}:{})}
   }
   private recoverBudget(grant:FollowupGrant,ledger:readonly WorkflowDelivery[]):FollowupGrant{
     const reservations=new Map<string,string>()
@@ -597,6 +604,7 @@ export class WorkflowFollowups {
   }
   /** The PR-loop fields: absent together on a legacy follow-up, present and well formed on a fix loop. */
   private validLoopFields(grant:FollowupGrant):boolean{
+    if(grant.prVerificationMode!==undefined&&(grant.role!=='reviewer'||!isPrVerificationMode(grant.prVerificationMode)))return false
     if(grant.role===undefined)return grant.marker===undefined&&grant.accountId===undefined&&grant.limit===undefined&&grant.approval===undefined&&grant.authorId===undefined&&grant.reviewedHead===undefined&&grant.checkedOut===undefined
       &&grant.health!=='approval-pending'&&grant.health!=='approved'
     if(grant.role==='reviewer'){
