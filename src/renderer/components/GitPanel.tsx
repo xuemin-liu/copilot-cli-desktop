@@ -22,7 +22,7 @@ import type { GitSyncKind } from './GitSyncBar.js'
 import { GitDiffView, diffChangeSignature } from './GitDiffView.js'
 import { GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
-import type { DiffCommentAnchor } from './GitDiffView.js'
+import type { DiffCommentAnchor, DiffCursor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
@@ -799,7 +799,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [wholeFile, setWholeFile] = useState(readWholeFile)
   const [listShare, setListShare] = useState(readListShare)
   const changesRef = useRef<HTMLDivElement>(null)
-  const [cursor, setCursor] = useState<{ scope: string; diffText: string; anchor: DiffCommentAnchor; id: number; declined: boolean } | null>(null)
+  const [cursor, setCursor] = useState<{ scope: string; diffText: string; anchor: DiffCursor; id: number; declined: boolean } | null>(null)
   const cursorSequence = useRef(0)
   // Comments on diff lines: one bucket per file and side (entry ids change with every status generation, so they are not
   // part of the key), each remembering the diff it was written against so the panel can warn when that has changed.
@@ -1124,11 +1124,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }
   }
 
-  const addLineToPrompt = async (anchor: DiffCommentAnchor, text = ''): Promise<boolean> => {
+  const addLineToPrompt = async (anchor: DiffCursor, text = ''): Promise<boolean> => {
     if (!repo || !selection || !diff || diff.key !== diffKey) return false
     const context = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
       diffText: diff.value.text, ...anchor })
-    return text ? insertLineContext(`${text}\n\n${context}`, '1 comment') : insertLineContext(context, 'the selected line')
+    return text ? insertLineContext(`${text}\n\n${context}`, '1 comment') : insertLineContext(context, anchor.block ? 'the selected block' : 'the selected line')
   }
 
   const addCommentsToPrompt = (): void => {
@@ -1687,13 +1687,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {!diffError && selectedEntry !== null && diff?.key === diffKey && (
-                        <GitDiffView diff={diff.value} cursorKey={activeCursor ? `${activeCursor.side}:${activeCursor.line}` : null}
-                          {...(detached ? {} : { onCursor: (anchor: DiffCommentAnchor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
+                        <GitDiffView diff={diff.value} cursor={activeCursor}
+                          {...(detached ? {} : { onCursor: (anchor: DiffCursor | null) => setCursor(anchor && { scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }} />
                       )}
                       {!detached && activeCursor && <p className="git-cursor-status" role="status">
-                        CLI context: {activeCursor.side === 'old' ? 'old line' : 'line'} {activeCursor.line}. {!canInsert ? noPromptTarget : promptTarget.manualOnly
+                        CLI context: {activeCursor.block?.label ?? `${activeCursor.side === 'old' ? 'old line' : 'line'} ${activeCursor.line}`}. {!canInsert ? noPromptTarget : promptTarget.manualOnly
                           ? 'Add the selected code to your CLI prompt.'
                           : cursor?.declined
                           ? 'Not added to the last prompt. The reference is still selected.'

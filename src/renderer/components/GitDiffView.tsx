@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
 
@@ -129,10 +129,73 @@ function CommentEditor({ initial, onSave, onCancel, onRemove, promptUnavailable 
 
 /** A unified diff as plain text lines. Every line is a text node: nothing from the repository is ever parsed as markup.
  * With `comments`, each numbered line can take a comment, kept by the caller and shown under the line. */
-export function GitDiffView({ diff, comments, cursorKey, onCursor }: {
-  diff: GitDiff; comments?: DiffCommentsProps; cursorKey?: string | null; onCursor?: (anchor: DiffCommentAnchor) => void
+export interface DiffCursor {
+  order: number
+  line: number
+  side: 'old' | 'new'
+  block?: { end: number; label: string }
+}
+
+export function selectedDiffRows(rows: NumberedDiffLine[], start: number, end: number): DiffCursor | null {
+  if (start < 0 || end >= rows.length || start > end) return null
+  while (start <= end && diffCommentKey(rows[start]!) === null) start++
+  if (start > end) return null
+  while (diffCommentKey(rows[end]!) === null) end--
+  const first = rows[start]!
+  const labels: string[] = []
+  const selected = rows.slice(start, end + 1)
+  for (const side of ['old', 'new'] as const) {
+    const numbers = selected.map(row => row[side === 'old' ? 'oldLine' : 'newLine']).filter(n => n !== null)
+    if (numbers.length) labels.push(numbers.length === 1 ? `${side} line ${numbers[0]}` : `${side} lines ${numbers[0]}–${numbers.at(-1)}`)
+  }
+  return { order: start, line: first.newLine ?? first.oldLine!, side: first.newLine === null ? 'old' : 'new',
+    block: { end, label: labels.join(', ') } }
+}
+
+// Range endpoints are ordered even for backward drags. Compare only code text,
+// excluding the gutter, comments and a next row touched at offset zero.
+function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[]): DiffCursor | null {
+  for (const node of [range.startContainer, range.endContainer]) {
+    const element = node instanceof Element ? node : node.parentElement
+    if (!root.contains(node) || element?.closest('button, .git-diff-comment, .git-diff-comment-editor')) return null
+  }
+  const code = document.createRange()
+  let start = -1
+  let end = -1
+  root.querySelectorAll('.git-diff-code').forEach((span, index) => {
+    if (!range.intersectsNode(span)) return
+    const text = span.firstChild!
+    code.selectNodeContents(text)
+    if (range.compareBoundaryPoints(Range.END_TO_START, code) >= 0 ||
+        range.compareBoundaryPoints(Range.START_TO_END, code) <= 0) return
+    if (start === -1) start = index
+    end = index
+  })
+  return selectedDiffRows(rows, start, end)
+}
+
+export function GitDiffView({ diff, comments, cursor, onCursor }: {
+  diff: GitDiff; comments?: DiffCommentsProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor | null) => void
 }): JSX.Element {
   const [editing, setEditing] = useState<string | null>(null)
+  const root = useRef<HTMLPreElement>(null)
+  const dragging = useRef<{ diff: GitDiff; x: number; y: number } | null>(null)
+  const captured = useRef(false)
+  useEffect(() => {
+    if (!onCursor || !root.current) return
+    const release = (event: MouseEvent): void => {
+      const source = dragging.current
+      dragging.current = null
+      if (source?.diff !== diff) return
+      if (event.detail < 2 && event.clientX === source.x && event.clientY === source.y && !event.shiftKey) return
+      const selection = document.getSelection()
+      if (event.button !== 0 || !selection || selection.isCollapsed || !selection.rangeCount || !root.current) return
+      captured.current = true
+      onCursor(selectedCursor(root.current, selection.getRangeAt(0), shown))
+    }
+    document.addEventListener('mouseup', release)
+    return () => document.removeEventListener('mouseup', release)
+  })
   if (diff.kind !== 'text') return <p className="git-diff-notice" role="status">{NOTICE[diff.kind] ?? 'Nothing to show.'}</p>
   const lines = diff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
   const shown = numberDiffLines(lines.slice(0, MAX_RENDERED_LINES))
@@ -143,7 +206,7 @@ export function GitDiffView({ diff, comments, cursorKey, onCursor }: {
         {diff.added !== null && <span className="git-diff-added">+{diff.added}</span>}
         {diff.deleted !== null && <span className="git-diff-deleted">−{diff.deleted}</span>}
       </div>
-      <pre className="git-diff-lines">
+      <pre ref={root} className="git-diff-lines" style={{ userSelect: 'text' }}>
         {shown.map((line, index) => {
           const key = diffCommentKey(line)
           const existing = key !== null ? comments?.items.get(key) : undefined
@@ -151,13 +214,19 @@ export function GitDiffView({ diff, comments, cursorKey, onCursor }: {
           const anchor = (): DiffCommentAnchor => ({ side: line.newLine !== null ? 'new' : 'old', line: line.newLine ?? line.oldLine ?? 0, quote: line.text, order: index, position: line.position ?? 0 })
           return (
             <span key={index} className={`git-diff-row${existing !== undefined ? ' git-diff-row-commented' : ''}`}>
-              <span className={`git-diff-line git-diff-${line.kind}${key !== null && key === cursorKey ? ' git-diff-cursor' : ''}`}
-                onClick={() => { if (key !== null) onCursor?.(anchor()) }}>
+              <span className={`git-diff-line git-diff-${line.kind}${cursor && index >= cursor.order && index <= (cursor.block?.end ?? cursor.order) ? ' git-diff-cursor' : ''}`}
+                onMouseDown={event => {
+                  captured.current = false
+                  if (onCursor && event.button === 0 && !(event.target as Element).closest('button')) {
+                    dragging.current = { diff, x: event.clientX, y: event.clientY }
+                  }
+                }}
+                onClick={() => { if (key !== null && !captured.current) onCursor?.(anchor()) }}>
                 {key !== null && comments && (
                   <button type="button" className="git-diff-gutter" aria-label={`Comment on ${where}`} title={existing !== undefined ? 'Edit the comment on this line' : 'Comment on this line'}
                     onClick={event => { event.stopPropagation(); setEditing(current => current === key ? null : key) }}>{existing !== undefined ? '✎' : '+'}</button>
                 )}
-                {line.text === '' ? ' ' : line.text}{'\n'}
+                <span className="git-diff-code">{line.text === '' ? ' ' : line.text}</span>{'\n'}
               </span>
               {key !== null && comments && editing === key && (
                 <CommentEditor initial={existing ?? ''} promptUnavailable={comments.onAddToPrompt ? undefined : comments.promptUnavailable ?? 'Open a session first'}
