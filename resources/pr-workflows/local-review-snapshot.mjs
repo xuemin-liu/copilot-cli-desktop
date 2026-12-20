@@ -19,9 +19,13 @@ export function localSnapshotId(text) {
   return digest.test(id) && hash(text.slice(end + 1)) === id ? id : null
 }
 
+function relativeEntry(path) {
+  return !path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')
+}
+
 function safePath(path) {
   if (typeof path !== 'string' || /[\x00-\x1f\x7f\\:\uFFFD]/.test(path)
-    || path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
+    || !relativeEntry(path)) {
     throw new Error('Expected a literal repository-relative file path without links or traversal.')
   }
 }
@@ -91,8 +95,13 @@ async function capture(root, git, selected) {
   const inventory = createHash('sha256')
   for (const path of others) {
     if (selected.includes(path)) continue
-    safePath(path)
-    const stat = await lstat(join(root, path), { bigint: true })
+    // Git lists nested repositories as "vendor/lib/". Strip only the directory suffix for lstat.
+    // Inventory names never enter a patch and may contain POSIX characters unsafe in a shared header.
+    const entry = path.endsWith('/') ? path.slice(0, -1) : path
+    if (!relativeEntry(entry) || (process.platform === 'win32' && /[\\:]/.test(entry))) {
+      throw new Error('Invalid untracked inventory entry: ' + JSON.stringify(path))
+    }
+    const stat = await lstat(join(root, entry), { bigint: true })
     inventory.update(JSON.stringify([path, String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)]))
   }
   // Disable configured clean/process commands before diff ever examines the working tree.

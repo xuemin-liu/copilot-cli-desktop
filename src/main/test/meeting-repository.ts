@@ -7,11 +7,11 @@ import { GitRunner, resolveGitExecutable } from '../git-runner.js'
 import { GitTrustStore } from '../git-trust.js'
 
 /** A repository with one committed file, and the hardened runner and trust store the desktop uses. */
-export async function repository() {
+export async function repository(environment: NodeJS.ProcessEnv = {}) {
   const base = await mkdtemp(join(tmpdir(), 'meeting-folder-'))
   const folder = join(base, 'repo')
   const env = {
-    ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(base, 'gitconfig'),
+    ...process.env, ...environment, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(base, 'gitconfig'),
     GIT_AUTHOR_NAME: 'Check', GIT_AUTHOR_EMAIL: 'check@example.com', GIT_COMMITTER_NAME: 'Check', GIT_COMMITTER_EMAIL: 'check@example.com',
   }
   await writeFile(join(base, 'gitconfig'), '[core]\n\tautocrlf = false\n')

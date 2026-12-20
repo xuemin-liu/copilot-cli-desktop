@@ -51,8 +51,9 @@ function verdict({ snapshot, manifest }, { receipt, required, checks, findings, 
 }
 
 function cliGit(args, what, okCodes = [0]) {
+  // Match Desktop's buildGitEnvironment: both Git processes must find the same config and global ignores.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-    !/^GIT_/i.test(name) || /^GIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM)$/i.test(name)))
+    !/^(?:GIT_|XDG_CONFIG_HOME$)/i.test(name) || /^GIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM)$/i.test(name)))
   Object.assign(env, { GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
     GIT_CEILING_DIRECTORIES: dirname(process.cwd()), LC_ALL: 'C' })
   try {

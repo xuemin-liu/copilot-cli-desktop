@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { access, readFile, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -118,4 +119,39 @@ test('sign-off requires successful checks and every seat on the exact restaged s
   assert.deepEqual(verdict({ findings: ['login.cfg:1'], exhausted: true, agreed: false }).blockers,
     ['Outstanding findings', 'Round limit without consensus'])
   assert.equal(repo.git('remote'), '')
+})
+
+test('unselected nested repositories and POSIX-only names stay private while inventory changes invalidate coverage', async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const { folder, snapshot, git } = repo
+  await writeFile(join(folder, 'login.cfg'), 'retry = 2\n')
+  const initial = snapshot()
+  git('init', '-q', 'vendor/lib')
+  assert.notEqual(snapshot().snapshot, initial.snapshot)
+  if (process.platform !== 'win32') {
+    await writeFile(join(folder, 'notes:1.txt'), 'personal notes\n')
+    await writeFile(join(folder, 'notes\\2.txt'), 'unshared text\n')
+    assert.match(repo.cli('snapshot', ['notes:1.txt']).stderr, /literal repository-relative/)
+  }
+  const patch = await folderChanges(folder, repo, { snapshot: snapshot().snapshot, untracked: [] })
+  assert.match(patch, /\+retry = 2/)
+  assert.doesNotMatch(patch, /vendor|notes|unshared/)
+})
+
+test('host and Desktop resolve the same ignore rules with a custom XDG_CONFIG_HOME', async t => {
+  const xdg = await mkdtemp(join(tmpdir(), 'local-review-config-'))
+  t.after(() => rm(xdg, { recursive: true, force: true }))
+  await mkdir(join(xdg, 'git'))
+  await writeFile(join(xdg, 'git', 'ignore'), '*.scratch-592\n')
+  const repo = await repository({ XDG_CONFIG_HOME: xdg })
+  t.after(repo.cleanup)
+  await writeFile(join(repo.folder, 'login.cfg'), 'retry = 2\n')
+  const before = repo.snapshot()
+  await writeFile(join(repo.folder, 'run.scratch-592'), 'test output\n')
+  const current = repo.snapshot()
+  assert.notEqual(current.manifest.inventory, before.manifest.inventory)
+  const patch = await folderChanges(repo.folder, repo, { snapshot: current.snapshot, untracked: [] })
+  assert.match(patch, /\+retry = 2/)
+  assert.doesNotMatch(patch, /scratch-592|test output/)
 })
