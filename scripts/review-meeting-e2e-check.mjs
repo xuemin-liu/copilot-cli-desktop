@@ -26,7 +26,8 @@ const clickStripButton = (text) => `(() => {
 })()`
 
 const chatOnly = process.argv.includes('--session-chat')
-const artifacts = resolve(chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
+const documentsOnly = process.argv.includes('--documents')
+const artifacts = resolve(documentsOnly ? 'test-results/document-meeting-e2e' : chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
 const delay = (ms) => new Promise((accept) => setTimeout(accept, ms))
 
 function mcpPost(urlStr, body, sessionId) {
@@ -74,7 +75,7 @@ if (!process.versions.electron) {
     delete env.ELECTRON_RUN_AS_NODE
     delete env.SHELL
     // The second phase is a new Desktop process on the same profile: what the first saved must come back after a restart.
-    for (const phase of chatOnly ? ['chat'] : ['main', 'restart']) {
+    for (const phase of documentsOnly ? ['documents'] : chatOnly ? ['chat'] : ['main', 'restart']) {
       const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env: { ...env, E2E_PHASE: phase }, stdio: 'inherit', windowsHide: true })
       clearTimeout(timer)
       timer = setTimeout(() => child.kill(), 300_000)
@@ -82,7 +83,7 @@ if (!process.versions.electron) {
       assert.equal(code, 0, `review meeting Electron check failed (${phase} phase)`)
       assert.equal(JSON.parse(await readFile(join(artifacts, phase === 'restart' ? 'result-restart.json' : 'result.json'), 'utf8')).passed, true)
     }
-    console.log(chatOnly ? 'Session chat verified end to end.' : 'Hidden meeting reviewers verified end to end.')
+    console.log(documentsOnly ? 'Document meeting and reviewer windows verified end to end.' : chatOnly ? 'Session chat verified end to end.' : 'Hidden meeting reviewers verified end to end.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
@@ -99,14 +100,17 @@ if (!process.versions.electron) {
   // The person's answer to the consent, and what they were asked.
   let consentAnswer = 1
   const consents = []
+  let consentWindow
   dialog.showMessageBox = async (...params) => {
     const options = params.at(-1)
+    consentWindow = params[0]
     consents.push(options)
     return { response: consentAnswer, checkboxChecked: false }
   }
 
   const restartPhase = process.env.E2E_PHASE === 'restart'
   const chatPhase = process.env.E2E_PHASE === 'chat'
+  const documents = process.env.E2E_PHASE === 'documents'
   void (restartPhase ? runAfterRestart() : run()).catch(async (error) => {
     console.error(error)
     await writeFile(join(out, restartPhase ? 'result-restart.json' : 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
@@ -137,12 +141,12 @@ if (!process.versions.electron) {
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(repo, 'default', 'new')
-    if (chatPhase) project.manualSessionStart = true
+    if (chatPhase || documents) project.manualSessionStart = true
     project.overriddenFields.push('otherCli.antigravity.model')
     project.otherCli = { antigravity: { model: 'workspace-model' } }
     const configPath = join(userData, 'desktop.json')
     await writeDesktopConfig(configPath, {
-      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
+      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, multipleDocuments: documents,
       reviewerEntries: chatPhase ? [{ id: 'antigravity', cli: 'antigravity' }, { id: 'antigravity-chat-two', cli: 'antigravity' }] : [{ id: 'antigravity', cli: 'antigravity' }],
       reviewerAllowAll: true, reviewerStartPrompt: true,
       meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
@@ -189,6 +193,107 @@ if (!process.versions.electron) {
     const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith('worktree ')).length
     const dumps = async () => Promise.all((await readdir(dumpDir)).map(async (name) => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
     const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
+
+    if (documents) {
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', echoInput: true }))
+      const start = async title => {
+        await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, ${JSON.stringify(title)}, { cli: 'antigravity' })`)
+        const tab = await until(title, async () => (await getState()).tabs.find(tab => tab.title === title && tab.status === 'running'))
+        return tab.id
+      }
+      const documentFor = async id => until('session window ' + id, async () => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (win === main || win.webContents.isLoading()) continue
+          const evaluate = code => win.webContents.executeJavaScript(code)
+          if (await evaluate(`window.copilotDesktop.getState().then(state => state.windowSessionId === ${JSON.stringify(id)} && !!document.querySelector('.session-window .xterm'))`)) {
+            return { win, evaluate }
+          }
+        }
+      })
+      const hostId = await start('Host')
+      const { win, evaluate } = await documentFor(hostId)
+      const host = await client('antigravity')
+      const started = await until('meeting startup', async () => {
+        const result = await host('meeting_start', { topic: 'Document check', post: 'Review this plan.', folder: repo, reviewers: true })
+        return /The desktop is starting/.test(result.text) ? null : result
+      })
+      const meeting = meetingIdOf(started.text)
+      assert.ok(meeting, started.text)
+      const group = await until('hidden reviewer', async () => {
+        const group = await groupOf(meeting)
+        return group?.seats[0]?.verdict === 'reviewing' && group
+      })
+      assert.equal(group.hostTabId, hostId)
+      assert.equal(consentWindow, win, 'meeting consent belongs to the host document')
+      const reviewer = JSON.stringify(group.seats[0].tabId)
+      const siblingId = await start('Sibling')
+      const sibling = await documentFor(siblingId)
+      const chip = `document.querySelector('.meeting-strip-chips [title^="Meeting ${meeting}:"]')`
+      await until('host meeting strip while sibling is active', () => evaluate(`!!${chip}`))
+      for (const other of [ui, sibling.evaluate]) {
+        assert.equal(await other(`!!${chip}`), false)
+        assert.equal(await other(`!!document.querySelector('[aria-label^="Temporary reviewer"] .xterm')`), false)
+        assert.equal(await other(`window.copilotDesktop.getTabSnapshot(${reviewer}).then(() => true, () => false)`), false)
+        assert.equal(await other(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(group.id)}, 'stop').then(() => true, () => false)`), false)
+        assert.equal(await other(`window.copilotDesktop.meetingAction('${meeting}', 'stop').then(() => true, () => false)`), false)
+      }
+      win.setContentSize(1280, 720)
+      win.focus()
+      await until('native host focus', () => win.isFocused())
+      await evaluate(`window.hostTerminal = document.querySelector('.session-window .xterm'); true`)
+      await until('Peek in host meeting', () => evaluate(clickStripButton('Peek')))
+      const pane = '.session-pane-visible[aria-label^="Temporary reviewer"]'
+      const ready = `document.querySelector('${pane} .xterm-rows')?.innerText.includes('REVIEWER_READY') && document.activeElement.matches('${pane} .xterm-helper-textarea')`
+      await until('focused reviewer with earlier output', () => evaluate(ready))
+      assert.equal(await evaluate(`document.querySelectorAll('.session-pane-visible').length`), 2)
+      assert.ok(await evaluate(`document.querySelector('.session-window .xterm').getBoundingClientRect().bottom <= innerHeight`))
+      win.webContents.sendInputEvent({ type: 'char', keyCode: 'x' })
+      await until('typed key reached the reviewer', () => evaluate(`document.querySelector('${pane} .xterm-rows').innerText.includes('REVIEWER_KEY_78')`))
+      win.setContentSize(650, 660)
+      await until('compact reviewer', () => evaluate(`!!document.querySelector('.compact-session-switch') && ${ready}`))
+      for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'W', modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] })
+      await until('Ctrl/Cmd+W returns to host', () => evaluate(`!document.querySelector('${pane}') && document.activeElement.matches('.session-window .xterm-helper-textarea')`))
+      assert.ok(await evaluate(`window.hostTerminal === document.querySelector('.session-window .xterm')`))
+      await evaluate(`document.querySelector('.session-tools-toggle').click()`)
+      await until('tools take over', () => evaluate(`!window.hostTerminal.getClientRects().length`))
+      await until('Peek over tools', () => evaluate(clickStripButton('Peek')))
+      await until('Peek reveals the reviewer', () => evaluate(ready))
+      await evaluate(`document.querySelector('.compact-session-switch button').click()`)
+      await until('switch back to host', () => evaluate(`window.hostTerminal.getClientRects().length > 0`))
+      await evaluate(`document.querySelector('.session-tools-toggle').click()`)
+      await until('tools cover the open peek', () => evaluate(`!window.hostTerminal.getClientRects().length`))
+      await ui(`window.copilotDesktop.activateTab(${reviewer})`)
+      await until('reselecting the same reviewer reveals it again', () => evaluate(ready))
+      await evaluate(`document.querySelector('${pane} [aria-label^="Hide "]').click()`)
+      await until('Hide keeps the host', () => evaluate(`!document.querySelector('${pane}') && window.hostTerminal.getClientRects().length > 0`))
+      win.close()
+      await until('close host window', () => win.isDestroyed())
+      await ui(`window.copilotDesktop.activateTab(${reviewer})`)
+      const reopened = await documentFor(hostId)
+      await until('activation reopens host with reviewer', () => reopened.evaluate(ready))
+      assert.equal((await host('meeting_end')).isError, false)
+      await until('reviewer cleanup', async () => !(await getState()).tabs.some(tab => tab.tempReviewer) && await leftovers() === 0, 60_000)
+
+      // Private Chat uses the same strip and terminal, but even its session metadata stays with its owner.
+      const chatAction = action => sibling.evaluate(`window.copilotDesktop.sessionChatAction(${JSON.stringify(siblingId)}, ${JSON.stringify(action)})`)
+      await chatAction({ type: 'start', text: 'What should we discuss?' })
+      const chat = await until('private Chat in the other document', () => sibling.evaluate(
+        `window.copilotDesktop.getState().then(state => state.sessionChats.find(chat => chat.stage === 'ready'))`), 45_000)
+      assert.equal(consentWindow, sibling.win)
+      for (const other of [ui, reopened.evaluate]) {
+        const state = await other('window.copilotDesktop.getState()')
+        assert.equal(state.sessionChats.length, 0)
+        assert.equal(state.tempReviewerGroups.some(group => group.sessionChat), false)
+        assert.equal(state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id), false)
+      }
+      await until('private Chat Peek', () => sibling.evaluate(clickStripButton('Peek')))
+      await until('private Chat terminal', () => sibling.evaluate(ready))
+      await chatAction({ type: 'stop', chatId: chat.id })
+      await until('Chat reviewer cleanup', async () => !await sibling.evaluate(`!!document.querySelector('${pane}')`) && await leftovers() === 0, 60_000)
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true }))
+      app.exit(0)
+      return
+    }
 
     if (chatPhase) {
       // A real session owns a docked Chat tab with two configured hidden sessions.

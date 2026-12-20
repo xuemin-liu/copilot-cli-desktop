@@ -66,6 +66,11 @@ else {
   }
   const tool = async (name, input) => (await call('tools/call', { name, arguments: input })).result.content.map((part) => part.text).join('\n')
   const run = async () => {
+    if (behavior.echoInput) {
+      console.log('REVIEWER_READY')
+      process.stdin.setRawMode?.(true)
+      process.stdin.on('data', data => console.log('REVIEWER_KEY_' + data.toString('hex')))
+    }
     if (behavior.holdMs) await new Promise((done) => setTimeout(done, behavior.holdMs))
     if (behavior.mode === 'exit-before-join') return
     if (behavior.mode === 'never-join') { await new Promise((done) => setTimeout(done, 120_000)); return }
@@ -87,7 +92,7 @@ else {
       if (behavior.mode === 'leave-after-reply') { await tool('meeting_leave', {}); dump({ stage: 'left', ...info }); await new Promise((done) => setTimeout(done, 120_000)); return }
     }
   }
-  run().then(() => dump({ stage: 'done' }), (error) => { dump({ stage: 'error', error: String(error && error.stack || error) }); process.exitCode = 1 })
+  run().finally(() => { if (behavior.echoInput) process.stdin.pause() }).then(() => dump({ stage: 'done' }), (error) => { dump({ stage: 'error', error: String(error && error.stack || error) }); process.exitCode = 1 })
 }
 `
 
