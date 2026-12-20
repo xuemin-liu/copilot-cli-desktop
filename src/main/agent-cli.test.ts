@@ -436,7 +436,7 @@ test('claudeSessionSelection reads the last effort and the commands that changed
   try {
     const env = { CLAUDE_CONFIG_DIR: root }
     const file = join(root, 'projects', 'D--work-project', `${ID}.jsonl`)
-    const nothing = { effort: null, ultracode: null, model: null, answeredModel: null, modelRestored: true }
+    const nothing = { effort: null, ultracode: null, model: null, askedModel: null, modelRestored: true }
     assert.deepEqual(await claudeSessionSelection(ID, env), nothing)
     assert.deepEqual(await claudeSessionSelection('../../etc/passwd', env), nothing)
     await mkdir(join(root, 'projects', 'A--other'), { recursive: true })
@@ -491,20 +491,27 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     assert.equal(await chose('', 'Set model to `Opus 5.5 (1M context)`' + saved), 'claude-opus-5-5[1m]')
     assert.equal(await chose('', 'Set model to `Opus 5.5 (default)`' + saved), 'default')
     assert.equal(await chose('', 'Set model to `Opus 4.8` for this session only with `medium` effort'), 'claude-opus-4-8', 'the menu also lists an older model in use')
-    assert.equal((await claudeSessionSelection(ID, { ...env, ANTHROPIC_DEFAULT_OPUS_MODEL: 'mine' })).model, 'opus')
+    for (const [variable, expected] of [[{ ANTHROPIC_DEFAULT_OPUS_MODEL: 'mine' }, 'opus'], [{ CLAUDE_CODE_USE_BEDROCK: '1' }, 'opus'],
+      [{ ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5' }, 'claude-opus-4-8'], [{ ANTHROPIC_DEFAULT_HAIKU_MODEL: 'mine' }, 'claude-opus-4-8']] as const) {
+      assert.equal((await claudeSessionSelection(ID, { ...env, ...variable })).model, expected, JSON.stringify(variable))
+    }
     assert.equal(await chose('', 'Set model to \u001b[1mHaiku 5.5\u001b[22m'), 'claude-haiku-5-5')
     assert.equal(await chose('', 'Set model to `my-gateway/model`' + saved + "\nClaude Code doesn't recognize the model"), 'my-gateway/model')
     assert.equal(await chose('', 'Set model to `Our own model`' + saved), 'inherit')
     assert.equal(await chose('--settings x', 'Set model to `Our own model`' + saved), 'inherit', 'never another flag')
     assert.equal(await chose('sonnet', 'Kept model as `Opus 5.5`'), null)
-    // The turns say which model answered since the last choice, whether or not Claude Code recorded one.
+    // The turns say which model was asked for since the last choice, whether or not Claude Code recorded one.
     const on = (model: string) => turn('low', { message: { model } })
-    const answered = (model: string) => ({ ...nothing, effort: 'low', answeredModel: model })
+    const answered = (model: string) => ({ ...nothing, effort: 'low', askedModel: model })
     assert.deepEqual(await read(on('claude-opus-5-5'), on('claude-sonnet-5-5')), answered('claude-sonnet-5-5'))
     assert.deepEqual(await read(on('claude-opus-5-5'), ...sonnet), { ...nothing, effort: 'low', model: 'sonnet' })
     assert.deepEqual(await read(...sonnet, on('claude-sonnet-5-5')), { ...answered('claude-sonnet-5-5'), model: 'sonnet' })
-    assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).answeredModel, null, 'not a deployment ID')
-    assert.equal((await read(on('claude-opus-5-5'), on('gateway/opus'))).answeredModel, null)
+    assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).askedModel, null, 'not a deployment ID')
+    assert.equal((await read(on('claude-opus-5-5'), on('gateway/opus'))).askedModel, null)
+    // A gateway can report another name than the one it was asked for, and Claude Code would resume on that one.
+    const asked = (requestedModel: string, model: string) => turn('low', { requestedModel, message: { model } })
+    assert.deepEqual(await read(asked('my-gateway/opus', 'claude-opus-5-5')), { ...answered('my-gateway/opus'), modelRestored: false })
+    assert.deepEqual(await read(asked('claude-sonnet-4-5', 'claude-sonnet-4-5-20250929')), answered('claude-sonnet-4-5'))
 
     // What a skill or `ultrathink` uses for one turn is not the session's.
     const prompt = { type: 'user', sessionId: ID, promptSource: 'typed', message: { role: 'user', content: 'next' } }
@@ -537,6 +544,15 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     await read(on('claude-opus-5-5'), ...skill('claude-haiku-5-5'), turn('low', haiku))
     assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).model, null, 'the saved model stands')
 
+    const behind = { requestedModel: 'my-gateway/haiku', attributionSkill: 's', message: { model: 'claude-haiku-5-5' } }
+    assert.deepEqual(await read(on('claude-opus-5-5'), ...skill('my-gateway/haiku'), turn('low', behind)), skilled)
+
+    // Ultracode is recorded with the next turn too, however it was turned on or off.
+    const ultraOn = attached({ type: 'ultra_effort_enter', reminderType: 'full' })
+    const ultraOff = attached({ type: 'ultra_effort_exit' })
+    assert.equal((await read(prompt, ultraOn, turn('xhigh'))).ultracode, 'on')
+    assert.equal((await read(prompt, ultraOn, turn('xhigh'), prompt, ultraOff, turn('xhigh'))).ultracode, 'off')
+
     // A cancelled choice does not name the next one, and text typed as a prompt names none.
     assert.equal((await read(typed('sonnet'), typed(''), printed('Set model to `Haiku 5.5`' + saved))).model, 'claude-haiku-5-5')
     assert.equal((await read({ ...typed('sonnet'), promptSource: 'typed' }, printed('Set model to `Haiku 5.5`' + saved))).model, 'claude-haiku-5-5')
@@ -561,6 +577,9 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), ...long, turn('low', haiku), ran('effort', LOW)),
       { ...skilled, ultracode: 'off' }, 'a known effort does not settle the model')
     assert.equal((await read(prompt, turn('low'), ...long, prompt, turn('high'))).effort, 'high')
+    // A whole turn at `xhigh` does not say whether ultracode is on.
+    const off = ran('effort', 'Ultracode off. Effort stays xhigh.')
+    assert.deepEqual(await read(turn('xhigh'), off, ...long, prompt, turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
 
     // What the launch gets.
     const launch = (model: string, more: object = {}) => storedOtherCliConfig('claude', { approval: 'plan', model, reasoningEffort: 'high' }, ID, { ...env, ...more })
@@ -570,6 +589,8 @@ test('claudeSessionSelection reads the last effort and the commands that changed
     await read(on('claude-opus-5-5'), ...sonnet, on('claude-sonnet-5-5'))
     assert.deepEqual(await launch('opus'), plan)
     assert.deepEqual(await launch('opus', { ANTHROPIC_MODEL: 'haiku' }), { ...plan, model: 'sonnet' })
+    await read(asked('my-gateway/opus', 'claude-opus-5-5'))
+    assert.deepEqual(await launch('my-gateway/opus'), { ...plan, model: 'my-gateway/opus' })
     // Plan mode answers on another model than the rest of the session.
     for (const turns of [[on('claude-sonnet-5-5')], [on('claude-sonnet-5-5'), on('claude-opus-5-5')], [on('claude-opus-5-5'), on('claude-sonnet-5-5')]]) {
       await read(...turns)

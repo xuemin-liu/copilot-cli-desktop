@@ -31,6 +31,8 @@ if (!process.versions.electron) {
     const env = { ...process.env, CLI_DIR: directory, CLI_ARTIFACTS: artifacts, COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'), [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter) }
     delete env.ELECTRON_RUN_AS_NODE
+    // This computer's own Claude Code model settings decide whether a resume passes a model.
+    for (const name of Object.keys(env)) if (/^(ANTHROPIC_(DEFAULT_.*)?MODEL|CLAUDE_CODE_USE_)/i.test(name)) delete env[name]
     delete env.SHELL // Keep the fixture first when Electron constructs its POSIX PATH.
     if (process.platform === 'win32') await copyFile(process.execPath, agy)
     else await symlink(process.execPath, agy)

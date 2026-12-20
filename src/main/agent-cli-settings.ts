@@ -304,15 +304,18 @@ export interface ClaudeSessionSelection {
   ultracode: 'on' | 'off' | null
   /** The model last chosen with `/model`. `inherit` when its name does not say which one; null when none was chosen. */
   model: string | null
-  /** The Claude model of the session's last ordinary turn since that choice; null when there is none, or it is not known. */
-  answeredModel: string | null
-  /** Whether that turn was the last one, so that Claude Code resumes on its model. A skill can run on a model of its own. */
+  /** The model that the session's last ordinary turn since that choice asked for; null when there is none, or it is not known. */
+  askedModel: string | null
+  /**
+   * Whether Claude Code resumes on that model. It resumes on the name that the last answer came with, which is another
+   * one after a skill with a model of its own, or when a gateway reports the model behind the name it was asked for.
+   */
   modelRestored: boolean
 }
 
 /** Nothing is known about the session: its saved settings are the best guess. */
 export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = {
-  effort: null, ultracode: null, model: null, answeredModel: null, modelRestored: true,
+  effort: null, ultracode: null, model: null, askedModel: null, modelRestored: true,
 }
 
 /** Whether Claude Code uses a provider with deployment IDs of its own, which the model names in a transcript need not be. */
@@ -322,11 +325,10 @@ export function claudeProviderInUse(env: Readonly<Record<string, string | undefi
   ))
 }
 
-/** Whether `opus` and the other aliases can stand for something else here than the Claude model with that name. */
-export function claudeAliasesRemapped(env: Readonly<Record<string, string | undefined>>): boolean {
-  return claudeProviderInUse(env) || Object.entries(env).some(([name, value]) => (
-    /^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$/i.test(name) && !!value?.trim()
-  ))
+/** The model that the environment makes the alias of `family` stand for, if it names one. */
+export function claudeFamilyOverride(env: Readonly<Record<string, string | undefined>>, family: string): string | undefined {
+  const variable = `ANTHROPIC_DEFAULT_${family}_MODEL`.toUpperCase()
+  return Object.entries(env).find(([name, value]) => name.toUpperCase() === variable && !!value?.trim())?.[1]?.trim()
 }
 
 /**
@@ -341,14 +343,17 @@ export function claudeModelNotRestored(env: Readonly<Record<string, string | und
 
 const FAMILY_ALIAS = /^(?:fable|opus|sonnet|haiku)$/
 
-/** Whether a session set to `wanted`, an alias or a model ID, can answer as the model `answered`. */
-function claudeModelAnswersAs(wanted: string, answered: string): boolean {
+/** Whether a session set to `wanted`, an alias or a model ID, can ask for the model `asked`. */
+function claudeModelAsksFor(wanted: string, asked: string, env: Readonly<Record<string, string | undefined>>): boolean {
   const plain = (model: string): string => model.toLowerCase().replace(/\[1m\]$/, '').replace(/-\d{8}$/, '')
   const name = plain(wanted)
-  const words = plain(answered).split('-')
+  const inFamily = (family: string): boolean => {
+    const override = claudeFamilyOverride(env, family)
+    return plain(asked).split('-').includes(family) || (override !== undefined && plain(override) === plain(asked))
+  }
   // It plans with Opus and works with Sonnet.
-  if (name === 'opusplan') return words.includes('opus') || words.includes('sonnet')
-  return FAMILY_ALIAS.test(name) ? words.includes(name) : name === plain(answered)
+  if (name === 'opusplan') return inFamily('opus') || inFamily('sonnet')
+  return FAMILY_ALIAS.test(name) ? inFamily(name) : name === plain(asked)
 }
 
 /**
@@ -357,8 +362,8 @@ function claudeModelAnswersAs(wanted: string, answered: string): boolean {
  * - Codex restores both itself.
  * - Claude Code resumes on the model that last answered, but not on every model: it replaces some older ones and
  *   `opusplan`. The model chosen in the session, or else the saved one, is therefore passed as long as the session's
- *   turns agree with it. When they do not, the session has moved to the model that answered, which is passed only when
- *   Claude Code would not resume on it.
+ *   turns agree with it. When they do not, the session has moved to the model that they asked for, which is passed only
+ *   when Claude Code would not resume on it.
  * - Claude Code does not restore effort, which therefore comes from its transcript. The transcript records ultracode as
  *   `xhigh`, so a saved `ultracode` stands until the session says it changed.
  * - Antigravity keeps the saved model: whether it restores the conversation's own is not established.
@@ -367,17 +372,17 @@ export function resumeOtherCliConfig(
   cli: OtherCli,
   config: PerCliConfig | undefined,
   selection: Readonly<ClaudeSessionSelection> = NO_CLAUDE_SELECTION,
-  modelNotRestored = false,
+  env: Readonly<Record<string, string | undefined>> = {},
 ): PerCliConfig {
   if (cli === 'antigravity') return { ...config }
   const { [MODEL_FIELD]: model, [EFFORT_FIELD]: savedEffort, ...result } = config ?? {}
   if (cli === 'codex') return result
-  const { answeredModel: answered } = selection
+  const { askedModel: asked } = selection
   const wanted = selection.model === 'inherit' ? undefined : selection.model ?? model
-  const restored = answered !== null && selection.modelRestored && !modelNotRestored
-  const moved = answered !== null && !(wanted && claudeModelAnswersAs(wanted, answered))
+  const restored = asked !== null && selection.modelRestored && !claudeModelNotRestored(env)
+  const moved = asked !== null && !(wanted && claudeModelAsksFor(wanted, asked, env))
   // A transcript's end can lack the choice of an older model of the same family, which the alias would replace.
-  const resumed = restored && (moved || FAMILY_ALIAS.test(wanted ?? '')) ? undefined : moved ? answered : wanted
+  const resumed = restored && (moved || FAMILY_ALIAS.test(wanted ?? '')) ? undefined : moved ? asked : wanted
   if (resumed) result[MODEL_FIELD] = resumed
   const { effort: recorded, ultracode } = selection
   const level = recorded ?? (savedEffort === 'ultracode' && ultracode !== null ? 'xhigh' : savedEffort)
