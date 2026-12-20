@@ -373,6 +373,8 @@ export interface DesktopState {
   /** Runtime window placement, never persisted as session configuration. */
   poppedOutTabIds?: string[]
   windowSessionId?: string
+  /** Multiple documents: the visible reviewer in this window, including when its page is still loading. */
+  windowPeek?: { tabId: string; focused: boolean; request: number } | null
   desktopVersion: string
   resolution: CopilotResolution | null
   profiles: WorkspaceProfile[]

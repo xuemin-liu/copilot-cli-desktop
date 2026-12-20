@@ -1,4 +1,14 @@
-import type { DesktopSessionTab } from '../main/types.js'
+import { reviewerDocumentId } from '../main/meeting-windows.js'
+import type { DesktopSessionTab, DesktopState } from '../main/types.js'
+
+/** Keep sidebar metadata for every session, but mount a reviewer's terminal only in its owning window. */
+export function sessionPaneTabs(state: Pick<DesktopState, 'tabs' | 'multipleDocuments' | 'windowSessionId'>): DesktopSessionTab[] {
+  if (!state.multipleDocuments) return state.tabs
+  const id = state.windowSessionId ?? null
+  return state.tabs.filter(tab => tab.tempReviewer
+    ? reviewerDocumentId(state.tabs, tab.tempReviewer.hostTabId) === id
+    : id === null || tab.id === id)
+}
 
 /**
  * The active regular (non-tempReviewer) tab belonging to the selected workspace. A retained `activeTabId` from another

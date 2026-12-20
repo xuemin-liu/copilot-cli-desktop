@@ -112,6 +112,8 @@ export interface MeetingView {
   cost: MeetingCost
   /** Filled in by main. */
   invited?: MeetingInviteView[]
+  /** Hidden reviewers among the guests and invitations. Only their run's window may remove them. */
+  reviewerGuestIds?: string[]
   /** Messages waiting to be typed into a session for longer than a moment, and why; filled in by main. */
   undelivered?: Array<{ tabId: string; reason: string; since: number; hasAnswer: boolean }>
 }

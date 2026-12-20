@@ -14,8 +14,10 @@ import { keepGoingAvailable } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ multipleDocuments, toolsControl, onManageSkillPacks, tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
+export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, onManageSkillPacks, tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
+  active?: boolean
+  focused?: boolean
   scheduleError?: string | null
   keepGoing?: KeepGoingView | undefined
   desktopSendAvailability?: DesktopSendAvailability | undefined
@@ -60,7 +62,7 @@ export function SessionWindow({ multipleDocuments, toolsControl, onManageSkillPa
     {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
     {toolError && <OperationError message={toolError} onDismiss={() => setToolError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
-    <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
+    <SessionTerminal tab={tab} active={active} focused={focused} onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
 
   </main>
 }

@@ -21,6 +21,12 @@ try { behavior = JSON.parse(readFileSync(process.env.E2E_STUB_BEHAVIOR_FILE, 'ut
 const prompt = args[args.indexOf('--print') + 1] ?? ''
 const dump = (extra) => { mkdirSync(dumpDir, { recursive: true }); writeFileSync(join(dumpDir, 'agy-' + pid + '.json'), JSON.stringify({ pid: Number(pid), cwd: process.cwd(), args, mode: behavior.mode, ...extra }, null, 2)) }
 dump({ stage: 'started' })
+if (behavior.echoInput) {
+  const label = args.includes('--print') ? 'REVIEWER' : 'HOST'
+  process.stdin.setRawMode?.(true)
+  process.stdin.on('data', data => console.log(label + '_KEY_' + data.toString('hex')))
+  console.log(label + '_READY')
+}
 if (!args.includes('--print')) { setInterval(() => {}, 10_000) }
 else if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT && /^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.GITEA_URL)) {
   const brief = readFileSync(/"([^"]+reviewer-brief\.md)"/.exec(prompt)[1], 'utf8')
@@ -87,7 +93,7 @@ else {
       if (behavior.mode === 'leave-after-reply') { await tool('meeting_leave', {}); dump({ stage: 'left', ...info }); await new Promise((done) => setTimeout(done, 120_000)); return }
     }
   }
-  run().then(() => dump({ stage: 'done' }), (error) => { dump({ stage: 'error', error: String(error && error.stack || error) }); process.exitCode = 1 })
+  run().finally(() => { if (behavior.echoInput) process.stdin.pause() }).then(() => dump({ stage: 'done' }), (error) => { dump({ stage: 'error', error: String(error && error.stack || error) }); process.exitCode = 1 })
 }
 `
 

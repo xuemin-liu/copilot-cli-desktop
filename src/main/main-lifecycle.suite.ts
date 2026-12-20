@@ -59,6 +59,8 @@ interface Harness {
   settingsWindow(): ReturnType<Harness['windowFor']> | null
   /** Which window the system reports as focused: the main one, or none. */
   focusMainWindow(focused: boolean): void
+  focusDocument(id: string): void
+  sessionIsFocused(id: string): boolean
   quitCalls(): number
   windowFor(tabId?: string): { destroyed: boolean; focused: number; title: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
   /** Wait for every application log line written so far. */
@@ -633,6 +635,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           openSettings: showSettingsWindow,
           settingsWindow: () => settingsWindow,
           focusMainWindow(focused) { BrowserWindow.focusedWindow = focused ? mainWindow : null; },
+          focusDocument(id) {
+            const window = sessionWindows.get(id);
+            BrowserWindow.focusedWindow = window;
+            window.isFocused = () => BrowserWindow.focusedWindow === window;
+            window.focus();
+            refreshMenus();
+          },
+          sessionIsFocused,
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
           requestIn: (tabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: sessionWindows.get(tabId).webContents }, ...args),
@@ -1234,7 +1244,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const prevChain = tempReviewerConsentChain;
               tempReviewerConsentChain = prevChain.catch(() => {}).then(() => gate);
               const pending = askTempReviewerConsent(
-                'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, ['Unverified pull request'], [], stillWanted,
+                null, 'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, ['Unverified pull request'], [], stillWanted,
               );
               releaseGate();
               try {
@@ -2897,6 +2907,169 @@ test('document mode switches live windows, keeps closed documents unowned and pr
   await h.request('desktop:write-tab', first, 'docked')
   assert.deepEqual(h.spawns[0]!.written, ['owned', 'docked'])
   assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
+}))
+
+test('a newly loaded document never steals focus back after a different selection or explicit show', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = h.windowFor((await h.createMain()).activeTabId!)
+  const second = h.windowFor((await h.createMain()).activeTabId!)
+  const calls = trackStartup(first)
+  Object.assign(first, { showInactive: () => calls.push('inactive') })
+  first.webContents.emit('did-finish-load')
+  first.emit('ready-to-show')
+  assert.deepEqual(calls, ['inactive'])
+  const explicit = trackStartup(second)
+  second.emit('show')
+  second.webContents.emit('did-finish-load')
+  second.emit('ready-to-show')
+  assert.deepEqual(explicit, [])
+}))
+
+test('document reviewers follow only their host window through focus, close, replay and mode changes', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const host = (await h.createMain()).activeTabId!
+  const other = (await h.createMain()).activeTabId!
+  const reviewer = await h.addBackgroundReviewer(profile.id, host)
+  const pty = h.spawns.at(-1)!
+  const mode = (multipleDocuments: boolean) => h.requestSettings('desktop-settings:update-preferences', { multipleDocuments })
+  const peek = async (id: string) => (await h.requestIn(id, 'desktop:get-state')).windowPeek
+  const change = (action: string) => h.requestIn(host, 'desktop:document-peek', reviewer, action)
+  pty.emitData('before transfer')
+  await h.request('desktop:activate-tab', reviewer)
+  await mode(true)
+  assert.equal((await h.request('desktop:get-state')).windowPeek, null)
+  assert.equal(await peek(host), null)
+  const first = h.windowFor(host)
+  h.refreshAppMenu()
+  h.focusDocument(host)
+  assert.equal(h.sessionIsFocused(host), true)
+  assert.equal(h.sessionIsFocused(reviewer), false, 'hidden reviewers still need notifications')
+  await h.request('desktop:write-tab', reviewer, 'stale')
+  await h.requestIn(other, 'desktop:write-tab', reviewer, 'sibling')
+  await h.requestIn(other, 'desktop:resize-tab', reviewer, 8, 8)
+  await assert.rejects(async () => h.request('desktop:get-tab-backlog', reviewer), /another window/)
+  await assert.rejects(async () => h.requestIn(other, 'desktop:get-tab-snapshot', reviewer), /another window/)
+  await assert.rejects(async () => h.requestIn(other, 'desktop:close-tab', reviewer), /another window/)
+  await assert.rejects(async () => h.requestIn(other, 'desktop:document-peek', reviewer, 'show'), /unavailable/)
+  await assert.rejects(async () => h.request('desktop:document-peek', reviewer, 'show'), /unavailable/)
+  await change('show')
+  assert.equal(h.sessionIsFocused(reviewer), true)
+  assert.equal(h.sessionIsFocused(host), false)
+  h.focusDocument(other)
+  h.focusDocument(host)
+  assert.equal(h.sessionIsFocused(reviewer), true, 'raising a window retains its current pane')
+  await h.request('desktop:activate-tab', host)
+  assert.equal(h.sessionIsFocused(reviewer), false, 'explicitly selecting the host returns the keyboard to it')
+  assert.equal(h.sessionIsFocused(host), true)
+  assert.partialDeepStrictEqual(await peek(host), { tabId: reviewer, focused: false })
+  await change('focus')
+  await change('blur')
+  assert.partialDeepStrictEqual(await peek(host), { tabId: reviewer, focused: false })
+  assert.equal(h.sessionIsFocused(reviewer), false)
+  assert.equal(h.sessionIsFocused(host), true)
+  await change('focus')
+  const file = (h.windowFor().menu as { label: string; submenu: { label: string; enabled: boolean; click(): void }[] }[]).find(menu => menu.label === 'File')!
+  assert.equal(file.submenu.find(item => item.label === 'Restart Active Session')!.enabled, false)
+  file.submenu.find(item => item.label === 'Close Session Tab')!.click()
+  assert.equal(first.destroyed, false)
+  assert.equal(await peek(host), null)
+  h.focusDocument(other)
+  const focused = first.focused
+  const selected = await h.request('desktop:activate-tab', reviewer)
+  assert.equal(selected.activeTabId, host)
+  assert.ok(first.focused > focused)
+  assert.partialDeepStrictEqual(await peek(host), { tabId: reviewer, focused: true })
+  assert.equal(await peek(other), null)
+  await h.requestIn(host, 'desktop:write-tab', reviewer, 'owner')
+  await h.requestIn(host, 'desktop:resize-tab', reviewer, 96, 28)
+  assert.deepEqual(pty.written, ['owner'])
+  assert.deepEqual(pty.resized, [[96, 28]])
+  pty.emitData('owner output')
+  const gotOutput = (id?: string) => h.windowFor(id).messages.some(message => message.channel === 'desktop:tab-output' && message.payload.data.includes('owner output'))
+  assert.ok(gotOutput(host))
+  assert.ok(!gotOutput() && !gotOutput(other))
+  first.close()
+  pty.emitData('while closed')
+  await assert.rejects(async () => h.request('desktop:get-tab-snapshot', reviewer), /another window/)
+  await h.request('desktop:activate-tab', reviewer)
+  const reopened = h.windowFor(host)
+  assert.notEqual(reopened, first)
+  const reveal = trackStartup(reopened)
+  reopened.webContents.emit('did-finish-load')
+  const expected = ['restore', 'show', 'focus']
+  assert.deepEqual(reveal, process.platform === 'linux' ? expected : [], 'a hidden Linux document can load without a first paint')
+  reopened.emit('ready-to-show')
+  assert.deepEqual(reveal, expected, 'only one reveal even when both events arrive')
+  assert.partialDeepStrictEqual(await peek(host), { tabId: reviewer, focused: true }, 'initial state carries activation, even before the renderer subscribed')
+  assert.match((await h.requestIn(host, 'desktop:get-tab-snapshot', reviewer)).data, /before transfer.*owner output.*while closed/)
+  h.windowFor(host).webContents.emit('render-process-gone')
+  await h.request('desktop:activate-tab', host)
+  assert.equal(await peek(host), null, 'a crash drops the peek')
+  await change('show')
+  await mode(false)
+  assert.equal((await h.request('desktop:get-state')).windowPeek, null)
+  assert.match((await h.request<{ data: string }>('desktop:get-tab-snapshot', reviewer)).data, /while closed/)
+  await mode(true)
+  assert.equal(await peek(host), null)
+  await change('show')
+  await h.requestIn(host, 'desktop:close-tab', reviewer)
+  assert.equal(await peek(host), null)
+  assert.equal(pty.stopped, true)
+  assert.equal(h.spawns[0]!.stopped, false)
+}))
+
+test('a document can participate in a launcher meeting without controlling its hidden reviewers', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'meeting')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('commit', '--allow-empty', '-qm', 'initial')
+  const { profile, capabilities } = configure(h, repo)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const tab = (await h.createMain()).activeTabId!
+  const run = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD') })
+  const action = (op: string, target?: string) => h.requestIn(tab, 'desktop:meeting-action', run.meetingId, op, target)
+  await assert.rejects(async () => action('stop'), /unavailable/)
+  await h.request('desktop:meeting-action', run.meetingId, 'join', tab)
+  const view = (await h.request('desktop:get-state')).meetings!.find(m => m.id === run.meetingId)!
+  assert.deepEqual(view.reviewerGuestIds, [run.guestSeatId])
+  await assert.rejects(async () => action('remove', run.guestSeatId), /Reviewer controls/)
+  await assert.rejects(async () => h.requestIn(tab, 'desktop:temp-reviewer-action', run.groupId, 'stop'), /Reviewer controls/)
+  await h.request('desktop:temp-reviewer-action', run.groupId, 'stop')
+  await action('stop')
+  await h.requestIn(tab, 'desktop:hide-strip-items', { meetings: [run.meetingId] })
+  assert.ok(!(await h.request('desktop:get-state')).tempReviewerGroups?.some(group => group.id === run.groupId))
+}))
+
+test('standalone reviewer peeks remain in the launcher and do not compete with document peeks', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const lone = await h.addBackgroundReviewer(profile.id, null)
+  await h.request('desktop:activate-tab', lone)
+  const host = (await h.createMain()).activeTabId!
+  const first = await h.addBackgroundReviewer(profile.id, host)
+  const next = await h.addBackgroundReviewer(profile.id, host)
+  await h.requestIn(host, 'desktop:document-peek', first, 'show')
+  await h.requestIn(host, 'desktop:document-peek', next, 'show')
+  await h.requestIn(host, 'desktop:document-peek', first, 'hide')
+  assert.equal((await h.requestIn(host, 'desktop:get-state')).windowPeek.tabId, next)
+  assert.equal((await h.request('desktop:get-state')).windowPeek?.tabId, lone)
+  await assert.rejects(async () => h.requestIn(host, 'desktop:get-tab-backlog', lone), /another window/)
+  await h.request('desktop:write-tab', lone, 'launcher')
+  assert.deepEqual(h.spawns[0]!.written, ['launcher'])
+  await h.request('desktop:document-peek', lone, 'hide')
+  assert.equal((await h.request('desktop:get-state')).windowPeek, null)
+  assert.equal((await h.requestIn(host, 'desktop:get-state')).windowPeek.tabId, next)
 }))
 
 test('failed launches remove their document windows and leave existing sessions alone', async () => fixture(async (h, directory) => {

@@ -200,6 +200,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   fanOut: (profileId, label, count) => ipcRenderer.invoke('desktop:fan-out', profileId, label, count),
   connectRemoteSession: (sessionId) => ipcRenderer.invoke('desktop:connect-remote-session', sessionId),
   activateTab: (tabId) => ipcRenderer.invoke('desktop:activate-tab', tabId),
+  documentPeek: (tabId, action) => ipcRenderer.invoke('desktop:document-peek', tabId, action),
   setFocusedPeekTab: (tabId) => ipcRenderer.invoke('desktop:focused-peek-tab', tabId ?? null),
   onPeekReviewerRequest: (listener) => {
     const handler = (_event, payload) => {
