@@ -241,6 +241,9 @@ shows its upstream (`↑` commits to push, `↓` to pull, "local only", or "upst
 Click a code line in the diff, then type a question such as **“Why is this code needed?”** in the CLI and press
 Enter. The selected line is highlighted, and **CLI context** below the diff identifies it. Your next question automatically
 includes the repository folder, file, staged/working-tree side, old/new line number and a short excerpt around that line.
+To ask about a block, drag across the code instead. Desktop highlights and includes the selected rows with their
+old and new line ranges, including in WSL Copilot sessions. Partial lines count as whole lines. Long excerpts are
+shortened. Detached Git windows do not attach context.
 Moving the pointer or scrolling keeps the selected reference. It clears after the CLI confirms that the excerpt was attached,
 so later prompts do not reuse it. If context cannot be attached, the panel says so and keeps the reference selected.
 **Clear**, closing the panel, changing files, repositories, sessions,
