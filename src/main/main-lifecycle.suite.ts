@@ -28,7 +28,7 @@ import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-sessio
 import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import type { SessionCli } from './session-cli.js'
-import { reviewDigest, WslReviewIntent } from './wsl-review-intent.js'
+import { WslReviewIntent } from './wsl-review-intent.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -6950,13 +6950,23 @@ test('only the owning document can submit Git context to a WSL session', async (
   assert.deepEqual(h.spawns[1]!.written, [])
 }))
 
+test('only Settings can forget saved meeting permissions', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const path = join(directory, 'meeting-change-grants.json')
+  await writeFile(path, JSON.stringify({ version: 1, folders: ['existing'] }))
+  await assert.rejects(async () => h.request('desktop-settings:clear-meeting-permissions'), /untrusted renderer/i)
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).folders, ['existing'])
+  await h.requestSettings('desktop-settings:clear-meeting-permissions')
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { version: 2, folders: [], wslFolders: [], checkouts: [] })
+}))
+
 test('WSL Git context supersedes a review and tracks input held during the paste', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   const intent = new WslReviewIntent()
   const id = await h.createWslCopilot(profile.id, intent)
   const spawn = h.spawns[0]!
   const write = (text: string) => h.request('desktop:write-tab', id, text)
-  const take = (topic: string) => intent.take({ intent: 'review-meeting', offset: 42, reviewDigest: reviewDigest('/review-meeting ' + topic)! })
+  const capture = () => intent.capture('review-meeting', false)!.current
   const rule = '─'.repeat(32)
   const redraw = async (footer: string, activity: string) => {
     spawn.emitData('\x1b[2J\x1b[H' + [rule, '❯', rule, footer].join('\r\n'))
@@ -6965,17 +6975,19 @@ test('WSL Git context supersedes a review and tracks input held during the paste
   }
   spawn.emitData('\x1b[?2004h')
   await write('/review-meeting original\r')
-  const current = take('original')
+  const current = capture()
   assert.ok(current && current())
   await redraw('● Working esc esc edit prompt', 'working')
   await redraw('← open sidebar · Interactive · Manual Approval · / commands', 'idle')
   await write('explain this diff')
   assert.deepEqual(await h.request('desktop:write-tab', id, '\r', 'Git context'), { gitCursorContextAttached: true })
   assert.equal(current(), false, 'the previous request expires before delayed Enter')
+  const pending = capture()
   await write('/review-meeting queued\r')
-  assert.equal(take('queued'), undefined, 'held input has not reached the terminal')
+  assert.equal(pending(), true, 'held input has not reached the terminal')
   await waitFor(() => spawn.written.at(-1), text => text === '/review-meeting queued\r', 'queued submission')
-  const queued = take('queued')
+  assert.equal(pending(), false)
+  const queued = capture()
   assert.ok(queued && queued())
   await write('\x03')
   assert.equal(queued(), false)

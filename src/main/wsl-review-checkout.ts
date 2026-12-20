@@ -1,4 +1,5 @@
 // Desktop-side only. A guest supplies a repository identity, never a Windows checkout or fetch argument.
+import { createHash } from 'node:crypto'
 import type { GitRunner } from './git-runner.js'
 import type { GitTrustStore } from './git-trust.js'
 import { isLocalFilesystemPath } from './external-targets.js'
@@ -11,7 +12,7 @@ export interface WslCheckout {
   repository: string
   origin: string
   privateHistory: boolean
-  /** A quiet meeting may only use a commit already on a local origin tracking branch. */
+  /** Check origin branch membership again before creating a meeting worktree. */
   localCommit?: string
 }
 
@@ -77,9 +78,26 @@ export async function chooseWslCheckout(options: CheckoutOptions, revision: WslR
   return selectCheckout(options, revision, approve)
 }
 
-/** No network fetch or first-match selection. This path is only for a user-submitted review meeting. */
-export async function localMeetingCheckout(options: CheckoutOptions, revision: WslRevision): Promise<WslCheckout | CheckoutProblem> {
-  return selectCheckout({ ...options, meeting: true }, revision, null)
+/** Bind the exact origin without saving a possibly user-qualified URL in meeting grants. */
+export function checkoutChoice({ id, project, repository, origin, privateHistory }: WslCheckout) {
+  const fingerprint = createHash('sha256').update(JSON.stringify([id, project, repository, origin, privateHistory])).digest('hex')
+  return { id, fingerprint }
+}
+
+/** Only an explicitly saved choice can select among matches or authorize a fetch. Resolve
+ * the candidate again from the live list of trusted projects, never a stored path or URL. */
+export async function localMeetingCheckout(options: CheckoutOptions, revision: WslRevision,
+  choice?: ReturnType<typeof checkoutChoice>): Promise<WslCheckout | CheckoutProblem> {
+  const meeting = { ...options, meeting: true }
+  if (choice && validRevision(revision, true)) {
+    const candidate = await local(meeting, choice.id, revision.repository)
+    if (!options.current()) return 'cancelled'
+    if (typeof candidate !== 'string' && checkoutChoice(candidate).fingerprint === choice.fingerprint) {
+      const result = await pinWslReview(meeting, candidate, [revision.head])
+      return result === true ? { ...candidate, localCommit: revision.head } : result
+    }
+  }
+  return selectCheckout(meeting, revision, null)
 }
 
 async function selectCheckout(options: CheckoutOptions, revision: WslRevision,

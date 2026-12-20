@@ -1585,10 +1585,27 @@ export function SettingsApp(): JSX.Element | null {
           folder, Desktop asks you once for that reviewer and session.
         </p>
         {isWindows && <p className="settings-disclaimer">
-          With this off, a verified <code>/review-meeting</code> in WSL Copilot starts Windows reviewers
-          without asking. They get the exact commit from a single matching trusted Windows project if available,
-          otherwise only posts and approved patches. Turn this on to choose what to share. Other WSL CLIs still ask.
+          With Ask off, a live WSL Copilot session can start Windows reviewers with the permissions above,
+          even on a follow-up or when Desktop cannot verify what you typed. Reviewers get the exact commit
+          from a matching trusted Windows project when available, otherwise only posts and approved patches.
+          Desktop only fetches automatically if you previously chose Always for that checkout.
+          Turn Ask on to choose the checkout. Other WSL CLIs still ask.
         </p>}
+        <div className="settings-row">
+          <button
+            type="button"
+            onClick={() =>
+              void window.copilotDesktopSettings.clearMeetingPermissions()
+                .then(() => notify('Forgot saved meeting permissions.'), (error: unknown) => notifyError(error, 'Could not forget saved meeting permissions'))
+            }
+          >
+            Forget saved meeting permissions
+          </button>
+        </div>
+        <p className="settings-disclaimer">
+          Clears saved permissions to share folder changes{isWindows && ' in Windows and WSL, plus saved Windows checkout and fetch choices'}.
+          Existing meetings keep their permissions.
+        </p>
         <div className="settings-row settings-deferral-row">
           <label className="settings-row-label">
             <input
