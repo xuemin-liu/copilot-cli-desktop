@@ -2430,6 +2430,17 @@ function syncTabState(): void {
   sessionNavigation.record(tabsState)
 }
 
+function sessionWindowTitle(tab: DesktopSessionTab | undefined): string {
+  const title = tab?.title ?? 'Session'
+  const workspace = multipleDocuments && tab
+    ? desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.name.trim()
+    : undefined
+  // Until the first prompt names a new session, its title is already the workspace name.
+  const session = multipleDocuments ? title.trim() || 'Session' : title
+  const caption = workspace && workspace !== session ? `${workspace} - ${session}` : session
+  return `${caption} — Copilot CLI Desktop`
+}
+
 function broadcastState(): void {
   activeFocusedPeekTabId()
   const { main } = visibleSessionTabs(tabsState)
@@ -2444,8 +2455,10 @@ function broadcastState(): void {
     window.webContents.send('desktop:state-changed', shared)
   }
   for (const [tabId, popout] of sessionWindows) {
-    if (!popout.isDestroyed() && isLauncherShellUrl(popout.webContents.getURL(), shellUrl())) {
-      popout.setTitle(`${state.tabs.find(tab => tab.id === tabId)?.title ?? 'Session'} — Copilot CLI Desktop`)
+    if (popout.isDestroyed()) continue
+    // The native caption can change while the shell is still loading.
+    popout.setTitle(sessionWindowTitle(state.tabs.find(tab => tab.id === tabId)))
+    if (isLauncherShellUrl(popout.webContents.getURL(), shellUrl())) {
       popout.webContents.send('desktop:state-changed', { ...shared, windowSessionId: tabId, ...sessionWindowChatState(tabId, windowData) })
     }
   }
@@ -2602,7 +2615,7 @@ function popOutSessionTab(tabId: string, focus = true): void {
   const window = new BrowserWindow({
     width: multipleDocuments ? 1200 : 1000, height: 760, minWidth: 500, minHeight: 360,
     show: false, backgroundColor: '#0b1020', icon: iconPath(),
-    title: `${tab.title} — Copilot CLI Desktop`,
+    title: sessionWindowTitle(tab),
     webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
   })
   sessionWindows.set(tabId, window)
