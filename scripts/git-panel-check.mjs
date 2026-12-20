@@ -457,13 +457,17 @@ ${point.missing}`)
         const rect = span.getBoundingClientRect()
         return { x: Math.round(rect.left + 3), y: Math.round(rect.top + rect.height / 2) }
       })`)
-      const drag = async (from, to) => {
+      const drag = async (from, to, count = 2) => {
         window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...from })
         window.webContents.sendInputEvent({ type: 'mouseMove', modifiers: ['leftButtonDown'], ...to })
         window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...to })
-        await until('document.querySelectorAll(".git-diff-cursor").length === 2', 'drag highlights both rows')
+        await until(`document.querySelectorAll(".git-diff-cursor").length === ${count}`, 'drag highlights selected rows')
       }
       last.x += 20
+      const below = await ui('Math.round(document.querySelector(".git-diff-lines").getBoundingClientRect().bottom + 12)')
+      await drag(first, { x: first.x, y: below }, 3)
+      assert.match(await ui('window.__cursorContext("tab-1")'), /Selection: new lines 2–4/)
+      await ui('getSelection().removeAllRanges()')
       await drag(last, first)
       await click('.git-diff-add')
       await until('window.__cursorContext("tab-1")?.includes("Cursor: new line 2")', 'click replaces selection')

@@ -157,8 +157,9 @@ export function selectedDiffRows(rows: NumberedDiffLine[], start: number, end: n
 function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[]): DiffCursor | null {
   for (const node of [range.startContainer, range.endContainer]) {
     const element = node instanceof Element ? node : node.parentElement
-    if (!root.contains(node) || element?.closest('button, .git-diff-comment, .git-diff-comment-editor')) return null
+    if (root.contains(node) && element?.closest('button, .git-diff-comment, .git-diff-comment-editor')) return null
   }
+  // A drag can end beyond the panel. Only intersect code in the originating diff.
   const code = document.createRange()
   let start = -1
   let end = -1
@@ -175,7 +176,7 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
 }
 
 export function GitDiffView({ diff, comments, cursor, onCursor }: {
-  diff: GitDiff; comments?: DiffCommentsProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor | null) => void
+  diff: GitDiff; comments?: DiffCommentsProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
 }): JSX.Element {
   const [editing, setEditing] = useState<string | null>(null)
   const root = useRef<HTMLPreElement>(null)
@@ -191,7 +192,8 @@ export function GitDiffView({ diff, comments, cursor, onCursor }: {
       const selection = document.getSelection()
       if (event.button !== 0 || !selection || selection.isCollapsed || !selection.rangeCount || !root.current) return
       captured.current = true
-      onCursor(selectedCursor(root.current, selection.getRangeAt(0), shown))
+      const next = selectedCursor(root.current, selection.getRangeAt(0), shown)
+      if (next) onCursor(next)
     }
     document.addEventListener('mouseup', release)
     return () => document.removeEventListener('mouseup', release)
