@@ -2609,8 +2609,8 @@ function popOutSessionTab(tabId: string, focus = true): void {
     if (activeWorkspaceRegularTabId() !== tabId) selectSessionInMain(tabId, false)
     gitService?.requestRefresh(tab.workspaceProfileId)
   })
-  window.once('ready-to-show', () => {
-    if (window.isDestroyed() || shuttingDown()) return
+  revealOnStartup(window, process.platform, () => {
+    if (shuttingDown() || sessionWindows.get(tabId) !== window) return
     if (focus && (!multipleDocuments || activeWorkspaceRegularTabId() === tabId)) focusSessionWindow(window)
     else window.showInactive()
   })
@@ -4883,6 +4883,9 @@ function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessio
 function activateSessionTab(tabId: string): DesktopState {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
   if (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer) {
+    // An explicit selection targets the host CLI. Merely raising its window keeps the current pane.
+    const peek = windowPeek(tabId)
+    if (peek?.focused) windowPeeks.set(tabId, { ...peek, focused: false })
     selectSessionInMain(tabId, false)
     openDocument(tabId)
     return snapshot()
@@ -13550,12 +13553,7 @@ function installApplicationMenu(): void {
   for (const { window } of toolWindows.list()) window.setMenu(null)
 }
 
-function revealOnStartup(window: BrowserWindow, platform = process.platform): void {
-  if (platform !== 'linux') {
-    window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show() })
-    return
-  }
-
+function revealOnStartup(window: BrowserWindow, platform = process.platform, show?: () => void): void {
   // A hidden Linux window can finish loading without painting its first frame.
   // An explicit show (e.g. from the tray) also satisfies the startup request.
   const contents = window.webContents
@@ -13567,10 +13565,13 @@ function revealOnStartup(window: BrowserWindow, platform = process.platform): vo
   }
   function reveal() {
     cancel()
-    if (!window.isDestroyed() && !contents.isDestroyed()) focusSessionWindow(window)
+    if (window.isDestroyed() || contents.isDestroyed()) return
+    if (show) show()
+    else if (platform === 'linux') focusSessionWindow(window)
+    else window.show()
   }
   window.once('ready-to-show', reveal)
-  contents.once('did-finish-load', reveal)
+  if (platform === 'linux') contents.once('did-finish-load', reveal)
   window.once('show', cancel)
   window.once('closed', cancel)
 }

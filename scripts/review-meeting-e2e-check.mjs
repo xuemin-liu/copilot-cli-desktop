@@ -216,7 +216,7 @@ if (!process.versions.electron) {
       const started = await until('meeting startup', async () => {
         const result = await host('meeting_start', { topic: 'Document check', post: 'Review this plan.', folder: repo, reviewers: true })
         return /The desktop is starting/.test(result.text) ? null : result
-      })
+      }, 60_000)
       const meeting = meetingIdOf(started.text)
       assert.ok(meeting, started.text)
       const group = await until('hidden reviewer', async () => {
@@ -226,17 +226,8 @@ if (!process.versions.electron) {
       assert.equal(group.hostTabId, hostId)
       assert.equal(consentWindow, win, 'meeting consent belongs to the host document')
       const reviewer = JSON.stringify(group.seats[0].tabId)
-      const siblingId = await start('Sibling')
-      const sibling = await documentFor(siblingId)
       const chip = `document.querySelector('.meeting-strip-chips [title^="Meeting ${meeting}:"]')`
-      await until('host meeting strip while sibling is active', () => evaluate(`!!${chip}`))
-      for (const other of [ui, sibling.evaluate]) {
-        assert.equal(await other(`!!${chip}`), false)
-        assert.equal(await other(`!!document.querySelector('[aria-label^="Temporary reviewer"] .xterm')`), false)
-        assert.equal(await other(`window.copilotDesktop.getTabSnapshot(${reviewer}).then(() => true, () => false)`), false)
-        assert.equal(await other(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(group.id)}, 'stop').then(() => true, () => false)`), false)
-        assert.equal(await other(`window.copilotDesktop.meetingAction('${meeting}', 'stop').then(() => true, () => false)`), false)
-      }
+      await until('host meeting strip', () => evaluate(`!!${chip}`))
       win.setContentSize(1280, 720)
       win.focus()
       await until('native host focus', () => win.isFocused())
@@ -251,6 +242,13 @@ if (!process.versions.electron) {
       await until('typed key reached the reviewer', () => evaluate(`document.querySelector('${pane} .xterm-rows').innerText.includes('REVIEWER_KEY_78')`))
       win.setContentSize(650, 660)
       await until('compact reviewer', () => evaluate(`!!document.querySelector('.compact-session-switch') && ${ready}`))
+      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(hostId)})`)
+      await until('selecting the host returns focus to its CLI', () => evaluate(`window.hostTerminal.getClientRects().length > 0 &&
+        document.activeElement.matches('.session-window .xterm-helper-textarea')`))
+      win.webContents.sendInputEvent({ type: 'char', keyCode: 'y' })
+      await until('typed key reached the host', () => evaluate(`window.hostTerminal.querySelector('.xterm-rows').innerText.includes('HOST_KEY_79')`))
+      await ui(`window.copilotDesktop.activateTab(${reviewer})`)
+      await until('return to the open reviewer', () => evaluate(ready))
       for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'W', modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] })
       await until('Ctrl/Cmd+W returns to host', () => evaluate(`!document.querySelector('${pane}') && document.activeElement.matches('.session-window .xterm-helper-textarea')`))
       assert.ok(await evaluate(`window.hostTerminal === document.querySelector('.session-window .xterm')`))
@@ -264,13 +262,27 @@ if (!process.versions.electron) {
       await until('tools cover the open peek', () => evaluate(`!window.hostTerminal.getClientRects().length`))
       await ui(`window.copilotDesktop.activateTab(${reviewer})`)
       await until('reselecting the same reviewer reveals it again', () => evaluate(ready))
+
+      // Use native keyboard events before opening another document. Wayland may keep
+      // focus on the newest window even when the test calls BrowserWindow.focus().
+      const siblingId = await start('Sibling')
+      const sibling = await documentFor(siblingId)
+      await until('host meeting strip while sibling is active', () => evaluate(`!!${chip}`))
+      for (const other of [ui, sibling.evaluate]) {
+        assert.equal(await other(`!!${chip}`), false)
+        assert.equal(await other(`!!document.querySelector('[aria-label^="Temporary reviewer"] .xterm')`), false)
+        assert.equal(await other(`window.copilotDesktop.getTabSnapshot(${reviewer}).then(() => true, () => false)`), false)
+        assert.equal(await other(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(group.id)}, 'stop').then(() => true, () => false)`), false)
+        assert.equal(await other(`window.copilotDesktop.meetingAction('${meeting}', 'stop').then(() => true, () => false)`), false)
+      }
+      assert.ok(await evaluate(`!!document.querySelector('${pane}')`))
       await evaluate(`document.querySelector('${pane} [aria-label^="Hide "]').click()`)
       await until('Hide keeps the host', () => evaluate(`!document.querySelector('${pane}') && window.hostTerminal.getClientRects().length > 0`))
       win.close()
       await until('close host window', () => win.isDestroyed())
       await ui(`window.copilotDesktop.activateTab(${reviewer})`)
       const reopened = await documentFor(hostId)
-      await until('activation reopens host with reviewer', () => reopened.evaluate(ready))
+      await until('activation reopens host with reviewer', () => reopened.win.isVisible() && reopened.evaluate(ready))
       assert.equal((await host('meeting_end')).isError, false)
       await until('reviewer cleanup', async () => !(await getState()).tabs.some(tab => tab.tempReviewer) && await leftovers() === 0, 60_000)
 

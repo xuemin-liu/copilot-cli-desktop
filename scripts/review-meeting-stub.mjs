@@ -21,6 +21,12 @@ try { behavior = JSON.parse(readFileSync(process.env.E2E_STUB_BEHAVIOR_FILE, 'ut
 const prompt = args[args.indexOf('--print') + 1] ?? ''
 const dump = (extra) => { mkdirSync(dumpDir, { recursive: true }); writeFileSync(join(dumpDir, 'agy-' + pid + '.json'), JSON.stringify({ pid: Number(pid), cwd: process.cwd(), args, mode: behavior.mode, ...extra }, null, 2)) }
 dump({ stage: 'started' })
+if (behavior.echoInput) {
+  const label = args.includes('--print') ? 'REVIEWER' : 'HOST'
+  process.stdin.setRawMode?.(true)
+  process.stdin.on('data', data => console.log(label + '_KEY_' + data.toString('hex')))
+  console.log(label + '_READY')
+}
 if (!args.includes('--print')) { setInterval(() => {}, 10_000) }
 else if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT && /^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.GITEA_URL)) {
   const brief = readFileSync(/"([^"]+reviewer-brief\.md)"/.exec(prompt)[1], 'utf8')
@@ -66,11 +72,6 @@ else {
   }
   const tool = async (name, input) => (await call('tools/call', { name, arguments: input })).result.content.map((part) => part.text).join('\n')
   const run = async () => {
-    if (behavior.echoInput) {
-      console.log('REVIEWER_READY')
-      process.stdin.setRawMode?.(true)
-      process.stdin.on('data', data => console.log('REVIEWER_KEY_' + data.toString('hex')))
-    }
     if (behavior.holdMs) await new Promise((done) => setTimeout(done, behavior.holdMs))
     if (behavior.mode === 'exit-before-join') return
     if (behavior.mode === 'never-join') { await new Promise((done) => setTimeout(done, 120_000)); return }
