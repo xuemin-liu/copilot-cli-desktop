@@ -394,11 +394,18 @@ export function resumeOtherCliConfig(
   return result
 }
 
-/** The config without an effort this build or the installed CLI cannot take: losing it must not stop a resume. */
-export function withoutUnusableEffort(cli: OtherCli, config: PerCliConfig, help: string | null): PerCliConfig {
-  if (!incompatibleOtherCliFields(cli, config, help).some((field) => field.key === EFFORT_FIELD)) return config
-  const { [EFFORT_FIELD]: _unusable, ...rest } = config
-  return rest
+/**
+ * A stored conversation's config without a model or effort that this build or the installed CLI cannot take. They can come
+ * from the conversation itself, where no saved setting can be cleared to get past them, so losing one must not stop a
+ * resume. Permissions are kept, and so is the model of Antigravity, which does not restore one.
+ */
+export function withoutUnusableSelection(cli: OtherCli, config: PerCliConfig, help: string | null): PerCliConfig {
+  if (cli === 'antigravity') return config
+  const result = { ...config }
+  for (const { key } of incompatibleOtherCliFields(cli, config, help)) {
+    if (key === MODEL_FIELD || key === EFFORT_FIELD) delete result[key]
+  }
+  return result
 }
 
 /**

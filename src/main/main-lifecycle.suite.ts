@@ -106,6 +106,8 @@ interface Harness {
   mockDormantCliQuotaResolution(): string[]
   /** Give tabs of other CLIs a fixed meeting tools address, and count how often one is prepared. */
   mockMeetingArgs(args: string[]): { count: number }
+  /** The `--help` text of every other CLI from now on; null when it cannot be read. */
+  mockOtherCliHelp(help: string | null): void
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
   /** Dormant tabs' reads of their saved session's folder wait for `work`. */
@@ -704,6 +706,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return { folders: sessionFolders, codex: codexSideChatFixture };
           },
           mockMeetingArgs(args) { const calls = { count: 0 }; otherCliMeetingArgs = async () => { calls.count++; return [...args]; }; return calls; },
+          mockOtherCliHelp(help) { otherCliHelp = async () => help; },
           mockDormantCliQuotaResolution() {
             const lookedUp = [];
             cliQuotaService = new CliQuotaService({
@@ -11483,6 +11486,27 @@ test('a saved effort this build does not know blocks a new conversation, never a
   await assert.rejects(restart('Approval'), /Approval "sometimes"/)
   assert.equal(h.spawns.length, spawned)
   assert.deepEqual((await tab('Approval')).otherCliBlocked?.map((field) => field.key), ['approval'])
+}))
+
+test('a model read from the conversation never stops a Claude Code tab from restarting', () => resumeFixture(async (h, _root, profile, record) => {
+  process.env.ANTHROPIC_MODEL = 'haiku'
+  try {
+    const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+    const tabId = created.activeTabId!
+    const id = created.tabs[0]!.lastSessionId!
+    // The first turn reaches the store only as the process ends, after the settings were checked.
+    h.mockOtherCliHelp('--resume --effort --dangerously-skip-permissions')
+    let recorded!: () => void
+    h.blockSessionStop(tabId, new Promise<void>((resolve) => { recorded = resolve }), () => { void record(id, 'high').then(recorded) })
+    let state = await h.request('desktop:restart-tab', tabId)
+    assert.deepEqual(h.spawns.at(-1)!.args, ['--effort', 'high', '--resume', id])
+    assert.equal(state.tabs[0]!.status, 'running')
+    // Nothing is saved that the user could clear to get past it.
+    h.mockOtherCliHelp(null)
+    state = await h.request('desktop:restart-tab', tabId)
+    assert.deepEqual(h.spawns.at(-1)!.args, ['--resume', id])
+    assert.equal(state.tabs[0]!.otherCliBlocked, undefined)
+  } finally { delete process.env.ANTHROPIC_MODEL }
 }))
 
 // Keep going and scheduled prompts (docs/keep-going.md, docs/scheduled-prompts.md).

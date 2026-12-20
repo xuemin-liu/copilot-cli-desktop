@@ -77,6 +77,13 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId, config: { approval: 'plan' } }), /settings/)
   await write(join(bin, 'claude'), '#!/bin/sh\ncase "$1" in\n  --version) echo 1.2.4 ;;\n  --help) echo "--session-id --model" ;;\nesac\n')
   assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--resume', claude.sessionId])
+  // Nor does the model it last used stop it, when this CLI cannot be confirmed to take one.
+  await write(join(bin, 'claude'), '#!/bin/sh\ncase "$1" in\n  --version) echo 1.2.5 ;;\n  --help) echo "--session-id --effort" ;;\nesac\n')
+  const variable = process.env.ANTHROPIC_MODEL
+  process.env.ANTHROPIC_MODEL = 'haiku'
+  try {
+    assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--effort', 'high', '--resume', claude.sessionId])
+  } finally { if (variable === undefined) delete process.env.ANTHROPIC_MODEL; else process.env.ANTHROPIC_MODEL = variable }
 
   const scans = new LinuxDiscoveries()
   for (const cli of ['codex', 'antigravity'] as const) {

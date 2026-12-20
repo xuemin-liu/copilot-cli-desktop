@@ -253,7 +253,7 @@ import {
   type MeetingReviewerGroup, type MeetingReviewerSeat,
 } from './meeting-reviewers.js'
 import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableEffort, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableSelection, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
@@ -11118,7 +11118,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       const savedConfig = sideCli ? otherCliModelSelection(tab.otherCliConfig) : tab.otherCliConfig
       const help = await otherCliHelp(resolution)
       const configFor = async (id: string | null, resumes: boolean): Promise<PerCliConfig | undefined> => (
-        id !== null && resumes ? withoutUnusableEffort(cli, await storedOtherCliConfig(cli, savedConfig, id), help) : savedConfig
+        id !== null && resumes ? withoutUnusableSelection(cli, await storedOtherCliConfig(cli, savedConfig, id), help) : savedConfig
       )
       const isStored = async (id: string | null): Promise<boolean> => id !== null && (
         cli === 'codex'

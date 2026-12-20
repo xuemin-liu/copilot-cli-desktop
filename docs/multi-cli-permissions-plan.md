@@ -110,7 +110,9 @@ plan (`buildSessionSpawnPlan` / `finalizeSessionArgs`) — it builds args only f
 - A snapshotted field the installed CLI **cannot apply** (e.g. a restrictive value
   after a downgrade) is **not** silently treated as inherit — it raises an explicit
   error surfaced to the user, who must choose CLI defaults before launch (see
-  Unsupported-value handling below).
+  Unsupported-value handling below). The model and effort of a stored Claude Code
+  conversation are the exception: they can come from the conversation, so they are
+  left out instead.
 
 Note a scope limit: the desktop's **runtime** approval mode (`SessionPermissionMode`,
 `permission-modes.ts`) is read from Copilot's own event stream, which the other

@@ -13,7 +13,7 @@ import {
   normalizePerCliConfig,
   resumeOtherCliConfig,
   validateOtherCliConfig,
-  withoutUnusableEffort,
+  withoutUnusableSelection,
 } from './agent-cli-settings.js'
 
 test('model effort survives settings validation and restore and uses the installed CLI’s launch flag', () => {
@@ -281,10 +281,16 @@ test('the environment decides whether Claude Code restores a model, and what its
   assert.equal(claudeFamilyOverride({ ANTHROPIC_DEFAULT_HAIKU_MODEL: 'x', ANTHROPIC_DEFAULT_OPUS_MODEL: ' ' }, 'opus'), undefined)
 })
 
-test('an effort the CLI cannot take is left out of a resume; permissions are not', () => {
+test('a model or effort the CLI cannot take is left out of a resume; permissions are not', () => {
   const config = { approval: 'plan', reasoningEffort: 'high' }
-  assert.equal(withoutUnusableEffort('claude', config, '--permission-mode --effort'), config)
-  assert.deepEqual(withoutUnusableEffort('claude', config, '--permission-mode'), { approval: 'plan' })
-  assert.deepEqual(withoutUnusableEffort('claude', config, null), { approval: 'plan' })
-  assert.deepEqual(withoutUnusableEffort('claude', { ...config, reasoningEffort: 'ultra9' }, '--permission-mode --effort'), { approval: 'plan' })
+  assert.deepEqual(withoutUnusableSelection('claude', config, '--permission-mode --effort'), config)
+  assert.deepEqual(withoutUnusableSelection('claude', config, '--permission-mode'), { approval: 'plan' })
+  assert.deepEqual(withoutUnusableSelection('claude', config, null), { approval: 'plan' })
+  assert.deepEqual(withoutUnusableSelection('claude', { ...config, reasoningEffort: 'ultra9' }, '--permission-mode --effort'), { approval: 'plan' })
+  const model = { ...config, model: 'claude-sonnet-5-5' }
+  assert.deepEqual(withoutUnusableSelection('claude', model, '--permission-mode --effort --model'), model)
+  assert.deepEqual(withoutUnusableSelection('claude', model, '--permission-mode --effort'), config)
+  assert.deepEqual(withoutUnusableSelection('claude', model, null), { approval: 'plan' })
+  const antigravity = { model: 'gemini-x' }
+  assert.equal(withoutUnusableSelection('antigravity', antigravity, null), antigravity, 'it does not restore the model by itself')
 })

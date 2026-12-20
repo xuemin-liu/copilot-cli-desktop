@@ -7,7 +7,7 @@ import { discoverCopilotCapabilities } from './copilot-command.js'
 import { agentCliHelp, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
   buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
   storedOtherCliConfig } from './agent-cli.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableEffort } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { buildPermissionArgs, permissionCompatibilityWarning } from './permission-presets.js'
 import { checkedSessionLaunchArgs } from './session-launch.js'
@@ -88,7 +88,7 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
   const wanted = resumed ?? config ?? {}
   const help = cli === 'codex' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
-  const launchConfig = resumed ? withoutUnusableEffort(cli, resumed, help) : wanted
+  const launchConfig = resumed ? withoutUnusableSelection(cli, resumed, help) : wanted
   const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
   if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
   const args = [...prefixArgs, ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
