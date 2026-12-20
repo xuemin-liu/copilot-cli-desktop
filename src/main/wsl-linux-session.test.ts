@@ -69,7 +69,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', config: { approval: 'plan' } }), /settings/)
   // A stored conversation keeps what it last used, with or without saved settings.
   await write(join(claudeConfigRoot(), 'projects', 'folder', claude.sessionId + '.jsonl'),
-    JSON.stringify({ type: 'assistant', sessionId: claude.sessionId, cwd, effort: 'high', message: { model: 'm' } }) + '\n')
+    JSON.stringify({ type: 'assistant', sessionId: claude.sessionId, cwd, effort: 'high', message: { model: 'claude-sonnet-5-5' } }) + '\n')
   for (const config of [undefined, { model: 'test-model', reasoningEffort: 'low' }]) {
     const saved = await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId, ...(config ? { config } : {}) })
     assert.deepEqual(saved.args, ['--effort', 'high', '--resume', claude.sessionId])

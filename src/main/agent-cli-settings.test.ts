@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   AGENT_CLI_SETTINGS,
   buildOtherCliLaunchArgs,
+  claudeAliasesRemapped,
   claudeModelNotRestored,
   describeOtherCliPermissions,
   helpListsFlag,
@@ -194,7 +195,7 @@ test('permission previews show unsupported settings and omit bypassed Codex sand
   assert.equal(describeOtherCliPermissions('antigravity', undefined), 'Use CLI settings')
 })
 
-const NONE = { effort: null, ultracode: null, model: null, modelRestored: true } as const
+const NONE = { effort: null, ultracode: null, model: null, answeredModel: null, modelRestored: true } as const
 
 test('resuming a stored conversation keeps its permissions and what it last used, not the saved model and effort', () => {
   const codex = { approval: 'never', sandbox: 'read-only', model: 'gpt-x', reasoningEffort: 'high' }
@@ -206,7 +207,7 @@ test('resuming a stored conversation keeps its permissions and what it last used
 
   const saved = { approval: 'plan', model: 'opus', reasoningEffort: 'low' }
   const resumed = (effort: string | null, ultracode: 'on' | 'off' | null = null, reasoningEffort = 'low') =>
-    resumeOtherCliConfig('claude', { ...saved, reasoningEffort }, { ...NONE, effort, ultracode })
+    resumeOtherCliConfig('claude', { ...saved, reasoningEffort }, { ...NONE, answeredModel: 'claude-opus-5-5', effort, ultracode })
   assert.deepEqual(resumed('max'), { approval: 'plan', reasoningEffort: 'max' })
   assert.deepEqual(resumed(null), { approval: 'plan', reasoningEffort: 'low' }, 'nothing recorded: the saved effort stands')
   assert.deepEqual(resumed('inherit'), { approval: 'plan' })
@@ -224,15 +225,38 @@ test('resuming a stored conversation keeps its permissions and what it last used
   assert.equal(resumed(null, 'on', 'xhigh').reasoningEffort, 'ultracode')
 })
 
-test('a Claude Code model is passed only where Claude Code does not restore it: the one chosen in the session, else the saved one', () => {
-  const saved = { model: 'opus' }
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, NONE, false), {})
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, modelRestored: false }, false), saved, 'a skill answered last, on a model of its own')
-  // A choice the session has not used yet is not restored; a used one is, unless the environment wins.
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'sonnet', modelRestored: false }, false), { model: 'sonnet' })
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'sonnet' }, false), {})
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'sonnet' }, true), { model: 'sonnet' })
-  assert.deepEqual(resumeOtherCliConfig('claude', saved, { ...NONE, model: 'inherit' }, true), {}, 'never the model it was started with')
+test('a resumed Claude Code session gets its own model: the chosen one, else the saved one, unless its turns show another', () => {
+  const model = (saved: string | undefined, selection: object, notRestored = false) =>
+    resumeOtherCliConfig('claude', saved ? { model: saved } : {}, { ...NONE, ...selection }, notRestored).model
+  const sonnet = 'claude-sonnet-5-5'
+  // Nothing answered yet, so Claude Code has no model to resume on.
+  assert.equal(model('opus', {}), 'opus')
+  assert.equal(model('opus', { model: 'sonnet' }), 'sonnet')
+  assert.equal(model(undefined, {}), undefined)
+  // Claude Code resumes on the latest model of a family by itself, unless the environment wins or a skill answered last.
+  const opus = { answeredModel: 'claude-opus-5-5' }
+  assert.equal(model('opus', opus), undefined)
+  assert.equal(model('opus', opus, true), 'opus')
+  assert.equal(model('opus', { ...opus, modelRestored: false }), 'opus')
+  assert.equal(model(undefined, { ...opus, modelRestored: false }), 'claude-opus-5-5')
+  // It replaces these, so they are passed.
+  assert.equal(model('opusplan', opus), 'opusplan')
+  assert.equal(model('opusplan', { answeredModel: sonnet }), 'opusplan')
+  assert.equal(model('claude-sonnet-4-5[1m]', { answeredModel: 'claude-sonnet-4-5-20250929' }), 'claude-sonnet-4-5[1m]')
+  assert.equal(model('opus', { model: 'claude-opus-4-8', answeredModel: 'claude-opus-4-8' }), 'claude-opus-4-8')
+  // The session moved to another model in a way that its transcript does not say.
+  for (const saved of ['opus', 'claude-sonnet-4-5', undefined]) {
+    assert.equal(model(saved, { answeredModel: sonnet }), undefined)
+    assert.equal(model(saved, { answeredModel: sonnet }, true), sonnet)
+  }
+  assert.equal(model('opusplan', { answeredModel: 'claude-haiku-5-5' }, true), 'claude-haiku-5-5')
+  assert.equal(model('opus', { model: 'sonnet', answeredModel: 'claude-haiku-5-5' }, true), 'claude-haiku-5-5')
+  // A choice with an unknown name is never taken for the saved model.
+  assert.equal(model('opus', { model: 'inherit' }, true), undefined)
+  assert.equal(model('opus', { model: 'inherit', ...opus }, true), 'claude-opus-5-5')
+})
+
+test('the environment decides whether Claude Code restores a model, and what its aliases stand for', () => {
   for (const env of [
     { ANTHROPIC_MODEL: 'haiku' }, { ANTHROPIC_DEFAULT_MODEL: 'x' }, { ANTHROPIC_DEFAULT_OPUS_MODEL: 'x' }, { anthropic_model: 'x' },
     { CLAUDE_CODE_USE_BEDROCK: '1' }, { CLAUDE_CODE_USE_VERTEX: 'true' }, { CLAUDE_CODE_USE_FOUNDRY: '1' },
@@ -241,6 +265,9 @@ test('a Claude Code model is passed only where Claude Code does not restore it: 
     {}, { ANTHROPIC_MODEL: ' ' }, { ANTHROPIC_MODEL: undefined }, { ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: 'x' }, { ANTHROPIC_API_KEY: 'x' },
     { CLAUDE_CODE_USE_BEDROCK: '0' },
   ]) assert.equal(claudeModelNotRestored(env), false, JSON.stringify(env))
+  assert.equal(claudeAliasesRemapped({ ANTHROPIC_DEFAULT_OPUS_MODEL: 'x' }), true)
+  assert.equal(claudeAliasesRemapped({ CLAUDE_CODE_USE_BEDROCK: '1' }), true)
+  assert.equal(claudeAliasesRemapped({ ANTHROPIC_MODEL: 'haiku' }), false)
 })
 
 test('an effort the CLI cannot take is left out of a resume; permissions are not', () => {

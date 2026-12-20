@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
 import {
-  claudeModelNotRestored, claudeProviderInUse, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
+  claudeAliasesRemapped, claudeModelNotRestored, claudeProviderInUse, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
   type ClaudeSessionSelection, type PerCliConfig,
 } from './agent-cli-settings.js'
 import { samePath } from './host-path.js'
@@ -376,7 +376,7 @@ async function readHead(path: string, bytes: number): Promise<string | undefined
 
 /**
  * How much of the end of a transcript is read for the session's last effort: more than most turns write, then, when
- * that holds only a long skill's turn, as much as a very long session has.
+ * that does not settle it, as much as a very long session has.
  */
 const SESSION_TAIL_BYTES = [4 * 1024 * 1024, 64 * 1024 * 1024]
 const COMMAND_OUTPUT = /^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/
@@ -411,20 +411,28 @@ function claudeModelArgument(record: Record<string, unknown>): string | null {
 const MODEL_ID = /^[a-z][\w.:/@-]*(?:\[1m\])?$/i
 
 /**
- * The `--model` value for a `/model` choice: what was typed, or else the name Claude Code printed. The picker prints a
- * display name, and its entries are the aliases for the latest models. `inherit` when the name is none of those.
+ * The `--model` value for a `/model` choice: what was typed, or else the name Claude Code printed for a menu entry. The
+ * menu can list an older model too, so the version is kept, except where only the alias leads to the right deployment.
+ * `inherit` when the name is not one of these.
  */
-function claudeModelChoice(typed: string, name: string): string {
+function claudeModelChoice(typed: string, name: string, aliases: boolean): string {
   if (MODEL_ID.test(typed)) return typed
   if (name.endsWith('(default)')) return 'default'
-  const alias = /^(Fable|Opus|Sonnet|Haiku) \d[\d.]*( \(1M context\))?$/.exec(name)
-  if (alias) return alias[1]!.toLowerCase() + (alias[2] ? '[1m]' : '')
+  const entry = /^(Fable|Opus|Sonnet|Haiku) (\d+)(?:\.(\d+))?( \(1M context\))?$/.exec(name)
+  if (entry) {
+    const [, family, major, minor, long] = entry
+    const alias = family!.toLowerCase()
+    return (aliases ? alias : ['claude', alias, major, ...(minor ? [minor] : [])].join('-')) + (long ? '[1m]' : '')
+  }
   return MODEL_ID.test(name) ? name : 'inherit'
 }
 
-/** Whether a user record starts another turn: not a tool's result, text Claude Code adds, or a command it runs itself. */
+/**
+ * Whether a user record starts another turn: not a tool's result, text Claude Code adds, a command it runs itself, or
+ * the summary it continues from when it compacts the conversation within a turn.
+ */
 function startsClaudeTurn(record: Record<string, unknown>): boolean {
-  if (record.type !== 'user' || record.isMeta) return false
+  if (record.type !== 'user' || record.isMeta || record.isCompactSummary) return false
   const content = (record.message as { content?: unknown } | null | undefined)?.content
   if (typeof content === 'string') return !/^<(?:local-command-|command-name>)/.test(content)
   return Array.isArray(content) && !content.some((part: { type?: unknown } | null) => part?.type === 'tool_result')
@@ -443,17 +451,24 @@ export async function claudeSessionSelection(sessionId: string, env: NodeJS.Proc
     const path = join(projects, folder, `${sessionId}.jsonl`)
     const size = await stat(path).then((found) => found.size, () => null)
     if (size === null) continue
-    let selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }
+    let found = { selection: { ...NO_CLAUDE_SELECTION }, settled: false }
     for (const bytes of SESSION_TAIL_BYTES) {
-      selection = claudeSelectionIn(await readTail(path, bytes) ?? '', sessionId, claudeProviderInUse(env))
-      if (selection.effort !== null || size <= bytes) break
+      const whole = size <= bytes
+      found = claudeSelectionIn(await readTail(path, bytes) ?? '', whole, sessionId, env)
+      if (found.settled || whole) break
     }
-    return selection
+    return found.selection
   }
   return { ...NO_CLAUDE_SELECTION }
 }
 
-function claudeSelectionIn(transcript: string, sessionId: string, provider: boolean): ClaudeSessionSelection {
+/**
+ * The selection in a transcript, or in its end when it is not `whole`. It is `settled` when an earlier part could not
+ * change it: the last turn is there from its start, and the effort and model are known.
+ */
+function claudeSelectionIn(
+  transcript: string, whole: boolean, sessionId: string, env: NodeJS.ProcessEnv,
+): { selection: ClaudeSessionSelection; settled: boolean } {
   const selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }
   const levels = otherCliReasoningEfforts('claude')
   const known = (level: string): string => levels.includes(level) ? level : 'inherit'
@@ -462,17 +477,18 @@ function claudeSelectionIn(transcript: string, sessionId: string, provider: bool
     selection.effort = level === 'ultracode' ? 'xhigh' : known(level)
     selection.ultracode = level === 'ultracode' ? 'on' : 'off'
   }
+  const aliases = claudeAliasesRemapped(env)
   let typedModel = ''
-  /** The model of the session's last ordinary turn, and whether a recorded choice still waits for its first one. */
-  let lastModel: string | null = null
-  let chosen = false
-  /** What the current turn uses instead of the session's own settings. */
+  /** Whether the session's model is known: it was chosen, or an ordinary turn used it. */
+  let modelKnown = false
+  /** What the current turn uses instead of the session's own settings. That is recorded where the turn starts. */
   let ultrathink = false
   let skillModel: unknown
+  let started = whole
   for (const line of transcript.split('\n')) {
     if (!line.includes('"type":"assistant"') && !line.includes('<local-command-stdout>') && !line.includes('<command-name>/model')
       && !line.includes('"ultrathink_effort"') && !line.includes('"command_permissions"')
-      && !((ultrathink || skillModel) && line.includes('"type":"user"'))) continue
+      && !((!started || ultrathink || skillModel) && line.includes('"type":"user"'))) continue
     let record: Record<string, unknown> | null
     try { record = JSON.parse(line) as Record<string, unknown> | null } catch { continue }
     if (!record || record.sessionId !== sessionId || record.isSidechain || record.agentId || record.parentToolCallId) continue
@@ -484,21 +500,21 @@ function claudeSelectionIn(transcript: string, sessionId: string, provider: bool
     }
     if (record.type === 'assistant') {
       const model = (record.message as { model?: unknown } | null | undefined)?.model
-      if (model === '<synthetic>') continue
-      if (typeof model === 'string' && MODEL_ID.test(model)) {
-        if (model === skillModel && model !== lastModel) selection.modelRestored = false
+      if (!started || model === '<synthetic>') continue
+      if (typeof model === 'string') {
+        // A choice waiting for its first turn is not used up by a skill, even one on the model from before it.
+        if (model === skillModel && model !== selection.answeredModel) selection.modelRestored = false
         else {
-          // Claude Code does not record every `/model`: a turn on another model than the one before also shows a choice.
-          if (!chosen && lastModel !== null && model !== lastModel && !provider) selection.model = model
-          lastModel = model
-          chosen = false
+          // A gateway can report any name, which need not be one that it accepts.
+          selection.answeredModel = /^claude-/i.test(model) ? model : null
           selection.modelRestored = true
+          modelKnown = true
         }
       }
       if (typeof record.effort === 'string' && !ultrathink && !record.attributionSkill) selection.effort = known(record.effort)
       continue
     }
-    if (startsClaudeTurn(record)) { ultrathink = false; skillModel = undefined }
+    if (startsClaudeTurn(record)) { started = true; ultrathink = false; skillModel = undefined }
     const typed = claudeModelArgument(record)
     if (typed !== null) { typedModel = typed; continue }
     // Only output known to mean a change counts, by how it starts: a refused command prints something else.
@@ -514,17 +530,17 @@ function claudeSelectionIn(transcript: string, sessionId: string, provider: bool
     } else if (model) {
       // The effort and ultracode carry over to the new model, unless one was picked with it.
       const argument = (record.commandRun as { args?: unknown } | null | undefined)?.args
-      selection.model = claudeModelChoice(typeof argument === 'string' ? argument.trim() : typedModel, (model[1] ?? model[2]!).trim())
-      selection.modelRestored = false
-      chosen = true
+      selection.model = claudeModelChoice(typeof argument === 'string' ? argument.trim() : typedModel, (model[1] ?? model[2]!).trim(), aliases)
+      selection.answeredModel = null
+      modelKnown = true
       typedModel = ''
       const picked = /\bwith `?([\w-]+)`? effort\b/.exec(model[3]!)?.[1]
       if (picked) choose(picked)
     }
   }
-  // Without a choice, the session's model is the one its ordinary turns used.
-  if (!selection.modelRestored && !provider) selection.model ??= lastModel
-  return selection
+  // A provider's deployment IDs need not be the model names that a transcript has.
+  if (claudeProviderInUse(env)) selection.answeredModel = null
+  return { selection, settled: started && modelKnown && selection.effort !== null }
 }
 
 /** The settings to resume a stored conversation with: the tab's saved ones, with the model and effort it last used. */

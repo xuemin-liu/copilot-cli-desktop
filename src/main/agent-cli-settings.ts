@@ -302,22 +302,30 @@ export interface ClaudeSessionSelection {
   effort: string | null
   /** Whether ultracode was last turned on or off, or ruled out by choosing an effort; null when nothing says. */
   ultracode: 'on' | 'off' | null
-  /** The model last chosen in the session. `inherit` when its name does not say which one; null when none was chosen. */
+  /** The model last chosen with `/model`. `inherit` when its name does not say which one; null when none was chosen. */
   model: string | null
-  /**
-   * Whether Claude Code restores the session's model by itself: it resumes on the model that last answered. That is
-   * another one until a choice is used, or when a skill used its own model for the last turn.
-   */
+  /** The Claude model of the session's last ordinary turn since that choice; null when there is none, or it is not known. */
+  answeredModel: string | null
+  /** Whether that turn was the last one, so that Claude Code resumes on its model. A skill can run on a model of its own. */
   modelRestored: boolean
 }
 
 /** Nothing is known about the session: its saved settings are the best guess. */
-export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = { effort: null, ultracode: null, model: null, modelRestored: true }
+export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = {
+  effort: null, ultracode: null, model: null, answeredModel: null, modelRestored: true,
+}
 
 /** Whether Claude Code uses a provider with deployment IDs of its own, which the model names in a transcript need not be. */
 export function claudeProviderInUse(env: Readonly<Record<string, string | undefined>>): boolean {
   return Object.entries(env).some(([name, value]) => (
     /^CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$/i.test(name) && /^(?:1|true|yes|on)$/i.test(value?.trim() ?? '')
+  ))
+}
+
+/** Whether `opus` and the other aliases can stand for something else here than the Claude model with that name. */
+export function claudeAliasesRemapped(env: Readonly<Record<string, string | undefined>>): boolean {
+  return claudeProviderInUse(env) || Object.entries(env).some(([name, value]) => (
+    /^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$/i.test(name) && !!value?.trim()
   ))
 }
 
@@ -331,14 +339,28 @@ export function claudeModelNotRestored(env: Readonly<Record<string, string | und
   ))
 }
 
+const FAMILY_ALIAS = /^(?:fable|opus|sonnet|haiku)$/
+
+/** Whether a session set to `wanted`, an alias or a model ID, can answer as the model `answered`. */
+function claudeModelAnswersAs(wanted: string, answered: string): boolean {
+  const plain = (model: string): string => model.toLowerCase().replace(/\[1m\]$/, '').replace(/-\d{8}$/, '')
+  const name = plain(wanted)
+  const words = plain(answered).split('-')
+  // It plans with Opus and works with Sonnet.
+  if (name === 'opusplan') return words.includes('opus') || words.includes('sonnet')
+  return FAMILY_ALIAS.test(name) ? words.includes(name) : name === plain(answered)
+}
+
 /**
  * The settings for resuming a stored conversation. Its permissions stay the tab's own. Its model and effort are the ones
  * the session last used, not the ones it was started with:
  * - Codex restores both itself.
- * - Claude Code restores the model that last answered. The session's model is passed when that is another one, or when
- *   `claudeModelNotRestored` says the environment wins. It does not restore effort, which therefore comes from its
- *   transcript. The transcript records ultracode as `xhigh`, so a saved `ultracode` stands until the session says it
- *   changed.
+ * - Claude Code resumes on the model that last answered, but not on every model: it replaces some older ones and
+ *   `opusplan`. The model chosen in the session, or else the saved one, is therefore passed as long as the session's
+ *   turns agree with it. When they do not, the session has moved to the model that answered, which is passed only when
+ *   Claude Code would not resume on it.
+ * - Claude Code does not restore effort, which therefore comes from its transcript. The transcript records ultracode as
+ *   `xhigh`, so a saved `ultracode` stands until the session says it changed.
  * - Antigravity keeps the saved model: whether it restores the conversation's own is not established.
  */
 export function resumeOtherCliConfig(
@@ -350,8 +372,13 @@ export function resumeOtherCliConfig(
   if (cli === 'antigravity') return { ...config }
   const { [MODEL_FIELD]: model, [EFFORT_FIELD]: savedEffort, ...result } = config ?? {}
   if (cli === 'codex') return result
-  const wantedModel = selection.model ?? model
-  if (wantedModel && wantedModel !== 'inherit' && (modelNotRestored || !selection.modelRestored)) result[MODEL_FIELD] = wantedModel
+  const { answeredModel: answered } = selection
+  const wanted = selection.model === 'inherit' ? undefined : selection.model ?? model
+  const restored = answered !== null && selection.modelRestored && !modelNotRestored
+  const moved = answered !== null && !(wanted && claudeModelAnswersAs(wanted, answered))
+  // A transcript's end can lack the choice of an older model of the same family, which the alias would replace.
+  const resumed = restored && (moved || FAMILY_ALIAS.test(wanted ?? '')) ? undefined : moved ? answered : wanted
+  if (resumed) result[MODEL_FIELD] = resumed
   const { effort: recorded, ultracode } = selection
   const level = recorded ?? (savedEffort === 'ultracode' && ultracode !== null ? 'xhigh' : savedEffort)
   const keepsUltracode = level === 'xhigh' && (ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode'))
