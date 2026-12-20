@@ -17,9 +17,17 @@ export async function prepareSessionWorktree(
   const flag = args.find(argument => argument.startsWith('--worktree='))
   if (!flag) return { args, options }
   const name = flag.slice('--worktree='.length)
+  const cwd = await createLocalSessionWorktree(name, options, runGit)
+  return { args: args.filter(argument => argument !== flag), options: { ...options, cwd } }
+}
+
+type CheckoutOptions = Pick<SpawnOptions, 'cwd' | 'env' | 'signal' | 'worktreeTimeoutMinutes'>
+
+/** Return the linked checkout root before any CLI-specific setup that depends on the working directory. */
+export async function createLocalSessionWorktree(name: string, options: CheckoutOptions, runGit?: RunGit): Promise<string> {
   // Only intercept worktrees named by the desktop, never arbitrary paths or CLI options.
   if (!DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name')
-  if (runGit) return createSessionWorktree(args, options, flag, name, runGit)
+  if (runGit) return createSessionWorktree(options, name, runGit)
   const executable = await resolveGitExecutable({ env: options.env })
   if (!executable) throw new Error('Git is required to create a session worktree')
   // A folder of our own for this call: a fixed name in a shared temp folder could already exist, made by someone else
@@ -27,7 +35,10 @@ export async function prepareSessionWorktree(
   const hooksDirectory = await mkdtemp(join(tmpdir(), 'copilot-desktop-no-hooks-'))
   try {
     const runner = new GitRunner({ gitPath: executable.path, baseEnvironment: options.env, hooksDirectory })
-    return await createSessionWorktree(args, options, flag, name, request => runner.run(request))
+    // Keep host-only reviewer dependencies out of the Linux worker's shared Git helpers.
+    const { withLocalGitWorktreeLock } = await import('./pr-review-launch.js')
+    return await withLocalGitWorktreeLock(runner, options.cwd,
+      () => createSessionWorktree(options, name, request => runner.run(request)), { signal: options.signal })
   } finally {
     await rm(hooksDirectory, { recursive: true, force: true }).catch(() => {})
   }
@@ -57,8 +68,8 @@ export async function addSessionWorktree(run: RunGit, cwd: string, name: string,
 }
 
 async function createSessionWorktree(
-  args: string[], options: SpawnOptions, flag: string, name: string, execute: RunGit,
-): Promise<{ args: string[]; options: SpawnOptions }> {
+  options: CheckoutOptions, name: string, execute: RunGit,
+): Promise<string> {
   const run = sessionWorktreeGit(execute, options.signal)
   // The first entry is the main checkout, even when launched from a linked worktree or subfolder.
   const listed = await run({ cwd: options.cwd, args: ['worktree', 'list', '--porcelain', '-z'] })
@@ -66,5 +77,5 @@ async function createSessionWorktree(
   if (!first?.startsWith('worktree ')) throw new Error('Could not locate the main Git checkout')
   const target = hostPath.join(`${first.slice('worktree '.length)}.worktrees`, name)
   await addSessionWorktree(run, options.cwd, name, target, options.worktreeTimeoutMinutes)
-  return { args: args.filter(argument => argument !== flag), options: { ...options, cwd: target } }
+  return target
 }

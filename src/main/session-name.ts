@@ -17,18 +17,9 @@ export function worktreeNamePrefix(title: string): string {
   return `desktop-${slug || 'session'}`
 }
 
-/**
- * In a local project another CLI starts in the project folder or an existing worktree: the desktop makes new worktrees
- * there for Copilot only, through a Copilot option. A WSL project has no such limit, because its worktree becomes a
- * workspace of its own for whichever CLI runs in it.
- */
-export function assertLocalSessionOptions(options: NewSessionOptions): void {
-  if (options.cli && options.worktree === true) throw new Error('Invalid session options')
-}
-
 /** Choices made for one new session in the new-session dialog, over the project's defaults. */
 export interface NewSessionOptions {
-  /** Start in its own Git worktree; absent means the project's setting. */
+  /** Start in its own Git worktree; absent means the project's setting for Copilot and the project folder for other CLIs. */
   worktree?: boolean
   /** Start in this existing linked worktree of the project's repository instead; main checks it is one. */
   worktreePath?: string

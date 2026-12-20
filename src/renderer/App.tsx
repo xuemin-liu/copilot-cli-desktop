@@ -422,13 +422,13 @@ export function App(): JSX.Element {
   const newSessionDefault = newSessionProfile?.name ?? null
   // Only a fresh session can get one; 'continue' and the picker resume an earlier session where it ran.
   const newSessionCli: SessionCli = inputDialog?.kind === 'new-session' ? inputDialog.cli : 'copilot'
-  // Another CLI's tab is always a new session of its own, in the project folder or an existing worktree.
+  // Other CLIs always start fresh and only create a worktree on explicit request.
   const newSessionOther = newSessionCli !== 'copilot'
   const newSessionFresh = inputDialog?.kind === 'new-session' && (inputDialog.attachments || newSessionOther)
     || newSessionProfile?.defaultResumeMode === 'new' || newSessionProfile?.defaultResumeMode === 'auto-resume'
   const newSessionExisting = inputDialog?.kind === 'new-session' && newSessionFresh ? inputDialog.worktreePath : null
-  const newSessionWorktree = inputDialog?.kind === 'new-session' && newSessionFresh && newSessionExisting === null && !newSessionOther
-    && (inputDialog.worktree ?? Boolean(newSessionProfile?.launch?.worktree))
+  const newSessionWorktree = inputDialog?.kind === 'new-session' && newSessionFresh && newSessionExisting === null
+    && (inputDialog.worktree ?? (!newSessionOther && Boolean(newSessionProfile?.launch?.worktree)))
   // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
   const newSessionWslWorktree = inputDialog?.kind === 'new-session' && !!newSessionProfile?.wsl && inputDialog.worktree === true
   // The project's existing worktrees, read when the dialog opens for it; empty when there are none or they cannot be read.
@@ -684,7 +684,7 @@ export function App(): JSX.Element {
       // Only a choice made here is sent; otherwise the project's setting applies.
       const options = {
         ...(newSessionProfile?.wsl ? { worktree: newSessionWslWorktree } : newSessionExisting !== null ? { worktreePath: newSessionExisting }
-          : inputDialog.worktree === null || !newSessionFresh || newSessionOther ? {} : { worktree: inputDialog.worktree }),
+          : inputDialog.worktree === null || !newSessionFresh ? {} : { worktree: inputDialog.worktree }),
         ...(inputDialog.sharedOverrides === null ? {} : { sharedOverrides: inputDialog.sharedOverrides }),
         ...(inputDialog.cli !== 'copilot' ? { cli: inputDialog.cli } : {}),
       }
@@ -1259,7 +1259,7 @@ export function App(): JSX.Element {
                       : { ...inputDialog, worktree: choice === 'new', worktreePath: null, error: null })
                   }}>
                   <option value="folder">The project folder</option>
-                  <option value="new" disabled={newSessionOther} title={newSessionOther ? 'The desktop makes new worktrees for Copilot sessions only.' : undefined}>A new Git worktree</option>
+                  <option value="new">A new Git worktree</option>
                   {newSessionWorktrees.map((worktree) => {
                     const users = state.tabs.filter((tab) => tab.worktree && tab.worktree.path.toLowerCase() === worktree.path.toLowerCase()).map((tab) => tab.title)
                     return <option key={worktree.path} value={`existing:${worktree.path}`} title={worktree.path}>
@@ -1281,9 +1281,13 @@ export function App(): JSX.Element {
             )}
             {inputDialog.kind === 'new-session' && newSessionDefault !== null && newSessionOther && !newSessionProfile?.wsl && (
               <p className="fork-hint">
-                The tab is {sessionCliLabel(newSessionCli)} itself, in this project’s folder, with its own sign-in, settings and approvals.
+                The tab is {sessionCliLabel(newSessionCli)} itself, with its own sign-in, settings and approvals.
                 Permission presets and tasks are for Copilot sessions{isSideChatOtherCli(newSessionCli) ? '' : ', and so are side chats'}; it can still join a meeting as an outside agent.
-                {newSessionExisting !== null && <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>}
+                {newSessionWorktree
+                  ? <> It starts in its own Git worktree and branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || sessionCliLabel(newSessionCli))}-…</code>.</>
+                  : newSessionExisting !== null
+                    ? <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>
+                    : <> It starts in the project folder.</>}
                 <> See Settings → CLI updates for automatic updates. For manual updates, use <code>{OTHER_CLI_UPDATES[newSessionCli].command}</code> or follow the
                   <button type="button" className="link-button"
                     onClick={() => { void window.copilotDesktop.openExternalUrl(OTHER_CLI_UPDATES[newSessionCli].url).catch((error: unknown) => setOperationError(errorMessage(error))) }}> update instructions for your installation</button>.</>

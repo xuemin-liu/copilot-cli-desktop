@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { assertLocalSessionOptions, newSessionOptions, newSessionTitle, worktreeNamePrefix } from './session-name.js'
+import { newSessionOptions, newSessionTitle, worktreeNamePrefix } from './session-name.js'
 import { worktreeNameFor } from './session-store-discovery.js'
 
 test('an empty or missing new-session name means the default, and a typed one is trimmed and bounded', () => {
@@ -23,19 +23,12 @@ test('the dialog previews the same worktree name a launch uses, minus its random
   }
 })
 
-test('another CLI may ask for a new worktree, which only a WSL project gives it', () => {
-  // A WSL worktree is a workspace of its own, for any CLI. The parser no longer decides this without knowing the project.
+test('each other CLI can choose a new worktree or an existing one, never both', () => {
   for (const cli of ['claude', 'codex', 'antigravity']) {
     assert.deepEqual(newSessionOptions({ cli, worktree: true }), { cli, worktree: true })
-    // In a local project the desktop makes new worktrees through a Copilot option only.
-    assert.throws(() => assertLocalSessionOptions(newSessionOptions({ cli, worktree: true })), /Invalid session options/)
-    assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ cli, worktree: false })))
-    assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ cli })))
-    assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ cli, worktreePath: 'D:\\wt' })))
+    assert.deepEqual(newSessionOptions({ cli, worktree: false }), { cli, worktree: false })
+    assert.throws(() => newSessionOptions({ cli, worktree: true, worktreePath: 'existing' }), /Invalid session options/)
   }
-  assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ worktree: true })))
-  assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ cli: 'copilot', worktree: true })))
-  assert.doesNotThrow(() => assertLocalSessionOptions({}))
 })
 
 test('a new session\'s choices are optional booleans; anything else is refused', () => {

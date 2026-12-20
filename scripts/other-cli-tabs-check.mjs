@@ -170,13 +170,13 @@ if (!process.versions.electron) {
     assert.equal(offered.value, 'copilot')
     assert.deepEqual(offered.options, ['Copilot CLI', `Claude Code ${installed.claude.version}`, `Codex CLI ${installed.codex.version}`, `Antigravity CLI ${installed.antigravity.version}`])
 
-    // Claude Code: the dialog says what the tab is, and a new worktree is not offered for it.
+    // Claude Code: the project folder is selected and a new worktree is available.
     await chooseCli('claude')
     await until(`/Claude Code itself/.test(document.querySelector('.input-dialog .fork-hint')?.innerText ?? '')`, 'hint for Claude Code')
     const claudeDialog = await ui(`({ placeholder: document.querySelector('#input-dialog-value').placeholder,
       newWorktreeDisabled: document.querySelector('select[name="start-in"] option[value="new"]').disabled,
       startIn: document.querySelector('select[name="start-in"]').value })`)
-    assert.deepEqual(claudeDialog, { placeholder: 'Claude Code', newWorktreeDisabled: true, startIn: 'folder' })
+    assert.deepEqual(claudeDialog, { placeholder: 'Claude Code', newWorktreeDisabled: false, startIn: 'folder' })
     await delay(400)
     await writeFile(join(out, 'dialog-claude.png'), (await main.webContents.capturePage()).toPNG())
     press('Return')
@@ -380,6 +380,32 @@ if (!process.versions.electron) {
     }
 
     for (const tab of all) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
+
+    // An explicit selection survives switching CLI and reaches the actual launch for all three CLIs.
+    for (const cli of ['claude', 'codex', 'antigravity']) {
+      await click(`[aria-label="New session in ${project.name}"]`)
+      await until('!!document.querySelector(".input-dialog select[name=\\"cli\\"]")', 'new worktree dialog')
+      await chooseCli(cli)
+      const selectable = await ui(`(() => {
+        const select = document.querySelector('select[name="start-in"]')
+        if (select.value !== 'folder' || select.querySelector('option[value="new"]').disabled) return false
+        select.value = 'new'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+        return true
+      })()`)
+      assert.equal(selectable, true)
+      await chooseCli('copilot')
+      await chooseCli(cli)
+      await until(`document.querySelector('select[name="start-in"]').value === 'new'
+        && /own Git worktree and branch/.test(document.querySelector('.input-dialog .fork-hint')?.innerText ?? '')`, 'worktree preview')
+      press('Return')
+      const tab = await tabWhere(tab => tab.cli === cli && tab.processId && tab.worktree, cli + ' in a new worktree')
+      assert.equal(tab.ownsLaunchWorktree, true)
+      assert.equal(tab.sessionCwd, tab.launchWorktreePath)
+      assert.match(tab.worktree.branch, /^desktop-[a-z-]+-[0-9a-f]{6}$/)
+      assert.equal(git('-C', tab.sessionCwd, 'branch', '--show-current').trim(), tab.worktree.branch)
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`)
+    }
 
     // Use a real dirty worktree and the installed CLIs. Isolate the clipboard as well as the homes.
     const worktree = join(directory, 'switch-worktree')

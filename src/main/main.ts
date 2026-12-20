@@ -268,7 +268,8 @@ import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
-import { assertLocalSessionOptions, newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
+import { createLocalSessionWorktree } from './session-worktree-launch.js'
+import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { continueProjectSettings, wslWorktreeFolder } from './wsl-worktree-workspace.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
@@ -352,6 +353,7 @@ import {
   tempReviewerTabCount,
   touchTab,
   visibleSessionTabs,
+  ownedSessionWorktree,
   type TabsState,
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
@@ -1280,13 +1282,13 @@ function gitServiceInstance(): GitService | null {
       const cwd = tab.sessionCwd ?? tab.launchWorktreePath
       return tab.workspaceProfileId === profileId && cwd ? [cwd] : []
     }),
-    // Every live session of the app, whichever profile it belongs to (a worktree can be another profile's workspace), with its
-    // folder when known: a worktree removal is refused while one runs there or has not said. A dormant tab counts only
-    // where its saved session started, since that is where it resumes; one with no stored session runs nowhere yet, and
-    // one whose saved folder is still being read has not said.
-    liveSessionFolders: () => tabsState.tabs.flatMap((tab) => tab.status === 'dormant'
-      ? (tab.sessionCwd ? [tab.sessionCwd] : dormantFolderReads.has(tab.id) ? [null] : [])
-      : tab.status !== 'completed' && tab.status !== 'crashed' ? [tab.sessionCwd ?? null] : []),
+    // A dormant CLI may have only a saved checkout path. Keep it protected even before its first restart.
+    liveSessionFolders: () => tabsState.tabs.flatMap((tab) => {
+      if (tab.status !== 'dormant') return tab.status !== 'completed' && tab.status !== 'crashed' ? [tab.sessionCwd ?? null] : []
+      if (dormantFolderReads.has(tab.id)) return [null]
+      const folder = tab.sessionCwd ?? tab.launchWorktreePath
+      return folder ? [folder] : []
+    }),
     // Discarding saves a copy of each tracked file here first, and sends untracked files to the Recycle Bin (never deletes them outright).
     snapshotDirectory: join(app.getPath('userData'), 'git-discarded'),
     trash: (absolutePath) => shell.trashItem(absolutePath),
@@ -2759,6 +2761,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.cli && tab.otherCliConfig && Object.keys(tab.otherCliConfig).length > 0 ? { otherCliConfig: tab.otherCliConfig } : {}),
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
           ...(tab.launchWorktreePath ? { launchWorktreePath: tab.launchWorktreePath } : {}),
+          ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
           ...(tab.renamePending ? { renamePending: true as const } : {}),
@@ -3886,6 +3889,8 @@ async function startSessionTab(
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
   sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+    /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
+    newWorktree?: true
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
     /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
@@ -4400,7 +4405,7 @@ function savedSessionsIn(profileId: string): number {
 /** Why this tab cannot start where it would start, or null when it can. Checked before a start stops anything. */
 async function tabFolderProblem(tab: DesktopSessionTab, profile: WorkspaceProfile): Promise<SessionFolderMissing | null> {
   if (tab.remote) return null
-  // A worktree the desktop made is known only from where Copilot last ran the session.
+  // A Copilot worktree without an explicit path is known only from where Copilot last ran the session.
   const sessionId = managedTabs.get(tab.id)?.session.lastSessionId ?? tab.lastSessionId
   const recordedCwd = !tab.cli && !tab.sideChat && tab.launchWorktree && !tab.launchWorktreePath && sessionId
     ? await storedSessionCwd(copilotSessionRoot(process.env), sessionId).catch(() => null)
@@ -4625,13 +4630,13 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
   return session
 }
 
-/** A new tab that runs another CLI in the project folder, or in an existing worktree of the project. */
+/** A new tab that runs another CLI in the project folder or a new or existing linked worktree. */
 async function startOtherCliTab(
   profile: WorkspaceProfile,
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { scheduledSpawn?: typeof spawnNodePty; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { scheduledSpawn?: typeof spawnNodePty; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
@@ -4640,7 +4645,18 @@ async function startOtherCliTab(
   // A side chat keeps only its parent's model and effort.
   const otherCliConfig = side ? side.config : profile.otherCli?.[cli]
   if (profile.wsl) throw new Error('Use a Linux CLI in a WSL workspace.')
-  const cwd = worktreeRoot ?? profile.path
+  let cwd = worktreeRoot ?? profile.path
+  let createdName: string | undefined
+  const launchFailure = (error: unknown): unknown => createdName
+    ? new Error(`Created worktree and branch ${createdName} at ${cwd}, but could not start ${label}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+    : error
+  const checkLaunch = (): void => {
+    if (shuttingDown()) throw new Error('The app is shutting down or updating')
+    if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
+    assertWorkspaceListed(profile)
+    if (side) assertSideChatParent(side.parentTabId)
+  }
   const id = `tab-${nextTabSequence++}`
   pendingSessionCreations++
   let resolution: AgentCliResolution
@@ -4657,13 +4673,25 @@ async function startOtherCliTab(
       resolution = side.resolution
       configArgs = side.launchArgs
     } else {
-    resolution = await otherCliLaunchResolution(cli)
-    if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
-    if (options.scheduledSpawn && cli === 'antigravity' && !helpListsFlag(await otherCliHelp(resolution) ?? '', '--prompt-interactive'))
-      throw new LaunchBlocked('Antigravity needs --prompt-interactive support.')
-    configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
-    // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
-    configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
+      resolution = await otherCliLaunchResolution(cli)
+      if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
+      if (options.scheduledSpawn && cli === 'antigravity' && !helpListsFlag(await otherCliHelp(resolution) ?? '', '--prompt-interactive'))
+        throw new LaunchBlocked('Antigravity needs --prompt-interactive support.')
+      configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
+      if (options.newWorktree) {
+        checkLaunch()
+        const name = worktreeNameFor(titleOverride || label)
+        cwd = await createLocalSessionWorktree(name, {
+          cwd: profile.path, env: process.env, worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
+        })
+        createdName = name
+        checkLaunch()
+        const linked = await resolveLinkedWorktree(profile.path, cwd)
+        if (!linked || linked.branch !== name) throw new Error('Could not verify the new worktree in this project')
+        cwd = linked.root
+        worktreeRoot = cwd
+      }
+      configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
     }
     inlineCodex = await supportsCodexInline(resolution)
     if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
@@ -4697,22 +4725,18 @@ async function startOtherCliTab(
       void quotaSpawn.cleanupFiles().catch(() => {})
     }
     if (error instanceof OtherCliSettingsError) throw new Error(`${error.message} Change this workspace's ${label} settings in Settings, then try again.`)
-    throw error
+    throw launchFailure(error)
   } finally { pendingSessionCreations-- }
   // Recheck synchronously after ALL awaits: another creation or a shutdown may have completed during setup.
   try {
-    if (shuttingDown()) throw new Error('The app is shutting down or updating')
-    if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
-    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
-    assertWorkspaceListed(profile)
-    if (side) assertSideChatParent(side.parentTabId)
+    checkLaunch()
   } catch (error) {
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
     }
-    throw error
+    throw launchFailure(error)
   }
 
   // Claude Code takes the id of a new session. The other CLIs pick their own ids. A Codex side chat resumes the fork it
@@ -4743,6 +4767,7 @@ async function startOtherCliTab(
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
       canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
+      ...(createdName ? { ownsLaunchWorktree: true as const } : {}),
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
       ...(side ? {
@@ -4758,7 +4783,7 @@ async function startOtherCliTab(
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
     }
-    throw error
+    throw launchFailure(error)
   }
   if (!side) meetingTabTags.set(meetingTag, id)
   if (quotaSpawn) {
@@ -4816,7 +4841,7 @@ async function startOtherCliTab(
     broadcastState()
     refreshMenus()
     persistProfileTabs()
-    throw error
+    throw launchFailure(error)
   }
   persistProfileTabs()
   return snapshot()
@@ -4878,10 +4903,11 @@ async function createSessionWithAttachments(title: string | null = null, options
   return createSessionTab(withSessionChoices(activeWorkspaceProfile(desktopConfig), options), 'new', null, selection.filePaths.slice(0, 20), null, title, dialogChoices(options))
 }
 
-/** The new-session dialog's Local Overrides and existing-worktree choices, as createSessionTab takes them. */
-function dialogChoices(options: NewSessionOptions): { privateOverrides?: boolean; worktreePath?: string; cli?: OtherCli } {
+/** The new-session dialog's per-tab choices, as createSessionTab takes them. */
+function dialogChoices(options: NewSessionOptions): { privateOverrides?: boolean; worktreePath?: string; cli?: OtherCli; newWorktree?: true } {
   return {
     ...(options.cli === undefined ? {} : { cli: options.cli }),
+    ...(options.cli && options.worktree ? { newWorktree: true } : {}),
     ...(options.sharedOverrides === undefined ? {} : { privateOverrides: !options.sharedOverrides }),
     ...(options.worktreePath === undefined ? {} : { worktreePath: options.worktreePath }),
   }
@@ -4892,7 +4918,6 @@ function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessio
   // A WSL worktree session is started by startWslWorktreeSession, in a workspace of its own. Anything else that reaches
   // here asking for one would otherwise start in the project folder without saying so.
   if (profile?.wsl && (options.worktree || options.worktreePath)) throw new Error('WSL workspaces do not support worktree sessions.')
-  if (!profile?.wsl) assertLocalSessionOptions(options)
   const worktree = options.worktreePath !== undefined ? false : options.worktree
   if (!profile || worktree === undefined) return profile
   return { ...profile, launch: { ...profile.launch, worktree } }
@@ -11027,12 +11052,18 @@ async function askToRemoveWorktree(state: DesktopWorktreeState): Promise<boolean
  * existing worktree the session was started in, a side chat's folder and one another open tab uses are left alone.
  */
 function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
-  const folder = tab.worktree?.path
-  if (!folder || tab.launchWorktree !== true || tab.launchWorktreePath || tab.sideChat || tab.remote) return
+  const folder = ownedSessionWorktree(tab)
+  if (!folder) return
   if (desktopConfig.worktreeCleanup === 'keep') return
   const log = (message: string): void => { void writeAppLog(message).catch(() => {}) }
   worktreeCleanupQueue = worktreeCleanupQueue.then(async () => {
     if (shuttingDown() || await openTabUsesFolder(folder)) return
+    if (tab.cli) {
+      // Dormant tabs may only have a saved path. Verify it still names a linked checkout of this project.
+      const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
+      const linked = profile && !profile.wsl && await resolveLinkedWorktree(profile.path, folder)
+      if (!linked || !samePath(linked.root, folder)) return
+    }
     const executable = await resolveGitExecutable()
     if (!executable) return
     const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
@@ -11676,6 +11707,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
       canFork: sideCli || profile.wsl ? false : otherCliCanFork(candidate.cli),
       privateOverrides: candidate.privateOverrides === true,
       launchWorktree: false,
+      ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !sideCli ? { ownsLaunchWorktree: true as const } : {}),
       ...(candidate.launchWorktreePath ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
       autoTitle: false,
       ...(sideCli ? {
@@ -11834,7 +11866,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
     if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
     // What the repair changes, put back if the change cannot be saved; everything else about the tabs is left as it is then.
     // Taken when the write runs, and put back only once the repair was applied, so nothing saved meanwhile is undone.
-    type RepairedFields = { [K in 'moveOnResume' | 'launchWorktree' | 'launchWorktreePath' | 'folderMissing']: DesktopSessionTab[K] | undefined }
+    type RepairedFields = { [K in 'moveOnResume' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'folderMissing']: DesktopSessionTab[K] | undefined }
     let fieldsBefore = new Map<string, RepairedFields>()
     let unrestoredBefore: ReturnType<typeof unrestoredProfileTabs.get>
     let profileBefore = { path: currentProfile.path, name: currentProfile.name }
@@ -11847,7 +11879,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         const before = fieldsBefore.get(candidate.id)
         if (!before) return candidate
-        const { moveOnResume: _move, launchWorktree: _made, launchWorktreePath: _chosen, folderMissing: _missing, ...rest } = candidate
+        const { moveOnResume: _move, launchWorktree: _made, launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, folderMissing: _missing, ...rest } = candidate
         return { ...rest, ...Object.fromEntries(Object.entries(before).filter(([, value]) => value !== undefined)) } as DesktopSessionTab
       }) }
       if (unrestoredBefore) unrestoredProfileTabs.set(currentProfile.id, unrestoredBefore)
@@ -11865,7 +11897,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
         throw new Error(`${again.path} is already the folder of another workspace.`)
       }
       fieldsBefore = new Map(tabsState.tabs.filter((candidate) => candidate.workspaceProfileId === currentProfile.id)
-        .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, folderMissing: candidate.folderMissing }]))
+        .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, ownsLaunchWorktree: candidate.ownsLaunchWorktree, folderMissing: candidate.folderMissing }]))
       unrestoredBefore = unrestoredProfileTabs.get(currentProfile.id)
       profileBefore = { path: currentProfile.path, name: currentProfile.name }
       applied = true
@@ -11888,7 +11920,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
       } else if (again.kind === 'worktree') {
         tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.id !== tabId) return candidate
-          const { launchWorktreePath: _chosen, folderMissing: _missing, ...rest } = candidate
+          const { launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, folderMissing: _missing, ...rest } = candidate
           // It runs in the folder chosen from now on, never in a new worktree of the desktop's, even on a fresh restart.
           return { ...rest, launchWorktree: false, ...(again.worktree ? { launchWorktreePath: again.worktree } : {}),
             ...(copilotTab(candidate) ? { moveOnResume: true as const } : {}) }

@@ -421,7 +421,10 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
       ...(!isOtherCli(tab.cli) && tab.moveOnResume === true ? { moveOnResume: true as const } : {}),
       ...(typeof tab.launchWorktree === 'boolean' ? { launchWorktree: tab.launchWorktree } : {}),
       ...(typeof tab.launchWorktreePath === 'string' && tab.launchWorktreePath.length > 0 && tab.launchWorktreePath.length <= 4_096
-        ? { launchWorktreePath: tab.launchWorktreePath } : {}),
+        ? {
+          launchWorktreePath: tab.launchWorktreePath,
+          ...(cliFields.cli && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const } : {}),
+        } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
       ...(sideChat ? {

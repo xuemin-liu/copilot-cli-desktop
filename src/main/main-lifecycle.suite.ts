@@ -47,6 +47,8 @@ interface Harness {
   }[]
   /** Settles once every worktree cleanup started by a tab close has finished. */
   worktreeCleanups(): Promise<void>
+  gitSessionFolders(): Array<string | null>
+  failMeetingSetup(): void
   refreshAppMenu(): void
   /** The folder path a File tab is watched for, or null. */
   watchedFile(id: string): string | null
@@ -1419,6 +1421,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           promptClose(window, result) { dialog.showMessageBox = () => result; return promptForWindowClose(window); },
           answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (owner, options) => { asked.push(options ?? owner); await beforeAnswer?.(); return { response }; }; return asked; },
           worktreeCleanups: () => worktreeCleanupQueue,
+          gitSessionFolders: () => gitServiceInstance().options.liveSessionFolders(),
+          failMeetingSetup() { otherCliMeetingArgs = async () => { throw new Error('Meeting setup failed') } },
           dismissClosePrompt: dismissClosePromptForUpdate,
           quitPendingOnPrompt: () => quitAfterClosePrompt,
           updateError: recoverUpdateAttempt,
@@ -7538,14 +7542,99 @@ test('a new session can choose its own worktree over the project setting, either
     await harness.request('desktop:create-tab', null, profile.id, 'Project default')
     assert.ok(harness.spawns[3]!.args.some((arg) => arg.startsWith('--worktree=')), 'no choice: the project setting applies')
     await assert.rejects(async () => harness.request('desktop:create-tab', null, profile.id, 'Bad', { worktree: 'yes' }), /Invalid session options/)
-    // Another CLI gets a new worktree only in a WSL project, where the worktree is a workspace of its own. Here it is refused
-    // before anything starts, with or without a named project.
-    const started = harness.spawns.length
-    for (const cli of ['claude', 'codex', 'antigravity']) {
-      await assert.rejects(async () => harness.request('desktop:create-tab', null, profile.id, 'Other', { cli, worktree: true }), /Invalid session options/)
-      await assert.rejects(async () => harness.request('desktop:create-tab', null, undefined, 'Other', { cli, worktree: true }), /Invalid session options/)
+  })
+})
+
+test('other CLIs create a worktree only on request, restart there and clean up only their own checkout', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { repo, plain } = await worktreeRepository(directory, git.path)
+    const { profile } = configure(h, repo)
+    profile.launch = { ...profile.launch, worktree: true }
+    h.createTestWindow()
+    h.mockOtherCliSideChat()
+    h.mockMeetingArgs([])
+    for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+      const ordinary = await h.request('desktop:create-tab', null, profile.id, 'Default', { cli })
+      assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, repo))
+      await h.request('desktop:close-tab', ordinary.activeTabId)
+      const opened = await h.request('desktop:create-tab', null, cli === 'codex' ? undefined : profile.id, 'Fix it', { cli, worktree: true })
+      const tab = opened.tabs.find(entry => entry.id === opened.activeTabId)!
+      const path = tab.launchWorktreePath!
+      assert.equal(tab.ownsLaunchWorktree, true)
+      assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, path))
+      assert.ok(!h.spawns.at(-1)!.args.some(arg => arg.startsWith('--worktree')))
+      assert.match(plain(path, 'branch', '--show-current').trim(), /^desktop-fix-it-[0-9a-f]{6}$/)
+      assert.equal((await readFile(join(path, 'a.txt'), 'utf8')).trim(), 'one')
+      await h.request('desktop:restart-tab', tab.id)
+      assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, path))
+      await h.flushConfig()
+      const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs.find(entry => entry.title === 'Fix it')!
+      assert.equal(saved.ownsLaunchWorktree, true)
+      assert.equal(saved.launchWorktreePath, path)
+      const shared = await h.request('desktop:create-tab', null, profile.id, 'Existing', { cli, worktreePath: path })
+      const other = shared.tabs.find(entry => entry.id === shared.activeTabId)!
+      assert.equal(other.ownsLaunchWorktree, undefined)
+      await h.request('desktop:close-tab', other.id)
+      await h.worktreeCleanups()
+      assert.ok(existsSync(path))
+      await h.request('desktop:close-tab', tab.id)
+      await h.worktreeCleanups()
+      assert.equal(existsSync(path), false)
     }
-    assert.equal(harness.spawns.length, started)
+  })
+})
+
+test('other CLI worktree launch errors never fall back and identify a preserved checkout', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.createTestWindow()
+    h.mockOtherCliSideChat()
+    const open = () => h.request('desktop:create-tab', null, profile.id, null, { cli: 'claude', worktree: true })
+    await assert.rejects(open, /Could not create session worktree/)
+    profile.path = (await worktreeRepository(directory, git.path)).repo
+    h.failMeetingSetup()
+    await assert.rejects(open, /desktop-claude-code-[0-9a-f]{6} at .*project\.worktrees.*Meeting setup failed/)
+    assert.equal((await readdir(profile.path + '.worktrees')).length, 1)
+    assert.equal(h.spawns.length, 0)
+  })
+})
+
+test('a dormant other CLI protects its owned worktree, resumes there and drops ownership on repair', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { repo, plain } = await worktreeRepository(directory, git.path)
+    const name = 'desktop-test-123abc'
+    const path = join(repo + '.worktrees', name)
+    plain(repo, 'worktree', 'add', '-q', '-b', name, path)
+    const { profile } = configure(h, repo)
+    profile.tabs = [
+      { title: 'Owned', cli: 'claude', lastSessionId: null, launchWorktreePath: path, ownsLaunchWorktree: true },
+      { title: 'Shown', lastSessionId: null, active: true },
+    ]
+    h.createTestWindow()
+    h.mockOtherCliSideChat()
+    h.mockMeetingArgs([])
+    await h.restore()
+    const tab = (await h.request('desktop:get-state')).tabs[0]!
+    assert.equal(tab.status, 'dormant')
+    assert.equal(tab.ownsLaunchWorktree, true)
+    assert.ok(h.gitSessionFolders().includes(path))
+    await h.request('desktop:restart-tab', tab.id)
+    assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, path))
+    await h.request('desktop:unload-tab', tab.id)
+    plain(repo, 'worktree', 'remove', path)
+    await assert.rejects(async () => h.request('desktop:restart-tab', tab.id), /worktree|folder/i)
+    h.chooseFolder(repo)
+    h.answerMessageBoxes(0)
+    const repaired = await h.request('desktop:choose-tab-folder', tab.id)
+    assert.equal(repaired.tabs[0]!.ownsLaunchWorktree, undefined)
+    assert.equal(repaired.tabs[0]!.launchWorktreePath, undefined)
+    assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, repo))
   })
 })
 
@@ -8477,13 +8566,7 @@ test('a fan-out labels and waits on exactly the tabs it created, even when an or
   }
 })
 
-/**
- * A worktree session as the desktop starts one, with real git: the project folder holds a repository, the CLI is told
- * `--worktree=<name>`, and the worktree it would make is made here, at `<repo>.worktrees\<name>`, before the session
- * reports running there.
- */
-async function startWorktreeSession(harness: Harness, directory: string, git: string): Promise<{ tabId: string; repo: string; worktree: string; name: string }> {
-  const { execFileSync } = await import('node:child_process')
+async function worktreeRepository(directory: string, git: string) {
   const globalConfig = join(directory, 'gitconfig')
   writeFileSync(globalConfig, '[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n')
   const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' }
@@ -8496,6 +8579,16 @@ async function startWorktreeSession(harness: Harness, directory: string, git: st
     plain(repo, 'add', '.')
     plain(repo, 'commit', '-q', '-m', 'init')
   }
+  return { repo, plain }
+}
+
+/**
+ * A worktree session as the desktop starts one, with real git: the project folder holds a repository, the CLI is told
+ * `--worktree=<name>`, and the worktree it would make is made here, at `<repo>.worktrees\<name>`, before the session
+ * reports running there.
+ */
+async function startWorktreeSession(harness: Harness, directory: string, git: string): Promise<{ tabId: string; repo: string; worktree: string; name: string }> {
+  const { repo, plain } = await worktreeRepository(directory, git)
   const before = harness.spawns.length
   const opened = await harness.request('desktop:create-tab', 'new', (await harness.request('desktop:get-state')).activeProfileId, 'Fix it', { worktree: true }) as DesktopState
   const tabId = opened.activeTabId!
