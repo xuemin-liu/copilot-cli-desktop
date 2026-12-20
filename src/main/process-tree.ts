@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { runProbe } from './background-exec.js'
 import { startPosixProcessWatchdog } from './posix-process-watchdog.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { startWindowsProcessWatchdog, type ProcessWatchdogLease } from './windows-process-watchdog.js'
@@ -9,8 +10,8 @@ export async function ownedProcessIds(rootPid: number): Promise<Set<number>> {
   if (!Number.isSafeInteger(rootPid) || rootPid <= 1) return new Set()
   try {
     const result = process.platform === 'win32'
-      ? await promisify(execFile)(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
-        "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"], { windowsHide: true, timeout: 15_000, maxBuffer: 1024 * 1024 })
+      ? await runProbe(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
+        "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"], { env: process.env, windowsHide: true, timeout: 15_000, maxBuffer: 1024 * 1024 })
       : await promisify(execFile)('/bin/ps', ['-axo', 'pid=,ppid='], { timeout: 5_000, maxBuffer: 1024 * 1024 })
     return processDescendants(result.stdout, rootPid)
   } catch { return new Set() }
