@@ -1,5 +1,5 @@
 import { open, stat } from 'node:fs/promises'
-import { statSync } from 'node:fs'
+import { statSync, type BigIntStats } from 'node:fs'
 import { parsePermissionChangedEvent, type SessionPermissionMode } from './permission-modes.js'
 import { sameActivityDetail, type ActivityDetail } from './activity-label.js'
 import { SessionActivityTracker, type SessionActivity } from './session-activity.js'
@@ -9,12 +9,21 @@ const MAX_PENDING_RECORD_BYTES = 8 * 1024 * 1024
 
 interface SessionLogBoundary { size: number; identity: string }
 
+// Adjacent Windows file IDs can round to the same Number. Only byte offsets need to be numbers.
+function logBoundary(info: BigIntStats): SessionLogBoundary {
+  if (!info.isFile()) throw new Error('Session log is not a regular file')
+  const size = Number(info.size)
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid session log size')
+  return { size, identity: `${info.dev}:${info.ino}` }
+}
+
+export async function statSessionLog(path: string): Promise<SessionLogBoundary> {
+  return logBoundary(await stat(path, { bigint: true }))
+}
+
 /** Snapshot the existing bytes of a regular session log without reading its contents. */
 export function readSessionLogBoundary(path: string): SessionLogBoundary | null {
-  try {
-    const info = statSync(path)
-    return info.isFile() ? { size: info.size, identity: `${info.dev}:${info.ino}` } : null
-  } catch { return null }
+  try { return logBoundary(statSync(path, { bigint: true })) } catch { return null }
 }
 
 function isMissing(error: unknown): boolean {
@@ -86,7 +95,7 @@ export class SessionPermissionMonitor {
   private async initialize(): Promise<void> {
     if (this.stopped || this.timer) return
     this.historyBoundary = typeof this.replayHistory === 'number' ? this.replayHistory
-      : this.replayHistory ? await stat(this.path).then(info => info.size, error => { if (isMissing(error)) return 0; throw error }) : 0
+      : this.replayHistory ? await statSessionLog(this.path).then(info => info.size, error => { if (isMissing(error)) return 0; throw error }) : 0
     this.seeding = this.historyBoundary > 0
     await this.poll()
     this.finishSeeding()
@@ -167,16 +176,14 @@ export class SessionPermissionMonitor {
   }
 
   private async readAppendedEvents(): Promise<void> {
-    let size: number
-    let identity: string
+    let boundary: SessionLogBoundary
     try {
-      const info = await stat(this.path)
-      size = info.size
-      identity = `${info.dev}:${info.ino}`
+      boundary = await statSessionLog(this.path)
     } catch (error) {
       if (isMissing(error)) return
       throw error
     }
+    const { size, identity } = boundary
     const replaced = this.fileIdentity !== null && this.fileIdentity !== identity
     this.fileIdentity = identity
     if (replaced || size < this.offset) {
@@ -186,15 +193,22 @@ export class SessionPermissionMonitor {
       this.discardPartialRecord = false
       this.historyBoundary = size
       this.replayingTruncation = !replaced
-      if (replaced) this.seeding = true
+      if (replaced) {
+        this.seeding = true
+        this.seededMode = null
+      }
       this.activity.reset()
       this.onReset(replaced ? 'event-log-replaced' : 'event-log-truncated')
       if (replaced || !this.seeding) this.onActivity(null)
       this.publishDetail()
       this.publishCwd()
     }
-    if (size === this.offset) return
+    if (size > this.offset) await this.readThrough(size)
+    // A replacement can sit idle indefinitely, including when the new log is empty.
+    if (this.offset >= this.historyBoundary) this.finishSeeding()
+  }
 
+  private async readThrough(size: number): Promise<void> {
     const file = await open(this.path, 'r')
     try {
       while (!this.stopped && this.offset < size) {
@@ -227,9 +241,9 @@ export class SessionPermissionMonitor {
       const live = bufferStart + start >= this.historyBoundary
       if (live) this.finishSeeding()
       if (line) this.onRecord(line, live, bufferStart + end + 1)
-      // A record that was partial at attachment is still history when its newline arrives later.
-      if (!live && !this.seeding && !this.replayingTruncation) { start = end + 1; continue }
-      const activity = this.activity.consume(line)
+      // A record completed after replay can change the folder or mode, but cannot start a live turn.
+      const historicalTail = !live && !this.seeding && !this.replayingTruncation
+      const activity = this.activity.consume(line, historicalTail ? 'folder-only' : 'all')
       if (!this.seeding && activity !== undefined) this.onActivity(activity)
       this.publishDetail()
       this.publishCwd()

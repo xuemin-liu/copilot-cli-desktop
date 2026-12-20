@@ -11,7 +11,7 @@ import { build } from 'esbuild'
 import { detectApprovalPrompt } from './approval-heuristic.js'
 import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
-import type { DesktopState, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
+import type { DesktopState, FanOutResult, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
 import { MigrationService } from './migration-service.js'
 import { readMigrationArchive, writeMigrationArchive } from './migration-archive.js'
 import { fileEntry } from './migration-inventory.js'
@@ -8481,9 +8481,68 @@ test('project Local Overrides are separate from legacy CLI tab preferences', asy
 }))
 
 
+// Preparing a worktree launch and discovering its folder can each be slow on a busy runner.
+// The app's folder deadline starts only once the tab has been created.
+const FAN_OUT_TEST_WAIT_MS = 30_000
+
+function startTestFanOut(harness: Harness, directory: string, profile: WorkspaceProfile, label: string, count: number,
+  holdPlan: Promise<void> = Promise.resolve()) {
+  const before = harness.spawns.length
+  const memberFolders = async () => (await harness.request('desktop:get-state')).tabs
+    .filter(tab => tab.fanOutLabel === label).map(tab => tab.sessionCwd)
+  const foldersAtPlan: ReturnType<typeof memberFolders>[] = []
+  harness.blockSpawnPlanWhen(candidate => {
+    if (!candidate.launch.worktree) return false
+    // Snapshot at plan entry. By the time the PTY actually spawns, a late report could hide a premature launch.
+    foldersAtPlan.push(memberFolders())
+    return true
+  }, holdPlan)
+  const result = harness.request<FanOutResult>('desktop:fan-out', profile.id, label, count)
+  let ended: string | undefined
+  void result.then(value => { ended = value.stopped ?? 'Fan-out finished before all folders were reported' },
+    error => { ended = String(error) })
+  const waitForProgress = <T>(read: () => T | Promise<T>, done: (value: T) => boolean, description: string) =>
+    waitFor(read, value => {
+      if (done(value)) return true
+      if (ended !== undefined) assert.fail(ended)
+      return false
+    }, description, FAN_OUT_TEST_WAIT_MS)
+
+  async function reportFolders(): Promise<string[]> {
+    const folders: string[] = []
+    for (let index = 0; index < count; index++) {
+      // Keep spawn environments out of timeout messages.
+      const { names, registered } = await waitForProgress(async () => ({
+        names: harness.spawns.slice(before).flatMap(spawn => spawn.args.filter(arg => arg.startsWith('--worktree='))),
+        registered: (await memberFolders()).length,
+      }), state => state.names.length > index && state.registered > index, `fan-out launch ${index + 1} of ${count}`)
+      assert.equal(names.length, index + 1)
+      assert.equal(registered, index + 1)
+      assert.deepEqual(await foldersAtPlan[index], folders, 'each previous folder was known before the next launch')
+      if (index === 0) {
+        // Hold the first report back for more than two polls after registration.
+        await pause(600)
+        assert.equal(foldersAtPlan.length, 1, 'the second waits for the first to report its folder')
+      }
+      const cwd = join(directory, 'project.worktrees', names[index]!.slice('--worktree='.length))
+      const sessionId = randomUUID()
+      const sessionDirectory = join(directory, 'session-state', sessionId)
+      await mkdir(sessionDirectory, { recursive: true })
+      await writeFile(join(sessionDirectory, 'events.jsonl'), JSON.stringify({
+        type: 'session.start', data: { sessionId, startTime: new Date().toISOString(), context: { cwd } },
+      }) + '\n')
+      await waitForProgress(async () => (await memberFolders())[index], folder => folder === cwd, `folder for session ${index + 1}`)
+      folders.push(cwd)
+    }
+    return folders
+  }
+  const waitForFirstPlan = () => waitForProgress(() => foldersAtPlan.length, n => n > 0, 'first worktree plan')
+  return { result, reportFolders, waitForFirstPlan }
+}
+
 test('a fan-out starts sessions one after another in their own worktrees, each only after the previous one reported its folder', async () => {
   const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-  process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = String(FAN_OUT_TEST_WAIT_MS)
   try {
     await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
@@ -8492,33 +8551,14 @@ test('a fan-out starts sessions one after another in their own worktrees, each o
         supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] })
       await harness.createMain()
       const before = harness.spawns.length
-      // The CLI writes each session's log with its folder; the fan-out waits for that before the next spawn.
-      const report = async (index: number): Promise<string> => {
-        const spawn = harness.spawns[before + index]!
-        const name = spawn.args.find((arg) => arg.startsWith('--worktree='))!.slice('--worktree='.length)
-        const sessionId = `${String(index + 1).repeat(8)}-${String(index + 1).repeat(4)}-4${String(index + 1).repeat(3)}-8${String(index + 1).repeat(3)}-${String(index + 1).repeat(12)}`
-        const sessionDirectory = join(directory, 'session-state', sessionId)
-        await mkdir(sessionDirectory, { recursive: true })
-        await writeFile(join(sessionDirectory, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: { sessionId, startTime: new Date().toISOString(), context: { cwd: join(directory, 'project.worktrees', name) } } }) + '\n')
-        return name
-      }
-      const fanOut = harness.request('desktop:fan-out', profile.id, 'fan-out · fix login', 3) as Promise<{ tabIds: string[]; requested: number; stopped: string | null; label: string }>
-      for (let attempt = 0; attempt < 50 && harness.spawns.length < before + 1; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-      assert.equal(harness.spawns.length, before + 1, 'only the first session has started')
-      await new Promise((resolve) => setTimeout(resolve, 600))
-      assert.equal(harness.spawns.length, before + 1, 'the second waits for the first to report its folder')
-      const first = await report(0)
-      for (let attempt = 0; attempt < 100 && harness.spawns.length < before + 2; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-      assert.equal(harness.spawns.length, before + 2, 'the second started once the first reported')
-      const second = await report(1)
-      for (let attempt = 0; attempt < 100 && harness.spawns.length < before + 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-      assert.equal(harness.spawns.length, before + 3)
-      const third = await report(2)
-      const result = await fanOut
+      const fanOut = startTestFanOut(harness, directory, profile, 'fan-out · fix login', 3)
+      const folders = await fanOut.reportFolders()
+      const result = await fanOut.result
       assert.equal(result.stopped, null, result.stopped ?? '')
       assert.equal(result.tabIds.length, 3)
       assert.equal(result.requested, 3)
-      assert.equal(new Set([first, second, third]).size, 3, 'three distinct worktree names')
+      assert.equal(harness.spawns.length, before + 3)
+      assert.equal(new Set(folders).size, 3, 'three distinct worktree names')
       for (const spawn of harness.spawns.slice(before)) {
         assert.ok(spawn.args.some((arg) => arg.startsWith('--worktree=desktop-')), spawn.args.join(' '))
         assert.ok(!spawn.args.some((arg) => arg.startsWith('--session-id=')))
@@ -8528,7 +8568,7 @@ test('a fan-out starts sessions one after another in their own worktrees, each o
       const started = state.tabs.filter((tab) => result.tabIds.includes(tab.id))
       assert.deepEqual(started.map((tab) => tab.fanOutLabel), ['fan-out · fix login', 'fan-out · fix login', 'fan-out · fix login'])
       assert.deepEqual(started.map((tab) => tab.title), ['desktop-lifecycle-unit 1/3', 'desktop-lifecycle-unit 2/3', 'desktop-lifecycle-unit 3/3'].map((title) => title.replace('desktop-lifecycle-unit', profile.name)))
-      assert.ok(started.every((tab) => tab.sessionCwd), 'every session reported its folder')
+      assert.deepEqual(started.map(tab => tab.sessionCwd), folders, 'every session reported its own folder')
     })
   } finally {
     if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
@@ -8567,7 +8607,7 @@ test('a fan-out stops, and says so, when a session does not report its folder in
 
 test('a fan-out labels and waits on exactly the tabs it created, even when an ordinary tab is created at the same time', async () => {
   const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-  process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = String(FAN_OUT_TEST_WAIT_MS)
   try {
     await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
@@ -8575,41 +8615,30 @@ test('a fan-out labels and waits on exactly the tabs it created, even when an or
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
         supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] })
       await harness.createMain()
-      const before = harness.spawns.length
       // Only the fan-out's worktree launch waits on its spawn plan; an ordinary New session, started while it waits,
       // registers first. A member chosen as "the first tab not seen before" would be that ordinary tab.
       const known = new Set((await harness.request('desktop:get-state')).tabs.map((tab) => tab.id))
       let release!: () => void
-      harness.blockSpawnPlanWhen((candidate) => candidate.launch.worktree === true, new Promise<void>((resolve) => { release = resolve }))
-      const fanOut = harness.request('desktop:fan-out', profile.id, 'fan-out · exact', 2) as Promise<{ tabIds: string[]; stopped: string | null }>
-      await new Promise((resolve) => setTimeout(resolve, 50))
-      const ordinaryState = await (harness.request('desktop:create-tab', 'new', profile.id) as Promise<DesktopState>)
-      const ordinaryTab = ordinaryState.tabs.find((tab) => !known.has(tab.id))!
-      assert.ok(ordinaryTab && !ordinaryTab.title.includes('/'), 'the ordinary tab registered while the fan-out member was still being prepared')
-      release()
-      // The fan-out's spawns carry worktree names; report a folder for each as the CLI would.
-      const report = async (spawnIndex: number, digit: string): Promise<void> => {
-        for (let attempt = 0; attempt < 100 && harness.spawns.length <= spawnIndex; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-        const spawn = harness.spawns[spawnIndex]!
-        const name = spawn.args.find((arg) => arg.startsWith('--worktree='))!.slice('--worktree='.length)
-        const sessionId = `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`
-        await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
-        await writeFile(join(directory, 'session-state', sessionId, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: { sessionId, startTime: new Date().toISOString(), context: { cwd: join(directory, 'project.worktrees', name) } } }) + '\n')
-      }
-      const fanOutSpawns = () => harness.spawns.map((spawn, index) => [spawn, index] as const).filter(([spawn, index]) => index >= before && spawn.args.some((arg) => arg.startsWith('--worktree=')))
-      for (let attempt = 0; attempt < 100 && fanOutSpawns().length < 1; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-      await report(fanOutSpawns()[0]![1], '5')
-      for (let attempt = 0; attempt < 100 && fanOutSpawns().length < 2; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
-      await report(fanOutSpawns()[1]![1], '6')
-      const result = await fanOut
+      const holdPlan = new Promise<void>(resolve => { release = resolve })
+      const fanOut = startTestFanOut(harness, directory, profile, 'fan-out · exact', 2, holdPlan)
+      let ordinaryId: string
+      try {
+        await fanOut.waitForFirstPlan()
+        const ordinaryState = await harness.request('desktop:create-tab', 'new', profile.id)
+        const ordinaryTab = ordinaryState.tabs.find(tab => !known.has(tab.id))
+        assert.ok(ordinaryTab && !ordinaryTab.title.includes('/'), 'the ordinary tab registered while the fan-out member was still being prepared')
+        ordinaryId = ordinaryTab.id
+      } finally { release() }
+      const folders = await fanOut.reportFolders()
+      const result = await fanOut.result
       assert.equal(result.stopped, null, result.stopped ?? '')
       assert.equal(result.tabIds.length, 2)
-      assert.ok(!result.tabIds.includes(ordinaryTab.id), 'the ordinary tab is not a member')
+      assert.ok(!result.tabIds.includes(ordinaryId), 'the ordinary tab is not a member')
       const state = await harness.request('desktop:get-state')
-      assert.equal(state.tabs.find((tab) => tab.id === ordinaryTab.id)?.fanOutLabel ?? null, null, 'the ordinary tab carries no label')
+      assert.equal(state.tabs.find((tab) => tab.id === ordinaryId)?.fanOutLabel ?? null, null, 'the ordinary tab carries no label')
       const members = state.tabs.filter((tab) => result.tabIds.includes(tab.id))
       assert.deepEqual(members.map((tab) => [tab.title, tab.fanOutLabel]), [[`${profile.name} 1/2`, 'fan-out · exact'], [`${profile.name} 2/2`, 'fan-out · exact']])
-      assert.ok(members.every((tab) => tab.sessionCwd), 'both members reported their folders')
+      assert.deepEqual(members.map(tab => tab.sessionCwd), folders, 'both members reported their own folders')
     })
   } finally {
     if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS

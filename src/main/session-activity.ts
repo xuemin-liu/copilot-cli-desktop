@@ -72,10 +72,16 @@ export class SessionActivityTracker {
   }
 
   /** undefined means unchanged; null explicitly clears unreliable activity. */
-  consume(line: string): SessionActivity | null | undefined {
+  consume(line: string, scope: 'all' | 'folder-only' = 'all'): SessionActivity | null | undefined {
     let event: ActivityEvent | null
     try { event = JSON.parse(line) } catch { return undefined }
     if (!event || typeof event !== 'object' || event.agentId || event.data?.parentToolCallId) return undefined
+    if (event.type === 'session.start' || event.type === 'session.resume') {
+      const cwd = event.data?.context?.cwd
+      if (typeof cwd === 'string' && cwd.length > 0 && cwd.length <= MAX_CWD_CHARS) this.sessionCwd = cwd
+      return undefined
+    }
+    if (scope === 'folder-only') return undefined
     const before = this.activity
     switch (event.type) {
       case 'assistant.turn_start':
@@ -122,12 +128,6 @@ export class SessionActivityTracker {
         this.endedWithoutResponse = false
         this.clearDetail()
         break
-      case 'session.start':
-      case 'session.resume': {
-        const cwd = event.data?.context?.cwd
-        if (typeof cwd === 'string' && cwd.length > 0 && cwd.length <= MAX_CWD_CHARS) this.sessionCwd = cwd
-        break
-      }
     }
     return this.activity !== before ? this.activity : undefined
   }
