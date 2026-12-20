@@ -39,8 +39,8 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
   clearBrowserHistory: () => ipcRenderer.invoke('desktop-settings:clear-browser-history'),
   clearMeetingPermissions: () => ipcRenderer.invoke('desktop-settings:clear-meeting-permissions'),
   updateWorkspaceDefaults: (edit) => ipcRenderer.invoke('desktop-settings:update-workspace-defaults', edit),
-  updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults) =>
-    ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults),
+  updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults, prVerificationMode) =>
+    ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults, prVerificationMode),
   removeWorkspaceProfile: (profileId) => ipcRenderer.invoke('desktop-settings:remove-workspace-profile', profileId),
   updateProvider: (provider) => ipcRenderer.invoke('desktop-settings:update-provider', provider),
   checkForUpdates: () => ipcRenderer.invoke('desktop-settings:check-for-updates'),

@@ -509,7 +509,7 @@ export interface MeetingStartReceipt {
 }
 export type MeetingRequestHandler = (tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
   startReceipt?: MeetingStartReceipt | null) => MeetingResponse | Promise<MeetingResponse>
-export type SeatReceiptHandler = (payload: Record<string, unknown>) => MeetingResponse | Promise<MeetingResponse>
+export type SeatReceiptHandler = (payload: Record<string, unknown>, channel: 'receipt' | 'progress') => MeetingResponse | Promise<MeetingResponse>
 
 /**
  * Outside agents' requests (`/guest/<command>`, meeting-guests.ts). Their tokens are not session tokens: a guest token
@@ -582,7 +582,10 @@ export class MeetingControlServer {
         const port = (server.address() as { port: number } | null)?.port
         // No CORS; reject browser-originated requests and DNS rebinding before authentication.
         if (request.headers.origin || request.headers.host !== `127.0.0.1:${port}`) { send(403, { ok: false, message: 'Forbidden' }); return }
-        if ((request.url ?? '') === '/pr-seat-receipt') { this.answerSeatReceipt(request, response, send); return }
+        if (request.url === '/pr-seat-receipt' || request.url === '/pr-seat-progress') {
+          this.answerSeatRequest(request, response, send, request.url === '/pr-seat-progress' ? 'progress' : 'receipt')
+          return
+        }
         if ((request.url ?? '').startsWith('/guest/')) { this.answerGuest(request, response, send); return }
         const tabId = this.caller(request.headers.authorization ?? '')
         if (!tabId) { send(401, { ok: false, message: 'This session is not known to the desktop. Resume it from the desktop.' }); return }
@@ -646,18 +649,18 @@ export class MeetingControlServer {
     }).catch((error) => { this.listening = null; throw error })
   }
 
-  private answerSeatReceipt(request: IncomingMessage, response: ServerResponse, send: (status: number, body: MeetingResponse) => void): void {
+  private answerSeatRequest(request: IncomingMessage, response: ServerResponse, send: (status: number, body: MeetingResponse) => void, channel: 'receipt' | 'progress'): void {
     const handler = this.onSeatReceipt
     if (!handler || request.method !== 'POST') {
       send(404, { ok: false, message: 'Seat receipt endpoint unavailable.' })
       return
     }
-    void readFields(request, 16_384).then(async (body) => {
+    void readFields(request, channel === 'progress' ? 8192 : 16_384).then(async (body) => {
       if (body === null) {
         send(400, { ok: false, message: 'Invalid seat receipt JSON payload.' })
         return
       }
-      const answer = await handler(body)
+      const answer = await handler(body, channel)
       if (!response.headersSent && !request.socket.destroyed) {
         send(answer.ok ? 200 : 400, answer)
       }

@@ -2311,6 +2311,19 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .meeting-strip-details-inflow { flex: none; max-height: 40vh; margin: 4px 8px; }
 .pr-test-evidence { display: grid; gap: 4px; padding-top: 6px; overflow-wrap: anywhere; }
 .pr-test-evidence .meeting-bar-button { margin: 2px; white-space: normal; text-align: left; }
+.pr-verification, .pr-verification-seat { display: grid; gap: 6px; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.pr-verification { padding-top: 6px; }
+.pr-verification .meeting-bar-quiet { color: #a7b5c7; }
+.pr-verification-seat { padding: 8px 10px; background: #121c29; border: 1px solid #2b384b; border-radius: 6px; }
+.pr-verification-seat dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(82px, 1fr)); margin: 0; gap: 6px; }
+.pr-verification-seat dt { font-size: 11px; color: #b7c6d8; }
+.pr-verification-seat dd { margin: 0; font-size: 14px; font-weight: 600; }
+.pr-verification-seat summary { cursor: pointer; color: #bfe3ff; }
+.pr-verification-seat ul { display: grid; gap: 4px; margin: 6px 0 0; padding: 0; }
+.pr-verification-seat li { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 6px; }
+.pr-test-passed { color: #a6e5bc; }
+.pr-test-failed { color: #ffc0c7; }
+.pr-test-blocked { color: #ffdca8; }
 .meeting-strip-section { display: flex; flex-direction: column; gap: 6px; }
 /* The bar rules size these along a row; stacked in a section they keep their own height. */
 .meeting-strip-details .meeting-strip-section > * { flex: none; }

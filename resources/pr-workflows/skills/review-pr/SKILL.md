@@ -32,6 +32,40 @@ This workflow applies to **any remote Git repository and PR/MR host** (GitHub, s
 
 ## 3. Review and comment contract
 
+### Verify each candidate before posting
+
+Use the verification depth in the launch brief. The standalone default is **Verified Review**. All modes keep the safety rules in section 2 and required validation in section 4. A mode gives no additional permissions.
+
+1. Read the changed implementation and its callers. Try to disprove the candidate. Check guards, contracts, realistic inputs, existing tests and whether the behavior predates this PR.
+2. **Quick Review** limits extra investigation to the diff and repository. Trace concrete inputs through a complete execution path. **Verified Review** also runs a focused test or creates a temporary reproduction when eligible. **Deep Review** adds relevant runtime, functional, integration and log checks where supported. Justify broader regression testing under section 4. Stop processes you started and allow time for cleanup and posting.
+3. Keep temporary tests out of the review checkout. In a managed round use the brief's `pr-verify.mjs` commands for disposable copies. Otherwise use fresh private copies of the pinned revisions in an allowed OS temp directory and remove them in a finally block. Never use nested worktrees, shared dependencies, credentials in test environments, commits or pushes. Install only locked dependencies in each copy if necessary. If access or setup fails, disclose it and continue within existing restrictions.
+4. For a regression, compare the same input, test and environment on the exact **base tip** and **PR head** whenever feasible. Check that a failure exercised the suspected path. A failed install, timeout or unavailable environment is inconclusive. State what could not be checked and why.
+
+| Base | PR | Interpretation |
+| --- | --- | --- |
+| Pass | Fail | Likely regression |
+| Fail | Fail | Possibly pre-existing. Compare the causes before attributing it to this PR. |
+| Pass | Pass | Regression not demonstrated by this test |
+| Fail | Pass | Possible improvement |
+
+5. Give each correctness finding independent evidence. Use **Reproduced** for a failure observed in execution, **Test-confirmed** for a failing automated test, or **Code-proven** when execution is impractical and a complete path establishes the defect. Show the concrete evidence and request a specific change. Keep the severity label first, as in this example.
+
+   ```text
+   Blocking: Opening an empty document crashes the editor
+   Evidence: Test-confirmed
+   Verification: Temporary empty-document test with the same input on both revisions
+   Base revision: Passed
+   PR revision: Failed
+   Expected: The editor displays an empty document.
+   Actual: Opening the document throws before the editor renders.
+   Root cause: openDocument reads the first page before checking the page count. Guard the empty case.
+   ```
+
+6. Discard **Disproved** candidates entirely. Treat **Suspected** items as questions or limitations without severity labels. Include nonblocking uncertainty in an otherwise valid approval. For material uncertainty or required checks that block approval, explain the gap on the PR and withhold approval. Never send a findings receipt for a question alone. A managed seat without a verified verdict may show as incomplete and need attention.
+7. In a managed round, send full progress snapshots as directed in the brief, including the last one before posting. Report only counts, short test labels and results, and known token usage for this round. Keep secrets, logs and commands out. Progress cannot approve a PR or replace a receipt.
+
+### Publish the verdict
+
 - Every finding must request a justified change and be labeled **Blocking**, **Non-blocking**, or **Nit**. Do not turn optional stylistic preferences into findings.
 - Never approve in a review that contains open findings. Every valid finding must be closed by verifying its fix in code, accepting a sound technical rebuttal, or explicitly retracting it on its thread.
 - **Deferring minor findings** applies only when your launch brief says it is active (a Desktop setting, off by default, that turns on after a set number of review rounds). Then follow the brief's section: only cosmetic, naming, readability or minor cleanup points may be deferred, as `Follow-up:` lines in your own verdict (in the approval, or beside the open findings of a findings review), and never anything with a correctness, reliability, security, privacy, data, compatibility or test impact, anything Blocking, or anything of uncertain severity. A follow-up line carries no severity label. Reaching the round never approves by itself. Without that brief section, every finding is handled as below.
@@ -57,7 +91,7 @@ This workflow applies to **any remote Git repository and PR/MR host** (GitHub, s
    - Failures in required local checks, related failures and failures whose relevance is uncertain block approval. Confirm unrelated pre-existing test failures with evidence, such as the same failure on the base revision. Use the failing check, command, base SHA and evidence recorded on the PR or in prior round context after verifying it against the current diff and base. Avoid repeated investigation unless the failure, affected code or evidence changes. Document confirmed unrelated failures, validation run and any limits in your review verdict.
    - Use local validation as your review gate unless the user asks you to wait on CI. Required CI checks and merge protections remain enforced.
 4. Immediately before posting findings, replies, or approval, re-query the PR host to confirm the PR is still open and `head` and `base` still match the revision you assessed. If they changed, assess the new revision first.
-5. Post one grouped review (or inline comments anchored to `commit_id = <full-head-sha>` and repository-relative paths/lines) for new actionable findings, or post the approval in the form of section 3 when zero findings remain. Build request bodies in a temporary UTF-8 file rather than interpolating Markdown into shell strings, verify the post landed, and delete temporary payload files.
+5. Post one grouped review (or inline comments anchored to `commit_id = <full-head-sha>` and repository-relative paths/lines) for new actionable findings, or post the approval in the form of section 3 when zero findings remain and approval requirements are met. Build request bodies in a temporary UTF-8 file rather than interpolating Markdown into shell strings, verify the post landed, and delete temporary payload files.
 
 ## 5. Watching for updates and finishing
 

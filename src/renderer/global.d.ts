@@ -364,6 +364,8 @@ export interface CopilotDesktopSettingsBridge {
     reviewerOverride?: boolean,
     changes?: WorkspaceChanges,
     useDesktopDefaults?: boolean,
+    /** Omitted preserves the setting. Null restores inheritance. */
+    prVerificationMode?: DesktopPreferences['prVerificationMode'] | null,
   ): Promise<DesktopSettingsSnapshot>
   removeWorkspaceProfile(profileId: string): Promise<DesktopSettingsSnapshot>
   updateProvider(provider: CopilotProviderConfig): Promise<DesktopSettingsSnapshot>

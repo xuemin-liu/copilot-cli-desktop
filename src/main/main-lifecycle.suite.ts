@@ -167,7 +167,7 @@ interface Harness {
     tabId: string | null
     checkoutPath: string | null
   }>
-  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; cli?: 'claude' | 'codex' }): Promise<{
+  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
     groupId: string
     seatId: string
     tabId: string
@@ -223,6 +223,7 @@ interface Harness {
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    writeCopilotBrief(groupId: string, nextRound: boolean): Promise<void>
     queueBlockedConsentAndAsk(stillWanted: () => boolean): Promise<{ approved: boolean; dialogsShown: number }>
     holdConsentDialog(): () => void
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
@@ -1241,6 +1242,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               if (!group) throw new Error('Unknown group');
               return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2');
             },
+            async writeCopilotBrief(groupId, nextRound) {
+              const group = tempReviewers.group(groupId);
+              const seat = group.requiredSeats.get('copilot');
+              if (nextRound) tempReviewers.advanceRound(groupId, group.head, group.base, 'Recheck', { force: true });
+              await withTempSeatArea(seat, () => writeTempReviewerBrief(group, seat, seat.area, group.round));
+            },
             async queueBlockedConsentAndAsk(stillWanted) {
               const prevDialog = dialog.showMessageBox;
               let dialogsShown = 0;
@@ -1250,7 +1257,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const prevChain = tempReviewerConsentChain;
               tempReviewerConsentChain = prevChain.catch(() => {}).then(() => gate);
               const pending = askTempReviewerConsent(
-                null, 'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, ['Unverified pull request'], [], stillWanted,
+                null, 'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, 'verified', ['Unverified pull request'], [], stillWanted,
               );
               releaseGate();
               try {
@@ -11153,6 +11160,7 @@ test('fresh workspace skips eligible PR prompts and explains mandatory consent s
   await h.requestSettings('desktop-settings:update-preferences', { reviewerStartPrompt: true })
   const checked = await start()
   assert.equal(checked[0]?.title, 'Temporary PR reviewers')
+  assert.match(checked[0]!.detail, /Verified Review keeps required checks/)
   assert.doesNotMatch(checked[0]!.detail, /is off/)
   await h.requestSettings('desktop-settings:update-preferences', { reviewerStartPrompt: false })
   account = null
@@ -11180,6 +11188,55 @@ test('fresh workspace skips eligible PR prompts and explains mandatory consent s
   assert.match(mandatory.detail, /Ask before starting hidden reviewers.*is off/)
   assert.match(mandatory.detail, /only verify pull request ownership on GitHub/)
   assert.match(mandatory.detail, /elevates Copilot reviewers/)
+}))
+
+test('PR verification rotates in place on the same Copilot tab and sweeps stale copies beside a kept checkout', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'project')
+  await mkdir(repo, { recursive: true })
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '-q')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+  const { profile } = configure(h, repo)
+  h.createTestWindow()
+  const run = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD'), cli: 'copilot' })
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const root = dirname(run.checkoutPath)
+  const config = async () => JSON.parse(await readFile(join(root, 'helper', 'seat-receipt.json'), 'utf8'))
+  const brief = () => readFile(join(root, 'helper', 'reviewer-brief.md'), 'utf8')
+  const post = async ({ port, verificationMode, ...identity }: Awaited<ReturnType<typeof config>>) => {
+    const report = { sequence: 1, identified: 1, verifying: 1, confirmed: 0, disproved: 0, inconclusive: 0, tests: [] }
+    const res = await fetch('http://127.0.0.1:' + port + '/pr-seat-progress', {
+      method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' }, body: JSON.stringify({ ...identity, report }),
+    })
+    await res.text()
+    return res.status
+  }
+  await helpers.writeCopilotBrief(run.groupId, false)
+  const first = await config()
+  assert.ok((await brief()).includes(first.attempt + ' report'))
+  const previous = join(root, 'v-' + first.attempt)
+  await writeFile(join(previous, 'temporary-test'), 'first')
+  assert.equal(await post(first), 200)
+  await helpers.writeCopilotBrief(run.groupId, true)
+  const second = await config()
+  assert.equal(second.generation, first.generation)
+  assert.equal(second.round, 2)
+  assert.notEqual(second.attempt, first.attempt)
+  assert.ok(second.seatToken !== first.seatToken)
+  assert.ok((await brief()).includes(second.attempt + ' prepare head'))
+  assert.equal(existsSync(previous), false)
+  assert.equal(await post(first), 400)
+  assert.equal(await post({ ...second, attempt: first.attempt }), 400)
+  assert.equal(await post(second), 200)
+  const keep = join(run.checkoutPath, 'personal-edit')
+  await writeFile(keep, 'keep')
+  await h.request('desktop:temp-reviewer-action', run.groupId, 'stop')
+  const scratch = join(root, 'v-' + second.attempt)
+  assert.equal(existsSync(scratch), false)
+  await mkdir(scratch) // A previously locked folder remains after an interrupted teardown.
+  await h.sweepReviewerAreasForTest()
+  assert.equal(existsSync(scratch), false)
+  assert.equal(await readFile(keep, 'utf8'), 'keep')
 }))
 
 test('concurrent hidden reviewer runs in one workspace work across meetings and PRs with slot, untagged-tab, and consent guards', async () => fixture(async (h, directory) => {
@@ -12132,6 +12189,28 @@ test('the meeting strip removes a closed meeting with its runs in one request, r
   assert.equal(hidden.tempReviewerGroups?.some((g) => g.id === run.groupId), false, 'and so does its run')
   // Display only: the run's record is still there, so the existing delete action still finds it.
   await h.request('desktop:temp-reviewer-action', run.groupId, 'dismiss-ended')
+}))
+
+test('PR verification IPC validates, preserves legacy workspace saves, resets and rolls back independently', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  const get = async () => h.requestSettings('desktop-settings:get') as Promise<import('../renderer/global.js').DesktopSettingsSnapshot>
+  const global = (mode: unknown) => h.requestSettings('desktop-settings:update-preferences', { prVerificationMode: mode })
+  const save = (mode?: unknown) => h.requestSettings('desktop-settings:update-workspace-profile', profile.id,
+    profile.name, profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined, undefined, undefined, {}, undefined, mode)
+  assert.equal((await get()).prVerificationMode, 'verified')
+  await assert.rejects(global('invalid'), /Invalid desktop preferences/)
+  await assert.rejects(save(false), /Invalid PR verification mode/)
+  await global('deep')
+  await save('quick')
+  await save()
+  assert.equal((await get()).profiles[0]!.prVerificationMode, 'quick')
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(save(null), /disk full/)
+  assert.equal(profile.prVerificationMode, 'quick')
+  await save(null)
+  assert.equal(profile.prVerificationMode, undefined)
+  assert.equal((await get()).prVerificationMode, 'deep')
 }))
 
 test('Desktop defaults IPC updates only inherited launches, rejects stale edits, and rolls back on failure', async () => fixture(async (h, directory) => {

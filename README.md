@@ -564,6 +564,32 @@ A meeting lets several sessions review one session's plan or local changes witho
 - The host needs a session started (or resumed once) by this version, so that it has the meeting helper. The helper runs in
   the host's own shell, so it asks for approval like any other command unless the session allows it.
 
+### PR verification depth
+
+Choose a default under **Settings → Reviewers → PR verification depth**. In a workspace’s **Reviewers** settings,
+select a different depth or **Use Desktop default**. This works independently of the reviewer list. New publishing
+reviews keep the same depth across retries and later rounds.
+
+| Mode | How reviewers investigate possible defects |
+| --- | --- |
+| Quick Review | Trace the diff, callers and concrete execution paths. |
+| Verified Review (default) | Also run focused tests and temporary reproductions. Compare the same input on the base tip and PR head when feasible. |
+| Deep Review | Also run relevant application, functional and integration checks and inspect logs. |
+
+All three keep required checks and existing permissions. **Unrestricted reviewers can run code as you.**
+For eligible PRs, Desktop’s hidden reviewers can request disposable copies of either revision. The copies have
+separate Git data, no remote and no shared dependencies. Desktop cleans them up even if it has to keep a modified
+review checkout. File separation alone cannot sandbox a program. The sandboxed publishing loop keeps its existing
+restrictions and uses allowed temporary storage. Read-only manual review tiers and plan meetings are unchanged.
+
+Reviewers try to disprove each candidate and report **Reproduced**, **Test-confirmed** or **Code-proven**
+evidence separately from severity. They explain inconclusive results and omit disproved candidates. A test that
+fails on both revisions may indicate an older problem. A setup failure leaves the comparison inconclusive.
+
+Open the PR reviewer chip above the terminal to see each hidden reviewer’s reported counts, test results, elapsed
+time and token use when available. Reports are optional for older clients. These figures are separate from GitHub
+test evidence and never grant approval. The latest round stays visible in the finished run’s details.
+
 ### Manual PR review tiers
 
 Under **Settings → Reviewers → Manual PR review**, choose the Desktop default or a workspace override.

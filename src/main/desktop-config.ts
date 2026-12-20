@@ -25,6 +25,7 @@ import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMo
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds } from './pr-review-limit.js'
+import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
 import { normalizeCatalogId } from './desktop-session-catalog.js'
@@ -71,6 +72,7 @@ export interface DesktopConfig extends CliUpdatePreferences {
   reviewerAllowAll: boolean
   /** Ask before hidden reviewers start for a meeting or a pull request. Off (the default): they start at once, unless the pull request is not verified as the person's own, its repository has repo-local CLI/MCP configuration, or its changes could not be read. */
   reviewerStartPrompt: boolean
+  prVerificationMode: PrVerificationMode
   prReviewRoundLimit: boolean
   prReviewMaxRounds: number
   tieredReview: TieredReviewSettings
@@ -89,6 +91,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
+  'prVerificationMode' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
@@ -198,6 +201,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   reviewerAllowAll: true,
   reviewerStartPrompt: false,
   prReviewRoundLimit: true,
+  prVerificationMode: DEFAULT_PR_VERIFICATION,
   prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
   tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
@@ -546,6 +550,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
           : profileName(normalized),
         ...profileLocation(normalized),
         ...workspaceReviewerFields(profile),
+        ...(profile.general !== true && isPrVerificationMode(profile.prVerificationMode) ? { prVerificationMode: profile.prVerificationMode } : {}),
         ...tieredProfileFields(profile.tieredReview),
         tabs,
         ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
@@ -600,6 +605,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     reviewerAllowAll: value.reviewerAllowAll !== false,
     reviewerStartPrompt: value.reviewerStartPrompt === true,
     prReviewRoundLimit: value.prReviewRoundLimit !== false,
+    prVerificationMode: isPrVerificationMode(value.prVerificationMode) ? value.prVerificationMode : DEFAULT_PR_VERIFICATION,
     prReviewMaxRounds: isPrReviewMaxRounds(value.prReviewMaxRounds) ? value.prReviewMaxRounds : DEFAULT_PR_REVIEW_ROUNDS,
     tieredReview: normalizeTieredReview(value.tieredReview) ?? DEFAULT_TIERED_REVIEW,
     showCliUsage: value.showCliUsage !== false,

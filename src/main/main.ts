@@ -242,6 +242,7 @@ import {
   reviewerHelperDirAccess,
   reviewerPromptLine,
   shutdownActiveReviewerSeats,
+  snapshotReviewerSeat,
   snapshotReviewerSeats,
   TempReviewerRegistry,
   type TempReviewerGroup,
@@ -282,6 +283,8 @@ import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpM
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
 import { isPrReviewMaxRounds, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
+import { isPrVerificationMode, PR_VERIFICATION_LABELS, type PrVerificationMode } from './pr-verification.js'
+import { clearVerificationCopies, startVerificationAttempt } from './pr-verification-session.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
@@ -1883,7 +1886,9 @@ async function sweepReviewerAreas():Promise<void>{
       // A kept worktree is the person's until they remove it; then its ref and folder go, and the PR can be reviewed again.
       // A kept folder a clean removal left behind (`detachedAt`: only deleting it failed) is not the person's: it is tried again here.
       // However, if a kept record still has a pending rotated Codex credential (`codexAuthSync`), retry syncing it first.
-      if(reviewLaunches.has(record.launchId)||(record.kept&&!record.codexAuthSync&&record.detachedAt===undefined&&existsSync(record.checkout)))continue
+      if(reviewLaunches.has(record.launchId))continue
+      const temporary=record.reviewer.startsWith('temp:')
+      if(!temporary&&record.kept&&!record.codexAuthSync&&record.detachedAt===undefined&&existsSync(record.checkout))continue
       if(unverifiedProvenanceLaunchIds.has(record.launchId)){
         if(!record.taskId){
           unverifiedProvenanceLaunchIds.delete(record.launchId)
@@ -1910,6 +1915,11 @@ async function sweepReviewerAreas():Promise<void>{
       if(grant?.enabled)continue
       const open=[...managedTabs.values()].some(({session})=>session.sessionCwd&&sameRealPath(session.sessionCwd,record.checkout))
       if(open)continue
+      // A locked verification copy may have outlived the reviewer. The dirty checkout stays untouched.
+      if(temporary&&resolve(record.root)===resolve(reviewerAreaBase(),record.launchId)){
+        if(!await clearVerificationCopies(record.root))await writeAppLog('Could not remove temporary PR verification copies. Will retry.').catch(()=>{})
+      }
+      if(temporary&&record.kept&&!record.codexAuthSync&&record.detachedAt===undefined&&existsSync(record.checkout))continue
       const credOutcome = await recoverSweptReviewerCredentials(record, store)
       if (credOutcome === 'retry-sync') continue
       if (record.kept && record.detachedAt === undefined && existsSync(record.checkout)) continue
@@ -2021,7 +2031,8 @@ async function startPrReview(url:string,profileId?:string):Promise<{profileId:st
     if(!createdTab)throw new Error('No review session was created')
     const session=managedTabs.get(createdTab)?.session
     if(!session)throw new Error('The review session is unavailable')
-    const text=firstReviewPrompt(pull.repository,pull.number,snapshot.head,DEFAULT_PR_MARKER)
+    const prVerificationMode=profile.prVerificationMode??desktopConfig.prVerificationMode
+    const text=firstReviewPrompt(pull.repository,pull.number,snapshot.head,DEFAULT_PR_MARKER,prVerificationMode)
     const deadline=Date.now()+90_000
     let taskId:string|null=null
     while(Date.now()<deadline&&!shuttingDown()&&!taskId){
@@ -2041,7 +2052,7 @@ async function startPrReview(url:string,profileId?:string):Promise<{profileId:st
     }
     if(!taskId)throw new Error('The review session did not reach a prompt; inspect it')
     const sessionId=tabsState.tabs.find(t=>t.id===createdTab)?.lastSessionId
-    const enrolling=controller.enroll(taskId,url,[],false,false,{role:'reviewer'})
+    const enrolling=controller.enroll(taskId,url,[],false,false,{role:'reviewer',prVerificationMode})
     if(sessionId)reviewEnrollments.set(sessionId,enrolling.catch(()=>{}))
     try{await enrolling}finally{if(sessionId)reviewEnrollments.delete(sessionId)}
     broadcastState()
@@ -3604,22 +3615,22 @@ function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempRev
   pidToKill: number | null, lastSessionId: string | null): void {
   const { group, seat } = tempSeat
   if (shuttingDown() || group.stage === 'ended' || tempSeatLaunchCancelled(seat)) return
-  if (seat.lifecycle !== 'starting' && seat.lifecycle !== 'running') return
+  // A one-shot CLI can complete its receipt before exiting. Its disposable copies still need cleanup.
+  const needsVerdict = seat.lifecycle === 'starting' || seat.lifecycle === 'running'
+  if (!needsVerdict && !seat.verification) return
   const expectedRound = group.round
-  const expectedGeneration = seat.generation
-  const eventArea = seat.area
-  const eventLaunchId = seat.launchId
+  const snapshot = snapshotReviewerSeat(seat)
   clearTempSeatTimer(seat)
   if (lastSessionId) seat.lastSessionId = lastSessionId
   void (async () => {
     if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
     // In the seat's area queue: a round or Retry that takes the seat over (a new generation, perhaps in the same area)
     // runs either before, and this leaves its files alone, or after this has finished.
-    await shutdownActiveReviewerSeats([{ seat, generation: expectedGeneration, area: eventArea, launchId: eventLaunchId }],
-      reviewReservations(), undefined, withTempSeatArea)
+    await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
+    if (!needsVerdict) return
     await reconcileTempReviewerSeatEvidence(group, seat, status, {
       expectedRound,
-      expectedGeneration,
+      expectedGeneration: snapshot.generation,
     })
   })()
 }
@@ -7194,7 +7205,7 @@ async function reconcileTempReviewerSeatEvidence(
   return result
 }
 
-async function handleTempSeatReceipt(payload: Record<string, unknown>): Promise<MeetingResponse> {
+async function handleTempSeatRequest(payload: Record<string, unknown>, channel: 'receipt' | 'progress'): Promise<MeetingResponse> {
   const groupId = typeof payload.groupId === 'string' ? payload.groupId : ''
   const cli = payload.cli
   const seatId = typeof payload.seatId === 'string' ? payload.seatId : ''
@@ -7203,19 +7214,7 @@ async function handleTempSeatReceipt(payload: Record<string, unknown>): Promise<
   const round = Number(payload.round)
   const head = typeof payload.head === 'string' ? payload.head.toLowerCase() : ''
   const base = typeof payload.base === 'string' ? payload.base.toLowerCase() : ''
-  const kind = payload.kind
-  const remoteId = Number(payload.remoteId)
-  const itemType = typeof payload.itemType === 'string' ? payload.itemType : undefined
-  if (
-    !groupId
-    || !seatId
-    || !isReviewerCli(cli)
-    || (itemType !== undefined && !['review', 'inline', 'issue', 'any'].includes(itemType))
-    || !/^[a-f0-9]{64}$/.test(seatToken)
-    || (kind !== 'approved' && kind !== 'findings')
-    || !Number.isSafeInteger(remoteId)
-    || remoteId < 1
-  ) {
+  if (!groupId || !seatId || !isReviewerCli(cli) || !/^[a-f0-9]{64}$/.test(seatToken)) {
     return { ok: false, message: 'Invalid seat receipt parameters.' }
   }
   const group = tempReviewers.group(groupId)
@@ -7229,6 +7228,22 @@ async function handleTempSeatReceipt(payload: Record<string, unknown>): Promise<
   }
   if (seat.generation !== generation || group.round !== round || group.head !== head || group.base !== base) {
     return { ok: false, message: 'Stale seat receipt for an earlier round or revision.' }
+  }
+  if (channel === 'progress') {
+    const fields = ['groupId', 'seatId', 'cli', 'generation', 'round', 'head', 'base', 'seatToken', 'attempt', 'report']
+    if (payload.round !== round || Object.keys(payload).some(key => !fields.includes(key))
+      || tempSeatLaunchCancelled(seat) || !tempReviewers.recordProgress(seat, payload.attempt, payload.report)) {
+      return { ok: false, message: 'Invalid or stale verification progress.' }
+    }
+    scheduleActivityBroadcast()
+    return { ok: true, message: 'Recorded verification progress.' }
+  }
+  const kind = payload.kind
+  const remoteId = Number(payload.remoteId)
+  const itemType = typeof payload.itemType === 'string' ? payload.itemType : undefined
+  if ((itemType !== undefined && !['review', 'inline', 'issue', 'any'].includes(itemType))
+    || (kind !== 'approved' && kind !== 'findings') || !Number.isSafeInteger(remoteId) || remoteId < 1) {
+    return { ok: false, message: 'Invalid seat receipt parameters.' }
   }
   const receipt = { kind, remoteId, ...(itemType ? { itemType } : {}) } as const
   return submitSeatReceipt(seat, receipt, () => reconcileTempReviewerSeatEvidence(group, seat, 'receipt', {
@@ -7295,9 +7310,9 @@ function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSea
         error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
       })
       broadcastState()
+      const snapshot = snapshotReviewerSeat(seat)
       await stopAndCloseTempReviewerTabOnly(seat)
-      await cleanupReviewerSeatCredentials(seat.area).catch(() => {})
-      if (seat.launchId) await reviewReservations()?.setCodexAuthSync(seat.launchId, null).catch(() => {})
+      await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
       broadcastState()
     })()
   }, timeoutMs)
@@ -7326,16 +7341,35 @@ const supersededTempSeatGenerations = new WeakMap<TempReviewerSeat, string>()
 function tempSeatLaunchCancelled(seat: TempReviewerSeat): boolean {
   return tempSeatLaunchesInFlight.get(seat)?.cancel.cancelled === true || supersededTempSeatGenerations.get(seat) === seat.generation
 }
-async function writeTempReviewerReceipt(group: TempReviewerGroup, seat: TempReviewerSeat, helper: string): Promise<string> {
+
+/** A launch and an in-place Copilot refresh must rotate the receipt, disposable folder and brief together. */
+async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReviewerSeat, area: ReviewerArea, round: number) {
+  const generation = seat.generation
+  const assertCurrent = () => {
+    if (group.round !== round || group.stage === 'ended' || !group.consentGranted || group.requiredSeats.get(seat.id) !== seat
+      || seat.generation !== generation || seat.area !== area || tempSeatLaunchCancelled(seat)) {
+      throw new Error('Temporary review changed during preparation.')
+    }
+  }
+  const { tools } = bundledPrWorkflows()
+  const seatStateDir = join(area.helper, 'pr-state')
+  const seatReceiptPath = join(area.helper, 'seat-receipt.json')
+  const briefPath = join(area.helper, 'reviewer-brief.md')
+  await mkdir(seatStateDir, { recursive: true, mode: 0o700 })
   const port = await meetingControl.port()
+  assertCurrent()
+  const verification = await startVerificationAttempt(area.root, group.verificationMode)
+  assertCurrent()
   const seatToken = randomBytes(32).toString('hex')
-  const path = join(helper, 'seat-receipt.json')
+  seat.verification = verification
   seat.seatReceiptTokenHash = hashSeatReceiptToken(seatToken)
   seat.submittedReceipt = null
   seat.roundStartedAt = Date.now()
-  await writeFile(path, JSON.stringify({
+  await writeFile(seatReceiptPath, JSON.stringify({
     port,
     seatToken,
+    attempt: verification.id,
+    verificationMode: group.verificationMode,
     groupId: group.id,
     seatId: seat.id,
     cli: seat.cli,
@@ -7344,7 +7378,33 @@ async function writeTempReviewerReceipt(group: TempReviewerGroup, seat: TempRevi
     head: group.head,
     base: group.base,
   }), { encoding: 'utf8', mode: 0o600 })
-  return path
+  assertCurrent()
+  const deferral = rememberMinorDeferral(group, round)
+  await writeFile(briefPath, buildReviewerBrief({
+    tag: seat.tag,
+    repository: group.repository,
+    prLabel: group.prLabel,
+    prNumber: group.prNumber,
+    prUrl: group.prUrl,
+    round,
+    head: group.head,
+    base: group.base,
+    marker: group.marker,
+    reviewPrSkillPath: join(tools, 'skills', 'review-pr', 'SKILL.md'),
+    prToolsDir: tools,
+    seatStateDir,
+    checkoutPath: area.checkout,
+    roundHistory: group.roundHistory,
+    forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
+    seatReceiptConfigPath: seatReceiptPath,
+    verificationAttempt: verification.id,
+    verificationMode: group.verificationMode,
+    ...(verification.warning ? { verificationWarning: verification.warning } : {}),
+    timeoutMs: configuredTempReviewerTimeoutMs(),
+    ...deferral,
+  }), { encoding: 'utf8', mode: 0o600 })
+  assertCurrent()
+  return { tools, seatStateDir, seatReceiptPath, briefPath, deferralRounds: deferral.minorDeferralRounds }
 }
 
 async function launchTempReviewerSeat(
@@ -7460,31 +7520,8 @@ async function launchTempReviewerSeatNow(
       requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), head, base)
       if (isSeatCancelled()) throw new Error('Temporary review stopped')
     }
-    const prWorkflows = bundledPrWorkflows()
-    const seatStateDir = join(area.helper, 'pr-state')
-    await mkdir(seatStateDir, { recursive: true, mode: 0o700 })
-    const seatReceiptPath = await writeTempReviewerReceipt(group, seat, area.helper)
+    const { tools, seatStateDir, seatReceiptPath, briefPath } = await writeTempReviewerBrief(group, seat, area, expectedRound)
     const allowHttpOrigin = explicitHttpOriginFromGitOrigin(seat.origin)
-    const briefPath = join(area.helper, 'reviewer-brief.md')
-    await writeFile(briefPath, buildReviewerBrief({
-      tag: seat.tag,
-      repository: group.repository,
-      prLabel: group.prLabel,
-      prNumber: group.prNumber,
-      prUrl: group.prUrl,
-      round: group.round,
-      head,
-      base,
-      marker: group.marker,
-      reviewPrSkillPath: join(prWorkflows.tools, 'skills', 'review-pr', 'SKILL.md'),
-      prToolsDir: prWorkflows.tools,
-      seatStateDir,
-      checkoutPath: area.checkout,
-      roundHistory: group.roundHistory,
-      forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
-      seatReceiptConfigPath: seatReceiptPath,
-      ...rememberMinorDeferral(group, group.round),
-    }), { encoding: 'utf8', mode: 0o600 })
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
       groupId: group.id,
@@ -7519,7 +7556,7 @@ async function launchTempReviewerSeatNow(
           await meetingControl.register(id),
           plan.env,
           { version: plan.cliVersion, sideChat: false, remote: false, preset: reviewerPreset },
-          { tools: prWorkflows.tools, state: seatStateDir },
+          { tools, state: seatStateDir },
         )
         plan.env = {
           ...plan.env,
@@ -7629,7 +7666,7 @@ async function launchTempReviewerSeatNow(
     const addDirArgs = helperAccess.args
     const env = withNativeCliUpdatePreference(cli, desktopConfig, {
       ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
-      COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools,
+      COPILOT_DESKTOP_PR_TOOLS: tools,
       COPILOT_DESKTOP_PR_STATE: seatStateDir,
       COPILOT_DESKTOP_SEAT_RECEIPT: seatReceiptPath,
       ...(allowHttpOrigin ? { COPILOT_DESKTOP_ALLOW_HTTP_ORIGIN: allowHttpOrigin } : {}),
@@ -7765,6 +7802,7 @@ async function askTempReviewerConsent(
   reviewers: readonly Pick<ResolvedReviewer, 'cli' | 'label'>[],
   requireExplicitConsent: boolean,
   allowAll: boolean,
+  verificationMode: PrVerificationMode,
   reasons: readonly string[],
   warnings: readonly string[],
   stillWanted: () => boolean,
@@ -7788,6 +7826,7 @@ async function askTempReviewerConsent(
       ...(!ask ? ['“Ask before starting hidden reviewers” is off. This review still needs your permission.'] : []),
       ...reasons,
       `Reviewers to launch: ${reviewers.map((reviewer) => reviewer.label).join(', ')}.`,
+      `${PR_VERIFICATION_LABELS[verificationMode]} Review keeps required checks. ${verificationMode === 'deep' ? 'Reviewers may also run the application and integration tests.' : verificationMode === 'verified' ? 'Reviewers may run temporary tests against both revisions.' : 'Extra investigation uses code analysis only.'} This does not change permissions. Unrestricted commands run as you.`,
       'Each reviewer runs in a hidden background tab inside an isolated detached Git worktree, accesses the pull request using your configured CLI and Git credentials, and posts its review comments and approvals directly on the pull request.',
       allowAll
         ? 'Allow all permissions is enabled for these hidden reviewer sessions (--allow-all for Copilot CLI, --dangerously-skip-permissions for Claude Code and Antigravity CLI, --dangerously-bypass-approvals-and-sandbox for Codex CLI) so background reviews do not block on terminal prompts.'
@@ -8154,6 +8193,7 @@ async function startTempReviewersFlow(options: {
       head: revisions.head,
       base: revisions.base,
       maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
+      verificationMode: options.profile.prVerificationMode ?? desktopConfig.prVerificationMode,
       reviewers,
       allowAll,
       origin,
@@ -8171,7 +8211,7 @@ async function startTempReviewersFlow(options: {
   void (async () => {
     const isOver = (): boolean => group.stage === 'ended' || group.round !== firstRound
     try {
-      const approved = await askTempReviewerConsent(group.hostTabId, repository, prLabel, reviewers, options.requireConsent, allowAll, reasons, permissionWarnings, () => !isOver())
+      const approved = await askTempReviewerConsent(group.hostTabId, repository, prLabel, reviewers, options.requireConsent, allowAll, group.verificationMode, reasons, permissionWarnings, () => !isOver())
       if (!approved) {
         if (!isOver()) {
           const seats = tempReviewers.endGroup(group.id, 'stopped', 'Temporary PR reviewers were cancelled by the user.')
@@ -9559,7 +9599,6 @@ async function advanceGroupTempReviewers(
       const isStaleOrEnded = (): boolean => group.stage === 'ended' || group.round !== targetRound
       try {
         const profile = desktopConfig.profiles.find((p) => p.id === group.profileId) ?? null
-        const prWorkflows = bundledPrWorkflows()
         if (requiresConsent) {
           for (const seat of [...group.requiredSeats.values()]) {
             if (isStaleOrEnded()) break
@@ -9585,6 +9624,7 @@ async function advanceGroupTempReviewers(
             activeReviewers,
             true,
             group.allowAll,
+            group.verificationMode,
             reasons,
             [],
             () => !isStaleOrEnded(),
@@ -9697,36 +9737,11 @@ async function advanceGroupTempReviewers(
                 if (!refreshed || seat.area !== area || !seat.tabId) return 'relaunch'
                 seat.checkedOut = refreshed
                 seat.checkedOutBase = revisions.base
-                // A receipt that could not be written is this seat's problem, not the run's: start it again.
-                const seatReceiptPath = await writeTempReviewerReceipt(group, seat, area.helper).catch(() => null)
-                if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'
-                if (!seatReceiptPath) return 'relaunch'
-                const seatStateDir = join(area.helper, 'pr-state')
-                // A brief that could not be written would leave the tab reading the previous round's: relaunch instead.
-                // One reading of the deferral setting, so the prompt below says what the brief it points at says.
-                const deferral = rememberMinorDeferral(group, targetRound)
-                const deferralRounds = deferral.minorDeferralRounds
-                const briefWritten = await writeFile(join(area.helper, 'reviewer-brief.md'), buildReviewerBrief({
-                  tag: seat.tag,
-                  repository: group.repository,
-                  prLabel: group.prLabel,
-                  prNumber: group.prNumber,
-                  prUrl: group.prUrl,
-                  round: targetRound,
-                  head: revisions.head,
-                  base: revisions.base,
-                  marker: group.marker,
-                  reviewPrSkillPath: join(prWorkflows.tools, 'skills', 'review-pr', 'SKILL.md'),
-                  prToolsDir: prWorkflows.tools,
-                  seatStateDir,
-                  checkoutPath: area.checkout,
-                  roundHistory: group.roundHistory,
-                  forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
-                  seatReceiptConfigPath: seatReceiptPath,
-                  ...deferral,
-                }), { encoding: 'utf8', mode: 0o600 }).then(() => true, () => false)
-                if (!briefWritten) return owned() ? 'relaunch' : 'stale'
-                if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'
+                // Never send a new task pointing at a previous round's brief or receipt.
+                const brief = await writeTempReviewerBrief(group, seat, area, targetRound).catch(() => null)
+                if (!owned()) return 'stale'
+                if (!brief || seat.area !== area || !seat.tabId) return 'relaunch'
+                const { deferralRounds } = brief
                 if (group.deliveryTarget) {
                   const tabId = seat.tabId
                   const loaded = await loadForgeEvidenceForGroup(group).catch(() => ({ supported: false as const }))
@@ -9742,7 +9757,7 @@ async function advanceGroupTempReviewers(
                   : ''
                 const sent = sendSessionTask(
                   seat.tabId,
-                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Inspect the delta and 🤖 replies on the PR, run checks in this detached worktree, and post your updated review or current-head approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} and follow it and its receipt instructions.${deferralNote}`,
+                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review, progress and receipt instructions. Inspect the delta and 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR.${deferralNote}`,
                   false,
                 )
                 return sent.result === 'sent' ? 'done' : 'relaunch'
@@ -9912,7 +9927,7 @@ const meetingControl = new MeetingControlServer(handleMeetingCommand, {
     try { return await handleGuestRequest(guestMailbox, guestDeps, seat, command, fields, signal) } finally { broadcastState() }
   },
   release: () => guestMailbox.release(),
-}, writeGuestEndpoint, handleTempSeatReceipt, captureMeetingStart)
+}, writeGuestEndpoint, handleTempSeatRequest, captureMeetingStart)
 
 // Start MCP before tabs can connect. The meeting hub tracks when restored meetings are ready to join.
 const guestMcp = new GuestMcpServer(guestMailbox, guestDeps, () => broadcastState(), antigravityMeetingTabTag)
@@ -10939,8 +10954,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
           if (seat.lifecycle === 'starting' || seat.lifecycle === 'running') {
             tempReviewers.revokeSeat(seat, 'stopped', 'Reviewer tab was closed.')
           }
-          await cleanupReviewerSeatCredentials(seat.area)
-          if (seat.launchId) await reviewReservations()?.setCodexAuthSync(seat.launchId, null).catch(() => {})
+          await shutdownActiveReviewerSeats([snapshotReviewerSeat(seat)], reviewReservations(), undefined, withTempSeatArea)
         }
       }
       // The same for a meeting's hidden reviewer: its seat has no tab any more, and one that was in the meeting has left.
@@ -13007,6 +13021,7 @@ async function updateWorkspaceProfile(
   reviewerOverride?: unknown,
   changes?: unknown,
   useDesktopDefaults?: unknown,
+  prVerificationMode?: unknown,
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
@@ -13021,6 +13036,9 @@ async function updateWorkspaceProfile(
   // Check the submitted settings before changing anything, so a malformed value fails the save instead of being dropped.
   if (changes !== undefined) assertWorkspaceChanges(changes, true)
   if (useDesktopDefaults !== undefined && typeof useDesktopDefaults !== 'boolean') throw new Error('Invalid launch mode')
+  if (prVerificationMode !== undefined && (profile.general || (prVerificationMode !== null && !isPrVerificationMode(prVerificationMode)))) {
+    throw new Error('Invalid PR verification mode')
+  }
   // Accept pre-inheritance callers, pinning only the values they actually changed.
   const edits: WorkspaceChanges = changes ?? {}
   if (changes === undefined) {
@@ -13069,6 +13087,8 @@ async function updateWorkspaceProfile(
     replaceLaunchSettings(profile, settings)
     if (next === 'clear') restoreReviewers({})
     else if (next) setWorkspaceReviewers(profile, next.override, next.own)
+    if (prVerificationMode === null) delete profile.prVerificationMode
+    else if (prVerificationMode !== undefined) profile.prVerificationMode = prVerificationMode
     syncWorkspaceState()
   }, () => {
     // The settings were not saved: they must neither stay in effect nor be written by the next save.
@@ -13077,6 +13097,8 @@ async function updateWorkspaceProfile(
     profile.name = saved.profile.name
     replaceLaunchSettings(profile, saved.profile)
     restoreReviewers(saved.reviewers)
+    if (saved.profile.prVerificationMode === undefined) delete profile.prVerificationMode
+    else profile.prVerificationMode = saved.profile.prVerificationMode
     syncWorkspaceState()
     // A window sent state while the write was pending holds the unsaved profile until told again.
     broadcastState()
@@ -13845,6 +13867,7 @@ function settingsPreferences(): DesktopPreferences {
     reviewerAllowAll: desktopConfig.reviewerAllowAll,
     reviewerStartPrompt: desktopConfig.reviewerStartPrompt,
     prReviewRoundLimit: desktopConfig.prReviewRoundLimit,
+    prVerificationMode: desktopConfig.prVerificationMode,
     prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
     minorFindingDeferral: desktopConfig.minorFindingDeferral,
     minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
@@ -16494,6 +16517,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     'reviewerAllowAll',
     'reviewerStartPrompt',
     'prReviewRoundLimit',
+    'prVerificationMode',
     'prReviewMaxRounds',
     'minorFindingDeferral',
     'minorFindingDeferralRounds',
@@ -16528,6 +16552,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
     || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
+    || ('prVerificationMode' in values && !isPrVerificationMode(values.prVerificationMode))
     || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
     || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
     || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
@@ -16609,6 +16634,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     // Read when reviewers are about to start, so a start already waiting on its question still asks.
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
     if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
+    if (isPrVerificationMode(values.prVerificationMode)) desktopConfig.prVerificationMode = values.prVerificationMode
     if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
     // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
     if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
@@ -16715,6 +16741,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
   reviewerOverride?: unknown,
   changes?: unknown,
   useDesktopDefaults?: unknown,
+  prVerificationMode?: unknown,
 ) => {
   assertTrustedSettingsSender(event)
   if (
@@ -16742,6 +16769,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     reviewerOverride,
     changes,
     useDesktopDefaults,
+    prVerificationMode,
   )
   return settingsSnapshot()
 })

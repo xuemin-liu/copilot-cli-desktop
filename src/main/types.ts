@@ -92,6 +92,8 @@ export type WorkspaceProfile = import('./wsl-location.js').WorkspaceLocation & {
   reviewerEntries?: ReviewerEntry[]
   /** The workspace's own reviewer list kept while the override is off. Absent: it never had one. */
   inactiveReviewerEntries?: ReviewerEntry[]
+  /** Omit to follow the Desktop verification depth independently of the reviewer list. */
+  prVerificationMode?: import('./pr-verification.js').PrVerificationMode
   tieredReview?: TieredReviewSettings
   tabs: RestoredTab[]
   /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
@@ -231,6 +233,12 @@ export type TempReviewerSeatVerdict =
   | 'stopped'
 
 export interface TempReviewerSeatView {
+  verification?: {
+    startedAt: number
+    endedAt?: number
+    report?: import('./pr-verification-session.js').VerificationReport
+    warning?: string
+  }
   id: string
   label: string
   tag?: string
@@ -244,6 +252,7 @@ export interface TempReviewerSeatView {
 }
 
 export interface TempReviewerGroupView {
+  verificationMode?: import('./pr-verification.js').PrVerificationMode
   hasTestEvidenceSource?: boolean
   id: string
   hostTabId: string | null

@@ -28,7 +28,7 @@ export function worktreeWorkspaceName(projectName: string, worktreeName: string)
 export function continueProjectSettings(profile: WorkspaceProfile, source: WorkspaceProfile, worktreeName: string): void {
   const from = structuredClone(source)
   replaceLaunchSettings(profile, from)
-  for (const field of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries'] as const) {
+  for (const field of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries', 'prVerificationMode'] as const) {
     if (from[field] === undefined) delete profile[field]
     else Object.assign(profile, { [field]: from[field] })
   }

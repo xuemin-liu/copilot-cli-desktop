@@ -14,6 +14,7 @@ import {
 } from './pr-workflow-skills.js'
 import { GUEST_MCP_TOOLS } from './meeting-guest-mcp.js'
 import { SESSION_CLIS } from './session-cli.js'
+import { hasAffirmativeFindingLabel } from './pr-forge-evidence.js'
 
 const BUNDLED_PR_TOOLS = resolve('resources', 'pr-workflows')
 
@@ -291,13 +292,20 @@ test('delivery and PR review skills default to targeted testing while preserving
   assert.match(delivery, /non-optional CI applicable to the PR's exact current head to complete successfully/)
   const review = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-pr', 'SKILL.md'), 'utf8')
   assert.match(review, /validation policy in every round, including Desktop-managed rounds/)
+  assert.match(review, /Try to disprove/)
+  for (const evidence of ['Test-confirmed', 'Reproduced', 'Code-proven', 'Suspected', 'Disproved']) assert.ok(review.includes(evidence))
+  assert.match(review, /Fail \| Pass \| Possible improvement/)
+  assert.match(review, /Never send a findings receipt for a question alone/)
+  const example = review.match(/```text\s+(Blocking:[\s\S]*?)```/)?.[1]
+  assert.ok(example && hasAffirmativeFindingLabel(example))
+  assert.equal(hasAffirmativeFindingLabel('Question about an optional path. Evidence: Suspected'), false)
   const combined = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-and-fix-pr', 'SKILL.md'), 'utf8')
   assert.match(combined, /Include this record and any broader-run justification in each round summary/)
 })
 
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
   const tools = resolve('resources/pr-workflows')
-  const scripts = ['pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs'] as const
+  const scripts = ['pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
   const sources = new Map<string, string>()
   for (const script of scripts) sources.set(script, await readFile(join(tools, script), 'utf8'))
   // A flag a script reads is written there as a quoted string: flag('--snapshot'), opt('--kind'), new Set(['--origin']).

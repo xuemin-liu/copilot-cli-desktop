@@ -520,6 +520,26 @@ test('worktree cleanup defaults to removing safe worktrees and keeps a valid sav
   })
 })
 
+test('PR verification defaults to Verified and workspace overrides survive independently of reviewer lists', async () => {
+  assert.equal(normalizeDesktopConfig({}).prVerificationMode, 'verified')
+  for (const invalid of [null, 'Deep', 'constructor', 1, false]) {
+    const config = normalizeDesktopConfig({ prVerificationMode: invalid, profiles: [{ path: 'repo', prVerificationMode: invalid }] })
+    assert.equal(config.prVerificationMode, 'verified')
+    assert.equal(config.profiles[0]!.prVerificationMode, undefined)
+  }
+  await withTempFile(async filename => {
+    const config = normalizeDesktopConfig({ prVerificationMode: 'quick', profiles: [
+      { path: 'own', reviewerOverride: false, prVerificationMode: 'deep' },
+      { path: 'inherit', reviewerOverride: true, reviewerEntries: [] },
+      { path: 'general', general: true, prVerificationMode: 'quick' },
+    ] })
+    await writeDesktopConfig(filename, config)
+    const loaded = await readDesktopConfig(filename)
+    assert.equal(loaded.prVerificationMode, 'quick')
+    assert.deepEqual(loaded.profiles.map(profile => profile.prVerificationMode), ['deep', undefined, undefined])
+  })
+})
+
 test('a failed preference save restores the values it changed but not a newer change', () => {
   const preferences = (config: DesktopConfig) => ({
     closeBehavior: config.closeBehavior,
@@ -545,6 +565,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
     reviewerStartPrompt: config.reviewerStartPrompt,
+    prVerificationMode: config.prVerificationMode,
     prReviewRoundLimit: config.prReviewRoundLimit,
     prReviewMaxRounds: config.prReviewMaxRounds,
     minorFindingDeferral: config.minorFindingDeferral,
@@ -558,6 +579,9 @@ test('a failed preference save restores the values it changed but not a newer ch
   // A newer save already changed close behavior again: leave that one alone.
   assert.deepEqual(preferenceRollback(before, applied, { ...applied, closeBehavior: 'quit' }), { trayEnabled: true })
   assert.deepEqual(preferenceRollback(before, before, before), {})
+  const deep = { ...before, prVerificationMode: 'deep' as const }
+  assert.deepEqual(preferenceRollback(before, deep, deep), { prVerificationMode: 'verified' })
+  assert.deepEqual(preferenceRollback(before, deep, { ...deep, prVerificationMode: 'quick' }), {})
   const appliedQuota = { ...before, showCliUsage: false }
   assert.deepEqual(preferenceRollback(before, appliedQuota, appliedQuota), { showCliUsage: true })
   assert.equal(normalizeDesktopConfig({ showCliUsage: false }).showCliUsage, false)

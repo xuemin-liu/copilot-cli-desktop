@@ -34,6 +34,7 @@ If there is no unaddressed reviewer feedback yet (and no current-head approval),
 
 1. Read the PR's open/closed state, source branch, exact `head` and `base` SHAs, and **all** paginated reviews, inline comments/threads, and conversation comments in full.
 2. Triage every unmarked reviewer point against the current codebase:
+   - Answer material questions or verification limits with evidence where possible. Treat a **Suspected** issue as a question. Check the claim before making any change. An unanswered verification gap never counts as approval.
    - **Valid**: implement the smallest clean root-cause fix and add or update meaningful tests for behavior changes.
    - **Already fixed / Disagreed / Out of scope / Needs user decision**: prepare a concise technical explanation (or ask the user if a product/design decision blocks progress). Never silently ignore valid feedback or blindly accept an incorrect claim without checking.
    - **`Follow-up:` lines** a reviewer recorded in its verdict (when the desktop's minor-finding deferral is active) are points the reviewer chose to defer, not findings to fix: leave them as they are and list them in your final report. Only the reviewer defers a point; never treat a labeled finding as deferred yourself.
