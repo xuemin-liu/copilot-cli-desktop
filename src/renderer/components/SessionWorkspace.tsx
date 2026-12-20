@@ -208,7 +208,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               {!tab.remote && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-restart" disabled={busy} onClick={() => onRestart(tab.id)}
                   aria-label={`Restart ${tab.title}`}
-                  title="Restart this session with its saved settings, keeping the same conversation">↻</button>
+                  title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>
               )}
               <button type="button" className="icon-button session-close"
                 data-close-session-id={tab.id}

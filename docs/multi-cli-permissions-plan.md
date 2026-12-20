@@ -102,12 +102,17 @@ plan (`buildSessionSpawnPlan` / `finalizeSessionArgs`) — it builds args only f
   the tab (see per-tab snapshot below), then launch from that snapshot.
 - **Restart / restore** → launch from the tab's **persisted snapshot**, never by
   re-reading the profile's current settings (that is the bug the snapshot prevents).
+  Since issue #580 the snapshot's **model and effort** are only for a conversation that
+  is not stored yet. A stored one keeps what it last used (`resumeOtherCliConfig`);
+  its permissions still come from the snapshot.
 - Either way the CLI **descriptor composes the complete argv** from the snapshot;
   an **unset** field emits nothing (intentional inherit).
 - A snapshotted field the installed CLI **cannot apply** (e.g. a restrictive value
   after a downgrade) is **not** silently treated as inherit — it raises an explicit
   error surfaced to the user, who must choose CLI defaults before launch (see
-  Unsupported-value handling below).
+  Unsupported-value handling below). The model and effort of a stored Claude Code
+  conversation are the exception: they can come from the conversation, so they are
+  left out instead.
 
 Note a scope limit: the desktop's **runtime** approval mode (`SessionPermissionMode`,
 `permission-modes.ts`) is read from Copilot's own event stream, which the other
