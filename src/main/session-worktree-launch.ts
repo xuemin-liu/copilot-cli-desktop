@@ -2,6 +2,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hostPath } from './host-path.js'
 import { tmpdir } from 'node:os'
+import { projectRepository } from './git-discovery.js'
+import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { GitRunner, gitSucceeded, resolveGitExecutable } from './git-runner.js'
 import type { GitRunOptions, GitRunResult } from './git-runner.js'
 import type { SpawnOptions } from './pty-backend.js'
@@ -17,14 +19,21 @@ export async function prepareSessionWorktree(
   const flag = args.find(argument => argument.startsWith('--worktree='))
   if (!flag) return { args, options }
   const name = flag.slice('--worktree='.length)
-  const cwd = await createLocalSessionWorktree(name, options, runGit)
+  const cwd = await createLocalSessionWorktree(name, options, undefined, runGit)
   return { args: args.filter(argument => argument !== flag), options: { ...options, cwd } }
 }
 
 type CheckoutOptions = Pick<SpawnOptions, 'cwd' | 'env' | 'signal' | 'worktreeTimeoutMinutes'>
 
-/** Return the linked checkout root before any CLI-specific setup that depends on the working directory. */
-export async function createLocalSessionWorktree(name: string, options: CheckoutOptions, runGit?: RunGit): Promise<string> {
+/** Other CLIs start in a linked folder that Desktop must be able to verify again on restart. */
+export async function createOtherCliWorktree(name: string, options: CheckoutOptions, trust: GitTrustStore): Promise<string> {
+  // Resolve pointers without running Git. In particular a submodule's worktrees would land inside .git/modules.
+  const repository = await projectRepository(options.cwd)
+  if (!repository) throw new Error('Open a supported local Git repository or linked worktree to create a session worktree.')
+  return createLocalSessionWorktree(name, { ...options, cwd: repository.root }, trust)
+}
+
+async function createLocalSessionWorktree(name: string, options: CheckoutOptions, trust?: GitTrustStore, runGit?: RunGit): Promise<string> {
   // Only intercept worktrees named by the desktop, never arbitrary paths or CLI options.
   if (!DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name')
   if (runGit) return createSessionWorktree(options, name, runGit)
@@ -37,8 +46,19 @@ export async function createLocalSessionWorktree(name: string, options: Checkout
     const runner = new GitRunner({ gitPath: executable.path, baseEnvironment: options.env, hooksDirectory })
     // Keep host-only reviewer dependencies out of the Linux worker's shared Git helpers.
     const { withLocalGitWorktreeLock } = await import('./pr-review-launch.js')
-    return await withLocalGitWorktreeLock(runner, options.cwd,
-      () => createSessionWorktree(options, name, request => runner.run(request)), { signal: options.signal })
+    // Checkout can run filters even with hooks disabled. Check before the lock's Git lookup and after any wait.
+    const checkTrust = async (): Promise<void> => {
+      if (!trust) return
+      const scan = await scanRepoConfig(runner, options.cwd, options.signal, trust)
+      if (scan.items.length && !await trust.isTrusted(options.cwd, scan.hash)) {
+        throw new Error("Review this repository's Git settings in the Git panel first.")
+      }
+    }
+    await checkTrust()
+    return await withLocalGitWorktreeLock(runner, options.cwd, async () => {
+      await checkTrust()
+      return createSessionWorktree(options, name, request => runner.run(request))
+    }, { signal: options.signal })
   } finally {
     await rm(hooksDirectory, { recursive: true, force: true }).catch(() => {})
   }

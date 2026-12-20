@@ -268,7 +268,7 @@ import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
-import { createLocalSessionWorktree } from './session-worktree-launch.js'
+import { createOtherCliWorktree } from './session-worktree-launch.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { continueProjectSettings, wslWorktreeFolder } from './wsl-worktree-workspace.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
@@ -4681,9 +4681,9 @@ async function startOtherCliTab(
       if (options.newWorktree) {
         checkLaunch()
         const name = worktreeNameFor(titleOverride || label)
-        cwd = await createLocalSessionWorktree(name, {
+        cwd = await createOtherCliWorktree(name, {
           cwd: profile.path, env: process.env, worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
-        })
+        }, gitTrustStore())
         createdName = name
         checkLaunch()
         const linked = await resolveLinkedWorktree(profile.path, cwd)
