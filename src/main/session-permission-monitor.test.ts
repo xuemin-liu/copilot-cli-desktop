@@ -97,6 +97,39 @@ test('distinct log IDs that round to the same number invalidate receipts and rep
   } finally { monitor.stop(); await rm(directory, { recursive: true, force: true }) }
 })
 
+test('a replacement publishes the final folder and mode without waiting for a live event', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'meeting-replay-'))
+  const path = join(directory, 'events.jsonl')
+  const replacement = join(directory, 'replacement.jsonl')
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const initial = line('session.start', { context: { cwd: 'old' } }) + line('session.permissions_changed', { mode: 'manual' })
+  const modes: string[] = [], folders: Array<string | null> = [], live: boolean[] = []
+  const monitor = new SessionPermissionMonitor(path, mode => modes.push(mode), 60_000, () => {}, () => {}, () => {},
+    cwd => folders.push(cwd), (_record, isLive) => live.push(isLive))
+  try {
+    await writeFile(path, initial)
+    await monitor.start()
+    await writeFile(replacement, initial + line('session.resume', { context: { cwd: 'new' } })
+      + line('session.permissions_changed', { mode: 'allow-all' })
+      + line('user.message', { content: 'historical request' }))
+    await rename(replacement, path)
+    await monitor.poll()
+    assert.deepEqual(folders, ['old', 'new'])
+    assert.deepEqual(modes, ['manual', 'allow-all'])
+    assert.ok(live.every(value => !value), 'all replacement records are history')
+
+    await writeFile(replacement, '')
+    await rename(replacement, path)
+    await monitor.poll()
+    assert.deepEqual(folders, ['old', 'new', null])
+    await appendFile(path, line('session.start', { context: { cwd: 'later' } }))
+    await monitor.poll()
+    assert.equal(live.at(-1), true)
+    assert.equal(folders.at(-1), 'later')
+    assert.deepEqual(modes, ['manual', 'allow-all'], 'an empty replacement must not republish an old mode')
+  } finally { monitor.stop(); await rm(directory, { recursive: true, force: true }) }
+})
+
 test('non-files and unsafe byte sizes cannot establish a session log boundary', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'meeting-invalid-log-'))
   const path = join(directory, 'events.jsonl')

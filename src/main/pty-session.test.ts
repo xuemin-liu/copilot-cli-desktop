@@ -177,8 +177,9 @@ for (const change of ['appended', 'replaced', 'oversized'] as const) {
     const a = '11111111-1111-4111-8111-111111111111', b = '22222222-2222-4222-8222-222222222222'
     const path = (id: string) => join(home, 'session-state', id, 'events.jsonl')
     const log = mockSessionLogStat(t, path(a))
+    const pty = new FakePty(); pty.pid = 0
     const session = new PtySession({ file: 'copilot', args: [], cwd: home, env: { COPILOT_HOME: home },
-      spawnPty: fakeSpawnPty(new FakePty()), sessionId: a, monitorSessionPermissions: true,
+      spawnPty: fakeSpawnPty(pty), sessionId: a, monitorSessionPermissions: true,
       sessionBindingReader: { read: async (current, hint) => ({
         kind: 'bound', sessionId: hint ?? current ?? a, ownerPid: 11, deliveryReady: true,
       }) } })

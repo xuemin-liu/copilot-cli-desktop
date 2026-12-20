@@ -193,15 +193,22 @@ export class SessionPermissionMonitor {
       this.discardPartialRecord = false
       this.historyBoundary = size
       this.replayingTruncation = !replaced
-      if (replaced) this.seeding = true
+      if (replaced) {
+        this.seeding = true
+        this.seededMode = null
+      }
       this.activity.reset()
       this.onReset(replaced ? 'event-log-replaced' : 'event-log-truncated')
       if (replaced || !this.seeding) this.onActivity(null)
       this.publishDetail()
       this.publishCwd()
     }
-    if (size === this.offset) return
+    if (size > this.offset) await this.readThrough(size)
+    // A replacement can sit idle indefinitely, including when the new log is empty.
+    if (this.offset >= this.historyBoundary) this.finishSeeding()
+  }
 
+  private async readThrough(size: number): Promise<void> {
     const file = await open(this.path, 'r')
     try {
       while (!this.stopped && this.offset < size) {
