@@ -31,7 +31,8 @@ function prepare(cfg, configPath, target) {
   for (const key of ['PATH', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR']) {
     if (process.env[key]) env[key] = process.env[key]
   }
-  const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=' + join(directory, '.git', 'no-hooks'), ...args], {
+  // The disposable checkout is deeper on disk, and Git for Windows cannot inherit core.longpaths here.
+  const git = (...args) => execFileSync('git', ['-c', 'core.longpaths=true', '-c', 'core.hooksPath=' + join(directory, '.git', 'no-hooks'), ...args], {
     cwd: directory, env, windowsHide: true, encoding: 'utf8', timeout: 300_000, stdio: ['ignore', 'pipe', 'pipe'],
   }).trim()
   git('init', '--quiet', '--template=', '--object-format=' + (sha.length === 64 ? 'sha256' : 'sha1'))
