@@ -2,14 +2,16 @@ import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JS
 import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
-import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock } from './ProjectDock.js'
+import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock, type ProjectDockProps } from './ProjectDock.js'
 
 export const SESSION_CHAT_TOOL_ID = 'session-chat'
 
-export function DetachedSessionChatDock({ children, chat, onClose }: { children: ReactNode; chat: ReactNode; onClose(): void }): JSX.Element {
+export function DetachedSessionChatDock({ children, chat, onClose, onLayout }: {
+  children: ReactNode; chat: ReactNode; onClose(): void; onLayout?: ProjectDockProps['onLayout']
+}): JSX.Element {
   const [width, setWidth] = useState(GIT_PANEL_DEFAULT_WIDTH)
   return <div className="tool-panel-workspace detached-session-workspace">
-    <ProjectDock open={Boolean(chat)} width={width} onWidthChange={setWidth} panel={() => chat && (
+    <ProjectDock {...(onLayout ? { onLayout } : {})} open={Boolean(chat)} width={width} onWidthChange={setWidth} panel={() => chat && (
       <aside className="workspace-tools" aria-label="Session chat tools">
         <div className="workspace-tools-header">
           <div role="tablist" aria-label="Session tabs">

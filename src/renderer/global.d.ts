@@ -166,6 +166,7 @@ export interface CopilotDesktopBridge {
   fanOut(profileId: string, label: string, count: number): Promise<FanOutResult>
   connectRemoteSession(sessionId: string): Promise<DesktopState>
   activateTab(tabId: string): Promise<DesktopState>
+  documentPeek(tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): Promise<void>
   setFocusedPeekTab(tabId: string | null): Promise<void>
   onPeekReviewerRequest(listener: (payload: { tabId: string; peekKey: string }) => void): () => void
   onHidePeekRequest(listener: () => void): () => void

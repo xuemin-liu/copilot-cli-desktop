@@ -1,3 +1,4 @@
+import { documentMeeting, meetingInWindow, reviewerDocumentId, runInWindow } from './meeting-windows.js'
 import { buildAboutPanelOptions, REPOSITORY_URL, resolveAboutPanelIconPath } from './about-panel.js'
 import { readPrFeedbackPage } from './pr-feedback-page.js'
 import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from './project-tools.js'
@@ -899,6 +900,44 @@ let multipleDocuments = false
 let switchingDocuments = false
 let waitingForLauncher = false
 const sessionWindows = new Map<string, BrowserWindow>()
+// Multiple documents: keep Peek with the owning session even before its page subscribes.
+// The launcher (undefined) can only peek workspace reviewers without a session.
+const windowPeeks = new Map<string | undefined, NonNullable<DesktopState['windowPeek']>>()
+let nextPeekRequest = 0
+
+function windowPeek(documentId?: string) {
+  const peek = windowPeeks.get(documentId)
+  if (!peek) return null
+  const tab = tabsState.tabs.find(tab => tab.id === peek.tabId)
+  if (multipleDocuments && tab?.tempReviewer && runInWindow(tabsState.tabs,
+    { hostTabId: tab.tempReviewer.hostTabId, profileId: tab.workspaceProfileId }, documentId ?? null, desktopConfig.activeProfileId)) return peek
+  windowPeeks.delete(documentId)
+  return null
+}
+
+function focusedDocumentReviewer(documentId?: string): string | null {
+  const peek = windowPeek(documentId)
+  return peek?.focused ? peek.tabId : null
+}
+
+function updateWindowPeek(documentId: string | undefined, tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): void {
+  const current = windowPeek(documentId)
+  if (action === 'show') {
+    // Even the same reviewer may need revealing again after the user opened tools.
+    windowPeeks.set(documentId, { tabId, focused: true, request: ++nextPeekRequest })
+  } else {
+    // A late Hide or focus event must not change a newer selection.
+    if (current?.tabId !== tabId) return
+    if (action === 'hide') windowPeeks.delete(documentId)
+    else {
+      const focused = action === 'focus'
+      if (current.focused === focused) return
+      windowPeeks.set(documentId, { ...current, focused })
+    }
+  }
+  broadcastState()
+  refreshMenus()
+}
 
 function validatedLastDockedSession(profileId: string | null): string | null {
   if (!profileId) return null
@@ -916,6 +955,7 @@ function activeWorkspaceRegularTabId(): string | null {
 }
 
 function activeFocusedPeekTabId(): string | null {
+  if (multipleDocuments) return focusedDocumentReviewer()
   if (!focusedPeekTabId) return null
   const valid = tabsState.tabs.some((tab) => (
     tab.id === focusedPeekTabId && Boolean(tab.tempReviewer) && tab.workspaceProfileId === desktopConfig.activeProfileId
@@ -939,7 +979,7 @@ function requestPeekReviewerInMain(tabId: string, peekKey: string): void {
  * synchronously right after `broadcastState()`, before any async session startup can race with later user Peek/Hide actions.
  */
 function carryStandalonePeekToHost(profileId: string, hostCandidateId: string | null): void {
-  if (!hostCandidateId || desktopConfig.activeProfileId !== profileId) return
+  if (multipleDocuments || !hostCandidateId || desktopConfig.activeProfileId !== profileId) return
   const pendingPeekId = activeFocusedPeekTabId()
   if (!pendingPeekId) return
   const peekTab = tabsState.tabs.find((tab) => (
@@ -2414,16 +2454,23 @@ function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean 
 
 function terminalWindow(tabId: string): BrowserWindow | null {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
-  return sessionWindows.get(tabId) ?? (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer ? null : mainWindow)
+  if (multipleDocuments && tab?.tempReviewer) {
+    const id = reviewerDocumentId(tabsState.tabs, tab.tempReviewer.hostTabId)
+    return id ? sessionWindows.get(id) ?? null : mainWindow
+  }
+  return sessionWindows.get(tabId) ?? (multipleDocuments && tab && !tab.reviewer ? null : mainWindow)
 }
 
 function sessionIsFocused(tabId: string): boolean {
   const window = terminalWindow(tabId)
-  return Boolean(window?.isFocused()) && (window !== mainWindow || (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()) === tabId)
+  if (!window?.isFocused()) return false
+  if (window === mainWindow) return (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()) === tabId
+  const id = sessionWindowId(window.webContents)
+  return (focusedDocumentReviewer(id) ?? id) === tabId
 }
 
 function assertSessionCommandSender(event: IpcMainInvokeEvent, tabId: string): void {
-  if (multipleDocuments && event.sender !== mainWindow?.webContents && sessionWindows.get(tabId)?.webContents !== event.sender) {
+  if (multipleDocuments && event.sender !== mainWindow?.webContents && !ownsSessionTerminal(event, tabId)) {
     throw new Error('This session belongs to another window')
   }
 }
@@ -2439,6 +2486,7 @@ function sessionWindowChatState(ownerTabId: string | undefined, { tabs, reviewer
   return {
     tabs: tabs.filter(tab => !tab.tempReviewer || !otherChatGroups.has(tab.tempReviewer.groupId)),
     tempReviewerGroups: shown,
+    windowPeek: windowPeek(ownerTabId),
     sessionChats: ownerTabId === undefined ? [] : meetingHub.chatViews(ownerTabId),
   }
 }
@@ -2479,6 +2527,7 @@ function destroySessionWindow(id: string): void {
     if (actor) projectToolService?.resetDocument(actor.ownerId)
   }
   sessionWindows.delete(id)
+  windowPeeks.delete(id)
   window.destroy()
   if (!switchingDocuments) recomputeGitPause()
 }
@@ -2507,6 +2556,8 @@ function changeDocumentMode(enabled: boolean): Promise<void> {
       }))
       if (shuttingDown()) return
       projectToolService?.resetDocument()
+      focusedPeekTabId = null
+      windowPeeks.clear()
       multipleDocuments = enabled
       if (enabled) {
         for (const tab of tabsState.tabs) {
@@ -2558,8 +2609,8 @@ function popOutSessionTab(tabId: string, focus = true): void {
     if (activeWorkspaceRegularTabId() !== tabId) selectSessionInMain(tabId, false)
     gitService?.requestRefresh(tab.workspaceProfileId)
   })
-  window.once('ready-to-show', () => {
-    if (window.isDestroyed() || shuttingDown()) return
+  revealOnStartup(window, process.platform, () => {
+    if (shuttingDown() || sessionWindows.get(tabId) !== window) return
     if (focus && (!multipleDocuments || activeWorkspaceRegularTabId() === tabId)) focusSessionWindow(window)
     else window.showInactive()
   })
@@ -2584,6 +2635,8 @@ function popOutSessionTab(tabId: string, focus = true): void {
   window.on('closed', () => {
     if (sessionWindows.get(tabId) !== window) return
     sessionWindows.delete(tabId)
+    windowPeeks.delete(tabId)
+    if (!shuttingDown()) refreshMenus()
     projectToolService?.resetDocument(tab.browserProfileId ?? tabId)
     recomputeGitPause()
     if (!multipleDocuments && !shuttingDown() && tabsState.tabs.some(tab => tab.id === tabId)) activateSessionTab(tabId)
@@ -2913,13 +2966,18 @@ function activeAccessLabel(): string {
   return describeSessionPermission(preset, activeTab?.sessionPermissionMode ?? null).label
 }
 
+function menuSessionId(): string | null {
+  const window = BrowserWindow.getFocusedWindow()
+  const id = window ? sessionWindowId(window.webContents) : undefined
+  return id ? focusedDocumentReviewer(id) ?? id : activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
+}
+
 // A remote tab has no workspace-profile launch config to rebuild against, so
 // restartSessionTab always rejects it — keep every entry point (menu, tray,
 // the tab button) consistently disabled for one instead of only some of them
 // surfacing that as a runtime error.
-function activeTabIsRestartable(): boolean {
-  const focusedId = activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
-  const tab = tabsState.tabs.find((candidate) => candidate.id === focusedId)
+function tabIsRestartable(id: string | null): boolean {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === id)
   return tab !== undefined && !tab.remote && !tab.tempReviewer && !tab.reviewer
 }
 
@@ -2937,6 +2995,7 @@ function refreshMenus(): void {
 
 function rebuildTrayMenu(): void {
   if (!tray || tray.isDestroyed()) return
+  const menuTabId = menuSessionId()
   const accessLabel = activeWorkspaceRegularTabId() ? 'Active session access' : 'Profile startup access'
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open Copilot CLI Desktop', click: restoreMainWindow },
@@ -2950,19 +3009,13 @@ function rebuildTrayMenu(): void {
     },
     {
       label: 'Restart Active Session',
-      enabled: !shuttingDown() && activeTabIsRestartable(),
-      click: () => {
-        const targetId = activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
-        if (targetId && activeTabIsRestartable()) observe(restartFromWindow(targetId), 'Could not restart session tab')
-      },
+      enabled: !shuttingDown() && tabIsRestartable(menuTabId),
+      click: () => menuTabId && tabIsRestartable(menuTabId) && observe(restartFromWindow(menuTabId), 'Could not restart session tab'),
     },
     {
       label: 'Show Active Session Log',
-      enabled: (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()) !== null,
-      click: () => {
-        const logTabId = activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
-        if (logTabId) observe(showSessionLog(logTabId), 'Could not show session log')
-      },
+      enabled: menuTabId !== null,
+      click: () => menuTabId && observe(showSessionLog(menuTabId), 'Could not show session log'),
     },
     { label: 'Desktop Settings…', click: () => observe(showSettingsWindow(), 'Could not open Settings') },
     { type: 'separator' },
@@ -4836,6 +4889,9 @@ function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessio
 function activateSessionTab(tabId: string): DesktopState {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
   if (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer) {
+    // An explicit selection targets the host CLI. Merely raising its window keeps the current pane.
+    const peek = windowPeek(tabId)
+    if (peek?.focused) windowPeeks.set(tabId, { ...peek, focused: false })
     selectSessionInMain(tabId, false)
     openDocument(tabId)
     return snapshot()
@@ -4850,6 +4906,23 @@ function activateSessionTab(tabId: string): DesktopState {
 
 function selectSessionInMain(tabId: string, raise = true): DesktopState {
   const target = tabsState.tabs.find((tab) => tab.id === tabId)
+  if (target?.tempReviewer && multipleDocuments) {
+    const id = reviewerDocumentId(tabsState.tabs, target.tempReviewer.hostTabId)
+    if (id) {
+      selectSessionInMain(id, false)
+      openDocument(id)
+      if (sessionWindows.has(id)) updateWindowPeek(id, tabId, 'show')
+    } else {
+      if (desktopConfig.activeProfileId !== target.workspaceProfileId) {
+        desktopConfig.activeProfileId = target.workspaceProfileId
+        syncWorkspaceState()
+        void persistConfig().catch(error => void writeAppLog(`Failed to save the active workspace: ${String(error)}`))
+      }
+      restoreMainWindow()
+      updateWindowPeek(undefined, tabId, 'show')
+    }
+    return snapshot()
+  }
   if (target?.tempReviewer) {
     const previous = tabsState.activeTabId
     const previousProfile = desktopConfig.activeProfileId
@@ -7680,7 +7753,12 @@ function queueReviewerDecision<T>(ask: () => Promise<T>): Promise<T> {
   return answer
 }
 
+function reviewerDialogWindow(hostTabId: string | null, chat = false): BrowserWindow | null {
+  return ((multipleDocuments || chat) && hostTabId ? sessionWindows.get(hostTabId) : undefined) ?? mainWindow
+}
+
 async function askTempReviewerConsent(
+  hostTabId: string | null,
   repository: string,
   prLabel: string,
   reviewers: readonly Pick<ResolvedReviewer, 'cli' | 'label'>[],
@@ -7700,7 +7778,7 @@ async function askTempReviewerConsent(
   await previous.catch(() => {})
   try {
     if (!stillWanted()) return false
-    const owner = mainWindow
+    const owner = reviewerDialogWindow(hostTabId)
     if (!owner || owner.isDestroyed()) return false
     if (!owner.isVisible()) owner.show()
     owner.focus()
@@ -8092,7 +8170,7 @@ async function startTempReviewersFlow(options: {
   void (async () => {
     const isOver = (): boolean => group.stage === 'ended' || group.round !== firstRound
     try {
-      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, reasons, permissionWarnings, () => !isOver())
+      const approved = await askTempReviewerConsent(group.hostTabId, repository, prLabel, reviewers, options.requireConsent, allowAll, reasons, permissionWarnings, () => !isOver())
       if (!approved) {
         if (!isOver()) {
           const seats = tempReviewers.endGroup(group.id, 'stopped', 'Temporary PR reviewers were cancelled by the user.')
@@ -8641,7 +8719,7 @@ async function askMeetingReviewerConsent(group: MeetingReviewerGroup, detail: st
   try {
     // It may have waited behind another question: a run whose meeting closed meanwhile asks nothing.
     if (!stillWanted()) return false
-    const owner = (group.chat && group.hostTabId ? sessionWindows.get(group.hostTabId) : undefined) ?? mainWindow
+    const owner = reviewerDialogWindow(group.hostTabId, group.chat)
     if (!owner || owner.isDestroyed()) return false
     if (!owner.isVisible()) owner.show()
     owner.focus()
@@ -9110,11 +9188,10 @@ function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewe
   session: PtySession, area: ReviewerArea, current: () => boolean): Promise<void> {
   return queueReviewerDecision(async () => {
     if (!current()) return
-    const owner = (group.chat && group.hostTabId ? sessionWindows.get(group.hostTabId) : undefined) ?? mainWindow
-    if (!owner || owner.isDestroyed()) throw new MeetingTrustDeclined('Desktop could not ask for folder trust. Retry this reviewer.')
     const prompt = await session.settledMeetingFolderTrust()
-    if (!current()) return
-    if (!prompt) return
+    if (!current() || !prompt) return
+    const owner = reviewerDialogWindow(group.hostTabId, group.chat)
+    if (!owner || owner.isDestroyed()) throw new MeetingTrustDeclined('Desktop could not ask for folder trust. Retry this reviewer.')
     const once = prompt === 'once'
     if (!owner.isVisible()) owner.show()
     owner.focus()
@@ -9131,7 +9208,7 @@ function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewe
     if (response !== 1) throw new MeetingTrustDeclined('Folder trust was declined for this reviewer. Retry or Dismiss.')
     if (once && session.acceptMeetingFolderOnce()) return
     session.stopWatchingMeetingTrust()
-    selectSessionInMain(tabId)
+    activateSessionTab(tabId)
   })
 }
 
@@ -9501,6 +9578,7 @@ async function advanceGroupTempReviewers(
           if (isStaleOrEnded()) return
           const activeReviewers = [...group.requiredSeats.values()]
           const approved = await askTempReviewerConsent(
+            group.hostTabId,
             group.repository,
             group.prLabel,
             activeReviewers,
@@ -9869,12 +9947,14 @@ function meetingViews(): MeetingView[] {
   return meetingHub.views().filter(meeting => !meetingHub.isChat(meeting.id)).map((meeting) => {
     const hostGuest = contactOf(meeting.hostTabId)
     const hostDesktopTabId = tabOfSeat(meeting.hostTabId)
+    const reviewers = multipleDocuments && meetingReviewers.forMeeting(meeting.id)
     const failed = meetingHub.failedTurns(meeting.id).map(({ tabId, error, since }) => ({ tabId, meetingId: meeting.id, since, reason: `It got the message, but its model failed each time: ${error} Try /model, then ask it yourself.` }))
     const undelivered = [...blocked, ...failed].filter((delivery) => delivery.meetingId === meeting.id).map(({ tabId, reason, since }) => ({ tabId, reason, since, hasAnswer: meetingHub.owesReply(tabId) && (sessionAnswers.get(tabId)?.at ?? 0) >= since }))
     return {
       ...meeting,
       ...(hostGuest ? { hostGuest } : {}),
       ...(hostDesktopTabId ? { hostDesktopTabId } : {}),
+      ...(reviewers ? { reviewerGuestIds: [...reviewers.seats.values()].flatMap(seat => seat.guestSeatId ?? []) } : {}),
       ...(undelivered.length ? { undelivered } : {}),
       participants: meeting.participants.map((participant) => {
         const guest = contactOf(participant.tabId)
@@ -13349,9 +13429,7 @@ async function runCopilotResourceMutation(args: string[]): Promise<void> {
 }
 
 function installApplicationMenu(): void {
-  const focusedWindow = BrowserWindow.getFocusedWindow()
-  const focusedPopoutId = focusedWindow ? sessionWindowId(focusedWindow.webContents) : undefined
-  const menuTabId = focusedPopoutId ?? (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId())
+  const menuTabId = menuSessionId()
   const mac = process.platform === 'darwin'
   const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,',
     click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
@@ -13391,12 +13469,17 @@ function installApplicationMenu(): void {
         {
           label: 'Close Session Tab',
           accelerator: 'CmdOrCtrl+W',
-          enabled: Boolean(focusedPopoutId || activeWorkspaceRegularTabId() || activeFocusedPeekTabId()),
+          enabled: menuTabId !== null,
           click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
             if (forwardTabShortcut('w', event?.triggeredByAccelerator)) return
             const focused = BrowserWindow.getFocusedWindow()
             const poppedOut = focused ? sessionWindowId(focused.webContents) : undefined
-            if (poppedOut) { dockSessionTab(poppedOut); return }
+            if (poppedOut) {
+              const peek = focusedDocumentReviewer(poppedOut)
+              if (peek) updateWindowPeek(poppedOut, peek, 'hide')
+              else dockSessionTab(poppedOut)
+              return
+            }
             if (activeFocusedPeekTabId()) {
               if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('desktop:hide-peek-request')
@@ -13420,7 +13503,7 @@ function installApplicationMenu(): void {
         {
           label: 'Restart Active Session',
           accelerator: 'CmdOrCtrl+Shift+R',
-          enabled: !shuttingDown() && tabsState.tabs.some(tab => tab.id === menuTabId && !tab.remote && !tab.tempReviewer && !tab.reviewer),
+          enabled: !shuttingDown() && tabIsRestartable(menuTabId),
           click: () => menuTabId && observe(restartFromWindow(menuTabId), 'Could not restart session tab'),
         },
         {
@@ -13493,12 +13576,7 @@ function installApplicationMenu(): void {
   for (const { window } of toolWindows.list()) window.setMenu(null)
 }
 
-function revealOnStartup(window: BrowserWindow, platform = process.platform): void {
-  if (platform !== 'linux') {
-    window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show() })
-    return
-  }
-
+function revealOnStartup(window: BrowserWindow, platform = process.platform, show?: () => void): void {
   // A hidden Linux window can finish loading without painting its first frame.
   // An explicit show (e.g. from the tray) also satisfies the startup request.
   const contents = window.webContents
@@ -13510,10 +13588,13 @@ function revealOnStartup(window: BrowserWindow, platform = process.platform): vo
   }
   function reveal() {
     cancel()
-    if (!window.isDestroyed() && !contents.isDestroyed()) focusSessionWindow(window)
+    if (window.isDestroyed() || contents.isDestroyed()) return
+    if (show) show()
+    else if (platform === 'linux') focusSessionWindow(window)
+    else window.show()
   }
   window.once('ready-to-show', reveal)
-  contents.once('did-finish-load', reveal)
+  if (platform === 'linux') contents.once('did-finish-load', reveal)
   window.once('show', cancel)
   window.once('closed', cancel)
 }
@@ -14503,9 +14584,20 @@ ipcMain.handle('desktop:activate-tab', (event, tabId: unknown) => {
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
   return activateSessionTab(tabId)
 })
+ipcMain.handle('desktop:document-peek', (event, tabId: unknown, action: unknown) => {
+  assertTrustedIpcSender(event)
+  if (!multipleDocuments || typeof tabId !== 'string' || (action !== 'show' && action !== 'hide' && action !== 'focus' && action !== 'blur')) {
+    throw new Error('Invalid document peek')
+  }
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const id = sessionWindowId(event.sender)
+  if (!tab?.tempReviewer || !ownsSessionTerminal(event, tabId)
+    || (!id && tab.workspaceProfileId !== desktopConfig.activeProfileId)) throw new Error('Reviewer unavailable in this window')
+  updateWindowPeek(id, tabId, action)
+})
 ipcMain.handle('desktop:focused-peek-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents) return
+  if (multipleDocuments || event.sender !== mainWindow?.webContents) return
   if (tabId !== null && typeof tabId !== 'string') throw new Error('Invalid peek tab')
   const next = typeof tabId === 'string' && tabsState.tabs.some((tab) => (
     tab.id === tabId && Boolean(tab.tempReviewer) && tab.workspaceProfileId === desktopConfig.activeProfileId
@@ -15269,6 +15361,29 @@ ipcMain.handle('desktop:pr-test-evidence', async (event, id: unknown, head: unkn
   return readReviewEvidence(id, head)
 })
 
+function stripDocumentId(event: IpcMainInvokeEvent): string | null {
+  if (event.sender === mainWindow?.webContents) return null
+  const id = sessionWindowId(event.sender)
+  if (!id) throw new Error('The session window is no longer open.')
+  return id
+}
+
+function assertRunWindow(event: IpcMainInvokeEvent, group: Pick<TempReviewerGroupView, 'hostTabId' | 'profileId'>): void {
+  if (multipleDocuments && !runInWindow(tabsState.tabs, group, stripDocumentId(event), desktopConfig.activeProfileId)) {
+    throw new Error('Reviewer controls belong to another window.')
+  }
+}
+
+function assertMeetingWindow(event: IpcMainInvokeEvent, meetingId: string): void {
+  if (!multipleDocuments) return
+  const meeting = meetingViews().find(view => view.id === meetingId)
+  const groups = meetingReviewers.list()
+  const tabs = tabsState.tabs
+  if (!meeting || !meetingInWindow(documentMeeting(meeting, tabs, groups), tabs, groups, stripDocumentId(event), desktopConfig.activeProfileId)) {
+    throw new Error('Meeting controls are unavailable in this window.')
+  }
+}
+
 ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown): Promise<DesktopState> => {
   assertTrustedIpcSender(event)
   if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
@@ -15276,26 +15391,31 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
   if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
     throw new Error('Chat controls belong to the host session window.')
   }
-  if (meetingGroup) return meetingReviewerAction(meetingGroup, action, payload, meetingGroup.chat ? sessionWindowId(event.sender) : undefined)
+  const windowId = sessionWindowId(event.sender)
+  if (meetingGroup) {
+    assertRunWindow(event, meetingGroup)
+    return meetingReviewerAction(meetingGroup, action, payload, windowId)
+  }
   const group = tempReviewers.group(groupId)
   if (!group) throw new Error('This temporary review group is no longer listed')
+  assertRunWindow(event, group)
   if (action === 'dismiss-ended') {
     tempReviewers.forgetEnded(groupId)
     broadcastState()
-    return snapshot()
+    return snapshot(windowId)
   }
   if (action === 'stop') {
     const seats = tempReviewers.endGroup(groupId, 'stopped', 'Stopped by user.')
     await teardownTempReviewerSeats(seats)
     broadcastState()
-    return snapshot()
+    return snapshot(windowId)
   }
   if (action === 'dismiss') {
     if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
     const { removed } = tempReviewers.dismissSeat(groupId, payload)
     await cleanupTempReviewerSeat(removed)
     broadcastState()
-    return snapshot()
+    return snapshot(windowId)
   }
   if (action === 'retry') {
     if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
@@ -15305,7 +15425,7 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     if (!previous) throw new Error('That reviewer seat is not in this group')
     if (group.stage === 'ended') {
       broadcastState()
-      return snapshot()
+      return snapshot(windowId)
     }
     // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
     // start a reviewer on a revision nobody has confirmed yet.
@@ -15332,14 +15452,14 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     try {
       if (overtaken()) {
         broadcastState()
-        return snapshot()
+        return snapshot(windowId)
       }
       const pendingLaunch = cancelTempSeatLaunch(previous)
       await stopAndCloseTempReviewerTabOnly(previous)
       if (pendingLaunch) await pendingLaunch
       if (overtaken()) {
         broadcastState()
-        return snapshot()
+        return snapshot(windowId)
       }
       await stopAndCloseTempReviewerTabOnly(previous)
       reset = await withTempSeatArea(previous, async () => {
@@ -15359,7 +15479,7 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     }
     if (!reset) {
       broadcastState()
-      return snapshot()
+      return snapshot(windowId)
     }
     broadcastState()
     const launchedGeneration = reset.generation
@@ -15369,13 +15489,13 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
       // A round that began during the launch cancelled it and owns the seat now: nothing failed that is this Retry's.
       if (overtaken() || group.requiredSeats.get(payload) !== reset || reset.generation !== launchedGeneration) {
         broadcastState()
-        return snapshot()
+        return snapshot(windowId)
       }
       tempReviewers.revokeSeat(reset, 'failed', error instanceof Error ? error.message : String(error))
       broadcastState()
       throw error
     }
-    return snapshot()
+    return snapshot(windowId)
   }
   throw new Error('Invalid temporary reviewer action')
 })
@@ -15537,6 +15657,7 @@ ipcMain.handle('desktop:hide-strip-items', async (event, request: unknown): Prom
   const { meetings, groups } = parseStripHideRequest(request)
   for (const meetingId of meetings) {
     if (!MEETING_ID_PATTERN.test(meetingId) || !meetingHub.has(meetingId) || meetingHub.isChat(meetingId)) throw new Error('That meeting is no longer listed.')
+    assertMeetingWindow(event, meetingId)
     if (meetingHub.isOpen(meetingId)) throw new Error('Only a closed meeting can be removed from the strip.')
   }
   for (const groupId of groups) {
@@ -15544,6 +15665,7 @@ ipcMain.handle('desktop:hide-strip-items', async (event, request: unknown): Prom
     const meetingGroup = meetingReviewers.group(groupId)
     const group = meetingGroup ?? tempReviewers.group(groupId)
     if (!group) throw new Error('That reviewer run is no longer listed.')
+    assertRunWindow(event, group)
     if (group.stage !== 'ended') throw new Error('Only a finished reviewer run can be removed from the strip.')
     if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
       throw new Error('Chat controls belong to the host session window.')
@@ -15557,12 +15679,15 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
   assertTrustedIpcSender(event)
   if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
   if (meetingHub.isChat(meetingId)) throw new Error('Use the Chat dialog to control this session chat.')
+  assertMeetingWindow(event, meetingId)
   if (action === 'stop') meetingHub.stop(meetingId)
   else if (action === 'resume') meetingHub.resume(meetingId)
   else if (action === 'remove') {
     // An outside agent, joined or only invited: it leaves the round, and its token answers why from now on.
     const seat = typeof tabId === 'string' ? guestMailbox.seat(tabId) : null
     if (!seat || seat.meetingId !== meetingId) throw new Error('That guest is not in this meeting')
+    const reviewer = meetingReviewers.seatByGuest(seat.id)
+    if (reviewer) assertRunWindow(event, reviewer.group)
     if (seat.joined) meetingHub.leave(seat.id)
     guestMailbox.close(seat.id, 'The person removed you from the meeting.')
     onMeetingReviewerSeatGone(seat.id, 'You removed it from the meeting.')
@@ -15584,7 +15709,7 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
     try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
     catch (error) { throw error instanceof MeetingError ? new Error(error.message) : error }
   } else if (action === 'use-answer') {
-    if (!isSessionTabId(tabId)) throw new Error('Invalid session')
+    if (!isSessionTabId(tabId) || meetingHub.meetingOf(tabId)?.id !== meetingId) throw new Error('Invalid session')
     const answer = sessionAnswers.get(tabId)
     if (!answer) throw new Error('That session has no answer to hand in.')
     if (!meetingHub.postAnswer(tabId, answer.text)) throw new Error('That session owes the meeting no reply now.')
@@ -15617,6 +15742,7 @@ ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name:
   await meetingControl.port()
   await guestEndpointWrite
   if (!meetingHub.isOpen(meetingId)) throw new Error(`There is no open meeting ${meetingId}.`)
+  assertMeetingWindow(event, meetingId)
   if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS) {
     throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
   }

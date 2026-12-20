@@ -400,6 +400,8 @@ Choose **Settings → Window and startup → Document mode**. The change applies
 
 Select a session in the sidebar to open or focus its window. Saved sessions that are not running open on selection. Side chats and remote sessions have separate terminals. Reviewer sessions keep their existing restrictions.
 
+Meetings appear above the terminal in each participating session. The host window also shows its reviewer runs. Choose **Peek** to see a hidden reviewer alongside the host, or switch between them in a narrow window. **Hide** or **Ctrl+W** with the reviewer focused hides the pane and keeps the review running. Selecting a hidden reviewer in the sidebar reopens its host window if needed. Reviewer runs without a host session and outside meetings without a participating session stay in the main window.
+
 Use **New tab** beside the CLI for that session’s tools. Git, files, folders, terminals and Chat stay with their session. Each window has its own panel width and selected tab. Browser pages open in separate browser windows. Shared workspace tabs, including Sessions, stay in the main window. **Move to workspace** moves a private tool there. Agents can use their own eligible tools but cannot access shared workspace pages or terminals in this mode.
 
 With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. **Close window** or **Ctrl+W** leaves the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
