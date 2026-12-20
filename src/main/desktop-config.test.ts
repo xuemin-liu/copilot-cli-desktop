@@ -498,6 +498,15 @@ test('a saved tab keeps the existing worktree it was started in', () => {
   assert.deepEqual(config.profiles[0]!.tabs.map((tab) => tab.launchWorktreePath), ['D:\\project.worktrees\\feature', undefined, undefined, undefined])
 })
 
+test('only an explicitly owned linked checkout of another CLI keeps cleanup ownership', () => {
+  const tab = { title: 'Owned', lastSessionId: null, cli: 'claude', launchWorktreePath: 'linked', ownsLaunchWorktree: true }
+  const config = normalizeDesktopConfig({ profiles: [{ id: 'p', name: 'project', path: 'D:\\project', tabs: [
+    tab, { ...tab, cli: undefined, launchWorktree: true }, { ...tab, sideChat: true },
+    { ...tab, ownsLaunchWorktree: 'yes' }, { ...tab, launchWorktreePath: '' },
+  ] }] })
+  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.ownsLaunchWorktree), [true, undefined, undefined, undefined, undefined])
+})
+
 test('the Local Overrides default for new sessions is shared unless set, and a saved tab keeps its own choice', () => {
   assert.equal(normalizeDesktopConfig({}).browserOverrides, 'shared')
   assert.equal(normalizeDesktopConfig({ browserOverrides: 'private' }).browserOverrides, 'private')

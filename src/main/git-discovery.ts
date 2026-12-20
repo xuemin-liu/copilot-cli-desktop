@@ -386,19 +386,23 @@ const MAX_LISTED_WORKTREES = 50
  * finds a project or parent repository; when the project is itself a linked worktree, its main repository. Null when there
  * is none, it is unsafe to open, or the only one encloses the home folder or a drive root.
  */
-async function projectRepository(projectPath: string, homeDirectory?: string): Promise<{ project: string; mainRoot: string } | null> {
+export async function projectRepository(projectPath: string, homeDirectory?: string): Promise<{ project: string; root: string; mainRoot: string } | null> {
   if (!isLocalFilesystemPath(projectPath)) return null
   let project: string
   try { project = await realPathNative(projectPath) } catch { return null }
+  if (!isLocalFilesystemPath(project)) return null
   const rawHome = homeDirectory ?? homedir()
   const home = await realPathNative(rawHome).catch(() => rawHome)
   for (let folder = project, previous = ''; folder !== previous; previous = folder, folder = hostPath.dirname(folder)) {
     let info
-    try { info = await lstat(hostPath.join(folder, '.git')) } catch { continue }
+    try { info = await lstat(hostPath.join(folder, '.git')) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      return null
+    }
     if (folder !== project && isAncestorTooBroad(folder, home)) return null
-    if (info.isDirectory()) return (await inspectGitEntry(folder))?.issue === null ? { project, mainRoot: folder } : null
-    const mainRoot = (await inspectSessionWorktree(folder, () => true))?.mainRoot
-    return mainRoot ? { project, mainRoot } : null
+    if (info.isDirectory()) return (await inspectGitEntry(folder))?.issue === null ? { project, root: folder, mainRoot: folder } : null
+    const linked = await inspectSessionWorktree(folder, () => true)
+    return linked && !linked.issue ? { project, root: folder, mainRoot: linked.mainRoot } : null
   }
   return null
 }
