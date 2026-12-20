@@ -5,6 +5,7 @@ import test from 'node:test'
 import {
   BUNDLED_SKILL_INFO,
   PR_WORKFLOW_SKILL_NAMES,
+  bundledSkillProblem,
   TrustScreenTracker,
   bundledSkillsPickerShown,
   bundledSkillsUnavailableReason,
@@ -345,4 +346,13 @@ test('an edit that may change the start of the line leaves its first key unknown
   // Backspace at the end of known text changes nothing at its start.
   for (const key of ['f', 'i', 'x', 'x', '\x7f', '\x1b[D', 'e', '\r']) draft.note(key)
   assert.equal(draft.panelMayBeOpen, false, 'a plain prompt with an ordinary typo fix')
+})
+
+test('only native MCP hosts offer verified local review', () => {
+  assert.equal(skillInvocation('codex', 'review-and-fix-local'), '$review-and-fix-local ')
+  for (const cli of SESSION_CLIS) {
+    assert.equal(!!bundledSkillProblem({ cli }, 'review-and-fix-local'), cli === 'copilot')
+    assert.ok(bundledSkillProblem({ cli, wslDistro: 'Debian' }, 'review-and-fix-local'))
+  }
+  assert.ok(bundledSkillProblem({}, 'review-and-fix-local'))
 })

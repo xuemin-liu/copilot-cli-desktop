@@ -5,7 +5,7 @@ import {
   BUNDLED_SKILL_INFO,
   PR_WORKFLOW_SKILL_NAMES,
   bundledSkillsUnavailableReason,
-  linuxSkillProblem,
+  bundledSkillProblem,
   skillUsageExample,
   type PrWorkflowSkillName,
 } from '../../main/bundled-skills.js'
@@ -30,7 +30,7 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuId = useId()
   const unavailable = bundledSkillsUnavailableReason(tab)
-    ?? (!tab.wslSkills?.length ? linuxSkillProblem(tab, PR_WORKFLOW_SKILL_NAMES[0]) : null)
+    ?? (!tab.wslSkills?.length ? bundledSkillProblem(tab, PR_WORKFLOW_SKILL_NAMES[0]) : null)
   const cliLabel = sessionCliLabel(tab.cli)
 
   useEffect(() => {
@@ -150,7 +150,7 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
           {unavailable && <p className="bundled-skills-notice" role="note">{unavailable}</p>}
           {PR_WORKFLOW_SKILL_NAMES.map((name) => {
             const info = BUNDLED_SKILL_INFO[name]
-            const problem = !unavailable && linuxSkillProblem(tab, name)
+            const problem = !unavailable && bundledSkillProblem(tab, name)
             return (
               <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || !!problem || pending}
                 onClick={() => choose(name)}>

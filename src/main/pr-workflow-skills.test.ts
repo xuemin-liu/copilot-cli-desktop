@@ -305,7 +305,7 @@ test('delivery and PR review skills default to targeted testing while preserving
 
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
   const tools = resolve('resources/pr-workflows')
-  const scripts = ['pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
+  const scripts = ['local-review.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
   const sources = new Map<string, string>()
   for (const script of scripts) sources.set(script, await readFile(join(tools, script), 'utf8'))
   // A flag a script reads is written there as a quoted string: flag('--snapshot'), opt('--kind'), new Set(['--origin']).

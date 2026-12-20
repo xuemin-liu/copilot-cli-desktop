@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { promisify } from 'node:util'
-import { PR_WORKFLOW_SKILL_NAMES, linuxSkillProblem } from './bundled-skills.js'
+import { PR_WORKFLOW_SKILL_NAMES, bundledSkillProblem } from './bundled-skills.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { cliSkillsLocations } from './pr-workflow-skills.js'
 import { installWslSkills, readWslSkillBundle } from './wsl-skills.js'
@@ -29,10 +29,14 @@ test('WSL transfers only the bundled guides and their PR programs, controls inse
     const source = skills.files['skills/' + name + '/SKILL.md']!
     assert.ok(source.includes('name: ' + name))
     assert.ok(!source.includes('\r'))
-    assert.equal(linuxSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name), null)
-    assert.ok(linuxSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name))
-    assert.ok(linuxSkillProblem({ wslDistro: 'Rocky10' }, name))
-    assert.equal(linuxSkillProblem({}, name), null)
+    if (name === 'review-and-fix-local') {
+      assert.match(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name)!, /local Claude Code/)
+      continue
+    }
+    assert.equal(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name), null)
+    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name))
+    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10' }, name))
+    assert.equal(bundledSkillProblem({}, name), null)
   }
 })
 

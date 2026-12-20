@@ -276,7 +276,7 @@ import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type Sessio
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
 import { readSkillPack, skillPacks } from './skill-packs.js'
 import type { SkillPackPreview } from './skill-pack-format.js'
-import { bundledSkillsPickerShown, linuxSkillProblem, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
+import { bundledSkillsPickerShown, bundledSkillProblem, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
@@ -6934,10 +6934,15 @@ const guestDeps: GuestDeps = {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
     return view ? meetingWaitingOn(view, seat.id) : null
   },
-  changes: async (seat, signal) => {
+  reviewRound: (id) => {
+    const group = meetingReviewers.forMeeting(id)
+    const view = meetingHub.views().find(meeting => meeting.id === id)
+    return group && view ? { group, view } : null
+  },
+  changes: async (seat, signal, local) => {
     const runner = await meetingGitRunner()
     if (!runner) throw new Error('Git is not available on this computer, so no changes can be attached.')
-    return folderChanges(seat.folder!, { runner, trust: gitTrustStore(), ...(signal ? { signal } : {}) })
+    return folderChanges(seat.folder!, { runner, trust: gitTrustStore(), ...(signal ? { signal } : {}) }, local)
   },
   approveChanges: (seat, wanted) => seat.folder === null ? Promise.resolve('denied' as const) : meetingGrants().attachChanges(seat.name, seat.folder, wanted),
   approveMaterial: (seat, wanted) => meetingGrants().readChanges(seat.name, seat.meetingId, wanted),
@@ -14994,7 +14999,7 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
   const otherInput = tab.cli ? otherCliInput.get(tabId) : undefined
   if (tab.cli && otherInput?.session !== session) return { ok: false, reason: 'This session is starting. Wait for its prompt.' }
   const draft = tab.cli ? otherInput?.draft : promptDrafts.get(tabId)
-  const problem = linuxSkillProblem(tab, skill)
+  const problem = bundledSkillProblem(tab, skill)
   if (problem && tab.sessionPermissionPreset !== 'read-only') return { ok: false, reason: problem }
   const decision = skillInsertDecision({
     cli: tab.cli,
