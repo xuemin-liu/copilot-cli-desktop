@@ -64,7 +64,7 @@ interface Harness {
   focusDocument(id: string): void
   sessionIsFocused(id: string): boolean
   quitCalls(): number
-  windowFor(tabId?: string): { destroyed: boolean; focused: number; title: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
+  windowFor(tabId?: string): { destroyed: boolean; focused: number; initialTitle: string; title: string; url: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
   /** Wait for every application log line written so far. */
   flushAppLog(): Promise<void>
   requestIn(tabId: string, name: string, ...args: unknown[]): Promise<any>
@@ -337,7 +337,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         };
         export const BrowserWindow = class extends EventEmitter {
           destroyed = false; focused = 0; title = ''; messages = []; loads = 0;
-          constructor(options = {}) { super(); this.title = options.title || ''; allWindows.push(this); }
+          constructor(options = {}) { super(); this.initialTitle = this.title = options.title || ''; allWindows.push(this); }
           static focusedWindow = null; static failLoad = null;
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
@@ -2874,6 +2874,37 @@ test('Resolve with Copilot uses the Git document owner even when another session
   assert.equal((await h.request('desktop:get-state')).activeTabId, other)
 }))
 
+test('document captions follow the owning workspace and session across activation and renames', async () => fixture(async (h, directory) => {
+  const a = { ...createWorkspaceProfile(directory), name: 'Workspace A' }
+  const b = { ...createWorkspaceProfile(join(directory, 'second')), name: 'Workspace B' }
+  await mkdir(b.path)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, reviewerEntries: [], profiles: [a, b], activeProfileId: a.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = (await h.createMain()).activeTabId!
+  const left = h.windowFor(first)
+  assert.equal(left.initialTitle, 'Workspace A — Copilot CLI Desktop', 'the default title already names the workspace')
+  await h.request('desktop:rename-tab', first, 'Review changes')
+  const second = (await h.request('desktop:create-tab', null, b.id, 'Review changes')).activeTabId!
+  const right = h.windowFor(second)
+  assert.equal(right.initialTitle, 'Workspace B - Review changes — Copilot CLI Desktop')
+  assert.equal(left.title, 'Workspace A - Review changes — Copilot CLI Desktop')
+  await h.request('desktop:activate-profile', a.id)
+  assert.equal(right.title, 'Workspace B - Review changes — Copilot CLI Desktop')
+  await h.requestSettings('desktop-settings:update-workspace-profile', b.id, 'Renamed', b.permissionPreset, b.defaultResumeMode, b.launch, undefined)
+  assert.equal(right.title, 'Renamed - Review changes — Copilot CLI Desktop')
+  assert.equal(left.title, 'Workspace A - Review changes — Copilot CLI Desktop')
+}))
+
+test('document captions omit a blank workspace name', async () => fixture(async (h, directory) => {
+  const profile = { ...createWorkspaceProfile(directory), name: '  ' }
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.request('desktop:create-tab', null, profile.id, 'Review changes')).activeTabId!
+  assert.equal(h.windowFor(id).title, 'Review changes — Copilot CLI Desktop')
+}))
+
 test('document mode switches live windows, keeps closed documents unowned and preserves processes', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
@@ -2883,10 +2914,20 @@ test('document mode switches live windows, keeps closed documents unowned and pr
   const mode = (multipleDocuments: unknown) => h.requestSettings('desktop-settings:update-preferences', { multipleDocuments })
   await assert.rejects(mode('yes'), /Invalid desktop preferences/)
   assert.equal((await h.request('desktop:get-state')).multipleDocuments, false)
+  await h.request('desktop:rename-tab', first, 'Review changes')
   await h.request('desktop:pop-out-tab', first)
   const popout = h.windowFor(first)
+  // Finish the mock's asynchronous load before simulating a page still loading during the switch.
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(popout.title, 'Review changes — Copilot CLI Desktop')
+  const url = popout.url
+  popout.url = ''
+  const messages = popout.messages.length
   await mode(true)
   assert.equal(h.windowFor(first), popout, 'switching adopts an existing pop-out')
+  assert.equal(popout.title, `${profile.name} - Review changes — Copilot CLI Desktop`)
+  assert.ok(!popout.messages.slice(messages).some(message => message.channel === 'desktop:state-changed'), 'no state sent before the shell loads')
+  popout.url = url
   await h.flushConfig()
   const path = join(directory, 'desktop.json')
   const saved = await readFile(path, 'utf8')

@@ -49,7 +49,7 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await mode(true)
   const a = await documentFor(first.id)
   await until('!document.querySelector(".session-pane .xterm-screen")', 'launcher relinquishes the CLI')
-  const secondId = (await ui('window.copilotDesktop.createTab()')).activeTabId
+  const secondId = (await invoke(win, 'createTab', null, p1.id, 'Review changes')).activeTabId
   const b = await documentFor(secondId)
   assert.notEqual(a, b)
   await invoke(win, 'activateTab', first.id)
@@ -80,8 +80,10 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await assert.rejects(read(b), /does not belong/)
   await assert.rejects(action(b, { type: 'close', id: terminal.id }), /unavailable/)
   await assert.rejects(invoke(b, 'toolsAction', p2.id, { type: 'add', kind: 'git' }), /another window/)
-  const thirdId = (await invoke(win, 'createTab', null, p2.id)).activeTabId
+  const thirdId = (await invoke(win, 'createTab', null, p2.id, 'Review changes')).activeTabId
   const c = await documentFor(thirdId)
+  assert.equal(b.getTitle(), `${p1.name} - Review changes — Copilot CLI Desktop`)
+  assert.equal(c.getTitle(), `${p2.name} - Review changes — Copilot CLI Desktop`)
   await invoke(c, 'toolsAction', p2.id, { type: 'add', kind: 'folder' })
   assert.equal((await state()).activeProfileId, p2.id)
   assert.equal((await read(a)).generation, generation, 'other workspace keeps its live terminal')
