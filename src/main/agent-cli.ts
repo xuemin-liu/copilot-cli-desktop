@@ -407,8 +407,9 @@ function claudeModelArgument(record: Record<string, unknown>): string | null {
   return /<command-args>([^<]*)<\/command-args>/.exec(content)?.[1]?.trim() ?? ''
 }
 
-/** A model name or ID, as `--model` takes it. */
-const MODEL_ID = /^[a-z][\w.:/@-]*(?:\[1m\])?$/i
+/** A model name or ID, as `--model` takes it: a gateway's can start with a digit, but never like another flag. */
+const MODEL_ID = /^(?!-)[^\s"'`<>|&^%!;$()]+$/
+const modelId = (value: unknown): string | null => typeof value === 'string' && MODEL_ID.test(value) ? value : null
 
 /**
  * The `--model` value for a `/model` choice: what was typed, or else the name Claude Code printed for a menu entry. The
@@ -487,27 +488,33 @@ function claudeSelectionIn(
   let started = whole
   for (const line of transcript.split('\n')) {
     if (!line.includes('"type":"assistant"') && !line.includes('<local-command-stdout>') && !line.includes('<command-name>/model')
-      && !line.includes('"ultrathink_effort"') && !line.includes('"ultra_effort_') && !line.includes('"command_permissions"')
+      && !line.includes('"ultrathink_effort"') && !line.includes('"ultra_effort_') && !line.includes('"command_permissions"') && !line.includes('"type":"model"')
       && !((!started || ultrathink || skillModel) && line.includes('"type":"user"'))) continue
     let record: Record<string, unknown> | null
     try { record = JSON.parse(line) as Record<string, unknown> | null } catch { continue }
     if (!record || record.sessionId !== sessionId || record.isSidechain || record.agentId || record.parentToolCallId) continue
     if (record.type === 'attachment') {
-      const attachment = record.attachment as { type?: unknown; model?: unknown } | null | undefined
+      const attachment = record.attachment as { type?: unknown; model?: unknown; identity?: { modelId?: unknown } | null } | null | undefined
       if (attachment?.type === 'ultrathink_effort') ultrathink = true
       // Written with the first turn after ultracode was turned on or off, by a flag too; not for one turn's effort.
       if (attachment?.type === 'ultra_effort_enter') selection.ultracode = 'on'
       if (attachment?.type === 'ultra_effort_exit') selection.ultracode = 'off'
       if (attachment?.type === 'command_permissions') skillModel = attachment.model
+      // Written with the first turn on another model. It names the session's own, even when a skill answers that turn.
+      if (attachment?.type === 'model') {
+        selection.askedModel = modelId(attachment.identity?.modelId)
+        selection.modelRestored = false
+        modelKnown = true
+      }
       continue
     }
     if (record.type === 'assistant') {
       const model = (record.message as { model?: unknown } | null | undefined)?.model
       if (!started || model === '<synthetic>') continue
       if (typeof model === 'string') {
-        const requested = typeof record.requestedModel === 'string' && MODEL_ID.test(record.requestedModel) ? record.requestedModel : null
+        const requested = typeof record.requestedModel === 'string' ? record.requestedModel : null
         // Without the name that was asked for, one that a gateway reports need not be one that it accepts.
-        const asked = requested ?? (/^claude-/i.test(model) ? model : null)
+        const asked = requested === null && !/^claude-/i.test(model) ? null : modelId(requested ?? model)
         // A choice waiting for its first turn is not used up by a skill, even one on the model from before it.
         if ((requested ?? model) === skillModel && skillModel !== selection.askedModel) selection.modelRestored = false
         else {

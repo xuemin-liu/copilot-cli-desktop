@@ -256,6 +256,9 @@ test('a resumed Claude Code session gets its own model: the chosen one, else the
   const gateway = { askedModel: 'my-gateway/opus', modelRestored: false }
   assert.equal(model('my-gateway/opus', gateway), 'my-gateway/opus')
   assert.equal(model('sonnet', gateway), 'my-gateway/opus')
+  const prefixed = '@prod/claude-opus-5-5'
+  assert.equal(model('opus', { askedModel: prefixed, modelRestored: false }), prefixed, 'the alias is another deployment')
+  assert.equal(model('opus', { askedModel: prefixed }, { ANTHROPIC_DEFAULT_OPUS_MODEL: prefixed }), 'opus')
   const remapped = { ANTHROPIC_DEFAULT_OPUS_MODEL: 'big-one' }
   assert.equal(model('opusplan', { askedModel: 'big-one' }, remapped), 'opusplan')
   assert.equal(model('opus', { askedModel: 'big-one' }, remapped), 'opus')

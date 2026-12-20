@@ -304,7 +304,7 @@ export interface ClaudeSessionSelection {
   ultracode: 'on' | 'off' | null
   /** The model last chosen with `/model`. `inherit` when its name does not say which one; null when none was chosen. */
   model: string | null
-  /** The model that the session's last ordinary turn since that choice asked for; null when there is none, or it is not known. */
+  /** The session's own model when its last turn since that choice started, as Claude Code asks for it; null when not known. */
   askedModel: string | null
   /**
    * Whether Claude Code resumes on that model. It resumes on the name that the last answer came with, which is another
@@ -349,7 +349,9 @@ function claudeModelAsksFor(wanted: string, asked: string, env: Readonly<Record<
   const name = plain(wanted)
   const inFamily = (family: string): boolean => {
     const override = claudeFamilyOverride(env, family)
-    return plain(asked).split('-').includes(family) || (override !== undefined && plain(override) === plain(asked))
+    // A gateway's own name can contain the word too, but the alias does not lead to it.
+    const words = plain(asked).split('-')
+    return (words[0] === 'claude' && words.includes(family)) || (override !== undefined && plain(override) === plain(asked))
   }
   // It plans with Opus and works with Sonnet.
   if (name === 'opusplan') return inFamily('opus') || inFamily('sonnet')
