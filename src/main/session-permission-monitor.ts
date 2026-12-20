@@ -1,5 +1,5 @@
 import { open, stat } from 'node:fs/promises'
-import { statSync } from 'node:fs'
+import { statSync, type BigIntStats } from 'node:fs'
 import { parsePermissionChangedEvent, type SessionPermissionMode } from './permission-modes.js'
 import { sameActivityDetail, type ActivityDetail } from './activity-label.js'
 import { SessionActivityTracker, type SessionActivity } from './session-activity.js'
@@ -9,12 +9,21 @@ const MAX_PENDING_RECORD_BYTES = 8 * 1024 * 1024
 
 interface SessionLogBoundary { size: number; identity: string }
 
+// Adjacent Windows file IDs can round to the same Number. Only byte offsets need to be numbers.
+function logBoundary(info: BigIntStats): SessionLogBoundary {
+  if (!info.isFile()) throw new Error('Session log is not a regular file')
+  const size = Number(info.size)
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid session log size')
+  return { size, identity: `${info.dev}:${info.ino}` }
+}
+
+export async function statSessionLog(path: string): Promise<SessionLogBoundary> {
+  return logBoundary(await stat(path, { bigint: true }))
+}
+
 /** Snapshot the existing bytes of a regular session log without reading its contents. */
 export function readSessionLogBoundary(path: string): SessionLogBoundary | null {
-  try {
-    const info = statSync(path)
-    return info.isFile() ? { size: info.size, identity: `${info.dev}:${info.ino}` } : null
-  } catch { return null }
+  try { return logBoundary(statSync(path, { bigint: true })) } catch { return null }
 }
 
 function isMissing(error: unknown): boolean {
@@ -86,7 +95,7 @@ export class SessionPermissionMonitor {
   private async initialize(): Promise<void> {
     if (this.stopped || this.timer) return
     this.historyBoundary = typeof this.replayHistory === 'number' ? this.replayHistory
-      : this.replayHistory ? await stat(this.path).then(info => info.size, error => { if (isMissing(error)) return 0; throw error }) : 0
+      : this.replayHistory ? await statSessionLog(this.path).then(info => info.size, error => { if (isMissing(error)) return 0; throw error }) : 0
     this.seeding = this.historyBoundary > 0
     await this.poll()
     this.finishSeeding()
@@ -167,16 +176,14 @@ export class SessionPermissionMonitor {
   }
 
   private async readAppendedEvents(): Promise<void> {
-    let size: number
-    let identity: string
+    let boundary: SessionLogBoundary
     try {
-      const info = await stat(this.path)
-      size = info.size
-      identity = `${info.dev}:${info.ino}`
+      boundary = await statSessionLog(this.path)
     } catch (error) {
       if (isMissing(error)) return
       throw error
     }
+    const { size, identity } = boundary
     const replaced = this.fileIdentity !== null && this.fileIdentity !== identity
     this.fileIdentity = identity
     if (replaced || size < this.offset) {

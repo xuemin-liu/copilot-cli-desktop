@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
-import { SessionPermissionMonitor, readSessionLogBoundary } from './session-permission-monitor.js'
+import { SessionPermissionMonitor, readSessionLogBoundary, statSessionLog } from './session-permission-monitor.js'
 import { isValidSessionId } from './session-id.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { StoreDiscoveryOptions } from './session-store-discovery.js'
@@ -19,7 +19,6 @@ import type { ActivityDetail } from './activity-label.js'
 import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
 import { BracketedPasteTracker, dialogOnScreen, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
 import { SessionBindingReader, sessionResumeOffset, type SessionBinding } from './session-binding.js'
-import { stat } from 'node:fs/promises'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 // Copilot may include the current mode and approval policy between the navigation hints.
@@ -389,10 +388,10 @@ export class PtySession extends EventEmitter {
       this.suspendSessionRecords('session-binding-changed')
       const environment = { ...process.env, ...this.options.env }
       const path = join(copilotSessionRoot(environment), binding.sessionId, 'events.jsonl')
-      const info = await stat(path)
+      const { identity, size } = await statSessionLog(path)
       const previous = this.bindingPositions.get(binding.sessionId)
       const position = previous
-        ? previous.identity === `${info.dev}:${info.ino}` && previous.position <= info.size ? previous.position : info.size
+        ? previous.identity === identity && previous.position <= size ? previous.position : size
         : await sessionResumeOffset(path, this.bindingStartedAt)
       // Ownership may have changed while history was scanned. Never publish or consume an obsolete binding.
       const confirmed = await this.bindingReader!.read(this.lastKnownSessionId, requestSessionId)
