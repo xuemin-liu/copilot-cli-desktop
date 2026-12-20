@@ -14,7 +14,7 @@ function mockProvider(quiet) {
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
     const reviewing = latest.includes('wsl-review-check')
-    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch))/.exec(latest)?.[1] ?? ''
+    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied))/.exec(latest)?.[1] ?? ''
     const delivery = latest.includes('wsl-deliver-check')
     const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
     if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
@@ -23,11 +23,12 @@ function mockProvider(quiet) {
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
     const action = run + 'pr-reviewers -Action '
     const start = run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"'
-      + (variant === '-required' || (quiet && variant === '-code') ? ' -RequireCode' : variant === '-patch' ? ' -Changes' : '')
+      + (variant === '-required' || (quiet && variant === '-code') ? ' -RequireCode' : ['-patch', '-repeat', '-denied'].includes(variant) ? ' -Changes' : '')
       + ' 2>&1 | tee result' + variant
     // A local checkout can take longer than one helper call on a busy machine. Follow the same
-    // retry instructions as the host, without retrying a refusal or consuming a second digest.
+    // retry instructions as the host, without retrying a refusal.
     const reviewStart = '(for attempt in 1 2 3 4; do ' + start + ' && exit 0; '
+      + (variant === '-patch' ? 'if grep -Fq "Run start again now with the same post" result-patch; then touch patch-waited; sleep 4; continue; fi; ' : '')
       + 'grep -Fq "Repeat the same command to finish" result' + variant + ' || exit 1; done; exit 1)'
     const reviewNext = '(for attempt in 1 2 3; do reply=$(' + run + 'next) || exit 1; '
       + 'case "$reply" in "Nothing yet."*) continue;; *) echo "$reply"; exit 0;; esac; done; exit 1)'
@@ -45,7 +46,7 @@ function mockProvider(quiet) {
       ]),
       action + 'wait -Wait 30 | grep -F \'"allApprovedCurrentHead":true\'',
       action + 'finish | grep -F \'"outcome":"approved"\'', delivery ? 'touch delivered' : 'touch pr-reviewed',
-    ].join(' && ') : reviewing && (variant === '-cancel' || variant === '-required')
+    ].join(' && ') : reviewing && ['-cancel', '-required', '-denied'].includes(variant)
       ? 'set -o pipefail && ' + reviewStart + ' || touch review-failed' + variant
       : reviewing ? [
       'set -o pipefail', reviewStart,
@@ -114,7 +115,7 @@ export async function checkHosting(ipc, tab, until) {
   console.log('Verified WSL-hosted meeting, two replies, proposal and agreed close.')
 }
 
-export async function checkReviewHosting(ipc, tab, until, mode) {
+export async function checkReviewHosting(ipc, tab, until, visiblePrompt, mode) {
   const topic = 'wsl-review-check' + (mode ? '-' + mode : '')
   await delay(1600)
   if (mode === 'code') {
@@ -122,12 +123,13 @@ export async function checkReviewHosting(ipc, tab, until, mode) {
     assert.ok(inserted.ok, inserted.reason)
     await delay(400)
     await ipc('writeTab', tab.id, topic)
-  } else await ipc('writeTab', tab.id, '/review-meeting ' + topic)
-  await until(async () => (await ipc('getTabSnapshot', tab.id)).data.includes(topic), 'review request in the Linux prompt')
+  } else await ipc('writeTab', tab.id, (mode === 'repeat' ? 'Review the next changes too ' : '/review-meeting ') + topic)
+  // Cursor edits can build the visible topic without ever echoing it in one piece.
+  await until(async () => (await visiblePrompt()).includes(topic), 'review request in the rendered Linux prompt')
   await delay(800)
   await ipc('writeTab', tab.id, '\r')
   const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
-  if (mode === 'cancel' || mode === 'required') return
+  if (mode === 'cancel' || mode === 'required' || mode === 'denied') return
   const host = await until(view, 'WSL review-meeting skill', 90_000)
   assert.equal(host.hostDesktopTabId, tab.id)
   await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 120_000)

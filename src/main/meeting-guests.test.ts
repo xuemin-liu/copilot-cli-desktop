@@ -13,7 +13,7 @@ import {
 import { MeetingControlServer } from './meeting-session.js'
 import { postMessage, roundPaths, voteMessage } from './meeting-messages.js'
 import { WslMeeting } from './wsl-meeting.js'
-import { reviewDigest, WslReviewIntent } from './wsl-review-intent.js'
+import { WslReviewIntent } from './wsl-review-intent.js'
 
 const MEETINGS = join('C:', 'meetings')
 const GUESTS = join('C:', 'guests')
@@ -383,17 +383,15 @@ test('a slow WSL checkout only authorizes one start across identical helper retr
   endpoint.close()
 })
 
-test('WSL patch consent can outlast the window for matching a single review submission', async t => {
+test('WSL review on a follow-up survives slow patch consent and expires on a new submission', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { mailbox, deps, start } = wslHost()
   const intent = new WslReviewIntent()
-  const text = '/review-meeting changes'
-  const prompt = { intent: 'review-meeting', offset: 42, reviewDigest: reviewDigest(text)! } as const
-  intent.submit(text)
+  const prompt = { intent: 'other', offset: 42 } as const
   let current: (() => boolean) | undefined
   const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
     approve: async request => {
-      if (request.command === 'start') current = intent.take(request.prompt)
+      if (request.command === 'start') current = intent.capture(request.prompt.intent, false)?.current
       if (request.command === 'share-changes') t.mock.timers.tick(6 * 60_000)
       return true
     },
@@ -403,9 +401,86 @@ test('WSL patch consent can outlast the window for matching a single review subm
   })
   const opening = { ...start, prompt, changes: true, reviewers: true }
   assert.match((await endpoint.request(opening, new AbortController().signal)).message, /Reviewers started/)
-  assert.equal(intent.take(prompt), undefined, 'the match is single use even after a delay')
-  intent.submit(null)
+  assert.ok(current?.())
+  intent.invalidate()
   assert.equal(current?.(), false)
+  endpoint.close()
+})
+
+test('a slow WSL patch answer belongs to the same seat after the helper times out, including on a later round', async () => {
+  for (const command of ['start', 'round']) {
+    const { mailbox, deps, start, timers } = wslHost()
+    let questions = 0, reads = 0
+    let answer!: () => void
+    const pending = new Promise<void>(resolve => { answer = resolve })
+    let wanted!: () => boolean, current!: () => boolean
+    const endpoint = new WslMeeting(mailbox, { ...deps, post: () => ({ ok: true, message: 'Posted' }) },
+      () => ({ title: 'Linux', tag: 'private' }), {
+        approve: async (request, live) => {
+          if (request.command !== 'share-changes') return true
+          questions++
+          wanted = request.wanted
+          current = live
+          await pending
+          return live()
+        },
+        changes: async () => { reads++; return 'changed' },
+        reviewers: async () => 'Reviewers started.',
+      })
+    const opening = { ...start, prompt: { intent: 'other', offset: 42 }, reviewers: true }
+    const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
+    if (command === 'round') assert.ok((await send(opening)).ok)
+    const request = command === 'start' ? { ...opening, changes: true } : { command, text: 'Later', changes: true }
+    const first = send(request)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.ok(wanted() && current())
+    timers.advance(20_001)
+    assert.match((await first).message, /again now with the same post/)
+    assert.equal(wanted(), false)
+    assert.equal(current(), true)
+    answer()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(reads, 0, 'a late click alone does not read or post anything')
+    assert.ok((await send(request)).ok)
+    assert.deepEqual([questions, reads], [1, 1])
+    endpoint.close()
+  }
+})
+
+test('an aborted WSL helper invalidates the open patch decision', async () => {
+  const { mailbox, deps, start } = wslHost()
+  const abort = new AbortController()
+  let valid: boolean | undefined
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    approve: async (request, current) => {
+      if (request.command === 'share-changes') {
+        abort.abort()
+        valid = current()
+      }
+      return true
+    },
+    changes: async () => assert.fail('Aborted helper must not read the patch'),
+  })
+  assert.equal((await endpoint.request({ ...start, changes: true }, abort.signal)).ok, false)
+  assert.equal(valid, false)
+  endpoint.close()
+})
+
+test('WSL patch approval retries a busy question and reads the patch only after consent', async () => {
+  const { mailbox, deps, start, timers } = wslHost()
+  let questions = 0, reads = 0
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    approve: async request => request.command === 'share-changes' && ++questions === 1 ? 'busy' : true,
+    changes: async () => { reads++; return 'changed' },
+    reviewers: async () => 'Reviewers started.',
+  })
+  const opening = { ...start, prompt: { intent: 'other', offset: 42 }, changes: true, reviewers: true }
+  const result = endpoint.request(opening, new AbortController().signal)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual([questions, reads], [1, 0])
+  timers.advance(2_000)
+  assert.match((await result).message, /Reviewers started/)
+  assert.deepEqual([questions, reads], [2, 1])
   endpoint.close()
 })
 
@@ -417,7 +492,7 @@ test('WSL reviewer approval is rechecked after patch consent and before opening 
       if (request.command === 'share-changes') ask = true
       return true
     },
-    changes: async () => 'changed',
+    changes: async () => assert.fail('Patch read after Ask was enabled'),
     reviewersCurrent: () => !ask,
     reviewers: async () => assert.fail('Reviewer started after Ask was enabled'),
   })

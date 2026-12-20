@@ -29,7 +29,9 @@ If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use th
 
 Add `-RequireCode` to `start -Reviewers` when reviewers must inspect the repository, for example to review commits. If that fails, report the reason and stop. Do not retry without the flag. For a plan or self-contained patch, omit it. Report the exact commit or tell the person why reviewers only have posts and approved patches.
 
-When **Ask before starting hidden reviewers** is off, a verified WSL Copilot `/review-meeting` starts without a dialog. Desktop can use a single trusted matching Windows clone with the Linux commit already on an origin branch. Other requests may need Desktop confirmation. Sharing uncommitted changes requires separate approval.
+With **Ask before starting hidden reviewers** off, a live WSL Copilot session can start Windows reviewers with the configured permissions even on follow-ups or when Desktop cannot verify exactly what the person typed. Only start a review the person requested. Other WSL CLIs still require confirmation.
+
+Desktop uses one trusted matching Windows clone with the Linux commit on an origin branch. Automatic fetches require an explicit saved checkout choice for this WSL folder and repository. Sharing uncommitted changes needs separate approval for the meeting or a remembered folder permission. The person can clear saved choices in Settings with **Forget saved meeting permissions**.
 
 Stay in this turn. If an approval or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
 
