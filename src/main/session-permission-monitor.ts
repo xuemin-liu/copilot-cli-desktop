@@ -241,9 +241,9 @@ export class SessionPermissionMonitor {
       const live = bufferStart + start >= this.historyBoundary
       if (live) this.finishSeeding()
       if (line) this.onRecord(line, live, bufferStart + end + 1)
-      // A record that was partial at attachment is still history when its newline arrives later.
-      if (!live && !this.seeding && !this.replayingTruncation) { start = end + 1; continue }
-      const activity = this.activity.consume(line)
+      // A record completed after replay can change the folder or mode, but cannot start a live turn.
+      const historicalTail = !live && !this.seeding && !this.replayingTruncation
+      const activity = this.activity.consume(line, historicalTail ? 'folder-only' : 'all')
       if (!this.seeding && activity !== undefined) this.onActivity(activity)
       this.publishDetail()
       this.publishCwd()

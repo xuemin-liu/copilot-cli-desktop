@@ -130,6 +130,46 @@ test('a replacement publishes the final folder and mode without waiting for a li
   } finally { monitor.stop(); await rm(directory, { recursive: true, force: true }) }
 })
 
+for (const [type, data] of [
+  ['session.resume', { context: { cwd: 'new' } }],
+  ['session.permissions_changed', { mode: 'allow-all' }],
+  ['user.message', { content: 'old request', interactionId: 'old' }],
+  ['assistant.turn_start', { turnId: 'old' }],
+] as const) {
+  test(`a split ${type} in a replacement log applies only folder and permission changes`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'meeting-split-log-'))
+    const path = join(directory, 'events.jsonl'), replacement = join(directory, 'replacement.jsonl')
+    const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+    const initial = line('session.start', { context: { cwd: 'old' } }) + line('session.permissions_changed', { mode: 'manual' })
+    const split = line(type, data)
+    const modes: string[] = [], folders: Array<string | null> = [], activity: Array<string | null> = [], live: boolean[] = []
+    const reader = new MeetingTurnReader()
+    const monitor = new SessionPermissionMonitor(path, mode => modes.push(mode), 60_000, () => {}, value => activity.push(value),
+      () => {}, cwd => folders.push(cwd), (record, isLive) => { live.push(isLive); reader.consume(record, isLive) },
+      true, reason => reader.reset(reason))
+    try {
+      await writeFile(path, initial)
+      await monitor.start()
+      await writeFile(replacement, initial + split.slice(0, -5))
+      await rename(replacement, path)
+      await monitor.poll()
+      const before = live.length
+      await appendFile(path, split.slice(-5))
+      await monitor.poll()
+      assert.deepEqual(live.slice(before), [false])
+      assert.equal(folders.at(-1), type === 'session.resume' ? 'new' : 'old')
+      assert.equal(modes.at(-1), type === 'session.permissions_changed' ? 'allow-all' : 'manual')
+      assert.equal(reader.answeringPerson, false)
+      assert.ok(!activity.includes('working'))
+
+      await appendFile(path, line('assistant.turn_start', { turnId: 'fresh' }))
+      await monitor.poll()
+      assert.deepEqual(live.slice(before), [false, true])
+      assert.equal(activity.at(-1), 'working')
+    } finally { monitor.stop(); await rm(directory, { recursive: true, force: true }) }
+  })
+}
+
 test('non-files and unsafe byte sizes cannot establish a session log boundary', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'meeting-invalid-log-'))
   const path = join(directory, 'events.jsonl')
