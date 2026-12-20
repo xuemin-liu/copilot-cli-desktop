@@ -674,6 +674,107 @@ test('CodexSessionDiscovery takes the new session in the tab folder and nothing 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+async function writeRollout(root: string, time: number, id: string, text: string): Promise<void> {
+  const folder = dayFolder(root, time)
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, `rollout-test-${id}.jsonl`), text)
+}
+
+test('Codex polling finds a delayed first write in the launch folder without searching intervening days', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, 'project')
+  const day = (date: number) => new Date(2026, 11, date, 12).getTime()
+  let now = day(15)
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, cwd))
+  let polls = 0
+  const discovery = new CodexSessionDiscovery({
+    root, cwd, now: () => now, claim: () => true,
+    sleep: async () => {
+      now = day(20)
+      polls++
+      assert.ok(polls <= 2, 'the second poll should find the completed header')
+      await writeRollout(root, day(15), ID, polls === 1 ? '{"type":' : rollout(ID, cwd))
+    },
+  })
+  await discovery.ready()
+  for (const date of [12, 17]) await writeRollout(root, day(date), OTHER_ID, rollout(OTHER_ID, cwd))
+  assert.equal(await discovery.find(), ID)
+  assert.equal(polls, 2)
+})
+
+test('Codex discovery prefers the launch date and still checks the current date after rejection', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const start = new Date(2026, 11, 30, 12).getTime()
+  let now = start
+  const options = { root, cwd: root, now: () => now, claim: () => true }
+  const discovery = new CodexSessionDiscovery(options)
+  await discovery.ready()
+  now = new Date(2027, 0, 5, 12).getTime()
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, root))
+  await writeRollout(root, start, ID, rollout(ID, root))
+  assert.equal(await discovery.check(), ID)
+  discovery.reject(ID)
+  assert.equal(await discovery.check(), OTHER_ID)
+
+  // Even an empty pre-spawn snapshot must prevent a replacement WSL worker from taking a new one.
+  const restored = new CodexSessionDiscovery({ ...options, before: discovery.snapshotEntries() })
+  assert.equal(await restored.check(), OTHER_ID)
+})
+
+test('overlapping Codex scans inspect a pending fork once per pass and share claims across tabs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  let now = new Date(2026, 11, 15, 12).getTime()
+  const launch = now
+  const taken = new Set<string>()
+  let checks = 0
+  const options = {
+    root, cwd: root, now: () => now,
+    claim: (id: string) => {
+      if (taken.has(id)) return false
+      taken.add(id)
+      return true
+    },
+  }
+  const first = new CodexSessionDiscovery({ ...options, skipFork: () => { checks++; return true } })
+  await first.ready()
+  now = new Date(2026, 11, 16, 12).getTime()
+  const second = new CodexSessionDiscovery({ ...options, skipFork: () => true })
+  await second.ready()
+  const pending = JSON.stringify({ type: 'session_meta', payload: { cwd: root, forked_from_id: ID } })
+  await writeRollout(root, launch, OTHER_ID, pending + '\n')
+  assert.equal(await first.check(), null)
+  assert.equal(checks, 1)
+  now = new Date(2026, 11, 20, 12).getTime()
+  await writeRollout(root, launch, ID, rollout(ID, root))
+  assert.equal(await second.check(), ID, 'the first claimant wins even when the other tab launched earlier')
+  assert.equal(await first.check(), null, 'the other tab already claimed this ID')
+})
+
+test('Codex launch windows include the next calendar day across daylight saving changes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  const previous = process.env.TZ
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+    return rm(root, { recursive: true, force: true })
+  })
+  process.env.TZ = 'America/Chicago'
+  for (const start of [new Date(2026, 2, 7, 23, 30), new Date(2026, 10, 1, 0, 30)]) {
+    let now = start.getTime()
+    const adjacent = new Date(2026, start.getMonth(), start.getDate() + 1, 12).getTime()
+    await writeRollout(root, adjacent, OTHER_ID, rollout(OTHER_ID, root))
+    const discovery = new CodexSessionDiscovery({ root, cwd: root, now: () => now, claim: () => true })
+    await discovery.ready()
+    now = new Date(2026, start.getMonth(), start.getDate() + 5).getTime()
+    assert.equal(await discovery.check(), null)
+    await writeRollout(root, adjacent, ID, rollout(ID, root))
+    assert.equal(await discovery.check(), ID)
+  }
+})
+
 test('a final Codex rollout check claims a newly written conversation only once', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   try {

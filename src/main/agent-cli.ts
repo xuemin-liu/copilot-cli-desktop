@@ -746,15 +746,16 @@ const ROLLOUT = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 
 /** The folders Codex files sessions under for the days around `time`: `<root>/YYYY/MM/DD`, by local date. */
 function dayFolders(root: string, time: number): string[] {
-  return [-1, 0, 1].map((offset) => {
-    const day = new Date(time + offset * 86_400_000)
+  const base = new Date(time)
+  return [0, -1, 1].map((offset) => {
+    const day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset)
     return join(root, String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'))
   })
 }
 
-async function rolloutFiles(root: string, time: number): Promise<string[]> {
+async function rolloutFiles(folders: readonly string[]): Promise<string[]> {
   const files: string[] = []
-  for (const folder of new Set(dayFolders(root, time))) {
+  for (const folder of new Set(folders)) {
     let names: string[]
     try { names = await readdir(folder) } catch { continue }
     for (const name of names) if (ROLLOUT.test(name)) files.push(join(folder, name))
@@ -800,14 +801,16 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
   private foundFile: string | null = null
   private inFlight: Promise<string | null> | null = null
   private readonly started: number
+  private readonly launchFolders: string[]
   private readonly snapshot: Promise<void>
 
   constructor(private readonly options: CodexDiscoveryOptions) {
     this.started = this.now()
+    this.launchFolders = dayFolders(options.root, this.started)
     const { before } = options
     this.snapshot = before
       ? Promise.resolve().then(() => { for (const file of before) this.before.add(file) })
-      : rolloutFiles(options.root, this.started).then((files) => { for (const file of files) this.before.add(file) })
+      : rolloutFiles(this.launchFolders).then((files) => { for (const file of files) this.before.add(file) })
   }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
@@ -829,7 +832,9 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 
   private async scanOnce(): Promise<string | null> {
     await this.snapshot
-    for (const file of await rolloutFiles(this.options.root, this.now())) {
+    // Codex can create the rollout on the first prompt, days after the date used for its folder.
+    const folders = [...this.launchFolders, ...dayFolders(this.options.root, this.now())]
+    for (const file of await rolloutFiles(folders)) {
       if (this.before.has(file) || this.rejected.has(file)) continue
       const meta = await rolloutMeta(file)
       if (meta === undefined) continue

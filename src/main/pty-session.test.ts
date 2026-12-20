@@ -812,6 +812,43 @@ test('a session without an id adopts the new store directory, announces it, and 
   } finally { await rm(home, { recursive: true, force: true }) }
 })
 
+test('close summary refresh discovers a delayed Codex session before the next poll', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pty-delayed-codex-'))
+  const id = '12345678-1234-4321-8765-123456789abc'
+  let now = new Date(2026, 11, 15, 12)
+  let resume!: () => void
+  const wait = new Promise<void>(resolve => { resume = resolve })
+  const claims: string[] = []
+  const discovery = new CodexSessionDiscovery({
+    root, cwd: root, now: () => now.getTime(), sleep: () => wait,
+    claim: value => { claims.push(value); return true },
+  })
+  const pty = new FakePty()
+  pty.pid = 0
+  const session = new PtySession({ file: 'codex', args: [], cwd: root, spawnPty: fakeSpawnPty(pty), sessionIdDiscovery: discovery })
+  t.after(async () => {
+    if (session.acceptsInput) await session.stop()
+    resume()
+    await rm(root, { recursive: true, force: true })
+  })
+  const events: string[] = []
+  session.on('session-id', value => events.push(value))
+  await session.start()
+  now = new Date(2026, 11, 20, 12)
+  const folder = join(root, '2026', '12', '15')
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, `rollout-2026-12-15T12-00-00-${id}.jsonl`),
+    JSON.stringify({ type: 'session_meta', payload: { id, cwd: root } }) + '\n')
+  await session.refreshDiscoveredSessionId(new AbortController().signal)
+  assert.equal(session.lastSessionId, id)
+  assert.deepEqual(events, [id])
+  resume()
+  await new Promise(resolve => setImmediate(resolve))
+  await session.stop()
+  assert.deepEqual(events, [id])
+  assert.deepEqual(claims, [id])
+})
+
 test('PTY stop captures a Codex or Copilot worktree ID written between polls', async t => {
   for (const cli of ['codex', 'copilot'] as const) await t.test(cli, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pty-final-store-check-'))
