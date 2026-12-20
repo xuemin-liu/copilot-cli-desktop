@@ -28,7 +28,8 @@ async function execute({ id, file, args, options, cancelled }: Launch): Promise<
   }
 }
 
-parentPort!.on('message', (message: Launch | { cancel: number }) => {
-  if ('cancel' in message) running.get(message.cancel)?.abort()
+parentPort!.on('message', (message: Launch | { cancel: number } | { close: true }) => {
+  if ('close' in message) parentPort!.close()
+  else if ('cancel' in message) running.get(message.cancel)?.abort()
   else void execute(message).then(reply => parentPort!.postMessage(reply))
 })

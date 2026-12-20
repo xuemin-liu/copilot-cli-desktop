@@ -177,6 +177,31 @@ test('startup error and exit without reply reject outstanding calls without inli
   assert.equal(starts, 4)
 })
 
+test('an unresponsive worker cannot keep slots after cancellation or interfere with its replacement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const silent = new Worker("require('node:worker_threads').parentPort.on('message', () => {})", { eval: true })
+  const exited = new Promise<void>(resolve => silent.once('exit', () => resolve()))
+  let starts = 0
+  const pool = new BackgroundExec(2, () => ++starts === 1 ? silent : new Worker(entry))
+  t.after(async () => { await silent.terminate(); await pool.stop() })
+  const controller = new AbortController()
+  const first = pool.run(node, [], { ...options, timeout: 100, signal: controller.signal })
+  const second = pool.run(node, [], options)
+  const queued = pool.run(node, [], { ...options, timeout: 1 })
+  controller.abort()
+  await assert.rejects(first, { name: 'AbortError' })
+  // Only the first dispatched job's guard expires. Its caller already aborted.
+  t.mock.timers.tick(300_100)
+  await Promise.all([second, queued].map(p => assert.rejects(p, /worker did not respond/)))
+  const next = pool.run(node, ['-e', 'console.log(42)'], options)
+  assert.equal(starts, 2)
+  silent.emit('message', { id: 4, output: { stdout: 'stale', stderr: '' } })
+  t.mock.timers.tick(5_000)
+  await exited
+  assert.equal((await next).stdout.trim(), '42')
+  await pool.stop()
+})
+
 test('a pending request answers and an idle worker lets a standalone process exit', async () => {
   const module = new URL('./background-exec.js', import.meta.url)
   const { stdout } = await promisify(execFile)(node, ['-e', `

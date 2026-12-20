@@ -32,6 +32,7 @@ interface Job {
   resolve: (result: Output) => void
   reject: (error: Error) => void
   cleanup: () => void
+  guard?: NodeJS.Timeout
 }
 
 const execFileAsync = promisify(execFile)
@@ -64,11 +65,9 @@ export class BackgroundExec {
     const cancelled = new Int32Array(new SharedArrayBuffer(4))
     const launch = { id, file, args: [...args], options: { ...options, env: { ...options.env } }, cancelled }
     const abort = () => this.cancel(job, signal!.reason)
-    // A last resort for an unresponsive worker. Normal child timeouts start in execFile, after launch.
-    const guard = setTimeout(() => this.cancel(job, new Error('CLI worker did not respond')), options.timeout + 300_000).unref()
     const job: Job = {
       launch, resolve, reject,
-      cleanup: () => { clearTimeout(guard); signal?.removeEventListener('abort', abort) },
+      cleanup: () => { clearTimeout(job.guard); signal?.removeEventListener('abort', abort) },
     }
     signal?.addEventListener('abort', abort, { once: true })
     this.queued.add(job)
@@ -76,9 +75,9 @@ export class BackgroundExec {
   })
 
   private cancel(job: Job, reason: Error): void {
-    job.cleanup()
     job.reject(reason)
-    if (this.queued.delete(job)) return
+    if (this.queued.delete(job)) { job.cleanup(); return }
+    // Leave the worker guard armed until the child closes, even if the caller has already gone.
     // A cancel message alone can be stuck behind another launch. The flag also covers
     // work already posted but not started, and the instant a blocked spawn returns.
     if (Atomics.exchange(job.launch.cancelled, 0, 1) === 0) {
@@ -95,6 +94,8 @@ export class BackgroundExec {
         worker.ref()
         worker.postMessage(job.launch)
         this.active.set(job.launch.id, job)
+        // Only dispatched work can indicate a stuck worker. Normal child timeouts run inside execFile.
+        job.guard = setTimeout(() => this.unresponsive(worker), job.launch.options.timeout + 300_000).unref()
       } catch (error) {
         job.cleanup()
         job.reject(error as Error)
@@ -106,20 +107,37 @@ export class BackgroundExec {
     }
   }
 
+  private failed(worker: Worker, error: Error): void {
+    if (this.worker !== worker) return
+    this.worker = undefined
+    for (const job of [...this.active.values(), ...this.queued]) {
+      job.cleanup()
+      job.reject(error)
+    }
+    this.active.clear()
+    this.queued.clear()
+  }
+
+  private unresponsive(worker: Worker): void {
+    if (this.worker !== worker) return
+    // Cancellation itself needs a working event loop. Release all slots without replaying
+    // requests, but give the worker a chance to kill its children before forcing it down.
+    const error = new Error('CLI worker did not respond')
+    for (const job of this.active.values()) this.cancel(job, error)
+    this.failed(worker, error)
+    worker.postMessage({ close: true })
+    const fallback = setTimeout(() => {
+      void worker.terminate()
+      worker.unref()
+    }, 5_000).unref()
+    worker.once('exit', () => clearTimeout(fallback))
+    worker.unref()
+  }
+
   private start(): Worker {
     const worker = this.createWorker()
-    const failed = (error: Error): void => {
-      if (this.worker !== worker) return
-      this.worker = undefined
-      for (const job of [...this.active.values(), ...this.queued]) {
-        job.cleanup()
-        job.reject(error)
-      }
-      this.active.clear()
-      this.queued.clear()
-    }
-    worker.once('error', failed)
-    worker.once('exit', code => failed(new Error(`CLI worker exited (${code})`)))
+    worker.once('error', error => this.failed(worker, error instanceof Error ? error : new Error(String(error))))
+    worker.once('exit', code => this.failed(worker, new Error(`CLI worker exited (${code})`)))
     worker.on('message', (reply: Reply) => {
       if (this.worker !== worker) return
       const job = this.active.get(reply.id)
