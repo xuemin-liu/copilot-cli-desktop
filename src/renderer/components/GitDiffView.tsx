@@ -197,8 +197,19 @@ export function GitDiffView({ diff, comments, cursor, onCursor }: {
       const next = selectedCursor(root.current, selection.getRangeAt(0), shown)
       if (next) onCursor(next)
     }
+    // Native text drags and focus loss can swallow mouseup. Never let a
+    // later, unrelated release restore a cleared or consumed reference.
+    const cancel = (): void => { dragging.current = null }
+    document.addEventListener('mousedown', cancel, true)
+    document.addEventListener('dragstart', cancel)
+    window.addEventListener('blur', cancel)
     document.addEventListener('mouseup', release)
-    return () => document.removeEventListener('mouseup', release)
+    return () => {
+      document.removeEventListener('mousedown', cancel, true)
+      document.removeEventListener('dragstart', cancel)
+      window.removeEventListener('blur', cancel)
+      document.removeEventListener('mouseup', release)
+    }
   })
   if (diff.kind !== 'text') return <p className="git-diff-notice" role="status">{NOTICE[diff.kind] ?? 'Nothing to show.'}</p>
   const lines = diff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
