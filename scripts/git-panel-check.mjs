@@ -453,9 +453,9 @@ ${point.missing}`)
       await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       assert.match(await ui('window.__cursorContext("tab-1")'), /Cursor: new line 2/, 'pointer transit keeps the clicked line')
       await screenshot('cursor-context.png')
-      const [first, last] = await ui(`[...document.querySelectorAll('.git-diff-add .git-diff-code')].slice(0, 2).map(span => {
+      const [first, last, boundary] = await ui(`[...document.querySelectorAll('.git-diff-add .git-diff-code')].map(span => {
         const rect = span.getBoundingClientRect()
-        return { x: Math.round(rect.left + 3), y: Math.round(rect.top + rect.height / 2) }
+        return { x: Math.round(rect.left + 1), y: Math.round(rect.top + rect.height / 2) }
       })`)
       const drag = async (from, to, count = 2) => {
         window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...from })
@@ -463,11 +463,17 @@ ${point.missing}`)
         window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...to })
         await until(`document.querySelectorAll(".git-diff-cursor").length === ${count}`, 'drag highlights selected rows')
       }
+      first.x += 10
       last.x += 20
       const below = await ui('Math.round(document.querySelector(".git-diff-lines").getBoundingClientRect().bottom + 12)')
       await drag(first, { x: first.x, y: below }, 3)
       assert.match(await ui('window.__cursorContext("tab-1")'), /Selection: new lines 2–4/)
       await ui('getSelection().removeAllRanges()')
+      await drag(first, boundary)
+      assert.match(await ui('window.__cursorContext("tab-1")'), /Selection: new lines 2–3/)
+      await ui('getSelection().removeAllRanges()')
+      await click('[aria-label="Clear cursor context"]')
+      await until('!window.__cursorContext("tab-1")', 'clear before reverse drag')
       await drag(last, first)
       await click('.git-diff-add')
       await until('window.__cursorContext("tab-1")?.includes("Cursor: new line 2")', 'click replaces selection')

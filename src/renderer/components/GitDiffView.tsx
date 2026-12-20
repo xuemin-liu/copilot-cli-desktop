@@ -157,7 +157,9 @@ export function selectedDiffRows(rows: NumberedDiffLine[], start: number, end: n
 function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[]): DiffCursor | null {
   for (const node of [range.startContainer, range.endContainer]) {
     const element = node instanceof Element ? node : node.parentElement
-    if (root.contains(node) && element?.closest('button, .git-diff-comment, .git-diff-comment-editor')) return null
+    // Chromium may represent column zero as the end of the gutter button.
+    // Only code spans contribute rows, so this boundary excludes the untouched row.
+    if (root.contains(node) && element?.closest('.git-diff-comment, .git-diff-comment-editor')) return null
   }
   // A drag can end beyond the panel. Only intersect code in the originating diff.
   const code = document.createRange()
