@@ -165,10 +165,10 @@ function fixture() {
   if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
-  if (action === 'review-result' && /^(-(?:code|mismatch|required|patch))?$/.test(process.argv[4] ?? '')) {
+  if (action === 'review-result' && /^(-(?:code|mismatch|required|patch|repeat|denied))?$/.test(process.argv[4] ?? '')) {
     return process.stdout.write(fs.readFileSync(root + '/result' + (process.argv[4] ?? ''), 'utf8'))
   }
-  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'reviewed-patch', 'review-failed-cancel', 'review-failed-required'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
+  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'reviewed-patch', 'reviewed-repeat', 'patch-waited', 'review-failed-denied', 'review-failed-cancel', 'review-failed-required'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-(?:meeting-\w{6}\/meeting|tools-\w{6}\/browser)\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -343,6 +343,7 @@ if (!process.versions.electron) {
   }
   let discardAnswer
   let cancelFallback = false
+  let denyPatch = false
   dialog.showMessageBox = async (owner, options) => {
     if (options?.title === 'Copy Windows skills to WSL') {
       assert.equal(owner, skillAnswer.owner)
@@ -400,6 +401,20 @@ if (!process.versions.electron) {
       if (options.message === 'Use this Windows checkout for this review meeting?') {
         assert.match(options.detail, /https:\/\/bitbucket.org\/org\/repo/)
         assert.match(options.detail, /private repository/)
+        assert.deepEqual(options.buttons, ['Don’t allow', 'Allow once', 'Always use and fetch for this folder'])
+        return { response: 2, checkboxChecked: false }
+      }
+      if (options.message === 'Share uncommitted Linux changes with this meeting?' && approvals.length > 2) {
+        assert.equal(options.defaultId, 0)
+        assert.equal(options.cancelId, 0)
+        assert.deepEqual(options.buttons, ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'])
+        assert.match(options.detail, /new files.*masks likely secrets/)
+        if (reviewOnly && process.env.WSL_CHECK_NO_START_PROMPT && !denyPatch) {
+          // Answer in the gap between the helper's deadline and its identical retry.
+          await delay(20_000)
+          await until(() => linux('patch-waited', temporary) === 'true', 'patch question outlived the first helper call')
+        }
+        return { response: denyPatch ? 0 : 2, checkboxChecked: false }
       }
       return { response: 1, checkboxChecked: false }
     }
@@ -638,19 +653,37 @@ if (!process.versions.electron) {
     app.quit()
   }
   async function checkHostedMeetings(tab) {
+    const visiblePrompt = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
+    const review = mode => checkReviewHosting(ipc, tab, until, visiblePrompt, mode)
+    const openSettings = async () => {
+      await ipc('openSettings')
+      return until(() => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('settings.html')), 'Settings')
+    }
+    const checkRepeat = async () => {
+      const before = approvals.length
+      await review('patch')
+      await until(() => linux('reviewed-patch', temporary) === 'true', 'Linux patch review vote')
+      assert.deepEqual(approvals.slice(before), ['Share uncommitted Linux changes with this meeting?'])
+      if (reviewOnly && quiet) {
+        assert.equal(linux('patch-waited', temporary), 'true')
+        console.log('Verified a late Always answer survived the helper timeout and retry.')
+      }
+      await review('repeat')
+      await until(() => linux('reviewed-repeat', temporary) === 'true', 'Linux follow-up review vote')
+      assert.match(linux('review-result', temporary, '-repeat'), /Reviewing Linux commit [0-9a-f]{40}/)
+      assert.deepEqual(approvals.slice(before), ['Share uncommitted Linux changes with this meeting?'])
+      console.log('Verified zero start dialogs, one patch consent and zero dialogs on a plain follow-up with -Changes.')
+    }
     await checkHosting(ipc, tab, until)
     assert.deepEqual(approvals, ['Host a review meeting from WSL?', 'Share uncommitted Linux changes with this meeting?'])
     await until(() => linux('voted', temporary) === 'true', 'Linux CLI received positive close')
-    await checkReviewHosting(ipc, tab, until)
+    await review()
     await until(() => linux('reviewed', temporary) === 'true', 'Linux CLI received hidden reviewer vote')
     const quiet = !!process.env.WSL_CHECK_NO_START_PROMPT
     assert.deepEqual(approvals.slice(2), quiet ? [] : ['Host a meeting with Desktop reviewers?'])
     if (quiet) {
       assert.match(linux('review-result', temporary), /Reviewing Linux commit [0-9a-f]{40}/)
-      await checkReviewHosting(ipc, tab, until, 'patch')
-      await until(() => linux('reviewed-patch', temporary) === 'true', 'Linux patch review vote')
-      assert.deepEqual(approvals.slice(2), ['Share uncommitted Linux changes with this meeting?'])
-      console.log('Verified zero start dialogs for a local checkout and only patch consent with -Changes.')
+      await checkRepeat()
     }
     await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'WSL reviewer area cleanup')
     if (!reviewOnly) {
@@ -662,7 +695,7 @@ if (!process.versions.electron) {
     await forge.checkBitbucket(async mode => {
       const before = approvals.length
       cancelFallback = mode === 'cancel'
-      await checkReviewHosting(ipc, tab, until, mode)
+      await review(mode)
       if (cancelFallback || mode === 'required') {
         await until(() => linux('review-failed-' + mode, temporary) === 'true', 'Linux host received refusal', 90_000)
         assert.ok(!(await ipc('getState')).meetings.some(m => m.topic === 'wsl-review-check-' + mode))
@@ -680,8 +713,40 @@ if (!process.versions.electron) {
           ? 'Use this Windows checkout for this review meeting?' : 'Review the posts and patches without a checkout?']
       assert.deepEqual(approvals.slice(before), quiet ? [] : expected)
       console.log('Verified ' + mode + ' review dialogs ' + JSON.stringify(approvals.slice(before)))
+      if (reviewOnly && !quiet && mode === 'code') {
+        const settings = await openSettings()
+        await until(() => settings.webContents.executeJavaScript('!!window.copilotDesktopSettings'), 'Settings preload')
+        await settings.webContents.executeJavaScript('window.copilotDesktopSettings.updatePreferences({ reviewerStartPrompt: false })')
+        settings.close()
+        await checkRepeat()
+        console.log('Verified Ask off after choosing Always for a Bitbucket checkout.')
+      }
       await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'Bitbucket reviewer cleanup')
     })
+    if (reviewOnly) {
+      const permissions = async () => JSON.parse(await readFile(join(data, 'meeting-change-grants.json'), 'utf8'))
+      const saved = await permissions()
+      assert.equal(saved.wslFolders.length, 1)
+      assert.equal(saved.checkouts.length, quiet ? 0 : 1)
+      assert.doesNotMatch(JSON.stringify(saved), /fixture-user/)
+      const settings = await openSettings()
+      await until(() => settings.webContents.executeJavaScript("Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Forget saved meeting permissions' && (b.click(), true))"), 'forget saved meeting permissions button')
+      await until(async () => {
+        const state = await permissions()
+        return !state.wslFolders.length && !state.checkouts.length
+      }, 'saved meeting permissions cleared')
+      settings.close()
+      if (quiet) {
+        denyPatch = true
+        const before = approvals.length
+        await review('denied')
+        await until(() => linux('review-failed-denied', temporary) === 'true', 'Linux host received patch denial', 90_000)
+        assert.match(linux('review-result', temporary, '-denied'), /has not allowed attaching/)
+        assert.deepEqual(approvals.slice(before), ['Share uncommitted Linux changes with this meeting?'])
+        assert.ok(!(await ipc('getState')).meetings.some(m => m.topic === 'wsl-review-check-denied'))
+      }
+      console.log('Verified Settings revocation' + (quiet ? ' and patch refusal with no new meeting.' : ' of the saved checkout.'))
+    }
   }
   async function checkToolbar(tab) {
     const header = '.session-pane-visible .session-pane-header'

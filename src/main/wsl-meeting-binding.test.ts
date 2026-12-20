@@ -11,7 +11,7 @@ import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
-import { reviewDigest, WslReviewIntent } from './wsl-review-intent.js'
+import { WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
@@ -67,8 +67,7 @@ test('WSL host authorization uses the active root request and keeps the user tex
     ['/review-meeting test', 'review-meeting'], ['/co-work task', 'co-work'], ['/host-meeting test', 'host-meeting']]) {
     const offset = (await lstat(path)).size
     await appendFile(path, ask(content) + record('user.message', { content: '/deliver-pr stale' }, { agentId: 'sub' }))
-    const expected = intent === 'review-meeting' ? { reviewDigest: reviewDigest(content!) } : {}
-    assert.deepEqual((await log.active())?.host, { offset, intent, ...expected })
+    assert.deepEqual((await log.active())?.host, { offset, intent })
     await appendFile(path, record('abort', {}))
     assert.equal(await log.active(), null)
   }
@@ -80,57 +79,34 @@ test('WSL host authorization uses the active root request and keeps the user tex
   assert.equal((await log.active())?.host.intent, 'other')
 })
 
-test('a Linux log alone cannot authorize Windows reviewers, even during another active prompt', async t => {
-  const path = join(await directory(t), 'events.jsonl')
-  const log = new WslJoinLog(path)
-  await log.snapshot()
-  await writeFile(path, ask('run tests') + ask('/review-meeting plan'))
-  const forged = (await log.active())!.host
+test('Ask off covers active Copilot reviews and plain follow-ups, leaving other workflows interactive', () => {
   const intent = new WslReviewIntent()
-  assert.equal(intent.take(forged), undefined)
-  intent.submit('run tests')
-  assert.equal(intent.take(forged), undefined)
-  intent.submit('/review-meeting another plan')
-  assert.equal(intent.take(forged), undefined)
-  assert.equal(intent.take({ ...forged, reviewDigest: reviewDigest('/review-meeting another plan')! }), undefined)
+  for (const kind of ['review-meeting', 'other'] as const) {
+    assert.equal(intent.capture(kind, false)?.quiet, true)
+    assert.equal(intent.capture(kind, true)?.quiet, false)
+  }
+  for (const kind of ['confirm', 'deliver-pr', 'review-and-fix-pr', 'co-work', 'host-meeting'] as const) {
+    assert.equal(intent.capture(kind, false), undefined)
+  }
 })
 
-test('only a known /review-meeting submission arms one start in this launch', () => {
-  const request = '/review-meeting plan'
-  const prompt = { intent: 'review-meeting', offset: 42, reviewDigest: reviewDigest(request)! } as const
+test('a new submission or cancellation invalidates delayed starts even when the draft is unknown', () => {
   const intent = new WslReviewIntent()
   const draft = new PromptDraft()
-  const type = (data: string) => {
-    const text = draft.note(data)
-    if (text !== undefined) intent.submit(text)
-  }
-  type('\x1b[200~/review-meeting \x1b[201~') // Skills only inserts text
-  assert.equal(intent.take(prompt), undefined)
-  type('plan')
-  type('\r')
-  const valid = intent.take(prompt)
-  assert.ok(valid && valid())
-  assert.equal(intent.take(prompt), undefined)
-  type('unrelated\r')
-  assert.equal(valid(), false)
-  type(request + '\r')
-  const second = intent.take(prompt)
-  assert.ok(second && second())
-  type('\x03')
-  assert.equal(second(), false)
-  type(request + '\r')
-  type('\x1b')
-  assert.equal(intent.take(prompt), undefined)
-  for (const input of ['\x1b[A', '/rev\t', '/review-meeting plan\x1b[D', 'text\n/review-meeting plan']) {
+  const type = (data: string) => { if (draft.note(data) !== undefined) intent.invalidate() }
+  for (const input of ['\x1b[A', '/rev\t', '/review-meeting plan\x1b[D', 'text\n/review-meeting plan', 'review this too']) {
+    const before = intent.capture('review-meeting', false)!
     type(input)
     type('\r')
-    assert.equal(intent.take(prompt), undefined)
+    assert.equal(before.current(), false)
+    const after = intent.capture('other', false)!
+    assert.ok(after.quiet && after.current())
+    type('\x03')
+    assert.equal(after.current(), false)
   }
-  intent.submit(request, Date.now() - 600_000)
-  assert.equal(intent.take(prompt), undefined)
-  intent.submit(request)
-  assert.equal(intent.take({ ...prompt, intent: 'confirm' }), undefined)
-  assert.equal(new WslReviewIntent().take(prompt), undefined)
+  const waiting = intent.capture('review-meeting', true)!
+  type('\x1b')
+  assert.equal(waiting.current(), false)
 })
 
 test('WSL host files stay on Linux and argument parsing refuses links, oversized posts and unrelated flags', { skip: process.platform !== 'linux' }, async t => {

@@ -28,8 +28,7 @@ function validRequest(value: unknown): value is WslMeetingRequest {
         && typeof request.changes === 'boolean' && typeof request.reviewers === 'boolean' && typeof request.coWork === 'boolean'
         && !(request.coWork && request.reviewers) && Number.isSafeInteger(request.prompt?.offset) && request.prompt.offset >= 0
         && (request.requireCode === undefined || (typeof request.requireCode === 'boolean' && request.reviewers && request.prompt.intent !== 'deliver-pr'))
-        && (request.prompt.reviewDigest === undefined || (request.prompt.intent === 'review-meeting'
-          && typeof request.prompt.reviewDigest === 'string' && /^[a-f0-9]{64}$/.test(request.prompt.reviewDigest)))
+        && !('reviewDigest' in request.prompt)
         && ['host-meeting', 'review-meeting', 'co-work', 'deliver-pr', 'other', 'confirm'].includes(request.prompt.intent)
     case 'propose-close': case 'round':
       return validPost(request.text) && typeof request.changes === 'boolean' && (!request.changes || request.command === 'round')
@@ -45,7 +44,7 @@ export interface WslHost {
   external?: boolean
   prReviewers?(request: WslPrAction, current: () => boolean, signal: AbortSignal): Promise<WslMeetingResponse>
   disconnect?(): void
-  approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string }, current: () => boolean): Promise<boolean | string>
+  approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string; wanted(): boolean }, current: () => boolean): Promise<boolean | string>
   changes(signal?: AbortSignal): Promise<string>
   reviewersCurrent?(request: Start): boolean
   reviewers?(seat: GuestSeat, request: Start, current: () => boolean): Promise<string>
@@ -91,7 +90,7 @@ export class WslMeeting implements WslRelayEndpoint {
     return answer === true ? null : refuse(typeof answer === 'string' ? answer : 'The person did not allow this action in Desktop.')
   }
 
-  private hostDeps(opening?: Start): GuestDeps {
+  private hostDeps(signal: AbortSignal, opening?: Start): GuestDeps {
     const deps = this.deps
     return {
       ...deps,
@@ -104,11 +103,17 @@ export class WslMeeting implements WslRelayEndpoint {
         return deps.start(...args)
       },
       post: (...args) => this.live() ? deps.post(...args) : refuse('This launch ended.'),
-      // Never fall through to Desktop's local changes reader or its persistent folder grants.
-      approveChanges: async (seat, wanted) => {
-        const current = () => this.live() && (wanted?.() ?? true)
-        return current() && await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId }, current) === true
-          && current() ? 'allowed' : 'denied'
+      // A Linux patch must come from the same live session. Busy is retried by the mailbox.
+      approveChanges: async (seat, wanted = () => true) => {
+        // The helper can time out and retry while a question is visible. Only open a
+        // question for a waiting caller, but keep its answer for the same live seat.
+        const current = () => this.live() && !signal.aborted && seat.closed === null
+          && (opening ? this.starting?.seat === seat : this.seat === seat)
+          && (!opening?.reviewers || this.host?.reviewersCurrent?.(opening) !== false)
+        if (!current() || !wanted()) return 'denied'
+        const answer = await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId, wanted }, current)
+        if (!current()) return 'denied'
+        return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
       },
       changes: async (_seat, signal) => {
         if (!this.host || signal?.aborted || !this.live()) throw new Error('This WSL session ended.')
@@ -144,7 +149,10 @@ export class WslMeeting implements WslRelayEndpoint {
       this.starting = { key, seat }
     }
     const { seat } = this.starting
-    const result = await handleGuestRequest(this.mailbox, this.hostDeps(value), seat, 'start', { topic, text, changes, coWork }, signal)
+    const result = await handleGuestRequest(this.mailbox, this.hostDeps(signal, value), seat, 'start', { topic, text, changes, coWork }, signal)
+    if (!result.ok && reviewers && this.host.reviewersCurrent?.(value) === false) {
+      return refuse('The request or reviewer settings changed. Ask again in a new message.')
+    }
     if (!result.ok || !seat.meetingId) return result
     this.starting = undefined
     this.seat = seat
@@ -232,7 +240,7 @@ export class WslMeeting implements WslRelayEndpoint {
       : value.command === 'round' || value.command === 'propose-close' ? { text: value.text, changes: value.changes }
       : value.command === 'retry-reviewer' ? { seatId: value.seatId }
       : value.command === 'reply' ? { text: value.text } : value.command === 'next' ? { wait: 30 } : {}
-    return handleGuestRequest(this.mailbox, this.seat.kind === 'host' ? this.hostDeps() : this.deps, this.seat, value.command, fields, signal)
+    return handleGuestRequest(this.mailbox, this.seat.kind === 'host' ? this.hostDeps(signal) : this.deps, this.seat, value.command, fields, signal)
   }
 
   close(): void {

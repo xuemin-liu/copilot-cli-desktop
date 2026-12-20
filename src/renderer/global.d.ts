@@ -348,6 +348,7 @@ export interface CopilotDesktopSettingsBridge {
   setLaunchAtLogin(enabled: boolean): Promise<DesktopSettingsSnapshot>
   clearSharedBrowserData(): Promise<void>
   clearBrowserHistory(): Promise<void>
+  clearMeetingPermissions(): Promise<void>
   updateWorkspaceDefaults(edit: DefaultsEdit): Promise<DesktopSettingsSnapshot>
   updateWorkspaceProfile(
     profileId: string,

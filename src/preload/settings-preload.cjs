@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
   setLaunchAtLogin: (enabled) => ipcRenderer.invoke('desktop-settings:set-launch-at-login', enabled),
   clearSharedBrowserData: () => ipcRenderer.invoke('desktop-settings:clear-shared-browser-data'),
   clearBrowserHistory: () => ipcRenderer.invoke('desktop-settings:clear-browser-history'),
+  clearMeetingPermissions: () => ipcRenderer.invoke('desktop-settings:clear-meeting-permissions'),
   updateWorkspaceDefaults: (edit) => ipcRenderer.invoke('desktop-settings:update-workspace-defaults', edit),
   updateWorkspaceProfile: (profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults) =>
     ipcRenderer.invoke('desktop-settings:update-workspace-profile', profileId, name, permissionPreset, defaultResumeMode, launch, otherCli, reviewerEntries, reviewerOverride, changes, useDesktopDefaults),

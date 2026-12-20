@@ -46,9 +46,9 @@ try {
     'dist/src/main/session-permission-monitor.test.js'])
   const restartTest = 'a process restart during a Git context paste cannot submit or replay input into the replacement process'
   await check('successful restart invalidates pending Enter and held input', ['--test', '--test-reporter=tap',
-    '--test-name-pattern=^a process restart during a Git context paste', 'dist/src/main/main-lifecycle.test.js'], restartTest)
+    '--test-name-pattern=^a process restart during a Git context paste', 'dist/src/main/main-lifecycle.suite.js'], restartTest)
   await check('failed restart restoration and eager lifecycle cancellation', ['--test','--test-reporter=tap',
-    '--test-name-pattern=^failed restart setup|^slow unload and close|^close requested during failed', 'dist/src/main/main-lifecycle.test.js'], [
+    '--test-name-pattern=^failed restart setup|^slow unload and close|^close requested during failed', 'dist/src/main/main-lifecycle.suite.js'], [
     'failed restart setup restores pending input only to the original live process',
     'slow unload and close cancel pending Enter before stopping the process',
     'close requested during failed restart setup wins over restoring pending input',
