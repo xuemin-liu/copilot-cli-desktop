@@ -785,7 +785,7 @@ if (!process.versions.electron) {
     await assert.rejects(ipc('skillPacks', tab.id), /local session/)
     await click(header + ' .bundled-skills-toggle')
     await element(header + ' .bundled-skills-menu')
-    assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES.filter(name => name !== 'review-and-fix-local'))
+    assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES)
     assert.ok(await ui("!document.querySelector('.manage-skill-packs')"))
     await capture('skills')
     const copy = '.copy-wsl-skills:enabled'

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
+import { repository } from './test/meeting-repository.js'
+import { folderChanges } from './meeting-folder-changes.js'
+import { MeetingReviewerRegistry } from './meeting-reviewers.js'
+import { createHash } from 'node:crypto'
+import { askLocalSharing, checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { realpath, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,6 +17,8 @@ import {
 } from './meeting-guests.js'
 import { MeetingControlServer } from './meeting-session.js'
 import { postMessage, roundPaths, voteMessage } from './meeting-messages.js'
+import { LinuxSessionRelay } from './wsl-linux-meeting.js'
+import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 
@@ -284,6 +291,163 @@ function meeting(): {
   }
 }
 
+test('verified WSL host and managed MCP reviewer need the full staged and unstaged snapshot each round', async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const root = await realpath(repo.folder)
+  const file = join(root, 'login.cfg')
+  await writeFile(file, 'retry = -1\n')
+  repo.git('add', 'login.cfg')
+  await writeFile(file, 'retry = 1\n')
+  await writeFile(join(repo.folder, 'new.txt'), 'line\n'.repeat(9000))
+  await writeFile(join(repo.folder, 'private.txt'), 'unselected\n')
+  const index = repo.git('ls-files', '--stage')
+  const untracked = ['new.txt']
+  const { snapshot, manifest } = repo.snapshot(untracked)
+  const localReview = { snapshot, untracked }
+  const { mailbox, deps, hub, call } = meeting()
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: null, projectPath: repo.folder, profileId: 'test',
+    allowAll: false, reviewers: [{ cli: 'codex', id: 'one', label: 'Codex', name: 'Codex', config: {} }] })
+  group.commit = manifest.head
+  deps.reviewRound = () => ({ view: hub.views()[0]!, group })
+  const approved: string[] = []
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
+    external: true,
+    approve: async request => { approved.push(request.command); return true },
+    changes: (_, local) => folderChanges(root, { ...repo, exactRoot: true }, local),
+    validateLocal: async (_, patch) => checkLocalAttachment(patch, manifest.head, selectionKey(localReview)),
+    reviewers: async () => 'Reviewers starting.',
+  })
+  t.after(() => endpoint.close())
+  const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
+  const start = { command: 'start', prompt: { intent: 'confirm', offset: 0 }, topic: 'Review', text: 'Check',
+    changes: false, coWork: false, reviewers: true, requireCode: true, localReview }
+  for (const bad of [{ changes: true }, { reviewers: false }, { requireCode: false }, { coWork: true },
+    { localReview: { ...localReview, unexpected: true } }, { prompt: { intent: 'deliver-pr', offset: 1 } }]) {
+    assert.equal((await send({ ...start, ...bad })).ok, false)
+  }
+  assert.deepEqual(approved, [])
+  assert.match((await send(start)).message, new RegExp(snapshot))
+  assert.deepEqual(approved, ['start', 'share-changes'])
+  const host = mailbox.seatsOf('K7QF')[0]!
+  const reviewer = mailbox.invite('K7QF', 'Codex', null, { managed: true, granted: true }).seat
+  group.stage = 'starting'
+  group.seats.get('one')!.guestSeatId = reviewer.id
+  await call(reviewer, 'next', {}, 'mcp')
+  assert.ok(registry.seatJoined(reviewer.id))
+  group.stage = 'active'
+  const show = { command: 'show', name: 'changes', offset: 0 }
+  for (const round of [1, 2]) {
+    const current = repo.snapshot(untracked)
+    if (round === 2) {
+      const post = { command: 'round', text: 'Review again', changes: false }
+      assert.equal((await send(post)).ok, false)
+      assert.equal((await send({ ...post, localReview })).ok, false)
+      const result = await send({ ...post, localReview: { snapshot: current.snapshot, untracked } })
+      assert.match(result.message, new RegExp(current.snapshot))
+      await call(reviewer, 'next', {}, 'mcp')
+    }
+    const verify = { ...show, round, verifySnapshot: current.snapshot }
+    assert.equal((await send(verify)).ok, false)
+    let patch = ''
+    for (let offset = 0; offset < 100000; offset += GUEST_PAGE_CHARS) {
+      const page = { ...show, round, offset }
+      const reply = await call(reviewer, 'show', page, 'mcp')
+      // A plain helper reading in place of the live relay must leave a gap.
+      const fromHost = round === 1 && offset === GUEST_PAGE_CHARS
+        ? await call(host, 'show', page) : (await send(page)).message
+      // The continuation instructions are channel-specific. The delivered bytes must match.
+      assert.equal(fromHost.slice(0, fromHost.lastIndexOf('\n[')), reply.slice(0, reply.lastIndexOf('\n[')))
+      patch += reply.slice(0, reply.lastIndexOf('\n['))
+      if (reply.endsWith('[end]')) break
+    }
+    assert.match(patch, /\+retry = -1/)
+    assert.doesNotMatch(patch, /unselected/)
+    assert.match(patch, /new\.txt/)
+    await call(reviewer, 'reply', { text: 'Staged bug' }, 'mcp')
+    await send({ command: 'next' })
+    assert.match(await call(host, 'show', verify), /^ERROR/)
+    const result = await send(verify)
+    assert.ok(result.ok, result.message)
+    const receipt = JSON.parse(result.message)
+    assert.equal(receipt.complete, round === 2)
+    assert.equal(receipt.hostRead, round === 2)
+    assert.equal(receipt.reviewers[0].delivered, true)
+    if (round === 1) await writeFile(file, 'retry = 3\n')
+    else {
+      const verdict = repo.cli('verdict', untracked, { receipt, findings: ['staged bug'], gaps: [] })
+      assert.ok(JSON.parse(verdict.stdout).blockers.includes('staged review pending'))
+    }
+  }
+  assert.equal(repo.git('ls-files', '--stage'), index)
+})
+
+test('WSL shell pages preserve a non-BMP character at the delivery boundary', { skip: process.platform !== 'linux' }, async t => {
+  const { mailbox, deps, hub } = meeting()
+  const root = await mkdtemp(join(tmpdir(), 'wsl-pages-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const body = 'a'.repeat(GUEST_PAGE_CHARS - '# Desktop local review v1 '.length - 66) + '😀test'
+  const snapshot = createHash('sha256').update(body).digest('hex')
+  const patch = '# Desktop local review v1 ' + snapshot + '\n' + body
+  assert.equal(patch.indexOf('😀'), GUEST_PAGE_CHARS - 1)
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
+    external: true, approve: async () => true, changes: async () => patch, validateLocal: async () => {},
+    reviewers: async () => 'Started',
+  })
+  const relay = new LinuxSessionRelay(root, null, event => {
+    const { id, request } = event as { id: number; request: unknown }
+    void endpoint.request(request, new AbortController().signal).then(answer => relay.answer(id, answer))
+  }, 'codex')
+  const dir = await relay.open()
+  t.after(async () => { endpoint.close(); hub.dispose(); await relay.close() })
+  await writeFile(join(dir, 'pid'), String(process.pid))
+  await writeFile(join(root, 'post'), 'Review')
+  await writeFile(join(root, 'selection'), JSON.stringify({ snapshot, untracked: [] }))
+  const run = async (...args: string[]) => (await promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root })).stdout
+  await run('start', '-Topic', 'Review', '-File', 'post', '-Reviewers', '-RequireCode', '-LocalReview', 'selection')
+  const show = (offset: number) => run('show', '-Name', 'changes', '-Offset', String(offset))
+  const first = await show(0)
+  assert.match(first, /-Offset 19999\]\n$/)
+  await assert.rejects(show(20000), /continuation offset/)
+  const last = await show(19999)
+  assert.equal(first.slice(0, first.lastIndexOf('\n[')) + last.slice(0, last.lastIndexOf('\n[')), patch)
+})
+
+test('a delayed WSL local review rechecks the origin on a cache hit and never shares on denial', async () => {
+  const { mailbox, deps, timers, hub } = meeting()
+  const pinned = { repository: 'https://example.com/owner/project', head: 'a'.repeat(40) }
+  const live = { ...pinned }
+  const body = JSON.stringify({ head: pinned.head, layers: [{}, {}, {}, { name: 'selected', paths: [] }] }) + '\n'
+  const snapshot = createHash('sha256').update(body).digest('hex')
+  const patch = '# Desktop local review v1 ' + snapshot + '\n' + body
+  let reads = 0
+  let allowed = false
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
+    approve: async request => request.command !== 'share-changes' || allowed,
+    reviewers: async () => assert.fail('No reviewers should launch'),
+    changes: async () => { reads++; timers.advance(21_000); return patch },
+    validateLocal: async (local, text) => {
+      checkLocalAttachment(text, pinned.head, selectionKey(local))
+      if (!matchesLocalRevision(live, pinned)) throw new Error('Origin changed')
+    },
+  })
+  const start = () => endpoint.request({ command: 'start', prompt: { intent: 'review-and-fix-local', offset: 1 },
+    text: 'Review', topic: 'Local', changes: false, coWork: false, reviewers: true, requireCode: true,
+    localReview: { snapshot, untracked: [] } }, new AbortController().signal)
+  assert.match((await start()).message, /declined/)
+  assert.equal(reads, 0)
+  allowed = true
+  assert.match((await start()).message, /Run start again/)
+  live.repository += '-other'
+  assert.match((await start()).message, /Origin changed/)
+  assert.equal(reads, 1)
+  assert.deepEqual(hub.views(), [])
+  assert.throws(() => checkLocalAttachment(patch, pinned.head, '["extra"]'))
+  assert.throws(() => checkLocalAttachment(patch, 'b'.repeat(40), '[]'))
+  endpoint.close()
+})
+
 function wslHost() {
   const fixture = meeting()
   const { mailbox, deps } = fixture
@@ -408,8 +572,10 @@ test('WSL review on a follow-up survives slow patch consent and expires on a new
 })
 
 test('a slow WSL patch answer belongs to the same seat after the helper times out, including on a later round', async () => {
-  for (const command of ['start', 'round']) {
+  for (const command of ['start', 'round', 'local']) {
     const { mailbox, deps, start, timers } = wslHost()
+    const body = 'private review'
+    const snapshot = createHash('sha256').update(body).digest('hex')
     let questions = 0, reads = 0
     let answer!: () => void
     const pending = new Promise<void>(resolve => { answer = resolve })
@@ -418,19 +584,22 @@ test('a slow WSL patch answer belongs to the same seat after the helper times ou
       () => ({ title: 'Linux', tag: 'private' }), {
         approve: async (request, live) => {
           if (request.command !== 'share-changes') return true
-          questions++
           wanted = request.wanted
           current = live
-          await pending
-          return live()
+          const show = async () => { questions++; await pending; return true }
+          if (command === 'local') return askLocalSharing(wanted, live, show)
+          return await show() && live()
         },
-        changes: async () => { reads++; return 'changed' },
+        validateLocal: async () => {},
+        changes: async () => { reads++; return command === 'local' ? '# Desktop local review v1 ' + snapshot + '\n' + body : 'changed' },
         reviewers: async () => 'Reviewers started.',
       })
     const opening = { ...start, prompt: { intent: 'other', offset: 42 }, reviewers: true }
     const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
     if (command === 'round') assert.ok((await send(opening)).ok)
-    const request = command === 'start' ? { ...opening, changes: true } : { command, text: 'Later', changes: true }
+    const request = command === 'local'
+      ? { ...opening, prompt: { intent: 'review-and-fix-local', offset: 42 }, requireCode: true, localReview: { snapshot, untracked: [] } }
+      : command === 'start' ? { ...opening, changes: true } : { command, text: 'Later', changes: true }
     const first = send(request)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.ok(wanted() && current())
@@ -445,6 +614,12 @@ test('a slow WSL patch answer belongs to the same seat after the helper times ou
     assert.deepEqual([questions, reads], [1, 1])
     endpoint.close()
   }
+})
+
+test('verified sharing skips an expired queued question and rejects a revoked pending grant', async () => {
+  let live = true
+  assert.equal(await askLocalSharing(() => false, () => live, async () => assert.fail('expired')), 'busy')
+  assert.equal(await askLocalSharing(() => true, () => live, async () => { live = false; return true }), false)
 })
 
 test('an aborted WSL helper invalidates the open patch decision', async () => {

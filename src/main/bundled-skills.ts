@@ -80,7 +80,7 @@ export function bundledSkillsPickerShown(tab: { wslDistro?: string; remote: bool
 }
 
 export function bundledSkillProblem(tab: { cli?: SessionCli | undefined; wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName): string | null {
-  if (name === 'review-and-fix-local' && (tab.wslDistro || !tab.cli || tab.cli === 'copilot')) {
+  if (name === 'review-and-fix-local' && !tab.wslDistro && (!tab.cli || tab.cli === 'copilot')) {
     return 'Verified local review needs a local Claude Code, Codex or Antigravity session with Desktop meeting tools.'
   }
   if (!tab.wslDistro || tab.wslSkills?.includes(name)) return null

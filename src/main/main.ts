@@ -19,8 +19,10 @@ import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
-import { checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
-import { WslReviewIntent } from './wsl-review-intent.js'
+import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { askLocalSharing, checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
+import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
@@ -6481,7 +6483,13 @@ function wslCheckoutOptions(runner: GitRunner, current: () => boolean) {
 
 const WSL_CHECKOUT_REQUIRED = 'Open a trusted Windows clone of the same origin as a local Desktop workspace. Check both Git panels and keep credentials outside the project configuration.'
 
-interface WslReviewPin { project: string; commit: string | null; checkout?: WslCheckout; postsReason?: string }
+interface WslReviewPin {
+  project: string
+  commit: string | null
+  checkout?: WslCheckout
+  postsReason?: string
+  local?: { selection: string; first: LocalReview; current(): boolean }
+}
 
 interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
@@ -6683,6 +6691,8 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
   let reviewPatches = false
   let pin: WslReviewPin = { project: '', commit: null }
   let approved: WslReviewerApproval | undefined
+  const selectionDetail = (local: LocalReview) => '\nSnapshot: ' + local.snapshot
+    + '\nSelected new files: ' + selectionKey(local)
   const delivery = new WslDelivery(deliveryGrants)
   let prepared: { grant: NativeDelivery; checkout: WslCheckout } | null = null
   const pr = wslPrFor(profile, tabForLaunch, delivery, () => prepared?.checkout)
@@ -6698,6 +6708,16 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
     approve: async (request, current) => {
       if (request.command === 'pr-reviewers') return pr.approve(request, current)
       if (request.command === 'share-changes') {
+        if (pin.local) {
+          const local = pin.local
+          const opening = approved
+          const active = () => current() && pin.local === local && local.current() && approved === opening && opening?.current() === true
+          return queueReviewerDecision(() => askLocalSharing(request.wanted, active, async () =>
+            await showWslQuestion(profile, 'Share verified Linux changes for this meeting?',
+              'Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. '
+              + 'Desktop keeps a local record. This permission covers updated snapshots with the same selection in this meeting.'
+              + selectionDetail(local.first), active, ['Don’t allow', 'Allow']) === 1))
+        }
         const message = 'Share uncommitted Linux changes with this meeting?'
         if (!reviewPatches) return confirmWslAction(profile, message,
           'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current())
@@ -6715,6 +6735,10 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         'This session will receive meeting posts and can reply to the participants.' + (request.role ? '\nRole: ' + request.role : ''), current)
       if (request.command !== 'start') {
         if (!external || !['round', 'propose-close', 'end', 'retry-reviewer'].includes(request.command)) return false
+        if (request.command === 'round' && request.localReview) {
+          return confirmWslAction(profile, 'Share the next verified Linux snapshot?', selectionDetail(request.localReview)
+            + '\n\n' + request.text.slice(0, 1200), current)
+        }
         return confirmWslAction(profile, 'Allow this WSL session to update its meeting?',
           'Action: ' + request.command + ('text' in request ? '\n\n' + request.text.slice(0, 1200) : ''), current)
       }
@@ -6723,9 +6747,10 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       approved = undefined
       delivery.clear()
       let approval: WslReviewerApproval | undefined
+      let localGuards: ReturnType<typeof localReviewGuards> | undefined
       const turn = request.reviewers ? intent?.capture(request.prompt.intent, desktopConfig.reviewerStartPrompt) : undefined
       const quiet = turn?.quiet
-      reviewPatches = !!turn
+      reviewPatches = !!turn && !request.localReview
       const authorize = (decision: WslReviewerApproval) => {
         if (!current()) return false
         if (!decision.current()) return 'The request or reviewer settings changed. Start again.'
@@ -6743,13 +6768,19 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         }
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
-        const valid = turn ? meetingGrants().guard(() => unchanged() && turn.current()) : unchanged
+        if (request.localReview) {
+          localGuards = localReviewGuards(meetingGrants().guard(() => guestMcp.url() !== null), unchanged, turn)
+        }
+        const valid = localGuards?.opening ?? (turn ? meetingGrants().guard(() => unchanged() && turn.current()) : unchanged)
         const roster = await meetingRoster(live).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
         const limit = meetingCapacityError(roster.reviewers.length, 0)
         if (limit) return limit
-        approval = { roster, request: JSON.stringify(request), hasChanges: request.changes, current: valid }
+        if (request.localReview && (!roster.reviewers.length || guestMcp.url() === null || roster.reviewers.some(r => r.cli === 'copilot'))) {
+          return 'Verified WSL review needs Desktop meeting tools and only Claude Code, Codex or Antigravity reviewers.'
+        }
+        approval = { roster, request: JSON.stringify(request), hasChanges: request.changes || !!request.localReview, current: valid }
         if (!approval.current()) return 'The request or reviewer settings changed. Start again.'
       }
       if (request.prompt.intent === 'deliver-pr') {
@@ -6775,6 +6806,32 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (approval) {
         const decision = approval
         const active = () => current() && decision.current()
+        if (request.localReview) {
+          if (!localGuards) return false
+          const first = request.localReview
+          if (!await confirmWslAction(profile, 'Look for a Windows checkout for verified local review?',
+            'Desktop will check trusted projects for the Linux origin and commit, without fetching. '
+            + 'You will approve the exact checkout and reviewers before anything is shared.', active)) return false
+          const revision = await readMeetingRevision(profile)
+          if (typeof revision === 'string') return revision
+          const runner = await meetingGitRunner()
+          if (!runner || !active()) return false
+          const checkout = await verifiedLocalCheckout(wslCheckoutOptions(runner, active), revision, candidate =>
+            confirmWslAction(profile, 'Approve this Windows checkout and local review team?',
+              candidate.project + '\n' + revision.repository + '\n' + revision.head
+              + (candidate.privateHistory ? '\nEach reviewer gets a private copy of the commit history.' : '')
+              + '\nNo fetch. Fixes stay in WSL and require separate authorization.'
+              + selectionDetail(first) + '\n\n' + wslReviewerDetail(decision, candidate.project, revision.head), active))
+          if (typeof checkout === 'string') return checkout
+          const live = await readMeetingRevision(profile)
+          if (!matchesLocalRevision(live, revision)) {
+            return 'The Linux revision changed. Start a new local review.'
+          }
+          if (!active()) return false
+          pin = { project: checkout.project, commit: revision.head, checkout,
+            local: { first, selection: selectionKey(first), current: localGuards.meeting } }
+          return authorize(decision)
+        }
         const posts = wslReviewerDetail(decision)
         if (!quiet && request.requireCode) {
           // The checkout prompt comes after discovery. Ask before even looking through local projects.
@@ -6845,14 +6902,31 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         delivery.arm({ ...prepared.grant, meetingId: seat.meetingId, expiresAt: Date.now() + DELIVERY_GRANT_MS }, seat.id, request.prompt.offset)
       }
       const message = await startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null,
-        hasChanges: request.changes, hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
+        hasChanges: approval.hasChanges, hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
       const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
         : 'Posts and approved patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
       return scope + message
     },
-    changes: async signal => {
+    validateLocal: async (local, patch) => {
+      const { checkout, commit, local: consent } = pin
+      if (!checkout || !commit || !consent || consent.selection !== selectionKey(local)) throw new Error('Missing local review approval.')
+      checkLocalAttachment(patch, commit, consent.selection)
+      const active = () => pin.local === consent && !!tabForLaunch() && consent.current()
+      const runner = await meetingGitRunner()
+      if (!runner || !await sameWslCheckout({ ...wslCheckoutOptions(runner, active), meeting: true }, checkout)) {
+        throw new Error('The Windows checkout or review permission changed.')
+      }
+      const live = await readMeetingRevision(profile)
+      if (!active() || !matchesLocalRevision(live, { head: commit, repository: checkout.repository })) {
+        throw new Error('The approved Linux revision changed. Start a new local review.')
+      }
+    },
+    changes: async (signal, local) => {
       signal?.throwIfAborted()
-      const patch = await wsl.forProfile(profile.id).call({ op: 'meeting-changes' })
+      if (local && (!pin.local?.current() || pin.local.selection !== selectionKey(local))) {
+        throw new Error('Local review authorization or selected files changed. Start a new review.')
+      }
+      const patch = await wsl.forProfile(profile.id).call({ op: 'meeting-changes', ...(local ? { localReview: local } : {}) })
       signal?.throwIfAborted()
       if (typeof patch !== 'string') throw new Error('Invalid Linux Git patch.')
       return patch
@@ -8912,6 +8986,7 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
       return reason
     }
     meetingHub.release(meetingId)
+    if (options.wsl?.pin.local) return `Local review coverage gap: ${reason} End this meeting without sign-off.`
     return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
   }
   const resolved = options.wsl ? { ok: true as const, profile: options.wsl.profile, hostTab: options.wsl.hostTab, checkoutFolder: options.wsl.pin.project }

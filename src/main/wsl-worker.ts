@@ -182,9 +182,11 @@ async function handle(request: WslRequest): Promise<unknown> {
     case 'meeting-changes': {
       const runtime = await gitRuntime()
       if (!runtime) throw new Error('Install Git in this WSL distribution to attach changes.')
-      const patch = await folderChanges(root, { runner: runtime.runner, trust: trustStore, exactRoot: true })
-      const shared = shareablePatch(patch)
+      const patch = await folderChanges(root, { runner: runtime.runner, trust: trustStore, exactRoot: true }, request.localReview)
+      // Verified patches already passed the filter. Never rewrite a signed layer.
+      const shared = request.localReview ? patch : shareablePatch(patch)
       if (shared.length > MAX_MEETING_PATCH_CHARS || Buffer.byteLength(JSON.stringify(shared)) > 12 * 1024 * 1024) {
+        if (request.localReview) throw new Error('The verified local review is too large to transfer. No partial patch was shared.')
         throw new Error('The WSL patch is too large to attach. Describe it in the post.')
       }
       return shared

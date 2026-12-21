@@ -1,3 +1,4 @@
+import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import type { WslDirectory } from './wsl-location.js'
 import type { FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
@@ -35,7 +36,7 @@ export interface LinuxCommand {
 
 /** Only relay the classification and position of a Linux user prompt, never the session log. */
 export interface WslHostPrompt {
-  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
+  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'review-and-fix-local' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
   offset: number
   asked?: PrReviewAndFixRequest
 }
@@ -53,9 +54,9 @@ export type WslMeetingRequest =
   | { command: 'join'; id: string; role: string | null; offset: number }
   | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
-  | { command: 'show'; name: string; round: number; offset: number }
-  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; requireCode?: boolean; prompt: WslHostPrompt }
-  | { command: 'round' | 'propose-close'; text: string; changes: boolean }
+  | { command: 'show'; name: string; round: number; offset: number; verifySnapshot?: string }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; requireCode?: boolean; localReview?: LocalReview; prompt: WslHostPrompt }
+  | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
 export interface WslToolBundle { program: string; browserGuide: string }
@@ -75,7 +76,7 @@ export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
-  | { op: 'meeting-changes' }
+  | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
