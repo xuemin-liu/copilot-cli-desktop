@@ -294,6 +294,7 @@ export function activateWorkspaceProfile(
   const profile: WorkspaceProfile = existing ?? {
     ...createWorkspaceProfile(normalized, 'default', 'auto-resume', new Set(config.profiles.map((candidate) => candidate.id))),
     ...structuredClone(config.workspaceDefaults),
+    useDesktopDefaults: true,
     ...(options.general ? { general: true } : {}),
     ...(options.manualSessionStart ? { manualSessionStart: true } : {}),
   }
