@@ -11,6 +11,7 @@ import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
+import { TERMINAL_PULL_PREVIEW_MODAL } from './components/TerminalPullPreview.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
 import { SkillPacksDialog } from './components/SkillPacksDialog.js'
@@ -241,7 +242,17 @@ export function App(): JSX.Element {
   useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
   const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />
   const anyModalOpenRef = useRef(false)
-  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
+  const [pullPreviewTab, setPullPreviewTab] = useState<string | null>(null)
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const { tabId, open } = (event as CustomEvent<{ tabId: string; open: boolean }>).detail
+      if (open) anyModalOpenRef.current = true
+      setPullPreviewTab(current => open ? tabId : current === tabId ? null : current)
+    }
+    window.addEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
+    return () => window.removeEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
+  }, [])
+  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null || pullPreviewTab !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])

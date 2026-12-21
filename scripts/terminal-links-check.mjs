@@ -62,6 +62,9 @@ if (!process.versions.electron) {
     let rejectPending
     // What the terminal sent to the session process. The history turns mouse reporting on, as Copilot does.
     const written = []
+    const pullRequests = []
+    const cancelledPulls = []
+    let finishPull
     const leftButton = data => { const report = /^\u001b\[<(\d+);\d+;\d+[Mm]$/.exec(data); return Boolean(report) && (Number(report[1]) & 99) === 0 }
     const rightButton = data => { const report = /^\u001b\[<(\d+);\d+;\d+[Mm]$/.exec(data); return Boolean(report) && (Number(report[1]) & 99) === 2 }
     const hyperlink = (label, target) => `\u001b]8;id=copilot;${target}\u001b\\${label}\u001b]8;;\u001b\\`
@@ -78,6 +81,11 @@ if (!process.versions.electron) {
     ipcMain.handle('desktop:resize-tab', (_event, _tabId, cols, rows) => { sizes.push(`${cols}x${rows}`) })
     ipcMain.handle('desktop:write-tab', (_event, _tabId, data) => { written.push(data); return { gitCursorContextAttached: false } })
     ipcMain.handle('desktop:open-external-url', (_event, url) => { calls.push({ type: 'url', text: url }) })
+    ipcMain.handle('desktop:terminal-pr-preview', (_event, tabId, id, url, processId) => {
+      pullRequests.push({ tabId, id, url, processId })
+      return new Promise(resolve => { finishPull = resolve })
+    })
+    ipcMain.handle('desktop:cancel-terminal-pr-preview', (_event, tabId, id) => { cancelledPulls.push({ tabId, id }) })
     ipcMain.handle('desktop:open-file', async (_event, source, text, location) => {
       calls.push({ type: 'path', tabId: source.tabId, text, ...(location && Object.keys(location).length ? { location } : {}) })
       if (mode === 'missing') return { ok: false, reason: 'missing' }
@@ -473,7 +481,47 @@ if (!process.versions.electron) {
         }
       }
 
-      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb'] }, null, 2))
+      const pull = number => `https://github.com/org/repo/pull/${number}`
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 5, data: '\u001b[3J\u001b[2J\u001b[H' + [
+        pull(1), hyperlink('Review this PR', pull(2)), hyperlink(pull(3), pull(4)),
+        hyperlink(pull(5), 'https://example.com/'), hyperlink(pull(6), 'file://server/share'),
+      ].join('\r\n') })
+      await until(() => ui(`document.querySelector('.xterm-rows').textContent.includes(${JSON.stringify(pull(6))})`), 'PR links shown')
+      written.length = 0
+      sizes.length = 0
+      await ui('document.querySelector(".xterm-helper-textarea").focus()')
+      const modifiers = [process.platform === 'darwin' ? 'meta' : 'control', 'shift']
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'P', modifiers })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'P', modifiers })
+      await until(() => ui('document.querySelector(".terminal-pull-dialog[open]") !== null'), 'keyboard PR picker')
+      assert.deepEqual((await ui('Array.from(document.querySelectorAll(".terminal-pull-targets button"), b => b.textContent)')).sort(), [pull(1), pull(2), pull(4)].sort())
+      assert.equal(pullRequests.length, 0, 'opening the picker requests no metadata')
+      await ui(`Array.from(document.querySelectorAll('.terminal-pull-targets button')).find(b => b.textContent === ${JSON.stringify(pull(2))}).click()`)
+      await until(() => pullRequests.length === 1, 'explicit PR selection')
+      assert.equal(pullRequests[0].url, pull(2))
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+      await until(() => cancelledPulls.length, 'preview cancellation')
+      finishPull({ kind: 'ready', title: 'Late PR', state: 'open', head: 'a'.repeat(40), checks: 'passed' })
+      await until(() => ui('document.activeElement.classList.contains("xterm-helper-textarea")'), 'focus restored after cancellation')
+      assert.equal(await ui('document.querySelector(".terminal-pull-dialog")'), null)
+      assert.deepEqual(written, [], 'preview keyboard navigation sends no terminal input')
+      assert.deepEqual(sizes, [], 'preview does not resize terminal')
+      await ui('document.querySelector(".terminal-pull-action").click()')
+      await until(() => ui('document.querySelector(".terminal-pull-targets button") !== null'), 'button PR picker')
+      await ui('document.querySelector(".terminal-pull-targets button").click()')
+      await until(() => pullRequests.length === 2, 'second preview')
+      finishPull({ kind: 'ready', title: 'Current PR', state: 'draft', head: 'b'.repeat(40), checks: 'unknown' })
+      await until(() => ui('document.querySelector(".terminal-pull-dialog").textContent.includes("Current PR")'), 'preview metadata')
+      assert.match(await ui('document.querySelector(".terminal-pull-dialog").textContent'), /Current PR head.*Unknown/)
+      await ui('window.setActive(false)')
+      await until(() => ui('document.querySelector(".terminal-pull-dialog") === null'), 'deactivation closes preview')
+      await ui('window.setActive(true)')
+      await until(() => ui('document.querySelector(".terminal-pull-action") !== null'), 'reactivated terminal')
+      await clickLink(pull(6))
+      assert.deepEqual(calls.pop(), { type: 'url', text: pull(6) }, 'rejected OSC link retains ordinary visible URL opening')
+
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
     } catch (error) {
       console.error(error)

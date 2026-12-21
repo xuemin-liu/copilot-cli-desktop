@@ -735,6 +735,24 @@ button:disabled {
   overflow: hidden;
 }
 
+.terminal-pull-action {
+  position: absolute;
+  top: 4px;
+  right: 16px;
+  z-index: 2;
+  font-size: 11px;
+  padding: 3px 7px;
+  opacity: .85;
+}
+.terminal-pull-action:focus-visible, .terminal-pull-action:hover { opacity: 1; }
+.terminal-pull-dialog { width: min(560px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
+.terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
+.terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }
+.terminal-pull-targets { display: grid; gap: 6px; max-height: 45vh; overflow: auto; }
+.terminal-pull-targets button { overflow-wrap: anywhere; text-align: left; white-space: normal; }
+.terminal-pull-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; }
+.terminal-pull-details dd { margin: 0; overflow-wrap: anywhere; text-transform: capitalize; }
+
 /* FitAddon subtracts padding from the xterm element, not its parent. Keeping
    terminal spacing here prevents it from allocating a row beneath the visible
    pane and clipping that row in normal-size windows. */

@@ -17,6 +17,9 @@ import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, i
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
+import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
+import { authorizeTerminalPullPreview, readTerminalPullPreview } from './terminal-pr-preview.js'
+import { ceilingDirectories } from './git-env.js'
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
@@ -2485,6 +2488,7 @@ function sessionWindowTitle(tab: DesktopSessionTab | undefined): string {
 
 function broadcastState(): void {
   activeFocusedPeekTabId()
+  for (const preview of terminalPullRequests.values()) if (!preview.current()) preview.controller.abort()
   const { main } = visibleSessionTabs(tabsState)
   if (main && !main.tempReviewer && !main.reviewer && !sessionWindows.has(main.id)) lastDockedToolSession.set(main.workspaceProfileId, main.id)
   projectToolService?.refreshConnections()
@@ -2519,6 +2523,38 @@ function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefin
 // state update. Ignore stale input/resize messages from the previous terminal.
 function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
   return terminalWindow(tabId)?.webContents === event.sender
+}
+
+const terminalPullRequests = new Map<string, { id: string; sender: IpcMainInvokeEvent['sender']; controller: AbortController; current: () => boolean }>()
+
+function terminalPullContext(event: IpcMainInvokeEvent, tabId: string) {
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  if (!tab || event.sender.isDestroyed() || !ownsSessionTerminal(event, tabId)) return null
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === tab.workspaceProfileId)
+  if (!profile) return null
+  const documentId = sessionWindowId(event.sender)
+  const activeId = documentId ? focusedDocumentReviewer(documentId) ?? documentId : activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
+  if (activeId !== tabId) return null
+  // Only the Desktop's chosen launch folder can establish the repository. The running CLI can report any sessionCwd.
+  const folder = !tab.remote && !profile.general && !profile.wsl ? profile.path : null
+  return { tab, folder, identity: JSON.stringify([profile.id, profile.path, profile.wsl, profile.general, tab.processId, tab.status, tab.launchWorktreePath, tab.remote, tab.wslDistro, documentId]) }
+}
+
+async function terminalPullRepository(context: NonNullable<ReturnType<typeof terminalPullContext>>, signal: AbortSignal): Promise<string | null> {
+  if (!context.folder) return null
+  let cwd = context.folder
+  if (context.tab.launchWorktreePath) {
+    const linked = await resolveLinkedWorktree(cwd, context.tab.launchWorktreePath).catch(() => null)
+    if (!linked || linked.issue) return null
+    cwd = linked.root
+  }
+  const runner = await meetingGitRunner()
+  if (!runner || signal.aborted) return null
+  const ceiling = ceilingDirectories(cwd)
+  const origin = await runner.run({ cwd, args: ['remote', 'get-url', 'origin'], kind: 'read', timeoutMs: 8_000, maxStdoutBytes: 8_192, signal,
+    environment: { extra: ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {} } }).catch(() => null)
+  return origin?.exitCode === 0 && !origin.stdoutTruncated && !origin.cancelled && !origin.timedOut
+    ? githubRemoteRepository(origin.stdout.toString('utf8').trim()) : null
 }
 
 function terminalWindow(tabId: string): BrowserWindow | null {
@@ -16274,6 +16310,45 @@ ipcMain.handle('desktop:show-terminal-context-menu', (event, text: unknown) => {
   Menu.buildFromTemplate([
     { label: 'Copy', click: () => clipboard.writeText(text) },
   ]).popup(owner ? { window: owner } : {})
+})
+ipcMain.handle('desktop:terminal-pr-preview', async (event, tabId: unknown, id: unknown, url: unknown, processId: unknown): Promise<TerminalPullPreview> => {
+  assertTrustedIpcSender(event)
+  const target = parseTerminalPullUrl(url)
+  if (!isSessionTabId(tabId) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !target) return { kind: 'unavailable' }
+  const context = terminalPullContext(event, tabId)
+  if (!context || context.tab.processId !== processId) return { kind: 'cancelled' }
+  terminalPullRequests.get(tabId)?.controller.abort()
+  const controller = new AbortController()
+  const current = () => !controller.signal.aborted && terminalPullContext(event, tabId)?.identity === context.identity
+  const entry = { id, sender: event.sender, controller, current }
+  terminalPullRequests.set(tabId, entry)
+  const destroyed = () => controller.abort()
+  event.sender.once('destroyed', destroyed)
+  try {
+    const authorized = await authorizeTerminalPullPreview(target, current, () => terminalPullRepository(context, controller.signal), async repository => {
+      const owner = BrowserWindow.fromWebContents(event.sender)
+      if (!owner) return false
+      const consent = await dialog.showMessageBox(owner, {
+        type: 'question', title: 'Preview GitHub PR', message: `Read ${target.owner}/${target.repository} with your signed-in GitHub account?`,
+        detail: `Workspace repository: ${repository ?? 'Unknown'}\n${target.url}`,
+        buttons: ['Cancel', 'Preview'], defaultId: 0, cancelId: 0, signal: controller.signal,
+      })
+      return consent.response === 1
+    })
+    if (!authorized) return { kind: 'cancelled' }
+    return await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
+  } catch {
+    return { kind: current() ? 'unavailable' : 'cancelled' }
+  } finally {
+    event.sender.removeListener('destroyed', destroyed)
+    if (terminalPullRequests.get(tabId) === entry) terminalPullRequests.delete(tabId)
+  }
+})
+ipcMain.handle('desktop:cancel-terminal-pr-preview', (event, tabId: unknown, id: unknown) => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(tabId)) return
+  const request = terminalPullRequests.get(tabId)
+  if (request?.sender === event.sender && request.id === id) request.controller.abort()
 })
 ipcMain.handle('desktop:retry-resolution', (event) => {
   assertTrustedIpcSender(event)

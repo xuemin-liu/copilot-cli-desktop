@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   LOGICAL_LINE_ROWS,
   Osc8LinkFilter,
+  REJECTED_OSC8_URI,
   buildLogicalLine,
   formatTerminalLinkPreview,
   isSupportedOsc8Payload,
@@ -21,6 +22,17 @@ test('OSC 8 file destinations resolve as paths with optional source locations', 
   assert.equal(formatTerminalLinkPreview({ type: 'url', text: 'https://example.com/docs' }), 'https://example.com/docs')
   assert.equal(formatTerminalLinkPreview({ type: 'path', text: 'src/app.ts', line: 42 }), 'src/app.ts:42')
   assert.equal(formatTerminalLinkPreview({ type: 'path', text: 'src/app.ts', line: 42, column: 7 }), 'src/app.ts:42:7')
+})
+
+test('opt-in rejected OSC 8 marker retains the span even across split and oversized sequences', () => {
+  const filter = new Osc8LinkFilter(true)
+  const marker = `\u001b]8;;${REJECTED_OSC8_URI}\u001b\\`
+  assert.equal(filter.filter('\u001b]8;;file://server/'), '')
+  assert.equal(filter.filter('share\u0007label\u001b]8;;\u0007'), `${marker}label\u001b]8;;\u0007`)
+  assert.equal(filter.filter('\u009d8'), '')
+  assert.equal(filter.filter(';;javascript:alert(1)\u009clabel\u009d8;;\u009c'), `${marker}label\u009d8;;\u009c`)
+  assert.equal(filter.filter('\u001b]8;;' + 'x'.repeat(20_000)), '')
+  assert.equal(filter.filter('\u001b\\label'), `${marker}label`)
 })
 
 test('OSC 8 URLs keep their destination and unsupported protocols stay outside the link handlers', () => {
