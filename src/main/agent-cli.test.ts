@@ -680,6 +680,18 @@ async function writeRollout(root: string, time: number, id: string, text: string
   await writeFile(join(folder, `rollout-test-${id}.jsonl`), text)
 }
 
+test('Codex discovery ignores an exec rollout even before a switch returns its ID', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const now = Date.now()
+  const discovery = new CodexSessionDiscovery({ root, cwd: root, claim: () => true })
+  await discovery.ready()
+  await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload: { cwd: root, id: ID, source: 'exec' } }) + '\n')
+  assert.equal(await discovery.check(), null)
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, root))
+  assert.equal(await discovery.check(), OTHER_ID)
+})
+
 test('Codex polling finds a delayed first write in the launch folder without searching intervening days', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   t.after(() => rm(root, { recursive: true, force: true }))

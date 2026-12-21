@@ -37,6 +37,10 @@ export interface DesktopConfig extends CliUpdatePreferences {
   profiles: WorkspaceProfile[]
   /** Validated by the session catalog when used. Preserve newer or damaged archives on unrelated config writes. */
   sessionArchive?: unknown
+  /** Transferred conversations and their forks can outlive the tab and archive. Never log their terminal redraws. */
+  protectedSessionIds?: string[]
+  /** Saved before Copilot creates a native copy whose ID we cannot know in advance. */
+  pendingCopilotImports?: string[]
   activeProfileId: string | null
   lastRunVersion: string | null
   rollbackVersion: string | null
@@ -410,6 +414,8 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
     tabs.push({
       title: tab.title,
       lastSessionId,
+      ...(tab.switched === true ? { switched: true as const } : {}),
+      ...(tab.unverifiedDiscovery === true ? { unverifiedDiscovery: true as const } : {}),
       ...(catalogId ? { catalogId } : {}),
       ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(new Date(tab.lastActivityAt).getTime()) && tab.lastActivityAt > 0
         ? { lastActivityAt: tab.lastActivityAt } : {}),
@@ -576,6 +582,10 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     workspaceDefaults,
     profiles,
     ...(Object.hasOwn(value, 'sessionArchive') ? { sessionArchive: value.sessionArchive } : {}),
+    ...(Array.isArray(value.protectedSessionIds) ? { protectedSessionIds: value.protectedSessionIds.filter(
+      (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
+    ...(Array.isArray(value.pendingCopilotImports) ? { pendingCopilotImports: value.pendingCopilotImports.filter(
+      (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
     activeProfileId: activeProfile?.id ?? null,
     lastRunVersion: typeof value.lastRunVersion === 'string' && /^[0-9A-Za-z.+-]{1,50}$/.test(value.lastRunVersion)
       ? value.lastRunVersion

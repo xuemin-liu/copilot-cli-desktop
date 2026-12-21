@@ -223,6 +223,10 @@ export class PtySession extends EventEmitter {
     return this.outputLines
   }
 
+  get freshCopilotLaunch(): boolean {
+    return this.options.args.some(arg => arg.startsWith('--session-id='))
+  }
+
   /** The CLI log includes an unfinished prompt. Readiness checks still see only completed lines. */
   recentLogLines(limit: number): string[] {
     if (!Number.isInteger(limit) || limit < 1) return []

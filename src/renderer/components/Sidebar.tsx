@@ -478,7 +478,7 @@ export function Sidebar({
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
-        {onSwitchAgent && !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
+        {onSwitchAgent && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
           <button type="button" className="icon-button session-switch-agent" aria-haspopup="dialog"
             disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
             aria-label={`Switch AI agent for ${tab.title}`} title={`Switch AI agent for ${tab.title}`}

@@ -62,6 +62,10 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
 shift
+if [ "$1" = launch-id ]; then
+  export COPILOT_DESKTOP_LAUNCH="$2:$$"
+  shift 2
+fi
 if [ "$1" = workflows ]; then
   export COPILOT_DESKTOP_PR_TOOLS="$2"
   export COPILOT_DESKTOP_PR_STATE="\${2%/*}/state"
@@ -104,7 +108,7 @@ shift
 exec "$program" "$@"
 `
 
-export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string) {
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string, launchId?: string) {
   if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
   if (tools !== undefined && (!validLinuxRoot(tools) || !/\/\.copilot-desktop-workflows\/[a-f0-9]{64}$/.test(tools) || /^\/mnt\/[a-z]\//i.test(tools))) {
     throw new Error('Invalid Linux workflow directory.')
@@ -118,6 +122,7 @@ export function wslLaunch(target: WslLocation, program: string, args: readonly s
   return {
     file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
     args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
+      ...(launchId ? ['launch-id', launchId] : []),
       ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []),
       ...(sessionDir ? ['session-tools', sessionDir] : []), program, ...args],
   }

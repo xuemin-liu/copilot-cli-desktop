@@ -261,21 +261,22 @@ with isolated homes, and a local executable fixture for `agy`.
 
 ## Switch AI agent
 
-To continue a task with another CLI, choose **⋯ → Switch AI agent** (↔) on a local session in the sidebar.
-For example, choose **Codex CLI** on a Claude Code session. Check the folder, session name, model and permissions.
-The new tab starts a fresh conversation in the same folder with the destination agent's own settings.
-Your uncommitted changes are already there. Let the original agent finish editing before asking the new one to work.
+Choose **⋯ → Switch AI agent** (↔) on a sidebar session. Select Copilot, Claude Code, Codex or Antigravity.
+Check the folder, model, permissions and conversation, then choose **Switch**. Ask your next question in the new tab.
+The original tab stays open. **Back to** returns to it. Both tabs count toward the session limit.
 
-- **Copy & switch** copies the reviewed conversation and notes to the clipboard after the new tab starts.
-  Paste at the CLI prompt, add your next request and review before sending. Clipboard history may sync across devices.
-  Check for secrets, unsafe instructions and missing turns, especially after using a CLI's own `/resume` or `/clear`.
-  Desktop uses the [session transfer](#transfer-a-session) text limits and verification. If it cannot verify the history,
-  you can write notes yourself. Switching creates no transfer file.
-- **Switch without copying** leaves the clipboard alone. If your Codex version offers [`/import`](https://learn.chatgpt.com/docs/import),
-  you can separately import Claude Code history and use `/resume` to choose a chat. Check the selection carefully.
-  Codex can include other recent chats, setup and project configuration.
-- **Back to** returns to the original tab. You can also select it in the sidebar. Both tabs count toward the session
-  limit. Their histories, tools and approvals remain independent. The original process keeps running if it was active.
+Desktop opens the destination in the same workspace or linked worktree, including the same uncommitted changes.
+WSL sessions stay inside their distribution. Wait for the original agent to finish before switching.
+The agents share the reviewed history up to the switch. Later messages, tools and approvals are independent.
+
+- Review the text for secrets and missing details. Long histories use labeled excerpts from each message.
+- Copilot imports the messages through its CLI. Other agents receive the reviewed text in an initial model turn
+  that may use quota. The destination saves its own native history. Desktop does not change the clipboard.
+- Desktop checks the saved conversation before opening the tab. If the check fails, follow the dialog to reload
+  the source or retry opening the same destination. Check native history after an interrupted request.
+- Desktop requires writable settings to record the destination ID and keep transferred conversations and their
+  side chats out of terminal logs. If an interrupted Copilot import leaves the ID unknown, Desktop also skips
+  terminal logging for resumed Copilot conversations while the import remains unresolved.
 
 Switching works from running, stopped and unloaded local main sessions when Desktop can verify the workspace folder
 or an existing linked worktree root. If the folder is missing, awaiting repair or a subfolder the launcher cannot
@@ -1168,7 +1169,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
   project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
-- **Desktop integrations** still unavailable include attachments, agent switching, turn checkpoints and usage tracking.
+- **Desktop integrations** still unavailable include attachments, turn checkpoints and usage tracking.
 
 Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
 normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until

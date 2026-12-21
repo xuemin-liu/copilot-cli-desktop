@@ -147,8 +147,7 @@ export interface CopilotDesktopBridge {
   previewSessionTransfer(id: string): Promise<SessionTransfer>
   previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview>
   cancelAgentSwitch(token: string): Promise<void>
-  switchSessionAgent(token: string, cli: SessionCli, title: string, transfer: SessionTransfer | null): Promise<AgentSwitchResult>
-  retryAgentSwitchCopy(token: string, transfer: SessionTransfer): Promise<AgentSwitchResult>
+  switchSessionAgent(token: string, cli: SessionCli, title: string): Promise<AgentSwitchResult>
   saveSessionTransfer(data: SessionTransfer): Promise<boolean>
   importSessionTransfer(): Promise<SessionTransfer | null>
   startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>

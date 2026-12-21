@@ -15,8 +15,13 @@ import type { WslSkillBundle } from './wsl-skills.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
+import type { SwitchDestination } from './switch-destination.js'
+import type { SessionTransfer } from './session-transfer-format.js'
+
+export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  imported?: boolean
   cli: SessionCli
   title: string | null
   preset: PermissionPreset
@@ -80,6 +85,8 @@ export type WslRequest =
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'switch-read'; source: LinuxSwitchSource }
+  | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. A session of the workspace then starts there. */
@@ -87,7 +94,7 @@ export type WslRequest =
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
   | { op: 'worktrees'; path?: string }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
-  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[] }
+  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[]; launchId?: string }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
@@ -106,6 +113,8 @@ interface Responses {
   'meeting-changes': string
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  'switch-read': { revision: string; transfer: SessionTransfer }
+  'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
   launch: LinuxCommand
   worktree: { path: string }

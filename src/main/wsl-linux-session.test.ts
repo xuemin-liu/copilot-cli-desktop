@@ -33,7 +33,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await mkdir(cwd)
   for (const name of ['copilot', 'claude', 'codex', 'agy']) await write(join(bin, name), [
     '#!/bin/sh', 'case "$1" in', '  --version) echo 1.2.3 ;;',
-    '  --help) echo "--session-id --name --model --effort --no-alt-screen --available-tools"; echo "-C <directory>" ;;',
+    '  --help) echo "--session-id --name --model --effort --no-alt-screen --no-server --no-daemon --available-tools"; echo "-C <directory>" ;;',
     '  *) exit 1 ;;', 'esac', '',
   ].join('\n'))
   await write(join(bin, 'windows.exe'), '#!/bin/sh\nexit 1\n')
@@ -60,6 +60,8 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   const resumed = await linuxSession(cwd, { ...request, id })
   assert.ok(resumed.args.includes('--resume=' + id) && resumed.args.includes(cwd))
   assert.ok(!resumed.args.includes('test-model'))
+  const imported = await linuxSession(cwd, { ...request, id, imported: true })
+  assert.ok(imported.args.includes('--resume=' + id) && imported.args.includes('test-model'))
   await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, id }), /no longer belongs/)
 
   const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })
@@ -109,7 +111,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
     await scans.run(cwd, { ...scan, action: 'cancel' })
     await assert.rejects(scans.run(cwd, { ...scan, action: 'check' }), /disconnected/)
     const saved = await linuxSession(cwd, { ...request, cli, id, ...(cli === 'codex' ? { config: { model: 'test-model' } } : {}) })
-    assert.deepEqual(saved.args, cli === 'codex' ? ['--no-alt-screen', 'resume', id] : ['--conversation', id])
+    assert.deepEqual(saved.args, cli === 'codex' ? ['--no-daemon', '--no-alt-screen', 'resume', id] : ['--no-server', '--conversation', id])
     await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, cli, id }), /could not verify/i)
   }
 })
