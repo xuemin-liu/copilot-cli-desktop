@@ -5,7 +5,7 @@ import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab 
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
-import { terminalPullActionSlot } from './TerminalPullPreview.js'
+import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
 import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'

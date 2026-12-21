@@ -20,16 +20,32 @@ if (!process.versions.electron) {
       import { StrictMode, useState } from 'react';
       import { TerminalPane } from './src/renderer/components/TerminalPane';
       import { SessionStoppedNotice } from './src/renderer/components/SessionStoppedNotice';
+      import { SessionWorkspace } from './src/renderer/components/SessionWorkspace';
+      import { ProjectDock } from './src/renderer/components/ProjectDock';
       import '@xterm/xterm/css/xterm.css';
       import './src/renderer/styles.css';
       window.unhandled = [];
       window.addEventListener('unhandledrejection', event => window.unhandled.push(String(event.reason)));
       function Fixture() {
         const [active, setActive] = useState(true);
+        const [workspace, setWorkspace] = useState(false);
         // The link checks show the restart notice alongside the terminal. The geometry checks toggle the real stopped state.
         const [stopped, setStopped] = useState(null);
         window.setActive = setActive;
         window.setStopped = setStopped;
+        window.showWorkspace = () => setWorkspace(true);
+        if (workspace) {
+          const noop = () => {};
+          const tab = { id: 'tab-1', title: 'Running Copilot', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
+            status: 'running', processId: 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
+          return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
+            <ProjectDock open width={420} onWidthChange={noop} panel={() => <div>Tools panel</div>}>
+              <SessionWorkspace tabs={[tab]} activeTabId={tab.id} activeProfileId="fixture" canOpenTab onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop}
+                onOpenBrowser={noop} onToggleGit={noop} onPopOut={noop} onManageSkillPacks={noop} desktopControlAllowed
+                toolsControl={<button className="session-tools-toggle">▥ Hide tabs</button>} chatControl={<button className="session-chat-toggle">Chat</button>} />
+            </ProjectDock>
+          </div>;
+        }
         const showBar = stopped !== false;
         return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
           <header className="session-pane-header"><span id="terminal-pull-action-tab-1" className="terminal-pull-action-slot" /></header>
@@ -556,6 +572,20 @@ if (!process.versions.electron) {
       await until(() => ui('document.querySelector(".terminal-pull-targets button") !== null'), 'new plain PR is previewable')
       assert.deepEqual(await ui('Array.from(document.querySelectorAll(".terminal-pull-targets button"), b => b.textContent)'), [pull(777)])
       await ui('document.querySelector(".terminal-pull-dialog .input-dialog-actions button").click()')
+
+      window.setContentSize(900, 500)
+      await ui('window.showWorkspace()')
+      await until(() => ui('document.querySelector(".session-pane-header .terminal-pull-action") !== null'), 'preview button in real docked session toolbar')
+      await until(() => ui('Math.round(document.querySelector(".project-dock-main").getBoundingClientRect().width) === 480'), '480px docked session')
+      assert.equal(await ui(`(() => {
+        const pane = document.querySelector('.session-pane-visible');
+        const bounds = pane.getBoundingClientRect();
+        return ['.terminal-pull-action', '.session-restart', '.session-close'].every(selector => {
+          const button = pane.querySelector(selector);
+          const rect = button.getBoundingClientRect();
+          return rect.left >= bounds.left && rect.right <= bounds.right && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        });
+      })()`), true, 'preview, restart and close remain reachable in a 480px docked session')
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')

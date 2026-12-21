@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { createPortal } from 'react-dom'
+import { GitPullRequest } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SerializeAddon } from '@xterm/addon-serialize'
@@ -22,7 +23,8 @@ import {
   type TerminalLinkTarget,
 } from '../terminal-links.js'
 import { installTerminalPullLinks } from '../terminal-pr-links.js'
-import { TerminalPullPreview, TERMINAL_PULL_PREVIEW_MODAL, terminalPullActionSlot, type PullPreviewView } from './TerminalPullPreview.js'
+import { TerminalPullPreview, type PullPreviewView } from './TerminalPullPreview.js'
+import { TERMINAL_PULL_PREVIEW_MODAL, terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { LinkClickGate } from '../terminal-link-click.js'
 import { ClipboardWriteGate, decodeOsc52ClipboardWrite, stripOsc52Commands } from '../osc52-clipboard.js'
 import {
@@ -611,8 +613,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     {active && linkNotice && <OperationError message={linkNotice.message} tone={linkNotice.tone} className="terminal-link-error"
       onDismiss={() => { linkRequestRef.current++; setLinkNotice(null) }} />}
     {active && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
-    {active && focused && pullAvailable && actionSlot && createPortal(<button type="button" className="terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
-      title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}>Preview GitHub PR</button>, actionSlot)}
+    {active && focused && pullAvailable && actionSlot && createPortal(<button type="button" className="icon-button terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
+      aria-label="Preview GitHub PR" title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}><GitPullRequest size={16} aria-hidden="true" /></button>, actionSlot)}
     {active && focused && pullView && <TerminalPullPreview view={pullView} onSelect={selectPull} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
     <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
   </div>

@@ -197,6 +197,7 @@ export class Osc8LinkFilter {
     this.pending = ''
     let output = ''
     let index = 0
+    const opener = /\u001b\]8;|\u009d8;/g
 
     while (index < text.length) {
       if (this.discarding) {
@@ -212,18 +213,18 @@ export class Osc8LinkFilter {
         continue
       }
 
-      const escapeStart = text.indexOf('\u001b]8;', index)
-      const c1Start = text.indexOf('\u009d8;', index)
-      const start = escapeStart === -1 ? c1Start : c1Start === -1 ? escapeStart : Math.min(escapeStart, c1Start)
-      if (start === -1) {
+      opener.lastIndex = index
+      const match = opener.exec(text)
+      if (!match) {
         const tail = trailingOsc8PrefixLength(text, index)
         output += text.slice(index, text.length - tail)
         if (tail > 0) this.pending = text.slice(text.length - tail)
         return output
       }
 
+      const start = match.index
       output += text.slice(index, start)
-      const payloadStart = start + (text[start] === '\u009d' ? 3 : 4)
+      const payloadStart = start + match[0].length
       const terminated = findOscTerminator(text, payloadStart)
       if (terminated === null) {
         if (text.length - start <= MAX_OSC8_SEQUENCE_CHARS) {

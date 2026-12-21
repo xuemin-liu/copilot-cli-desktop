@@ -736,11 +736,15 @@ button:disabled {
 }
 
 .terminal-pull-action {
-  font-size: 11px;
-  padding: 3px 7px;
-  white-space: nowrap;
+  width: 28px;
+  height: 28px;
+}
+.terminal-pull-action-slot {
+  display: flex;
+  flex: 0 0 28px;
 }
 .terminal-pull-action-slot:empty { display: none; }
+.session-pane-header:has(.terminal-pull-action) { gap: 2px; padding-inline: 5px; }
 .terminal-pull-dialog { width: min(560px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
 .terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
 .terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }

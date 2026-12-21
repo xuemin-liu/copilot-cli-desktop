@@ -35,6 +35,17 @@ test('opt-in rejected OSC 8 marker retains the span even across split and oversi
   assert.equal(filter.filter('\u001b\\label'), `${marker}label`)
 })
 
+test('link-heavy history scans both OSC 8 opener forms in linear time', () => {
+  const esc = '\u001b]8;;https://github.com/org/repo/pull/1\u001b\\PR\u001b]8;;\u001b\\'
+  const c1 = '\u009d8;;https://github.com/org/repo/pull/2\u009cPR\u009d8;;\u009c'
+  for (const opener of [esc, c1]) {
+    const history = (opener.repeat(60) + '\n').repeat(500)
+    const start = performance.now()
+    assert.equal(new Osc8LinkFilter(true).filter(history), history)
+    assert.ok(performance.now() - start < 1500, 'one absent opener form must not rescan every history suffix')
+  }
+})
+
 test('OSC 8 URLs keep their destination and unsupported protocols stay outside the link handlers', () => {
   const url = 'https://example.com/docs?q=1#L42'
   assert.deepEqual(parseTerminalHyperlink(url), { type: 'url', text: url })
