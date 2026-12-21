@@ -318,6 +318,7 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
+  prReviewerTimeoutOverrideMs: number | null
   nativeCliUpdatesBlocked: OtherCli[]
   resources: CopilotResourcesState
 }

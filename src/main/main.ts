@@ -288,7 +288,7 @@ import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, match
 import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
-import { isPrReviewMaxRounds, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
+import { isPrReviewMaxRounds, isPrReviewerTimeoutMinutes, prReviewerTimeoutOverrideMs, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import { isPrVerificationMode, PR_VERIFICATION_LABELS, type PrVerificationMode } from './pr-verification.js'
 import { clearVerificationCopies, startVerificationAttempt } from './pr-verification-session.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
@@ -7315,7 +7315,6 @@ async function resolveGitRevisionsForReview(
   }
 }
 
-const DEFAULT_TEMP_REVIEWER_TIMEOUT_MS = 45 * 60_000
 const tempSeatTimers = new Map<string, NodeJS.Timeout>()
 const tempGroupVerifyQueues = new Map<string, Promise<void>>()
 
@@ -7332,9 +7331,8 @@ function clearTempSeatTimer(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'gen
   }
 }
 
-function configuredTempReviewerTimeoutMs(): number {
-  const raw = Number(process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS)
-  return Number.isFinite(raw) && raw >= 500 ? Math.round(raw) : DEFAULT_TEMP_REVIEWER_TIMEOUT_MS
+function reviewerTimeoutOverrideMs(): number | null {
+  return prReviewerTimeoutOverrideMs(process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS)
 }
 
 const tempSeatTabCloses = new Map<string, Promise<void>>()
@@ -7591,12 +7589,11 @@ function ensureInteractiveSeatReconciler(): void {
   interactiveSeatReconciler.unref?.()
 }
 
-function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSeat): void {
+function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSeat, timeoutMs: number): void {
   clearTempSeatTimer(seat)
   ensureInteractiveSeatReconciler()
   const expectedGen = seat.generation
   const expectedRound = group.round
-  const timeoutMs = configuredTempReviewerTimeoutMs()
   const key = tempSeatTimerKey(seat)
   const timer = setTimeout(() => {
     tempSeatTimers.delete(key)
@@ -7696,6 +7693,8 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
   }), { encoding: 'utf8', mode: 0o600 })
   assertCurrent()
   const deferral = rememberMinorDeferral(group, round)
+  // Keep this round's budget and timer in sync even if Settings changes during launch.
+  const timeoutMs = reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000
   await writeFile(briefPath, buildReviewerBrief({
     tag: seat.tag,
     repository: group.repository,
@@ -7716,11 +7715,11 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
     verificationAttempt: verification.id,
     verificationMode: group.verificationMode,
     ...(verification.warning ? { verificationWarning: verification.warning } : {}),
-    timeoutMs: configuredTempReviewerTimeoutMs(),
+    timeoutMs,
     ...deferral,
   }), { encoding: 'utf8', mode: 0o600 })
   assertCurrent()
-  return { tools, seatStateDir, seatReceiptPath, briefPath, deferralRounds: deferral.minorDeferralRounds }
+  return { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs, deferralRounds: deferral.minorDeferralRounds }
 }
 
 async function launchTempReviewerSeat(
@@ -7836,7 +7835,7 @@ async function launchTempReviewerSeatNow(
       requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), head, base)
       if (isSeatCancelled()) throw new Error('Temporary review stopped')
     }
-    const { tools, seatStateDir, seatReceiptPath, briefPath } = await writeTempReviewerBrief(group, seat, area, expectedRound)
+    const { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs } = await writeTempReviewerBrief(group, seat, area, expectedRound)
     const allowHttpOrigin = explicitHttpOriginFromGitOrigin(seat.origin)
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
@@ -7930,7 +7929,7 @@ async function launchTempReviewerSeatNow(
       })
       seat.tabId = id
       seat.lifecycle = 'running'
-      startTempSeatRoundTimer(group, seat)
+      startTempSeatRoundTimer(group, seat, timeoutMs)
       syncTabState()
       broadcastState()
       refreshMenus()
@@ -8046,7 +8045,7 @@ async function launchTempReviewerSeatNow(
     })
     seat.tabId = id
     seat.lifecycle = 'running'
-    startTempSeatRoundTimer(group, seat)
+    startTempSeatRoundTimer(group, seat, timeoutMs)
     syncTabState()
     broadcastState()
     refreshMenus()
@@ -10066,7 +10065,7 @@ async function advanceGroupTempReviewers(
                   if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
                   requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
                 }
-                startTempSeatRoundTimer(group, seat)
+                startTempSeatRoundTimer(group, seat, brief.timeoutMs)
                 // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
                 // the minor-finding deferral it describes now applies.
                 const deferralNote = minorDeferralActive(deferralRounds, targetRound)
@@ -14170,6 +14169,7 @@ interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
+  prReviewerTimeoutOverrideMs: number | null
   nativeCliUpdatesBlocked: ReturnType<typeof nativeCliUpdatesDisabledByEnvironment>
   resources: CopilotResourcesState
 }
@@ -14207,6 +14207,7 @@ function settingsPreferences(): DesktopPreferences {
     prReviewRoundLimit: desktopConfig.prReviewRoundLimit,
     prVerificationMode: desktopConfig.prVerificationMode,
     prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
+    prReviewerTimeoutMinutes: desktopConfig.prReviewerTimeoutMinutes,
     minorFindingDeferral: desktopConfig.minorFindingDeferral,
     minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
     showCliUsage: desktopConfig.showCliUsage,
@@ -14249,6 +14250,7 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
     cliMaintenance: { ...copilotMaintenance },
     cliAutoUpdate,
     codexUpdate: codexUpdateState,
+    prReviewerTimeoutOverrideMs: reviewerTimeoutOverrideMs(),
     nativeCliUpdatesBlocked: nativeCliUpdatesDisabledByEnvironment(process.env),
     resources: { ...copilotResources },
     update: updateController?.snapshot ?? {
@@ -16927,6 +16929,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     'prReviewRoundLimit',
     'prVerificationMode',
     'prReviewMaxRounds',
+    'prReviewerTimeoutMinutes',
     'minorFindingDeferral',
     'minorFindingDeferralRounds',
     'showCliUsage',
@@ -16961,6 +16964,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
     || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
     || ('prVerificationMode' in values && !isPrVerificationMode(values.prVerificationMode))
+    || ('prReviewerTimeoutMinutes' in values && !isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes))
     || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
     || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
     || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
@@ -17043,6 +17047,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
     if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
     if (isPrVerificationMode(values.prVerificationMode)) desktopConfig.prVerificationMode = values.prVerificationMode
+    if (isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes)) desktopConfig.prReviewerTimeoutMinutes = values.prReviewerTimeoutMinutes
     if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
     // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
     if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
