@@ -225,6 +225,8 @@ interface Harness {
     /** The reviewer's turn ends with this answer, as the idle handler completes it. */
     answer(tabId: string, text: string, turn: (delivery: { id?: string; meetingId: string; round: number }) => CompletedTurn | null): void
     meetingOpen(meetingId: string): boolean
+    /** The hidden reviewer's session ended while it was in the meeting. */
+    failReviewer(meetingId: string, seatId: string): void
   }
   guestMeetingForTest(): {
     tagTab(tabId: string, tag: string): void
@@ -1176,6 +1178,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               completeMeetingTurn(tabId, item, text, turn(item));
             },
             meetingOpen: meetingId => meetingHub.isOpen(meetingId),
+            failReviewer(meetingId, seatId) {
+              const seat = meetingReviewers.forMeeting(meetingId).seats.get(seatId);
+              meetingReviewers.seatExited(seat, seat.generation, 'The session ended.');
+            },
           }),
           meetingStartFailures,
           meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
@@ -13044,6 +13050,16 @@ test('a Windows Copilot tab hosts a verified local review through its helper, wi
     await readAll(reviewerTab.id, reviewerSession, 3, 1)
     local.answer(reviewerTab.id, 'No findings.', turn(true))
     assert.equal((await receipt(3, next)).reviewers[0]!.delivered, false)
+
+    // The host retries a reviewer that left through its own seat: once, and only from its own conversation.
+    local.failReviewer(meetingId, 'seat-copilot')
+    assert.match((await h.meetingCommand(tabId, 'status', sessionId)).message, /Copilot CLI: left .*\(The session ended\.\) \[seat_id: seat-copilot\]/)
+    const retry = (session: string) => h.meetingCommand(tabId, 'retry-reviewer', session, '', { seatId: 'seat-copilot' })
+    assert.equal((await retry(FORK)).ok, false, 'another conversation cannot retry for the host')
+    const [accepted, duplicate] = await Promise.all([retry(sessionId), retry(sessionId)])
+    assert.equal(accepted.ok, true, accepted.message)
+    assert.match(accepted.message, /Retry started for seat seat-copilot/)
+    assert.equal(duplicate.ok, false, 'a concurrent retry cannot replace the launch')
 
     // Closing the hosting tab ends the review it hosted.
     assert.ok(local.meetingOpen(meetingId))

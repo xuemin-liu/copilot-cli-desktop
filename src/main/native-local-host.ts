@@ -53,6 +53,9 @@ interface Relay {
 const refuse = (message: string): GuestResponse => ({ ok: false, message })
 
 /** What `next` waits: below the helper's own request timeout, so an idle poll answers instead of failing. */
+/** The start's answers that wait for the identical command: nothing failed yet. */
+const NATIVE_START_PENDING = /^(?:Nothing was started yet|The call was cancelled|The meeting of this invitation is still starting)/
+
 export const NATIVE_NEXT_WAIT_SECONDS = 25
 
 export const NATIVE_HOST_ENDED = 'This local review ended with its conversation. Start a new one from a new /review-and-fix-local request.'
@@ -64,6 +67,14 @@ export class NativeLocalHosts {
 
   /** The tab's seat, open or closed, when it has one. */
   seatOf(tabId: string): GuestSeat | null { return this.relays.get(tabId)?.seat ?? null }
+
+  /** The open review this conversation hosts, or null when it hosts none or is not the one that started it. */
+  openSeatOf(tabId: string, owner: NativeHostOwner): GuestSeat | null {
+    const relay = this.relays.get(tabId)
+    const seat = relay?.seat
+    return relay && seat && seat.closed === null && relay.owner.session === owner.session && relay.owner.sessionId === owner.sessionId
+      && this.options.current(tabId, relay.owner) ? seat : null
+  }
 
   /** The tab hosts an open local review, or is starting one. */
   hosting(tabId: string): boolean {
@@ -138,10 +149,20 @@ export class NativeLocalHosts {
     const { seat } = relay.starting
     const result = await handleGuestRequest(this.mailbox, this.hostDeps(tabId, signal), seat, 'start',
       { topic: request.topic, text: request.text, localReview: local }, signal, 'helper')
+    // An identical call that waited on this one already opened the meeting and started its reviewers.
+    if (this.relays.get(tabId) === relay && relay.seat === seat) return result
     const mine = this.relays.get(tabId) === relay && relay.starting?.seat === seat
     if (!result.ok || !seat.meetingId) {
-      // A closed seat cannot be retried. An open one waits for the identical command, as its answer says.
-      if (mine && seat.closed !== null) delete relay.starting
+      // An answer still to come (a question on the person's screen, a read, another call's start) waits for the
+      // identical command, as its message says. Anything else, the person's "Don't allow" above all, ends this start,
+      // so the tab is free again.
+      const pending = seat.closed === null && (!!signal?.aborted || this.mailbox.startRunning(seat.id) || NATIVE_START_PENDING.test(result.message))
+      if (mine && !pending) {
+        if (seat.closed === null) this.mailbox.close(seat.id, 'This local review did not start.')
+        delete relay.starting
+        if (!relay.seat) this.relays.delete(tabId)
+        this.options.changed()
+      }
       return result
     }
     if (!mine || !this.options.current(tabId, relay.owner)) {

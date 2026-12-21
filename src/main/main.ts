@@ -10641,6 +10641,20 @@ function handleMeetingCommand(tabId: string, command: MeetingCommand, request: M
   if (command === 'retry-reviewer') {
     // Pin the generation before queuing. The first retry can fail again while a concurrent helper waits for binding.
     const seatId = request.seatId ?? ''
+    // A Copilot tab's local review is hosted by the seat Desktop keeps for it, not by the tab itself.
+    const relaySeat = nativeHosts.seatOf(tabId)
+    if (NATIVE_LOCAL_REVIEW && relaySeat && relaySeat.closed === null) {
+      const pinned = meetingReviewers.forMeeting(relaySeat.meetingId)?.seats.get(seatId)
+      const expected = pinned ? { generation: pinned.generation, lifecycle: pinned.lifecycle } : null
+      return queueMeetingCommand(tabId, async () => {
+        const caller = await nativeLocalCaller(tabId, command, request)
+        if (!caller.ok) return caller.response
+        if (!caller.session.sessionBindingReady) return { ok: false, message: NATIVE_CALLER_UNVERIFIED }
+        const host = nativeHosts.openSeatOf(tabId, caller.owner)
+        if (host !== relaySeat) return { ok: false, message: 'Retry a reviewer from the conversation that hosts this local review.' }
+        return retryHostedReviewer(host.id, seatId, expected)
+      }).finally(() => broadcastState())
+    }
     const meeting = meetingHub.meetingOf(tabId)
     const seat = meeting?.role === 'host' ? meetingReviewers.forMeeting(meeting.id)?.seats.get(seatId) : undefined
     const expected = seat ? { generation: seat.generation, lifecycle: seat.lifecycle } : null

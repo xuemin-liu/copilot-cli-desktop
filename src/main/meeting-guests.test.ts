@@ -411,13 +411,14 @@ async function nativeReview(t: { after(fn: () => unknown): void }) {
   const copilot = { session: {} as object }
   deps.nativeReader = seat => seat.tabId === 'tab-copilot' ? copilot.session : null
   const owner: NativeHostOwner = { session: {}, sessionId: 'conversation-1' }
-  const state = { live: true, answer: true as boolean | 'busy', asked: [] as LocalReview[], seats: [] as GuestSeat[], reviewers: 0 }
+  const state = { live: true, answer: true as boolean | 'busy', asked: [] as LocalReview[], seats: [] as GuestSeat[], reviewers: 0, hold: null as Promise<void> | null }
   const hosts = new NativeLocalHosts(mailbox, deps, {
     current: (tabId, caller) => state.live && tabId === 'tab-a' && caller.session === owner.session && caller.sessionId === owner.sessionId,
     askSharing: async (_tabId, seat, local, wanted, current) => {
       assert.equal(seat.folder, root)
       if (!wanted() || !current()) return 'busy'
       state.seats.push(seat)
+      if (state.hold) await state.hold
       if (state.answer === 'busy') return 'busy'
       state.asked.push(local)
       return state.answer
@@ -482,16 +483,27 @@ test('a Windows Copilot tab hosts a verified local review through the relay, and
   }
   assert.deepEqual(state.asked, [], 'an invalid descriptor asks nobody')
 
-  // The person is asked for this review. A "no" starts nothing, and the same command asks again.
+  // A question already on the person's screen leaves the start waiting for the identical command, on the same seat.
+  state.answer = 'busy'
+  const waitOut = async () => { const pending = start(); await new Promise(resolve => setTimeout(resolve, 20)); review.timers.advance(21_000); return pending }
+  assert.match((await waitOut()).message, /^Nothing was started yet/)
+  assert.ok(hosts.hosting('tab-a'), 'still starting')
+  assert.match((await waitOut()).message, /^Nothing was started yet/)
+  assert.equal(new Set(state.seats).size, 1, 'one pending seat across identical retries')
+  // The person is asked for this review. A "no" ends that start and frees the tab; the same command asks again.
   state.answer = false
   assert.match((await start()).message, /Sharing declined/)
   assert.equal(hub.views().length, 0)
+  assert.equal(hosts.hosting('tab-a'), false, 'a declined start leaves the tab free for other meetings')
+  assert.equal(hosts.release('tab-a'), true)
+  assert.notEqual(state.seats.at(-1)!.closed, null, 'the declined seat is closed')
   state.answer = true
   const opened = await start()
   assert.ok(opened.ok, opened.message)
   assert.match(opened.message, new RegExp(`Meeting K7QF is open\\. Local snapshot ${snapshot}\\..*Only configured reviewers count.*Reviewers starting\\.`))
   assert.deepEqual(state.asked, [localReview, localReview])
   assert.equal(state.reviewers, 1)
+  assert.equal(new Set(state.seats).size, 2, 'a new start after the "no" took a new seat')
   const host = hosts.seatOf('tab-a')!
   assert.equal(host.native, true)
   assert.equal(host.folder, root)
@@ -569,6 +581,26 @@ test('a Windows Copilot tab hosts a verified local review through the relay, and
   assert.notEqual(host.closed, null)
   assert.ok(hosts.release('tab-a'))
   void deps
+})
+
+test('two identical relay starts during the sharing question open one meeting, and neither closes it', async t => {
+  const { hub, state, hosts, start } = await nativeReview(t)
+  let release!: () => void
+  state.hold = new Promise(resolve => { release = resolve })
+  const first = start()
+  const second = start()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  release()
+  const [a, b] = await Promise.all([first, second])
+  assert.ok(a.ok, a.message)
+  assert.ok(b.ok, b.message)
+  assert.equal(state.reviewers, 1, 'reviewers start once')
+  assert.equal(new Set(state.seats).size, 1)
+  const seat = hosts.seatOf('tab-a')!
+  assert.equal(seat.closed, null)
+  assert.equal(hub.views().length, 1)
+  assert.ok(hub.isOpen(seat.meetingId), 'the meeting the first call opened stays open')
+  assert.ok(hosts.hosting('tab-a'))
 })
 
 test('a relay host keeps its closed seat for the agreed result, and another conversation never inherits it', async t => {
