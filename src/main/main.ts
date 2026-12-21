@@ -262,7 +262,7 @@ import {
   type MeetingReviewerGroup, type MeetingReviewerSeat,
 } from './meeting-reviewers.js'
 import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableSelection, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableSelection, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
@@ -3340,11 +3340,12 @@ function finalizeSessionArgs(
   plan: SessionSpawnPlan,
   resumeMode: ResumeMode,
   restoreLastSessionId: string | null,
+  imported = false,
 ): { args: string[]; deterministicSessionId: string | null; worktreeName: string | null } {
   const resumeArgs = buildResumeArgs({ mode: resumeMode, lastSessionId: restoreLastSessionId })
   const freshSession = !plan.connectSessionId
     && (resumeMode === 'new' || (resumeMode === 'auto-resume' && resumeArgs.length === 0))
-  const launchArgs = validatedLaunchArgs(plan.launch, plan.connectSessionId, freshSession)
+  const launchArgs = validatedLaunchArgs(plan.launch, plan.connectSessionId, freshSession || imported)
   // Copilot refuses `--worktree` together with `--session-id`: a worktree session picks its own id, which the desktop
   // then reads back from the session store. `--name` is still accepted.
   const worktreeLaunch = freshSession && !plan.connectSessionId && plan.launch.worktree === true
@@ -3866,7 +3867,7 @@ function wslConversationIds(profileId: string): string[] {
 
 /** A Codex or Antigravity tab in WSL finds its new conversation through whichever connection its folder has now. */
 function wslDiscovery(profileId: string, root?: string) {
-  return wsl.discoverySource(profileId, () => wslConversationIds(profileId), root)
+  return { ...wsl.discoverySource(profileId, () => wslConversationIds(profileId), root), deferClaim: switchCreating }
 }
 
 /** What a person is told when the worktree they chose to start in is not one, or not one any more. */
@@ -4109,6 +4110,7 @@ async function startSessionTab(
       launch: { ...profile.launch, worktree: false }, preset: sessionPermissionPresetOverride ?? profile.permissionPreset,
       config: sideOptions.cli ? profile.otherCli?.[sideOptions.cli] : undefined,
       resumeMode: resumeModeOverride ?? 'new', id: restoreLastSessionId,
+      ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
     sideOptions.checkSwitch, onCreated)
   }
@@ -4211,7 +4213,7 @@ async function startSessionTab(
     if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
-    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
+    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch)
     if (sideOptions.sideChat) args.push('--mode=interactive')
     if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
 
@@ -4397,6 +4399,8 @@ async function listSessionClis(): Promise<SessionCliChoice[]> {
 
 /** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
 const claimedOtherCliSessions = new Set<string>()
+let switchCreations = 0
+function switchCreating() { return switchCreations > 0 }
 
 // Workspace-based discovery can swap IDs when fresh tabs overlap. Withhold summaries for both processes even after
 // one closes, since the surviving tab's guessed ID may still belong to the other process.
@@ -4803,11 +4807,13 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,
       claim: claimOtherCliSession,
+      deferClaim: switchCreating,
       skipFork: codexSideForkPending,
     }) } : {}),
     ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
       root: antigravityDataRoot(env), cwd,
       claim: claimOtherCliSession,
+      deferClaim: switchCreating,
     }) } : {}),
     ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
   })
@@ -4890,7 +4896,8 @@ async function startOtherCliTab(
         cwd = linked.root
         worktreeRoot = cwd
       }
-      configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
+      configArgs = [...configArgs, ...conversationProcessArgs(cli, cli === 'claude' ? null : await otherCliHelp(resolution)),
+        ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
     }
     inlineCodex = await supportsCodexInline(resolution)
     if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
@@ -11891,7 +11898,8 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       if (sideCli !== 'codex') {
         try {
           const config = await configFor(sessionId, stored)
-          configArgs = [...checkedOtherCliArgs(cli, config, help), ...(sideCli ? CLAUDE_SIDE_CHAT_ARGS : meetingArgs)]
+          configArgs = [...checkedOtherCliArgs(cli, config, help),
+            ...(sideCli ? CLAUDE_SIDE_CHAT_ARGS : [...conversationProcessArgs(cli, help), ...meetingArgs])]
         } catch (error) { return failStopped(error) }
       }
       let quotaSpawn: PreparedStatusLineSpawn | null = null
@@ -12761,6 +12769,7 @@ async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | 
     closedAt: Date.now(),
     tab: {
       title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
+      ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
       ...(tab.cli ? { cli: tab.cli } : {}),
       ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
       ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
@@ -12995,20 +13004,46 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
   }
   const { destination } = pending
   if (destination.cli !== cli || destination.title !== title) throw new Error(staleSwitch)
-  if (history.linux) {
-    const { client, source } = history.linux
-    const result = await client.call({ op: 'switch-create', source, revision, destination,
-      ...(pending.id ? { existingId: pending.id } : {}) }, current)
-    if (!isForkSessionId(result.id)) throw new Error(staleSwitch)
-    if (pending.id && pending.id !== result.id) throw new Error(staleSwitch)
-    pending.id = result.id
-    if (result.verified !== true) throw new Error('The Linux destination could not be verified.')
-  } else {
-    const program = await switchProgram(cli, folder.cwd)
-    const beforeSend = async () => { await check(folder.cwd) }
-    pending.id ??= await createContinuation(program, history, destination, beforeSend, id => { pending.id = id })
-    await verifyContinuation(program, history, destination, pending.id)
+  // Both CLIs publish their store before returning the ID. Pause claims through reservation,
+  // including WSL polls that were already in flight, so an idle tab cannot take the new ID.
+  const discovers = cli === 'codex' || cli === 'antigravity'
+  const claims = profile.wsl ? wslDiscovery(profile.id, tab.wslWorktree?.path).claims : claimedOtherCliSessions
+  const remember = (id: string) => {
+    if (!isForkSessionId(id) || (pending.id && pending.id !== id)) throw new Error(staleSwitch)
+    if (pending.id === id) return
+    if (discovers) {
+      if (claims.has(id.toLowerCase()) || tabsState.tabs.some(t => t.lastSessionId === id)) throw new Error(staleSwitch)
+      claims.add(id.toLowerCase())
+    }
+    pending.id = id
   }
+  if (discovers) switchCreations++
+  try {
+    if (history.linux) {
+      const { client, source } = history.linux
+      // Validate the complete interactive settings in Linux before any native import or paid turn.
+      await client.call({ op: 'launch', session: { cli, id: null, resumeMode: 'new', title,
+        preset: profile.permissionPreset, launch: { ...profile.launch, worktree: false }, config: destination.config } }, current)
+      await check(folder.cwd)
+      const result = await client.call({ op: 'switch-create', source, revision, destination,
+        ...(pending.id ? { existingId: pending.id } : {}) }, current)
+      remember(result.id)
+      if (result.verified !== true) throw new Error('The Linux destination could not be verified.')
+    } else {
+      if (cli === 'copilot') {
+        assertPermissionPresetSupported(profile.permissionPreset, copilotCapabilities)
+        validatedLaunchArgs({ ...profile.launch, worktree: false }, null, true)
+      } else {
+        await otherCliLaunchArgs(cli, await otherCliLaunchResolution(cli), destination.config)
+      }
+      const program = await switchProgram(cli, folder.cwd)
+      const beforeSend = async () => { await check(folder.cwd) }
+      if (!pending.id) remember(await createContinuation(program, history, destination, beforeSend, remember))
+      if (!pending.id) throw new Error(staleSwitch)
+      await verifyContinuation(program, history, destination, pending.id)
+    }
+  } finally { if (discovers) switchCreations-- }
+  if (!pending.id) throw new Error(staleSwitch)
   const id = pending.id
   const checkSwitch = async (cwd: string) => { await check(cwd) }
   await checkSwitch(folder.cwd)
@@ -15339,6 +15374,7 @@ ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unkn
     try {
       return await switchSessionAgent(event, review, destination, title)
     } catch (error) {
+      if (error instanceof OtherCliSettingsError) throw error
       if (latestSwitchRequest === review.request && review.pending?.id && !(error instanceof Error &&
         (error.message === staleSwitch || error.message.startsWith('This session is unavailable.')))) {
         agentSwitchReview = review

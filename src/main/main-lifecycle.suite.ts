@@ -742,6 +742,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
           },
           mockSwitchClis() {
+            copilotCapabilities.supportedOptions.push('--model', '--effort')
             for (const cli of OTHER_CLIS) installedForSwitch.add(cli)
             clipboard.writeText = text => nativeSwitch.writes.push(text)
             readSwitch = async ({ tab }) => {
@@ -6303,6 +6304,47 @@ test('agent switch between each pair of CLIs resumes the verified conversation, 
     assert.equal(profile.launch.worktree, true)
     assert.deepEqual(clipboard.writes, [])
   }))
+test('agent switch rejects unsupported permission settings before spending a model turn', () =>
+  switchFixture(async (h, _root, profile, capture) => {
+    const state = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'codex' })
+    h.mockOtherCliHelp('--model')
+    profile.otherCli = { claude: { approval: 'allow-all' } }
+    const review = await previewSwitch(h, state.activeTabId!)
+    await assert.rejects(startSwitch(h, review, 'claude'), /dangerously-skip-permissions/)
+    assert.deepEqual(capture.ids, [])
+  }))
+
+test('agent switch uses the reviewed Copilot model on import and keeps redraws private after History reopen', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    profile.launch = { ...profile.launch, model: 'workspace-model', reasoningEffort: 'high' }
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Original', { cli: 'claude' })
+    const result = await startSwitch(h, await previewSwitch(h, source.activeTabId!), 'copilot')
+    const first = h.spawns.at(-1)!
+    assert.match(first.args.join(' '), /--model workspace-model --effort high/)
+    const id = capture.ids[0]!
+    const directory = join(root, 'session-state', id)
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, 'events.jsonl'), JSON.stringify({
+      type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: root } },
+    }) + '\n')
+    first.emitData('private-redraw-before')
+    await h.request('desktop:close-tab', result.tabId)
+    const page = await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+      { text: '', workspaceId: profile.id, status: 'closed', cli: 'copilot', offset: 0 })
+    const reopened = await h.request<DesktopState>('desktop:open-desktop-session', page.rows[0]!.id)
+    const second = h.spawns.at(-1)!
+    assert.ok(second.args.includes('--resume=' + id))
+    assert.ok(!second.args.includes('--model'))
+    second.emitData('private-redraw-after')
+    await h.request('desktop:close-tab', reopened.activeTabId!)
+    const sessions = join(root, 'logs', 'sessions')
+    for (const launch of await readdir(sessions).catch(() => [])) {
+      for (const file of await readdir(join(sessions, launch))) {
+        assert.doesNotMatch(await readFile(join(sessions, launch, file), 'utf8'), /private-redraw/)
+      }
+    }
+  }))
+
 test('agent switch from Claude to Codex resumes the exact reviewed conversation once, without Copilot', () =>
   switchFixture(async (h, root, profile, clipboard) => {
     const worktree = await linkedWorktree(root, 'feature', 'feature')
@@ -12189,7 +12231,7 @@ for (const inlineHelp of ['supported', 'missing', 'unavailable'] as const) {
     h.mockOtherCliSideChat(inlineHelp)
     profile.tabs = [{ title: 'Saved Codex', lastSessionId: SOURCE, cli: 'codex' }]
     await h.restore()
-    const inlineArgs = inlineHelp === 'supported' ? ['--no-alt-screen'] : []
+    const inlineArgs = inlineHelp === 'unavailable' ? [] : ['--no-daemon', ...(inlineHelp === 'supported' ? ['--no-alt-screen'] : [])]
     assert.deepEqual(h.spawns.at(-1)!.args, [...inlineArgs, 'resume', SOURCE])
     await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })
     assert.deepEqual(h.spawns.at(-1)!.args, inlineArgs)
@@ -12330,7 +12372,7 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) {
     folders.set(`${cli}:${SOURCE}`, root)
     const expected = {
       claude: [CLAUDE_ALLOW, '--effort', 'high', '--resume', SOURCE],
-      codex: ['--ask-for-approval', 'never', '--no-alt-screen', 'resume', SOURCE],
+      codex: ['--ask-for-approval', 'never', '--no-daemon', '--no-alt-screen', 'resume', SOURCE],
       antigravity: [CLAUDE_ALLOW, '--model', 'gemini-x', '--conversation', SOURCE],
     }[cli]
     profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE, cli, otherCliConfig: config }]
@@ -12362,7 +12404,7 @@ test('a saved effort this build does not know blocks a new conversation, never a
   await restart('Stored Claude')
   assert.deepEqual(h.spawns.at(-1)!.args, ['--resume', SOURCE])
   await restart('Codex')
-  assert.deepEqual(h.spawns.at(-1)!.args, ['--no-alt-screen', 'resume', SOURCE])
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--no-daemon', '--no-alt-screen', 'resume', SOURCE])
   const spawned = h.spawns.length
   await assert.rejects(restart('Unstored Claude'), /Reasoning effort "ultra9"/)
   await assert.rejects(restart('Approval'), /Approval "sometimes"/)

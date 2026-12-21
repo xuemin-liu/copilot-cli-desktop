@@ -21,6 +21,7 @@ import type { SessionTransfer } from './session-transfer-format.js'
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  imported?: boolean
   cli: SessionCli
   title: string | null
   preset: PermissionPreset

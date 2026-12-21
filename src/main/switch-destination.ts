@@ -43,7 +43,8 @@ async function importCopilot(program: SwitchProgram, turns: Message[], destinati
   const file = join(dir, 'conversation.jsonl')
   try {
     await writeFile(file, records.map(record => JSON.stringify(record)).join('\n') + '\n', { mode: 0o600, flag: 'wx' })
-    const args = ['sessions', 'import', file, '--output', 'json', '--name', destination.title, '--working-directory', program.cwd]
+    const name = /["\x00-\x1f\x7f]/.test(destination.title) ? [] : ['--name=' + destination.title]
+    const args = ['sessions', 'import', file, '--output', 'json', ...name, '--working-directory', program.cwd]
     const preview = nativeRecord(await run(program, [...args, '--dry-run'], ''))
     if (!preview.ok || !preview.dryRun || preview.externalId !== destination.operation || preview.imported?.messages !== turns.length) {
       throw new Error('Copilot could not validate the selected messages. Update Copilot CLI and retry.')

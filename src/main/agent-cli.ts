@@ -724,6 +724,7 @@ export interface SessionIdDiscovery {
 }
 
 export interface CodexDiscoveryOptions {
+  deferClaim?(): boolean
   /** `codexSessionsRoot`. */
   root: string
   /** The folder the process was started in: the session's own cwd must be it. */
@@ -768,7 +769,7 @@ async function rolloutFiles(folders: readonly string[]): Promise<string[]> {
  * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
  * so a later record copied from another session cannot count.
  */
-async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null } | null | undefined> {
+async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null; executable: boolean } | null | undefined> {
   const head = await readHead(path, HEAD_BYTES)
   if (head === undefined) return undefined
   const newline = head.indexOf('\n')
@@ -779,7 +780,7 @@ async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: str
   try {
     const cwd: unknown = JSON.parse(match[1]!)
     const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
-    return typeof cwd === 'string' ? { cwd, forkedFrom } : null
+    return typeof cwd === 'string' ? { cwd, forkedFrom, executable: /"source"\s*:\s*"exec"/.test(first) } : null
   } catch {
     return null
   }
@@ -841,6 +842,9 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
       // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
       if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
+      // Noninteractive exec rollouts never belong to this PTY, even before a switch returns its ID.
+      if (meta?.executable) { this.rejected.add(file); continue }
+      if (this.options.deferClaim?.()) return null
       if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
       this.foundId = id
       this.foundFile = file
@@ -872,6 +876,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 }
 
 export interface AntigravityDiscoveryOptions {
+  deferClaim?(): boolean
   /** `antigravityDataRoot`. */
   root: string
   /** The folder the process was started in: the conversation's workspace must match it. */
@@ -972,6 +977,7 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
         for (const workspace of row.workspacePaths) {
           if (await this.matchesCwd(workspace)) { matched = true; break }
         }
+        if (this.options.deferClaim?.()) return null
         if (!matched || !this.options.claim(row.id)) { this.rejected.add(row.id); continue }
         this.foundId = row.id
         return row.id
@@ -980,7 +986,9 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
     for (const entry of await readAntigravityHistory(this.options.root)) {
       if (this.before.has(entry.id) || this.rejected.has(entry.id)) continue
       if (!entry.workspace.trim()) continue
-      if (!await this.matchesCwd(entry.workspace) || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
+      const matched = await this.matchesCwd(entry.workspace)
+      if (this.options.deferClaim?.()) return null
+      if (!matched || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
       this.foundId = entry.id
       return entry.id
     }

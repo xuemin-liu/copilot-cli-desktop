@@ -7,7 +7,7 @@ import { discoverCopilotCapabilities } from './copilot-command.js'
 import { agentCliHelp, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
   buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
   storedOtherCliConfig } from './agent-cli.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { buildPermissionArgs, permissionCompatibilityWarning } from './permission-presets.js'
 import { checkedSessionLaunchArgs } from './session-launch.js'
@@ -72,7 +72,7 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     // Linux folder names can contain double quotes. Copilot refuses those in --name, even on
     // a restart that uses the folder as its tab title. The Desktop label can keep the original.
     if (!resume && session.title && !/["\x00-\x1f\x7f]/.test(session.title)) args.push('--name=' + session.title)
-    args.push(...checkedSessionLaunchArgs(session.launch, null, !resume, caps), ...buildPermissionArgs(session.preset, cwd, caps))
+    args.push(...checkedSessionLaunchArgs(session.launch, null, !resume || !!session.imported, caps), ...buildPermissionArgs(session.preset, cwd, caps))
     return { program, args, version, sessionId, warning: permissionCompatibilityWarning(session.preset, caps) }
   }
 
@@ -91,9 +91,7 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   const launchConfig = resumed ? withoutUnusableSelection(cli, resumed, help) : wanted
   const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
   if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
-  // A shared daemon owns other tabs' files too. Keep the conversation in the PTY's process tree.
-  const isolation = cli === 'codex' ? '--no-daemon' : cli === 'antigravity' ? '--no-server' : null
-  const args = [...prefixArgs, ...(help && isolation && helpListsFlag(help, isolation) ? [isolation] : []),
+  const args = [...prefixArgs, ...conversationProcessArgs(cli, help),
     ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
     id: sessionId, stored, inlineCodex: !!help && helpListsFlag(help, '--no-alt-screen'),
   })]

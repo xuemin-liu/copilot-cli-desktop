@@ -65,7 +65,7 @@ function parts(value: unknown, type = 'text'): string {
     .map(part => part.text).join('\n') : ''
 }
 
-function nestedCopilotRecord(event: Row): boolean {
+export function nestedCopilotRecord(event: Row): boolean {
   const data = row(event.data)
   return !!(event.agentId || event.parentToolCallId || data.agentId || data.parentToolCallId || data.detachedFromSpawningParentSessionId)
 }

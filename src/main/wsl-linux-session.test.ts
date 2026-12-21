@@ -60,6 +60,8 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   const resumed = await linuxSession(cwd, { ...request, id })
   assert.ok(resumed.args.includes('--resume=' + id) && resumed.args.includes(cwd))
   assert.ok(!resumed.args.includes('test-model'))
+  const imported = await linuxSession(cwd, { ...request, id, imported: true })
+  assert.ok(imported.args.includes('--resume=' + id) && imported.args.includes('test-model'))
   await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, id }), /no longer belongs/)
 
   const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })

@@ -26,6 +26,26 @@ test('switch preserves the first goal, middle constraints and latest reply when 
   assert.throws(() => switchContext('copilot', Array(500).fill(repeated).flat()), /size/)
 })
 
+test('Copilot honors the current workspace and refuses a second independent conversation', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'switch-history-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const id = randomUUID()
+  const root = join(cwd, 'session-state', id)
+  await mkdir(root, { recursive: true })
+  const program = { command: '', prefixArgs: [], env: { COPILOT_HOME: cwd }, cwd }
+  const read = () => switchHistory({ cli: 'copilot', id, pid: null }, program)
+  await assert.rejects(read(), error => !String(error).includes(root) && /verify/.test(String(error)))
+  const start = (sessionId: string) => ({ type: 'session.start', data: { sessionId, context: { cwd: join(cwd, 'old') } } })
+  const messages = [{ type: 'user.message', data: { content: 'Hello' } }, { type: 'assistant.message', data: { content: 'Hi' } }]
+  const write = (...records: object[]) => writeFile(join(root, 'events.jsonl'), records.map(r => JSON.stringify(r)).join('\n') + '\n')
+  await write(start(id), { ...start(randomUUID()), agentId: 'child' }, ...messages)
+  await assert.rejects(read(), /verify/)
+  await writeFile(join(root, 'workspace.yaml'), 'cwd: ' + cwd + '\n')
+  assert.equal((await read()).turns.length, 2)
+  await write(start(id), ...messages, start(randomUUID()), ...messages)
+  await assert.rejects(read(), /verify/)
+})
+
 test('Claude continuation follows the active lineage and refuses missing parents or a different saved receipt', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'switch-history-'))
   t.after(() => rm(cwd, { recursive: true, force: true }))
@@ -43,6 +63,16 @@ test('Claude continuation follows the active lineage and refuses missing parents
   const history = await switchHistory(source, program)
   assert.deepEqual(history.turns.map(turn => turn.text), ['What is the codename?', 'Bluebird'])
   await assert.rejects(verifyContinuation(program, history, { cli: 'claude', title: 'test', operation: randomUUID() }, id), /confirm/)
+  const tool = JSON.stringify({ sessionId: id, cwd, uuid: '4', parentUuid: '3', type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', content: 'data' }] } })
+  await write(user, reply, tool)
+  await assert.rejects(switchHistory(source, program), /verify/)
+  const boundary = JSON.stringify({ sessionId: id, cwd, uuid: '4', parentUuid: null, logicalParentUuid: '3',
+    type: 'system', subtype: 'compact_boundary' })
+  const summary = JSON.stringify({ ...JSON.parse(entry('5', '4', 'user', 'Compact summary')), isCompactSummary: true })
+  await write(user, reply, boundary, summary, entry('6', '5', 'user', 'Remember?'), entry('7', '6', 'assistant', 'Yes.'))
+  assert.deepEqual((await switchHistory(source, program)).turns.map(turn => turn.text),
+    ['What is the codename?', 'Bluebird', 'Remember?', 'Yes.'])
   await write(reply)
   await assert.rejects(switchHistory(source, program), /verify/)
   await write(user, reply, entry('4', '3', 'user', 'Do more'))

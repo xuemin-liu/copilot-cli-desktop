@@ -17,6 +17,7 @@ import { PR_WORKFLOW_SKILL_NAMES } from './bundled-skills.js'
 
 /** Where a discovery finds its workspace connection. Only `current` may start one. */
 export interface WslDiscoverySource {
+  deferClaim?(): boolean
   /** The workspace's client, created if the last one closed. Throws once the workspace is gone. */
   current(): WslClient
   /** The workspace's client only if one is already open. Never creates or starts one. */
@@ -90,7 +91,7 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
     confirmed = true
     // Keep a rejection until a check has delivered it: a timed-out check never reached the scan.
     if (reject === sent) reject = undefined
-    if (id === null) return null
+    if (id === null || source.deferClaim?.()) return null
     if (typeof id !== 'string' || !isForkSessionId(id)) throw new Error('Invalid Linux conversation ID.')
     const claimed = id.toLowerCase()
     // Claim before cancelling. An ID another tab holds goes back to the scan, which forgets it and keeps looking.

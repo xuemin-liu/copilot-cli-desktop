@@ -11,7 +11,8 @@ import { copilotSessionRoot } from './session-fork.js'
 import { SessionBindingReader } from './session-binding.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import { matchesWorkspace, messageOf, redact, transferLog, type Message } from './session-transfer.js'
+import { matchesWorkspace, messageOf, nestedCopilotRecord, redact, transferLog, type Message } from './session-transfer.js'
+import { storedSessionCwd } from './session-catalog.js'
 import { cleanTransferText, MAX_TRANSFER_CHARS, type SessionTransfer } from './session-transfer-format.js'
 import type { SessionCli } from './session-cli.js'
 
@@ -89,10 +90,16 @@ function antigravitySteps(file: string, id: string) {
     const steps = db.prepare('SELECT idx, step_type, status FROM steps ORDER BY idx LIMIT 100001').all()
     if (steps.length > 100000 || steps.some((step, i) => step.idx !== i) || steps.at(-1)?.status !== 3
       || steps.at(-1)?.step_type !== 15) throw new Error(unavailable)
-    return steps.filter(step => step.step_type === 14 || step.step_type === 15).map(step => {
+    const roles: Message['role'][] = []
+    for (const step of steps) {
+      if (step.step_type !== 14 && step.step_type !== 15) continue
       if (step.status !== 3) throw new Error(unavailable)
-      return step.step_type === 14 ? 'user' : 'assistant'
-    })
+      // Planning an intermediate tool call need not produce visible text. Count one reply
+      // for the completed turn, regardless of the number of intermediate planner steps.
+      if (step.step_type === 14) roles.push('user')
+      else if (roles.at(-1) !== 'assistant') roles.push('assistant')
+    }
+    return roles
   } finally { db.close() }
 }
 
@@ -126,7 +133,10 @@ async function loadAntigravity(id: string, program: SwitchProgram): Promise<Mess
         const update = response.params.update
         if (update.sessionUpdate !== 'user_message_chunk' && update.sessionUpdate !== 'agent_message_chunk') continue
         if (update.content?.type !== 'text' || typeof update.content.text !== 'string') throw new Error(unavailable)
-        messages.push({ role: update.sessionUpdate === 'user_message_chunk' ? 'user' : 'assistant', text: update.content.text })
+        const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : 'assistant'
+        const previous = messages.at(-1)
+        if (previous?.role === role) previous.text += update.content.text
+        else messages.push({ role, text: update.content.text })
       } else if (response.method && response.id !== undefined) {
         send({ id: response.id, error: { code: -32601, message: 'Read only' } })
       } else if (response.id === 1 && response.result?.agentCapabilities?.loadSession === true) {
@@ -147,6 +157,14 @@ async function loadAntigravity(id: string, program: SwitchProgram): Promise<Mess
 }
 
 export async function conversation(cli: SessionCli, id: string, program: SwitchProgram): Promise<Message[]> {
+  try { return await readConversation(cli, id, program) }
+  catch (error) {
+    if (error instanceof Error && error.message === changed) throw error
+    throw new Error(unavailable)
+  }
+}
+
+async function readConversation(cli: SessionCli, id: string, program: SwitchProgram): Promise<Message[]> {
   if (!isForkSessionId(id)) throw new Error(unavailable)
   if (cli === 'antigravity') return loadAntigravity(id, program)
   const path = await transferLog(cli, id, program.env)
@@ -159,9 +177,9 @@ export async function conversation(cli: SessionCli, id: string, program: SwitchP
   let interrupted = false
   await visitSessionHistoryLines(path, (line, offset) => {
     const event = nativeRecord(line)
+    if (cli === 'copilot' && offset !== 0 && event.type === 'session.start' && !nestedCopilotRecord(event)) throw new Error(unavailable)
     if (cli === 'copilot' && offset === 0) {
-      if (event.type !== 'session.start' || event.data?.sessionId !== id || event.agentId || event.data?.parentToolCallId
-        || event.data?.detachedFromSpawningParentSessionId) throw new Error(unavailable)
+      if (event.type !== 'session.start' || event.data?.sessionId !== id || nestedCopilotRecord(event)) throw new Error(unavailable)
       cwd = event.data.context?.cwd
     }
     if (cli === 'codex' && offset === 0) {
@@ -178,8 +196,17 @@ export async function conversation(cli: SessionCli, id: string, program: SwitchP
     if (cli === 'claude') {
       if (event.sessionId !== id || event.isSidechain || typeof event.uuid !== 'string') return
       cwd ??= event.cwd
-      nodes.set(event.uuid, { parent: event.parentUuid ?? null, message })
-      if (message) tip = event.uuid
+      const boundary = event.subtype === 'compact_boundary'
+      const parent = event.parentUuid ?? (boundary ? event.logicalParentUuid : null)
+      if (boundary && !parent) throw new Error(unavailable)
+      nodes.set(event.uuid, { parent, message })
+      if (message || event.isCompactSummary || boundary) {
+        tip = event.uuid
+        const parts = event.message?.content
+        interrupted = message?.role !== 'assistant' || !message.text.trim() || !!event.isApiErrorMessage
+          || event.message?.stop_reason === 'tool_use'
+          || (Array.isArray(parts) && parts.some(part => part?.type === 'tool_use'))
+      }
       return
     }
     if (event.type === 'abort' || event.type === 'session.error' || event.payload?.type === 'turn_aborted') interrupted = true
@@ -200,6 +227,7 @@ export async function conversation(cli: SessionCli, id: string, program: SwitchP
     }
     messages.reverse()
   }
+  if (cli === 'copilot') cwd = await storedSessionCwd(copilotSessionRoot(program.env), id) ?? cwd
   const after = await lstat(path)
   if (before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) throw new Error(changed)
   if (interrupted || !await matchesWorkspace(cwd, program.cwd)) throw new Error(unavailable)
