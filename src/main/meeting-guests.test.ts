@@ -642,6 +642,42 @@ test('a "no" given after the helper stopped waiting still frees the tab, and a l
   assert.equal(hub.views().length, 1)
 })
 
+test('a relay start the helper disconnected from, or that waits for its retry, never keeps the tab', async t => {
+  const review = await nativeReview(t)
+  const { root, localReview, state, hosts, run } = review
+  const hold = (): (() => void) => { let release!: () => void; state.hold = new Promise(resolve => { release = resolve }); return release }
+  const tab = { title: 'Fix login', tag: 'tag-a', folder: root }
+  // The helper's request is cut off while the question is open; the person then says no.
+  let release = hold()
+  const cut = new AbortController()
+  const pending = hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview }, cut.signal)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  cut.abort()
+  state.answer = false
+  release()
+  assert.equal((await pending).ok, false)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(hosts.hosting('tab-a'), false, 'a "no" frees the tab after a disconnect too')
+  assert.notEqual(state.seats.at(-1)!.closed, null)
+
+  // A start left waiting for its identical retry is cancelled by end, as Desktop's refusals tell the model.
+  state.answer = 'busy'
+  state.hold = null
+  const waiting = hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  review.timers.advance(21_000)
+  assert.match((await waiting).message, /^Nothing was started yet/)
+  assert.ok(hosts.hosting('tab-a'))
+  const other: NativeHostOwner = { session: {}, sessionId: 'conversation-2' }
+  assert.equal((await hosts.command('tab-a', other, 'end', {})).ok, false, 'only its own conversation cancels it')
+  assert.ok(hosts.hosting('tab-a'))
+  const cancelled = await run('end')
+  assert.ok(cancelled.ok, cancelled.message)
+  assert.match(cancelled.message, /cancelled\. Nothing was shared\./)
+  assert.equal(hosts.hosting('tab-a'), false)
+  assert.notEqual(state.seats.at(-1)!.closed, null)
+})
+
 test('a relay host keeps its closed seat for the agreed result, and another conversation never inherits it', async t => {
   const review = await nativeReview(t)
   const { snapshot, localReview, mailbox, hub, call, timers, owner, state, hosts, start, run } = review

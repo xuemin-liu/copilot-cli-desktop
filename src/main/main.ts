@@ -7312,6 +7312,7 @@ function nativeLocalRoute(tabId: string, command: MeetingCommand, request: Meeti
   if (command !== 'round' && command !== 'propose-close' && command !== 'end' && command !== 'status' && command !== 'retry-reviewer') return null
   // A closed seat keeps its last reading only until the tab takes part in another meeting.
   const seat = nativeHosts.seatOf(tabId)
+  if (!seat && command === 'end' && nativeHosts.hosting(tabId)) return 'relay'
   return seat && (seat.closed === null || !meetingHub.meetingOf(tabId)) ? 'relay' : null
 }
 

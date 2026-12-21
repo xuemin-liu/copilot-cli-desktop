@@ -102,10 +102,10 @@ export class NativeLocalHosts {
         const current = (): boolean => this.live(tabId, seat) && !signal?.aborted && this.relays.get(tabId)?.starting?.seat === seat
         if (!local || !current() || !wanted()) return 'denied'
         const answer = await this.options.askSharing(tabId, seat, local, wanted, current)
-        if (!current()) return 'denied'
-        // A "no" ends this start whether or not a call still waits for it: after the helper's window no call does,
-        // and the tab must not stay taken by a start nobody will finish.
+        // A "no" ends this start however the call that asked fared (answered, timed out, disconnected): the tab must
+        // not stay taken by a start nobody will finish. Only this seat's start, and only while it is still the pending one.
         if (answer === false) this.dropStart(tabId, seat, 'Sharing declined. Stop this local review.')
+        if (!current()) return 'denied'
         return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
       },
       nativeLocalHost: { live: (seat) => this.live(tabId, seat) },
@@ -183,6 +183,12 @@ export class NativeLocalHosts {
   async command(tabId: string, owner: NativeHostOwner, command: NativeRelayCommand, request: NativeRelayFields, signal?: AbortSignal): Promise<GuestResponse> {
     const relay = this.relays.get(tabId)
     const seat = relay?.seat
+    // end also cancels a start still waiting for its identical retry, so the tab is never held by one.
+    const pendingStart = relay?.starting?.seat
+    if (command === 'end' && relay && !seat && pendingStart && relay.owner.session === owner.session && relay.owner.sessionId === owner.sessionId) {
+      this.dropStart(tabId, pendingStart, 'This local review was cancelled before it started.')
+      return { ok: true, message: 'The local review that was starting is cancelled. Nothing was shared.' }
+    }
     if (!relay || !seat) {
       return refuse(relay?.starting ? 'The local review has not started yet. Repeat the same start command first.' : 'This conversation hosts no local review. Start one from a /review-and-fix-local request.')
     }
