@@ -3535,14 +3535,14 @@ async function refreshWslWorktreeBranches(): Promise<void> {
 /** Wires a session's lifecycle events to tab state for the given tab id.
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
-function wireSessionEvents(id: string, session: PtySession): void {
+function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = false): void {
   deliveryGrants.delete(id)
   // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
   endDesktopSends(id, 'closed')
   followUpConfirmations.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
-  if (wiredTab?.lastSessionId && isProtectedCopilotImport(wiredTab.lastSessionId)) switchRecipients.add(id)
+  if (wiredTab?.lastSessionId && isProtectedSession(wiredTab.lastSessionId)) switchRecipients.add(id)
   if (wiredTab && usesHostCliQuota(wiredTab)) {
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
@@ -3665,13 +3665,15 @@ function wireSessionEvents(id: string, session: PtySession): void {
     sessionOutputSequences.set(id, sequence)
     tabsState = touchTab(tabsState, id)
     scheduleActivityBroadcast()
-    if (!switchRecipients.has(id)) observe(sessionLogs.write(id, chunk), 'Could not write session log')
+    // The PTY emits the redraw before parsing its session banner, which may span several chunks.
+    if (!awaitingResumeId && !switchRecipients.has(id)) observe(sessionLogs.write(id, chunk), 'Could not write session log')
     const window = terminalWindow(id)
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-output', { tabId: id, data: chunk, sequence })
   })
   session.on('session-id', (sessionId: string) => {
     if (managedTabs.get(id)?.session !== session) return
-    if (isProtectedCopilotImport(sessionId)) switchRecipients.add(id)
+    if (sessionId && isProtectedSession(sessionId)) switchRecipients.add(id)
+    if (isForkSessionId(sessionId)) awaitingResumeId = false
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
     if (previous !== sessionId) transferGrants.delete(session)
     if (previous && previous !== sessionId) {
@@ -4280,7 +4282,7 @@ async function startSessionTab(
   openDocument(id, !sideOptions.scheduledSpawn && !sideOptions.authorizeAutomatic && !onCreated)
   if (sideOptions.carryStandalonePeek) carryStandalonePeekToHost(profile.id, id)
   refreshMenus()
-  wireSessionEvents(id, session)
+  wireSessionEvents(id, session, resumeMode === 'picker' || resumeMode === 'continue')
 
   try {
     await queueTabTransition(id, async () => {
@@ -4772,6 +4774,8 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
   const launchArgs = await otherCliSideChatArgs(cli, resolution, config, cwd)
   if (shuttingDown()) throw new Error('The app is shutting down or updating')
   assertSideChatParent(parent.id)
+  const protectFork = switchRecipients.has(parent.id) || isProtectedSession(source)
+  if (protectFork) assertProtectionWritable()
   let sessionId: string
   if (cli === 'codex') {
     const source = sourceSessionId.toLowerCase()
@@ -4789,6 +4793,7 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
   }
   const sessionTitle = title.trim().slice(0, 120) || `Side: ${parent.title}`.slice(0, 120)
   try {
+    if (protectFork) await protectSession(sessionId)
     return await startOtherCliTab(profile, cli, sessionTitle, worktree, {
       privateOverrides: parent.privateOverrides === true,
       side: { parentTabId: parent.id, resolution, launchArgs, sessionId, ...(cli === 'claude' && !startEmpty ? { forkFrom: source } : {}), ...(config ? { config } : {}) },
@@ -5110,8 +5115,11 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
     if (!supportsSessionFork(state.resolution.version)) throw new Error('Side chat needs Copilot CLI 1.0.82 or newer. Update Copilot CLI and restart this tab.')
     const sessionTitle = title.trim().slice(0, 120) || `Side: ${tab.title}`.slice(0, 120)
     const plan = await buildSessionSpawnPlan(profile, 'auto-resume', sourceSessionId, [], null, sessionTitle)
+    const protectFork = switchRecipients.has(tabId) || isProtectedSession(sourceSessionId)
+    if (protectFork) assertProtectionWritable()
     const forkId = await forkSessionSnapshot(state.resolution, plan.cwd, { ...process.env, ...plan.env }, sourceSessionId, sessionTitle)
     try {
+      if (protectFork) await protectSession(forkId)
       return await createSessionTab(profile, 'auto-resume', forkId, [], null, sessionTitle, { sideChat: true, sideParentTabId: tabId })
     } catch (error) {
       // Never delete copied history after an ambiguous launch failure. The
@@ -12916,12 +12924,27 @@ function switchProcessId(session: PtySession): string {
 
 const switchRecipients = new Set<string>()
 
-function isProtectedCopilotImport(id: string): boolean {
-  return desktopConfig.importedCopilotIds?.includes(id.toLowerCase()) === true
+function isProtectedSession(id: string): boolean {
+  return desktopConfig.protectedSessionIds?.includes(id.toLowerCase()) === true
+}
+
+function assertProtectionWritable(): void {
+  if (configWritesBlocked) throw new Error('Desktop settings are read-only. Restore write access before transferring a conversation.')
+}
+
+function rememberProtectedSession(id: string): void {
+  if (!isProtectedSession(id)) (desktopConfig.protectedSessionIds ??= []).push(id.toLowerCase())
+}
+
+function protectSession(id: string): Promise<void> {
+  // Protect concurrent opens even while another settings write is in flight. Reapply to the queued
+  // snapshot so a changed config retains the ID and a blocked write rejects the launch.
+  rememberProtectedSession(id)
+  return persistConfig(() => rememberProtectedSession(id))
 }
 
 function protectHistoryRedraws(id: string): boolean {
-  if (isProtectedCopilotImport(id)) return true
+  if (isProtectedSession(id)) return true
   try {
     return desktopSessionArchive().closed.some(row => !row.tab.cli && row.tab.lastSessionId === id && row.tab.switched)
   } catch {
@@ -13041,6 +13064,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
   title: string): Promise<AgentSwitchResult> {
   const { folder, tabId, revision } = review
   const current = () => {
+    assertProtectionWritable()
     transferWindow(event)
     const value = switchSource(tabId)
     if (review.request !== latestSwitchRequest || value.source !== review.source
@@ -13075,9 +13099,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       claims.add(id.toLowerCase())
     }
     pending.id = id
-    if (!profile.wsl && cli === 'copilot' && !isProtectedCopilotImport(id)) {
-      desktopConfig.importedCopilotIds = [...desktopConfig.importedCopilotIds ?? [], id.toLowerCase()]
-    }
+    rememberProtectedSession(id)
   }
   let finishImport: ReturnType<typeof beginAntigravityImport> | undefined
   try {
@@ -13090,6 +13112,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       const result = await client.call({ op: 'switch-create', source, revision, destination,
         ...(pending.id ? { existingId: pending.id } : {}) }, current)
       remember(result.id)
+      await protectSession(result.id)
       if (result.verified !== true) throw new Error('The Linux destination could not be verified.')
     } else {
       if (cli === 'copilot') {
@@ -13105,7 +13128,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       }
       if (!pending.id) remember(await createContinuation(program, history, destination, beforeSend, remember))
       if (!pending.id) throw new Error(staleSwitch)
-      if (cli === 'copilot') await persistConfig()
+      await protectSession(pending.id)
       await verifyContinuation(program, history, destination, pending.id)
     }
   } finally { finishImport?.(!!pending.id) }

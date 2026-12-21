@@ -6332,12 +6332,20 @@ async function checkNativeHistoryPrivacy(h: Harness, root: string, id: string) {
   assert.ok(h.spawns.at(-1)!.args.includes('--resume=' + id))
   h.spawns.at(-1)!.emitData('private-redraw-via-native-history')
   await h.request('desktop:close-tab', native.activeTabId!)
+  await checkPrivateRedraws(root)
+}
+
+async function checkPrivateRedraws(root: string, expectOrdinary = false) {
   const sessions = join(root, 'logs', 'sessions')
+  let ordinary = false
   for (const launch of await readdir(sessions).catch(() => [])) {
     for (const file of await readdir(join(sessions, launch))) {
-      assert.doesNotMatch(await readFile(join(sessions, launch, file), 'utf8'), /private-redraw/)
+      const text = await readFile(join(sessions, launch, file), 'utf8')
+      assert.doesNotMatch(text, /private-redraw/)
+      if (text.includes('ordinary-output')) ordinary = true
     }
   }
+  if (expectOrdinary) assert.ok(ordinary)
 }
 
 test('native History resumes privately even when the Desktop archive is unreadable', () => fixture(async (h, root) => {
@@ -6368,9 +6376,71 @@ test('agent switch protects the imported ID after launch failure and native conv
         await h.request('desktop:close-tab', result.tabId)
       }
       await h.flushConfig()
-      assert.ok((await readDesktopConfig(join(root, 'desktop.json'))).importedCopilotIds?.includes(id))
+      assert.ok((await readDesktopConfig(join(root, 'desktop.json'))).protectedSessionIds?.includes(id))
       await checkNativeHistoryPrivacy(h, root, id)
     }
+  }))
+
+test('agent switch protects the first redraw and split banner in the picker and Continue', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'claude' })
+    const result = await startSwitch(h, await previewSwitch(h, source.activeTabId!), 'copilot')
+    const id = capture.ids[0]!
+    await storeHistoryFixture(root, id)
+    await h.request('desktop:close-tab', result.tabId)
+    for (const mode of ['picker', 'continue']) {
+      const tab = await h.request('desktop:create-tab', mode, profile.id)
+      const spawn = h.spawns.at(-1)!
+      assert.ok(spawn.args.includes(mode === 'picker' ? '--resume' : '--continue'))
+      spawn.emitData('private-redraw-before\nSession ')
+      spawn.emitData('ID: ' + id + '\nprivate-redraw-same-chunk')
+      assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === tab.activeTabId)?.lastSessionId, id)
+      spawn.emitData('private-redraw-after')
+      await h.request('desktop:close-tab', tab.activeTabId!)
+    }
+    await checkPrivateRedraws(root)
+  }))
+
+test('agent switch refuses read-only settings before import and retries a failed save without reimporting', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'claude' })
+    const review = await previewSwitch(h, source.activeTabId!)
+    h.holdDesktopConfigWrite(config => !!config.protectedSessionIds?.length, async () => { throw new Error('ENOSPC') })
+    assert.equal((await startSwitch(h, review, 'copilot')).retry, true)
+    assert.equal(h.spawns.length, 1)
+    const resumed = await startSwitch(h, review, 'copilot')
+    assert.ok(resumed.tabId)
+    assert.equal(capture.ids.length, 1)
+    await h.flushConfig()
+    const file = join(root, 'desktop.json')
+    const config = await readDesktopConfig(file)
+    assert.deepEqual(config.protectedSessionIds, capture.ids)
+    await writeFile(file, JSON.stringify({ ...config, workspaceDefaultsVersion: 42 }))
+    assert.equal((await h.runStartupConfigAndSweepForTest()).writesBlocked, true)
+    await assert.rejects(startSwitch(h, await previewSwitch(h, source.activeTabId!), 'copilot'), /read-only/)
+    assert.equal(capture.ids.length, 1)
+  }))
+
+test('agent switch keeps Claude side chat forks private while unrelated tabs still log', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    const { folders } = h.mockOtherCliSideChat()
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'codex' })
+    h.spawns.at(-1)!.emitData('ordinary-output')
+    h.updateSessionId(source.activeTabId!, SOURCE)
+    const result = await startSwitch(h, await previewSwitch(h, source.activeTabId!), 'claude')
+    const id = capture.ids[0]!
+    folders.set('claude:' + id, root)
+    h.spawns.at(-1)!.emitData('private-redraw-parent')
+    const opened = await h.request('desktop:fork-side-chat', result.tabId, id, 'Side')
+    const child = opened.tabs.find(t => t.sideChat)!
+    assert.equal(child.sideForkSourceId, id)
+    h.spawns.at(-1)!.emitData('private-redraw-child')
+    await h.request('desktop:close-tab', child.id)
+    await h.request('desktop:close-tab', result.tabId)
+    await h.request('desktop:close-tab', source.activeTabId!)
+    await h.flushConfig()
+    assert.ok((await readDesktopConfig(join(root, 'desktop.json'))).protectedSessionIds?.includes(child.lastSessionId!))
+    await checkPrivateRedraws(root, true)
   }))
 
 test('agent switch uses the reviewed Copilot model on import and keeps redraws private after History reopen', () =>
