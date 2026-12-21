@@ -1133,7 +1133,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   session in that folder, on whatever it has checked out, again as a tab of the same workspace. A worktree that a tab
   of the workspace already runs in is marked **used by** with the tab's name. The list is read from the files Git
   keeps, without running Git, so it needs no review and the workspace can be a folder inside the repository.
-  Worktrees of a bare repository or of one with a separate Git directory are not listed. Open such a folder with
+  Worktrees of a bare repository or of one with a separate Git directory are not listed, and **A new Git worktree**
+  makes none for them: Desktop says so before anything is created. Open such a folder with
   **Add workspace → WSL**.
 
   A session in a worktree uses that folder for its CLI, its meetings and reviews, the files opened from its terminal

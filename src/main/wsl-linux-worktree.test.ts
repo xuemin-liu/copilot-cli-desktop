@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import type { GitRunOptions, GitRunResult } from './git-runner.js'
-import { createLinuxWorktree, linuxWorktrees, WSL_WORKTREE_ROOT_REQUIRED, WSL_WORKTREE_TRUST_REQUIRED, type LinuxWorktreeChecks } from './wsl-linux-worktree.js'
+import { createLinuxWorktree, linuxWorktrees, WSL_WORKTREE_LAYOUT_UNSUPPORTED, WSL_WORKTREE_ROOT_REQUIRED, WSL_WORKTREE_TRUST_REQUIRED, type LinuxWorktreeChecks } from './wsl-linux-worktree.js'
 import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 const name = 'desktop-fix-login-abcdef'
@@ -25,6 +25,7 @@ function fake(listing = `worktree ${root}\nHEAD abc\nbranch refs/heads/main\n\n`
     repository: async folder => ({ kind: 'found', root: folder, folder, issue: null }),
     scan: async () => ({ items: [], hash: 'clean' }),
     resolve: async path => path,
+    confirmable: async () => true,
     ...overrides,
   }
   return { calls, git, checks }
@@ -77,6 +78,57 @@ test('nothing is created for a bad name, a missing or old Git, or a workspace th
       new RegExp(WSL_WORKTREE_ROOT_REQUIRED.replace(/[.]/g, '\\.')))
   }
   assert.equal(calls.length, 0)
+})
+
+test('nothing is created for a repository layout whose worktrees could not be confirmed afterwards', async () => {
+  const { calls, git, checks } = fake(undefined, { confirmable: async () => false })
+  await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, git, trusted, checks), { message: WSL_WORKTREE_LAYOUT_UNSUPPORTED })
+  assert.equal(calls.some(call => call.args.includes('add')), false, 'no branch and no checkout were made')
+  assert.equal(calls.some(call => call.args.includes('list')), false)
+})
+
+test('with real Git: a separate Git directory and a checkout of a bare repository get no worktree, and one made by hand is not offered', { skip: process.platform === 'win32' }, async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  try {
+    const git = { supported: true, runner: fixture.runner }
+    const base = realpathSync.native(fixture.root)
+    const unchanged = (folder: string, listing: string) => {
+      assert.equal(existsSync(`${folder}.worktrees`), false, 'no folder was made')
+      assert.equal(fixture.plain(folder, 'branch', '--list', name).trim(), '', 'no branch was made')
+      assert.equal(fixture.plain(folder, 'worktree', 'list', '--porcelain'), listing, 'no worktree was registered')
+    }
+
+    // Git data kept outside the checkout: `.git` is a file that names it.
+    const separate = join(base, 'separate')
+    mkdirSync(separate)
+    fixture.plain(separate, 'init', '-q', '--separate-git-dir', join(base, 'separate-data'))
+    writeFileSync(join(separate, 'a.txt'), 'one\n')
+    fixture.plain(separate, 'add', '.')
+    fixture.plain(separate, 'commit', '-q', '-m', 'init')
+    let before = fixture.plain(separate, 'worktree', 'list', '--porcelain')
+    await assert.rejects(createLinuxWorktree(separate, { name, timeoutMinutes: 10 }, git, trusted), { message: WSL_WORKTREE_LAYOUT_UNSUPPORTED })
+    unchanged(separate, before)
+
+    // A bare repository, and the workspace is one of its checkouts.
+    const bare = join(base, 'central.git')
+    fixture.plain(base, 'clone', '-q', '--bare', separate, bare)
+    const checkout = join(base, 'checkout')
+    fixture.plain(bare, 'worktree', 'add', '-q', checkout, '-b', 'work')
+    before = fixture.plain(checkout, 'worktree', 'list', '--porcelain')
+    await assert.rejects(createLinuxWorktree(checkout, { name, timeoutMinutes: 10 }, git, trusted), { message: WSL_WORKTREE_LAYOUT_UNSUPPORTED })
+    assert.equal(existsSync(`${bare}.worktrees`), false)
+    unchanged(checkout, before)
+
+    // The same reading decides what a session may start in: a worktree made by hand for either layout is not offered,
+    // and not confirmed when named. So nothing is created that could not be used.
+    for (const [workspace, from, label] of [[separate, separate, 'a'], [checkout, bare, 'b']] as const) {
+      const made = join(base, 'by-hand-' + label)
+      fixture.plain(from, 'worktree', 'add', '-q', made, '-b', 'by-hand-' + label)
+      assert.deepEqual(await linuxWorktrees(workspace, undefined), [])
+      assert.deepEqual(await linuxWorktrees(workspace, made), [])
+    }
+  } finally { fixture.cleanup() }
 })
 
 test('repository settings that need review block the worktree until they are trusted', async () => {

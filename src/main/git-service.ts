@@ -51,6 +51,8 @@ export interface GitServiceOptions {
   /** How long a write waits for another process's `index.lock` before saying so. */
   lockWaitMs?: number
   lockPollMs?: number
+  /** How many session folders a refresh examines. A list that is already limited to what the panel can hold sets its own. */
+  maxSessionWorktrees?: number
   /** The largest hook that can be hashed for approval; a bigger one can never be approved. Tests lower it. */
   maxHookBytes?: number
   /** Whether a Copilot session is working in this project. A branch switch is refused while one is. */
@@ -177,7 +179,7 @@ interface ProjectRuntime {
 }
 
 const MAX_DIFF_BYTES = 512 * 1024
-/** Session folders examined per refresh; the app allows 20 tabs. */
+/** Session folders examined per refresh, unless `maxSessionWorktrees` says otherwise. */
 const MAX_SESSION_WORKTREES = 24
 const STATUS_TIMEOUT_MS = 30_000
 /** Shown in place of the file list. Nothing is listed, so nothing can be staged or discarded by mistake. */
@@ -535,7 +537,7 @@ export class GitService {
     const mains = new Set(project.discoveredRepos.filter(repo => repo.kind !== 'parent').map(repo => repoTrustKey(repo.root)))
     const result: DiscoveredRepo[] = []
     const seen = new Set<string>()
-    for (const cwd of [...cwds].slice(0, MAX_SESSION_WORKTREES)) {
+    for (const cwd of [...cwds].slice(0, this.options.maxSessionWorktrees ?? MAX_SESSION_WORKTREES)) {
       const found = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(cwd)
         : await inspectSessionWorktree(cwd, mainRoot => mains.has(repoTrustKey(mainRoot)))
       if (!found) continue
@@ -1799,7 +1801,8 @@ export class GitService {
         args: operation === 'stage' ? stageArgs() : unstageArgs(repo.status?.branch.oid != null),
         stdin: `${paths.join('\0')}\0`,
         onOutput: this.emitter(subscriberId, profileId, repoId, operation),
-      })
+        // A lock wait takes seconds: a worktree whose last session closed meanwhile, or settings that changed, stop the retry.
+      }, () => this.requireGate(project, repo, runtime, signal))
       const status = await this.statusAfterWrite(project, repo)
       if (!gitSucceeded(result)) return { ...this.failure(result, root, `git ${operation === 'stage' ? 'add' : 'restore'}`), status }
       const count = entries.length

@@ -1,7 +1,7 @@
 // Runs only under Linux Node inside the chosen distribution.
 import { realpath, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
-import { enclosingRepository, listLinkedWorktrees, resolveProjectWorktree, type SessionWorktree } from './git-discovery.js'
+import { enclosingRepository, listLinkedWorktrees, projectRepository, resolveProjectWorktree, type SessionWorktree } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { addSessionWorktree, sessionWorktreeGit } from './session-worktree-launch.js'
@@ -11,6 +11,8 @@ import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 export const WSL_WORKTREE_ROOT_REQUIRED = 'Open the repository root as the WSL workspace to start a worktree session.'
 export const WSL_WORKTREE_TRUST_REQUIRED = "Review this repository's Git settings in the Git panel first."
+export const WSL_WORKTREE_LAYOUT_UNSUPPORTED = 'Worktree sessions need a repository that keeps its Git data in its own .git folder. '
+  + 'For a separate Git directory or a bare repository, create the worktree with Git and open it with Add workspace → WSL.'
 
 export interface LinuxWorktreeGit {
   /** Whether this Git is new enough for the Git panel, and so for this. */
@@ -23,6 +25,8 @@ export interface LinuxWorktreeChecks {
   repository?: typeof enclosingRepository
   scan?: (root: string) => Promise<{ items: readonly unknown[]; hash: string }>
   resolve?: (path: string) => Promise<string>
+  /** Whether a worktree made for this workspace can afterwards be confirmed as one of its repository. */
+  confirmable?: (root: string) => Promise<boolean>
 }
 
 /**
@@ -50,6 +54,10 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   const submodule = 'Worktree sessions are unavailable for submodules.'
   const superproject = await run({ cwd: root, args: ['rev-parse', '--show-superproject-working-tree'] })
   if (superproject.stdout.toString('utf8').trim()) throw new Error(submodule)
+  // A session runs in a worktree only while Linux confirms, from Git's files, that the folder belongs to the workspace's
+  // repository. That reading knows a repository with its own .git folder and its linked worktrees. Git would make a
+  // worktree for other layouts too, which no session could then start in: nothing is made for those.
+  if (!await (checks.confirmable ?? (async folder => (await projectRepository(folder))?.root === folder))(root)) throw new Error(WSL_WORKTREE_LAYOUT_UNSUPPORTED)
   // Without -z, which Git added after the oldest version the Git panel supports.
   const listed = await run({ cwd: root, args: ['worktree', 'list', '--porcelain'] })
   // The first entry is the main checkout, also when this workspace is one of its linked worktrees. Read here and not with
@@ -106,8 +114,8 @@ export interface LinuxWorktreeLookups {
  * The existing linked worktrees of the repository a WSL workspace is, or sits in: those the new-session dialog offers, or
  * with `path` only that folder, when it still is one. Read from the files Git keeps, as for a local project. No Git runs,
  * so nothing of a repository whose settings were not reviewed runs either, and the workspace need not be the repository
- * root. A repository with a separate Git directory and a bare repository list nothing: their worktrees are opened with
- * Add workspace → WSL. A session started in a chosen folder is a tab of the same workspace, so the workspace's own folder is never listed.
+ * root. A repository with a separate Git directory and a bare repository list nothing, and no worktree is made for
+ * them either: their worktrees are opened with Add workspace → WSL. A session started in a chosen folder is a tab of the same workspace, so the workspace's own folder is never listed.
  */
 export async function linuxWorktrees(root: string, path: unknown, lookups: LinuxWorktreeLookups = {}): Promise<LinuxWorktree[]> {
   let found: readonly FoundWorktree[]

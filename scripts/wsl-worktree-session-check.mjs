@@ -48,7 +48,8 @@ function fixture() {
     const bin = base + '/.local/bin'
     fs.mkdirSync(bin, { recursive: true })
     fs.symlinkSync(process.execPath, bin + '/node')
-    const cli = extra || execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim()
+    // For `create` the one optional argument is the CLI to use.
+    const cli = path || execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim()
     if (!cli.startsWith('/')) throw Error('Pass an absolute Linux Copilot CLI path')
     fs.symlinkSync(cli, bin + '/copilot')
     return process.stdout.write(base)
@@ -82,7 +83,7 @@ if (!process.versions.electron) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   const electron = (await import('electron')).default
-  const base = linux('create', '', process.env.WSL_CHECK_COPILOT ?? '')
+  const base = linux('create', process.env.WSL_CHECK_COPILOT ?? '')
   try {
     for (const step of ['open', 'restore']) {
       if (step === 'restore') {

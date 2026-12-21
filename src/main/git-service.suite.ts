@@ -17,7 +17,9 @@ import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
 import { GitCancelledError, GitService, GitStaleError, STATUS_TOO_LARGE_MESSAGE, isIndexLockFailure } from './git-service.js'
 import { discoverRepos } from './git-discovery.js'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { MAX_WSL_SESSION_WORKTREES, validSessionWorktrees } from './wsl-protocol.js'
 import type { GitServiceOptions } from './git-service.js'
 import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import type { GitConfirmRequest, GitProjectView, GitRepoStatusView } from './git-types.js'
@@ -3002,6 +3004,55 @@ shardedTest('a WSL workspace\'s panel lists a session worktree when the workspac
     assert.equal((await h.service.rescan(SUBSCRIBER, PROFILE)).repos.some(repo => repo.kind === 'worktree'), false, `${shape}: a link to another worktree is not listed`)
     rmSync(task, { recursive: true, force: true })
   }
+})
+
+shardedTest('staging in a WSL session worktree stops when its last session closes while Git waits for the index lock', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n' }), {
+    lockWaitMs: 5_000, lockPollMs: 100,
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+  })
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  writeFileSync(join(task, 'new.txt'), 'n\n')
+  reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  assert.equal(repo.relativePath, task)
+  const status = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const entry = status.untracked.find(item => item.path === 'new.txt')!
+  // Another process holds the worktree's index. The first attempt fails on it, and the tab closes before the next one.
+  const lock = join(workspace, '.git', 'worktrees', 'task', 'index.lock')
+  writeFileSync(lock, '')
+  const attempts = () => h.runs.filter(run => run.kind === 'write' && run.cwd === task).length
+  h.afterCommand(run => run.kind === 'write' && run.cwd === task, () => { reported = []; rmSync(lock, { force: true }) })
+  await assert.rejects(h.service.stage(SUBSCRIBER, PROFILE, repo.id, [entry.id], status.generation), /no longer a worktree of its repository|This repository is not available|no longer in this project/)
+  assert.equal(attempts(), 1, 'no second attempt ran in the dropped worktree')
+  assert.equal(h.fixture.plain(task, 'diff', '--cached', '--name-only').trim(), '', 'nothing was staged')
+})
+
+shardedTest('a WSL workspace\'s panel follows as many session worktrees as its sessions can run in', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n' }), {
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
+  })
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const beside = realpathSync.native(join(h.fixture.root, 'project.worktrees'))
+  // One more than a refresh examines without a limit of its own.
+  const folders = Array.from({ length: 25 }, (_, index) => join(beside, 'w' + String(index).padStart(2, '0')))
+  for (const folder of folders) h.fixture.plain(h.project, 'worktree', 'add', '-q', folder, '-b', folder.slice(-3))
+  reported = folders
+  assert.equal(validSessionWorktrees(Array.from({ length: MAX_MAX_SESSION_TABS }, (_, index) => '/wt/' + index)), true, 'the host may list one for every tab')
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  assert.deepEqual(view.repos.filter(repo => repo.kind === 'worktree').map(repo => repo.relativePath).sort(), folders)
 })
 
 shardedTest('the check for a WSL session worktree needs the folder listed, owned by the workspace\'s repository and exactly the folder named', async () => {

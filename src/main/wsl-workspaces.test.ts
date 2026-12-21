@@ -366,6 +366,69 @@ test('the worker is told which worktrees the sessions run in before the Git requ
   } finally { cleanup() }
 })
 
+test('a worktree list that failed, timed out or was overtaken is sent again, also when the list is back to what was confirmed', async () => {
+  // What the worker holds, as a real one would: it takes a list when the message arrives, whatever becomes of the answer.
+  let held: string[] = []
+  let mode: 'answer' | 'hold' | 'refuse-unread' | 'fail-after-applying' = 'answer'
+  const waiting: (() => void)[] = []
+  const { wsl, state, of, cleanup } = rig((request, worker, id) => {
+    if (request.op !== 'session-worktrees') return request.op === 'git' && request.channel === 'open' ? { repos: [] } : null
+    // Refused before it is read, as when too many requests wait.
+    if (mode === 'refuse-unread') throw new Error('WSL is busy. Try again.')
+    held = request.paths
+    // Applied, but the host never learns it, as when the answer comes too late.
+    if (mode === 'fail-after-applying') throw new Error('The answer was lost')
+    if (mode !== 'hold') return null
+    waiting.push(() => worker.send({ id, result: null }))
+    return HOLD
+  })
+  try {
+    await wsl.git(profileId, 7, 'open', [profileId])
+    const client = wsl.forProfile(profileId)
+    const sent = () => ops(of(client).workers[0]!).filter(op => op === 'session-worktrees').length
+    const status = () => wsl.git(profileId, 7, 'status', [profileId, 'r'])
+
+    // The worker applies a list whose answer is still on its way. The tab then closes, and the message that says so is
+    // refused. The first answer arrives afterwards. The host's list is empty again, as it was last confirmed.
+    state.listed = [worktree]
+    mode = 'hold'
+    void client.syncSessionWorktrees().catch(() => {})
+    await flush()
+    assert.deepEqual(held, [worktree])
+    state.listed = []
+    mode = 'refuse-unread'
+    await assert.rejects(client.syncSessionWorktrees(), /WSL is busy/)
+    waiting.shift()!()
+    await flush()
+    assert.deepEqual(held, [worktree], 'the worker still lists the closed tab\'s worktree')
+    mode = 'answer'
+    const before = sent()
+    await status()
+    assert.equal(sent(), before + 1, 'so the next Git request says again that there is none')
+    assert.deepEqual(held, [])
+    await status()
+    assert.equal(sent(), before + 1, 'and once it is confirmed, not again')
+
+    // A list the worker applied but whose answer was lost, then the tab closes.
+    state.listed = [worktree]
+    mode = 'fail-after-applying'
+    await assert.rejects(client.syncSessionWorktrees(), /The answer was lost/)
+    assert.deepEqual(held, [worktree])
+    state.listed = []
+    mode = 'answer'
+    await status()
+    assert.deepEqual(held, [], 'the empty list is sent although it is what was last confirmed')
+
+    // The other way round: the worker never got the list of a tab that still runs.
+    state.listed = [worktree]
+    mode = 'refuse-unread'
+    await assert.rejects(client.syncSessionWorktrees(), /WSL is busy/)
+    mode = 'answer'
+    await status()
+    assert.deepEqual(held, [worktree])
+  } finally { cleanup() }
+})
+
 test('Git approvals outside the workspace are answered for exactly a listed session worktree, and writes only for the panel\'s own request', async () => {
   let duringTrust: ((worker: RigWorker, id: number) => void) | undefined
   const { wsl, state, of, cleanup } = rig((request, worker, id) => {

@@ -146,7 +146,8 @@ export class WslClient {
   private readonly expired = new Set<number>()
   private relayCall: { id: number; controller: AbortController } | undefined
   /** The session worktrees this connection's worker holds, and a list on its way there. A client is one connection. */
-  private toldWorktrees = '[]'
+  /** The list the worker is known to hold. Null while that is not known: a message is on its way, or the last one failed. */
+  private toldWorktrees: string | null = '[]'
   private tellingWorktrees: { list: string; sent: Promise<void> } | undefined
 
   constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
@@ -448,7 +449,9 @@ export class WslClient {
    * Tells the worker which worktrees the workspace's sessions run in, when that differs from what this connection
    * holds. Called in the same turn as the Git request that follows it, so its frame is written first and the worker,
    * which takes the list before it awaits anything, already has it for that request. Requests made meanwhile share
-   * the one message. A failed one is forgotten, so the next request sends the list again.
+   * the one message. What the worker holds counts as known only once the newest message is answered: one that failed
+   * or timed out may or may not have been applied, and an earlier one that a refused later one was meant to replace
+   * may have been. Until then every request sends the list again, also when it is back to what was last confirmed.
    */
   syncSessionWorktrees(): Promise<void> {
     if (!this.options.sessionWorktrees || this.stopped) return Promise.resolve()
@@ -456,6 +459,7 @@ export class WslClient {
     const list = JSON.stringify(paths)
     if (this.tellingWorktrees?.list === list) return this.tellingWorktrees.sent
     if (!this.tellingWorktrees && this.toldWorktrees === list) return Promise.resolve()
+    this.toldWorktrees = null
     const telling: { list: string; sent: Promise<void> } = { list, sent: this.call({ op: 'session-worktrees', paths }).then(() => {
       // A later list may already be on its way: the worker holds whichever arrived last.
       if (this.tellingWorktrees === telling) { this.toldWorktrees = list; this.tellingWorktrees = undefined }

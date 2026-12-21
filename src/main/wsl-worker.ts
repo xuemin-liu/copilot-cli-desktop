@@ -19,7 +19,7 @@ import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
-import { encodeFrame, FrameReader, validSessionWorktrees, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
@@ -127,6 +127,7 @@ const git = new GitService({
   resolveProject: id => id === profileId && !picker ? root : null,
   sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
   sessionWorktreeOwner: sessionWorktree,
+  maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
   getRuntime: gitRuntime,
   discover: async (folder, options) => {
     const result = await discoverRepos(folder, options)

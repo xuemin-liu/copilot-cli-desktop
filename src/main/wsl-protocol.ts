@@ -1,4 +1,5 @@
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import type { FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
@@ -125,8 +126,11 @@ export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selec
 export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 
-/** As many session worktrees as one workspace's Git panel follows. */
-export const MAX_WSL_SESSION_WORKTREES = 32
+/**
+ * As many session worktrees as one workspace's Git panel follows: one for every session tab that can be open, so none
+ * is left out. The host sends no more, and the Linux Git panel examines as many.
+ */
+export const MAX_WSL_SESSION_WORKTREES = MAX_MAX_SESSION_TABS
 
 /** The list of a `session-worktrees` request, checked on both sides: absolute Linux folders, each once, never the file system root. */
 export function validSessionWorktrees(value: unknown): value is string[] {
