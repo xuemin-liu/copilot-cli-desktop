@@ -165,9 +165,11 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
   }
 }
 
+export const wslLaunchIds = new WeakMap<PtySession, string>()
+
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
-  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined) {
+  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined) {
   const { cli } = request
   const restricted = cli === 'copilot' && request.preset === 'read-only'
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
@@ -177,11 +179,18 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
     || (command.sessionId !== null && !isForkSessionId(command.sessionId))
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
+  if (checkSwitch) {
+    const flag = cli === 'codex' ? 'resume' : cli === 'claude' ? '--resume' : '--conversation'
+    const resumes = cli === 'copilot' ? command.args.includes('--resume=' + request.id)
+      : command.args.some((arg, i) => arg === flag && command.args[i + 1] === request.id)
+    if (!request.id || !resumes) throw new Error('The Linux CLI could not resume the transferred conversation.')
+  }
   const workflows = skills && command.workflows
   const tools = workflows?.tools
   const wslSkills = tools && Array.isArray(workflows.installed)
     ? PR_WORKFLOW_SKILL_NAMES.filter(name => workflows.installed.includes(name)) : []
-  const launch = wslLaunch(client.target, command.program, command.args, undefined, tools)
+  const launchId = randomUUID()
+  const launch = wslLaunch(client.target, command.program, command.args, undefined, tools, undefined, launchId)
   await checkDistribution(client.target)
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
@@ -193,7 +202,10 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     // Replace the merged host env at the final boundary, including for restarts.
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
-      if (restricted || (cli === 'copilot' && !command.sessionId)) return spawnNodePty(file, args, isolated)
+      if (restricted || (cli === 'copilot' && !command.sessionId)) {
+        await checkSwitch?.(client.target.root)
+        return spawnNodePty(file, args, isolated)
+      }
       // Restart prepares twice. Only here has the previous process finished flushing its session log.
       const relays: WslClient[] = []
       let stopping = false
@@ -228,13 +240,15 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         options.signal?.throwIfAborted()
         const sessionDir = cli === 'copilot' ? await connect('tools', sessionTools?.(session)) : undefined
         options.signal?.throwIfAborted()
-        args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir).args
+        args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir, launchId).args
+        await checkSwitch?.(client.target.root)
         const pty = await spawnNodePty(file, args, isolated)
         pty.onExit(stop)
         return pty
       } catch (error) { stop(); throw error }
     },
   })
+  wslLaunchIds.set(session, launchId)
   return {
     session,
     config: {

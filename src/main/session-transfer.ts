@@ -19,10 +19,10 @@ const HEAD_BYTES = 512 * 1024
 const TAIL_BYTES = 4 * 1024 * 1024
 const MAX_MESSAGES = 200
 type Row = Record<string, unknown>
-type Message = { role: 'user' | 'assistant'; text: string }
+export type Message = { role: 'user' | 'assistant'; text: string }
 const row = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {}
 
-function redact(text: string): string {
+export function redact(text: string): string {
   const clean = cleanTransferText(stripVTControlCharacters(text))
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED]')
     .replace(/[a-zA-Z0-9.+_-]{1024,}/g, '[REDACTED]')
@@ -70,7 +70,7 @@ function nestedCopilotRecord(event: Row): boolean {
   return !!(event.agentId || event.parentToolCallId || data.agentId || data.parentToolCallId || data.detachedFromSpawningParentSessionId)
 }
 
-function messageOf(cli: SessionCli, event: Row, id: string): Message | null {
+export function messageOf(cli: SessionCli, event: Row, id: string): Message | null {
   if (event.agentId || event.parentToolCallId || event.isMeta || event.isSidechain) return null
   if (cli === 'copilot') {
     const data = row(event.data)
@@ -108,13 +108,13 @@ async function optionalFile(path: string) {
 }
 
 // Archived projects may have been removed. Resolve aliases only if the saved names differ.
-async function matchesWorkspace(recorded: unknown, cwd: string): Promise<boolean> {
+export async function matchesWorkspace(recorded: unknown, cwd: string): Promise<boolean> {
   if (typeof recorded !== 'string' || !isAbsolute(recorded)) return false
   return samePath(recorded, cwd) || (isLocalFilesystemPath(recorded) && isLocalFilesystemPath(cwd)
     && await sameFolderOnDisk(recorded, cwd))
 }
 
-async function readLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, cwd: string, env: NodeJS.ProcessEnv) {
+export async function transferLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, env: NodeJS.ProcessEnv) {
   let path: string | undefined
   if (cli === 'codex') {
     for await (const match of codexSessionRollouts(id, env)) {
@@ -128,6 +128,12 @@ async function readLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, cwd:
     if (!(await lstat(folder)).isDirectory()) return null
     folder = dirname(folder)
   }
+  return path
+}
+
+async function readLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, cwd: string, env: NodeJS.ProcessEnv) {
+  const path = await transferLog(cli, id, env)
+  if (!path) return null
   let latest: string | null = null
   if (cli === 'copilot') {
     const workspace = join(dirname(path), 'workspace.yaml')

@@ -1120,10 +1120,7 @@ export function App(): JSX.Element {
             <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>
           </div>}
           {agentSwitch && activeWorkspaceTabId === agentSwitch.tabId && <div className="agent-switch-notice" role="status">
-            <span>{agentSwitch.copy === 'copied' ? 'Context copied. Paste at the new prompt and review before sending.'
-              : agentSwitch.copy === 'stale' ? 'New session opened. Something changed during launch, so no text was copied.'
-              : agentSwitch.copy === 'failed' ? 'New session opened. Desktop couldn’t copy the context to the clipboard.'
-              : 'Started a fresh session without copying text.'}</span>
+            <span>Conversation transferred. Continue here.</span>
             {returnTab && <button type="button" title={returnTab.title} onClick={() => {
               handleActivateTab(returnTab.id)
               setAgentSwitch(null)

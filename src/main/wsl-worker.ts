@@ -12,7 +12,11 @@ import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { createContinuation, verifyContinuation } from './switch-destination.js'
+import { linuxLaunchPid, switchHistory } from './switch-history.js'
+import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { isForkSessionId } from './copilot-rpc.js'
 import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
@@ -146,6 +150,43 @@ registerGitIpc({
 })
 
 const discoveries = new LinuxDiscoveries()
+
+async function switchProgram(cli: SessionCli) {
+  if (!SESSION_CLIS.includes(cli)) throw new Error('Unknown Linux agent.')
+  const resolved = await resolveCli(cli)
+  if (!resolved.version) throw new Error('Install the selected Linux CLI to switch agents.')
+  return { command: resolved.command, prefixArgs: resolved.prefixArgs, cwd: root, env: process.env }
+}
+
+async function linuxSwitch(request: Extract<WslRequest, { op: 'switch-read' | 'switch-create' }>) {
+  const { cli, id, launchId } = request.source
+  const program = await switchProgram(cli)
+  const read = async () => {
+    await verifyRoot()
+    const pid = launchId === null ? null : await linuxLaunchPid(launchId)
+    return switchHistory({ cli, id, pid }, program)
+  }
+  const history = await read()
+  if (request.op === 'switch-read') return { revision: history.revision, transfer: history.transfer }
+  const { destination, revision } = request
+  if (!isForkSessionId(destination.operation) || destination.cli === cli || revision !== history.revision) {
+    throw new Error('The Linux conversation changed. Review the switch again.')
+  }
+  const target = await switchProgram(destination.cli)
+  const check = async () => {
+    if ((await read()).revision !== revision) throw new Error('The Linux conversation changed. Review the switch again.')
+  }
+  let saved = request.existingId
+  try {
+    saved ??= await createContinuation(target, history, destination, check, id => { saved = id })
+    await verifyContinuation(target, history, destination, saved)
+    return { id: saved, verified: true }
+  } catch (error) {
+    // Even an unconfirmed save must be reconciled by ID on the next attempt.
+    if (saved) return { id: saved, verified: false }
+    throw error
+  }
+}
 let relay: LinuxSessionRelay | undefined
 let opening: Promise<string> | undefined
 
@@ -185,6 +226,9 @@ async function handle(request: WslRequest): Promise<unknown> {
   }
   await verifyRoot()
   switch (request.op) {
+    case 'switch-read':
+    case 'switch-create':
+      return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
     case 'import-skills': return importPersonalSkills(request.skills, request.explicitOnly)
     case 'review-revision': {

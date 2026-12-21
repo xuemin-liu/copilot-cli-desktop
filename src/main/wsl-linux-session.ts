@@ -26,7 +26,7 @@ export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promi
   return candidate
 }
 
-function resolveCli(cli: SessionCli) {
+export function resolveCli(cli: SessionCli) {
   return cli === 'copilot' ? resolveCopilotBinary(process.env, undefined, 'linux', undefined, undefined, nativeProgram)
     : resolveAgentCli(cli, { findExecutable: nativeProgram })
 }
@@ -87,11 +87,14 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   // The saved model and effort are only for a new conversation: a stored one keeps what it last used.
   const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
   const wanted = resumed ?? config ?? {}
-  const help = cli === 'codex' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
+  const help = cli !== 'claude' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
   const launchConfig = resumed ? withoutUnusableSelection(cli, resumed, help) : wanted
   const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
   if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
-  const args = [...prefixArgs, ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
+  // A shared daemon owns other tabs' files too. Keep the conversation in the PTY's process tree.
+  const isolation = cli === 'codex' ? '--no-daemon' : cli === 'antigravity' ? '--no-server' : null
+  const args = [...prefixArgs, ...(help && isolation && helpListsFlag(help, isolation) ? [isolation] : []),
+    ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
     id: sessionId, stored, inlineCodex: !!help && helpListsFlag(help, '--no-alt-screen'),
   })]
   return { program, args, version, sessionId, warning: null }

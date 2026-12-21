@@ -410,6 +410,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
     tabs.push({
       title: tab.title,
       lastSessionId,
+      ...(tab.switched === true ? { switched: true as const } : {}),
       ...(catalogId ? { catalogId } : {}),
       ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(new Date(tab.lastActivityAt).getTime()) && tab.lastActivityAt > 0
         ? { lastActivityAt: tab.lastActivityAt } : {}),

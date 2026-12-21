@@ -31,6 +31,8 @@ export type SessionLifecycleStatus =
 export type ScreenActivity = SessionActivity | 'approval-needed'
 
 export interface RestoredTab {
+  /** Resuming a transferred conversation can redraw the original text. Keep it out of terminal log files. */
+  switched?: true
   title: string
   lastSessionId: string | null
   catalogId?: string

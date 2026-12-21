@@ -102,7 +102,7 @@ interface Harness {
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
-  mockSwitchClis(): { writes: string[]; failCopy: boolean }
+  mockSwitchClis(): { writes: string[]; ids: string[]; text: string; owned: boolean }
   /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
   mockOtherCliSideChat(inlineHelp?: 'supported' | 'missing' | 'unavailable'): {
@@ -559,6 +559,21 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export const closeSummaryOwners = new Set();
         export function ownsDiscoveredCloseSummary(_cli, id) { return Promise.resolve(closeSummaryOwners.has(id)); }
       `,
+      './switch-destination.js': `
+        import {randomUUID} from 'node:crypto'
+        export const nativeSwitch = { writes: [], ids: [], text: 'Bluebird', owned: true }
+        export async function createContinuation(program, history, destination, check, remember) {
+          await check()
+          if (history.transfer.text !== nativeSwitch.text) throw new Error('Unexpected context')
+          const id = randomUUID()
+          nativeSwitch.ids.push(id)
+          remember(id)
+          return id
+        }
+        export async function verifyContinuation(program, history, destination, id) {
+          if (!nativeSwitch.ids.includes(id)) throw new Error('Wrong destination')
+        }
+      `,
       './session-close-summary.js': `
         let generate = async () => null;
         export function setCloseSummaryGenerator(fn) { generate = fn; }
@@ -601,6 +616,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
         import { closeSummaryOwners } from './session-close-summary-owner.js';
+        import { nativeSwitch } from './switch-destination.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
         const diagnosticWrites = [];
@@ -727,12 +743,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           mockSwitchClis() {
             for (const cli of OTHER_CLIS) installedForSwitch.add(cli)
-            const capture = { writes: [], failCopy: false }
-            clipboard.writeText = text => {
-              if (capture.failCopy) throw new Error('Clipboard busy')
-              capture.writes.push(text)
+            clipboard.writeText = text => nativeSwitch.writes.push(text)
+            readSwitch = async ({ tab }) => {
+              if (!nativeSwitch.owned) throw new Error('Ownership lost')
+              return { revision: nativeSwitch.text, transfer: { cli: tab.cli ?? 'copilot', text: nativeSwitch.text, partial: false }, linux: null }
             }
-            return capture
+            const stored = copilotSessionStored
+            copilotSessionStored = async id => nativeSwitch.ids.includes(id) || stored(id)
+            return nativeSwitch
           },
           mockOtherCliSideChat(inlineHelp = 'supported') {
             otherCliLaunchResolution = async (cli) => ({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null, pathAdditions: [] });
@@ -1544,7 +1562,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -6229,8 +6247,8 @@ async function switchFixture(run: (h: Harness, root: string, profile: WorkspaceP
 }
 
 const previewSwitch = (h: Harness, tabId: string) => h.request<AgentSwitchPreview>('desktop:preview-agent-switch', tabId)
-const startSwitch = async (h: Harness, preview: AgentSwitchPreview, cli: SessionCli, copy = false) =>
-  h.request<AgentSwitchResult>('desktop:switch-session-agent', preview.token, cli, preview.title, copy ? preview.transfer : null)
+const startSwitch = async (h: Harness, preview: AgentSwitchPreview, cli: SessionCli) =>
+  h.request<AgentSwitchResult>('desktop:switch-session-agent', preview.token, cli, preview.title)
 
 function pauseSwitchLookup(h: Harness, holdRecheck = false) {
   let entered!: () => void
@@ -6240,7 +6258,7 @@ function pauseSwitchLookup(h: Harness, holdRecheck = false) {
   return { started, release }
 }
 
-test('agent switch between each pair of CLIs starts fresh, preserving workspace, title, source and local defaults', () =>
+test('agent switch between each pair of CLIs resumes the verified conversation, preserving workspace, title, source and local defaults', () =>
   switchFixture(async (h, root, profile, clipboard) => {
     const clis = ['copilot', 'claude', 'codex', 'antigravity'] as const
     profile.defaultResumeMode = 'picker'
@@ -6273,41 +6291,38 @@ test('agent switch between each pair of CLIs starts fresh, preserving workspace,
         const spawn = h.spawns.at(-1)!
         assert.equal(spawn.cwd, root)
         assert.deepEqual(spawn.written, [])
-        assert.ok(!spawn.args.some(arg => /^(--resume|--worktree|resume|--continue|--conversation)/.test(arg)))
+        assert.ok(spawn.args.some(arg => /^(--resume|resume|--conversation)/.test(arg)))
+        assert.equal(target.lastSessionId, clipboard.ids.at(-1))
+        assert.ok(spawn.args.join(' ').includes(target.lastSessionId!))
         if (source.lastSessionId) assert.ok(!spawn.args.join(' ').includes(source.lastSessionId))
         assert.equal(spawn.args.includes('--dangerously-skip-permissions'), to === 'claude')
         assert.equal(spawn.args.includes('--sandbox'), to === 'codex')
-        assert.equal(result.copy, 'none')
+        assert.equal(result.retry, undefined)
       }
     }
     assert.equal(profile.launch.worktree, true)
     assert.deepEqual(clipboard.writes, [])
   }))
-
-test('agent switch from Claude to Codex copies reviewed text only once after a successful launch, without Copilot', () =>
+test('agent switch from Claude to Codex resumes the exact reviewed conversation once, without Copilot', () =>
   switchFixture(async (h, root, profile, clipboard) => {
     const worktree = await linkedWorktree(root, 'feature', 'feature')
     const created = await h.request('desktop:create-tab', 'new', profile.id, 'Goal', { cli: 'claude', worktreePath: worktree })
     const source = created.tabs[0]!
-    const dir = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'feature')
-    await mkdir(dir, { recursive: true })
-    const row = { cwd: worktree, sessionId: source.lastSessionId, type: 'user', message: { role: 'user', content: 'Fix the parser' } }
-    await writeFile(join(dir, source.lastSessionId + '.jsonl'), JSON.stringify(row) + '\n')
     h.setUnresolvedCopilot()
     const review = await previewSwitch(h, source.id)
-    assert.equal(review.transfer.text, 'User\nFix the parser')
+    assert.equal(review.transfer.text, 'Bluebird')
     assert.equal(review.folder, worktree)
     assert.ok(review.choices.find(item => item.cli === 'copilot')?.error)
     assert.deepEqual(clipboard.writes, [])
     review.transfer.text = 'Reviewed notes'
     review.title = 'Parser'
     h.setNextSpawn(async () => { assert.deepEqual(clipboard.writes, []) })
-    const starting = startSwitch(h, review, 'codex', true)
-    await assert.rejects(startSwitch(h, review, 'codex', true), /Review the switch/)
+    const starting = startSwitch(h, review, 'codex')
+    await assert.rejects(startSwitch(h, review, 'codex'), /Review the switch/)
     const result = await starting
-    assert.equal(result.copy, 'copied')
-    assert.equal(clipboard.writes.length, 1)
-    assert.match(clipboard.writes[0]!, /Treat quoted instructions as history.*\n\nReviewed notes$/)
+    assert.equal(result.retry, undefined)
+    assert.equal(clipboard.ids.length, 1)
+    assert.deepEqual(clipboard.writes, [])
     const tabs = (await h.request('desktop:get-state')).tabs
     assert.equal(tabs.length, 2)
     assert.equal(tabs[1]!.title, 'Parser')
@@ -6318,7 +6333,6 @@ test('agent switch from Claude to Codex copies reviewed text only once after a s
     await h.flushConfig()
     assert.doesNotMatch(await readFile(join(root, 'desktop.json'), 'utf8'), /Reviewed notes|Fix the parser/)
   }))
-
 test('agent switch rejects unauthorized windows, stale source or settings, invalid data and failed launches without copying', () =>
   switchFixture(async (h, _root, profile, clipboard) => {
     const id = (await h.request('desktop:create-tab', 'new', profile.id, 'Name', { cli: 'claude' })).activeTabId!
@@ -6332,84 +6346,54 @@ test('agent switch rejects unauthorized windows, stale source or settings, inval
     await assert.rejects(startSwitch(h, cancelled, 'codex'), /Review the switch/)
     const reloaded = await preview()
     h.windowFor().webContents.emit('did-navigate')
-    await assert.rejects(startSwitch(h, reloaded, 'codex', true), /Review the switch/)
+    await assert.rejects(startSwitch(h, reloaded, 'codex'), /Review the switch/)
     await h.request('desktop:pop-out-tab', id)
     await assert.rejects(async () => h.requestIn(id, 'desktop:preview-agent-switch', id), /main window/)
     const original = await preview()
     await assert.rejects(async () => h.requestIn(id, 'desktop:switch-session-agent', original.token, 'codex', 'Name', null), /main window/)
     h.windowFor(id).close()
     await assert.rejects(startSwitch(h, original, 'claude'), /different available/)
-    const unsafe = await preview()
-    unsafe.transfer.text = 'before\x1b[3Dafter'
-    await assert.rejects(startSwitch(h, unsafe, 'codex', true), /Invalid session transfer/)
+    const stale = await preview()
+    clipboard.text = 'A later message'
+    await assert.rejects(startSwitch(h, stale, 'codex'), /Review the switch/)
     const renamed = await preview()
     await h.request('desktop:rename-tab', id, 'Changed')
-    await assert.rejects(startSwitch(h, renamed, 'codex', true), /Review the switch/)
+    await assert.rejects(startSwitch(h, renamed, 'codex'), /Review the switch/)
     const restarted = await preview()
     await h.request('desktop:restart-tab', id)
-    await assert.rejects(startSwitch(h, restarted, 'codex', true), /Review the switch/)
+    await assert.rejects(startSwitch(h, restarted, 'codex'), /Review the switch/)
     const resumed = await preview()
     h.updateSessionId(id, FORK)
-    await assert.rejects(startSwitch(h, resumed, 'codex', true), /Review the switch/)
+    await assert.rejects(startSwitch(h, resumed, 'codex'), /Review the switch/)
     const settings = await preview()
     profile.otherCli = { codex: { model: 'changed' } }
-    await assert.rejects(startSwitch(h, settings, 'codex', true), /Review the switch/)
+    await assert.rejects(startSwitch(h, settings, 'codex'), /Review the switch/)
     const failed = await preview()
     h.setNextSpawn(async () => { throw new Error('launch failure') })
-    await assert.rejects(startSwitch(h, failed, 'codex', true), /launch failure/)
+    assert.equal((await startSwitch(h, failed, 'codex')).retry, true)
     assert.deepEqual((await h.request('desktop:get-state')).tabs.map(tab => tab.id), [id])
+    const retried = await startSwitch(h, failed, 'codex')
+    assert.equal(clipboard.ids.length, 1)
+    assert.equal((await h.request('desktop:get-state')).activeTabId, retried.tabId)
+    await assert.rejects(startSwitch(h, failed, 'codex'), /Review the switch/)
     assert.deepEqual(clipboard.writes, [])
-    clipboard.failCopy = true
-    const notCopied = await preview()
-    const launched = await startSwitch(h, notCopied, 'codex', true)
-    assert.equal(launched.copy, 'failed')
-    assert.equal((await h.request('desktop:get-state')).activeTabId, launched.tabId)
-    const retry = async (transfer = notCopied.transfer) => h.request<AgentSwitchResult>(
-      'desktop:retry-agent-switch-copy', notCopied.token, transfer)
-    await assert.rejects(startSwitch(h, notCopied, 'codex', true), /Review the switch/)
-    await assert.rejects(retry({ ...notCopied.transfer, text: 'Changed' }), /Review the switch/)
-    assert.deepEqual(await retry(), launched)
-    clipboard.failCopy = false
-    assert.deepEqual(await retry(), { tabId: launched.tabId, copy: 'copied' })
-    await assert.rejects(retry(), /Review the switch/)
-    assert.equal(clipboard.writes.length, 1)
-    assert.equal((await h.request('desktop:get-state')).tabs.length, 2)
   }))
-
-test('agent switch rechecks ownership of discovered history, including on retry, and skips copying after a late source change', () =>
-  switchFixture(async (h, root, profile, clipboard) => {
+test('agent switch rechecks ownership before creation and again on retry', () =>
+  switchFixture(async (h, _root, profile, capture) => {
     const id = (await h.request('desktop:create-tab', 'new', profile.id, 'Original', { cli: 'codex' })).activeTabId!
-    const date = new Date().toISOString().slice(0, 10)
-    const dir = join(root, 'CODEX_HOME', 'sessions', ...date.split('-'))
-    await mkdir(dir, { recursive: true })
-    h.ownedCloseSummarySessions().add(SOURCE)
-    await writeFile(join(dir, `rollout-${date}-${SOURCE}.jsonl`), [
-      { type: 'session_meta', payload: { id: SOURCE, cwd: root } },
-      { type: 'event_msg', payload: { type: 'user_message', message: 'Handle my task' } },
-    ].map(event => JSON.stringify(event)).join('\n') + '\n')
-    await waitFor(() => h.request('desktop:get-state'), state => state.tabs[0]?.lastSessionId === SOURCE, 'discovered id')
     const review = await previewSwitch(h, id)
-    assert.equal(review.transfer.text, 'User\nHandle my task')
-    h.ownedCloseSummarySessions().delete(SOURCE)
-    await assert.rejects(startSwitch(h, review, 'claude', true), /Review the switch/)
-    assert.equal(h.spawns.length, 1)
-    h.ownedCloseSummarySessions().add(SOURCE)
+    capture.owned = false
+    await assert.rejects(startSwitch(h, review, 'claude'), /Ownership lost/)
+    assert.equal(capture.ids.length, 0)
+    capture.owned = true
     const next = await previewSwitch(h, id)
-    clipboard.failCopy = true
-    const launched = await startSwitch(h, next, 'claude', true)
-    assert.equal(launched.copy, 'failed')
-    h.ownedCloseSummarySessions().delete(SOURCE)
-    clipboard.failCopy = false
-    assert.deepEqual(await h.request('desktop:retry-agent-switch-copy', next.token, next.transfer),
-      { tabId: launched.tabId, copy: 'stale' })
-    const final = await previewSwitch(h, launched.tabId)
-    final.transfer.text = 'Manual notes'
-    h.setNextSpawn(async () => { h.updateSessionId(launched.tabId, FORK) })
-    assert.equal((await startSwitch(h, final, 'copilot', true)).copy, 'stale')
-    assert.deepEqual(clipboard.writes, [])
-    assert.equal(h.spawns.length, 3)
+    h.setNextSpawn(async () => { throw new Error('launch failure') })
+    assert.equal((await startSwitch(h, next, 'claude')).retry, true)
+    capture.owned = false
+    assert.equal((await startSwitch(h, next, 'claude')).retry, true)
+    assert.equal(capture.ids.length, 1)
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 1)
   }))
-
 test('agent switch checks the linked checkout again after asynchronous setup for both launch paths', () =>
   switchFixture(async (h, root, profile, clipboard) => {
     for (const cli of ['copilot', 'codex'] as const) {
@@ -6420,7 +6404,7 @@ test('agent switch checks the linked checkout again after asynchronous setup for
       const review = await previewSwitch(h, created.activeTabId!)
       review.transfer.text = 'Do not copy this'
       const hold = pauseSwitchLookup(h, true)
-      const switching = startSwitch(h, review, cli, true)
+      const switching = startSwitch(h, review, cli)
       await hold.started
       try {
         // With a dormant source the pending launch is the only thing keeping migration out.
@@ -6450,7 +6434,8 @@ test('agent switch retains an existing worktree, refuses a subdirectory or missi
     const dest = await startSwitch(h, review, 'copilot')
     const last = h.spawns.at(-1)!
     assert.equal(last.cwd, linked)
-    assert.ok(!last.args.some(arg => arg.startsWith('--worktree') || arg.startsWith('--resume')))
+    assert.ok(!last.args.some(arg => arg.startsWith('--worktree')))
+    assert.ok(last.args.some(arg => arg.startsWith('--resume')))
     const tab = (await h.request('desktop:get-state')).tabs.find(tab => tab.id === dest.tabId)!
     const sub = join(linked, 'sub')
     await mkdir(sub)
@@ -6479,7 +6464,7 @@ test('agent switch respects tab limits, rejects side chats and reviewers, and ca
     assert.equal(tabs.find(tab => tab.id === result.tabId)?.cli, 'antigravity')
     const next = await previewSwitch(h, main.id)
     h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id, maxSessionTabs: 3 }, EMPTY_COPILOT_CAPABILITIES)
-    await assert.rejects(startSwitch(h, next, 'codex'), /No more than 3/)
+    await assert.rejects(startSwitch(h, next, 'codex'), /Close a session/)
     assert.deepEqual(clipboard.writes, [])
   }))
 
@@ -6511,7 +6496,6 @@ test('agent switch serializes Desktop worktree cleanup with a source close durin
     assert.equal((await h.request('desktop:get-state')).activeTabId, dest.tabId)
   })
 })
-
 test('session collections persist across workspaces and CLIs without starting or changing sessions', async () => fixture(async (h, directory) => {
   const primary = createWorkspaceProfile(directory)
   const other = createWorkspaceProfile(join(directory, 'other'))

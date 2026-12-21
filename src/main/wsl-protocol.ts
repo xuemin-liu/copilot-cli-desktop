@@ -15,6 +15,10 @@ import type { WslSkillBundle } from './wsl-skills.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
+import type { SwitchDestination } from './switch-destination.js'
+import type { SessionTransfer } from './session-transfer-format.js'
+
+export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
   cli: SessionCli
@@ -80,6 +84,8 @@ export type WslRequest =
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'switch-read'; source: LinuxSwitchSource }
+  | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. A session of the workspace then starts there. */
@@ -106,6 +112,8 @@ interface Responses {
   'meeting-changes': string
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  'switch-read': { revision: string; transfer: SessionTransfer }
+  'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
   launch: LinuxCommand
   worktree: { path: string }
