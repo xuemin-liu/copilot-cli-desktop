@@ -166,7 +166,7 @@ if (!process.versions.electron) {
       else if (++ticks % 12 === 0) await screen('tick')
       const size = existsSync(events(host.lastSessionId)) ? statSync(events(host.lastSessionId)).size : 0
       if (size !== hostBytes) { hostBytes = size; quietSince = Date.now() }
-      const open = (state.meetings ?? []).length > 0
+      const open = (state.meetings ?? []).some((meeting) => meeting.stage !== 'closed')
       if (meetings.size && !open && !closedAt) { closedAt = Date.now(); say('No meeting is open any more.') }
       if (open) closedAt = 0
       const hostEnded = hostTurnEnded(events(host.lastSessionId))
