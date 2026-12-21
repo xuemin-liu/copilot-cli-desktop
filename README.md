@@ -274,6 +274,9 @@ The agents share the reviewed history up to the switch. Later messages, tools an
   that may use quota. The destination saves its own native history. Desktop does not change the clipboard.
 - Desktop checks the saved conversation before opening the tab. If the check fails, follow the dialog to reload
   the source or retry opening the same destination. Check native history after an interrupted request.
+- Desktop requires writable settings to record the destination ID and keep transferred conversations and their
+  side chats out of terminal logs. If an interrupted Copilot import leaves the ID unknown, Desktop also skips
+  terminal logging for resumed Copilot conversations while the import remains unresolved.
 
 Switching works from running, stopped and unloaded local main sessions when Desktop can verify the workspace folder
 or an existing linked worktree root. If the folder is missing, awaiting repair or a subfolder the launcher cannot

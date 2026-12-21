@@ -6415,10 +6415,62 @@ test('agent switch refuses read-only settings before import and retries a failed
     const file = join(root, 'desktop.json')
     const config = await readDesktopConfig(file)
     assert.deepEqual(config.protectedSessionIds, capture.ids)
+    assert.equal(config.pendingCopilotImports, undefined)
     await writeFile(file, JSON.stringify({ ...config, workspaceDefaultsVersion: 42 }))
     assert.equal((await h.runStartupConfigAndSweepForTest()).writesBlocked, true)
     await assert.rejects(startSwitch(h, await previewSwitch(h, source.activeTabId!), 'copilot'), /read-only/)
     assert.equal(capture.ids.length, 1)
+  }))
+
+test('agent switch suppresses in-tab resume output before Copilot confirms the new binding', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'claude' })
+    const switched = await startSwitch(h, await previewSwitch(h, source.activeTabId!), 'copilot')
+    const imported = capture.ids[0]!
+    await storeHistoryFixture(root, imported)
+    await h.request('desktop:close-tab', switched.tabId)
+    const ordinary = await h.request('desktop:create-tab', 'new', profile.id, 'Other')
+    const tab = ordinary.tabs.find(t => t.id === ordinary.activeTabId)!
+    const spawn = h.spawns.at(-1)!
+    const lock = (id: string) => join(root, 'session-state', id, 'inuse.7700.lock')
+    await storeHistoryFixture(root, tab.lastSessionId!)
+    h.configureBinding(tab.id, 7700, [7700])
+    await writeFile(lock(tab.lastSessionId!), '')
+    await h.refreshRecords(tab.id)
+    spawn.emitData('ordinary-output')
+    for (const keys of ['/res', 'ume ' + imported, '\r']) await h.request('desktop:write-tab', tab.id, keys)
+    await rm(lock(tab.lastSessionId!))
+    await writeFile(lock(imported), '')
+    spawn.emitData('Session ID: ' + imported + '\nprivate-redraw-before-refresh')
+    // Refresh the cached lock inventory without waiting for the periodic scan.
+    await h.bindingReader(tab.id).read(tab.lastSessionId!, undefined, true)
+    await h.refreshRecords(tab.id)
+    assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === tab.id)?.lastSessionId, imported)
+    spawn.emitData('private-redraw-after-refresh')
+    await h.request('desktop:close-tab', tab.id)
+    await checkPrivateRedraws(root, true)
+  }))
+
+test('agent switch protects native History after persistent save failure and cancellation across restart', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'claude' })
+    const review = await previewSwitch(h, source.activeTabId!)
+    const blockSave = () => h.holdDesktopConfigWrite(config => !!config.protectedSessionIds?.length, async () => {
+      blockSave()
+      throw new Error('ENOSPC')
+    })
+    blockSave()
+    assert.equal((await startSwitch(h, review, 'copilot')).retry, true)
+    const id = capture.ids[0]!
+    await storeHistoryFixture(root, id)
+    await h.request('desktop:cancel-agent-switch', review.token)
+    await h.resetRuntimeForColdStartForTest()
+    const saved = await readDesktopConfig(join(root, 'desktop.json'))
+    assert.equal(saved.pendingCopilotImports?.length, 1)
+    assert.equal(saved.protectedSessionIds, undefined)
+    h.holdDesktopConfigWrite(() => false, async () => {})
+    await h.runStartupConfigAndSweepForTest()
+    await checkNativeHistoryPrivacy(h, root, id)
   }))
 
 test('agent switch keeps Claude side chat forks private while unrelated tabs still log', () =>

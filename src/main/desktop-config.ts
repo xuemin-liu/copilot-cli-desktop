@@ -39,6 +39,8 @@ export interface DesktopConfig extends CliUpdatePreferences {
   sessionArchive?: unknown
   /** Transferred conversations and their forks can outlive the tab and archive. Never log their terminal redraws. */
   protectedSessionIds?: string[]
+  /** Saved before Copilot creates a native copy whose ID we cannot know in advance. */
+  pendingCopilotImports?: string[]
   activeProfileId: string | null
   lastRunVersion: string | null
   rollbackVersion: string | null
@@ -581,6 +583,8 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     profiles,
     ...(Object.hasOwn(value, 'sessionArchive') ? { sessionArchive: value.sessionArchive } : {}),
     ...(Array.isArray(value.protectedSessionIds) ? { protectedSessionIds: value.protectedSessionIds.filter(
+      (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
+    ...(Array.isArray(value.pendingCopilotImports) ? { pendingCopilotImports: value.pendingCopilotImports.filter(
       (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
     activeProfileId: activeProfile?.id ?? null,
     lastRunVersion: typeof value.lastRunVersion === 'string' && /^[0-9A-Za-z.+-]{1,50}$/.test(value.lastRunVersion)

@@ -3543,6 +3543,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab?.lastSessionId && isProtectedSession(wiredTab.lastSessionId)) switchRecipients.add(id)
+  if (!wiredTab?.cli && desktopConfig.pendingCopilotImports?.length && !session.freshCopilotLaunch) switchRecipients.add(id)
   if (wiredTab && usesHostCliQuota(wiredTab)) {
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
@@ -3666,14 +3667,25 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     tabsState = touchTab(tabsState, id)
     scheduleActivityBroadcast()
     // The PTY emits the redraw before parsing its session banner, which may span several chunks.
-    if (!awaitingResumeId && !switchRecipients.has(id)) observe(sessionLogs.write(id, chunk), 'Could not write session log')
+    const draft = otherInput?.draft ?? promptDrafts.get(id)
+    if (draft?.awaitingConversation && (desktopConfig.protectedSessionIds?.length || desktopConfig.pendingCopilotImports?.length)) {
+      awaitingResumeId = true
+    }
+    if (!awaitingResumeId && !switchRecipients.has(id)) {
+      observe(sessionLogs.write(id, chunk), 'Could not write session log')
+    }
     const window = terminalWindow(id)
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-output', { tabId: id, data: chunk, sequence })
   })
   session.on('session-id', (sessionId: string) => {
     if (managedTabs.get(id)?.session !== session) return
     if (sessionId && isProtectedSession(sessionId)) switchRecipients.add(id)
-    if (isForkSessionId(sessionId)) awaitingResumeId = false
+    if (!wiredTab?.cli && desktopConfig.pendingCopilotImports?.length) switchRecipients.add(id)
+    if (isForkSessionId(sessionId)) {
+      awaitingResumeId = false
+      const draft = otherCliInput.get(id)?.draft ?? promptDrafts.get(id)
+      draft?.conversationIdentified()
+    }
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
     if (previous !== sessionId) transferGrants.delete(session)
     if (previous && previous !== sessionId) {
@@ -5115,11 +5127,12 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
     if (!supportsSessionFork(state.resolution.version)) throw new Error('Side chat needs Copilot CLI 1.0.82 or newer. Update Copilot CLI and restart this tab.')
     const sessionTitle = title.trim().slice(0, 120) || `Side: ${tab.title}`.slice(0, 120)
     const plan = await buildSessionSpawnPlan(profile, 'auto-resume', sourceSessionId, [], null, sessionTitle)
-    const protectFork = switchRecipients.has(tabId) || isProtectedSession(sourceSessionId)
-    if (protectFork) assertProtectionWritable()
+    const protectFork = switchRecipients.has(tabId) || isProtectedSession(sourceSessionId) || !!desktopConfig.pendingCopilotImports?.length
+    const operation = protectFork ? randomUUID() : undefined
+    if (operation) await beginCopilotCopy(operation)
     const forkId = await forkSessionSnapshot(state.resolution, plan.cwd, { ...process.env, ...plan.env }, sourceSessionId, sessionTitle)
     try {
-      if (protectFork) await protectSession(forkId)
+      if (operation) await protectSession(forkId, operation)
       return await createSessionTab(profile, 'auto-resume', forkId, [], null, sessionTitle, { sideChat: true, sideParentTabId: tabId })
     } catch (error) {
       // Never delete copied history after an ambiguous launch failure. The
@@ -12936,11 +12949,35 @@ function rememberProtectedSession(id: string): void {
   if (!isProtectedSession(id)) (desktopConfig.protectedSessionIds ??= []).push(id.toLowerCase())
 }
 
-function protectSession(id: string): Promise<void> {
+function clearPendingCopy(operation: string): void {
+  if (!desktopConfig.pendingCopilotImports) return
+  desktopConfig.pendingCopilotImports = desktopConfig.pendingCopilotImports.filter(value => value !== operation)
+  if (!desktopConfig.pendingCopilotImports.length) delete desktopConfig.pendingCopilotImports
+}
+
+async function beginCopilotCopy(operation: string, recheck?: () => Promise<unknown>): Promise<void> {
+  // Copilot assigns the ID after writing the transcript. If the process or disk fails in between,
+  // the last successful settings snapshot must still protect resumes of the unknown ID.
+  await persistConfig(() => {
+    const pending = desktopConfig.pendingCopilotImports ??= []
+    if (!pending.includes(operation)) pending.push(operation)
+  }, () => clearPendingCopy(operation))
+  try { await recheck?.() }
+  catch (error) {
+    // The source changed before the CLI received anything. No unknown copy can exist.
+    await persistConfig(() => clearPendingCopy(operation))
+    throw error
+  }
+}
+
+function protectSession(id: string, operation?: string): Promise<void> {
   // Protect concurrent opens even while another settings write is in flight. Reapply to the queued
   // snapshot so a changed config retains the ID and a blocked write rejects the launch.
   rememberProtectedSession(id)
-  return persistConfig(() => rememberProtectedSession(id))
+  return persistConfig(() => {
+    rememberProtectedSession(id)
+    if (operation) clearPendingCopy(operation)
+  })
 }
 
 function protectHistoryRedraws(id: string): boolean {
@@ -13108,11 +13145,12 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       // Validate the complete interactive settings in Linux before any native import or paid turn.
       await client.call({ op: 'launch', session: { cli, id: null, resumeMode: 'new', title,
         preset: profile.permissionPreset, launch: { ...profile.launch, worktree: false }, config: destination.config } }, current)
-      await check(folder.cwd)
+      if (cli === 'copilot' && !pending.id) await beginCopilotCopy(destination.operation, () => check(folder.cwd))
+      else await check(folder.cwd)
       const result = await client.call({ op: 'switch-create', source, revision, destination,
         ...(pending.id ? { existingId: pending.id } : {}) }, current)
       remember(result.id)
-      await protectSession(result.id)
+      await protectSession(result.id, destination.operation)
       if (result.verified !== true) throw new Error('The Linux destination could not be verified.')
     } else {
       if (cli === 'copilot') {
@@ -13123,12 +13161,13 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       }
       const program = await switchProgram(cli, folder.cwd)
       const beforeSend = async () => {
-        await check(folder.cwd)
+        if (cli === 'copilot') await beginCopilotCopy(destination.operation, () => check(folder.cwd))
+        else await check(folder.cwd)
         if (cli === 'antigravity') finishImport = beginAntigravityImport(program)
       }
       if (!pending.id) remember(await createContinuation(program, history, destination, beforeSend, remember))
       if (!pending.id) throw new Error(staleSwitch)
-      await protectSession(pending.id)
+      await protectSession(pending.id, destination.operation)
       await verifyContinuation(program, history, destination, pending.id)
     }
   } finally { finishImport?.(!!pending.id) }
