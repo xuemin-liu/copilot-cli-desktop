@@ -8,6 +8,17 @@ user-invocable: true
 
 Deliver one task in one project workspace. State the current phase, the exact blocker when a gate fails, and the final PR status. Use the bundled `review-meeting` and `review-and-fix-pr` workflows and retain their consent and approval requirements. The packaged copies are available through `pr-poll.mjs --guide <skill>` in `COPILOT_DESKTOP_PR_TOOLS`.
 
+## When to stop and what to report
+
+Apply these rules at every phase. All existing delivery gates still apply.
+
+- If you cannot implement the request safely, you may stop. Never ship an unsafe implementation.
+- If the design fundamentally differs from the user's request, you must stop, even if reviewers approved the plan or PR.
+
+When stopping for either reason, explain the specific risk or mismatch. Follow the bundled workflows to end any active review meeting without agreement or stop any active PR reviewers. Leave any open PR unmerged, preserve the task branch, and report the status of the branch, PR and review sessions as applicable.
+
+In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known.
+
 ## Validation policy
 
 - Run only tests relevant to the changed functionality by default. Select specific test files or cases for the changed modules and their affected callers. After a minor review fix, rerun only tests affected by that fix.
