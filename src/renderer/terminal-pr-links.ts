@@ -1,4 +1,5 @@
-import type { IBufferCell, ILinkProvider, Terminal } from '@xterm/xterm'
+import type { IBuffer, IBufferCell, IBufferLine, ILinkProvider, Terminal } from '@xterm/xterm'
+import { SerializeAddon } from '@xterm/addon-serialize'
 import { parseTerminalPullUrl } from '../main/terminal-pr-preview-types.js'
 import { buildLogicalLine, REJECTED_OSC8_URI, scanLineForLinks } from './terminal-links.js'
 
@@ -9,11 +10,50 @@ interface OscLinkCore {
 
 /** xterm's public cell API omits OSC 8 identity. Keep this version-specific access in one place. */
 function oscId(cell: IBufferCell | undefined): number | null {
-  const id = (cell as (IBufferCell & { extended?: { urlId?: number } }) | undefined)?.extended?.urlId
+  const internal = cell as (IBufferCell & { hasExtendedAttrs?: () => boolean; extended?: { urlId?: number } }) | undefined
+  const id = internal?.extended?.urlId
+  if (typeof internal?.hasExtendedAttrs === 'function' && !internal.hasExtendedAttrs()) return 0
   return typeof id === 'number' ? id : null
 }
 
-export function installTerminalPullLinks(terminal: Terminal): (() => string[]) | null {
+/** SerializeAddon omits OSC 8 attributes. Its string serializer writes each cell's getChars() verbatim,
+ * so a temporary buffer facade can supply the missing OSC delimiters only for linked cells.
+ * The facade changes serializer-owned cell objects, never live buffer lines or terminal attributes. */
+function serializeWithPullLinks(terminal: Terminal, linkUri: (id: number) => string | undefined): string {
+  const wrapBuffer = (buffer: IBuffer): IBuffer => {
+    const facade: IBuffer = Object.create(buffer)
+    facade.getLine = row => {
+      const line = buffer.getLine(row)
+      if (!line) return undefined
+      const wrapped: IBufferLine = Object.create(line)
+      wrapped.getCell = (column, reuse) => {
+        const cell = line.getCell(column, reuse)
+        if (!cell) return undefined
+        const id = oscId(cell)
+        const original = Object.getPrototypeOf(cell).getChars as IBufferCell['getChars']
+        cell.getChars = () => {
+          const text = original.call(cell)
+          if (!text || id === 0) return text
+          const uri = (id === null ? null : parseTerminalPullUrl(linkUri(id)))?.url ?? REJECTED_OSC8_URI
+          return `\u001b]8;id=desktop-restore;${uri}\u001b\\${text}\u001b]8;;\u001b\\`
+        }
+        return cell
+      }
+      return wrapped
+    }
+    return facade
+  }
+  const facade: Terminal = Object.create(terminal)
+  const buffers = terminal.buffer
+  Object.defineProperty(facade, 'buffer', { value: {
+    normal: wrapBuffer(buffers.normal), alternate: wrapBuffer(buffers.alternate), active: buffers.active,
+  } })
+  const serializer = new SerializeAddon()
+  serializer.activate(facade)
+  return serializer.serialize({ scrollback: 0, excludeModes: true })
+}
+
+export function installTerminalPullLinks(terminal: Terminal): { visible: () => string[]; serializeSnapshot: () => string } | null {
   const core = (terminal as unknown as { _core?: OscLinkCore })._core
   const links = core?._oscLinkService
   const providers = core?._linkProviderService?.linkProviders
@@ -26,7 +66,7 @@ export function installTerminalPullLinks(terminal: Terminal): (() => string[]) |
     callback(accepted?.length ? accepted : undefined)
   }) }
 
-  return () => {
+  const visible = () => {
     const buffer = terminal.buffer.active
     const targets = new Set<string>()
     const add = (url: unknown) => {
@@ -67,4 +107,5 @@ export function installTerminalPullLinks(terminal: Terminal): (() => string[]) |
     }
     return [...targets]
   }
+  return { visible, serializeSnapshot: () => serializeWithPullLinks(terminal, id => links.getLinkData(id)?.uri) }
 }

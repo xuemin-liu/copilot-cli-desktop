@@ -3,19 +3,20 @@ import { createPortal } from 'react-dom'
 import type { TerminalPullPreview as PullResult } from '../../main/terminal-pr-preview-types.js'
 
 export const TERMINAL_PULL_PREVIEW_MODAL = 'terminal-pull-preview-modal'
+export const terminalPullActionSlot = (tabId: string): string => `terminal-pull-action-${tabId}`
 
 export type PullPreviewView = { links: string[] } | { url: string; result: PullResult | null }
 
-export function TerminalPullPreview({ view, onSelect, onClose }: { view: PullPreviewView; onSelect: (url: string) => void; onClose: () => void }): JSX.Element {
+export function TerminalPullPreview({ view, onSelect, onClose, changeFocus }: { view: PullPreviewView; onSelect: (url: string) => void; onClose: () => void; changeFocus: (action: () => void) => void }): JSX.Element {
   const titleId = useId()
   const dialog = useRef<HTMLDialogElement>(null)
   const close = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     const node = dialog.current!
-    node.showModal()
-    return () => node.close()
+    changeFocus(() => node.showModal())
+    return () => changeFocus(() => node.close())
   }, [])
-  useEffect(() => { close.current?.focus() }, [view])
+  useEffect(() => { changeFocus(() => close.current?.focus()) }, [view])
   return createPortal(<dialog ref={dialog} className="input-dialog terminal-pull-dialog" aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); onClose() }}>
     <h2 id={titleId}>Preview GitHub PR</h2>

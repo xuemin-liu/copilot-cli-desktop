@@ -2,6 +2,12 @@ import { isAbsolute } from 'node:path'
 import { runGithubRead } from './background-exec.js'
 import { findWindowsExecutable } from './resolve-copilot.js'
 import { findPosixExecutable } from './posix-executables.js'
+import { inspectGitEntry, resolveLinkedWorktree } from './git-discovery.js'
+import { realPathNative } from './real-path.js'
+import { isLocalFilesystemPath } from './external-targets.js'
+import { ceilingDirectories } from './git-env.js'
+import type { GitRunner } from './git-runner.js'
+import { githubRemoteRepository } from './workflow-github.js'
 import type { TerminalPullPreview, TerminalPullTarget } from './terminal-pr-preview-types.js'
 
 const query = `query TerminalPullPreview($owner: String!, $repo: String!, $number: Int!) {
@@ -23,6 +29,28 @@ export async function authorizeTerminalPullPreview(target: TerminalPullTarget, i
   if (repository === `${target.owner}/${target.repository}`.toLowerCase()) return true
   if (!await confirm(repository) || !isCurrent()) return false
   return await workspaceRepository() === repository && isCurrent()
+}
+
+/** Inspect the local Git entry before allowing Git to discover an origin for same-repository consent. */
+export async function terminalPullRepository(folder: string | null, worktreePath: string | undefined, signal: AbortSignal,
+  getRunner: () => Promise<Pick<GitRunner, 'run'> | null>): Promise<string | null> {
+  if (!folder || !isAbsolute(folder) || !isLocalFilesystemPath(folder)) return null
+  let cwd = await realPathNative(folder).catch(() => null)
+  if (!cwd || !isLocalFilesystemPath(cwd)) return null
+  if (worktreePath) {
+    const linked = await resolveLinkedWorktree(cwd, worktreePath).catch(() => null)
+    if (!linked || linked.issue) return null
+    cwd = linked.root
+  }
+  const entry = await inspectGitEntry(cwd).catch(() => null)
+  if (!entry || entry.issue || signal.aborted) return null
+  const runner = await getRunner()
+  if (!runner || signal.aborted) return null
+  const ceiling = ceilingDirectories(cwd)
+  const origin = await runner.run({ cwd, args: ['remote', 'get-url', 'origin'], kind: 'read', timeoutMs: 8_000, maxStdoutBytes: 8_192, signal,
+    environment: { extra: ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {} } }).catch(() => null)
+  return origin?.exitCode === 0 && !origin.stdoutTruncated && !origin.cancelled && !origin.timedOut
+    ? githubRemoteRepository(origin.stdout.toString('utf8').trim()) : null
 }
 
 function record(value: unknown): Record<string, unknown> | null {

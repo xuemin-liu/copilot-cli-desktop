@@ -5,6 +5,7 @@ import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab 
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { terminalPullActionSlot } from './TerminalPullPreview.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
 import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
@@ -45,6 +46,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} detached />}
       {toolsControl}
+      <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
       {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>}
       <CodexTerminalControl tab={tab} onError={setToolError} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}

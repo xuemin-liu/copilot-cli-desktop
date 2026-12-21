@@ -5,6 +5,7 @@ import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { terminalPullActionSlot } from './TerminalPullPreview.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
 import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
@@ -165,6 +166,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 {(tab.worktree ?? tab.wslWorktree) && <span className="session-worktree-chip" title={`Worktree ${(tab.worktree ?? tab.wslWorktree)!.path}`}>⎇ {(tab.worktree ?? tab.wslWorktree)!.branch ?? (tab.worktree ?? tab.wslWorktree)!.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
               {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} />)}

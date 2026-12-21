@@ -31,9 +31,12 @@ if (!process.versions.electron) {
         window.setActive = setActive;
         window.setStopped = setStopped;
         const showBar = stopped !== false;
-        return <div className={showBar ? 'session-terminal session-terminal-with-bar' : 'session-terminal'} style={{ height: '100vh' }}>
+        return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
+          <header className="session-pane-header"><span id="terminal-pull-action-tab-1" className="terminal-pull-action-slot" /></header>
+          <div className={showBar ? 'session-terminal session-terminal-with-bar' : 'session-terminal'}>
           <TerminalPane tabId="tab-1" active={active} stopped={stopped === true} sessionProcessId={1} />
           {showBar && <SessionStoppedNotice tab={{ status: 'crashed', remote: false }} hasText focused={false} onRestart={() => { window.restarted = true; }} onShowLog={() => {}} />}
+          </div>
         </div>;
       }
       createRoot(document.getElementById('root')).render(<StrictMode><Fixture /></StrictMode>);
@@ -86,6 +89,7 @@ if (!process.versions.electron) {
       return new Promise(resolve => { finishPull = resolve })
     })
     ipcMain.handle('desktop:cancel-terminal-pr-preview', (_event, tabId, id) => { cancelledPulls.push({ tabId, id }) })
+    ipcMain.handle('desktop:copy-text', () => undefined)
     ipcMain.handle('desktop:open-file', async (_event, source, text, location) => {
       calls.push({ type: 'path', tabId: source.tabId, text, ...(location && Object.keys(location).length ? { location } : {}) })
       if (mode === 'missing') return { ok: false, reason: 'missing' }
@@ -483,13 +487,21 @@ if (!process.versions.electron) {
 
       const pull = number => `https://github.com/org/repo/pull/${number}`
       window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 5, data: '\u001b[3J\u001b[2J\u001b[H' + [
+        ' '.repeat(wrapCols - 10) + hyperlink('Details', 'https://example.com/details'),
         pull(1), hyperlink('Review this PR', pull(2)), hyperlink(pull(3), pull(4)),
         hyperlink(pull(5), 'https://example.com/'), hyperlink(pull(6), 'file://server/share'),
       ].join('\r\n') })
       await until(() => ui(`document.querySelector('.xterm-rows').textContent.includes(${JSON.stringify(pull(6))})`), 'PR links shown')
+      await clickLink('Details')
+      assert.deepEqual(calls.pop(), { type: 'url', text: 'https://example.com/details' }, 'right-aligned first-row link opens below the toolbar')
+      window.show()
+      window.focus()
+      await until(() => ui('document.hasFocus()'), 'focused Electron document')
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 6, data: '\u001b[?1004h' })
+      await ui('document.querySelector(".xterm-helper-textarea").focus()')
+      await delay(100)
       written.length = 0
       sizes.length = 0
-      await ui('document.querySelector(".xterm-helper-textarea").focus()')
       const modifiers = [process.platform === 'darwin' ? 'meta' : 'control', 'shift']
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'P', modifiers })
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'P', modifiers })
@@ -514,12 +526,36 @@ if (!process.versions.electron) {
       finishPull({ kind: 'ready', title: 'Current PR', state: 'draft', head: 'b'.repeat(40), checks: 'unknown' })
       await until(() => ui('document.querySelector(".terminal-pull-dialog").textContent.includes("Current PR")'), 'preview metadata')
       assert.match(await ui('document.querySelector(".terminal-pull-dialog").textContent'), /Current PR head.*Unknown/)
+      assert.equal(await ui('document.querySelector(".terminal-pull-details code").innerText'), 'b'.repeat(40), 'head SHA renders verbatim')
       await ui('window.setActive(false)')
       await until(() => ui('document.querySelector(".terminal-pull-dialog") === null'), 'deactivation closes preview')
       await ui('window.setActive(true)')
       await until(() => ui('document.querySelector(".terminal-pull-action") !== null'), 'reactivated terminal')
       await clickLink(pull(6))
       assert.deepEqual(calls.pop(), { type: 'url', text: pull(6) }, 'rejected OSC link retains ordinary visible URL opening')
+
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 7, data: '\u001b[?1004l\u001b[3J\u001b[2J\u001b[H' + [
+        hyperlink(pull(123), pull(456)), hyperlink(pull(789), 'file://server/share'), pull(111),
+      ].join('\r\n') })
+      await until(() => ui(`document.querySelector('.xterm-rows').textContent.includes(${JSON.stringify(pull(123))})`), 'clipboard recovery PR label')
+      const right = await locate(pull(123))
+      window.webContents.sendInputEvent({ type: 'mouseDown', button: 'right', clickCount: 1, ...right })
+      window.webContents.sendInputEvent({ type: 'mouseUp', button: 'right', clickCount: 1, ...right })
+      const rowCount = await ui('document.querySelectorAll(".xterm-rows > div").length')
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 8,
+        data: '\u001b]52;c;Y29weQ==\u0007\u001b[H' + Array.from({ length: rowCount }, (_, row) => `\u001b[${row + 1};1H\u001b[2K`).join('') + '\u001b[Hcopied to clipboard' })
+      await delay(350)
+      await until(() => ui(`document.querySelector('.xterm-rows').textContent.includes(${JSON.stringify(pull(123))})`), 'clipboard recovery restores label')
+      await ui('document.querySelector(".terminal-pull-action").click()')
+      await until(() => ui('document.querySelector(".terminal-pull-dialog[open]") !== null'), 'picker after clipboard restoration')
+      assert.deepEqual((await ui('Array.from(document.querySelectorAll(".terminal-pull-targets button"), b => b.textContent)')).sort(), [pull(456), pull(111)].sort(), 'clipboard restoration preserves actual PR destinations and plain links, excluding rejected labels')
+      await ui('document.querySelector(".terminal-pull-dialog .input-dialog-actions button").click()')
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 9, data: '\u001b[2J\u001b[H' + pull(777) })
+      await until(() => ui(`document.querySelector('.xterm-rows').textContent.includes(${JSON.stringify(pull(777))})`), 'new plain PR after restoration')
+      await ui('document.querySelector(".terminal-pull-action").click()')
+      await until(() => ui('document.querySelector(".terminal-pull-targets button") !== null'), 'new plain PR is previewable')
+      assert.deepEqual(await ui('Array.from(document.querySelectorAll(".terminal-pull-targets button"), b => b.textContent)'), [pull(777)])
+      await ui('document.querySelector(".terminal-pull-dialog .input-dialog-actions button").click()')
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')

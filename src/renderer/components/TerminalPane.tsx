@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
+import { createPortal } from 'react-dom'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SerializeAddon } from '@xterm/addon-serialize'
@@ -21,7 +22,7 @@ import {
   type TerminalLinkTarget,
 } from '../terminal-links.js'
 import { installTerminalPullLinks } from '../terminal-pr-links.js'
-import { TerminalPullPreview, TERMINAL_PULL_PREVIEW_MODAL, type PullPreviewView } from './TerminalPullPreview.js'
+import { TerminalPullPreview, TERMINAL_PULL_PREVIEW_MODAL, terminalPullActionSlot, type PullPreviewView } from './TerminalPullPreview.js'
 import { LinkClickGate } from '../terminal-link-click.js'
 import { ClipboardWriteGate, decodeOsc52ClipboardWrite, stripOsc52Commands } from '../osc52-clipboard.js'
 import {
@@ -85,6 +86,11 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
   const [pullView, setPullView] = useState<PullPreviewView | null>(null)
   const pullOpen = useRef(false)
   const pullRequest = useRef<string | null>(null)
+  const previewFocusTransition = useRef(false)
+  const changePreviewFocus = (action: () => void): void => {
+    previewFocusTransition.current = true
+    try { action() } finally { previewFocusTransition.current = false }
+  }
   const session = useRef({ active, focused, stopped, sessionProcessId, workspaceId })
   session.current = { active, focused, stopped, sessionProcessId, workspaceId }
   const setPullOpen = (open: boolean): void => {
@@ -98,7 +104,9 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     if (pullOpen.current) setPullOpen(false)
     setPullView(null)
     if (restoreFocus && session.current.active && session.current.focused && !session.current.stopped) {
-      requestAnimationFrame(() => { if (!pullOpen.current && session.current.active && session.current.focused && !session.current.stopped) terminalRef.current?.focus() })
+      requestAnimationFrame(() => {
+        if (!pullOpen.current && session.current.active && session.current.focused && !session.current.stopped) changePreviewFocus(() => terminalRef.current?.focus())
+      })
     }
   }
   const openPullPicker = (): void => {
@@ -221,7 +229,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
 
     const clipboardRedraw = new ClipboardRedrawRecovery({
       captureSnapshot: () => normalizeClipboardSnapshot(
-        serializeAddon.serialize({ scrollback: 0, excludeModes: true }),
+        pullLinkAdapter?.serializeSnapshot() ?? serializeAddon.serialize({ scrollback: 0, excludeModes: true }),
       ),
       beginSynchronizedOutput: () => {
         // This runs during the input event, before the gesture reaches the PTY.
@@ -284,13 +292,14 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
       return false
     })
 
-    pullLinks.current = installTerminalPullLinks(terminal)
+    const pullLinkAdapter = installTerminalPullLinks(terminal)
+    pullLinks.current = pullLinkAdapter?.visible ?? null
     const preserveRejected = Boolean(pullLinks.current)
     setPullAvailable(preserveRejected)
     const osc8Filter = new Osc8LinkFilter(preserveRejected)
     // Reject unsupported OSC 8 destinations before xterm claims their cell range, so visible paths still fall back to scanLineForLinks.
     const osc8Disposable = terminal.parser.registerOscHandler(8, (data) => !isSupportedOsc8Payload(data)
-      && !(preserveRejected && data === `;${REJECTED_OSC8_URI}`))
+      && !(preserveRejected && (data === `;${REJECTED_OSC8_URI}` || data === `id=desktop-restore;${REJECTED_OSC8_URI}`)))
 
     const writePtyOutput = (data: string): void => {
       terminal.write(osc8Filter.filter(data), () => {
@@ -474,6 +483,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
       )
     }
     terminal.onData((produced) => {
+      // Native dialog/terminal focus changes are synchronous. Other focus reports still reach the CLI.
+      if (previewFocusTransition.current && (produced === '\u001b[I' || produced === '\u001b[O')) return
       for (const data of linkClick.filter(produced)) sendInput(data)
     })
 
@@ -595,13 +606,14 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     return () => cancelAnimationFrame(frame)
   }, [stopped, active])
 
+  const actionSlot = document.getElementById(terminalPullActionSlot(tabId))
   return <div className={`terminal-pane${active ? ' terminal-pane-active' : ''}`}>
     {active && linkNotice && <OperationError message={linkNotice.message} tone={linkNotice.tone} className="terminal-link-error"
       onDismiss={() => { linkRequestRef.current++; setLinkNotice(null) }} />}
     {active && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
-    {active && focused && pullAvailable && <button type="button" className="terminal-pull-action" onClick={openPullPicker}
-      title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}>Preview GitHub PR</button>}
-    {active && focused && pullView && <TerminalPullPreview view={pullView} onSelect={selectPull} onClose={() => closePull(true)} />}
+    {active && focused && pullAvailable && actionSlot && createPortal(<button type="button" className="terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
+      title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}>Preview GitHub PR</button>, actionSlot)}
+    {active && focused && pullView && <TerminalPullPreview view={pullView} onSelect={selectPull} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
     <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
   </div>
 }

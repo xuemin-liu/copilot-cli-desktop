@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { parseTerminalPullUrl } from './terminal-pr-preview-types.js'
-import { authorizeTerminalPullPreview, decodePullPreview, readTerminalPullPreview } from './terminal-pr-preview.js'
+import { authorizeTerminalPullPreview, decodePullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
 
 const url = 'https://github.com/example/repo/pull/609'
 const target = parseTerminalPullUrl(url)!
@@ -76,4 +79,33 @@ test('cross-repository and unknown workspace require consent bound to current wo
   current = false
   assert.equal(await authorizeTerminalPullPreview(target, () => current, workspace, confirm), false)
   assert.equal(prompts, 1)
+})
+
+test('repository discovery refuses linked or unsafe Git entries before invoking Git', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'terminal-pr-preview-'))
+  try {
+    const workspace = join(root, 'workspace')
+    const other = join(root, 'other')
+    await mkdir(workspace)
+    await mkdir(other)
+    let reads = 0
+    const runner = async () => ({ run: async () => {
+      reads++
+      return { exitCode: 0, stdout: Buffer.from('https://github.com/example/repo.git'), stderr: '', stdoutTruncated: false, cancelled: false, timedOut: false, durationMs: 1 }
+    } })
+    const signal = new AbortController().signal
+    await symlink(other, join(workspace, '.git'), process.platform === 'win32' ? 'junction' : 'dir')
+    assert.equal(await terminalPullRepository(workspace, undefined, signal, runner), null)
+    assert.equal(reads, 0)
+    await rm(join(workspace, '.git'), { recursive: true, force: true })
+    await mkdir(join(workspace, '.git', 'objects', 'info'), { recursive: true })
+    if (process.platform === 'win32') {
+      await writeFile(join(workspace, '.git', 'objects', 'info', 'alternates'), '\\\\server\\share\\objects\n')
+      assert.equal(await terminalPullRepository(workspace, undefined, signal, runner), null)
+      assert.equal(reads, 0)
+      await rm(join(workspace, '.git', 'objects', 'info', 'alternates'))
+    }
+    assert.equal(await terminalPullRepository(workspace, undefined, signal, runner), 'example/repo')
+    assert.equal(reads, 1)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

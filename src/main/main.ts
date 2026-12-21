@@ -18,8 +18,7 @@ import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sand
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
-import { authorizeTerminalPullPreview, readTerminalPullPreview } from './terminal-pr-preview.js'
-import { ceilingDirectories } from './git-env.js'
+import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
@@ -2538,23 +2537,6 @@ function terminalPullContext(event: IpcMainInvokeEvent, tabId: string) {
   // Only the Desktop's chosen launch folder can establish the repository. The running CLI can report any sessionCwd.
   const folder = !tab.remote && !profile.general && !profile.wsl ? profile.path : null
   return { tab, folder, identity: JSON.stringify([profile.id, profile.path, profile.wsl, profile.general, tab.processId, tab.status, tab.launchWorktreePath, tab.remote, tab.wslDistro, documentId]) }
-}
-
-async function terminalPullRepository(context: NonNullable<ReturnType<typeof terminalPullContext>>, signal: AbortSignal): Promise<string | null> {
-  if (!context.folder) return null
-  let cwd = context.folder
-  if (context.tab.launchWorktreePath) {
-    const linked = await resolveLinkedWorktree(cwd, context.tab.launchWorktreePath).catch(() => null)
-    if (!linked || linked.issue) return null
-    cwd = linked.root
-  }
-  const runner = await meetingGitRunner()
-  if (!runner || signal.aborted) return null
-  const ceiling = ceilingDirectories(cwd)
-  const origin = await runner.run({ cwd, args: ['remote', 'get-url', 'origin'], kind: 'read', timeoutMs: 8_000, maxStdoutBytes: 8_192, signal,
-    environment: { extra: ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {} } }).catch(() => null)
-  return origin?.exitCode === 0 && !origin.stdoutTruncated && !origin.cancelled && !origin.timedOut
-    ? githubRemoteRepository(origin.stdout.toString('utf8').trim()) : null
 }
 
 function terminalWindow(tabId: string): BrowserWindow | null {
@@ -16325,7 +16307,8 @@ ipcMain.handle('desktop:terminal-pr-preview', async (event, tabId: unknown, id: 
   const destroyed = () => controller.abort()
   event.sender.once('destroyed', destroyed)
   try {
-    const authorized = await authorizeTerminalPullPreview(target, current, () => terminalPullRepository(context, controller.signal), async repository => {
+    const authorized = await authorizeTerminalPullPreview(target, current,
+      () => terminalPullRepository(context.folder, context.tab.launchWorktreePath, controller.signal, meetingGitRunner), async repository => {
       const owner = BrowserWindow.fromWebContents(event.sender)
       if (!owner) return false
       const consent = await dialog.showMessageBox(owner, {
