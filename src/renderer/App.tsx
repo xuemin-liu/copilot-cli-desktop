@@ -28,7 +28,7 @@ import { regularTabCount, resolvePeekHostAndTab, visibleSessionTabs } from '../m
 import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActivatedTab, resolveCloseShortcutAction, sessionPaneTabs } from './peek-state.js'
 import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
-import { MAX_SESSION_TITLE_CHARS, newSessionStartIn, worktreeNamePrefix } from '../main/session-name.js'
+import { MAX_SESSION_TITLE_CHARS, newSessionStartIn, offersExistingWorktrees, worktreeNamePrefix } from '../main/session-name.js'
 import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
@@ -426,10 +426,28 @@ export function App(): JSX.Element {
   const newSessionOther = newSessionCli !== 'copilot'
   const newSessionFresh = inputDialog?.kind === 'new-session' && (inputDialog.attachments || newSessionOther)
     || newSessionProfile?.defaultResumeMode === 'new' || newSessionProfile?.defaultResumeMode === 'auto-resume'
+  // The project's existing worktrees, read each time the dialog opens for it and when the CLI changes whether they are
+  // offered; empty while they are read, when there are none and when they cannot be read. A list from an earlier opening
+  // is never shown again: a worktree chosen from it could be missing from the new one.
+  const [projectWorktrees, setProjectWorktrees] = useState<{ profileId: string; items: SessionWorktreeInfo[] } | null>(null)
+  const newSessionProfileId = inputDialog?.kind === 'new-session'
+    && offersExistingWorktrees({ wsl: Boolean(newSessionProfile?.wsl), fresh: Boolean(newSessionFresh) }) ? newSessionProfile?.id ?? null : null
+  useEffect(() => {
+    setProjectWorktrees(null)
+    if (!newSessionProfileId) return
+    let stale = false
+    window.copilotDesktop.listSessionWorktrees(newSessionProfileId)
+      .then((items) => { if (!stale) setProjectWorktrees({ profileId: newSessionProfileId, items }) })
+      .catch(() => { if (!stale) setProjectWorktrees({ profileId: newSessionProfileId, items: [] }) })
+    return () => { stale = true }
+  }, [newSessionProfileId])
+  const newSessionWorktrees = newSessionProfileId && projectWorktrees?.profileId === newSessionProfileId ? projectWorktrees.items : []
   // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
+  // What the Start in list shows and what is sent both come from this, so an existing worktree the list no longer offers
+  // is neither shown as chosen nor started in.
   const newSessionStart = inputDialog?.kind === 'new-session' ? newSessionStartIn({
     wsl: Boolean(newSessionProfile?.wsl), fresh: Boolean(newSessionFresh), worktree: inputDialog.worktree, worktreePath: inputDialog.worktreePath,
-    defaultWorktree: !newSessionOther && Boolean(newSessionProfile?.launch?.worktree),
+    defaultWorktree: !newSessionOther && Boolean(newSessionProfile?.launch?.worktree), offered: newSessionWorktrees.map((worktree) => worktree.path),
   }) : null
   const newSessionExisting = newSessionStart?.existing ?? null
   const newSessionWorktree = newSessionStart?.newWorktree ?? false
@@ -441,18 +459,6 @@ export function App(): JSX.Element {
     const guid = newSessionProfile?.wsl?.guid
     return guid ? state.profiles.find((profile) => profile.wsl?.guid === guid && profile.wsl.root === path) ?? null : null
   }
-  // The project's existing worktrees, read when the dialog opens for it; empty when there are none or they cannot be read.
-  const [projectWorktrees, setProjectWorktrees] = useState<{ profileId: string; items: SessionWorktreeInfo[] } | null>(null)
-  const newSessionProfileId = newSessionStart?.offersExisting ? newSessionProfile?.id ?? null : null
-  useEffect(() => {
-    if (!newSessionProfileId) return
-    let stale = false
-    window.copilotDesktop.listSessionWorktrees(newSessionProfileId)
-      .then((items) => { if (!stale) setProjectWorktrees({ profileId: newSessionProfileId, items }) })
-      .catch(() => { if (!stale) setProjectWorktrees({ profileId: newSessionProfileId, items: [] }) })
-    return () => { stale = true }
-  }, [newSessionProfileId])
-  const newSessionWorktrees = newSessionProfileId && projectWorktrees?.profileId === newSessionProfileId ? projectWorktrees.items : []
   // Which CLIs are installed, looked up each time the dialog opens: one installed a moment ago is offered at once.
   const [sessionClis, setSessionClis] = useState<SessionCliChoice[] | null>(null)
   const newSessionOpen = inputDialog?.kind === 'new-session'
@@ -1260,7 +1266,7 @@ export function App(): JSX.Element {
                 <label htmlFor="new-session-start-in">Start in</label>
                 <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending || !newSessionFresh}
                   title={newSessionFresh ? undefined : 'This project resumes an earlier session, which keeps the folder it ran in.'}
-                  value={newSessionExisting !== null ? `existing:${newSessionExisting}` : newSessionWorktree ? 'new' : 'folder'}
+                  value={newSessionStart?.value ?? 'folder'}
                   onChange={(event) => {
                     const choice = event.target.value
                     setInputDialog(choice.startsWith('existing:')
@@ -1282,7 +1288,7 @@ export function App(): JSX.Element {
               <>
                 <label htmlFor="new-session-start-in">Start in</label>
                 <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending}
-                  value={newSessionWslExisting !== null ? `existing:${newSessionWslExisting}` : newSessionWslWorktree ? 'new' : 'folder'}
+                  value={newSessionStart?.value ?? 'folder'}
                   onChange={(event) => {
                     const choice = event.target.value
                     setInputDialog(choice.startsWith('existing:')
