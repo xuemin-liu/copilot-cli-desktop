@@ -7905,7 +7905,8 @@ test('a WSL tab saved in a worktree starts there only after Linux confirms the f
   assert.equal(written.some(tab => tab.launchWorktreePath !== undefined), false)
 }))
 
-test('a shell opened by a WSL worktree session keeps that folder when it is moved to the workspace, split or restarted', async () => fixture(async (h) => {
+// A WSL shell is opened on Windows only: elsewhere the request is refused before any folder is chosen.
+test('a shell opened by a WSL worktree session keeps that folder when it is moved to the workspace, split or restarted', { skip: process.platform !== 'win32' }, async () => fixture(async (h) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
   const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'default', 'continue')
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
