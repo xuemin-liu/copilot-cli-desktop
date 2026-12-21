@@ -25,7 +25,7 @@ import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } fro
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
-import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds } from './pr-review-limit.js'
+import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, isPrReviewerTimeoutMinutes } from './pr-review-limit.js'
 import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
@@ -76,6 +76,7 @@ export interface DesktopConfig extends CliUpdatePreferences {
   prVerificationMode: PrVerificationMode
   prReviewRoundLimit: boolean
   prReviewMaxRounds: number
+  prReviewerTimeoutMinutes: number
   tieredReview: TieredReviewSettings
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
@@ -93,7 +94,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
   'prVerificationMode' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -204,6 +205,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   prReviewRoundLimit: true,
   prVerificationMode: DEFAULT_PR_VERIFICATION,
   prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
+  prReviewerTimeoutMinutes: DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
   tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
   minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
@@ -614,6 +616,8 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     reviewerStartPrompt: value.reviewerStartPrompt === true,
     prReviewRoundLimit: value.prReviewRoundLimit !== false,
     prVerificationMode: isPrVerificationMode(value.prVerificationMode) ? value.prVerificationMode : DEFAULT_PR_VERIFICATION,
+    prReviewerTimeoutMinutes: isPrReviewerTimeoutMinutes(value.prReviewerTimeoutMinutes)
+      ? value.prReviewerTimeoutMinutes : DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
     prReviewMaxRounds: isPrReviewMaxRounds(value.prReviewMaxRounds) ? value.prReviewMaxRounds : DEFAULT_PR_REVIEW_ROUNDS,
     tieredReview: normalizeTieredReview(value.tieredReview) ?? DEFAULT_TIERED_REVIEW,
     showCliUsage: value.showCliUsage !== false,

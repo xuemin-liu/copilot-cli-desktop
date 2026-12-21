@@ -540,6 +540,9 @@ A meeting lets several sessions review one session's plan or local changes witho
   since they joined, read from each session's own usage records), with **Transcript** and **Stop**.
   A meeting pauses at its round limit (Settings, default 6) and asks whether to allow 3 more rounds. A round stops waiting
   for a reviewer after the round timeout (Settings, default 10 minutes).
+- **PR reviewer timeout** under Settings → Reviewers gives each pull request reviewer 1–120 minutes per round
+  (default 45). Changes apply to new rounds and retries. Setting `COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS` to a value
+  from 500 to 2147483647 milliseconds overrides this preference.
 - **Test evidence** in a GitHub PR reviewer run (including ended runs in the strip) uses the signed-in GitHub CLI
   on demand. It lists check runs and PR artifacts for the reviewed commit, with unassociated artifacts shown separately.
   Links open GitHub in your browser. A report alone cannot tell you whether tests passed, and checks can run without a report.

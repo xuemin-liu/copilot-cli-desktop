@@ -17,6 +17,8 @@ import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, i
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
+import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
+import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
@@ -286,7 +288,7 @@ import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, match
 import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
-import { isPrReviewMaxRounds, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
+import { isPrReviewMaxRounds, isPrReviewerTimeoutMinutes, prReviewerTimeoutOverrideMs, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import { isPrVerificationMode, PR_VERIFICATION_LABELS, type PrVerificationMode } from './pr-verification.js'
 import { clearVerificationCopies, startVerificationAttempt } from './pr-verification-session.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
@@ -2486,6 +2488,7 @@ function sessionWindowTitle(tab: DesktopSessionTab | undefined): string {
 
 function broadcastState(): void {
   activeFocusedPeekTabId()
+  for (const preview of terminalPullRequests.values()) if (!preview.current()) preview.controller.abort()
   const { main } = visibleSessionTabs(tabsState)
   if (main && !main.tempReviewer && !main.reviewer && !sessionWindows.has(main.id)) lastDockedToolSession.set(main.workspaceProfileId, main.id)
   projectToolService?.refreshConnections()
@@ -2520,6 +2523,21 @@ function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefin
 // state update. Ignore stale input/resize messages from the previous terminal.
 function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
   return terminalWindow(tabId)?.webContents === event.sender
+}
+
+const terminalPullRequests = new Map<string, { id: string; sender: IpcMainInvokeEvent['sender']; controller: AbortController; current: () => boolean }>()
+
+function terminalPullContext(event: IpcMainInvokeEvent, tabId: string) {
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  if (!tab || event.sender.isDestroyed() || !ownsSessionTerminal(event, tabId)) return null
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === tab.workspaceProfileId)
+  if (!profile) return null
+  const documentId = sessionWindowId(event.sender)
+  const activeId = documentId ? focusedDocumentReviewer(documentId) ?? documentId : activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
+  if (activeId !== tabId) return null
+  // Only the Desktop's chosen launch folder can establish the repository. The running CLI can report any sessionCwd.
+  const folder = !tab.remote && !profile.general && !profile.wsl ? profile.path : null
+  return { tab, folder, identity: JSON.stringify([profile.id, profile.path, profile.wsl, profile.general, tab.processId, tab.status, tab.launchWorktreePath, tab.remote, tab.wslDistro, documentId]) }
 }
 
 function terminalWindow(tabId: string): BrowserWindow | null {
@@ -3716,7 +3734,7 @@ function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempRev
   if (!needsVerdict && !seat.verification) return
   const expectedRound = group.round
   const snapshot = snapshotReviewerSeat(seat)
-  clearTempSeatTimer(seat)
+  // Keep the deadline armed until verification settles, even if exit cleanup or the forge stalls.
   if (lastSessionId) seat.lastSessionId = lastSessionId
   void (async () => {
     if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
@@ -7488,8 +7506,7 @@ async function resolveGitRevisionsForReview(
   }
 }
 
-const DEFAULT_TEMP_REVIEWER_TIMEOUT_MS = 45 * 60_000
-const tempSeatTimers = new Map<string, NodeJS.Timeout>()
+const tempSeatTimers = new Map<string, { timer: NodeJS.Timeout; finished: Promise<void>; finish: () => void }>()
 const tempGroupVerifyQueues = new Map<string, Promise<void>>()
 
 function tempSeatTimerKey(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): string {
@@ -7497,17 +7514,20 @@ function tempSeatTimerKey(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'gener
 }
 
 function clearTempSeatTimer(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): void {
-  const key = tempSeatTimerKey(seat)
+  clearTempSeatTimerByKey(tempSeatTimerKey(seat))
+}
+
+function clearTempSeatTimerByKey(key: string): void {
   const existing = tempSeatTimers.get(key)
   if (existing) {
-    clearTimeout(existing)
+    clearTimeout(existing.timer)
     tempSeatTimers.delete(key)
+    existing.finish()
   }
 }
 
-function configuredTempReviewerTimeoutMs(): number {
-  const raw = Number(process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS)
-  return Number.isFinite(raw) && raw >= 500 ? Math.round(raw) : DEFAULT_TEMP_REVIEWER_TIMEOUT_MS
+function reviewerTimeoutOverrideMs(): number | null {
+  return prReviewerTimeoutOverrideMs(process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS)
 }
 
 const tempSeatTabCloses = new Map<string, Promise<void>>()
@@ -7651,6 +7671,7 @@ async function reconcileTempReviewerSeatEvidence(
   // Snapshot the originating round & seat generation BEFORE waiting on the per-group verification queue!
   const expectedRound = eventContext?.expectedRound ?? group.round
   const expectedGeneration = eventContext?.expectedGeneration ?? seat.generation
+  const deadline = tempSeatTimers.get(tempSeatTimerKey(seat))
   const prev = tempGroupVerifyQueues.get(group.id) ?? Promise.resolve()
   let result: MeetingResponse = { ok: false, message: 'Verification skipped.' }
   const next = prev.catch(() => {}).then(async () => {
@@ -7667,7 +7688,10 @@ async function reconcileTempReviewerSeatEvidence(
       onClearTimer: clearTempSeatTimer,
       onBroadcast: broadcastState,
       loadEvidence: async () => {
-        const loaded = await loadForgeEvidenceForGroup(group)
+        // A stalled read must release the verification queue when its seat times out or is replaced.
+        const read = loadForgeEvidenceForGroup(group)
+        const loaded = deadline ? await Promise.race([read, deadline.finished]) : await read
+        if (!loaded) throw new Error('Reviewer verification ended.')
         requireDeliveryEvidence(group, loaded, group.head, group.base)
         if (!loaded.supported) return { supported: false }
         const verified = verifySeatOutcomeFromSnapshot({
@@ -7764,49 +7788,57 @@ function ensureInteractiveSeatReconciler(): void {
   interactiveSeatReconciler.unref?.()
 }
 
-function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSeat): void {
+function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSeat, timeoutMs: number): void {
   clearTempSeatTimer(seat)
   ensureInteractiveSeatReconciler()
   const expectedGen = seat.generation
   const expectedRound = group.round
-  const timeoutMs = configuredTempReviewerTimeoutMs()
   const key = tempSeatTimerKey(seat)
-  const timer = setTimeout(() => {
-    tempSeatTimers.delete(key)
-    void (async () => {
-      const isSeatStillActive = (): boolean => (
-        !shuttingDown()
-        && group.stage !== 'ended'
-        && group.round === expectedRound
-        && group.requiredSeats.get(seat.id) === seat
-        && seat.generation === expectedGen
-        && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
-        // A generation being replaced (by a round or a Retry) times out as nothing: its successor has its own timer.
-        && !tempSeatLaunchCancelled(seat)
-      )
-      if (!isSeatStillActive()) {
-        return
-      }
-      // Reconcile against PR host evidence first in case the reviewer already posted right before the deadline.
-      const checkRes = await reconcileTempReviewerSeatEvidence(group, seat, 'idle', {
-        expectedRound,
-        expectedGeneration: expectedGen,
-      }).catch(() => ({ ok: false }))
-      if (checkRes.ok || !isSeatStillActive()) {
-        return
-      }
-      tempReviewers.recordSeatOutcome(seat, 'timed-out', {
-        error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
-      })
-      broadcastState()
-      const snapshot = snapshotReviewerSeat(seat)
-      await stopAndCloseTempReviewerTabOnly(seat)
+  let finish!: () => void
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  const deadline = { timer: setTimeout(checkAtDeadline, timeoutMs), finished, finish }
+  deadline.timer.unref?.()
+  tempSeatTimers.set(key, deadline)
+
+  function stillActive(): boolean {
+    return tempSeatTimers.get(key) === deadline
+      && !shuttingDown()
+      && group.stage !== 'ended'
+      && group.round === expectedRound
+      && group.requiredSeats.get(seat.id) === seat
+      && seat.generation === expectedGen
+      && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
+      && !tempSeatLaunchCancelled(seat)
+  }
+
+  function checkAtDeadline(): void {
+    if (!stillActive()) return expire()
+    // Allow a last-minute post to count, but never wait indefinitely behind another seat or a slow forge.
+    deadline.timer = setTimeout(expire, Math.min(5_000, timeoutMs))
+    deadline.timer.unref?.()
+    void reconcileTempReviewerSeatEvidence(group, seat, 'idle', {
+      expectedRound, expectedGeneration: expectedGen,
+    }).then(expire, expire)
+  }
+
+  function expire(): void {
+    if (tempSeatTimers.get(key) !== deadline) return
+    const active = stillActive()
+    clearTempSeatTimerByKey(key)
+    if (!active) return
+    tempReviewers.recordSeatOutcome(seat, 'timed-out', {
+      error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
+    })
+    const launch = tempSeatLaunchesInFlight.get(seat)
+    if (launch) launch.cancel.timedOut = true
+    const snapshot = snapshotReviewerSeat(seat)
+    const closing = stopAndCloseTempReviewerTabOnly(seat)
+    broadcastState()
+    observe(closing.then(async () => {
       await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
       broadcastState()
-    })()
-  }, timeoutMs)
-  timer.unref?.()
-  tempSeatTimers.set(key, timer)
+    }), 'Could not clean up a timed-out PR reviewer')
+  }
 }
 
 /**
@@ -7815,6 +7847,7 @@ function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSea
  */
 interface TempSeatLaunchControl {
   cancelled: boolean
+  timedOut?: boolean
   controller: AbortController
 }
 
@@ -7869,6 +7902,8 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
   }), { encoding: 'utf8', mode: 0o600 })
   assertCurrent()
   const deferral = rememberMinorDeferral(group, round)
+  // Keep this round's budget and timer in sync even if Settings changes during launch.
+  const timeoutMs = reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000
   await writeFile(briefPath, buildReviewerBrief({
     tag: seat.tag,
     repository: group.repository,
@@ -7889,11 +7924,11 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
     verificationAttempt: verification.id,
     verificationMode: group.verificationMode,
     ...(verification.warning ? { verificationWarning: verification.warning } : {}),
-    timeoutMs: configuredTempReviewerTimeoutMs(),
+    timeoutMs,
     ...deferral,
   }), { encoding: 'utf8', mode: 0o600 })
   assertCurrent()
-  return { tools, seatStateDir, seatReceiptPath, briefPath, deferralRounds: deferral.minorDeferralRounds }
+  return { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs, deferralRounds: deferral.minorDeferralRounds }
 }
 
 async function launchTempReviewerSeat(
@@ -7951,7 +7986,7 @@ async function launchTempReviewerSeatNow(
   group: TempReviewerGroup,
   seat: TempReviewerSeat,
   profile: WorkspaceProfile,
-  cancel: { readonly cancelled: boolean; readonly controller: AbortController },
+  cancel: Readonly<TempSeatLaunchControl>,
   options?: { reuseArea?: boolean },
 ): Promise<void> {
   const expectedGeneration = seat.generation
@@ -7964,6 +7999,7 @@ async function launchTempReviewerSeatNow(
     || group.requiredSeats.get(seat.id) !== seat
     || seat.generation !== expectedGeneration
     || seat.lifecycle === 'stopped'
+    || cancel.timedOut === true
     || cancel.cancelled
   )
   if (isSeatCancelled()) throw new Error('Temporary review stopped')
@@ -8009,7 +8045,7 @@ async function launchTempReviewerSeatNow(
       requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), head, base)
       if (isSeatCancelled()) throw new Error('Temporary review stopped')
     }
-    const { tools, seatStateDir, seatReceiptPath, briefPath } = await writeTempReviewerBrief(group, seat, area, expectedRound)
+    const { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs } = await writeTempReviewerBrief(group, seat, area, expectedRound)
     const allowHttpOrigin = explicitHttpOriginFromGitOrigin(seat.origin)
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
@@ -8103,7 +8139,7 @@ async function launchTempReviewerSeatNow(
       })
       seat.tabId = id
       seat.lifecycle = 'running'
-      startTempSeatRoundTimer(group, seat)
+      startTempSeatRoundTimer(group, seat, timeoutMs)
       syncTabState()
       broadcastState()
       refreshMenus()
@@ -8219,7 +8255,7 @@ async function launchTempReviewerSeatNow(
     })
     seat.tabId = id
     seat.lifecycle = 'running'
-    startTempSeatRoundTimer(group, seat)
+    startTempSeatRoundTimer(group, seat, timeoutMs)
     syncTabState()
     broadcastState()
     refreshMenus()
@@ -8232,6 +8268,8 @@ async function launchTempReviewerSeatNow(
     if (isSeatCancelled()) throw new Error('Temporary review stopped')
     broadcastState()
   } catch (error) {
+    // Expiry already detached the tab and owns cleanup. Keep the timed-out verdict and checkout for Retry.
+    if (cancel.timedOut) return
     // A newer generation's round timer is not this launch's to clear.
     if (seat.generation === expectedGeneration) clearTempSeatTimer(seat)
     if (allocatedTabId) {
@@ -10241,7 +10279,7 @@ async function advanceGroupTempReviewers(
                   if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
                   requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
                 }
-                startTempSeatRoundTimer(group, seat)
+                startTempSeatRoundTimer(group, seat, brief.timeoutMs)
                 // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
                 // the minor-finding deferral it describes now applies.
                 const deferralNote = minorDeferralActive(deferralRounds, targetRound)
@@ -14384,6 +14422,7 @@ interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
+  prReviewerTimeoutOverrideMs: number | null
   nativeCliUpdatesBlocked: ReturnType<typeof nativeCliUpdatesDisabledByEnvironment>
   resources: CopilotResourcesState
 }
@@ -14421,6 +14460,7 @@ function settingsPreferences(): DesktopPreferences {
     prReviewRoundLimit: desktopConfig.prReviewRoundLimit,
     prVerificationMode: desktopConfig.prVerificationMode,
     prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
+    prReviewerTimeoutMinutes: desktopConfig.prReviewerTimeoutMinutes,
     minorFindingDeferral: desktopConfig.minorFindingDeferral,
     minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
     showCliUsage: desktopConfig.showCliUsage,
@@ -14463,6 +14503,7 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
     cliMaintenance: { ...copilotMaintenance },
     cliAutoUpdate,
     codexUpdate: codexUpdateState,
+    prReviewerTimeoutOverrideMs: reviewerTimeoutOverrideMs(),
     nativeCliUpdatesBlocked: nativeCliUpdatesDisabledByEnvironment(process.env),
     resources: { ...copilotResources },
     update: updateController?.snapshot ?? {
@@ -16509,6 +16550,46 @@ ipcMain.handle('desktop:show-terminal-context-menu', (event, text: unknown) => {
     { label: 'Copy', click: () => clipboard.writeText(text) },
   ]).popup(owner ? { window: owner } : {})
 })
+ipcMain.handle('desktop:terminal-pr-preview', async (event, tabId: unknown, id: unknown, url: unknown, processId: unknown): Promise<TerminalPullPreview> => {
+  assertTrustedIpcSender(event)
+  const target = parseTerminalPullUrl(url)
+  if (!isSessionTabId(tabId) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !target) return { kind: 'unavailable' }
+  const context = terminalPullContext(event, tabId)
+  if (!context || context.tab.processId !== processId) return { kind: 'cancelled' }
+  terminalPullRequests.get(tabId)?.controller.abort()
+  const controller = new AbortController()
+  const current = () => !controller.signal.aborted && terminalPullContext(event, tabId)?.identity === context.identity
+  const entry = { id, sender: event.sender, controller, current }
+  terminalPullRequests.set(tabId, entry)
+  const destroyed = () => controller.abort()
+  event.sender.once('destroyed', destroyed)
+  try {
+    const authorized = await authorizeTerminalPullPreview(target, current,
+      () => terminalPullRepository(context.folder, context.tab.launchWorktreePath, controller.signal, meetingGitRunner), async repository => {
+      const owner = BrowserWindow.fromWebContents(event.sender)
+      if (!owner) return false
+      const consent = await dialog.showMessageBox(owner, {
+        type: 'question', title: 'Preview GitHub PR', message: `Read ${target.owner}/${target.repository} with your signed-in GitHub account?`,
+        detail: `Workspace repository: ${repository ?? 'Unknown'}\n${target.url}`,
+        buttons: ['Cancel', 'Preview'], defaultId: 0, cancelId: 0, signal: controller.signal,
+      })
+      return consent.response === 1
+    })
+    if (!authorized) return { kind: 'cancelled' }
+    return await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
+  } catch {
+    return { kind: current() ? 'unavailable' : 'cancelled' }
+  } finally {
+    event.sender.removeListener('destroyed', destroyed)
+    if (terminalPullRequests.get(tabId) === entry) terminalPullRequests.delete(tabId)
+  }
+})
+ipcMain.handle('desktop:cancel-terminal-pr-preview', (event, tabId: unknown, id: unknown) => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(tabId)) return
+  const request = terminalPullRequests.get(tabId)
+  if (request?.sender === event.sender && request.id === id) request.controller.abort()
+})
 ipcMain.handle('desktop:retry-resolution', (event) => {
   assertTrustedIpcSender(event)
   return retryResolution()
@@ -17103,6 +17184,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     'prReviewRoundLimit',
     'prVerificationMode',
     'prReviewMaxRounds',
+    'prReviewerTimeoutMinutes',
     'minorFindingDeferral',
     'minorFindingDeferralRounds',
     'showCliUsage',
@@ -17137,6 +17219,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
     || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
     || ('prVerificationMode' in values && !isPrVerificationMode(values.prVerificationMode))
+    || ('prReviewerTimeoutMinutes' in values && !isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes))
     || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
     || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
     || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
@@ -17219,6 +17302,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
     if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
     if (isPrVerificationMode(values.prVerificationMode)) desktopConfig.prVerificationMode = values.prVerificationMode
+    if (isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes)) desktopConfig.prReviewerTimeoutMinutes = values.prReviewerTimeoutMinutes
     if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
     // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
     if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral

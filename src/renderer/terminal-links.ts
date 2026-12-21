@@ -176,6 +176,9 @@ export function isSupportedOsc8Payload(data: string): boolean {
   return uri === '' || parseTerminalHyperlink(uri) !== null
 }
 
+/** Inert destination used only to retain rejected hyperlink cell provenance. */
+export const REJECTED_OSC8_URI = 'desktop-rejected-osc8:'
+
 /**
  * Strip unsupported OSC 8 hyperlink openers before xterm registers them, replacing each with an OSC 8 close sequence so
  * any prior link ends cleanly while the visible label stays plain text for the text link scanner.
@@ -183,12 +186,18 @@ export function isSupportedOsc8Payload(data: string): boolean {
 export class Osc8LinkFilter {
   private pending = ''
   private discarding = false
+  constructor(private readonly preserveRejected = false) {}
+
+  private rejectedOpener(): string {
+    return `\u001b]8;;${this.preserveRejected ? REJECTED_OSC8_URI : ''}\u001b\\`
+  }
 
   filter(chunk: string): string {
     const text = this.pending + chunk
     this.pending = ''
     let output = ''
     let index = 0
+    const opener = /\u001b\]8;|\u009d8;/g
 
     while (index < text.length) {
       if (this.discarding) {
@@ -199,21 +208,24 @@ export class Osc8LinkFilter {
           return output
         }
         this.discarding = false
-        output += '\u001b]8;;\u001b\\'
+        output += this.rejectedOpener()
         index = terminated.next
         continue
       }
 
-      const start = text.indexOf('\u001b]8;', index)
-      if (start === -1) {
+      opener.lastIndex = index
+      const match = opener.exec(text)
+      if (!match) {
         const tail = trailingOsc8PrefixLength(text, index)
         output += text.slice(index, text.length - tail)
         if (tail > 0) this.pending = text.slice(text.length - tail)
         return output
       }
 
+      const start = match.index
       output += text.slice(index, start)
-      const terminated = findOscTerminator(text, start + 4)
+      const payloadStart = start + match[0].length
+      const terminated = findOscTerminator(text, payloadStart)
       if (terminated === null) {
         if (text.length - start <= MAX_OSC8_SEQUENCE_CHARS) {
           this.pending = text.slice(start)
@@ -231,8 +243,9 @@ export class Osc8LinkFilter {
         continue
       }
 
-      const payload = text.slice(start + 4, terminated.payloadEnd)
-      output += isSupportedOsc8Payload(payload) ? text.slice(start, terminated.next) : '\u001b]8;;\u001b\\'
+      const payload = text.slice(payloadStart, terminated.payloadEnd)
+      output += isSupportedOsc8Payload(payload) && (!this.preserveRejected || terminated.next - start <= MAX_OSC8_SEQUENCE_CHARS)
+        ? text.slice(start, terminated.next) : this.rejectedOpener()
       index = terminated.next
     }
 
@@ -248,7 +261,7 @@ export class Osc8LinkFilter {
 function findOscTerminator(text: string, from: number): { payloadEnd: number; next: number; aborted: boolean } | null {
   for (let pos = from; pos < text.length; pos++) {
     const code = text.charCodeAt(pos)
-    if (code === 0x07) return { payloadEnd: pos, next: pos + 1, aborted: false }
+    if (code === 0x07 || code === 0x9c) return { payloadEnd: pos, next: pos + 1, aborted: false }
     if (code === 0x18 || code === 0x1a) return { payloadEnd: pos, next: pos, aborted: true }
     if (code === 0x1b) {
       if (pos + 1 >= text.length) return null
@@ -261,7 +274,7 @@ function findOscTerminator(text: string, from: number): { payloadEnd: number; ne
 
 function trailingOsc8PrefixLength(text: string, from: number): number {
   const remaining = text.length - from
-  for (const prefix of ['\u001b]8', '\u001b]', '\u001b']) {
+  for (const prefix of ['\u001b]8', '\u001b]', '\u001b', '\u009d8', '\u009d']) {
     if (remaining >= prefix.length && text.endsWith(prefix)) return prefix.length
   }
   return 0

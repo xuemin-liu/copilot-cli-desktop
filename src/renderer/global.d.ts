@@ -260,6 +260,8 @@ export interface CopilotDesktopBridge {
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>
   showTerminalContextMenu(text: string): Promise<void>
+  previewTerminalPull(tabId: string, id: string, url: string, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullPreview>
+  cancelTerminalPullPreview(tabId: string, id: string): Promise<void>
   openExternalUrl(url: string): Promise<void>
   revealPath(tabId: string, path: string): Promise<RevealPathResult>
   /** Show a clicked path in a File tab. `source` is where the click was: a session terminal, a File tab (a link in its
@@ -316,6 +318,7 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
+  prReviewerTimeoutOverrideMs: number | null
   nativeCliUpdatesBlocked: OtherCli[]
   resources: CopilotResourcesState
 }

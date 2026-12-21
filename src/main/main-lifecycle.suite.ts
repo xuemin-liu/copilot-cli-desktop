@@ -181,6 +181,7 @@ interface Harness {
     tabId: string | null
     checkoutPath: string | null
   }>
+  waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
   setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
     groupId: string
     seatId: string
@@ -251,7 +252,7 @@ interface Harness {
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
-    writeCopilotBrief(groupId: string, nextRound: boolean): Promise<void>
+    writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     queueBlockedConsentAndAsk(stillWanted: () => boolean): Promise<{ approved: boolean; dialogsShown: number }>
     holdConsentDialog(): () => void
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
@@ -956,6 +957,30 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             broadcastState();
             return { meetingId: started.id, groupId: group.id, seatId: seat.id, guestSeatId: guest.id, tabId, checkoutPath: area.checkout };
           },
+          waitForReviewerTimeout: async (groupId, exited) => {
+            const group = tempReviewers.group(groupId);
+            const seat = group.requiredSeats.values().next().value;
+            const stalled = Promise.withResolvers();
+            let reads = 0;
+            loadForgeEvidenceForGroup = async () => ++reads === 1 ? stalled.promise : { supported: false };
+            startTempSeatRoundTimer(group, seat, 100);
+            if (exited) {
+              settleEndedTempSeat({ group, seat }, 'completed', null, null);
+            } else {
+              // An idle read owns the queue. A sibling receipt and the deadline check both queue behind it.
+              const sibling = { ...seat, id: 'second', tag: '[Second]', tabId: null, area: null, launchId: '' };
+              group.requiredSeats.set(sibling.id, sibling);
+              seat.submittedReceipt = { kind: 'approved', itemType: 'review', remoteId: 1 };
+              void reconcileTempReviewerSeatEvidence(group, seat, 'idle');
+              void submitSeatReceipt(sibling, { kind: 'approved', itemType: 'review', remoteId: 2 },
+                () => reconcileTempReviewerSeatEvidence(group, sibling, 'receipt'));
+            }
+            const first = JSON.parse((await waitGroupTempReviewers(group, 3)).message);
+            const settled = first.allSeatsSettledForRound ? first : JSON.parse((await waitGroupTempReviewers(group, 3)).message);
+            stalled.resolve({ supported: false });
+            await new Promise(resolve => setImmediate(resolve));
+            return JSON.stringify({ first, settled, reads, claims: [...group.claimedEvidenceKeys], verdict: seat.lifecycle });
+          },
           setupTempReviewerForTest: async ({ profileId, projectPath, commit, cli = 'claude' }) => {
             app.isReady = () => true;
             const created = tempReviewers.createGroup({
@@ -1315,7 +1340,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const group = tempReviewers.group(groupId);
               const seat = group.requiredSeats.get('copilot');
               if (nextRound) tempReviewers.advanceRound(groupId, group.head, group.base, 'Recheck', { force: true });
-              await withTempSeatArea(seat, () => writeTempReviewerBrief(group, seat, seat.area, group.round));
+              const brief = await withTempSeatArea(seat, () => writeTempReviewerBrief(group, seat, seat.area, group.round));
+              return brief.timeoutMs;
             },
             async queueBlockedConsentAndAsk(stillWanted) {
               const prevDialog = dialog.showMessageBox;
@@ -1634,6 +1660,23 @@ test('a newly launched CLI can request desktop approval before manual activation
   assert.ok(asked[0]!.message.includes(state.tabs.find(tab => tab.id === tabId)!.title))
   assert.match(asked[0]!.message, /list open windows/)
   assert.deepEqual(asked[0]!.buttons, ['Deny', 'Allow once', 'Allow for this session'])
+}))
+
+test('PR reviewer timeout validates and persists while the override is read-only', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  for (const value of [0, 121, 1.5, '25', null]) {
+    await assert.rejects(update({ prReviewerTimeoutMinutes: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(update({ prReviewerTimeoutOverrideMs: 500 }), /Invalid desktop preferences/)
+  const saved = await update({ prReviewerTimeoutMinutes: 25 }) as { prReviewerTimeoutMinutes: number }
+  assert.equal(saved.prReviewerTimeoutMinutes, 25)
+  await h.flushConfig()
+  const config = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(config.prReviewerTimeoutMinutes, 25)
+  assert.equal('prReviewerTimeoutOverrideMs' in config, false)
 }))
 
 test('worktree timeout settings validate and persist, and new sessions and restarts use the latest value', async () => fixture(async (harness, directory) => {
@@ -11772,13 +11815,40 @@ test('fresh workspace skips eligible PR prompts and explains mandatory consent s
   assert.match(mandatory.detail, /elevates Copilot reviewers/)
 }))
 
+for (const exited of [false, true]) {
+  test(`PR reviewer timeout releases the host when verification stalls with a ${exited ? 'completed' : 'running'} session`, async () => fixture(async (h, directory) => {
+    const repo = join(directory, 'project')
+    await mkdir(repo, { recursive: true })
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
+    git('init', '-q')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+    const { profile } = configure(h, repo)
+    h.createTestWindow()
+    const run = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD') })
+    const { first, settled: status, reads, claims, verdict } = JSON.parse(await h.waitForReviewerTimeout(run.groupId, exited))
+    assert.equal(first.allSeatsSettledForRound, exited)
+    assert.equal(first.group.seats[0].verdict, 'timed-out')
+    assert.equal(reads, exited ? 1 : 2, 'expired queued checks skip the forge')
+    assert.equal(verdict, 'timed-out', 'a late response cannot overwrite the timeout')
+    assert.deepEqual(claims, exited ? [] : ['review:2'])
+    if (!exited) assert.equal(status.group.seats[1].verdict, 'approved')
+    assert.equal(status.allSeatsSettledForRound, true)
+    assert.equal(status.allApprovedCurrentHead, false)
+    assert.equal(status.group.seats[0].verdict, 'timed-out')
+    assert.equal(status.group.seats[0].tabId, null)
+    await waitFor(() => h.request('desktop:get-state'), state => !state.tabs.some(tab => tab.id === run.tabId), 'reviewer tab closed')
+    await h.request('desktop:temp-reviewer-action', run.groupId, 'stop')
+  }))
+}
+
 test('PR verification rotates in place on the same Copilot tab and sweeps stale copies beside a kept checkout', async () => fixture(async (h, directory) => {
   const repo = join(directory, 'project')
   await mkdir(repo, { recursive: true })
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
   git('init', '-q')
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
-  const { profile } = configure(h, repo)
+  const { profile, capabilities } = configure(h, repo)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
   h.createTestWindow()
   const run = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD'), cli: 'copilot' })
   const helpers = h.concurrentReviewerHelpersForTest()
@@ -11793,13 +11863,29 @@ test('PR verification rotates in place on the same Copilot tab and sweeps stale 
     await res.text()
     return res.status
   }
-  await helpers.writeCopilotBrief(run.groupId, false)
+  const previousOverride = process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS
+  const budget = async (override: string, nextRound: boolean) => {
+    try {
+      process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS = override
+      const snapshot = await h.requestSettings('desktop-settings:get') as { prReviewerTimeoutOverrideMs: number | null }
+      const timeoutMs = await helpers.writeCopilotBrief(run.groupId, nextRound)
+      return { override: snapshot.prReviewerTimeoutOverrideMs, timeoutMs }
+    } finally {
+      if (previousOverride === undefined) delete process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS
+      else process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS = previousOverride
+    }
+  }
+  await h.requestSettings('desktop-settings:update-preferences', { prReviewerTimeoutMinutes: 15 })
+  assert.deepEqual(await budget('500', false), { override: 500, timeoutMs: 500 })
+  await h.requestSettings('desktop-settings:update-preferences', { prReviewerTimeoutMinutes: 25 })
+  assert.match(await brief(), /a 1 second budget/)
   const first = await config()
   assert.ok((await brief()).includes(first.attempt + ' report'))
   const previous = join(root, 'v-' + first.attempt)
   await writeFile(join(previous, 'temporary-test'), 'first')
   assert.equal(await post(first), 200)
-  await helpers.writeCopilotBrief(run.groupId, true)
+  assert.deepEqual(await budget('2147483648', true), { override: null, timeoutMs: 25 * 60_000 })
+  assert.match(await brief(), /a 1500 second budget/)
   const second = await config()
   assert.equal(second.generation, first.generation)
   assert.equal(second.round, 2)
