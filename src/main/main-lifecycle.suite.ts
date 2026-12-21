@@ -179,6 +179,7 @@ interface Harness {
     tabId: string | null
     checkoutPath: string | null
   }>
+  waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
   setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
     groupId: string
     seatId: string
@@ -939,6 +940,30 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             syncTabState();
             broadcastState();
             return { meetingId: started.id, groupId: group.id, seatId: seat.id, guestSeatId: guest.id, tabId, checkoutPath: area.checkout };
+          },
+          waitForReviewerTimeout: async (groupId, exited) => {
+            const group = tempReviewers.group(groupId);
+            const seat = group.requiredSeats.values().next().value;
+            const stalled = Promise.withResolvers();
+            let reads = 0;
+            loadForgeEvidenceForGroup = async () => ++reads === 1 ? stalled.promise : { supported: false };
+            startTempSeatRoundTimer(group, seat, 100);
+            if (exited) {
+              settleEndedTempSeat({ group, seat }, 'completed', null, null);
+            } else {
+              // An idle read owns the queue. A sibling receipt and the deadline check both queue behind it.
+              const sibling = { ...seat, id: 'second', tag: '[Second]', tabId: null, area: null, launchId: '' };
+              group.requiredSeats.set(sibling.id, sibling);
+              seat.submittedReceipt = { kind: 'approved', itemType: 'review', remoteId: 1 };
+              void reconcileTempReviewerSeatEvidence(group, seat, 'idle');
+              void submitSeatReceipt(sibling, { kind: 'approved', itemType: 'review', remoteId: 2 },
+                () => reconcileTempReviewerSeatEvidence(group, sibling, 'receipt'));
+            }
+            const first = JSON.parse((await waitGroupTempReviewers(group, 3)).message);
+            const settled = first.allSeatsSettledForRound ? first : JSON.parse((await waitGroupTempReviewers(group, 3)).message);
+            stalled.resolve({ supported: false });
+            await new Promise(resolve => setImmediate(resolve));
+            return JSON.stringify({ first, settled, reads, claims: [...group.claimedEvidenceKeys], verdict: seat.lifecycle });
           },
           setupTempReviewerForTest: async ({ profileId, projectPath, commit, cli = 'claude' }) => {
             app.isReady = () => true;
@@ -11744,6 +11769,32 @@ test('fresh workspace skips eligible PR prompts and explains mandatory consent s
   assert.match(mandatory.detail, /only verify pull request ownership on GitHub/)
   assert.match(mandatory.detail, /elevates Copilot reviewers/)
 }))
+
+for (const exited of [false, true]) {
+  test(`PR reviewer timeout releases the host when verification stalls with a ${exited ? 'completed' : 'running'} session`, async () => fixture(async (h, directory) => {
+    const repo = join(directory, 'project')
+    await mkdir(repo, { recursive: true })
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
+    git('init', '-q')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+    const { profile } = configure(h, repo)
+    h.createTestWindow()
+    const run = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD') })
+    const { first, settled: status, reads, claims, verdict } = JSON.parse(await h.waitForReviewerTimeout(run.groupId, exited))
+    assert.equal(first.allSeatsSettledForRound, exited)
+    assert.equal(first.group.seats[0].verdict, 'timed-out')
+    assert.equal(reads, exited ? 1 : 2, 'expired queued checks skip the forge')
+    assert.equal(verdict, 'timed-out', 'a late response cannot overwrite the timeout')
+    assert.deepEqual(claims, exited ? [] : ['review:2'])
+    if (!exited) assert.equal(status.group.seats[1].verdict, 'approved')
+    assert.equal(status.allSeatsSettledForRound, true)
+    assert.equal(status.allApprovedCurrentHead, false)
+    assert.equal(status.group.seats[0].verdict, 'timed-out')
+    assert.equal(status.group.seats[0].tabId, null)
+    await waitFor(() => h.request('desktop:get-state'), state => !state.tabs.some(tab => tab.id === run.tabId), 'reviewer tab closed')
+    await h.request('desktop:temp-reviewer-action', run.groupId, 'stop')
+  }))
+}
 
 test('PR verification rotates in place on the same Copilot tab and sweeps stale copies beside a kept checkout', async () => fixture(async (h, directory) => {
   const repo = join(directory, 'project')
