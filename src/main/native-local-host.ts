@@ -103,6 +103,9 @@ export class NativeLocalHosts {
         if (!local || !current() || !wanted()) return 'denied'
         const answer = await this.options.askSharing(tabId, seat, local, wanted, current)
         if (!current()) return 'denied'
+        // A "no" ends this start whether or not a call still waits for it: after the helper's window no call does,
+        // and the tab must not stay taken by a start nobody will finish.
+        if (answer === false) this.dropStart(tabId, seat, 'Sharing declined. Stop this local review.')
         return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
       },
       nativeLocalHost: { live: (seat) => this.live(tabId, seat) },
@@ -157,12 +160,7 @@ export class NativeLocalHosts {
       // identical command, as its message says. Anything else, the person's "Don't allow" above all, ends this start,
       // so the tab is free again.
       const pending = seat.closed === null && (!!signal?.aborted || this.mailbox.startRunning(seat.id) || NATIVE_START_PENDING.test(result.message))
-      if (mine && !pending) {
-        if (seat.closed === null) this.mailbox.close(seat.id, 'This local review did not start.')
-        delete relay.starting
-        if (!relay.seat) this.relays.delete(tabId)
-        this.options.changed()
-      }
+      if (mine && !pending) this.dropStart(tabId, seat, 'This local review did not start.')
       return result
     }
     if (!mine || !this.options.current(tabId, relay.owner)) {
@@ -214,6 +212,16 @@ export class NativeLocalHosts {
     const result = await handleGuestRequest(this.mailbox, this.hostDeps(tabId, signal), seat, command, fields, signal, 'helper')
     if (seat.closed !== null) this.options.changed()
     return result
+  }
+
+  /** A start that will not open its meeting lets the tab go. Only the start of that seat: a newer one is left alone. */
+  private dropStart(tabId: string, seat: GuestSeat, reason: string): void {
+    const relay = this.relays.get(tabId)
+    if (!relay || relay.starting?.seat !== seat) return
+    if (seat.closed === null) this.mailbox.close(seat.id, reason)
+    delete relay.starting
+    if (!relay.seat) this.relays.delete(tabId)
+    this.options.changed()
   }
 
   /** The conversation is over (tab closed, restarted, or switched to another conversation): so is its review. */

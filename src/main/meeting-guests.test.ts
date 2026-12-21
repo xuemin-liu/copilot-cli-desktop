@@ -603,6 +603,45 @@ test('two identical relay starts during the sharing question open one meeting, a
   assert.ok(hosts.hosting('tab-a'))
 })
 
+test('a "no" given after the helper stopped waiting still frees the tab, and a late "yes" is kept for the retry', async t => {
+  const review = await nativeReview(t)
+  const { hub, state, hosts, start } = review
+  const hold = (): (() => void) => { let release!: () => void; state.hold = new Promise(resolve => { release = resolve }); return release }
+  const timedOut = async () => {
+    const pending = start()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    review.timers.advance(21_000)
+    return pending
+  }
+
+  // The question is still on the screen when the helper's window ends. The person then says no; no call waits.
+  let release = hold()
+  assert.match((await timedOut()).message, /^Nothing was started yet/)
+  assert.ok(hosts.hosting('tab-a'))
+  const declined = state.seats.at(-1)!
+  state.answer = false
+  release()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(hosts.hosting('tab-a'), false, 'the tab is free for ordinary meetings')
+  assert.equal(hosts.release('tab-a'), true)
+  assert.notEqual(declined.closed, null)
+  assert.equal(hub.views().length, 0)
+
+  // A late "yes" is kept: the identical retry opens the meeting without asking again.
+  state.answer = true
+  release = hold()
+  assert.match((await timedOut()).message, /^Nothing was started yet/)
+  release()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(hosts.hosting('tab-a'), 'still starting, for the retry')
+  state.hold = null
+  const asked = state.asked.length
+  const opened = await start()
+  assert.ok(opened.ok, opened.message)
+  assert.equal(state.asked.length, asked, 'the answer already given counts')
+  assert.equal(hub.views().length, 1)
+})
+
 test('a relay host keeps its closed seat for the agreed result, and another conversation never inherits it', async t => {
   const review = await nativeReview(t)
   const { snapshot, localReview, mailbox, hub, call, timers, owner, state, hosts, start, run } = review
