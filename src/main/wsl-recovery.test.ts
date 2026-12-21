@@ -76,3 +76,45 @@ test('WSL preflights cross-device moves without removing anything', linux, async
   await assert.rejects(recovery.prepare(repo, [path]), /same filesystem/)
   assert.equal(await readFile(path, 'utf8'), 'mine')
 })
+
+test('WSL discards in a session worktree beside the workspace only while it is listed, and keeps the recovery folder apart from it', linux, async t => {
+  const { home, repo } = await fixture(t)
+  const worktree = join(home, 'project.worktrees', 'feature')
+  const other = join(home, 'project.worktrees', 'other')
+  await mkdir(join(worktree, 'nested'), { recursive: true })
+  await mkdir(other)
+  let listed = [worktree]
+  const storage = new WslRecovery(repo, home, folder => listed.includes(folder))
+  // Listed: prepared and moved from like a repository in the workspace.
+  await storage.prepare(worktree, [])
+  const file = join(worktree, 'notes')
+  await writeFile(file, 'mine')
+  await storage.move(worktree, file, new AbortController().signal)
+  await assert.rejects(lstat(file), /ENOENT/)
+  const moved = (await readdir(storage.directory)).filter(name => name.startsWith('untracked-'))
+  assert.equal(moved.length, 1)
+  assert.equal(JSON.parse(await readFile(join(storage.directory, moved[0]!, 'manifest.json'), 'utf8')).repository, worktree)
+  // The workspace's own repositories are unaffected.
+  await storage.prepare(repo, [])
+
+  // Another worktree, a folder below the listed one, and the listed one once its last session is gone.
+  await assert.rejects(storage.prepare(other, []), /outside the workspace/)
+  await assert.rejects(storage.prepare(join(worktree, 'nested'), []), /outside the workspace/)
+  listed = []
+  await assert.rejects(storage.prepare(worktree, []), /outside the workspace/)
+  // Without a list, as before: nothing outside the workspace.
+  await assert.rejects(new WslRecovery(repo, home).prepare(worktree, []), /outside the workspace/)
+
+  // A listed folder that holds the recovery folder, or lies in it, is refused whatever the host listed.
+  listed = [home]
+  await assert.rejects(storage.prepare(home, []), /outside the workspace/)
+  const inside = join(storage.directory, 'worktree')
+  await mkdir(inside)
+  listed = [inside]
+  await assert.rejects(storage.prepare(inside, []), /outside the workspace/)
+  // A listed path that reaches the worktree through a link is not the folder Git named.
+  const alias = join(home, 'alias')
+  await symlink(worktree, alias)
+  listed = [alias, worktree]
+  await assert.rejects(storage.prepare(alias, []), /outside the workspace/)
+})

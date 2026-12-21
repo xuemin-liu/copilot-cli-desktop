@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { activateWorkspaceProfile, MAX_PROFILES, normalizeDesktopConfig, workspaceConfigProblem, workspaceRoomProblem } from './desktop-config.js'
-import { prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
-import type { WslLocation } from './wsl-location.js'
-import { continueProjectSettings, MAX_LISTED_WSL_WORKTREES, worktreeFolderName, worktreeWorkspaceName, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder,
+import { normalizeDesktopConfig, readRestoredTabs } from './desktop-config.js'
+import { wslKey, wslKeyRoot } from './wsl-location.js'
+import { linuxFoldersOverlap, MAX_LISTED_WSL_WORKTREES, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder, wslWorktreeHolding,
   wslWorktreeList } from './wsl-worktree-workspace.js'
 
 const name = 'desktop-fix-login-abcdef'
 const guid = '11111111-2222-3333-4444-555555555555'
-const linux = (root: string): WslLocation => ({ name: 'Ubuntu', guid, root })
 
-test('only the folder Linux made for this worktree is opened as a workspace', () => {
+test('a session starts only in the folder Linux made for this worktree', () => {
   const root = '/home/u/repo'
   assert.equal(wslWorktreeFolder({ path: `/home/u/repo.worktrees/${name}` }, name, root), `/home/u/repo.worktrees/${name}`)
   // Where worktrees are kept can be a link to another disk, so the folder above it has no fixed name.
@@ -22,80 +20,6 @@ test('only the folder Linux made for this worktree is opened as a workspace', ()
   }
   // Never the project it was made from, whatever that project's folder is called.
   assert.equal(wslWorktreeFolder({ path: `/home/u/${name}` }, name, `/home/u/${name}`), null)
-})
-
-test('the worktree workspace is named after its project, within the name limit', () => {
-  assert.equal(worktreeWorkspaceName('repo', name), `repo · ${name}`)
-  // A long project name gives way, so two worktrees of one project never get the same name.
-  const long = worktreeWorkspaceName('p'.repeat(200), name)
-  assert.equal(long.length, 100)
-  assert.equal(long, 'p'.repeat(100 - name.length - 3) + ' · ' + name)
-  assert.equal(worktreeWorkspaceName('my project   ' + 'p'.repeat(200), name).length <= 100, true)
-  assert.equal(worktreeWorkspaceName('repo', 'w'.repeat(120)), 'w'.repeat(100))
-})
-
-test('a full workspace list has room only when something in it is unused, and never drops the project being continued', () => {
-  const config = normalizeDesktopConfig(null)
-  for (let index = 0; index < MAX_PROFILES; index++) activateWorkspaceProfile(config, linux(`/home/u/p${index}`))
-  assert.equal(config.profiles.length, MAX_PROFILES)
-  // The project is the oldest and nothing else of it is in use: exactly what would be dropped to make room.
-  const source = config.profiles.at(-1)!
-  const others = config.profiles.filter(profile => profile !== source).map(profile => profile.id)
-  const held = new Set([...others, source.id])
-  assert.match(workspaceRoomProblem(config, held) ?? '', /All 20 workspaces are in use/)
-  assert.throws(() => activateWorkspaceProfile(config, linux(`/home/u/p0.worktrees/${name}`), held), /All 20 workspaces are in use/)
-  assert.equal(config.profiles.length, MAX_PROFILES, 'nothing was added or dropped')
-
-  // One idle workspace elsewhere: there is room, and it is the one that goes.
-  const idle = others[3]!
-  const protectedIds = new Set([...others.filter(id => id !== idle), source.id])
-  assert.equal(workspaceRoomProblem(config, protectedIds), null)
-  const evicted: string[] = []
-  const added = activateWorkspaceProfile(config, linux(`/home/u/p0.worktrees/${name}`), protectedIds, { onEvicted: profile => evicted.push(profile.id) })
-  assert.deepEqual(evicted, [idle])
-  assert.ok(config.profiles.includes(source), 'the project is still there')
-  assert.equal(config.profiles[0], added)
-
-  // Below the limit there is always room.
-  assert.equal(workspaceRoomProblem(normalizeDesktopConfig(null), new Set()), null)
-})
-
-test('the worktree workspace continues its project\'s settings and still loads as consistent settings', () => {
-  for (const defaultsWorktree of [false, true]) {
-    const config = normalizeDesktopConfig(null)
-    // The Desktop default a WSL project must not be forced away from on disk.
-    if (defaultsWorktree) prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes: { 'launch.worktree': { value: true } } }).apply({})
-    const following = activateWorkspaceProfile(config, linux('/home/u/following'), new Set(), { manualSessionStart: true })
-    const pinned = activateWorkspaceProfile(config, linux('/home/u/pinned'), new Set(), { manualSessionStart: true })
-    Object.assign(pinned, { permissionPreset: 'read-only', overriddenFields: ['permissionPreset'], otherCli: undefined,
-      reviewerOverride: true, reviewerEntries: [{ id: 'r1', cli: 'claude' }], prVerificationMode: 'quick' })
-    delete pinned.otherCli
-    assert.equal(workspaceConfigProblem(JSON.parse(JSON.stringify(config)), normalizeDesktopConfig(JSON.parse(JSON.stringify(config)))), undefined, 'the sources are consistent')
-
-    for (const source of [following, pinned]) {
-      const added = activateWorkspaceProfile(config, linux(`${source.wsl!.root}.worktrees/${name}`), new Set(), { manualSessionStart: true })
-      continueProjectSettings(added, source, name)
-      assert.equal(added.name, `${source.name} · ${name}`)
-      assert.equal(added.permissionPreset, source.permissionPreset)
-      assert.equal(added.prVerificationMode, source.prVerificationMode)
-      assert.deepEqual(added.overriddenFields, source.overriddenFields)
-      assert.deepEqual(added.launch, source.launch)
-      assert.notEqual(added.launch, source.launch, 'a copy, so a later edit of one does not change the other')
-      assert.equal(added.launch.worktree, defaultsWorktree, 'the saved value follows the defaults; a WSL session ignores it')
-      assert.equal(added.reviewerOverride, source.reviewerOverride)
-      assert.deepEqual(added.reviewerEntries, source.reviewerEntries)
-      assert.equal(added.manualSessionStart, true)
-      assert.equal(added.wsl!.root, `${source.wsl!.root}.worktrees/${name}`)
-    }
-    // What is written and read back at the next start: an inconsistent file makes the settings read-only.
-    const saved = JSON.parse(JSON.stringify(config))
-    const reloaded = normalizeDesktopConfig(saved)
-    assert.equal(workspaceConfigProblem(saved, reloaded), undefined)
-    const again = reloaded.profiles.find(profile => profile.wsl?.root === `/home/u/pinned.worktrees/${name}`)!
-    assert.equal(again.permissionPreset, 'read-only', 'a read-only project stays read-only in its worktree')
-    assert.deepEqual(again.overriddenFields, ['permissionPreset'])
-    assert.equal(again.reviewerOverride, true)
-  }
 })
 
 test('only existing worktrees Desktop can show and open are taken from what Linux lists', () => {
@@ -147,28 +71,72 @@ test('a session starts only in exactly the worktree that was chosen', () => {
   }
 })
 
-test('the workspace opened for an existing worktree is named after its folder, without characters a label must not show', () => {
-  assert.equal(worktreeFolderName('/home/u/repo.worktrees/feature-login'), 'feature-login')
-  assert.equal(worktreeFolderName('/data/wt/My Feature'), 'My Feature')
-  // Bidi overrides and other format characters are valid in a Linux folder name.
-  assert.equal(worktreeFolderName('/data/wt/a\u202eb\u200f'), 'ab')
-  assert.equal(worktreeFolderName('/data/wt/\u202e\u200b'), 'worktree')
-  assert.equal(worktreeFolderName('/data/wt/ \u2028 '), 'worktree')
-  assert.equal(worktreeWorkspaceName('repo', worktreeFolderName('/data/wt/feature-login')), 'repo · feature-login')
-  // An existing worktree's workspace continues its project like a new one, and Git trust is not part of that.
-  const config = normalizeDesktopConfig(null)
-  const source = activateWorkspaceProfile(config, linux('/home/u/repo'))
-  source.permissionPreset = 'read-only'
-  const added = activateWorkspaceProfile(config, linux('/data/wt/feature-login'), new Set([source.id]), { manualSessionStart: true })
-  continueProjectSettings(added, source, worktreeFolderName(added.wsl!.root))
-  assert.equal(added.name, `${source.name} · feature-login`)
-  assert.equal(added.permissionPreset, 'read-only')
-  // Asked for again, the workspace it already has is the one that opens, as it is.
-  added.name = 'Renamed by hand'
-  added.permissionPreset = 'default'
-  const again = activateWorkspaceProfile(config, linux('/data/wt/feature-login'), new Set([source.id]), { manualSessionStart: true })
-  assert.equal(again, added)
-  assert.equal(again.name, 'Renamed by hand')
-  assert.equal(again.permissionPreset, 'default')
-  assert.equal(config.profiles.length, 2)
+test('the worktree saved with a WSL tab is kept only as something Desktop may show and ask Linux about', () => {
+  const root = '/home/u/repo'
+  const saved = { path: '/home/u/repo.worktrees/a', name: 'a', branch: 'feature/a' }
+  assert.deepEqual(savedWslWorktree(saved, root), saved)
+  assert.deepEqual(savedWslWorktree({ ...saved, branch: null, gitDir: '/x' }, root), { ...saved, branch: null })
+  for (const value of [null, undefined, 'x', [saved], { ...saved, path: root }, { ...saved, path: '/' }, { ...saved, path: 'C:\\wt\\a' },
+    { ...saved, path: '/home/u/../a' }, { ...saved, name: 'a\u202eb' }, { ...saved, name: '' }, { ...saved, branch: 'x\ny' }, { ...saved, branch: 42 }]) {
+    assert.equal(savedWslWorktree(value, root), null, JSON.stringify(value))
+  }
+
+  // Only a tab of a WSL workspace can name one, and it is checked against that workspace's own folder.
+  const tab = { title: 'In a worktree', lastSessionId: null, wslWorktree: saved }
+  assert.deepEqual(readRestoredTabs([tab], root)[0]!.wslWorktree, saved)
+  assert.equal(readRestoredTabs([tab])[0]!.wslWorktree, undefined, 'a project on this computer has no Linux worktree')
+  assert.equal(readRestoredTabs([tab], saved.path)[0]!.wslWorktree, undefined, 'never the workspace folder itself')
+  assert.equal(readRestoredTabs([{ ...tab, wslWorktree: { ...saved, path: 'D:\\repo' } }], root)[0]!.wslWorktree, undefined)
+  assert.equal(readRestoredTabs([{ ...tab, sideChat: true }], root)[0]!.wslWorktree, undefined)
+  // The Windows worktree fields of the same tab are not filled from it.
+  assert.equal(readRestoredTabs([tab], root)[0]!.launchWorktreePath, undefined)
+
+  // Through the whole saved configuration: kept for a WSL workspace, dropped for a project on this computer.
+  const config = normalizeDesktopConfig({
+    version: 2,
+    profiles: [
+      { id: 'aaaaaaaaaaaaaaaa', name: 'Linux', path: null, wsl: { name: 'Ubuntu', guid, root }, tabs: [tab, { ...tab, title: 'Bad', wslWorktree: { ...saved, path: root } }] },
+      { id: 'bbbbbbbbbbbbbbbb', name: 'Local', path: process.platform === 'win32' ? 'C:\\repo' : '/repo', tabs: [tab] },
+    ],
+  })
+  const linuxTabs = config.profiles.find(profile => profile.wsl)!.tabs
+  assert.deepEqual(linuxTabs.map(entry => entry.wslWorktree), [saved, undefined])
+  assert.equal(config.profiles.find(profile => !profile.wsl)!.tabs[0]!.wslWorktree, undefined)
+})
+
+test('a Linux path belongs to the longest session worktree that holds it, on whole path parts', () => {
+  const worktrees = ['/home/u/repo.worktrees/a', '/home/u/repo/.wt/inner', '/home/u/repo/.wt/inner/deeper']
+  assert.equal(wslWorktreeHolding('/home/u/repo.worktrees/a', worktrees), '/home/u/repo.worktrees/a')
+  assert.equal(wslWorktreeHolding('/home/u/repo.worktrees/a/src/x.ts', worktrees), '/home/u/repo.worktrees/a')
+  // A sibling whose name only starts the same is another folder.
+  assert.equal(wslWorktreeHolding('/home/u/repo.worktrees/ab/src/x.ts', worktrees), null)
+  assert.equal(wslWorktreeHolding('/home/u/repo.worktrees/A/src/x.ts', worktrees), null, 'Linux tells names apart by case')
+  // A worktree inside the workspace folder, and one inside that: the innermost wins.
+  assert.equal(wslWorktreeHolding('/home/u/repo/.wt/inner/x', worktrees), '/home/u/repo/.wt/inner')
+  assert.equal(wslWorktreeHolding('/home/u/repo/.wt/inner/deeper/x', worktrees), '/home/u/repo/.wt/inner/deeper')
+  assert.equal(wslWorktreeHolding('/home/u/repo/src/x.ts', worktrees), null)
+  assert.equal(wslWorktreeHolding('/home/u/repo/src/x.ts', []), null)
+})
+
+test('two Linux folders overlap when they are the same or one holds the other', () => {
+  assert.equal(linuxFoldersOverlap('/home/u/repo', '/home/u/repo'), true)
+  assert.equal(linuxFoldersOverlap('/home/u/repo', '/home/u/repo/sub'), true)
+  assert.equal(linuxFoldersOverlap('/home/u/repo/sub', '/home/u/repo'), true)
+  assert.equal(linuxFoldersOverlap('/', '/home/u/repo'), true)
+  assert.equal(linuxFoldersOverlap('/home/u/repo', '/'), true)
+  assert.equal(linuxFoldersOverlap('/home/u/repo', '/home/u/repo.worktrees/a'), false)
+  assert.equal(linuxFoldersOverlap('/home/u/repo', '/home/u/repository'), false)
+  assert.equal(linuxFoldersOverlap('/home/u/repo', '/home/u/Repo'), false)
+})
+
+test('a file tab key names a Linux folder only for its own distribution', () => {
+  const target = { name: 'Ubuntu', guid, root: '/home/u/repo' }
+  assert.equal(wslKeyRoot(target, wslKey(target)), '/home/u/repo')
+  assert.equal(wslKeyRoot(target, wslKey({ ...target, root: '/home/u/repo.worktrees/a' })), '/home/u/repo.worktrees/a')
+  // A folder name may hold a colon; the distribution's id never does.
+  assert.equal(wslKeyRoot(target, wslKey({ ...target, root: '/data/a:b' })), '/data/a:b')
+  for (const key of [wslKey({ ...target, guid: '99999999-2222-3333-4444-555555555555' }), 'wsl:' + guid, 'wsl:' + guid + ':', 'wsl:' + guid + ':relative',
+    'wsl:' + guid + ':/a/../b', 'wsl:' + guid + ':C:\\repo', '/home/u/repo', 'C:\\repo', '', 42, null, undefined]) {
+    assert.equal(wslKeyRoot(target, key), null, JSON.stringify(key))
+  }
 })

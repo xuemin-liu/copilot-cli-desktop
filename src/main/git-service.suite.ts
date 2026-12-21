@@ -17,6 +17,7 @@ import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
 import { GitCancelledError, GitService, GitStaleError, STATUS_TOO_LARGE_MESSAGE, isIndexLockFailure } from './git-service.js'
 import { discoverRepos } from './git-discovery.js'
+import { sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import type { GitServiceOptions } from './git-service.js'
 import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import type { GitConfirmRequest, GitProjectView, GitRepoStatusView } from './git-types.js'
@@ -2934,6 +2935,99 @@ shardedTest('a folder a session reports is listed as a worktree repository of th
   h.fixture.plain(h.project, 'worktree', 'remove', '--force', worktree)
   const removed = await h.service.rescan(SUBSCRIBER, PROFILE)
   assert.deepEqual(removed.repos.map(repo => repo.kind), ['project'])
+})
+
+shardedTest('a WSL workspace\'s panel lists a session worktree when the workspace is a folder inside its repository or itself a linked worktree', { skip }, async (t) => {
+  for (const shape of ['subfolder', 'linked worktree'] as const) {
+    let reported: string[] = []
+    let workspace = ''
+    const h = await harness(t, (f, project) => {
+      f.plain(project, 'init', '-q')
+      mkdirSync(join(project, 'packages', 'app'), { recursive: true })
+      writeFileSync(join(project, 'packages', 'app', 'a.txt'), 'one\n')
+      f.plain(project, 'add', '.')
+      f.plain(project, 'commit', '-q', '-m', 'init')
+    }, {
+      resolveProject: (profileId) => profileId === PROFILE ? workspace : null,
+      sessionWorktrees: () => reported,
+      // As the Linux worker sets it up: ownership is decided from the workspace's folder, for exactly the listed folders.
+      sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    })
+    mkdirSync(join(h.fixture.root, 'project.worktrees'))
+    const beside = realpathSync.native(join(h.fixture.root, 'project.worktrees'))
+    const task = join(beside, 'task')
+    const other = join(beside, 'other')
+    h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+    h.fixture.plain(h.project, 'worktree', 'add', '-q', other, '-b', 'other')
+    if (shape === 'subfolder') workspace = join(realpathSync.native(h.project), 'packages', 'app')
+    else {
+      workspace = join(beside, 'workspace')
+      h.fixture.plain(h.project, 'worktree', 'add', '-q', workspace, '-b', 'workspace')
+    }
+    const first = await h.service.subscribe(SUBSCRIBER, PROFILE)
+    assert.equal(first.repos.some(repo => repo.kind === 'worktree'), false, `${shape}: nothing listed yet`)
+    const kinds = first.repos.map(repo => repo.kind).sort()
+
+    // The host lists the worktree a session runs in, a folder that is no worktree, and one outside the repository.
+    const outside = h.fixture.repo('outside-' + (shape === 'subfolder' ? 'a' : 'b'))
+    reported = [task, join(h.fixture.root, 'nowhere'), outside]
+    const listed = await h.service.rescan(SUBSCRIBER, PROFILE)
+    const linked = listed.repos.filter(repo => repo.kind === 'worktree')
+    assert.equal(linked.length, 1, `${shape}: only the worktree of the workspace's repository`)
+    assert.equal(linked[0]!.relativePath, task)
+    assert.equal(linked[0]!.branch, 'task')
+    assert.deepEqual(listed.repos.filter(repo => repo.kind !== 'worktree').map(repo => repo.kind).sort(), kinds, `${shape}: the workspace's own entries are unchanged`)
+    writeFileSync(join(task, 'b.txt'), 'two\n')
+    assert.deepEqual((await h.service.getStatus(SUBSCRIBER, PROFILE, linked[0]!.id)).untracked.map(entry => entry.path), ['b.txt'])
+    // A worktree that exists but that no session runs in is not listed.
+    assert.equal(listed.repos.some(repo => repo.relativePath === other), false)
+
+    // The last tab there closed and the panel has not refreshed yet: the entry it still shows is refused before Git runs.
+    reported = []
+    const before = h.runs.length
+    await assert.rejects(h.service.getStatus(SUBSCRIBER, PROFILE, linked[0]!.id), /no longer a worktree of its repository|This repository is not available|no longer in this project/)
+    assert.equal(h.runs.slice(before).some(run => run.cwd === task), false, `${shape}: no Git command ran in the dropped worktree`)
+    assert.equal((await h.service.rescan(SUBSCRIBER, PROFILE)).repos.some(repo => repo.kind === 'worktree'), false)
+
+    // Listed again, then the folder is replaced by a link to the sibling worktree: Git's files answer with the sibling,
+    // which is not the folder that was listed, so it is refused at the gate and dropped at the next refresh.
+    reported = [task]
+    const again = (await h.service.rescan(SUBSCRIBER, PROFILE)).repos.find(repo => repo.kind === 'worktree')
+    assert.ok(again, `${shape}: listed again`)
+    renameSync(task, task + '-moved')
+    folderLink(task, other)
+    const mid = h.runs.length
+    await assert.rejects(h.service.getStatus(SUBSCRIBER, PROFILE, again.id), /no longer a worktree of its repository|This repository is not available|no longer in this project|\.git entry/)
+    assert.equal(h.runs.slice(mid).some(run => run.cwd === task), false, `${shape}: no Git command ran through the link`)
+    assert.equal((await h.service.rescan(SUBSCRIBER, PROFILE)).repos.some(repo => repo.kind === 'worktree'), false, `${shape}: a link to another worktree is not listed`)
+    rmSync(task, { recursive: true, force: true })
+  }
+})
+
+shardedTest('the check for a WSL session worktree needs the folder listed, owned by the workspace\'s repository and exactly the folder named', async () => {
+  const folder = '/home/u/repo.worktrees/a'
+  const found = { root: folder, mainRoot: '/home/u/repo', name: 'a', branch: 'a', issue: null, gitDir: '/home/u/repo/.git/worktrees/a' }
+  let listed = [folder]
+  const asked: string[][] = []
+  let answer: typeof found | null = found
+  let during: (() => void) | undefined
+  const check = sessionWorktreeCheck('/home/u/repo/sub', () => listed, async (root, candidate) => { asked.push([root, candidate]); during?.(); return answer })
+  assert.equal(await check(folder), found)
+  assert.deepEqual(asked, [['/home/u/repo/sub', folder]], 'asked from the workspace\'s folder')
+  // Not listed: refused without reading anything.
+  assert.equal(await check('/home/u/repo.worktrees/b'), null)
+  assert.equal(await check(folder + '/nested'), null)
+  assert.equal(asked.length, 1)
+  // Not a worktree of the repository.
+  answer = null
+  assert.equal(await check(folder), null)
+  // Followed through a link to another worktree.
+  answer = { ...found, root: '/home/u/repo.worktrees/b' }
+  assert.equal(await check(folder), null)
+  // Dropped by the host while Linux was reading.
+  answer = found
+  during = () => { listed = [] }
+  assert.equal(await check(folder), null)
 })
 
 shardedTest('a merged, unused worktree is removed after confirmation; everything else is refused with the reason and nothing is deleted', { skip }, async (t) => {
