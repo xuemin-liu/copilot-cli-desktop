@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { MeetingTurnReader, confirmedMeetingReply } from './meeting-turns.js'
+import { MeetingTurnReader, confirmedMeetingReply, verifiedMeetingReply } from './meeting-turns.js'
 
 const record = (type: string, data: Record<string, unknown>, extra: Record<string, unknown> = {}): string => JSON.stringify({ type, data, ...extra })
 const user = (content: string, interactionId = 'i1'): string => record('user.message', { content, interactionId })
@@ -13,8 +13,65 @@ test('the final answer is the reply; commentary and tool-call messages before it
   reader.consume(record('assistant.turn_end', { turnId: '1' }))
   reader.consume(assistant({ content: 'Step 2 is racy.', phase: 'final_answer', toolRequests: [] }))
   reader.consume(assistant({ content: '', toolRequests: [] }))
-  assert.deepEqual(reader.finish(), { content: 'Review this', desktop: false, reply: 'Step 2 is racy.', failure: null, end: 'final', nonce: null, interactionId: 'i1', rootTool: false, finalMessage: 'Step 2 is racy.' })
+  assert.deepEqual(reader.finish(), { content: 'Review this', desktop: false, confirmedDeliveryId: null, reply: 'Step 2 is racy.', failure: null, end: 'final', nonce: null, interactionId: 'i1', rootTool: false, finalMessage: 'Step 2 is racy.' })
   assert.equal(reader.finish(), null, 'reported once')
+})
+
+test('a reply counts for a delivery receipt only when the recorded prompt and the final answer are provably that round\'s', () => {
+  const round1 = { id: 'd1', meetingId: 'K7QF', round: 1 }
+  const round2 = { id: 'd2', meetingId: 'K7QF', round: 2 }
+  const header = (round: number): string => `[meeting K7QF · round ${round} · from the desktop]\nYou are a reviewer in meeting K7QF.`
+  const answered = (prompt: string, expected: { id: string } & { round: number }, answer: Array<Record<string, unknown>> = [{ content: 'No findings.', phase: 'final_answer', toolRequests: [] }]) => {
+    const reader = new MeetingTurnReader()
+    reader.expectDesktopPrompt(header(expected.round), expected.id)
+    reader.consume(user(prompt))
+    for (const message of answer) reader.consume(assistant(message))
+    return reader
+  }
+  const exact = answered(header(1), round1).finish()
+  assert.equal(exact?.confirmedDeliveryId, 'd1')
+  assert.equal(verifiedMeetingReply(exact, round1), true)
+  assert.equal(verifiedMeetingReply(exact, round2), false, 'another delivery')
+  assert.equal(verifiedMeetingReply(exact, { meetingId: 'K7QF', round: 1 }), false, 'a delivery without an id proves nothing')
+  assert.equal(verifiedMeetingReply(null, round1), false)
+
+  // Round 1's prompt is recorded late, while round 2 is the one expected: an ordinary meeting still takes the reply,
+  // and the receipt does not, because nothing ties it to round 2.
+  const late = answered(header(1), round2).finish()
+  assert.equal(late?.confirmedDeliveryId, null)
+  assert.equal(confirmedMeetingReply(late), 'No findings.')
+  assert.equal(verifiedMeetingReply(late, round2), false)
+  assert.equal(verifiedMeetingReply(late, round1), false)
+
+  // An older CLI records a paste as a placeholder. It matches the expectation and shows neither meeting nor round.
+  const placeholder = answered('[Pasted text: 12 lines]', round2).finish()
+  assert.equal(placeholder?.confirmedDeliveryId, 'd2')
+  assert.equal(confirmedMeetingReply(placeholder), 'No findings.')
+  assert.equal(verifiedMeetingReply(placeholder, round2), false)
+
+  // A remark before a tool call is not an answer, though an ordinary meeting falls back to it.
+  const moved = answered(header(1), round1, [{ content: 'Reading the patch.', toolRequests: [] }, { content: '', toolRequests: [{ id: 't' }] }]).finish()
+  assert.equal(moved?.end, 'final')
+  assert.equal(moved?.finalMessage, null)
+  assert.equal(confirmedMeetingReply(moved), 'Reading the patch.')
+  assert.equal(verifiedMeetingReply(moved, round1), false)
+
+  assert.equal(verifiedMeetingReply(answered(header(1), round1, []).finish(), round1), false, 'an empty turn')
+  assert.equal(verifiedMeetingReply(answered(header(1), round1, [{ content: '   ', phase: 'final_answer', toolRequests: [] }]).finish(), round1), false, 'a blank answer')
+
+  const aborted = answered(header(1), round1)
+  aborted.consume(record('abort', {}))
+  const stopped = aborted.finish()
+  assert.equal(stopped?.end, 'abort')
+  assert.equal(confirmedMeetingReply(stopped), 'No findings.')
+  assert.equal(verifiedMeetingReply(stopped, round1), false)
+
+  const failing = answered(header(1), round1, [])
+  failedStep(failing, '1')
+  failing.consume(record('session.error', { message: 'The model failed.' }))
+  const failed = failing.finish()
+  assert.equal(failed?.end, 'error')
+  assert.equal(verifiedMeetingReply(failed, round1), false)
 })
 
 /** One model step that ends with no final answer, as a failed model call does. */
@@ -65,7 +122,7 @@ test('a model error the activity tracker ignores does not fail the turn, so its 
   reader.consume(record('session.error', { message: 'a transient error during the turn' }))
   reader.consume(answered({ content: 'My full review: step 2 races.', phase: 'final_answer', toolRequests: [] }))
   reader.consume(record('assistant.turn_end', { turnId: '1' }))
-  assert.deepEqual(reader.finish(), { content: '[meeting K7QF · round 1 · from the desktop]', desktop: true, reply: 'My full review: step 2 races.', failure: null, end: 'final', nonce: null, interactionId: 'i1', rootTool: false, finalMessage: 'My full review: step 2 races.' })
+  assert.deepEqual(reader.finish(), { content: '[meeting K7QF · round 1 · from the desktop]', desktop: true, confirmedDeliveryId: null, reply: 'My full review: step 2 races.', failure: null, end: 'final', nonce: null, interactionId: 'i1', rootTool: false, finalMessage: 'My full review: step 2 races.' })
 
   reader.consume(user('After an answer', 'i2'))
   reader.consume(record('assistant.turn_start', { turnId: '2' }))

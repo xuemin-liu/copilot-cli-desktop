@@ -19,6 +19,17 @@ export function validWslLocalReview(value: unknown): value is LocalReview {
     && JSON.stringify(value).length <= 256 * 1024
 }
 
+/** A Copilot reviewer reads a verified snapshot through its own helper. Every other reviewer needs the meeting tools. */
+export function localReviewNeedsTools(reviewers: readonly { cli: string }[]): boolean {
+  return reviewers.some(reviewer => reviewer.cli !== 'copilot')
+}
+
+/** Why this roster cannot review a verified WSL snapshot, or null when it can. */
+export function wslLocalRosterProblem(reviewers: readonly { cli: string }[], toolsServed: boolean): string | null {
+  return reviewers.length && (toolsServed || !localReviewNeedsTools(reviewers)) ? null
+    : 'Verified WSL review needs configured reviewers, and Desktop meeting tools for Claude Code, Codex or Antigravity reviewers.'
+}
+
 export function selectionKey(local: LocalReview): string {
   return JSON.stringify([...local.untracked].sort())
 }

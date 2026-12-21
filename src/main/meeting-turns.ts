@@ -53,8 +53,10 @@ export type TurnEnd = 'final' | 'error' | 'abort'
  * - `rootTool`: whether the session itself (not a subagent) started a tool in this interaction;
  * - `finalMessage`: the answer marked `final_answer`, or else the last root message if it asked for no tools; never an
  *   earlier message, so a line in a message the agent moved on from does not count.
+ * - `confirmedDeliveryId`: the expected Desktop delivery this prompt positively matched, or null on the marker fallback.
  */
 export interface CompletedTurn extends PromptSeen {
+  confirmedDeliveryId: string | null
   reply: string
   failure: string | null
   end: TurnEnd
@@ -67,6 +69,17 @@ export interface CompletedTurn extends PromptSeen {
 /** The reply a finished turn gives to the delivery the desktop typed, or null when that prompt was never confirmed. */
 export function confirmedMeetingReply(turn: CompletedTurn | null): string | null {
   return turn?.desktop ? turn.reply : null
+}
+
+/**
+ * Whether a finished turn answers exactly this round message, for a receipt that must not guess. The recorded prompt
+ * has to be this delivery and carry its meeting and round heading: an older CLI's paste placeholder matches the
+ * expectation and proves neither. The turn has to end with an answer of its own, not an earlier remark it moved on from.
+ */
+export function verifiedMeetingReply(turn: CompletedTurn | null, delivery: { id?: string | undefined; meetingId: string; round: number }): boolean {
+  if (!turn?.desktop || delivery.id === undefined || turn.confirmedDeliveryId !== delivery.id) return false
+  if (turn.end !== 'final' || turn.failure !== null || !turn.finalMessage?.trim()) return false
+  return promptFirstLine(turn.content) === `${MEETING_MARKER_PREFIX}${delivery.meetingId} · round ${delivery.round} · from the desktop]`
 }
 
 interface Interaction extends PromptSeen {
@@ -292,7 +305,8 @@ export class MeetingTurnReader {
     const latest = interaction.latest
     const finalMessage = interaction.final ?? (latest && !latest.tools && latest.content.trim() ? latest.content : null)
     return {
-      content: interaction.content, desktop: interaction.desktop, reply: interaction.final ?? interaction.last ?? '', failure: interaction.failure,
+      content: interaction.content, desktop: interaction.desktop, confirmedDeliveryId: interaction.confirmedDeliveryId,
+      reply: interaction.final ?? interaction.last ?? '', failure: interaction.failure,
       end: interaction.aborted ? 'abort' : interaction.failure !== null ? 'error' : 'final',
       nonce: interaction.nonce, interactionId: interaction.id, rootTool: interaction.rootTool, finalMessage,
     }

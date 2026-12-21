@@ -29,10 +29,10 @@ test('WSL transfers only the bundled guides and their PR programs, controls inse
     const source = skills.files['skills/' + name + '/SKILL.md']!
     assert.ok(source.includes('name: ' + name))
     assert.ok(!source.includes('\r'))
-    assert.equal(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name), null)
-    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name))
-    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10' }, name))
-    assert.equal(bundledSkillProblem({ cli: 'codex' }, name), null)
+    assert.equal(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name, true), null)
+    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name, true))
+    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10' }, name, true))
+    assert.equal(bundledSkillProblem({ cli: 'codex' }, name, true), null)
   }
 })
 

@@ -18,13 +18,15 @@ import type { PrReviewerFinishOptions } from './pr-review-limit.js'
  * own permissions; the desktop only receives text and never opens a path a model chose.
  */
 
-export const MEETING_COMMANDS = ['start', 'join', 'round', 'propose-close', 'end', 'status', 'task-report', 'task-status', 'pr-reply', 'pr-review', 'pr-read', 'pr-start', 'pr-reviewers', 'retry-reviewer'] as const
+export const MEETING_COMMANDS = ['start', 'join', 'round', 'propose-close', 'end', 'status', 'task-report', 'task-status', 'pr-reply', 'pr-review', 'pr-read', 'pr-start', 'pr-reviewers', 'retry-reviewer', 'next', 'show'] as const
+/** What `show` prints: the same names an outside agent reads (meeting-guests.ts). */
+export const MEETING_SHOW_NAMES = ['post', 'changes', 'replies', 'transcript'] as const
 export type MeetingCommand = typeof MEETING_COMMANDS[number]
 const MAX_REQUEST_BYTES = (MAX_MEETING_POST_CHARS + MAX_MEETING_PATCH_CHARS) * 3 + 64 * 1024
 
 const MEETING_HELPER = String.raw`[CmdletBinding(PositionalBinding=$false)]
 param(
-  [Parameter(Position=0)][ValidateSet('start', 'join', 'round', 'propose-close', 'end', 'status', 'task-report', 'task-status', 'pr-reply', 'pr-review', 'pr-read', 'pr-start', 'pr-reviewers', 'retry-reviewer')][string]$Command = 'status',
+  [Parameter(Position=0)][ValidateSet('start', 'join', 'round', 'propose-close', 'end', 'status', 'task-report', 'task-status', 'pr-reply', 'pr-review', 'pr-read', 'pr-start', 'pr-reviewers', 'retry-reviewer', 'next', 'show')][string]$Command = 'status',
   [string]$SeatId = '',
   [string]$Topic = '',
   [string]$File,
@@ -41,7 +43,12 @@ param(
   [switch]$ConfirmedRemoteTags,
   [string]$RecordId = '',
   [switch]$ConfirmedRemoteRecord,
-  [switch]$Changes
+  [switch]$Changes,
+  [string]$Name = '',
+  [int]$Round = 0,
+  [int]$Offset = 0,
+  [string]$VerifySnapshot = '',
+  [string]$LocalReview = ''
 )
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell turns a native command's stderr into a terminating error under Stop; Git's notes are not failures.
@@ -75,13 +82,33 @@ try {
   }
   $prReviewersTakesFile = ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round'))
   if (@('start', 'round', 'propose-close', 'task-report', 'pr-reply', 'pr-review') -contains $Command -or ($prReviewersTakesFile -and ($File -or $meetingBody.action -eq 'round'))) {
-    if (!$File) { throw ('Usage: meeting.ps1 ' + $Command + $(if ($Command -eq 'pr-reviewers') { ' -Action round -Head <sha> -File <summary.md>' } else { ' -File <path>' }) + $(if ($Command -eq 'start') { ' -Topic "<one line>" [-Changes]' } elseif ($Command -eq 'round') { ' [-Changes]' } else { '' })) }
+    if (!$File) { throw ('Usage: meeting.ps1 ' + $Command + $(if ($Command -eq 'pr-reviewers') { ' -Action round -Head <sha> -File <summary.md>' } else { ' -File <path>' }) + $(if ($Command -eq 'start') { ' -Topic "<one line>" [-Changes | -Reviewers -LocalReview <descriptor.json>]' } elseif ($Command -eq 'round') { ' [-Changes]' } else { '' })) }
     $meetingFile = Get-Item -LiteralPath $File
     if ($meetingFile.PSIsContainer) { throw '-File must name a file.' }
     if ($meetingFile.Length -gt 262144) { throw 'The file is larger than 256 KB; shorten it.' }
     $meetingBody.text = [System.IO.File]::ReadAllText($meetingFile.FullName)
   } elseif ($File -or $Changes) { throw ('meeting.ps1 ' + $Command + ' takes no -File or -Changes.') }
   if ($Command -eq 'start') { $meetingBody.topic = $Topic }
+  if ($Command -eq 'show') {
+    if (@('post', 'changes', 'replies', 'transcript') -notcontains $Name -or $Round -lt 0 -or $Round -gt 1000 -or $Offset -lt 0) {
+      throw 'Usage: meeting.ps1 show -Name post|changes|replies|transcript -Round <n> [-Offset <n>] [-VerifySnapshot <snapshot id>]'
+    }
+    $meetingBody.name = $Name
+    $meetingBody.round = [string]$(if ($Round -eq 0) { 1 } else { $Round })
+    $meetingBody.offset = [string]$Offset
+    if ($VerifySnapshot) {
+      if ($Name -ne 'changes' -or $Offset -ne 0 -or $VerifySnapshot -notmatch '\A[a-f0-9]{64}\z') { throw 'Use show -Name changes -Round <n> -VerifySnapshot <snapshot id>.' }
+      $meetingBody.verifySnapshot = $VerifySnapshot
+    }
+  } elseif ($Name -or $Round -ne 0 -or $Offset -ne 0 -or $VerifySnapshot) { throw 'Only show takes -Name, -Round, -Offset and -VerifySnapshot.' }
+  if ($LocalReview) {
+    if (($Command -ne 'start' -and $Command -ne 'round') -or $Changes -or $CoWork -or ($Command -eq 'start' -and !$Reviewers)) {
+      throw 'Use -LocalReview <descriptor.json> only with start -Reviewers or round, without -Changes.'
+    }
+    $meetingDescriptor = Get-Item -LiteralPath $LocalReview
+    if ($meetingDescriptor.PSIsContainer -or $meetingDescriptor.Length -gt 262144) { throw '-LocalReview must name a JSON file of at most 256 KB.' }
+    $meetingBody.localReview = [System.IO.File]::ReadAllText($meetingDescriptor.FullName)
+  }
   if ($Page) {
     if ($Command -ne 'pr-read' -or $Page -notmatch '^[1-9][0-9]{0,7}(-[0-9]{1,2}-[0-9]{1,7}-[a-f0-9]{16})?$') { throw 'Use pr-read -Page <nextPage cursor>.' }
     $meetingBody.page = $Page
@@ -170,7 +197,7 @@ try {
   $meetingBytes = [System.Text.Encoding]::UTF8.GetBytes($(if ($meetingJson) { $meetingJson } else { '{}' }))
   $meetingHeaders = @{ Authorization = 'Bearer ' + $meetingControl.token }
   if ($Command -eq 'start' -and $meetingBody.sessionId) { $meetingHeaders['X-Copilot-Session-Id'] = $meetingBody.sessionId }
-  $meetingTimeout = $(if ($Command -eq 'start') { 180 } elseif ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } else { 30 })
+  $meetingTimeout = $(if ($Command -eq 'start' -or $LocalReview) { 180 } elseif ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } elseif ($Command -eq 'next' -or $Command -eq 'show') { 60 } else { 30 })
   $meetingResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $meetingControl.port + '/' + $Command) -Headers $meetingHeaders -ContentType 'application/json; charset=utf-8' -Body $meetingBytes -TimeoutSec $meetingTimeout -MaximumRedirection 0
   $meetingResult = [System.Text.Encoding]::UTF8.GetString($meetingResponse.RawContentStream.ToArray()) | ConvertFrom-Json
   [Console]::Out.WriteLine($meetingResult.message)
@@ -441,8 +468,13 @@ const PR_START_INSTRUCTIONS = `
 Pull request loops: when the person asks you, in their own message, to review a pull request (for example "review PR 287") or to watch, fix or address a pull request's review feedback (for example "watch PR 286 and fix the review feedback"), or to review new pull requests as they open ("review new PRs in this repo", or "stop reviewing new PRs"), run \`${MEETING_HELPER_COMMAND} pr-start\` once, in place of any review-pr or fix-pr skill or workflow you may also have: in this desktop the loop runs through the desktop. It reads the person's own message, starts the loop in the desktop, and prints what it did; tell the person that and end your turn. A review runs in a new sandboxed tab; a fix loop continues this conversation whenever new review feedback arrives.
 `
 
+/** Windows Copilot hosts a verified local review through this helper. Elsewhere Copilot has no verified channel yet. */
+const LOCAL_REVIEW_INSTRUCTION = process.platform === 'win32'
+  ? 'An explicit /review-and-fix-local request is private. Follow the bundled review-and-fix-local skill and host it with its Windows Copilot host commands: this helper with -LocalReview. If the skill is unavailable, read it with the --guide command below and review-and-fix-local. Never substitute a PR workflow or ordinary -Changes for it.'
+  : 'An explicit /review-and-fix-local request is private. It requires a local MCP host with verified attachments. Never substitute a PR workflow or ordinary -Changes for it.'
+
 const PR_CHAT_INSTRUCTIONS = `
-An explicit /review-and-fix-local request is private. It requires a local MCP host with verified attachments. Never substitute a PR workflow or ordinary -Changes for it.
+${LOCAL_REVIEW_INSTRUCTION}
 When the person asks for fix-pr, review-pr, or review-and-fix-pr (including /fix-pr, /review-pr, /review-and-fix-pr, "fix PR 42", "review PR 287", or "review and fix PR 42") on ANY remote Git repository host (GitHub, self-hosted Gitea/Forgejo, GitLab, Bitbucket, Azure DevOps, etc.), perform that role in this conversation. Invoke the matching fix-pr, review-pr, or review-and-fix-pr skill and follow its workflow while accessing the PR on its remote host via whatever CLI or API matches git remote -v (never refuse non-GitHub hosts and never perform local-only reviews). A bare command uses the current branch's open PR on the remote host. Use this Desktop-provided copy even if another skill with the same name is installed.
 If CLI discovery selects a personal copy or the skill is unavailable, read the packaged workflow with the shell: ${process.platform === 'win32' ? 'node "$env:COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs"' : 'node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs"'} --guide <fix-pr|review-pr|review-and-fix-pr>. Follow that output in this chat.
 When the person invokes /deliver-pr, use the bundled deliver-pr skill for the full plan-to-PR workflow. If needed, read the packaged guide with the same command and --guide deliver-pr.
@@ -497,7 +529,11 @@ export interface MeetingRequest extends PrReviewerFinishOptions { topic: string;
   action?: string; pr?: string; head?: string; base?: string; wait?: number; force?: boolean
   /** start: have the desktop start hidden reviewer sessions for the meeting. */
   reviewers?: boolean
-  coWork?: boolean }
+  coWork?: boolean
+  /** show: which material and page. `verifySnapshot` asks for a local review's delivery receipt instead. */
+  show?: { name: string; round: number; offset: number; verifySnapshot?: string }
+  /** start, round: a verified local review's descriptor as its file gave it; null when that was no JSON. */
+  localReview?: unknown }
 export interface MeetingResponse { ok: boolean; message: string }
 export interface MeetingStartReceipt {
   confirmationPending: boolean
@@ -618,6 +654,18 @@ export class MeetingControlServer {
             send(400, { ok: false, message: 'Start a co-work meeting with manual invitations.' })
             return
           }
+          const whole = (value: unknown, fallback: number): number => value === undefined ? fallback
+            : typeof value === 'string' && /^\d{1,9}$/.test(value) ? Number(value) : typeof value === 'number' && Number.isSafeInteger(value) ? value : -1
+          const show = command === 'show' ? { name: text('name'), round: whole(body.round, 1), offset: whole(body.offset, 0),
+            ...(body.verifySnapshot !== undefined ? { verifySnapshot: text('verifySnapshot') } : {}) } : null
+          if (show && (!(MEETING_SHOW_NAMES as readonly string[]).includes(show.name) || show.round < 1 || show.round > 1000 || show.offset < 0)) {
+            send(400, { ok: false, message: 'The name, round and offset of show are not valid.' })
+            return
+          }
+          if (body.localReview !== undefined && command !== 'start' && command !== 'round') {
+            send(400, { ok: false, message: 'Only start and round take a local review descriptor.' })
+            return
+          }
           const confirmedRemoteTags = body.confirmed_remote_tags === true || body.confirmed_remote_tags === '1'
           const confirmedRemoteRecord = body.confirmed_remote_record === true || body.confirmed_remote_record === '1'
           const answer = await this.handle(tabId, command as MeetingCommand, { topic: text('topic'), text: text('text'), changes: typeof body.changes === 'string' ? body.changes : null,
@@ -628,7 +676,8 @@ export class MeetingControlServer {
             ...(wait !== undefined ? { wait } : {}), ...(force ? { force: true } : {}),
             ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}),
             ...(body.record_id !== undefined ? { recordId: text('record_id') } : {}), ...(confirmedRemoteRecord ? { confirmedRemoteRecord: true } : {}),
-            ...(coWork ? { coWork: true } : {}) }, gone.signal, startReceipt)
+            ...(coWork ? { coWork: true } : {}), ...(show ? { show } : {}),
+            ...(body.localReview !== undefined ? { localReview: descriptor(body.localReview) } : {}) }, gone.signal, startReceipt)
           const rawJsonCommand = command === 'pr-read' || command === 'pr-reviewers'
           if (rawJsonCommand && body.format === 'pr-json' && answer.ok) {
             if (!request.socket.destroyed) {
@@ -692,6 +741,12 @@ export class MeetingControlServer {
 }
 
 /** The request's fields: JSON from the Windows helper, form data from the macOS and Linux one. */
+/** A local review descriptor as the helper read it from its file: JSON text, perhaps with PowerShell's byte-order mark. */
+function descriptor(value: unknown): unknown {
+  if (typeof value !== 'string' || value.length > 256 * 1024) return null
+  try { return JSON.parse(value.replace(/^\uFEFF/, '')) } catch { return null }
+}
+
 async function readFields(request: IncomingMessage, limit = MAX_REQUEST_BYTES): Promise<Record<string, unknown> | null> {
   const type = request.headers['content-type']
   if (!isJsonType(type) && !isFormType(type)) return null

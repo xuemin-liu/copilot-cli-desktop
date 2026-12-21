@@ -616,6 +616,12 @@ Choose **Skills → review-and-fix-local** in a local Claude Code, Codex or Anti
 Use `/review-and-fix-local` in Claude Code or Antigravity. A Git checkout with a commit is enough, even with
 no remote or a read-only Bitbucket remote. For review alone, use `/review-meeting`.
 
+On **Windows**, a Copilot session of a local project can host it too. Send a message that begins with
+`/review-and-fix-local` from a session whose folder is the Git root. Desktop asks before each meeting shares
+the changes, and never saves that answer. The session works through the whole review in that one turn. Closing
+or restarting the tab, or switching its conversation, ends the review. A follow-up message, a side chat and a
+remote session cannot host. On macOS and Linux, use Claude Code, Codex or Antigravity.
+
 Desktop sends the configured reviewers separate staged, unstaged and combined patches, plus only the new files
 you name. Each round verifies the snapshot and the pages served to each reviewer. Only the host can apply
 authorized working-tree fixes. It leaves the index alone, runs relevant checks and sends the changes back for
@@ -632,7 +638,11 @@ Saved permissions for ordinary meetings do not apply. Exactly one trusted Window
 Linux origin and already contain the Linux commit on an origin-tracking branch. Desktop does not fetch.
 A Linux-only commit or repository without an origin cannot use this workflow in WSL. Restarting ends the meeting.
 
-All reviewers need native Desktop MCP tools. File-only Copilot reviewers cannot verify delivery.
+Reviewers need a channel on which Desktop counts the pages it serves: Claude Code, Codex and Antigravity
+reviewers use Desktop's meeting tools, and on Windows a Copilot reviewer reads through its Desktop helper.
+A Copilot reviewer counts only when it read every page that way and Desktop could tie its reply to the round.
+Otherwise it is a coverage gap. On macOS and Linux a Copilot reviewer cannot be verified. The receipt shows
+what Desktop served, not what a model took in.
 Missing seats or changes, filtered secrets, binary files, unsupported index
 entries and oversized patches block automatic fixes and sign-off. The combined attachment must fit in five million
 characters. Select up to 100 new regular files of at most 512 KiB each.
