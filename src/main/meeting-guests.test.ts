@@ -421,7 +421,8 @@ async function nativeReview(t: { after(fn: () => unknown): void }) {
       if (state.hold) await state.hold
       if (state.answer === 'busy') return 'busy'
       state.asked.push(local)
-      return state.answer
+      // As askLocalSharing does: a "yes" counts only while the question is still current.
+      return state.answer === true && !current() ? false : state.answer
     },
     startReviewers: async () => { state.reviewers++; return 'Reviewers starting.' },
     changed: () => {},
@@ -644,7 +645,7 @@ test('a "no" given after the helper stopped waiting still frees the tab, and a l
 
 test('a relay start the helper disconnected from, or that waits for its retry, never keeps the tab', async t => {
   const review = await nativeReview(t)
-  const { root, localReview, state, hosts, run } = review
+  const { root, localReview, state, hosts, run, hub } = review
   const hold = (): (() => void) => { let release!: () => void; state.hold = new Promise(resolve => { release = resolve }); return release }
   const tab = { title: 'Fix login', tag: 'tag-a', folder: root }
   // The helper's request is cut off while the question is open; the person then says no.
@@ -659,6 +660,25 @@ test('a relay start the helper disconnected from, or that waits for its retry, n
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(hosts.hosting('tab-a'), false, 'a "no" frees the tab after a disconnect too')
   assert.notEqual(state.seats.at(-1)!.closed, null)
+
+  // Cut off again, but an identical retry waits on the same question and the person says yes: the retry opens it.
+  state.answer = true
+  release = hold()
+  const cutAgain = new AbortController()
+  const first = hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview }, cutAgain.signal)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  cutAgain.abort()
+  assert.equal((await first).ok, false, 'the disconnected call itself starts nothing')
+  const retry = hosts.start('tab-a', review.owner, tab, { topic: 'Review', text: 'Check', localReview })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const asked = state.seats.length
+  release()
+  const opened = await retry
+  assert.ok(opened.ok, opened.message)
+  assert.equal(state.seats.length, asked, 'one question for both calls')
+  assert.equal(hub.views().length, 1)
+  assert.ok((await run('end')).ok)
+  assert.equal(hosts.hosting('tab-a'), false)
 
   // A start left waiting for its identical retry is cancelled by end, as Desktop's refusals tell the model.
   state.answer = 'busy'

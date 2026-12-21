@@ -99,8 +99,10 @@ export class NativeLocalHosts {
         const relay = this.relays.get(tabId)
         const local = relay?.starting?.seat === seat ? relay.starting.local : null
         // Only the opening snapshot is asked about. Later rounds are covered by it while the selection stays.
-        const current = (): boolean => this.live(tabId, seat) && !signal?.aborted && this.relays.get(tabId)?.starting?.seat === seat
-        if (!local || !current() || !wanted()) return 'denied'
+        // The question is shared by every identical call waiting on it, so its answer stands while the seat's start is
+        // pending and the conversation live, whatever became of the call that first asked (wanted() counts the waiters).
+        const current = (): boolean => this.live(tabId, seat) && this.relays.get(tabId)?.starting?.seat === seat
+        if (!local || signal?.aborted || !current() || !wanted()) return 'denied'
         const answer = await this.options.askSharing(tabId, seat, local, wanted, current)
         // A "no" ends this start however the call that asked fared (answered, timed out, disconnected): the tab must
         // not stay taken by a start nobody will finish. Only this seat's start, and only while it is still the pending one.
