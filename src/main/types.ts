@@ -123,6 +123,8 @@ export interface DesktopSessionTab {
   wslLaunchProblem?: string
   /** Derived for renderer snapshots only. */
   terminalAccess?: CodexTerminalAccess
+  /** The Windows Codex launch could not register the session terminal tool. */
+  terminalShellOnly?: boolean
   id: string
   title: string
   catalogId?: string

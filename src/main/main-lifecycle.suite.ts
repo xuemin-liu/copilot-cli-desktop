@@ -112,6 +112,7 @@ interface Harness {
   mockDormantCliQuotaResolution(): string[]
   /** Give tabs of other CLIs a fixed meeting tools address, and count how often one is prepared. */
   mockMeetingArgs(args: string[]): { count: number }
+  allowTerminalMcp(enabled: boolean): void
   /** The `--help` text of every other CLI from now on; null when it cannot be read. */
   mockOtherCliHelp(help: string | null): void
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
@@ -432,6 +433,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export * from ${JSON.stringify(join(dirname(mainPath), 'agent-cli.js'))};
         import { codexUpdateFixture } from './codex-npm-update.js';
         export const installedForSwitch = new Set();
+        let terminalMcpEnabled = false;
+        export function allowTerminalMcp(enabled) { terminalMcpEnabled = enabled; }
+        export async function codexAcceptsMcpOverride(resolution, args, name, cwd) {
+          return name.startsWith('desktop-terminal-') ? terminalMcpEnabled : real.codexAcceptsMcpOverride(resolution, args, name, cwd);
+        }
         export function resolveAgentCli(cli, options) {
           if (installedForSwitch.has(cli)) return Promise.resolve({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null });
           if (cli !== 'codex' || !codexUpdateFixture) return real.resolveAgentCli(cli, options);
@@ -591,7 +597,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { spawns, setNextSpawn } from './node-pty-backend.js';
         import { maintenanceCalls, holdCopilotCommand } from './copilot-maintenance.js';
         import { holdCodexUpdate } from './codex-npm-update.js';
-        import { sessionFolders, installedForSwitch } from './agent-cli.js';
+        import { sessionFolders, installedForSwitch, allowTerminalMcp } from './agent-cli.js';
         import { codexSideChatFixture } from './codex-side-chat.js';
         import { lastBounds, blockBrowserDispose, browserConfigs, refuseNextBrowserClose } from './browser-debug.js';
         import { blockWorktreeLookups } from './git-discovery.js';
@@ -608,6 +614,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         const originalWriteAppLog = writeAppLog;
         writeAppLog = (...args) => { const work = originalWriteAppLog(...args); diagnosticWrites.push(work); return work; };
         export const lifecycleTest = {
+          allowTerminalMcp,
           setCloseSummaryGenerator,
           ownedCloseSummarySessions: () => closeSummaryOwners,
           blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
@@ -1461,7 +1468,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const tools = projectTools(), ownerId = tools.ownerFor(tabId, profileId), writes = []
             tools.project(profileId).tabs.push(
               { id: 'own', kind: 'local', ownerId }, { id: 'shared', kind: 'local' },
-              { id: 'foreign', kind: 'local', ownerId: 'other' }, { id: 'remote', kind: 'ssh', ownerId })
+              { id: 'foreign', kind: 'local', ownerId: 'other' }, { id: 'remote', kind: 'ssh', ownerId },
+              { id: 'rocky', kind: 'wsl', terminal: { distro: 'Rocky10' }, ownerId })
             tools.splits.set('pane', { profileId, parentId: 'own', tab: { id: 'pane', kind: 'local', ownerId } })
             tools.terminals.read = (_, id) => ({ id, output: 'ready', status: 'running' })
             tools.terminals.write = (_, id, text) => writes.push(id + ':' + text)
@@ -4820,6 +4828,56 @@ test('WSL terminal helper scopes saved panes to one session and distribution and
   await assert.rejects(request('second', { action: 'restart', id: 'other' }), /permits only/)
 }))
 
+test('Windows Codex General terminal discovery and input follow the live grant across restarts', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [{ ...profile, general: true }], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.mockOtherCliSideChat()
+  h.mockMeetingArgs(['-c', 'mcp_servers.copilot-meeting.url=http://localhost'])
+  h.allowTerminalMcp(true)
+  const id = (await h.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).activeTabId!
+  const latest = () => h.spawns.at(-1)!
+  const scriptArg = () => latest().args.find(arg => arg.includes('terminal-mcp.ps1'))
+  const original = scriptArg()
+  assert.ok(original)
+  const path = latest().env.COPILOT_DESKTOP_TERMINAL_STATE!
+  const { port, token } = JSON.parse(await readFile(path, 'utf8'))
+  assert.ok(!latest().args.join(' ').includes(token))
+  assert.ok(!Object.values(latest().env).includes(token))
+  const call = async (action: string, args: object = {}) => {
+    const response = await fetch(`http://127.0.0.1:${port}/terminal/mcp`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'session_terminal', arguments: { action, ...args } } }),
+    })
+    assert.equal(response.status, 200)
+    return (await response.json() as { result: { content: { text: string }[] } }).result.content[0]!.text
+  }
+  assert.match(await call('list'), /Allow terminal.*WSL/)
+  h.answerMessageBoxes(1)
+  await h.request('desktop:codex-terminal-access', id, true)
+  assert.equal(await call('list'), '[]')
+  const writes = h.mockSessionTerminals(profile.id, id)
+  assert.deepEqual(JSON.parse(await call('list')).map((tab: { id: string }) => tab.id), ['own', 'pane'])
+  assert.match(await call('read', { id: 'pane' }), /ready/)
+  for (const target of ['rocky', 'foreign', 'shared', 'remote']) assert.match(await call('write', { id: target, text: 'bad' }), /does not belong/)
+  await call('write', { id: 'pane', text: 'ls -A' })
+  await h.request('desktop:codex-terminal-access', id, false)
+  assert.match(await call('write', { id: 'pane', text: '\r' }), /Allow terminal/)
+  assert.deepEqual(writes, ['pane:ls -A'])
+  h.answerMessageBoxes(1)
+  await h.request('desktop:codex-terminal-access', id, true)
+  const restarted = await h.request<DesktopState>('desktop:restart-tab', id)
+  assert.ok(scriptArg() && scriptArg() !== original)
+  assert.ok(latest().args.includes('mcp_servers.copilot-meeting.url=http://localhost'))
+  assert.equal(restarted.tabs.find(tab => tab.id === id)?.terminalAccess, 'available')
+  await assert.rejects(access(path))
+  h.allowTerminalMcp(false)
+  const fallback = await h.request<DesktopState>('desktop:restart-tab', id)
+  assert.equal(scriptArg(), undefined)
+  assert.equal(fallback.tabs.find(tab => tab.id === id)?.terminalShellOnly, true)
+  await access(latest().env.COPILOT_DESKTOP_TERMINAL_HELPER!)
+}))
+
 test('Codex terminal grants apply only to the confirmed process and its own local terminals', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   h.createTestWindow()
@@ -4851,7 +4909,7 @@ test('Codex terminal grants apply only to the confirmed process and its own loca
   assert.deepEqual((await (await call()).json() as { id: string }[]).map(t => t.id), ['own', 'pane'])
   assert.equal((await (await call('read')).json() as { output: string }).output, 'ready')
   assert.equal((await call('write')).status, 200)
-  for (const target of ['shared', 'foreign', 'remote']) assert.equal((await call('write', target)).status, 409)
+  for (const target of ['shared', 'foreign', 'remote', 'rocky']) assert.equal((await call('write', target)).status, 409)
   for (const action of ['create', 'close', 'restart', 'broadcast', 'split']) assert.equal((await call(action)).status, 409)
   await set(false)
   assert.equal((await call('write')).status, 409)
