@@ -19,6 +19,7 @@ import { GitCancelledError, GitService, GitStaleError, STATUS_TOO_LARGE_MESSAGE,
 import { discoverRepos } from './git-discovery.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { WslRecovery } from './wsl-recovery.js'
 import { MAX_WSL_SESSION_WORKTREES, validSessionWorktrees } from './wsl-protocol.js'
 import type { GitServiceOptions } from './git-service.js'
 import { GitTrustStore, scanRepoConfig } from './git-trust.js'
@@ -3039,11 +3040,12 @@ shardedTest('staging in a WSL session worktree stops when its last session close
  * A WSL workspace's panel with one linked worktree that a session runs in, as the Linux worker sets it up. `prepare` changes
  * files in the worktree before the panel opens. `close` is the worktree's last tab closing: the folder leaves the list.
  */
-async function sessionWorktreePanel(t: test.TestContext, files: Record<string, string>, prepare: (task: string, f: GitFixture) => void) {
+async function sessionWorktreePanel(t: test.TestContext, files: Record<string, string>, prepare: (task: string, f: GitFixture) => void, extra: Partial<GitServiceOptions> = {}) {
   const state = { reported: [] as string[], workspace: '' }
   const h = await harness(t, (f, project) => committed(f, project, files), {
     sessionWorktrees: () => state.reported,
     sessionWorktreeOwner: folder => sessionWorktreeCheck(state.workspace, () => state.reported)(folder),
+    ...extra,
   })
   state.workspace = realpathSync.native(h.project)
   mkdirSync(join(h.fixture.root, 'project.worktrees'))
@@ -3058,6 +3060,8 @@ async function sessionWorktreePanel(t: test.TestContext, files: Record<string, s
   return {
     h, task, repoId: repo.id, inTask,
     close: () => { state.reported = [] },
+    listed: () => state.reported,
+    workspace: () => state.workspace,
     status: () => h.service.getStatus(SUBSCRIBER, PROFILE, repo.id),
     git: (...args: string[]) => h.fixture.plain(task, ...args).trim(),
   }
@@ -3164,6 +3168,86 @@ for (const mode of ['whole', 'selected'] as const) {
     assert.equal(panel.git('diff', '--cached', '--name-only'), 'b.txt', 'the staged change is still staged')
   })
 }
+
+shardedTest('the Git panel reads nothing more from a WSL session worktree once its last session has closed', { skip }, async (t) => {
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n', 'b.txt': 'bee\n' }, task => {
+    writeFileSync(join(task, 'a.txt'), 'two\n')
+    writeFileSync(join(task, 'b.txt'), 'buzz\n')
+    writeFileSync(join(task, 'new.txt'), 'untracked\n')
+  })
+  const { h, repoId, task } = panel
+  const diffs = () => h.runs.filter(run => panel.inTask(run) && run.args[0] === 'diff').length
+  const current = await panel.status()
+
+  // While the session is open: a tracked file's diff is two commands, the counts and then the patch.
+  const shown = await h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'a.txt'), false)
+  assert.equal(shown.kind, 'text')
+  assert.match(shown.text, /\+two/)
+  assert.equal(diffs(), 2)
+  assert.equal((await h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'new.txt'), false)).kind, 'text')
+
+  // The tab closes while the counts are read. The file changes afterwards, and the patch command is never started.
+  let closed = false
+  h.afterCommand(run => panel.inTask(run) && run.args.includes('--numstat'), () => {
+    closed = true
+    panel.close()
+    writeFileSync(join(task, 'b.txt'), 'edited after the tab closed\n')
+  })
+  await assert.rejects(h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'b.txt'), false), /no longer a worktree of its repository|not available/)
+  assert.equal(closed, true)
+  assert.equal(diffs(), 3, 'only the counts ran for the second file')
+  // Nothing else is read there either: not an untracked file's contents, and no further command.
+  const before = h.runs.filter(panel.inTask).length
+  await assert.rejects(h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'new.txt'), false))
+  await assert.rejects(h.service.getLog(SUBSCRIBER, PROFILE, repoId, 10, 0))
+  assert.equal(h.runs.filter(panel.inTask).length, before, 'no command ran in the withdrawn worktree')
+})
+
+shardedTest('an untracked file\'s contents are not read from a WSL session worktree that is withdrawn during the settings check', { skip }, async (t) => {
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, task => writeFileSync(join(task, 'new.txt'), 'untracked\n'))
+  const { h, repoId } = panel
+  const current = await panel.status()
+  let closed = false
+  h.afterCommand(run => run.args.includes('extensions.worktreeConfig'), () => { closed = true; panel.close() })
+  await assert.rejects(h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'new.txt'), false), /no longer a worktree of its repository/)
+  assert.equal(closed, true, 'the tab closed while the request\'s own settings check ran')
+})
+
+shardedTest('an untracked item stays in a WSL session worktree whose last session closes while its recovery folder is made', { skip: skip || process.platform !== 'linux' }, async (t) => {
+  // The real Linux recovery storage, in a private home beside the workspace.
+  let storage!: WslRecovery
+  let withdraw: (() => void) | null = null
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, task => {
+    writeFileSync(join(task, 'keep.txt'), 'mine\n')
+    writeFileSync(join(task, 'notes.txt'), 'also mine\n')
+  }, {
+    recovery: {
+      get directory() { return storage.directory },
+      prepare: (repo, sources) => storage.prepare(repo, sources),
+      verifyStorage: path => storage.verifyStorage(path),
+      confirm: async () => true,
+      // The storage work is the real one. The tab closes when it is done, which is before the last question is asked.
+      move: (repo, source, signal, stillOwned) => storage.move(repo, source, signal, async () => { withdraw?.(); await stillOwned?.() }),
+    },
+  })
+  const { h, repoId, task } = panel
+  storage = new WslRecovery(panel.workspace(), h.fixture.root, folder => panel.listed().includes(folder))
+  const items = () => existsSync(storage.directory) ? readdirSync(storage.directory).filter(name => name.startsWith('untracked-')) : []
+
+  const first = await panel.status()
+  const done = await h.service.discard(SUBSCRIBER, PROFILE, repoId, [idOf(first, 'notes.txt')], first.generation)
+  assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
+  assert.equal(existsSync(join(task, 'notes.txt')), false)
+  assert.equal(items().length, 1, 'moved into recovery while the session was open')
+
+  const current = await panel.status()
+  withdraw = () => panel.close()
+  const result = await h.service.discard(SUBSCRIBER, PROFILE, repoId, [idOf(current, 'keep.txt')], current.generation)
+  assert.deepEqual([result.ok, result.reason], [false, 'failed'], result.message)
+  assert.match(result.message, /1 of 1 untracked item was not moved/)
+  assert.equal(text(join(task, 'keep.txt')), 'mine\n', 'the file is still in the worktree')
+  assert.equal(items().length, 1, 'and no recovery folder was left for it')
+})
 
 shardedTest('discarding in a WSL session worktree stops when its last session closes while the copy is saved', { skip }, async (t) => {
   let reported: string[] = []

@@ -97,6 +97,28 @@ test('WSL discards in a session worktree beside the workspace only while it is l
   // The workspace's own repositories are unaffected.
   await storage.prepare(repo, [])
 
+  // The last session can close while the recovery folder for an item is made. The item then stays where it is, and
+  // the folder made for it is removed. `stillOwned` runs after that work, so closing the tab in it is closing it then.
+  listed = [worktree]
+  const late = join(worktree, 'late')
+  await writeFile(late, 'kept')
+  const items = async () => (await readdir(storage.directory)).filter(name => name.startsWith('untracked-')).length
+  const before = await items()
+  let asked = 0
+  await assert.rejects(storage.move(worktree, late, new AbortController().signal, async () => { asked++; listed = [] }), /No session runs in this worktree any more/)
+  assert.equal(asked, 1)
+  assert.equal(await readFile(late, 'utf8'), 'kept')
+  assert.equal(await items(), before)
+  // The caller's own answer stops it the same way.
+  listed = [worktree]
+  await assert.rejects(storage.move(worktree, late, new AbortController().signal, async () => { throw new Error('no longer owned') }), /no longer owned/)
+  assert.equal(await readFile(late, 'utf8'), 'kept')
+  assert.equal(await items(), before)
+  // And with the session still open it is moved.
+  await storage.move(worktree, late, new AbortController().signal, async () => {})
+  await assert.rejects(lstat(late), /ENOENT/)
+  assert.equal(await items(), before + 1)
+
   // Another worktree, a folder below the listed one, and the listed one once its last session is gone.
   await assert.rejects(storage.prepare(other, []), /outside the workspace/)
   await assert.rejects(storage.prepare(join(worktree, 'nested'), []), /outside the workspace/)

@@ -88,7 +88,8 @@ export interface GitServiceOptions {
     directory: string
     prepare(repo: string, sources: string[]): Promise<void>
     verifyStorage(path: string): Promise<void>
-    move(repo: string, source: string, signal: AbortSignal): Promise<void>
+    /** `stillOwned` runs after the storage work, immediately before the item is moved; it throws to leave it in place. */
+    move(repo: string, source: string, signal: AbortSignal, stillOwned?: () => Promise<void>): Promise<void>
     confirm(repo: string, tracked: string[], untracked: string[]): Promise<boolean>
   }
   /** Limits on the saved copies, and the clock; tests lower and fix them. */
@@ -607,7 +608,8 @@ export class GitService {
     }
   }
 
-  private async refreshRepo(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, signal: AbortSignal): Promise<void> {
+  private async refreshRepo(project: ProjectRuntime, repo: RepoRuntime, shared: GitRuntime, signal: AbortSignal): Promise<void> {
+    const runtime = this.guarded(project, repo, shared)
     const root = repo.discovered.root
     const fail = (message: string): void => this.markError(repo, message)
     try {
@@ -761,7 +763,7 @@ export class GitService {
   async getDiff(subscriberId: number, profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile = false): Promise<GitDiffView> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const entry = repo.entries.get(entryId)
@@ -770,6 +772,8 @@ export class GitService {
     const root = repo.discovered.root
 
     if (entry.kind === 'untracked') {
+      // The gate above read the repository's settings after it asked about ownership.
+      await this.requireOwned(project, repo, runtime)
       const read = await readUntrackedFile(root, entry.path)
       if (read.kind === 'directory') return { ...base, kind: 'directory', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'binary') return { ...base, kind: 'binary', text: '', truncated: false, added: null, deleted: null }
@@ -810,7 +814,7 @@ export class GitService {
   async getLog(subscriberId: number, profileId: string, repoId: string, limit: number, skip: number): Promise<GitLogEntry[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const result = await runtime.runner.run({ cwd: repo.discovered.root, args: logArgs({ limit, skip }), signal: project.abort.signal })
@@ -823,7 +827,7 @@ export class GitService {
   async getLogPage(subscriberId: number, profileId: string, repoId: string, limit: number, skip: number, headOid: string, cursor: string | null): Promise<GitLogPage> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const root = repo.discovered.root
@@ -852,7 +856,7 @@ export class GitService {
   private async readCommit(subscriberId: number, profileId: string, repoId: string, oid: string, path?: string): Promise<{ body: string; missingParent: string | null; changes: GitRunResult | null }> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const root = repo.discovered.root
@@ -986,6 +990,26 @@ export class GitService {
     throw new Error(repo.error ?? 'This repository is not available')
   }
 
+  /**
+   * The runtime for one repository's commands. In a worktree, each command asks about ownership before it starts, reads
+   * as well as writes: an operation is often several commands, and the folder can be withdrawn while an earlier one
+   * runs. What the next one would read or change is then no longer the project's. Other repositories get the runtime
+   * as it is.
+   */
+  private guarded(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime): GitRuntime {
+    if (repo.discovered.kind !== 'worktree') return runtime
+    const run = async (options: GitRunOptions): Promise<GitRunResult> => {
+      await this.requireOwned(project, repo, runtime)
+      return runtime.runner.run(options)
+    }
+    return { ...runtime, runner: { run } as unknown as GitRunner }
+  }
+
+  private async runtimeFor(project: ProjectRuntime, repo: RepoRuntime): Promise<GitRuntime | null> {
+    const runtime = await this.getRuntime()
+    return runtime && this.guarded(project, repo, runtime)
+  }
+
   /** Every command of the panel that writes, to the folder, its repository or a remote, starts here. */
   private async runChange(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions): Promise<GitRunResult> {
     await this.requireOwned(project, repo, runtime)
@@ -1057,7 +1081,7 @@ export class GitService {
   private async sync(operation: SyncOperation, subscriberId: number, profileId: string, repoId: string, publishTo: string | null, expected: ExpectedBranch | null): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       await this.requireGate(project, repo, runtime, signal)
@@ -1212,7 +1236,7 @@ export class GitService {
   async getBranches(subscriberId: number, profileId: string, repoId: string): Promise<GitBranchView[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     return this.readBranches(runtime, repo.discovered.root, project.abort.signal)
@@ -1222,7 +1246,7 @@ export class GitService {
   async getWorktrees(subscriberId: number, profileId: string, repoId: string, priorityPath?: string, priorityRequest?: string): Promise<GitWorktreeView[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const root = repo.discovered.root
@@ -1423,7 +1447,7 @@ export class GitService {
     const repo = this.repoFor(project, repoId)
     if (typeof path !== 'string' || path.length === 0 || path.length > 4_096 || path.includes('\0')) throw new Error('Invalid worktree')
     return this.enqueueWrite(repo, async signal => {
-      const runtime = await this.getRuntime()
+      const runtime = await this.runtimeFor(project, repo)
       if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
       await this.requireGate(project, repo, runtime, signal)
       await this.freshenBeforeWrite(project, repo)
@@ -1538,7 +1562,7 @@ export class GitService {
   private async changeBranch(kind: 'create' | 'switch', subscriberId: number, profileId: string, repoId: string, name: string, expected: ExpectedHead): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     if (typeof name !== 'string' || name.includes('\0')) throw new Error('Invalid branch name')
     return this.enqueueWrite(repo, async signal => {
@@ -1640,7 +1664,7 @@ export class GitService {
   async discard(subscriberId: number, profileId: string, repoId: string, entryIds: readonly string[], generation: number): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       await this.requireGate(project, repo, runtime, signal)
@@ -1738,6 +1762,8 @@ export class GitService {
               try {
                 await recovery?.prepare(root, second.trash)
                 signal.throwIfAborted()
+                // The copy reads every chosen file, so it is not started for a folder that has been withdrawn.
+                if (!await this.ownedWorktree(repo)) throw new WriteRefused(dropped(null))
                 kept = await saveSnapshot(snapshotDirectory!, root, tracked, this.options.now?.() ?? new Date(), limits)
               } catch (error) {
                 if (error instanceof DiscardRefused) throw new WriteRefused(refused('failed', error.message))
@@ -1783,7 +1809,8 @@ export class GitService {
         if (!await this.ownedWorktree(repo)) { problems.push(repo.error ?? 'This repository is not available'); break }
         try {
           signal.throwIfAborted()
-          if (recovery) await recovery.move(root, verdict.absolute, signal)
+          // Preparing recovery storage for the item takes time too, so the move asks once more itself, right before it renames.
+          if (recovery) await recovery.move(root, verdict.absolute, signal, async () => { if (!await this.ownedWorktree(repo)) throw new Error(repo.error ?? 'This repository is not available') })
           else await this.options.trash!(verdict.absolute)
           moved++
         } catch (error) { problems.push(`${path}: ${redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 200)}`) }
@@ -1825,7 +1852,7 @@ export class GitService {
   private async changeIndex(operation: 'stage' | 'unstage', subscriberId: number, profileId: string, repoId: string, entryIds: readonly string[], generation: number): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       // Everything is checked again now that this write has its turn: the list or the settings may have changed while it waited.
@@ -1862,7 +1889,7 @@ export class GitService {
   async getHeadCommit(subscriberId: number, profileId: string, repoId: string): Promise<GitHeadCommitView> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const signal = project.abort.signal
@@ -1891,7 +1918,7 @@ export class GitService {
     if (message.length > 100_000 || message.includes('\0')) throw new Error('That commit message is not valid')
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       await this.requireGate(project, repo, runtime, signal)

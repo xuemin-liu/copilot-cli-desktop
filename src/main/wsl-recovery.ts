@@ -1,10 +1,11 @@
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, realpath, rename, statfs, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, realpath, rename, rm, statfs, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { isSameOrInside } from './host-path.js'
 import { validLinuxRoot, WSL_RECOVERY } from './wsl-location.js'
 
+const notListed = 'No session runs in this worktree any more. Nothing was moved.'
 const differentDevice = 'Untracked items must be on the same filesystem as the Linux recovery folder. They cannot be moved across filesystems.'
 
 /** Linux only. No recursive creation through unverified ancestors, no pruning or delete fallback. */
@@ -55,7 +56,13 @@ export class WslRecovery {
     if (path !== this.directory) await this.verify(path)
   }
 
-  async move(repo: string, source: string, signal: AbortSignal): Promise<void> {
+  /**
+   * Moves one untracked item into a recovery folder of its own. Making that folder takes several steps, and the last
+   * session of a worktree can close during them. So after them, and before the item is renamed, `stillOwned` is asked
+   * if given, and the list of session worktrees is read once more with nothing awaited between it and the rename. An
+   * item that stays where it is leaves no recovery folder behind.
+   */
+  async move(repo: string, source: string, signal: AbortSignal, stillOwned?: () => Promise<void>): Promise<void> {
     signal.throwIfAborted()
     await this.prepare(repo, [source])
     const item = await mkdtemp(join(this.directory, 'untracked-'))
@@ -64,7 +71,14 @@ export class WslRecovery {
     const files = join(item, 'files')
     await mkdir(files, { mode: 0o700 })
     await this.verify(files)
-    signal.throwIfAborted()
+    try {
+      signal.throwIfAborted()
+      await stillOwned?.()
+      if (!isSameOrInside(repo, this.workspace) && !this.sessionWorktree(repo)) throw new Error(notListed)
+    } catch (error) {
+      await rm(item, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
     try {
       await rename(source, join(files, basename(source)))
     } catch (error) {
