@@ -3058,7 +3058,7 @@ async function sessionWorktreePanel(t: test.TestContext, files: Record<string, s
   assert.equal(repo.relativePath, task)
   const inTask = (run: GitRunOptions): boolean => run.cwd === task
   return {
-    h, task, repoId: repo.id, inTask,
+    h, task, repoId: repo.id, configHash: repo.configHash, inTask,
     close: () => { state.reported = [] },
     listed: () => state.reported,
     workspace: () => state.workspace,
@@ -3213,6 +3213,23 @@ shardedTest('an untracked file\'s contents are not read from a WSL session workt
   assert.equal(closed, true, 'the tab closed while the request\'s own settings check ran')
 })
 
+shardedTest('accepting a WSL session worktree\'s settings starts no further command once its last session has closed', { skip }, async (t) => {
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, (task, f) => {
+    // A worktree's settings are its repository's: an include line there is asked about in the worktree's entry too.
+    const project = join(task, '..', '..', 'project')
+    writeFileSync(join(project, 'shared.gitconfig'), '[user]\n\tname = harmless\n')
+    f.plain(project, 'config', 'include.path', '../shared.gitconfig')
+  })
+  const { h, repoId } = panel
+  assert.match(panel.configHash ?? '', /^[0-9a-f]{64}$/, 'the worktree\'s settings need review')
+  // Accepting the include line reads the settings again, in more than one command. The tab closes during the first.
+  let after = -1
+  h.afterCommand(run => run.args[0] === 'config', () => { panel.close(); after = h.runs.length })
+  await assert.rejects(h.service.trust(SUBSCRIBER, PROFILE, repoId, panel.configHash!), /no longer a worktree of its repository/)
+  assert.ok(after > 0, 'the tab closed while the settings were read')
+  assert.equal(h.runs.length, after, 'no further command was started')
+})
+
 shardedTest('an untracked item stays in a WSL session worktree whose last session closes while its recovery folder is made', { skip: skip || process.platform !== 'linux' }, async (t) => {
   // The real Linux recovery storage, in a private home beside the workspace.
   let storage!: WslRecovery
@@ -3220,6 +3237,7 @@ shardedTest('an untracked item stays in a WSL session worktree whose last sessio
   const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, task => {
     writeFileSync(join(task, 'keep.txt'), 'mine\n')
     writeFileSync(join(task, 'notes.txt'), 'also mine\n')
+    writeFileSync(join(task, 'wait.txt'), 'mine too\n')
   }, {
     recovery: {
       get directory() { return storage.directory },
@@ -3239,6 +3257,14 @@ shardedTest('an untracked item stays in a WSL session worktree whose last sessio
   assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
   assert.equal(existsSync(join(task, 'notes.txt')), false)
   assert.equal(items().length, 1, 'moved into recovery while the session was open')
+
+  // Cancel arrives while the last question before the rename is being answered, with the worktree still listed.
+  const second = await panel.status()
+  withdraw = () => h.service.cancel(SUBSCRIBER, PROFILE, repoId)
+  const stopped = await h.service.discard(SUBSCRIBER, PROFILE, repoId, [idOf(second, 'wait.txt')], second.generation)
+  assert.equal(stopped.ok, false, stopped.message)
+  assert.equal(text(join(task, 'wait.txt')), 'mine too\n', 'a cancelled move leaves the file in the worktree')
+  assert.equal(items().length, 1, 'and no recovery folder for it')
 
   const current = await panel.status()
   withdraw = () => panel.close()

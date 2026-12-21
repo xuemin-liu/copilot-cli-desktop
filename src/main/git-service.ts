@@ -772,9 +772,8 @@ export class GitService {
     const root = repo.discovered.root
 
     if (entry.kind === 'untracked') {
-      // The gate above read the repository's settings after it asked about ownership.
-      await this.requireOwned(project, repo, runtime)
-      const read = await readUntrackedFile(root, entry.path)
+      // The gate above read the repository's settings after it asked about ownership, and finding the file takes time too.
+      const read = await readUntrackedFile(root, entry.path, undefined, () => this.requireOwned(project, repo, runtime))
       if (read.kind === 'directory') return { ...base, kind: 'directory', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'binary') return { ...base, kind: 'binary', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'too-large') return { ...base, kind: 'too-large', text: '', truncated: true, added: null, deleted: null }
@@ -916,8 +915,8 @@ export class GitService {
       // Accepting the include lines lets Git read the files they name. If those files bring in nothing more to
       // review, this was the whole question; otherwise the refresh below asks again, with their settings listed.
       await this.options.trustStore.approveIncludes(root, repo.scan.ownHash)
-      const runtime = await this.options.getRuntime()
-      const followed = runtime ? await scanRepoConfig(runtime.runner, root, undefined, this.options.trustStore) : null
+      const fresh = await this.options.getRuntime()
+      const followed = fresh ? await scanRepoConfig(this.guarded(project, repo, fresh).runner, root, undefined, this.options.trustStore) : null
       const same = followed?.includes === 'followed' && configItemsHash(followed.items) === configItemsHash(repo.scan.items)
       if (same) await this.options.trustStore.trust(root, followed.hash)
     } else {

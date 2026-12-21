@@ -114,6 +114,11 @@ test('WSL discards in a session worktree beside the workspace only while it is l
   await assert.rejects(storage.move(worktree, late, new AbortController().signal, async () => { throw new Error('no longer owned') }), /no longer owned/)
   assert.equal(await readFile(late, 'utf8'), 'kept')
   assert.equal(await items(), before)
+  // Cancelled while that last question was being answered: left in place as well.
+  const cancelled = new AbortController()
+  await assert.rejects(storage.move(worktree, late, cancelled.signal, async () => { cancelled.abort() }), /abort/i)
+  assert.equal(await readFile(late, 'utf8'), 'kept')
+  assert.equal(await items(), before)
   // And with the session still open it is moved.
   await storage.move(worktree, late, new AbortController().signal, async () => {})
   await assert.rejects(lstat(late), /ENOENT/)

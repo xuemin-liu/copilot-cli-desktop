@@ -59,8 +59,8 @@ export class WslRecovery {
   /**
    * Moves one untracked item into a recovery folder of its own. Making that folder takes several steps, and the last
    * session of a worktree can close during them. So after them, and before the item is renamed, `stillOwned` is asked
-   * if given, and the list of session worktrees is read once more with nothing awaited between it and the rename. An
-   * item that stays where it is leaves no recovery folder behind.
+   * if given, and then cancellation and the list of session worktrees are read once more with nothing awaited between
+   * them and the rename. An item that stays where it is leaves no recovery folder behind.
    */
   async move(repo: string, source: string, signal: AbortSignal, stillOwned?: () => Promise<void>): Promise<void> {
     signal.throwIfAborted()
@@ -72,8 +72,9 @@ export class WslRecovery {
     await mkdir(files, { mode: 0o700 })
     await this.verify(files)
     try {
-      signal.throwIfAborted()
       await stillOwned?.()
+      // Nothing is awaited from here to the rename: a cancel or a closed tab that arrived during any step above stops it.
+      signal.throwIfAborted()
       if (!isSameOrInside(repo, this.workspace) && !this.sessionWorktree(repo)) throw new Error(notListed)
     } catch (error) {
       await rm(item, { recursive: true, force: true }).catch(() => undefined)
