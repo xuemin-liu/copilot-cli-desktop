@@ -1,7 +1,7 @@
 // Runs only under Linux Node inside the chosen distribution.
 import { realpath, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
-import { enclosingRepository } from './git-discovery.js'
+import { enclosingRepository, listLinkedWorktrees, resolveProjectWorktree, type SessionWorktree } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { addSessionWorktree, sessionWorktreeGit } from './session-worktree-launch.js'
@@ -83,4 +83,41 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   })
   if (!validLinuxRoot(path)) throw new Error(`${made}, but that folder cannot be a WSL workspace.`)
   return { path }
+}
+
+/** An existing linked worktree a WSL session can start in. `path` is its physical folder. */
+export interface LinuxWorktree {
+  path: string
+  /** Its Git registration, which is the folder's name unless the worktree was moved or two share a name. */
+  name: string
+  /** The checked-out branch, or null when detached. */
+  branch: string | null
+}
+
+type FoundWorktree = Pick<SessionWorktree, 'root' | 'name' | 'branch'>
+
+/** Replaced in tests, which have no Linux repository to read. */
+export interface LinuxWorktreeLookups {
+  list?: (root: string) => Promise<readonly FoundWorktree[]>
+  resolve?: (root: string, path: string) => Promise<FoundWorktree | null>
+}
+
+/**
+ * The existing linked worktrees of the repository a WSL workspace is, or sits in: those the new-session dialog offers, or
+ * with `path` only that folder, when it still is one. Read from the files Git keeps, as for a local project. No Git runs,
+ * so nothing of a repository whose settings were not reviewed runs either, and the workspace need not be the repository
+ * root. A repository with a separate Git directory and a bare repository list nothing: their worktrees are opened with
+ * Add workspace → WSL. Desktop opens a chosen folder as a workspace of its own, so it is never the workspace itself.
+ */
+export async function linuxWorktrees(root: string, path: unknown, lookups: LinuxWorktreeLookups = {}): Promise<LinuxWorktree[]> {
+  let found: readonly FoundWorktree[]
+  if (path === undefined) found = await (lookups.list ?? (folder => listLinkedWorktrees(folder)))(root)
+  else {
+    if (!validLinuxRoot(path)) return []
+    // The list stops at fifty. A choice is checked by itself, so it stays valid however many there are.
+    const one = await (lookups.resolve ?? ((folder, candidate) => resolveProjectWorktree(folder, candidate)))(root, path)
+    found = one ? [one] : []
+  }
+  return found.filter(worktree => validLinuxRoot(worktree.root) && worktree.root !== '/' && worktree.root !== root)
+    .map(worktree => ({ path: worktree.root, name: worktree.name, branch: worktree.branch }))
 }

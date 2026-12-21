@@ -28,7 +28,7 @@ import { regularTabCount, resolvePeekHostAndTab, visibleSessionTabs } from '../m
 import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActivatedTab, resolveCloseShortcutAction, sessionPaneTabs } from './peek-state.js'
 import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
-import { MAX_SESSION_TITLE_CHARS, worktreeNamePrefix } from '../main/session-name.js'
+import { MAX_SESSION_TITLE_CHARS, newSessionStartIn, offersExistingWorktrees, worktreeNamePrefix } from '../main/session-name.js'
 import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
@@ -426,15 +426,14 @@ export function App(): JSX.Element {
   const newSessionOther = newSessionCli !== 'copilot'
   const newSessionFresh = inputDialog?.kind === 'new-session' && (inputDialog.attachments || newSessionOther)
     || newSessionProfile?.defaultResumeMode === 'new' || newSessionProfile?.defaultResumeMode === 'auto-resume'
-  const newSessionExisting = inputDialog?.kind === 'new-session' && newSessionFresh ? inputDialog.worktreePath : null
-  const newSessionWorktree = inputDialog?.kind === 'new-session' && newSessionFresh && newSessionExisting === null
-    && (inputDialog.worktree ?? (!newSessionOther && Boolean(newSessionProfile?.launch?.worktree)))
-  // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
-  const newSessionWslWorktree = inputDialog?.kind === 'new-session' && !!newSessionProfile?.wsl && inputDialog.worktree === true
-  // The project's existing worktrees, read when the dialog opens for it; empty when there are none or they cannot be read.
+  // The project's existing worktrees, read each time the dialog opens for it and when the CLI changes whether they are
+  // offered; empty while they are read, when there are none and when they cannot be read. A list from an earlier opening
+  // is never shown again: a worktree chosen from it could be missing from the new one.
   const [projectWorktrees, setProjectWorktrees] = useState<{ profileId: string; items: SessionWorktreeInfo[] } | null>(null)
-  const newSessionProfileId = newSessionFresh && !newSessionProfile?.wsl ? newSessionProfile?.id ?? null : null
+  const newSessionProfileId = inputDialog?.kind === 'new-session'
+    && offersExistingWorktrees({ wsl: Boolean(newSessionProfile?.wsl), fresh: Boolean(newSessionFresh) }) ? newSessionProfile?.id ?? null : null
   useEffect(() => {
+    setProjectWorktrees(null)
     if (!newSessionProfileId) return
     let stale = false
     window.copilotDesktop.listSessionWorktrees(newSessionProfileId)
@@ -443,6 +442,23 @@ export function App(): JSX.Element {
     return () => { stale = true }
   }, [newSessionProfileId])
   const newSessionWorktrees = newSessionProfileId && projectWorktrees?.profileId === newSessionProfileId ? projectWorktrees.items : []
+  // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
+  // What the Start in list shows and what is sent both come from this, so an existing worktree the list no longer offers
+  // is neither shown as chosen nor started in.
+  const newSessionStart = inputDialog?.kind === 'new-session' ? newSessionStartIn({
+    wsl: Boolean(newSessionProfile?.wsl), fresh: Boolean(newSessionFresh), worktree: inputDialog.worktree, worktreePath: inputDialog.worktreePath,
+    defaultWorktree: !newSessionOther && Boolean(newSessionProfile?.launch?.worktree), offered: newSessionWorktrees.map((worktree) => worktree.path),
+  }) : null
+  const newSessionExisting = newSessionStart?.existing ?? null
+  const newSessionWorktree = newSessionStart?.newWorktree ?? false
+  const newSessionWslWorktree = !!newSessionProfile?.wsl && newSessionWorktree
+  // A WSL worktree is a workspace of its own. For an existing one, the workspace it already has: the same distribution
+  // registration and exactly that folder, as Desktop itself tells workspaces apart.
+  const newSessionWslExisting = newSessionProfile?.wsl && newSessionExisting !== null ? newSessionExisting : null
+  const wslWorktreeWorkspace = (path: string): DesktopState['profiles'][number] | null => {
+    const guid = newSessionProfile?.wsl?.guid
+    return guid ? state.profiles.find((profile) => profile.wsl?.guid === guid && profile.wsl.root === path) ?? null : null
+  }
   // Which CLIs are installed, looked up each time the dialog opens: one installed a moment ago is offered at once.
   const [sessionClis, setSessionClis] = useState<SessionCliChoice[] | null>(null)
   const newSessionOpen = inputDialog?.kind === 'new-session'
@@ -678,13 +694,12 @@ export function App(): JSX.Element {
     }
     if (inputDialog.kind === 'new-session') {
       // An empty name keeps the default shown in the box: the project's name.
-      // A WSL worktree opens as a workspace of its own, which becomes the active one. Keep the dialog on the project it was
-      // opened for, so trying again after a failure does not start in that new workspace instead.
-      setInputDialog({ ...inputDialog, ...(newSessionWslWorktree && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
+      // A WSL worktree, new or existing, opens as a workspace of its own, which becomes the active one. Keep the dialog on
+      // the project it was opened for, so trying again after a failure does not start in that other workspace instead.
+      setInputDialog({ ...inputDialog, ...((newSessionWslWorktree || newSessionWslExisting !== null) && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
       // Only a choice made here is sent; otherwise the project's setting applies.
       const options = {
-        ...(newSessionProfile?.wsl ? { worktree: newSessionWslWorktree } : newSessionExisting !== null ? { worktreePath: newSessionExisting }
-          : inputDialog.worktree === null || !newSessionFresh ? {} : { worktree: inputDialog.worktree }),
+        ...(newSessionStart?.options ?? {}),
         ...(inputDialog.sharedOverrides === null ? {} : { sharedOverrides: inputDialog.sharedOverrides }),
         ...(inputDialog.cli !== 'copilot' ? { cli: inputDialog.cli } : {}),
       }
@@ -1251,7 +1266,7 @@ export function App(): JSX.Element {
                 <label htmlFor="new-session-start-in">Start in</label>
                 <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending || !newSessionFresh}
                   title={newSessionFresh ? undefined : 'This project resumes an earlier session, which keeps the folder it ran in.'}
-                  value={newSessionExisting !== null ? `existing:${newSessionExisting}` : newSessionWorktree ? 'new' : 'folder'}
+                  value={newSessionStart?.value ?? 'folder'}
                   onChange={(event) => {
                     const choice = event.target.value
                     setInputDialog(choice.startsWith('existing:')
@@ -1272,10 +1287,22 @@ export function App(): JSX.Element {
             {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && (
               <>
                 <label htmlFor="new-session-start-in">Start in</label>
-                <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending} value={newSessionWslWorktree ? 'new' : 'folder'}
-                  onChange={(event) => setInputDialog({ ...inputDialog, worktree: event.target.value === 'new', worktreePath: null, error: null })}>
+                <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending}
+                  value={newSessionStart?.value ?? 'folder'}
+                  onChange={(event) => {
+                    const choice = event.target.value
+                    setInputDialog(choice.startsWith('existing:')
+                      ? { ...inputDialog, worktree: false, worktreePath: choice.slice('existing:'.length), error: null }
+                      : { ...inputDialog, worktree: choice === 'new', worktreePath: null, error: null })
+                  }}>
                   <option value="folder">The project folder</option>
                   <option value="new">A new Git worktree</option>
+                  {newSessionWorktrees.map((worktree) => {
+                    const open = wslWorktreeWorkspace(worktree.path)
+                    return <option key={worktree.path} value={`existing:${worktree.path}`} title={worktree.path}>
+                      Worktree {worktree.branch ?? `${worktree.name} (detached)`}{open ? ` · open as ${open.name}` : ''}
+                    </option>
+                  })}
                 </select>
               </>
             )}
@@ -1298,6 +1325,13 @@ export function App(): JSX.Element {
                 : 'Uses Linux sign-in and CLI settings. Attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
               {newSessionWslWorktree && <><br />Desktop creates the worktree and its branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionProfile.name)}-…</code>,
                 in Linux next to the repository and opens it as a separate WSL workspace. A large repository can take a while. Desktop does not remove the worktree.</>}
+              {newSessionWslExisting !== null && (() => {
+                const open = wslWorktreeWorkspace(newSessionWslExisting)
+                return open
+                  ? <><br />It starts in the workspace <strong>{open.name}</strong>, which is already open for the worktree <code>{newSessionWslExisting}</code>, with that workspace’s settings.</>
+                  : <><br />It starts in the existing worktree <code>{newSessionWslExisting}</code>, on whatever it has checked out.
+                    Desktop opens it as a separate WSL workspace with this project’s session settings and reviewers.</>
+              })()}
             </p>}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>

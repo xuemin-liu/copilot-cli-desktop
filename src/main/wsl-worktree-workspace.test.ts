@@ -3,7 +3,8 @@ import test from 'node:test'
 import { activateWorkspaceProfile, MAX_PROFILES, normalizeDesktopConfig, workspaceConfigProblem, workspaceRoomProblem } from './desktop-config.js'
 import { prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
 import type { WslLocation } from './wsl-location.js'
-import { continueProjectSettings, worktreeWorkspaceName, wslWorktreeFolder } from './wsl-worktree-workspace.js'
+import { continueProjectSettings, MAX_LISTED_WSL_WORKTREES, worktreeFolderName, worktreeWorkspaceName, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder,
+  wslWorktreeList } from './wsl-worktree-workspace.js'
 
 const name = 'desktop-fix-login-abcdef'
 const guid = '11111111-2222-3333-4444-555555555555'
@@ -95,4 +96,79 @@ test('the worktree workspace continues its project\'s settings and still loads a
     assert.deepEqual(again.overriddenFields, ['permissionPreset'])
     assert.equal(again.reviewerOverride, true)
   }
+})
+
+test('only existing worktrees Desktop can show and open are taken from what Linux lists', () => {
+  const root = '/home/u/repo'
+  const good = { path: '/home/u/repo.worktrees/a', name: 'a', branch: 'feature/a' }
+  const detached = { path: '/data/wt/b', name: 'b', branch: null }
+  assert.deepEqual(wslWorktreeList([good, detached], root), [good, detached])
+  // Only the three fields are kept.
+  assert.deepEqual(wslWorktreeList([{ ...good, gitDir: '/x', issue: null }], root), [good])
+  for (const answer of [null, undefined, 'x', 42, {}, { path: good.path }, { 0: good, length: 1 }]) {
+    assert.deepEqual(wslWorktreeList(answer, root), [], JSON.stringify(answer))
+  }
+  const bad: unknown[] = [null, 'x', 42, [], {}, { ...good, path: root }, { ...good, path: '/' }, { ...good, path: 'repo.worktrees/a' },
+    { ...good, path: 'C:\\wt\\a' }, { ...good, path: '/home/u/../a' }, { ...good, path: '/home/u/a/' }, { ...good, path: '/home/u/a\nb' }, { ...good, path: 42 },
+    { ...good, name: '' }, { ...good, name: '   ' }, { ...good, name: 42 }, { ...good, name: 'a\u202eb' }, { ...good, name: 'a\nb' }, { ...good, name: 'a\u2028b' },
+    { ...good, name: 'a\ud800' }, { ...good, name: 'n'.repeat(256) }, { ...good, name: undefined },
+    { ...good, branch: '' }, { ...good, branch: ' ' }, { ...good, branch: 42 }, { ...good, branch: undefined }, { ...good, branch: 'x\u200fy' },
+    { ...good, branch: 'x\u0007y' }, { ...good, branch: 'b'.repeat(1025) }]
+  for (const entry of bad) assert.deepEqual(wslWorktreeList([entry], root), [], JSON.stringify(entry))
+  // A bad entry is left out, never repaired, and the rest stay in the order Linux gave.
+  assert.deepEqual(wslWorktreeList([bad[5], detached, ...bad, good], root), [detached, good])
+  // The same folder twice is one choice: the first.
+  assert.deepEqual(wslWorktreeList([good, { ...good, name: 'again', branch: null }, detached], root), [good, detached])
+  // No more than the dialog lists, whatever Linux sends.
+  const many = Array.from({ length: MAX_LISTED_WSL_WORKTREES + 30 }, (_, index) => ({ path: `/wt/w${index}`, name: `w${index}`, branch: null }))
+  assert.deepEqual(wslWorktreeList(many, root), many.slice(0, MAX_LISTED_WSL_WORKTREES))
+})
+
+test('a session starts only in exactly the worktree that was chosen', () => {
+  const root = '/home/u/repo'
+  const chosen = '/home/u/repo.worktrees/a'
+  const entry = { path: chosen, name: 'a', branch: 'feature/a' }
+  assert.deepEqual(wslChosenWorktree([entry], chosen, root), entry)
+  // The folder became a link to a sibling worktree after it was listed: Linux follows it and names the sibling.
+  assert.equal(wslChosenWorktree([{ ...entry, path: '/home/u/repo.worktrees/b' }], chosen, root), null)
+  // Not a worktree any more, more than one answer, or an answer Desktop cannot show.
+  assert.equal(wslChosenWorktree([], chosen, root), null)
+  assert.equal(wslChosenWorktree([entry, entry], chosen, root), null)
+  assert.equal(wslChosenWorktree([entry, { path: '/home/u/repo.worktrees/b', name: 'b', branch: null }], chosen, root), null)
+  assert.equal(wslChosenWorktree([{ ...entry, name: '' }], chosen, root), null)
+  assert.equal(wslChosenWorktree(entry, chosen, root), null)
+  assert.equal(wslChosenWorktree(null, chosen, root), null)
+  // Never the workspace itself, even when Linux says so.
+  assert.equal(wslChosenWorktree([{ ...entry, path: root }], root, root), null)
+
+  assert.equal(wslWorktreeChoice(chosen, root), true)
+  for (const path of [root, '/', '', 'repo.worktrees/a', 'D:\\repo.worktrees\\a', '/home/u/../a', '/home/u/a/', '/home/u/a\nb', 42, null, undefined]) {
+    assert.equal(wslWorktreeChoice(path, root), false, JSON.stringify(path))
+  }
+})
+
+test('the workspace opened for an existing worktree is named after its folder, without characters a label must not show', () => {
+  assert.equal(worktreeFolderName('/home/u/repo.worktrees/feature-login'), 'feature-login')
+  assert.equal(worktreeFolderName('/data/wt/My Feature'), 'My Feature')
+  // Bidi overrides and other format characters are valid in a Linux folder name.
+  assert.equal(worktreeFolderName('/data/wt/a\u202eb\u200f'), 'ab')
+  assert.equal(worktreeFolderName('/data/wt/\u202e\u200b'), 'worktree')
+  assert.equal(worktreeFolderName('/data/wt/ \u2028 '), 'worktree')
+  assert.equal(worktreeWorkspaceName('repo', worktreeFolderName('/data/wt/feature-login')), 'repo · feature-login')
+  // An existing worktree's workspace continues its project like a new one, and Git trust is not part of that.
+  const config = normalizeDesktopConfig(null)
+  const source = activateWorkspaceProfile(config, linux('/home/u/repo'))
+  source.permissionPreset = 'read-only'
+  const added = activateWorkspaceProfile(config, linux('/data/wt/feature-login'), new Set([source.id]), { manualSessionStart: true })
+  continueProjectSettings(added, source, worktreeFolderName(added.wsl!.root))
+  assert.equal(added.name, `${source.name} · feature-login`)
+  assert.equal(added.permissionPreset, 'read-only')
+  // Asked for again, the workspace it already has is the one that opens, as it is.
+  added.name = 'Renamed by hand'
+  added.permissionPreset = 'default'
+  const again = activateWorkspaceProfile(config, linux('/data/wt/feature-login'), new Set([source.id]), { manualSessionStart: true })
+  assert.equal(again, added)
+  assert.equal(again.name, 'Renamed by hand')
+  assert.equal(again.permissionPreset, 'default')
+  assert.equal(config.profiles.length, 2)
 })
