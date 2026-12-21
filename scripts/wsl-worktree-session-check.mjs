@@ -1,0 +1,315 @@
+// Opt in with a registered distribution name: node scripts/wsl-worktree-session-check.mjs Ubuntu
+// Runs the built app against real WSL and the Linux Copilot CLI found there, with a disposable Linux home and project.
+// It proves that a new session started in an existing Linux worktree is a tab of the same WSL workspace: the session,
+// its files, its Git panel entry, its owned shell and its restored tab all use the worktree, and no workspace is added.
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
+
+const [name, phase, workdir, temporary] = process.argv.slice(2)
+const distro = (await listWslDistributions()).find(d => d.name === name)
+if (!distro) throw new Error('Pass the name of a registered WSL distribution.')
+
+/** Runs in Linux Node. */
+function fixture() {
+  const fs = require('node:fs')
+  const { execFileSync } = require('node:child_process')
+  const [, action, path, extra] = process.argv
+  const base = action === 'create' ? fs.mkdtempSync('/tmp/desktop-wslwt-') : path
+  if (!/^\/tmp\/desktop-wslwt-[a-zA-Z0-9]{6}$/.test(base) || fs.realpathSync(base) !== base) throw Error('Invalid test directory.')
+  const root = base + '/repo', feature = base + '/repo.worktrees/feature', other = base + '/repo.worktrees/other'
+  const identity = { GIT_AUTHOR_NAME: 'Check', GIT_AUTHOR_EMAIL: 'check@example.invalid', GIT_COMMITTER_NAME: 'Check', GIT_COMMITTER_EMAIL: 'check@example.invalid' }
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1', ...identity } })
+  const running = () => fs.readdirSync('/proc').filter(pid => /^\d+$/.test(pid)).flatMap(pid => {
+    try {
+      const cwd = fs.readlinkSync('/proc/' + pid + '/cwd')
+      if (cwd !== base && !cwd.startsWith(base + '/')) return []
+      return [{ pid, cwd, cmd: fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean).join(' ').slice(0, 400) }]
+    } catch { return [] }
+  })
+  if (action === 'create') {
+    fs.mkdirSync(root + '/src', { recursive: true })
+    git(root, 'init', '-q', '-b', 'main')
+    fs.writeFileSync(root + '/src/a.txt', 'in the workspace folder\n')
+    git(root, 'add', '.')
+    git(root, 'commit', '-q', '-m', 'init')
+    fs.mkdirSync(base + '/repo.worktrees')
+    git(root, 'worktree', 'add', '-q', feature, '-b', 'feature/login')
+    fs.writeFileSync(feature + '/src/a.txt', 'in the worktree\n')
+    git(feature, 'commit', '-q', '-am', 'feature')
+    fs.writeFileSync(feature + '/note.txt', 'untracked in the worktree\n')
+    git(root, 'worktree', 'add', '-q', other, '-b', 'other')
+    // The Linux CLI and Node the isolated home finds, as a person's own ~/.local/bin would hold them.
+    const bin = base + '/.local/bin'
+    fs.mkdirSync(bin, { recursive: true })
+    fs.symlinkSync(process.execPath, bin + '/node')
+    const cli = extra || execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim()
+    if (!cli.startsWith('/')) throw Error('Pass an absolute Linux Copilot CLI path')
+    fs.symlinkSync(cli, bin + '/copilot')
+    return process.stdout.write(base)
+  }
+  if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
+  if (action === 'switch') return void git(feature, 'checkout', '-q', '-b', extra)
+  if (action === 'cleanup') {
+    for (const entry of running()) try { process.kill(Number(entry.pid), 'SIGKILL') } catch { /* already gone */ }
+    return fs.rmSync(base, { recursive: true, force: true })
+  }
+  throw Error('Unknown action ' + action)
+}
+function linux(action, path = '', extra = '') {
+  // Some WSL versions reject empty argv entries. Omit trailing optional arguments.
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + fixture.toString() + ')()', action, ...[path, extra].filter(Boolean)])
+  return execFileSync(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, encoding: 'utf8', timeout: 30_000, windowsHide: true })
+}
+async function until(check, label, timeout = 30_000) {
+  const end = Date.now() + timeout
+  do {
+    const value = await check()
+    if (value) return value
+    await delay(200)
+  } while (Date.now() < end)
+  throw new Error('Timed out waiting for ' + label)
+}
+
+if (!process.versions.electron) {
+  const directory = resolve('test-results/wsl-worktree-session/run-' + Date.now())
+  await mkdir(directory, { recursive: true })
+  const env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  const electron = (await import('electron')).default
+  const base = linux('create', '', process.env.WSL_CHECK_COPILOT ?? '')
+  try {
+    for (const step of ['open', 'restore']) {
+      if (step === 'restore') {
+        // A session's own tools belong to its own window: the second start uses one window per session.
+        const file = join(directory, 'userdata', 'desktop.json')
+        const saved = JSON.parse(await readFile(file, 'utf8'))
+        const tabs = saved.profiles.flatMap(profile => profile.tabs ?? [])
+        console.log('Saved tabs: ' + JSON.stringify(tabs.map(tab => ({ title: tab.title, wslWorktree: tab.wslWorktree?.path ?? null }))))
+        assert.equal(saved.profiles.length, 1, 'only the one workspace was saved')
+        await writeFile(file, JSON.stringify({ ...saved, multipleDocuments: true }))
+      }
+      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base], { env, stdio: 'inherit', windowsHide: true })
+      const timer = setTimeout(() => { console.error('Timed out waiting for phase ' + step); child.kill() }, 300_000)
+      try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, 'phase ' + step) }
+      finally { clearTimeout(timer) }
+      await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux sessions and helpers to stop', 30_000)
+    }
+    console.log('PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
+  } finally { linux('cleanup', base) }
+} else {
+  const { app, BrowserWindow, dialog } = await import('electron')
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+  assert.match(temporary, /^\/tmp\/desktop-wslwt-\w{6}$/)
+  // Run the real CLI with a disposable Linux home for its session state. Insert /usr/bin/env after --exec in this test
+  // process only. The production executable, argv and folder are kept, and the folder is what this check is about.
+  const { registerHooks } = await import('node:module')
+  const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
+  const launches = []
+  globalThis.wslWorktreeCheckLaunches = launches
+  const isolated = `
+    import * as real from ${JSON.stringify(moduleUrl)}
+    export * from ${JSON.stringify(moduleUrl)}
+    export function wslLaunch(...args) {
+      const actual = real.wslLaunch(...args)
+      const index = actual.args.indexOf('--exec')
+      if (index < 0) throw Error('Expected a native WSL launch.')
+      globalThis.wslWorktreeCheckLaunches.push({ root: args[0]?.root, kind: args[1] })
+      actual.args.splice(index + 1, 0, '/usr/bin/env', ${JSON.stringify('HOME=' + temporary)}, 'COPILOT_DISABLE_KEYTAR=1', 'COPILOT_AUTO_UPDATE=false', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')})
+      return actual
+    }`
+  const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === './wsl-process.js') return { shortCircuit: true, url: isolatedUrl }
+      return nextResolve(specifier, context)
+    },
+  })
+  const data = join(workdir, 'userdata')
+  await mkdir(data, { recursive: true })
+  app.setPath('userData', data)
+  app.setPath('documents', workdir)
+  // A Windows host with no Copilot of its own. The distribution and its native tools are the real ones.
+  process.env.COPILOT_HOME = join(workdir, 'copilot-home')
+  process.env.COPILOT_DISABLE_KEYTAR = '1'
+  process.env.PATH = join(process.env.SystemRoot, 'System32')
+  for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
+  await mkdir(process.env.COPILOT_HOME, { recursive: true })
+  const root = temporary + '/repo', feature = temporary + '/repo.worktrees/feature', other = temporary + '/repo.worktrees/other'
+  const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
+  if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+    profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true }],
+    closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
+  dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
+  // No question is expected. One that appears is printed and declined, so the check fails on what it then misses.
+  dialog.showMessageBox = async (owner, options) => {
+    const asked = options ?? owner
+    console.error('Unexpected dialog: ' + JSON.stringify({ title: asked.title, message: asked.message, detail: asked.detail, buttons: asked.buttons }))
+    return { response: asked.cancelId ?? 0, checkboxChecked: false }
+  }
+  let win
+  const ui = code => win.webContents.executeJavaScript(code)
+  const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
+  const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
+  const element = selector => until(() => ui('Boolean(' + select(selector) + ')'), selector)
+  const click = async selector => { await element(selector); await ui(select(selector) + '.click()') }
+  const set = (selector, value) => ui(`(() => {
+    const e = ${select(selector)}
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), 'value').set.call(e, ${JSON.stringify(value)})
+    e.dispatchEvent(new Event(e.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+  })()`)
+  const capture = async file => writeFile(join(workdir, file + '.png'), (await win.webContents.capturePage()).toPNG())
+  const processes = () => JSON.parse(linux('processes', temporary))
+  /** The Linux CLI processes of sessions, by the folder they run in. Shells and helpers are told apart by their command. */
+  const clis = folder => processes().filter(p => p.cwd === folder && /copilot/.test(p.cmd) && !/wsl-worker|bash|\bsh\b/.test(p.cmd.split(' ')[0]))
+  const state = () => ipc('getState')
+  const tabOf = async id => (await state()).tabs.find(tab => tab.id === id)
+  const fileTabs = async id => (await ipc('toolsState', 800)).projects.find(project => project.profileId === id).tabs.filter(tab => tab.kind === 'file')
+  const key = folder => 'wsl:' + distro.guid + ':' + folder
+
+  async function run() {
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+    win = await until(() => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('index.html')), 'main window')
+    win.webContents.setBackgroundThrottling(false)
+    win.setContentSize(1360, 900)
+    if (win.isMinimized()) win.restore()
+    if (!win.isVisible()) win.showInactive()
+    await element('[aria-label="Add workspace"]')
+    const profile = await until(async () => (await state()).profiles.find(p => p.wsl?.root === root), 'WSL workspace')
+    const id = profile.id
+    assert.deepEqual(profile.wsl, { ...distro, root })
+    const workspaces = async () => (await state()).profiles.map(p => ({ id: p.id, root: p.wsl?.root ?? p.path }))
+
+    if (phase === 'open') {
+      assert.deepEqual(await workspaces(), [{ id, root }])
+      assert.equal((await state()).tabs.length, 0)
+      // 1. The Start in list of the real dialog offers the existing worktrees of the workspace's repository.
+      const offered = await until(async () => { const list = await ipc('listSessionWorktrees', id); return list.length ? list : null }, 'the worktrees Linux Git lists', 60_000)
+      assert.deepEqual(offered.map(w => [w.path, w.branch]).sort(), [[feature, 'feature/login'], [other, 'other']])
+      await click('.workspace-new-session:enabled')
+      await until(() => ui(`Boolean(${select('#new-session-start-in option[value=' + JSON.stringify('existing:' + feature) + ']')})`), 'the worktree in the Start in list', 60_000)
+      const options = await ui('Array.from(document.querySelectorAll("#new-session-start-in option")).map(o => o.textContent)')
+      console.log('Start in offers: ' + JSON.stringify(options))
+      await set('#new-session-start-in', 'existing:' + feature)
+      await capture('1-dialog')
+      const dialogText = await ui('document.querySelector(".input-dialog").innerText')
+      assert.match(dialogText, /as a tab of this workspace/)
+      await click('.input-dialog-actions button[type=submit]:enabled')
+
+      // 2. It starts as a tab of the same workspace: no workspace is added, and the selected workspace does not change.
+      const tab = await until(async () => (await state()).tabs.find(t => t.workspaceProfileId === id && t.wslWorktree?.path === feature && t.status === 'running'),
+        'a running session tab in the worktree', 180_000)
+      assert.deepEqual(await workspaces(), [{ id, root }], 'the workspace list is unchanged')
+      assert.equal((await state()).activeProfileId, id)
+      assert.equal((await state()).activeTabId, tab.id)
+      assert.deepEqual(tab.wslWorktree, { path: feature, name: 'feature', branch: 'feature/login' })
+      console.log('Verified: the session is a tab of the same workspace; workspaces: ' + JSON.stringify(await workspaces()))
+
+      // 3. The Linux CLI process of that session runs in the worktree, and none runs in the workspace's folder.
+      const inFeature = await until(() => { const found = clis(feature); return found.length ? found : null }, 'the Linux CLI running in the worktree', 60_000)
+      assert.deepEqual(clis(root), [], 'no session CLI runs in the workspace folder')
+      console.log('Verified: Linux CLI pid ' + inFeature[0].pid + ' has cwd ' + inFeature[0].cwd)
+      assert.ok(launches.some(l => l.root === feature), 'a connection rooted in the worktree was started')
+
+      // 4. The tab shows the worktree's branch.
+      await until(() => ui('document.body.innerText.includes("feature/login")'), 'the branch on the tab')
+      await capture('2-session')
+
+      // 5. A relative path printed by the session opens the worktree's file, not the workspace's.
+      assert.deepEqual(await ipc('openFile', { tabId: tab.id }, 'src/a.txt', null), { ok: true })
+      const opened = (await fileTabs(id)).find(t => t.file?.path === 'src/a.txt')
+      assert.equal(opened.file.root, key(feature))
+      const read = await ipc('fileRead', id, opened.id)
+      assert.equal(read.status, 'ok')
+      assert.equal(read.text, 'in the worktree\n')
+      assert.deepEqual(await ipc('openFile', { tabId: tab.id }, root + '/src/a.txt', null), { ok: true })
+      const atRoot = (await fileTabs(id)).find(t => t.file?.root === key(root))
+      assert.equal((await ipc('fileRead', id, atRoot.id)).text, 'in the workspace folder\n')
+      assert.equal((await ipc('openFile', { tabId: tab.id }, other + '/src/a.txt', null)).ok, false, 'a worktree no session runs in is not opened')
+      console.log('Verified: the session\'s file link reads ' + JSON.stringify(read.text) + ' from ' + opened.file.root)
+
+      // 6. The workspace's Git panel lists the worktree, with its own branch and changes.
+      const view = await until(async () => {
+        const current = await ipc('gitOpen', id)
+        return current.repos.some(repo => repo.kind === 'worktree') ? current : (await ipc('gitRescan', id), null)
+      }, 'the worktree in the Git panel', 60_000)
+      const linked = view.repos.filter(repo => repo.kind === 'worktree')
+      assert.equal(linked.length, 1, JSON.stringify(view.repos.map(repo => [repo.kind, repo.folder])))
+      assert.equal(linked[0].folder, feature)
+      let repo = linked[0]
+      if (repo.state === 'needs-review') repo = (await ipc('gitTrust', id, repo.id, repo.configHash)).repos.find(r => r.id === repo.id)
+      assert.equal(repo.state, 'ready', repo.error)
+      assert.equal(repo.branch, 'feature/login')
+      const status = await ipc('gitStatus', id, repo.id)
+      assert.deepEqual(status.untracked.map(entry => entry.path), ['note.txt'])
+      assert.ok(view.repos.some(r => r.kind !== 'worktree' && r.folder === root), 'the workspace\'s own repository is still listed')
+      console.log('Verified: Git panel lists ' + repo.folder + ' on ' + repo.branch + ' with untracked ' + JSON.stringify(status.untracked.map(e => e.path)))
+
+      // 7. The branch is switched in Linux: the tab follows within the refresh interval.
+      linux('switch', temporary, 'feature/renamed')
+      await until(async () => (await tabOf(tab.id))?.wslWorktree?.branch === 'feature/renamed', 'the tab to show the new branch', 60_000)
+      await until(() => ui('document.body.innerText.includes("feature/renamed")'), 'the new branch on screen')
+      console.log('Verified: the tab follows the branch to feature/renamed')
+
+      // 8. A session at the workspace's folder still starts there, in the same workspace, beside the worktree's.
+      await ipc('createTab', 'new', id, 'At the workspace folder', {})
+      const plain = await until(async () => (await state()).tabs.find(t => t.workspaceProfileId === id && !t.wslWorktree && t.status === 'running'), 'a session at the workspace folder', 180_000)
+      await until(() => clis(root).length > 0, 'the Linux CLI running in the workspace folder', 60_000)
+      assert.ok(clis(feature).length > 0, 'the worktree session keeps running')
+      assert.equal((await state()).tabs.filter(t => t.workspaceProfileId === id).length, 2)
+      assert.deepEqual(await workspaces(), [{ id, root }])
+      console.log('Verified: a second session (' + plain.id + ') runs at ' + root + ' in the same workspace')
+      // The dialog now says which session uses the worktree.
+      await click('.workspace-new-session:enabled')
+      await until(() => ui('Array.from(document.querySelectorAll("#new-session-start-in option")).some(o => /used by/.test(o.textContent))'), 'the "used by" note in Start in')
+      await capture('3-used-by')
+      await ui('document.querySelector(".input-dialog-actions button[type=button]")?.click()')
+      await capture('4-two-sessions')
+      app.quit()
+      return
+    }
+
+    // After quitting and starting again: the saved tab still names its worktree, and starts there after Linux confirms it.
+    assert.deepEqual(await workspaces(), [{ id, root }])
+    const saved = await until(async () => (await state()).tabs.find(t => t.workspaceProfileId === id && t.wslWorktree?.path === feature), 'the restored worktree tab')
+    assert.equal(saved.wslWorktree.name, 'feature')
+    const all = (await state()).tabs.filter(t => t.workspaceProfileId === id)
+    assert.equal(all.length, 2, 'both sessions were restored as tabs of the one workspace')
+    if (saved.status !== 'running' && saved.status !== 'starting') await ipc('restartTab', saved.id)
+    const live = await until(async () => { const t = await tabOf(saved.id); return t?.status === 'running' ? t : null }, 'the restored session to run', 180_000)
+    assert.deepEqual(live.wslWorktree, { path: feature, name: 'feature', branch: 'feature/renamed' }, 'with the branch the worktree has now')
+    const cli = await until(() => { const found = clis(feature); return found.length ? found : null }, 'the restored Linux CLI in the worktree', 60_000)
+    console.log('Verified: after a restart of the app the tab runs again in ' + cli[0].cwd + ' (pid ' + cli[0].pid + ')')
+
+    // A shell owned by that session starts in the worktree. Session-owned tools exist with one window per session.
+    await ipc('popOutTab', saved.id)
+    const own = await until(() => BrowserWindow.getAllWindows().find(w => w !== win && w.webContents.getURL().endsWith('index.html')), 'the session\'s own window')
+    const inOwn = (method, ...args) => own.webContents.executeJavaScript('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
+    const term = request => inOwn('toolTerminal', id, request)
+    const shell = await term({ action: 'create', kind: 'wsl' })
+    assert.equal(shell.kind, 'wsl')
+    await term({ action: 'write', id: shell.id, text: 'printf "SHELL-%s %s END\\n" "$$" "$PWD"\r' })
+    const where = await until(async () => (await term({ action: 'read', id: shell.id })).output.match(/SHELL-(\d+) (\S+) END/), 'the owned shell to answer', 60_000)
+    assert.equal(where[2], feature, 'the session\'s shell starts in its worktree')
+    console.log('Verified: the session\'s own shell (pid ' + where[1] + ') starts in ' + where[2])
+    await term({ action: 'write', id: shell.id, text: 'exit\r' })
+    await until(async () => (await term({ action: 'read', id: shell.id })).status === 'exited', 'the shell to exit')
+    await term({ action: 'close', id: shell.id })
+    await writeFile(join(workdir, '5-restored.png'), (await own.webContents.capturePage()).toPNG())
+    app.quit()
+  }
+  void run().catch(async error => {
+    console.error(error)
+    console.error('Linux processes: ' + JSON.stringify(processes()))
+    console.error('WSL launches: ' + JSON.stringify(launches))
+    if (win) await capture('failure').catch(() => {})
+    app.exit(1)
+  })
+}
