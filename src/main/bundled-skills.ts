@@ -79,9 +79,13 @@ export function bundledSkillsPickerShown(tab: { wslDistro?: string; remote: bool
   return !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
 }
 
-export function bundledSkillProblem(tab: { cli?: SessionCli | undefined; wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName): string | null {
-  if (name === 'review-and-fix-local' && !tab.wslDistro && (!tab.cli || tab.cli === 'copilot')) {
-    return 'Verified local review needs a local Claude Code, Codex or Antigravity session with Desktop meeting tools.'
+/**
+ * `windows`: whether Desktop runs on Windows. The renderer has no `process`, so each caller says. A Copilot session
+ * hosts a verified local review through its meeting helper, which has those commands on Windows only.
+ */
+export function bundledSkillProblem(tab: { cli?: SessionCli | undefined; wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName, windows: boolean): string | null {
+  if (name === 'review-and-fix-local' && !tab.wslDistro && (!tab.cli || tab.cli === 'copilot') && !windows) {
+    return 'On this system, verified local review needs a local Claude Code, Codex or Antigravity session with Desktop meeting tools.'
   }
   if (!tab.wslDistro || tab.wslSkills?.includes(name)) return null
   return tab.wslSkills?.length

@@ -20,7 +20,7 @@ import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,par
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import { askLocalSharing, checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { askLocalSharing, checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey, wslLocalRosterProblem } from './wsl-local-review.js'
 import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
@@ -292,12 +292,13 @@ import { clearVerificationCopies, startVerificationAttempt } from './pr-verifica
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
-import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, type CompletedTurn } from './meeting-turns.js'
+import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, verifiedMeetingReply, type CompletedTurn } from './meeting-turns.js'
+import { NativeLocalHosts, type NativeHostOwner, type NativeHostTab, type NativeRelayCommand } from './native-local-host.js'
 import { SessionActivityTracker } from './session-activity.js'
-import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, cleanTopic, roundPaths } from './meeting-messages.js'
+import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, cleanTopic, nativeChangesCall, nativeLocalReviewMessage, roundPaths } from './meeting-messages.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_ID_PATTERN, GUEST_MCP_SERVER_NAME, GUEST_SEATS_FILE, GuestMailbox, guestHelperCommand, guestHostInvitation, guestInvitation,
-  cleanGuestName, guestDeliveryText, guestSeatFolder, handleGuestRequest, type GuestDeps, type GuestSeat,
+  cleanGuestName, guestDeliveryText, guestSeatFolder, handleGuestRequest, materialPage, PAGE_OFFSET_ERROR, type GuestDeps, type GuestSeat,
 } from './meeting-guests.js'
 import { DEFAULT_GUEST_MCP_PORT, GuestMcpServer } from './meeting-guest-mcp.js'
 import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
@@ -3658,6 +3659,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
       meetingHub.leave(id)
       meetingOutbox.forget(id)
       onMeetingCopilotSeatSwitched(id)
+      nativeHosts.end(id)
     }
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
@@ -6492,7 +6494,7 @@ const meetingOutbox = new MeetingOutbox({
 const meetingHub = new MeetingHub(meetingRoot, {
   deliver: (tabId, delivery) => {
     if (GUEST_ID_PATTERN.test(tabId)) { deliverToGuest(tabId, delivery); return }
-    meetingOutbox.enqueue(tabId, delivery)
+    meetingOutbox.enqueue(tabId, nativeLocalReviewDelivery(tabId, delivery))
     scheduleMeetingPump(0)
   },
   cancel: (meetingId, tabId) => {
@@ -6915,8 +6917,11 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         }
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
+        // A Copilot reviewer reads through its own helper; every other reviewer needs the meeting tools. The guard is
+        // taken before the roster is read, so permissions cleared during that lookup still end this request.
+        let needsTools = true
         if (request.localReview) {
-          localGuards = localReviewGuards(meetingGrants().guard(() => guestMcp.url() !== null), unchanged, turn)
+          localGuards = localReviewGuards(meetingGrants().guard(() => !needsTools || guestMcp.url() !== null), unchanged, turn)
         }
         const valid = localGuards?.opening ?? (turn ? meetingGrants().guard(() => unchanged() && turn.current()) : unchanged)
         const roster = await meetingRoster(live).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
@@ -6924,9 +6929,9 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (typeof roster === 'string') return roster
         const limit = meetingCapacityError(roster.reviewers.length, 0)
         if (limit) return limit
-        if (request.localReview && (!roster.reviewers.length || guestMcp.url() === null || roster.reviewers.some(r => r.cli === 'copilot'))) {
-          return 'Verified WSL review needs Desktop meeting tools and only Claude Code, Codex or Antigravity reviewers.'
-        }
+        needsTools = localReviewNeedsTools(roster.reviewers)
+        const unfit = request.localReview ? wslLocalRosterProblem(roster.reviewers, guestMcp.url() !== null) : null
+        if (unfit) return unfit
         approval = { roster, request: JSON.stringify(request), hasChanges: request.changes || !!request.localReview, current: valid }
         if (!approval.current()) return 'The request or reviewer settings changed. Start again.'
       }
@@ -7212,6 +7217,7 @@ const guestDeps: GuestDeps = {
     if (!runner) throw new Error('Git is not available on this computer, so no changes can be attached.')
     return folderChanges(seat.folder!, { runner, trust: gitTrustStore(), ...(signal ? { signal } : {}) }, local)
   },
+  nativeReader: (seat) => nativeReviewerSession(seat),
   approveChanges: (seat, wanted) => seat.folder === null ? Promise.resolve('denied' as const) : meetingGrants().attachChanges(seat.name, seat.folder, wanted),
   approveMaterial: (seat, wanted) => meetingGrants().readChanges(seat.name, seat.meetingId, wanted),
   canonicalFolder: (folder) => realPathNative(folder),
@@ -7227,6 +7233,190 @@ const guestDeps: GuestDeps = {
   prReviewersRound: (hostKey, desktopTag, options) => roundMcpTempReviewers(hostKey, desktopTag, options),
   prReviewersFinish: finishMcpTempReviewers,
 }
+
+/**
+ * Copilot has no meeting tools. On Windows its own helper is the verified channel of a local review: a hidden Copilot
+ * reviewer reads the snapshot page by page through it, and a Copilot tab hosts through a seat Desktop keeps for it.
+ * The other systems' helper has neither command yet, so nothing there is told to use them.
+ */
+const NATIVE_LOCAL_REVIEW = process.platform === 'win32'
+const NATIVE_LOCAL_REVIEW_UNAVAILABLE = 'Verified local review through this helper is available on Windows only.'
+const LOCAL_REVIEW_PROMPT = /^\s*[/$]review-and-fix-local(?=\s|$)/i
+
+/** The meeting's host attached a verified local snapshot in this run of the desktop. */
+function localReviewMeeting(meetingId: string): boolean {
+  const hostId = meetingHub.views().find((meeting) => meeting.id === meetingId)?.hostTabId
+  const host = hostId ? guestMailbox.seat(hostId) : null
+  return !!host && host.closed === null && guestMailbox.localReview.active(host)
+}
+
+/** The live session whose helper reads count for a hidden Copilot reviewer. A relaunch has another one. */
+function nativeReviewerSession(seat: MeetingReviewerSeat): PtySession | null {
+  if (seat.cli !== 'copilot' || seat.lifecycle !== 'joined' || !seat.tabId) return null
+  const session = managedTabs.get(seat.tabId)?.session
+  return session && session.status === 'running' ? session : null
+}
+
+/** A hidden Copilot reviewer of a verified local review is told to read the patch where Desktop can count its pages. */
+function nativeLocalReviewDelivery(tabId: string, delivery: MeetingDelivery): MeetingDelivery {
+  if (!NATIVE_LOCAL_REVIEW || delivery.kind !== 'post') return delivery
+  const found = meetingReviewers.seatByTabId(tabId)
+  if (!found || found.seat.cli !== 'copilot' || found.group.meetingId !== delivery.meetingId || !localReviewMeeting(delivery.meetingId)) return delivery
+  const folder = meetingHub.folderOf(delivery.meetingId)
+  return folder ? { ...delivery, text: nativeLocalReviewMessage(delivery.text, folder, delivery.round) } : delivery
+}
+
+/** Asked for every local review a Copilot tab hosts. A folder permission saved for ordinary meetings is not consulted. */
+async function askNativeLocalSharing(tabId: string, seat: GuestSeat, local: LocalReview, wanted: () => boolean, current: () => boolean): Promise<boolean | 'busy'> {
+  return queueReviewerDecision(() => askLocalSharing(wanted, current, async () => {
+    const owner = reviewerDialogWindow(tabId)
+    if (!owner || owner.isDestroyed() || !current()) return false
+    if (!owner.isVisible()) owner.show()
+    owner.focus()
+    if (!owner.isFocused()) owner.flashFrame(true)
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question',
+      title: 'Private local review',
+      message: `Share the verified local changes of this folder with a review meeting?\n\n${seat.folder}`,
+      detail: `The Copilot session “${seat.name}” asked for a private local review. Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. Desktop keeps a local record. `
+        + 'This permission covers updated snapshots with the same selection in this meeting only, and is not saved.'
+        + `\n\nSnapshot: ${local.snapshot}\nSelected new files: ${selectionKey(local)}`,
+      buttons: ['Don’t allow', 'Allow'],
+      // It can appear while the person is pressing Enter somewhere else.
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    return response === 1
+  }))
+}
+
+const nativeHosts = new NativeLocalHosts(guestMailbox, guestDeps, {
+  current: (tabId, owner) => !shuttingDown() && managedTabs.get(tabId)?.session === owner.session && (owner.session as PtySession).status === 'running'
+    && tabsState.tabs.find((tab) => tab.id === tabId)?.lastSessionId === owner.sessionId,
+  askSharing: askNativeLocalSharing,
+  startReviewers: (tabId, seat) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null, hasChanges: true, hostTabId: tabId,
+    ...(seat.folder ? { checkout: seat.folder } : {}), localReview: true }),
+  changed: () => broadcastState(),
+})
+
+const NATIVE_CALLER_UNVERIFIED = 'This command needs the one verified, running Copilot conversation of this tab. Update Copilot CLI, or ask again in a moment.'
+
+type NativeLocalRoute = 'start' | 'relay' | 'reviewer'
+
+/** Which of the helper's commands belong to a verified local review, and whose: a hosting tab's or a hidden reviewer's. */
+function nativeLocalRoute(tabId: string, command: MeetingCommand, request: MeetingRequest): NativeLocalRoute | null {
+  if (command === 'start') return request.localReview !== undefined ? 'start' : null
+  if (command === 'show') return meetingCopilotSeatOf(tabId) ? 'reviewer' : 'relay'
+  if (command === 'next' || request.localReview !== undefined) return 'relay'
+  if (command !== 'round' && command !== 'propose-close' && command !== 'end' && command !== 'status' && command !== 'retry-reviewer') return null
+  // A closed seat keeps its last reading only until the tab takes part in another meeting.
+  const seat = nativeHosts.seatOf(tabId)
+  return seat && (seat.closed === null || !meetingHub.meetingOf(tabId)) ? 'relay' : null
+}
+
+/** The helper's caller as one verified conversation: a session id it sent, bound to this tab's running session. */
+async function nativeLocalCaller(tabId: string, command: MeetingCommand, request: MeetingRequest): Promise<{ ok: true; tab: DesktopSessionTab; session: PtySession; owner: NativeHostOwner } | { ok: false; response: MeetingResponse }> {
+  const checked = await validateMeetingCallerBinding(tabId, command, request)
+  if (!checked.ok) return checked
+  const { currentTab, callerSession } = checked
+  const binding = callerSession?.bindingDiagnostic
+  if (!callerSession || managedTabs.get(tabId)?.session !== callerSession || callerSession.status !== 'running'
+    || !request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId) {
+    return { ok: false, response: { ok: false, message: NATIVE_CALLER_UNVERIFIED } }
+  }
+  return { ok: true, tab: currentTab, session: callerSession, owner: { session: callerSession, sessionId: request.sessionId } }
+}
+
+const nativeCallerSettled = (tabId: string, session: PtySession, sessionId: string): boolean => managedTabs.get(tabId)?.session === session
+  && session.status === 'running' && session.sessionBindingReady && tabsState.tabs.find((tab) => tab.id === tabId)?.lastSessionId === sessionId
+
+/** Everything a Copilot tab must be to open a verified local review, checked before a seat exists for it. */
+async function prepareNativeLocalStart(tabId: string, request: MeetingRequest, signal?: AbortSignal): Promise<{ ok: true; owner: NativeHostOwner; host: NativeHostTab } | { ok: false; response: MeetingResponse }> {
+  const refuse = (message: string) => ({ ok: false as const, response: { ok: false, message } })
+  const caller = await nativeLocalCaller(tabId, 'start', request)
+  if (!caller.ok) return caller
+  const { tab, session, owner } = caller
+  if (tab.cli) return refuse('Host a verified local review from this CLI with the Desktop meeting tools.')
+  const resolved = resolveMeetingHostTab(tabId)
+  if (!resolved.ok) return refuse(`${resolved.message} A verified local review needs a session tab of a local project workspace.`)
+  if (!request.reviewers || request.coWork || request.changes !== null) return refuse('Start a local review with -Reviewers and -LocalReview <descriptor.json>, without -Changes.')
+  const reader = meetingReader(tabId)
+  const prompt = reader.activePersonPrompt
+  // The person's own /review-and-fix-local message, still being answered: never a follow-up, a wake or a meeting turn.
+  if (reader.startRejection || prompt === null || !LOCAL_REVIEW_PROMPT.test(prompt)) {
+    return refuse('A verified local review starts only while you answer the person\'s own message that begins with /review-and-fix-local. Ask them to send it in a new message.')
+  }
+  if (meetingHub.meetingOf(tabId)) return refuse('This session is in a meeting. Finish or leave it before starting a local review.')
+  session.commitSessionBinding()
+  if (!nativeCallerSettled(tabId, session, owner.sessionId)) return refuse(NATIVE_CALLER_UNVERIFIED)
+  let folder = resolved.checkoutFolder
+  const failure = await guestDeps.checkFolder(folder)
+  if (failure) return refuse(failure)
+  // Kept as the system names it: the person is asked about this folder, and a link must not change which one it was.
+  try { folder = await realPathNative(folder) } catch { return refuse(`${folder} is not a folder.`) }
+  const moved = await guestDeps.checkFolder(folder)
+  if (moved) return refuse(moved)
+  if (signal?.aborted) return refuse('The meeting request was cancelled.')
+  if (!nativeCallerSettled(tabId, session, owner.sessionId) || meetingReader(tabId).activePersonPrompt !== prompt || meetingHub.meetingOf(tabId)) {
+    return refuse('The session or the person\'s request changed. Ask again in a new message.')
+  }
+  followUpConfirmations.clear(tabId)
+  return { ok: true, owner, host: { title: tab.title, tag: meetingTabTag(tabId), folder } }
+}
+
+/** One page of a meeting's material for a hidden Copilot reviewer. Pages of a verified snapshot are counted for its session. */
+async function nativeReviewerShow(tabId: string, session: PtySession, show: NonNullable<MeetingRequest['show']>, signal?: AbortSignal): Promise<MeetingResponse> {
+  const found = meetingCopilotSeatOf(tabId)
+  if (!found) return { ok: false, message: 'This session is not a reviewer in an open meeting.' }
+  if (show.verifySnapshot !== undefined) return { ok: false, message: 'Only the host can verify a changes attachment.' }
+  const { seat, group } = found
+  const meetingId = group.meetingId
+  const name = show.name as 'post' | 'changes' | 'replies' | 'transcript'
+  const text = await guestDeps.material(meetingId, name, show.round)
+  // The read took a while: only the same joined seat, in the same live session, in a meeting still open, gets a page.
+  if (signal?.aborted || meetingCopilotSeatOf(tabId)?.seat !== seat || managedTabs.get(tabId)?.session !== session
+    || session.status !== 'running' || !session.sessionBindingReady || !meetingHub.isOpen(meetingId)) {
+    return { ok: false, message: 'This reviewer seat is no longer in the meeting.' }
+  }
+  if (text === null) return { ok: false, message: name === 'transcript' ? 'There is no transcript yet.' : `Round ${show.round} has no ${name}.` }
+  const call = (offset: number): string => name === 'changes' ? nativeChangesCall(show.round, offset)
+    : nativeChangesCall(show.round, offset).replace('-Name changes', `-Name ${name}`)
+  const page = materialPage(text, show.offset, call)
+  if (!page) return { ok: false, message: PAGE_OFFSET_ERROR }
+  if (name === 'changes' && localReviewMeeting(meetingId)) guestMailbox.localReview.page(session, show.round, text, show.offset, page.end)
+  return { ok: true, message: page.message }
+}
+
+/**
+ * A local review command of the helper. The caller is verified inside the tab's queue; the command then runs outside
+ * it, so a poll or a question on the person's screen never holds back status, end or a retry of the same tab.
+ */
+async function runNativeLocalCommand(tabId: string, route: NativeLocalRoute, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
+  if (!NATIVE_LOCAL_REVIEW) return { ok: false, message: NATIVE_LOCAL_REVIEW_UNAVAILABLE }
+  try {
+    if (route === 'start') {
+      const prepared = await queueMeetingCommand(tabId, () => prepareNativeLocalStart(tabId, request, signal))
+      if (!prepared.ok) return prepared.response
+      return await nativeHosts.start(tabId, prepared.owner, prepared.host, { topic: request.topic, text: request.text, localReview: request.localReview }, signal)
+    }
+    const caller = await queueMeetingCommand(tabId, async () => {
+      const checked = await nativeLocalCaller(tabId, command, request)
+      return checked.ok && !checked.session.sessionBindingReady ? { ok: false as const, response: { ok: false, message: NATIVE_CALLER_UNVERIFIED } } : checked
+    })
+    if (!caller.ok) return caller.response
+    if (route === 'reviewer') {
+      if (!request.show) return { ok: false, message: 'Use show -Name changes -Round <n>.' }
+      return await nativeReviewerShow(tabId, caller.session, request.show, signal)
+    }
+    return await nativeHosts.command(tabId, caller.owner, command as NativeRelayCommand, {
+      text: request.text, ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
+      ...(request.localReview !== undefined ? { localReview: request.localReview } : {}), ...(request.show ? { show: request.show } : {}),
+    }, signal)
+  } finally { broadcastState() }
+}
+
+const NATIVE_HOST_BUSY = 'This session hosts a local review. End it first with the helper\'s end command.'
 
 /** The helper and the endpoint file, written each time the endpoint starts: its port changes with every app start. */
 function writeGuestEndpoint(port: number): void {
@@ -9122,6 +9312,8 @@ function meetingReviewerPlacesUsed(meetingId: string): number {
  * The host gets the result while the consent dialog and launches continue.
  */
 async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hasChanges: boolean; hostTabId?: string
+  /** A Copilot tab's verified local review: the checkout the person approved, and a failure worded as a coverage gap. */
+  checkout?: string; localReview?: boolean
   wsl?: { profile: WorkspaceProfile; hostTab: DesktopSessionTab; pin: WslReviewPin; approval: WslReviewerApproval }
 }): Promise<string> {
   const { meetingId } = options
@@ -9134,7 +9326,7 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
       return reason
     }
     meetingHub.release(meetingId)
-    if (options.wsl?.pin.local) return `Local review coverage gap: ${reason} End this meeting without sign-off.`
+    if (options.wsl?.pin.local || options.localReview) return `Local review coverage gap: ${reason} End this meeting without sign-off.`
     return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
   }
   const resolved = options.wsl ? { ok: true as const, profile: options.wsl.profile, hostTab: options.wsl.hostTab, checkoutFolder: options.wsl.pin.project }
@@ -9156,7 +9348,7 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   if (limit) return refuse(limit)
   let group: MeetingReviewerGroup
   try {
-    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: !options.wsl && desktopConfig.reviewerStartPrompt, chat })
+    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: options.checkout ?? resolved.checkoutFolder, reviewers, allowAll, ask: !options.wsl && desktopConfig.reviewerStartPrompt, chat })
   } catch (error) {
     if (error instanceof MeetingReviewerError) return refuse(error.message)
     meetingHub.release(meetingId)
@@ -10463,6 +10655,8 @@ function handleMeetingCommand(tabId: string, command: MeetingCommand, request: M
       return retryHostedReviewer(tabId, seatId, expected)
     })
   }
+  const nativeRoute = nativeLocalRoute(tabId, command, request)
+  if (nativeRoute) return runNativeLocalCommand(tabId, nativeRoute, command, request, signal)
   // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
   // the queue so status/stop commands in the same tab are never blocked behind an open wait.
   if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
@@ -10769,6 +10963,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       }
       case 'join': {
         const session = callerSession
+        if (nativeHosts.hosting(tabId)) return { ok: false, message: NATIVE_HOST_BUSY }
         if (!session || currentTab.cli || session.status !== 'running') return { ok: false, message: 'This Copilot session is not running. Resume it from the desktop.' }
         if (request.sessionId === undefined && !session.sessionBindingReady) {
           return { ok: false, message: meetingRecipientPause(session) === 'retained'
@@ -10787,6 +10982,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
           return { ok: false, message: `Meeting ${join.id} already has ${MAX_MEETING_PARTICIPANTS} participants.` }
         }
         session.commitSessionBinding()
+        nativeHosts.release(tabId)
         joinMeetingFromPrompt(tabId, join, reader.usage)
         const pause = meetingRecipientPause(session)
         const joined = target.coWork
@@ -10797,6 +10993,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       case 'start': {
         const session = callerSession
         const currentSession = managedTabs.get(tabId)?.session
+        if (nativeHosts.hosting(tabId)) return { ok: false, message: NATIVE_HOST_BUSY }
         if (!currentSession) return rejectMissingMeetingSession(tabsState.tabs.find(tab => tab.id === tabId))
         if (!session || currentSession !== session) return rejectMeetingStart('replaced')
         if (session.status !== 'running') return rejectMeetingStart(session.status)
@@ -10855,6 +11052,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
             return { ok: false, message: 'The session or user request changed during delivery preflight.' }
           }
         }
+        nativeHosts.release(tabId)
         return await startHostedMeeting(currentTab, session, request, true, delivery)
       }
       case 'round':
@@ -10901,6 +11099,10 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
         const reviewers = hosted ? meetingReviewers.statusText(hosted.id) : ''
         return { ok: true, message: reviewers ? `${meetingStatus(tabId)}\n${reviewers}` : meetingStatus(tabId) }
       }
+      // Routed to the local review commands before this point.
+      case 'next':
+      case 'show':
+        return { ok: false, message: NATIVE_LOCAL_REVIEW_UNAVAILABLE }
     }
   } catch (error) {
     if (error instanceof MeetingError) return { ok: false, message: error.message }
@@ -10975,11 +11177,25 @@ function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: 
   if (!request) return
   const { id } = request
   if (!meetingHub.isOpen(id)) { showNotification('Copilot CLI Desktop', `There is no open meeting ${id}.`); return }
+  if (!nativeHosts.release(tabId)) { showNotification('Copilot CLI Desktop', 'This session hosts a local review. End that review before it joins another meeting.'); return }
   try { joinMeetingFromPrompt(tabId, request, reader.usage) }
   catch (error) {
     if (!(error instanceof MeetingError)) throw error
     showNotification('Copilot CLI Desktop', error.message)
   }
+}
+
+/**
+ * A session's answer to a meeting message. A local review's receipt counts it only when it is provably this round's:
+ * the recorded prompt, a final answer of its own, and a reply the meeting still owed. Anything less is recorded as any
+ * reply is and leaves the seat uncounted, as a manual "use this answer" does.
+ */
+function completeMeetingTurn(tabId: string, delivery: MeetingDelivery, reply: string, turn: CompletedTurn | null): void {
+  const counted = delivery.kind === 'post' && verifiedMeetingReply(turn, delivery) && meetingHub.awaits(tabId, delivery)
+  const reviewer = counted ? meetingCopilotSeatOf(tabId) : null
+  const reader = reviewer && reviewer.group.meetingId === delivery.meetingId ? nativeReviewerSession(reviewer.seat) : null
+  meetingHub.turnCompleted(tabId, delivery, reply)
+  if (reader) guestMailbox.localReview.reply(reader, delivery.round)
 }
 
 /** The session went idle: a prompt the desktop typed (if that is what it answered) is done. */
@@ -10995,7 +11211,7 @@ function onMeetingIdle(tabId: string): void {
   // Only a turn confirmed as the typed prompt answers it; otherwise the reviewer stays awaited and the handoff uncertain.
   const reply = confirmedMeetingReply(turn)
   if (delivery && reply !== null && turn?.failure) meetingHub.turnFailed(tabId, delivery, turn.failure)
-  else if (delivery && reply !== null) meetingHub.turnCompleted(tabId, delivery, reply)
+  else if (delivery && reply !== null) completeMeetingTurn(tabId, delivery, reply, turn)
   else if (delivery) {
     clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
     meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
@@ -11008,6 +11224,7 @@ function onMeetingIdle(tabId: string): void {
 }
 
 function forgetMeetingSession(tabId: string): void {
+  nativeHosts.end(tabId)
   meetingHub.closeChatsForOwner(tabId)
   endDesktopSends(tabId, 'closed')
   deliveryGrants.delete(tabId)
@@ -15286,7 +15503,7 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
   const otherInput = tab.cli ? otherCliInput.get(tabId) : undefined
   if (tab.cli && otherInput?.session !== session) return { ok: false, reason: 'This session is starting. Wait for its prompt.' }
   const draft = tab.cli ? otherInput?.draft : promptDrafts.get(tabId)
-  const problem = bundledSkillProblem(tab, skill)
+  const problem = bundledSkillProblem(tab, skill, process.platform === 'win32')
   if (problem && tab.sessionPermissionPreset !== 'read-only') return { ok: false, reason: problem }
   const decision = skillInsertDecision({
     cli: tab.cli,
@@ -16049,11 +16266,13 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
       throw new Error(`"${tab.title}" is not running. Resume it, then add it to the meeting.`)
     }
     if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
+    if (nativeHosts.hosting(tabId)) throw new Error(`"${tab.title}" hosts a local review. End that review before adding it to another meeting.`)
     const meeting = meetingHub.views().find((candidate) => candidate.id === meetingId)
     if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS && !meeting?.participants.some((participant) => participant.tabId === tabId)) {
       throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
     }
     const party = meetingHub.isCoWork(meetingId) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
+    nativeHosts.release(tabId)
     try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
     catch (error) { throw error instanceof MeetingError ? new Error(error.message) : error }
   } else if (action === 'use-answer') {

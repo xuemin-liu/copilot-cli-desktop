@@ -12,7 +12,7 @@ Only the host may edit, only within the person's explicit fix authorization. Inv
 
 ## Prepare
 
-1. Work at the trusted local Git root with a commit. In WSL use the verified helper below. For a native host use a local Claude Code, Codex or Antigravity session with Desktop MCP tools. Check that `meeting_start` and `meeting_round` expose `local_review` and `meeting_show` exposes `verify_snapshot`. All configured seats must support paged MCP reads. If unavailable (including ordinary helpers or file-only Copilot reviewers), report a coverage gap and stop. Never fall back to `changes: true`, a helper patch, pasted code or a manual reviewer.
+1. Work at the trusted local Git root with a commit. In WSL use the verified helper below. In a Windows Copilot session use the Windows Copilot host commands below. Any other native host is a local Claude Code, Codex or Antigravity session with Desktop MCP tools. Check that `meeting_start` and `meeting_round` expose `local_review` and `meeting_show` exposes `verify_snapshot`. All configured seats must support paged reads that Desktop counts: the MCP tools, or on Windows the Desktop helper of a hidden Copilot reviewer. If unavailable (including Copilot on macOS or Linux, ordinary guest helpers and manually joined sessions), report a coverage gap and stop. Never fall back to `changes: true`, a helper patch, pasted code or a manual reviewer.
 2. Agree on the exact untracked files to include. Default to none. Use literal repository-relative file names with forward slashes. All changed tracked files are included. List required relevant build and test commands before reviewing. Use only safe local checks with no publication, staging or remote effects. Keep temporary evidence outside the repository.
 3. Run `node "$COPILOT_DESKTOP_PR_TOOLS/local-review.mjs" snapshot`, appending each selected path as a separate quoted argument to this and every subsequent command. In PowerShell use `node "$env:COPILOT_DESKTOP_PR_TOOLS/local-review.mjs" snapshot`. Keep the returned JSON privately. Call its snapshot ID S and its manifest M. Record the HEAD, full index fingerprint, unselected inventory fingerprint, working file hashes and layer paths. Inspect the actual diffs with read-only Git commands using `git --no-optional-locks`, no external diff or textconv. If no files changed, report that and stop. If a capture fails, identify the missing coverage. Never weaken filters or limits.
 4. Pin the starting HEAD and index. Keep the same selection. If HEAD moves, end and start a new meeting with fresh checkouts. If the index changes, stop for a fresh review of the new staging. Never restore a file or index over someone else's changes.
@@ -29,6 +29,23 @@ Prefix every command below with `sh "$COPILOT_DESKTOP_MEETING_HELPER"`. Replace 
 - Use `status`, `retry-reviewer -SeatId <id>` and `next` for status, retry and replies. Give next at least 40 seconds. Repeat when nothing has arrived. Answer each digest before polling again.
 - Read `show -Name changes -Round <R> -Offset 0` through every indicated offset. Read full replies with `show -Name replies -Round <R>` and subsequent offsets. After all replies use `show -Name changes -Round <R> -VerifySnapshot <S>` for the JSON receipt.
 - Use `round -File <answer> -LocalReview <fresh-descriptor>` for re-review. Use `propose-close -File <proposal>` for the vote and follow with next until closed. Use `end` to stop without agreement.
+
+## Windows Copilot host commands
+
+In a Copilot session on Windows, where `COPILOT_DESKTOP_MEETING_HELPER` ends in `meeting.ps1`, use the following equivalents for the meeting calls below. The person's message must begin with `/review-and-fix-local`, in a session tab of a local project whose folder is this Git root. A follow-up message, a side chat, a remote session and a session that is already in a meeting cannot host. If Desktop refuses, report the reason and stop. Never switch to an ordinary meeting, `-Changes` or pasted code.
+
+Stay in this turn until the meeting is closed. Nothing wakes this session during a local review. Closing or restarting the tab, or switching its conversation, ends the review, and a new one needs a new `/review-and-fix-local` message.
+
+Keep all temporary files in a private directory outside the repository, for example `$dir = New-Item -ItemType Directory (Join-Path $env:TEMP ("local-review-" + [guid]::NewGuid()))`. Write UTF-8 text. For each snapshot write a separate JSON descriptor containing exactly `{"snapshot":"<S>","untracked":[]}` with the actual ID and selected paths. Keep that selection across rounds. Do not include the manifest or patch in this file.
+
+Prefix every command below with `& "$env:COPILOT_DESKTOP_MEETING_HELPER"`. Replace placeholders with quoted paths, round numbers and IDs. Run one command at a time and allow each up to three minutes. Desktop asks the person before the changes are shared. If Desktop says a start, a read or an approval is pending, repeat the identical command as instructed before calling next. On refusal, or when Desktop says the review ended, stop and report a gap.
+
+- Open with `start -Reviewers -Topic "Private local review" -File <post> -LocalReview <descriptor>`. Report the ID immediately. Desktop keeps the host seat for this conversation. There is no seat key.
+- Use `status`, `retry-reviewer -SeatId <id>` and `next` for status, retry and replies. One `next` waits about 25 seconds. Repeat it when nothing has arrived. Answer each digest before polling again.
+- Read `show -Name changes -Round <R> -Offset 0` through every indicated offset. Read full replies with `show -Name replies -Round <R>` and subsequent offsets. After all replies use `show -Name changes -Round <R> -VerifySnapshot <S>` for the JSON receipt.
+- Use `round -File <answer> -LocalReview <fresh-descriptor>` for re-review. Use `propose-close -File <proposal>` for the vote and follow with next until closed. Use `end` to stop without agreement.
+
+A hidden Copilot reviewer counts as delivered only when Desktop served it every page through its helper before a reply that Desktop could tie to that round. Otherwise the receipt shows it undelivered. Treat that as a coverage gap like any other seat.
 
 ## Verify every review round
 

@@ -437,3 +437,105 @@ test('pr-reviewers and pr-wait pass actions, PR targets, wait timeouts, and JSON
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('the helper pages meeting material, polls, and sends a local review descriptor', { skip: process.platform !== 'win32' }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'local-review-helper-'))
+  const calls: Array<{ command: MeetingCommand; request: MeetingRequest }> = []
+  const page = `# Desktop local review v1 ${'a'.repeat(64)}\n${'x'.repeat(19_900)}é😀\n[end]`
+  const server = new MeetingControlServer((_tabId, command, request) => { calls.push({ command, request }); return { ok: true, message: command === 'show' ? page : 'Nothing yet.' } })
+  try {
+    const session = '11111111-1111-4111-8111-111111111111'
+    const env = await prepareMeetingSessionEnvironment(join(directory, 'helper'), await server.register('tab-host'), { ...process.env, COPILOT_AGENT_SESSION_ID: session },
+      undefined, { tools: join(directory, 'tools'), state: join(directory, 'state') })
+    const instructions = await readFile(join(directory, 'helper', '.github', 'instructions', 'meeting.instructions.md'), 'utf8')
+    assert.match(instructions, /\/review-and-fix-local request is private.*Windows Copilot host commands.*-LocalReview/)
+    assert.doesNotMatch(instructions, /requires a local MCP host/)
+    const snapshot = 'b'.repeat(64)
+    await writeFile(join(directory, 'post.md'), 'Scope and snapshot\n')
+    // PowerShell 5 writes UTF-8 files with a byte-order mark.
+    await writeFile(join(directory, 'descriptor.json'), '\uFEFF' + JSON.stringify({ snapshot, untracked: ['new.txt'] }))
+    await writeFile(join(directory, 'broken.json'), '{"snapshot":')
+    const run = (...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => new Promise((resolveRun) => {
+      execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', env.COPILOT_DESKTOP_MEETING_HELPER!, ...args], { cwd: directory, env, encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024 },
+        (error, stdout, stderr) => resolveRun({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout, stderr }))
+    })
+    const last = () => calls[calls.length - 1]!
+
+    // A whole page reaches standard output, with the characters a shell tends to mangle.
+    const shown = await run('show', '-Name', 'changes', '-Round', '2', '-Offset', '20000')
+    assert.equal(shown.code, 0, shown.stderr)
+    assert.equal(shown.stdout.replace(/\r\n/g, '\n').trimEnd(), page)
+    assert.equal(last().command, 'show')
+    assert.deepEqual(last().request.show, { name: 'changes', round: 2, offset: 20000 })
+    assert.equal(last().request.sessionId, session)
+    assert.equal((await run('show', '-Name', 'transcript')).code, 0)
+    assert.deepEqual(last().request.show, { name: 'transcript', round: 1, offset: 0 })
+    assert.equal((await run('show', '-Name', 'changes', '-Round', '1', '-VerifySnapshot', snapshot)).code, 0)
+    assert.deepEqual(last().request.show, { name: 'changes', round: 1, offset: 0, verifySnapshot: snapshot })
+
+    const polled = await run('next')
+    assert.equal(polled.code, 0, polled.stderr)
+    assert.match(polled.stdout, /Nothing yet\./)
+    assert.equal(last().command, 'next')
+
+    assert.equal((await run('start', '-Reviewers', '-Topic', 'Private local review', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'descriptor.json'))).code, 0)
+    assert.equal(last().command, 'start')
+    assert.deepEqual(last().request.localReview, { snapshot, untracked: ['new.txt'] })
+    assert.equal(last().request.reviewers, true)
+    assert.equal(last().request.changes, null, 'a local review never carries a helper patch')
+    assert.equal((await run('round', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'descriptor.json'))).code, 0)
+    assert.equal(last().command, 'round')
+    assert.deepEqual(last().request.localReview, { snapshot, untracked: ['new.txt'] })
+    // A descriptor that is no JSON still says a local review was meant: Desktop refuses it, and never falls back.
+    assert.equal((await run('round', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'broken.json'))).code, 0)
+    assert.equal(last().request.localReview, null)
+    assert.ok('localReview' in last().request)
+    assert.equal((await run('round', '-File', join(directory, 'post.md'))).code, 0)
+    assert.ok(!('localReview' in last().request))
+
+    const sent = calls.length
+    for (const args of [
+      ['show', '-Name', 'secrets'], ['show'], ['show', '-Name', 'changes', '-Round', '-1'],
+      ['show', '-Name', 'changes', '-Round', '1', '-Offset', '5', '-VerifySnapshot', snapshot],
+      ['show', '-Name', 'post', '-Round', '1', '-VerifySnapshot', snapshot],
+      ['show', '-Name', 'changes', '-Round', '1', '-VerifySnapshot', 'not-an-id'],
+      ['status', '-Name', 'changes'], ['next', '-Offset', '5'], ['end', '-VerifySnapshot', snapshot],
+      ['start', '-Topic', 't', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'descriptor.json')],
+      ['start', '-Reviewers', '-Topic', 't', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'descriptor.json'), '-Changes'],
+      ['propose-close', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'descriptor.json')],
+      ['round', '-File', join(directory, 'post.md'), '-LocalReview', join(directory, 'missing.json')],
+      ['round', '-File', join(directory, 'post.md'), '-LocalReview', directory],
+    ]) {
+      const refused = await run(...args)
+      assert.notEqual(refused.code, 0, args.join(' '))
+    }
+    assert.equal(calls.length, sent, 'a malformed command reaches nobody')
+  } finally { await server.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
+test('the meeting endpoint takes only whole, bounded page requests and a descriptor only where one belongs', async () => {
+  const calls: Array<{ command: MeetingCommand; request: MeetingRequest }> = []
+  const server = new MeetingControlServer((_tabId, command, request) => { calls.push({ command, request }); return { ok: true, message: 'ok' } })
+  try {
+    const { port, token } = await server.register('tab-host')
+    const send = (command: string, body: Record<string, unknown>) => post(port, `/${command}`, { authorization: `Bearer ${token}` }, JSON.stringify(body))
+    assert.equal((await send('show', { name: 'changes', round: '3', offset: '40000' })).status, 200)
+    assert.deepEqual(calls[0]!.request.show, { name: 'changes', round: 3, offset: 40000 })
+    assert.equal((await send('show', { name: 'replies' })).status, 200)
+    assert.deepEqual(calls[1]!.request.show, { name: 'replies', round: 1, offset: 0 })
+    for (const body of [{ name: 'secrets' }, {}, { name: 'changes', round: '0' }, { name: 'changes', round: '1001' }, { name: 'changes', round: '1.5' },
+      { name: 'changes', round: '1', offset: '-1' }, { name: 'changes', round: '1', offset: 'x' }, { name: 'changes', round: '1', offset: '99999999999' }]) {
+      assert.equal((await send('show', body)).status, 400, JSON.stringify(body))
+    }
+    for (const command of ['end', 'status', 'propose-close', 'next', 'show', 'join']) {
+      assert.equal((await send(command, { name: 'changes', localReview: '{}' })).status, 400, command)
+    }
+    assert.equal(calls.length, 2)
+    assert.equal((await send('next', {})).status, 200)
+    assert.equal(calls[2]!.command, 'next')
+    assert.equal(calls[2]!.request.show, undefined)
+    // An oversized descriptor is not parsed, and still marks the request as a local review.
+    assert.equal((await send('start', { topic: 't', text: 'post', reviewers: '1', localReview: `{"pad":"${'x'.repeat(300 * 1024)}"}` })).status, 200)
+    assert.equal(calls[3]!.request.localReview, null)
+  } finally { await server.close() }
+})

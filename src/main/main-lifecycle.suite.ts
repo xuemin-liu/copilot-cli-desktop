@@ -29,6 +29,8 @@ import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './sess
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import type { SessionCli } from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { repository } from './test/meeting-repository.js'
+import type { CompletedTurn } from './meeting-turns.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -210,8 +212,20 @@ interface Harness {
   followupReadyFor(tabId:string):boolean
   meetingStartFailures: Record<string, string>
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
-    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId' | 'show' | 'localReview'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
   seedFailedReviewer(tabId: string, profileId: string, projectPath: string): void
+  localReviewForTest(): {
+    /** Saved meeting seats count as loaded, as they are once startup finishes. */
+    ready(): void
+    hostSeat(tabId: string): { id: string; meetingId: string; closed: string | null; folder: string | null; native: boolean } | null
+    hosting(tabId: string): boolean
+    savedSeats(): string
+    /** A hidden Copilot reviewer of the meeting, as a joined seat of this tab. */
+    seedCopilotReviewer(meetingId: string, hostTabId: string, reviewerTabId: string, profileId: string, projectPath: string, commit: string): void
+    /** The reviewer's turn ends with this answer, as the idle handler completes it. */
+    answer(tabId: string, text: string, turn: (delivery: { id?: string; meetingId: string; round: number }) => CompletedTurn | null): void
+    meetingOpen(meetingId: string): boolean
+  }
   guestMeetingForTest(): {
     tagTab(tabId: string, tag: string): void
     startHost(name: string, folder: string | null, coWork: boolean, topic: string, post: string): { seatId: string; meetingId: string }
@@ -1138,6 +1152,31 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const seat = group.seats.get('seat-a');
             meetingReviewers.failSeat(seat, seat.generation, 'Did not join.');
           },
+          localReviewForTest: () => ({
+            ready() { guestsReady = true; },
+            hostSeat(tabId) {
+              const seat = nativeHosts.seatOf(tabId);
+              return seat ? { id: seat.id, meetingId: seat.meetingId, closed: seat.closed, folder: seat.folder, native: seat.native === true } : null;
+            },
+            hosting: tabId => nativeHosts.hosting(tabId),
+            savedSeats: () => guestMailbox.serialize(),
+            seedCopilotReviewer(meetingId, hostTabId, reviewerTabId, profileId, projectPath, commit) {
+              const group = meetingReviewers.create({ meetingId, hostTabId, profileId, projectPath, allowAll: false,
+                reviewers: [{ id: 'seat-copilot', name: 'Copilot', label: 'Copilot CLI', cli: 'copilot', launch: {}, permissionPreset: 'read-only' }] });
+              group.stage = 'active';
+              group.commit = commit;
+              Object.assign(group.seats.get('seat-copilot'), { tabId: reviewerTabId, lifecycle: 'joined' });
+              meetingHub.join({ tabId: reviewerTabId, title: 'Copilot CLI', folder: null }, meetingId, {});
+            },
+            answer(tabId, text, turn) {
+              const items = meetingOutbox['queues']?.get(tabId)?.items ?? [];
+              const item = items.filter((entry) => entry.kind !== 'add-dir').at(-1);
+              if (!item) throw new Error('No pending delivery');
+              meetingOutbox.cancel(item.meetingId, tabId);
+              completeMeetingTurn(tabId, item, text, turn(item));
+            },
+            meetingOpen: meetingId => meetingHub.isOpen(meetingId),
+          }),
           meetingStartFailures,
           meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
             const { signal, startReceipt, ...details } = options;
@@ -12848,4 +12887,164 @@ test('workspace launch switch rolls back both directions and retains future sele
   assert.equal(restored.otherCli?.claude?.approval, 'future-level')
   assert.equal(restored.launch.agent, 'mine')
   assert.equal(restored.inactiveLaunchPins, undefined)
+}))
+
+// The local review commands exist in the PowerShell helper only, so Desktop serves them on Windows only.
+test('a Windows Copilot tab hosts a verified local review through its helper, with a hidden Copilot reviewer counted by served pages', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const repo = await repository()
+  try {
+    const root = await realPathNative(repo.folder)
+    await writeFile(join(root, 'login.cfg'), 'retry = 3\n')
+    await writeFile(join(root, 'new.txt'), 'line\n'.repeat(9000))
+    const untracked = ['new.txt']
+    const { snapshot, manifest } = repo.snapshot(untracked)
+    const localReview = { snapshot, untracked }
+    const profile = createWorkspaceProfile(root, 'default')
+    profile.defaultResumeMode = 'new'
+    const capabilities = { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
+      supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] }
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id, reviewerEntries: [] }, capabilities)
+    const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+    const bind = async (tabId: string, sessionId: string, prompt: string, pid = 10): Promise<string> => {
+      const path = join(directory, 'session-state', sessionId, 'events.jsonl')
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, line('session.start', { sessionId, startTime: new Date().toISOString() }) + line('user.message', { content: prompt, interactionId: 'first' }))
+      await writeFile(join(dirname(path), `inuse.${pid + 1}.lock`), '')
+      h.configureBinding(tabId, pid, [pid, pid + 1])
+      return path
+    }
+    h.createTestWindow()
+    const created = await h.createMain()
+    const tabId = created.activeTabId!
+    const sessionId = created.tabs.find(tab => tab.id === tabId)!.lastSessionId!
+    const events = await bind(tabId, sessionId, 'Start a review meeting')
+    const asked = h.answerMessageBoxes(1) as Array<{ title?: string; message?: string; detail?: string; buttons?: string[] }>
+    const local = h.localReviewForTest()
+    const start = () => h.meetingCommand(tabId, 'start', sessionId, 'Scope and snapshot', { topic: 'Private local review', reviewers: true, localReview })
+
+    // Only the person's own /review-and-fix-local message opens one, and only with reviewers and no helper patch.
+    const unasked = await start()
+    assert.equal(unasked.ok, false)
+    assert.match(unasked.message, /begins with \/review-and-fix-local/)
+    await appendFile(events, line('user.message', { content: '/review-and-fix-local review my changes', interactionId: 'local' }))
+    assert.match((await h.meetingCommand(tabId, 'start', sessionId, 'Scope', { localReview })).message, /-Reviewers and -LocalReview/)
+    assert.match((await h.meetingCommand(tabId, 'start', sessionId, 'Scope', { reviewers: true, localReview, changes: 'patch' })).message, /without -Changes/)
+    assert.match((await h.meetingCommand(tabId, 'start', undefined, 'Scope', { reviewers: true, localReview })).message, /verified, running Copilot conversation/)
+    assert.equal((await h.meetingCommand(tabId, 'next', sessionId)).ok, false, 'nothing to poll before a review exists')
+    assert.equal(asked.length, 0)
+    assert.equal(local.hostSeat(tabId), null)
+    assert.match((await start()).message, /Desktop is still starting/)
+    local.ready()
+
+    const opened = await start()
+    assert.ok(opened.ok, opened.message)
+    assert.match(opened.message, new RegExp(`Meeting \\w+ is open\\. Local snapshot ${snapshot}\\..*Only configured reviewers count`))
+    // No reviewer is configured here: that is a coverage gap for a local review, never an invitation to add one by hand.
+    assert.match(opened.message, /Local review coverage gap: .*End this meeting without sign-off\./)
+    assert.doesNotMatch(opened.message, /join meeting/)
+    const sharing = asked.filter(question => question.title === 'Private local review')
+    assert.equal(sharing.length, 1)
+    assert.ok(sharing[0]!.message!.includes(root))
+    assert.ok(sharing[0]!.detail!.includes(snapshot) && sharing[0]!.detail!.includes('new.txt'))
+    assert.deepEqual(sharing[0]!.buttons, ['Don’t allow', 'Allow'], 'nothing is saved for later meetings')
+    const seat = local.hostSeat(tabId)!
+    assert.equal(seat.native, true)
+    assert.equal(seat.folder, root)
+    assert.doesNotMatch(local.savedSeats(), new RegExp(seat.id))
+    const meetingId = seat.meetingId
+    const state = await h.request('desktop:get-state')
+    assert.equal(state.meetings?.find(meeting => meeting.id === meetingId)?.hostDesktopTabId, tabId, 'the strip shows the meeting on the hosting tab')
+
+    // While it hosts, the tab starts and joins nothing else, and only its own conversation speaks for the seat.
+    assert.match((await h.meetingCommand(tabId, 'start', sessionId)).message, /hosts a local review/)
+    assert.match((await start()).message, new RegExp(`Finish meeting ${meetingId} first`))
+    const guests = h.guestMeetingForTest()
+    const other = guests.startHost('Other host', null, false, 'Another meeting', 'Plan')
+    await assert.rejects(h.request('desktop:meeting-action', other.meetingId, 'join', tabId), /hosts a local review/)
+    guests.endHost(other.seatId)
+    assert.equal((await h.meetingCommand(tabId, 'status', FORK)).message.includes(meetingId), false, 'another conversation learns nothing of it')
+    const status = await h.meetingCommand(tabId, 'status', sessionId)
+    assert.ok(status.ok && status.message.includes(meetingId), status.message)
+
+    // A hidden Copilot reviewer in a second tab. Its round message names the helper call, not the patch file.
+    const second = await h.request('desktop:create-tab', 'new', profile.id)
+    const reviewerTab = second.tabs.find(tab => tab.id !== tabId)!
+    const reviewerSession = reviewerTab.lastSessionId!
+    await bind(reviewerTab.id, reviewerSession, 'READY', 20)
+    local.seedCopilotReviewer(meetingId, tabId, reviewerTab.id, profile.id, root, manifest.head)
+    const message = guests.pendingNativeDelivery(reviewerTab.id)!
+    assert.match(message, /Read it only with: & "\$env:COPILOT_DESKTOP_MEETING_HELPER" show -Name changes -Round 1\n/)
+    assert.doesNotMatch(message.slice(0, message.indexOf('\n-----\n')), /changes\.patch/)
+
+    const show = (tab: string, session: string, round: number, offset: number, verifySnapshot?: string) =>
+      h.meetingCommand(tab, 'show', session, '', { show: { name: 'changes', round, offset, ...(verifySnapshot ? { verifySnapshot } : {}) } })
+    const readAll = async (tab: string, session: string, round: number, pages = Number.MAX_SAFE_INTEGER): Promise<string> => {
+      let text = ''
+      for (let offset = 0, read = 0; read < pages; read++) {
+        const page = await show(tab, session, round, offset)
+        assert.ok(page.ok, page.message)
+        const body = page.message.slice(0, page.message.lastIndexOf('\n['))
+        text += body
+        offset += body.length
+        if (page.message.endsWith('[end]')) break
+        assert.match(page.message, tab === tabId ? /more characters: show -Name changes -Round \d+ -Offset \d+\]$/
+          : /more characters: & "\$env:COPILOT_DESKTOP_MEETING_HELPER" show -Name changes -Round \d+ -Offset \d+\]$/)
+      }
+      return text
+    }
+    const turn = (verified: boolean) => (delivery: { id?: string; meetingId: string; round: number }): CompletedTurn => ({
+      content: `[meeting ${delivery.meetingId} · round ${delivery.round} · from the desktop]\nYou are a reviewer.`, desktop: true,
+      confirmedDeliveryId: verified ? delivery.id ?? null : null, reply: 'No findings.', failure: null, end: 'final', nonce: null, interactionId: 'review', rootTool: true, finalMessage: 'No findings.',
+    })
+    const receipt = async (round: number, id: string) => {
+      const result = await show(tabId, sessionId, round, 0, id)
+      assert.ok(result.ok, result.message)
+      return JSON.parse(result.message) as { complete: boolean; hostRead: boolean; head: string; reviewers: Array<{ id: string; delivered: boolean }> }
+    }
+
+    // Round 1: host and reviewer read every page, and the reviewer's answer is provably this round's.
+    const hostPatch = await readAll(tabId, sessionId, 1)
+    assert.ok(hostPatch.startsWith(`# Desktop local review v1 ${snapshot}\n`))
+    assert.ok(hostPatch.length > 40_000, 'several pages')
+    assert.equal(await readAll(reviewerTab.id, reviewerSession, 1), hostPatch)
+    assert.equal((await show(reviewerTab.id, reviewerSession, 1, 0, snapshot)).ok, false, 'a reviewer verifies nothing')
+    assert.equal((await show(reviewerTab.id, FORK, 1, 0)).ok, false, 'another conversation in the reviewer tab reads nothing')
+    assert.equal((await show(reviewerTab.id, reviewerSession, 1, 0)).ok, true)
+    local.answer(reviewerTab.id, 'No findings.', turn(true))
+    const first = await receipt(1, snapshot)
+    assert.deepEqual(first.reviewers, [{ id: 'seat-copilot', label: 'Copilot CLI', delivered: true }])
+    assert.equal(first.hostRead, true)
+    assert.equal(first.head, manifest.head)
+    assert.equal(first.complete, true)
+
+    // Round 2: the same reading, but the answer cannot be tied to the round (as after a manual "use this answer").
+    await writeFile(join(root, 'login.cfg'), 'retry = 5\n')
+    const next = repo.snapshot(untracked).snapshot as string
+    assert.match((await h.meetingCommand(tabId, 'round', sessionId, 'Fixed')).message, /fresh descriptor/)
+    const posted = await h.meetingCommand(tabId, 'round', sessionId, 'Fixed', { localReview: { snapshot: next, untracked } })
+    assert.ok(posted.ok, posted.message)
+    assert.equal(asked.filter(question => question.title === 'Private local review').length, 1, 'the same selection is not asked about again')
+    assert.match(guests.pendingNativeDelivery(reviewerTab.id)!, /show -Name changes -Round 2\n/)
+    await readAll(tabId, sessionId, 2)
+    await readAll(reviewerTab.id, reviewerSession, 2)
+    local.answer(reviewerTab.id, 'No findings.', turn(false))
+    const second2 = await receipt(2, next)
+    assert.equal(second2.reviewers[0]!.delivered, false)
+    assert.equal(second2.hostRead, true)
+    assert.equal(second2.complete, false)
+
+    // Round 3: a provable answer after one page only.
+    const third = await h.meetingCommand(tabId, 'round', sessionId, 'Again', { localReview: { snapshot: next, untracked } })
+    assert.ok(third.ok, third.message)
+    await readAll(tabId, sessionId, 3)
+    await readAll(reviewerTab.id, reviewerSession, 3, 1)
+    local.answer(reviewerTab.id, 'No findings.', turn(true))
+    assert.equal((await receipt(3, next)).reviewers[0]!.delivered, false)
+
+    // Closing the hosting tab ends the review it hosted.
+    assert.ok(local.meetingOpen(meetingId))
+    await h.request('desktop:close-tab', tabId)
+    assert.equal(local.meetingOpen(meetingId), false)
+    assert.equal(local.hostSeat(tabId), null)
+  } finally { await repo.cleanup() }
 }))

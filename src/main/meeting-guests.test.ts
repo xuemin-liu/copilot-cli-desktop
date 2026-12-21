@@ -3,7 +3,7 @@ import { repository } from './test/meeting-repository.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import { createHash } from 'node:crypto'
-import { askLocalSharing, checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { askLocalSharing, checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey, wslLocalRosterProblem } from './wsl-local-review.js'
 import { execFile } from 'node:child_process'
 import { realpath, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
@@ -13,8 +13,10 @@ import test from 'node:test'
 import { CO_WORK_GRACE_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_PAGE_CHARS, GUEST_UNUSED_SEAT_MS, GuestMailbox, MANAGED_SEAT_RESTARTED, guestHelperCommand,
-  guestDeliveryText, guestHostInvitation, guestInvitation, guestMessage, guestReplyPath, handleGuestRequest, type GuestChannel, type GuestDeps, type GuestSeat,
+  guestDeliveryText, guestHostInvitation, guestInvitation, guestMessage, guestReplyPath, handleGuestRequest, materialPage, NATIVE_HOST_COMMANDS, type GuestChannel, type GuestDeps, type GuestSeat,
 } from './meeting-guests.js'
+import { NATIVE_HOST_ENDED, NativeLocalHosts, type NativeHostOwner } from './native-local-host.js'
+import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { MeetingControlServer } from './meeting-session.js'
 import { postMessage, roundPaths, voteMessage } from './meeting-messages.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
@@ -381,6 +383,248 @@ test('verified WSL host and managed MCP reviewer need the full staged and unstag
     }
   }
   assert.equal(repo.git('ls-files', '--stage'), index)
+})
+
+/** A Windows Copilot tab hosting through Desktop's relay, with a Codex reviewer on the tools and a hidden Copilot reviewer. */
+async function nativeReview(t: { after(fn: () => unknown): void }) {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const root = await realpath(repo.folder)
+  const file = join(root, 'login.cfg')
+  await writeFile(file, 'retry = -1\n')
+  repo.git('add', 'login.cfg')
+  await writeFile(file, 'retry = 1\n')
+  await writeFile(join(repo.folder, 'new.txt'), 'line\n'.repeat(9000))
+  const untracked = ['new.txt']
+  const { snapshot, manifest } = repo.snapshot(untracked)
+  const localReview: LocalReview = { snapshot, untracked }
+  const { mailbox, deps, hub, call, timers } = meeting()
+  deps.changes = (_seat, _signal, local) => folderChanges(root, { ...repo, exactRoot: true }, local)
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: 'tab-a', projectPath: root, profileId: 'test', allowAll: false, reviewers: [
+    { cli: 'codex', id: 'one', label: 'Codex', name: 'Codex', config: {} },
+    { cli: 'copilot', id: 'two', label: 'Copilot', name: 'Copilot', launch: {} as never, permissionPreset: 'read-only' as never },
+  ] })
+  group.commit = manifest.head
+  deps.reviewRound = () => ({ view: hub.views()[0]!, group })
+  // What main keeps for a hidden Copilot reviewer: one session object per launch.
+  const copilot = { session: {} as object }
+  deps.nativeReader = seat => seat.tabId === 'tab-copilot' ? copilot.session : null
+  const owner: NativeHostOwner = { session: {}, sessionId: 'conversation-1' }
+  const state = { live: true, answer: true as boolean | 'busy', asked: [] as LocalReview[], seats: [] as GuestSeat[], reviewers: 0 }
+  const hosts = new NativeLocalHosts(mailbox, deps, {
+    current: (tabId, caller) => state.live && tabId === 'tab-a' && caller.session === owner.session && caller.sessionId === owner.sessionId,
+    askSharing: async (_tabId, seat, local, wanted, current) => {
+      assert.equal(seat.folder, root)
+      if (!wanted() || !current()) return 'busy'
+      state.seats.push(seat)
+      if (state.answer === 'busy') return 'busy'
+      state.asked.push(local)
+      return state.answer
+    },
+    startReviewers: async () => { state.reviewers++; return 'Reviewers starting.' },
+    changed: () => {},
+  })
+  const start = (review: unknown = localReview, text = 'Check') => hosts.start('tab-a', owner, { title: 'Fix login', tag: 'tag-a', folder: root }, { topic: 'Review', text, localReview: review })
+  const run = (command: Parameters<NativeLocalHosts['command']>[2], fields: Parameters<NativeLocalHosts['command']>[3] = {}) => hosts.command('tab-a', owner, command, fields)
+  /** The Copilot reviewer's helper reads, as main serves and counts them. */
+  const copilotReads = async (round: number, pages = Number.MAX_SAFE_INTEGER, from = 0): Promise<number> => {
+    const text = (await deps.material('K7QF', 'changes', round))!
+    let offset = from
+    for (let read = 0; read < pages && offset < text.length; read++) {
+      const page = materialPage(text, offset, next => `show -Offset ${next}`)!
+      mailbox.localReview.page(copilot.session, round, text, offset, page.end)
+      offset = page.end
+    }
+    return offset
+  }
+  const copilotReplies = (round: number): void => {
+    mailbox.localReview.reply(copilot.session, round)
+    hub.turnCompleted('tab-copilot', { meetingId: 'K7QF', round, kind: 'post', text: '' }, 'Copilot review')
+  }
+  /** Both reviewers take their seats once the meeting is open. */
+  const seatReviewers = async (): Promise<GuestSeat> => {
+    const reviewer = mailbox.invite('K7QF', 'Codex', null, { managed: true, granted: true }).seat
+    group.stage = 'starting'
+    group.seats.get('one')!.guestSeatId = reviewer.id
+    await call(reviewer, 'next', {}, 'mcp')
+    assert.ok(registry.seatJoined(reviewer.id))
+    hub.join({ tabId: 'tab-copilot', title: 'Copilot', folder: null }, 'K7QF', {})
+    Object.assign(group.seats.get('two')!, { tabId: 'tab-copilot', lifecycle: 'joined' })
+    group.stage = 'active'
+    return reviewer
+  }
+  const readAll = async (read: (offset: number) => Promise<string>): Promise<string> => {
+    let patch = ''
+    for (let offset = 0; ; offset += GUEST_PAGE_CHARS) {
+      const page = await read(offset)
+      patch += page.slice(0, page.lastIndexOf('\n['))
+      if (page.endsWith('[end]')) return patch
+    }
+  }
+  return { repo, root, file, untracked, snapshot, localReview, mailbox, deps, hub, call, timers, group, copilot, owner, state, hosts, start, run, copilotReads, copilotReplies, seatReviewers, readAll }
+}
+
+test('a Windows Copilot tab hosts a verified local review through the relay, and a Copilot reviewer counts by its own session', async t => {
+  const review = await nativeReview(t)
+  const { root, file, untracked, snapshot, localReview, mailbox, deps, hub, call, copilot, state, hosts, start, run } = review
+
+  // Only Desktop's own relay is a verified helper channel. An outside agent's helper is not, whatever its seat says.
+  const outside = mailbox.invite('', 'Outside agent', null, { kind: 'host', folder: root, granted: true }).seat
+  assert.match(await call(outside, 'start', { topic: 'Review', text: 'Check', localReview }), /^ERROR Pass local_review/)
+  const forged = mailbox.invite('', 'Forged', null, { kind: 'host', folder: root, granted: true, native: true }).seat
+  assert.equal(forged.native, true)
+  assert.match(await call(forged, 'start', { topic: 'Review', text: 'Check', localReview }), /^ERROR Pass local_review/, 'a native seat counts only with its live relay')
+  assert.equal(mailbox.invite('K7QF', 'Reviewer', null, { native: true }).seat.native, undefined, 'only a host seat is a relay seat')
+
+  for (const bad of [{ ...localReview, extra: true }, { snapshot, untracked: ['../outside.txt'] }, { snapshot: 'short', untracked }, null]) {
+    assert.equal((await start(bad)).ok, false)
+  }
+  assert.deepEqual(state.asked, [], 'an invalid descriptor asks nobody')
+
+  // The person is asked for this review. A "no" starts nothing, and the same command asks again.
+  state.answer = false
+  assert.match((await start()).message, /Sharing declined/)
+  assert.equal(hub.views().length, 0)
+  state.answer = true
+  const opened = await start()
+  assert.ok(opened.ok, opened.message)
+  assert.match(opened.message, new RegExp(`Meeting K7QF is open\\. Local snapshot ${snapshot}\\..*Only configured reviewers count.*Reviewers starting\\.`))
+  assert.deepEqual(state.asked, [localReview, localReview])
+  assert.equal(state.reviewers, 1)
+  const host = hosts.seatOf('tab-a')!
+  assert.equal(host.native, true)
+  assert.equal(host.folder, root)
+  assert.equal(host.desktopTag, 'tag-a')
+  assert.doesNotMatch(mailbox.serialize(), new RegExp(host.id), 'a relay seat is never saved: nothing could take it up after a restart')
+  assert.ok(hosts.hosting('tab-a'))
+  assert.equal(hosts.release('tab-a'), false, 'the tab cannot turn to another meeting while it hosts')
+  assert.match((await start()).message, /Finish meeting K7QF first/)
+  // The seat is driven only through the relay: the same seat over the plain helper gets no verified read.
+  assert.match(await call(host, 'show', { name: 'changes', round: 1, offset: 0, verifySnapshot: snapshot }), /^ERROR Only the host can verify/)
+
+  const reviewer = await review.seatReviewers()
+  const verify = (round: number, id: string) => run('show', { show: { name: 'changes', round, offset: 0, verifySnapshot: id } })
+  const receipt = async (round: number, id: string) => { const result = await verify(round, id); assert.ok(result.ok, result.message); return JSON.parse(result.message) }
+
+  // Round 1: everyone reads every page before answering.
+  const hostPatch = await review.readAll(async offset => (await run('show', { show: { name: 'changes', round: 1, offset } })).message)
+  const toolsPatch = await review.readAll(offset => call(reviewer, 'show', { name: 'changes', round: 1, offset }, 'mcp'))
+  assert.equal(hostPatch, toolsPatch)
+  assert.match(hostPatch, /\+retry = -1/)
+  assert.ok(hostPatch.length > GUEST_PAGE_CHARS * 2, 'the snapshot spans several pages')
+  await review.copilotReads(1)
+  assert.equal((await verify(1, snapshot)).ok, false, 'no receipt before the replies')
+  await call(reviewer, 'reply', { text: 'Staged bug' }, 'mcp')
+  review.copilotReplies(1)
+  const digest = await run('next')
+  assert.match(digest.message, /Round 1 of meeting K7QF is over: 2 of 2 reviewers replied/)
+  assert.ok(digest.message.includes(NATIVE_HOST_COMMANDS), digest.message)
+  assert.match(digest.message, /round -File <your answer\.md> -LocalReview <descriptor\.json>/)
+  assert.doesNotMatch(digest.message, /invitation|-Changes|end your turn/)
+  const first = await receipt(1, snapshot)
+  assert.deepEqual(first.reviewers, [{ id: 'one', label: 'Codex', delivered: true }, { id: 'two', label: 'Copilot', delivered: true }])
+  assert.equal(first.hostRead, true)
+  assert.equal(first.complete, true)
+  // A relaunched Copilot seat has another session: the pages its earlier launch read do not count for it.
+  const launched = copilot.session
+  copilot.session = {}
+  assert.equal((await receipt(1, snapshot)).reviewers[1].delivered, false)
+  assert.equal((await receipt(1, snapshot)).complete, false)
+  copilot.session = launched
+  assert.equal((await receipt(1, snapshot)).complete, true)
+
+  // Round 2: a fresh snapshot with the approved selection, and no new question.
+  await writeFile(file, 'retry = 3\n')
+  const second = review.repo.snapshot(untracked)
+  assert.match((await run('round', { text: 'Fixed' })).message, /fresh descriptor/)
+  assert.match((await run('round', { text: 'Fixed', localReview: { snapshot: second.snapshot, untracked: [] } })).message, /selected new files changed/)
+  assert.match((await run('propose-close', { text: 'Agreed', localReview })).message, /Only start and round take -LocalReview/)
+  const posted = await run('round', { text: 'Fixed', localReview: { snapshot: second.snapshot, untracked } })
+  assert.ok(posted.ok, posted.message)
+  assert.match(posted.message, new RegExp(second.snapshot))
+  assert.equal(state.asked.length, 2, 'the approval covers updated snapshots with the same selection')
+  await call(reviewer, 'next', {}, 'mcp')
+  await review.readAll(async offset => (await run('show', { show: { name: 'changes', round: 2, offset } })).message)
+  await review.readAll(offset => call(reviewer, 'show', { name: 'changes', round: 2, offset }, 'mcp'))
+  // The Copilot reviewer answers after one page and reads the rest afterwards: its reply did not see them.
+  const stopped = await review.copilotReads(2, 1)
+  await call(reviewer, 'reply', { text: 'Fixed' }, 'mcp')
+  review.copilotReplies(2)
+  await review.copilotReads(2, Number.MAX_SAFE_INTEGER, stopped)
+  await run('next')
+  const partial = await receipt(2, second.snapshot)
+  assert.equal(partial.reviewers[0].delivered, true)
+  assert.equal(partial.reviewers[1].delivered, false)
+  assert.equal(partial.hostRead, true)
+  assert.equal(partial.complete, false)
+  assert.equal((await verify(2, snapshot)).ok, false, 'the earlier snapshot is stale')
+
+  // The conversation ends (tab closed, restarted or switched): so does the review it hosted.
+  state.live = false
+  const gone = await run('status')
+  assert.deepEqual(gone, { ok: false, message: NATIVE_HOST_ENDED })
+  assert.equal(hub.isOpen('K7QF'), false)
+  assert.equal(hosts.seatOf('tab-a'), null)
+  assert.notEqual(host.closed, null)
+  assert.ok(hosts.release('tab-a'))
+  void deps
+})
+
+test('a relay host keeps its closed seat for the agreed result, and another conversation never inherits it', async t => {
+  const review = await nativeReview(t)
+  const { snapshot, localReview, mailbox, hub, call, timers, owner, state, hosts, start, run } = review
+
+  // Another question is on the person's screen. The helper call answers at its deadline, and the start waits for a retry.
+  state.answer = 'busy'
+  const asking = start()
+  for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve))
+  timers.advance(25_000)
+  const waiting = await asking
+  assert.equal(waiting.ok, false)
+  assert.match(waiting.message, /Nothing was started yet.*Run start again/)
+  assert.ok(hosts.hosting('tab-a'), 'a start that waits still belongs to the tab')
+  assert.match((await run('next')).message, /has not started yet/)
+  const pending = state.seats[0]!
+  assert.equal(pending.closed, null)
+  // A different start replaces it, and the seat that waited is closed.
+  state.answer = true
+  assert.ok((await start(localReview, 'Check again')).ok)
+  assert.equal(pending.closed, 'Superseded by a different start.')
+  assert.equal(mailbox.seat(pending.id)?.native, true)
+  const host = hosts.seatOf('tab-a')!
+  assert.notEqual(host.id, pending.id)
+
+  const reviewer = await review.seatReviewers()
+  await review.readAll(async offset => (await run('show', { show: { name: 'changes', round: 1, offset } })).message)
+  await review.readAll(offset => call(reviewer, 'show', { name: 'changes', round: 1, offset }, 'mcp'))
+  await review.copilotReads(1)
+  await call(reviewer, 'reply', { text: 'Fine' }, 'mcp')
+  review.copilotReplies(1)
+  await run('next')
+  assert.equal(JSON.parse((await run('show', { show: { name: 'changes', round: 1, offset: 0, verifySnapshot: snapshot } })).message).complete, true)
+
+  // The vote completes while the host is not polling. Its next poll still gets the agreed result, once.
+  const proposed = await run('propose-close', { text: 'Ship it' })
+  assert.ok(proposed.ok, proposed.message)
+  await call(reviewer, 'next', {}, 'mcp')
+  await call(reviewer, 'reply', { text: 'AGREE' }, 'mcp')
+  hub.turnCompleted('tab-copilot', { meetingId: 'K7QF', round: hub.views()[0]?.round ?? 2, kind: 'vote', text: '' }, 'AGREE')
+  assert.equal(hub.isOpen('K7QF'), false)
+  assert.notEqual(host.closed, null)
+  assert.equal(hosts.hosting('tab-a'), false)
+  const farewell = await run('next')
+  assert.ok(farewell.ok)
+  assert.match(farewell.message, /agreed/i)
+  assert.match((await run('next')).message, /closed/i)
+  assert.match((await run('show', { show: { name: 'transcript', round: 1, offset: 0 } })).message, /Ship it/)
+  assert.equal((await run('show', { show: { name: 'changes', round: 1, offset: 0, verifySnapshot: snapshot } })).ok, false, 'no receipt for a closed review')
+
+  // Another conversation in the same tab gets nothing of this seat, and its own start begins afresh.
+  const other: NativeHostOwner = { session: owner.session, sessionId: 'conversation-2' }
+  assert.deepEqual(await hosts.command('tab-a', other, 'next', {}), { ok: false, message: NATIVE_HOST_ENDED })
+  assert.equal(hosts.seatOf('tab-a'), null)
+  assert.ok(hosts.release('tab-a'))
 })
 
 test('WSL shell pages preserve a non-BMP character at the delivery boundary', { skip: process.platform !== 'linux' }, async t => {
@@ -1361,4 +1605,21 @@ test('GuestMailbox skips superseded host notices and stale reviewer prompts, pre
   const lateSeat = box.invite('K7QF', 'Late Reviewer', null).seat
   box.enqueue(lateSeat.id, { meetingId: 'K7QF', round: 1, kind: 'post', text: 'late round 1 post', id: 'stale-p1' })
   assert.equal(box.take(lateSeat.id)?.text, 'late round 1 post', 'single stale reviewer post with nothing newer is still delivered for late reply')
+})
+
+test('a verified WSL review takes a roster Desktop can count: meeting tools, or Copilot reviewers on their own helper', () => {
+  const copilot = { cli: 'copilot' }, codex = { cli: 'codex' }, claude = { cli: 'claude' }
+  assert.equal(localReviewNeedsTools([copilot, copilot]), false)
+  assert.equal(localReviewNeedsTools([copilot, codex]), true)
+  assert.equal(localReviewNeedsTools([]), false)
+  // Copilot reviewers alone need no meeting tools; any other reviewer does.
+  assert.equal(wslLocalRosterProblem([copilot], false), null)
+  assert.equal(wslLocalRosterProblem([copilot], true), null)
+  assert.equal(wslLocalRosterProblem([copilot, codex], true), null)
+  assert.equal(wslLocalRosterProblem([claude], true), null)
+  assert.match(wslLocalRosterProblem([copilot, codex], false)!, /Desktop meeting tools for Claude Code, Codex or Antigravity reviewers/)
+  assert.match(wslLocalRosterProblem([claude], false)!, /Verified WSL review needs configured reviewers/)
+  // Nobody to review is never a verified review, whatever is served.
+  assert.match(wslLocalRosterProblem([], true)!, /needs configured reviewers/)
+  assert.match(wslLocalRosterProblem([], false)!, /needs configured reviewers/)
 })
