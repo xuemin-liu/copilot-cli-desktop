@@ -7821,6 +7821,10 @@ test('a WSL new session in a worktree starts as a tab of the same workspace, in 
     asked.push({ op: request.op, ...(request.path === undefined ? {} : { path: request.path }), root })
     assert.equal(profileId, project.id, 'every request is for the one workspace')
     if (request.op === 'worktree') return made((request as unknown as { name: string }).name)
+    if (request.op === 'launch') {
+      const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+      assert.equal(session.preset, 'read-only', 'new sessions keep the owning workspace restriction')
+    }
     if (request.op !== 'worktrees') throw new Error('No Linux here')
     assert.equal(root, undefined, 'the workspace\'s own worker says what is a worktree of its repository')
     // The workspace itself, the file system root and a name no label may show are never offered.

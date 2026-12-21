@@ -143,9 +143,36 @@ test('rollback removes provisional defaults from a workspace created during a pe
   }).apply({})
   const added = activateWorkspaceProfile(config, 'new')
   assert.equal(added.permissionPreset, 'full-access')
+  assert.equal(added.useDesktopDefaults, true)
+
+  const customized = activateWorkspaceProfile(config, 'customized')
+  replaceLaunchSettings(customized, workspaceDraft(config.workspaceDefaults, customized, {
+    permissionPreset: 'reset', 'launch.agent': { value: 'mine' },
+  }, false))
+  const savedCustom = structuredClone(customized)
+  assert.deepEqual(activateWorkspaceProfile(config, 'customized'), savedCustom)
+
+  const following = activateWorkspaceProfile(config, 'following')
+  replaceLaunchSettings(following, workspaceDraft(config.workspaceDefaults, following, {
+    permissionPreset: 'reset', 'launch.agent': { value: 'saved' },
+  }, false))
+  replaceLaunchSettings(following, workspaceDraft(config.workspaceDefaults, following, {}, true))
+  const savedPins = structuredClone(following.inactiveLaunchPins)
+  assert.deepEqual(activateWorkspaceProfile(config, 'following').inactiveLaunchPins, savedPins)
+
   undo()
   assert.equal(added.permissionPreset, 'default')
-  assert.equal(workspaceConfigProblem(config, normalizeDesktopConfig(config)), undefined)
+  assert.equal(added.useDesktopDefaults, true)
+  assert.deepEqual(added.overriddenFields, [])
+  assert.equal(added.inactiveLaunchPins, undefined)
+  assert.deepEqual(customized, { ...savedCustom, permissionPreset: 'default' })
+  assert.equal(following.permissionPreset, 'default')
+  assert.equal(following.useDesktopDefaults, true)
+  assert.deepEqual(following.overriddenFields, [])
+  assert.deepEqual(following.inactiveLaunchPins, savedPins)
+  const reloaded = normalizeDesktopConfig(JSON.parse(JSON.stringify(config)))
+  assert.equal(workspaceConfigProblem(config, reloaded), undefined)
+  assert.deepEqual(reloaded.profiles, config.profiles)
 })
 
 test('following Desktop keeps only saved pins and restores them against current defaults', () => {

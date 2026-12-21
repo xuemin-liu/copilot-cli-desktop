@@ -1043,9 +1043,11 @@ approval-needed, session-completed, and session-crashed (also toggleable);
 clicking one focuses the window and the relevant tab.
 
 Set launch options for all projects in **Settings → Workspace profiles →
-Desktop defaults**. Check **Override default** to use those defaults without
-losing a workspace’s saved launch settings. Uncheck it to restore those settings
-or start with a copy of the current defaults, then choose **Save profile**.
+Desktop defaults**. Newly added workspaces follow these defaults automatically.
+Check **Use Desktop defaults for this workspace** to follow
+those defaults while keeping the workspace’s saved launch settings. Uncheck it
+to restore those settings or start with a copy of the current defaults, then
+choose **Save profile**.
 On upgrade, Desktop backs up the existing settings and keeps customized
 values as workspace overrides. See [Desktop defaults, overrides and recovery](docs/workspace-defaults-plan.md).
 
