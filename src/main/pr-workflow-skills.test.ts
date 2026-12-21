@@ -307,6 +307,7 @@ test('delivery and PR review skills default to targeted testing while preserving
   assert.ok(example && hasAffirmativeFindingLabel(example))
   assert.equal(hasAffirmativeFindingLabel('Question about an optional path. Evidence: Suspected'), false)
   const combined = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-and-fix-pr', 'SKILL.md'), 'utf8')
+  assert.match(combined, /A timed-out reviewer counts as settled.*Wait only for other active reviewers/)
   assert.match(combined, /Include this record and any broader-run justification in each round summary/)
 })
 

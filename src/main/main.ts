@@ -3732,7 +3732,7 @@ function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempRev
   if (!needsVerdict && !seat.verification) return
   const expectedRound = group.round
   const snapshot = snapshotReviewerSeat(seat)
-  clearTempSeatTimer(seat)
+  // Keep the deadline armed until verification settles, even if exit cleanup or the forge stalls.
   if (lastSessionId) seat.lastSessionId = lastSessionId
   void (async () => {
     if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
@@ -7315,7 +7315,7 @@ async function resolveGitRevisionsForReview(
   }
 }
 
-const tempSeatTimers = new Map<string, NodeJS.Timeout>()
+const tempSeatTimers = new Map<string, { timer: NodeJS.Timeout; finished: Promise<void>; finish: () => void }>()
 const tempGroupVerifyQueues = new Map<string, Promise<void>>()
 
 function tempSeatTimerKey(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): string {
@@ -7323,11 +7323,15 @@ function tempSeatTimerKey(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'gener
 }
 
 function clearTempSeatTimer(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): void {
-  const key = tempSeatTimerKey(seat)
+  clearTempSeatTimerByKey(tempSeatTimerKey(seat))
+}
+
+function clearTempSeatTimerByKey(key: string): void {
   const existing = tempSeatTimers.get(key)
   if (existing) {
-    clearTimeout(existing)
+    clearTimeout(existing.timer)
     tempSeatTimers.delete(key)
+    existing.finish()
   }
 }
 
@@ -7476,6 +7480,7 @@ async function reconcileTempReviewerSeatEvidence(
   // Snapshot the originating round & seat generation BEFORE waiting on the per-group verification queue!
   const expectedRound = eventContext?.expectedRound ?? group.round
   const expectedGeneration = eventContext?.expectedGeneration ?? seat.generation
+  const deadline = tempSeatTimers.get(tempSeatTimerKey(seat))
   const prev = tempGroupVerifyQueues.get(group.id) ?? Promise.resolve()
   let result: MeetingResponse = { ok: false, message: 'Verification skipped.' }
   const next = prev.catch(() => {}).then(async () => {
@@ -7492,7 +7497,10 @@ async function reconcileTempReviewerSeatEvidence(
       onClearTimer: clearTempSeatTimer,
       onBroadcast: broadcastState,
       loadEvidence: async () => {
-        const loaded = await loadForgeEvidenceForGroup(group)
+        // A stalled read must release the verification queue when its seat times out or is replaced.
+        const read = loadForgeEvidenceForGroup(group)
+        const loaded = deadline ? await Promise.race([read, deadline.finished]) : await read
+        if (!loaded) throw new Error('Reviewer verification ended.')
         requireDeliveryEvidence(group, loaded, group.head, group.base)
         if (!loaded.supported) return { supported: false }
         const verified = verifySeatOutcomeFromSnapshot({
@@ -7595,42 +7603,51 @@ function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSea
   const expectedGen = seat.generation
   const expectedRound = group.round
   const key = tempSeatTimerKey(seat)
-  const timer = setTimeout(() => {
-    tempSeatTimers.delete(key)
-    void (async () => {
-      const isSeatStillActive = (): boolean => (
-        !shuttingDown()
-        && group.stage !== 'ended'
-        && group.round === expectedRound
-        && group.requiredSeats.get(seat.id) === seat
-        && seat.generation === expectedGen
-        && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
-        // A generation being replaced (by a round or a Retry) times out as nothing: its successor has its own timer.
-        && !tempSeatLaunchCancelled(seat)
-      )
-      if (!isSeatStillActive()) {
-        return
-      }
-      // Reconcile against PR host evidence first in case the reviewer already posted right before the deadline.
-      const checkRes = await reconcileTempReviewerSeatEvidence(group, seat, 'idle', {
-        expectedRound,
-        expectedGeneration: expectedGen,
-      }).catch(() => ({ ok: false }))
-      if (checkRes.ok || !isSeatStillActive()) {
-        return
-      }
-      tempReviewers.recordSeatOutcome(seat, 'timed-out', {
-        error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
-      })
-      broadcastState()
-      const snapshot = snapshotReviewerSeat(seat)
-      await stopAndCloseTempReviewerTabOnly(seat)
+  let finish!: () => void
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  const deadline = { timer: setTimeout(checkAtDeadline, timeoutMs), finished, finish }
+  deadline.timer.unref?.()
+  tempSeatTimers.set(key, deadline)
+
+  function stillActive(): boolean {
+    return tempSeatTimers.get(key) === deadline
+      && !shuttingDown()
+      && group.stage !== 'ended'
+      && group.round === expectedRound
+      && group.requiredSeats.get(seat.id) === seat
+      && seat.generation === expectedGen
+      && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
+      && !tempSeatLaunchCancelled(seat)
+  }
+
+  function checkAtDeadline(): void {
+    if (!stillActive()) return expire()
+    // Allow a last-minute post to count, but never wait indefinitely behind another seat or a slow forge.
+    deadline.timer = setTimeout(expire, Math.min(5_000, timeoutMs))
+    deadline.timer.unref?.()
+    void reconcileTempReviewerSeatEvidence(group, seat, 'idle', {
+      expectedRound, expectedGeneration: expectedGen,
+    }).then(expire, expire)
+  }
+
+  function expire(): void {
+    if (tempSeatTimers.get(key) !== deadline) return
+    const active = stillActive()
+    clearTempSeatTimerByKey(key)
+    if (!active) return
+    tempReviewers.recordSeatOutcome(seat, 'timed-out', {
+      error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
+    })
+    const launch = tempSeatLaunchesInFlight.get(seat)
+    if (launch) launch.cancel.timedOut = true
+    const snapshot = snapshotReviewerSeat(seat)
+    const closing = stopAndCloseTempReviewerTabOnly(seat)
+    broadcastState()
+    observe(closing.then(async () => {
       await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
       broadcastState()
-    })()
-  }, timeoutMs)
-  timer.unref?.()
-  tempSeatTimers.set(key, timer)
+    }), 'Could not clean up a timed-out PR reviewer')
+  }
 }
 
 /**
@@ -7639,6 +7656,7 @@ function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSea
  */
 interface TempSeatLaunchControl {
   cancelled: boolean
+  timedOut?: boolean
   controller: AbortController
 }
 
@@ -7777,7 +7795,7 @@ async function launchTempReviewerSeatNow(
   group: TempReviewerGroup,
   seat: TempReviewerSeat,
   profile: WorkspaceProfile,
-  cancel: { readonly cancelled: boolean; readonly controller: AbortController },
+  cancel: Readonly<TempSeatLaunchControl>,
   options?: { reuseArea?: boolean },
 ): Promise<void> {
   const expectedGeneration = seat.generation
@@ -7790,6 +7808,7 @@ async function launchTempReviewerSeatNow(
     || group.requiredSeats.get(seat.id) !== seat
     || seat.generation !== expectedGeneration
     || seat.lifecycle === 'stopped'
+    || cancel.timedOut === true
     || cancel.cancelled
   )
   if (isSeatCancelled()) throw new Error('Temporary review stopped')
@@ -8058,6 +8077,8 @@ async function launchTempReviewerSeatNow(
     if (isSeatCancelled()) throw new Error('Temporary review stopped')
     broadcastState()
   } catch (error) {
+    // Expiry already detached the tab and owns cleanup. Keep the timed-out verdict and checkout for Retry.
+    if (cancel.timedOut) return
     // A newer generation's round timer is not this launch's to clear.
     if (seat.generation === expectedGeneration) clearTempSeatTimer(seat)
     if (allocatedTabId) {
