@@ -177,7 +177,8 @@ async function readConversation(cli: SessionCli, id: string, program: SwitchProg
   let interrupted = false
   await visitSessionHistoryLines(path, (line, offset) => {
     const event = nativeRecord(line)
-    if (cli === 'copilot' && offset !== 0 && event.type === 'session.start' && !nestedCopilotRecord(event)) throw new Error(unavailable)
+    if (cli === 'copilot' && offset !== 0 && nestedCopilotRecord(event)) return
+    if (cli === 'copilot' && offset !== 0 && event.type === 'session.start') throw new Error(unavailable)
     if (cli === 'copilot' && offset === 0) {
       if (event.type !== 'session.start' || event.data?.sessionId !== id || nestedCopilotRecord(event)) throw new Error(unavailable)
       cwd = event.data.context?.cwd
@@ -210,6 +211,9 @@ async function readConversation(cli: SessionCli, id: string, program: SwitchProg
       return
     }
     if (event.type === 'abort' || event.type === 'session.error' || event.payload?.type === 'turn_aborted') interrupted = true
+    if (cli === 'copilot' && event.type === 'assistant.message') {
+      interrupted = !!event.data?.toolRequests?.length || !message?.text.trim()
+    }
     if (!message?.text.trim()) return
     if (message.role === 'user') interrupted = false
     const last = messages.at(-1)

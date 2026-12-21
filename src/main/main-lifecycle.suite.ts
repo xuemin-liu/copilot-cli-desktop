@@ -5858,6 +5858,10 @@ test('close summary requires ownership for fresh Codex tabs and remembers it aft
     assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
     assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === unowned.id)?.lastSessionId, SOURCE)
     assert.deepEqual(calls, [], 'a workspace match alone does not read the transcript')
+    harness.spawns.at(-1)!.emitExit()
+    await assert.rejects(previewSwitch(harness, unowned.id), /before the agent stopped/)
+    await harness.request('desktop:unload-tab', unowned.id)
+    await assert.rejects(previewSwitch(harness, unowned.id), /before the agent stopped/)
     await harness.request('desktop:close-tab', unowned.id)
 
     const owned = await create('Owned')
@@ -6324,9 +6328,10 @@ test('agent switch uses the reviewed Copilot model on import and keeps redraws p
     const id = capture.ids[0]!
     const directory = join(root, 'session-state', id)
     await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, 'workspace.yaml'), `cwd: ${root}\nname: Original\nuser_named: true\n`)
     await writeFile(join(directory, 'events.jsonl'), JSON.stringify({
       type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: root } },
-    }) + '\n')
+    }) + '\n' + JSON.stringify({ type: 'user.message', data: { content: 'Original' } }) + '\n')
     first.emitData('private-redraw-before')
     await h.request('desktop:close-tab', result.tabId)
     const page = await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
@@ -6337,6 +6342,10 @@ test('agent switch uses the reviewed Copilot model on import and keeps redraws p
     assert.ok(!second.args.includes('--model'))
     second.emitData('private-redraw-after')
     await h.request('desktop:close-tab', reopened.activeTabId!)
+    const native = await h.request<DesktopState>('desktop:open-session-history', id)
+    assert.ok(h.spawns.at(-1)!.args.includes('--resume=' + id))
+    h.spawns.at(-1)!.emitData('private-redraw-via-native-history')
+    await h.request('desktop:close-tab', native.activeTabId!)
     const sessions = join(root, 'logs', 'sessions')
     for (const launch of await readdir(sessions).catch(() => [])) {
       for (const file of await readdir(join(sessions, launch))) {

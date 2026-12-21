@@ -684,14 +684,11 @@ test('Codex discovery ignores an exec rollout even before a switch returns its I
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const now = Date.now()
-  let pending = true
-  const discovery = new CodexSessionDiscovery({ root, cwd: root, claim: () => true, deferClaim: () => pending })
+  const discovery = new CodexSessionDiscovery({ root, cwd: root, claim: () => true })
   await discovery.ready()
   await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload: { cwd: root, id: ID, source: 'exec' } }) + '\n')
   assert.equal(await discovery.check(), null)
   await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, root))
-  assert.equal(await discovery.check(), null)
-  pending = false
   assert.equal(await discovery.check(), OTHER_ID)
 })
 

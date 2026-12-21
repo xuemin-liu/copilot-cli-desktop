@@ -17,7 +17,6 @@ import { PR_WORKFLOW_SKILL_NAMES } from './bundled-skills.js'
 
 /** Where a discovery finds its workspace connection. Only `current` may start one. */
 export interface WslDiscoverySource {
-  deferClaim?(): boolean
   /** The workspace's client, created if the last one closed. Throws once the workspace is gone. */
   current(): WslClient
   /** The workspace's client only if one is already open. Never creates or starts one. */
@@ -39,8 +38,8 @@ const MAX_CONNECTION_FAILURES = 10
  * Snapshot the guest store before the PTY starts, and keep a copy here so the scan survives a dropped connection: a
  * replacement worker restores it from that copy and never takes a new snapshot after the launch.
  */
-export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | 'antigravity'): SessionIdDiscovery {
-  const base = { op: 'discovery', key: randomUUID(), cli } as const
+export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | 'antigravity', launchId?: string): SessionIdDiscovery {
+  const base = { op: 'discovery', key: randomUUID(), cli, ...(launchId ? { launchId } : {}) } as const
   // The client whose worker holds (or may hold) the scan, and whether a reply has confirmed it does.
   let holder: WslClient | undefined
   let confirmed = false
@@ -91,7 +90,7 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
     confirmed = true
     // Keep a rejection until a check has delivered it: a timed-out check never reached the scan.
     if (reject === sent) reject = undefined
-    if (id === null || source.deferClaim?.()) return null
+    if (id === null) return null
     if (typeof id !== 'string' || !isForkSessionId(id)) throw new Error('Invalid Linux conversation ID.')
     const claimed = id.toLowerCase()
     // Claim before cancelling. An ID another tab holds goes back to the scan, which forgets it and keeps looking.
@@ -197,7 +196,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
-      ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli) } : {}),
+      ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',
     monitorSessionPermissions: false,
     // Replace the merged host env at the final boundary, including for restarts.

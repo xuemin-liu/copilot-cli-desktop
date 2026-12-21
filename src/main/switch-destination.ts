@@ -43,7 +43,7 @@ async function importCopilot(program: SwitchProgram, turns: Message[], destinati
   const file = join(dir, 'conversation.jsonl')
   try {
     await writeFile(file, records.map(record => JSON.stringify(record)).join('\n') + '\n', { mode: 0o600, flag: 'wx' })
-    const name = /["\x00-\x1f\x7f]/.test(destination.title) ? [] : ['--name=' + destination.title]
+    const name = destination.title.length > 100 || /["\x00-\x1f\x7f]/.test(destination.title) ? [] : ['--name=' + destination.title]
     const args = ['sessions', 'import', file, '--output', 'json', ...name, '--working-directory', program.cwd]
     const preview = nativeRecord(await run(program, [...args, '--dry-run'], ''))
     if (!preview.ok || !preview.dryRun || preview.externalId !== destination.operation || preview.imported?.messages !== turns.length) {
@@ -112,6 +112,7 @@ export async function createContinuation(program: SwitchProgram, history: Histor
     const output = await run(program, args, JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n')
     const events = output.trim().split(/\r?\n/).map(nativeRecord)
     const result = events.at(-1)?.result
+    if (isForkSessionId(result?.conversation_id)) remember(result.conversation_id)
     if (events[0]?.init?.permission_mode !== 'strict' || result?.status !== 'SUCCESS' || result.num_turns !== 1) throw new Error(failed)
     id = result.conversation_id
     answer = result.response

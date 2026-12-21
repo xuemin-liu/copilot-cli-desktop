@@ -724,7 +724,7 @@ export interface SessionIdDiscovery {
 }
 
 export interface CodexDiscoveryOptions {
-  deferClaim?(): boolean
+  mayClaim?(id: string): Promise<boolean>
   /** `codexSessionsRoot`. */
   root: string
   /** The folder the process was started in: the session's own cwd must be it. */
@@ -844,7 +844,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
       // Noninteractive exec rollouts never belong to this PTY, even before a switch returns its ID.
       if (meta?.executable) { this.rejected.add(file); continue }
-      if (this.options.deferClaim?.()) return null
+      if (id && meta && samePath(meta.cwd, this.options.cwd) && this.options.mayClaim && !await this.options.mayClaim(id)) continue
       if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
       this.foundId = id
       this.foundFile = file
@@ -876,7 +876,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 }
 
 export interface AntigravityDiscoveryOptions {
-  deferClaim?(): boolean
+  mayClaim?(id: string): Promise<boolean>
   /** `antigravityDataRoot`. */
   root: string
   /** The folder the process was started in: the conversation's workspace must match it. */
@@ -977,7 +977,7 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
         for (const workspace of row.workspacePaths) {
           if (await this.matchesCwd(workspace)) { matched = true; break }
         }
-        if (this.options.deferClaim?.()) return null
+        if (matched && this.options.mayClaim && !await this.options.mayClaim(row.id)) continue
         if (!matched || !this.options.claim(row.id)) { this.rejected.add(row.id); continue }
         this.foundId = row.id
         return row.id
@@ -987,7 +987,7 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
       if (this.before.has(entry.id) || this.rejected.has(entry.id)) continue
       if (!entry.workspace.trim()) continue
       const matched = await this.matchesCwd(entry.workspace)
-      if (this.options.deferClaim?.()) return null
+      if (matched && this.options.mayClaim && !await this.options.mayClaim(entry.id)) continue
       if (!matched || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
       this.foundId = entry.id
       return entry.id

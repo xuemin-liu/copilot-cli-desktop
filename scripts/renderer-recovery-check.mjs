@@ -209,8 +209,12 @@ async function check(BrowserWindow, directory) {
   const escape = () => {
     for (const type of ['keyDown', 'keyUp']) window.webContents.sendInputEvent({ type, keyCode: 'Escape' })
   }
+  // Wait for both real Escape presses to reach the pending dialog before settling the request.
+  await ui(`window.escapeCount = 0
+    window.addEventListener('keyup', e => { if (e.key === 'Escape') window.escapeCount++ }, true)`)
   escape()
   escape()
+  await until('window.escapeCount === 2')
   await ui('window.rejectSwitch(new Error("Switch failed"))')
   await until('document.querySelector(".switch-agent-dialog:modal [role=alert]")?.innerText.includes("Switch failed")')
   // A retry uses the same operation token and cannot be dismissed while opening.
@@ -229,6 +233,7 @@ async function check(BrowserWindow, directory) {
   await until('!!window.rejectRetry && document.querySelector(".switch-agent-dialog select:disabled")')
   escape()
   escape()
+  await until('window.escapeCount === 4')
   await ui('window.rejectRetry(new Error("Retry failed"))')
   await until('document.querySelector(".switch-agent-dialog:modal .input-dialog-error")?.innerText.includes("Retry failed")')
   escape()

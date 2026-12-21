@@ -2845,6 +2845,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.renamePending ? { renamePending: true as const } : {}),
           ...(tab.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
           ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
+          ...(unverifiedSwitchSources.get(tab.id) === tab.lastSessionId ? { unverifiedDiscovery: true as const } : {}),
           ...(tab.moveOnResume ? { moveOnResume: true as const } : {}),
           ...(tab.id === focusedTabId ? { active: true as const } : {}),
           ...(tab.browserProfileId ? { browserProfileId: tab.browserProfileId } : {}),
@@ -3687,7 +3688,10 @@ function wireSessionEvents(id: string, session: PtySession): void {
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
     if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
-      && isCatalogTab(tab, knownReviewerSessionIds)) void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
+      && isCatalogTab(tab, knownReviewerSessionIds)) {
+      unverifiedSwitchSources.set(id, sessionId)
+      void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
+    }
     if (!tab?.wslDistro && !tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
     syncTabState()
     persistProfileTabs()
@@ -3867,7 +3871,7 @@ function wslConversationIds(profileId: string): string[] {
 
 /** A Codex or Antigravity tab in WSL finds its new conversation through whichever connection its folder has now. */
 function wslDiscovery(profileId: string, root?: string) {
-  return { ...wsl.discoverySource(profileId, () => wslConversationIds(profileId), root), deferClaim: switchCreating }
+  return wsl.discoverySource(profileId, () => wslConversationIds(profileId), root)
 }
 
 /** What a person is told when the worktree they chose to start in is not one, or not one any more. */
@@ -4399,14 +4403,39 @@ async function listSessionClis(): Promise<SessionCliChoice[]> {
 
 /** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
 const claimedOtherCliSessions = new Set<string>()
-let switchCreations = 0
-function switchCreating() { return switchCreations > 0 }
+// Unlike Codex exec, an Antigravity print session looks like an interactive session in the
+// index. Only overlapping scans of that store and folder must wait for the CLI's receipt.
+const pendingAntigravityImports = new Set<{ root: string; cwd: string; done: Promise<void> }>()
+const uncertainAntigravityImports: Array<{ root: string; cwd: string }> = []
+
+function beginAntigravityImport(program: SwitchProgram) {
+  const { cwd } = program
+  const root = antigravityDataRoot(program.env)
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  const entry = { root, cwd, done: promise }
+  pendingAntigravityImports.add(entry)
+  return (known: boolean) => {
+    pendingAntigravityImports.delete(entry)
+    if (!known) uncertainAntigravityImports.push({ root, cwd })
+    resolve()
+  }
+}
+
+async function canClaimAntigravity(id: string, session: PtySession, cwd: string, env: NodeJS.ProcessEnv) {
+  const matches = (entry: { root: string; cwd: string }) =>
+    sameRealPath(cwd, entry.cwd) && sameRealPath(antigravityDataRoot(env), entry.root)
+  for (const entry of pendingAntigravityImports) if (matches(entry)) await entry.done
+  if (claimedOtherCliSessions.has(id)) return false
+  return !uncertainAntigravityImports.some(matches) || ownsDiscoveredCloseSummary('antigravity', id, session.processId, env)
+}
 
 // Workspace-based discovery can swap IDs when fresh tabs overlap. Withhold summaries for both processes even after
 // one closes, since the surviving tab's guessed ID may still belong to the other process.
 const ambiguousCloseSummarySessions = new WeakSet<PtySession>()
 const discoveredCloseSummarySessions = new WeakSet<PtySession>()
 const verifiedCloseSummaryIds = new WeakMap<PtySession, string>()
+const unverifiedSwitchSources = new Map<string, string>()
 
 /**
  * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
@@ -4807,13 +4836,12 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,
       claim: claimOtherCliSession,
-      deferClaim: switchCreating,
       skipFork: codexSideForkPending,
     }) } : {}),
     ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
       root: antigravityDataRoot(env), cwd,
       claim: claimOtherCliSession,
-      deferClaim: switchCreating,
+      mayClaim: id => canClaimAntigravity(id, session, cwd, env),
     }) } : {}),
     ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
   })
@@ -11567,6 +11595,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       await sessionLogs.settled(tabId)
       sessionLogs.forget(tabId)
       switchRecipients.delete(tabId)
+      unverifiedSwitchSources.delete(tabId)
       sessionOutputSequences.delete(tabId)
       broadcastState()
       refreshMenus()
@@ -12259,6 +12288,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
   assertWorkspaceListed(profile)
   const id = `tab-${nextTabSequence++}`
   if (candidate.switched) switchRecipients.add(id)
+  if (candidate.unverifiedDiscovery && candidate.lastSessionId) unverifiedSwitchSources.set(id, candidate.lastSessionId)
   if (profile.wsl && (candidate.sideChat || candidate.launchWorktreePath || candidate.launchWorktree)) throw new Error('Unsupported WSL session type.')
   // Checked against this workspace whatever the tab was read from. It names where the tab asks to run, and confirms nothing.
   const wslWorktree = profile.wsl ? savedWslWorktree(candidate.wslWorktree, profile.wsl.root) : null
@@ -12625,7 +12655,12 @@ async function verifyDiscoveredCloseSummary(session: PtySession, cli: 'codex' | 
   const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal)
   if (signal?.aborted || !session.acceptsInput || session.processId !== pid || session.lastSessionId !== sessionId
     || ambiguousCloseSummarySessions.has(session)) return false
-  if (owns) verifiedCloseSummaryIds.set(session, sessionId)
+  if (owns) {
+    verifiedCloseSummaryIds.set(session, sessionId)
+    for (const [tabId, tab] of managedTabs) {
+      if (tab.session === session && unverifiedSwitchSources.delete(tabId)) persistProfileTabs()
+    }
+  }
   else verifiedCloseSummaryIds.delete(session)
   return owns
 }
@@ -12770,6 +12805,7 @@ async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | 
     tab: {
       title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
       ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
+      ...(unverifiedSwitchSources.get(tab.id) === sessionId ? { unverifiedDiscovery: true as const } : {}),
       ...(tab.cli ? { cli: tab.cli } : {}),
       ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
       ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
@@ -12936,6 +12972,10 @@ async function readSwitch(current: ReturnType<typeof switchSource>, folder: Swit
   if (!isForkSessionId(id) || (session && session.lastSessionId !== id)) throw new Error('No saved conversation is available yet.')
   const cli = tab.cli ?? 'copilot'
   const live = session?.acceptsInput
+  if (!live && (unverifiedSwitchSources.get(tab.id) === id || (session && discoveredCloseSummarySessions.has(session)
+    && (ambiguousCloseSummarySessions.has(session) || verifiedCloseSummaryIds.get(session) !== id)))) {
+    throw new Error('Could not verify this conversation before the agent stopped.')
+  }
   if (profile.wsl) {
     const launchId = live ? wslLaunchIds.get(session) : null
     if (launchId === undefined) throw new Error(staleSwitch)
@@ -12949,6 +12989,10 @@ async function readSwitch(current: ReturnType<typeof switchSource>, folder: Swit
   if (live && !pid) throw new Error(staleSwitch)
   const program = session?.closeSummaryLaunch ?? await switchProgram(cli, folder.cwd)
   const history = await switchHistory({ cli, id, pid }, { ...program, prefixArgs: [...program.prefixArgs], cwd: folder.cwd })
+  if (session && live && session.acceptsInput && session.lastSessionId === id && !ambiguousCloseSummarySessions.has(session)) {
+    verifiedCloseSummaryIds.set(session, id)
+    if (unverifiedSwitchSources.delete(tab.id)) persistProfileTabs()
+  }
   return { ...history, linux: null }
 }
 
@@ -13004,8 +13048,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
   }
   const { destination } = pending
   if (destination.cli !== cli || destination.title !== title) throw new Error(staleSwitch)
-  // Both CLIs publish their store before returning the ID. Pause claims through reservation,
-  // including WSL polls that were already in flight, so an idle tab cannot take the new ID.
+  // Reserve the new ID before discovery may claim it, even on a failed acknowledgement.
   const discovers = cli === 'codex' || cli === 'antigravity'
   const claims = profile.wsl ? wslDiscovery(profile.id, tab.wslWorktree?.path).claims : claimedOtherCliSessions
   const remember = (id: string) => {
@@ -13017,7 +13060,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
     }
     pending.id = id
   }
-  if (discovers) switchCreations++
+  let finishImport: ReturnType<typeof beginAntigravityImport> | undefined
   try {
     if (history.linux) {
       const { client, source } = history.linux
@@ -13037,12 +13080,15 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
         await otherCliLaunchArgs(cli, await otherCliLaunchResolution(cli), destination.config)
       }
       const program = await switchProgram(cli, folder.cwd)
-      const beforeSend = async () => { await check(folder.cwd) }
+      const beforeSend = async () => {
+        await check(folder.cwd)
+        if (cli === 'antigravity') finishImport = beginAntigravityImport(program)
+      }
       if (!pending.id) remember(await createContinuation(program, history, destination, beforeSend, remember))
       if (!pending.id) throw new Error(staleSwitch)
       await verifyContinuation(program, history, destination, pending.id)
     }
-  } finally { if (discovers) switchCreations-- }
+  } finally { finishImport?.(!!pending.id) }
   if (!pending.id) throw new Error(staleSwitch)
   const id = pending.id
   const checkSwitch = async (cwd: string) => { await check(cwd) }
@@ -13333,6 +13379,8 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
   const tabId = addDormantSessionTab(target.profile, {
     title: session.name ?? session.firstPrompt ?? target.profile.name,
+    ...(desktopSessionArchive().closed.some(row => !row.tab.cli && row.tab.lastSessionId === sessionId && row.tab.switched)
+      ? { switched: true as const } : {}),
     lastSessionId: sessionId,
     autoTitle: !session.userNamed,
     // It resumes in the folder it ran in, never in a new worktree.

@@ -6,7 +6,22 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { MAX_TRANSFER_CHARS, validateTransfer } from './session-transfer-format.js'
 import { switchContext, switchHistory } from './switch-history.js'
-import { verifyContinuation } from './switch-destination.js'
+import { createContinuation, verifyContinuation } from './switch-destination.js'
+
+test('an unsuccessful Antigravity result still reserves the published conversation ID', async () => {
+  const id = randomUUID()
+  const result = JSON.stringify({ result: { status: 'ERROR', conversation_id: id } })
+  const program = { command: process.execPath, prefixArgs: ['-e',
+    `process.stdin.resume(); process.stdin.on('end', () => console.log(${JSON.stringify(result)}))`, '--'],
+    cwd: tmpdir(), env: process.env }
+  const history = { revision: 'example', ...switchContext('claude', [
+    { role: 'user', text: 'Remember this' }, { role: 'assistant', text: 'Done' },
+  ]) }
+  const ids: string[] = []
+  await assert.rejects(createContinuation(program, history,
+    { cli: 'antigravity', title: 'Test', operation: randomUUID() }, async () => {}, value => ids.push(value)), /confirm/)
+  assert.deepEqual(ids, [id])
+})
 
 test('switch preserves the first goal, middle constraints and latest reply when condensing long messages', () => {
   const filler = 'An unimportant sentence. '.repeat(2000)
@@ -42,6 +57,16 @@ test('Copilot honors the current workspace and refuses a second independent conv
   await assert.rejects(read(), /verify/)
   await writeFile(join(root, 'workspace.yaml'), 'cwd: ' + cwd + '\n')
   assert.equal((await read()).turns.length, 2)
+  const error = { type: 'session.error', data: {} }
+  await write(start(id), messages[0]!, error, { ...error, agentId: 'child' }, messages[1]!)
+  assert.equal((await read()).turns.length, 2)
+  await write(start(id), ...messages, { ...error, agentId: 'child' })
+  assert.equal((await read()).turns.length, 2)
+  await write(start(id), ...messages, error)
+  await assert.rejects(read(), /verify/)
+  await write(start(id), messages[0]!, { type: 'assistant.message', data: { content: 'Checking', toolRequests: [{}] } },
+    { type: 'assistant.turn_end' })
+  await assert.rejects(read(), /verify/)
   await write(start(id), ...messages, start(randomUUID()), ...messages)
   await assert.rejects(read(), /verify/)
 })

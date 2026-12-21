@@ -15,6 +15,8 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice }
 import { copilotSessionRoot } from './session-fork.js'
 import { storedSessionCwd } from './session-catalog.js'
 import { isForkSessionId } from './copilot-rpc.js'
+import { linuxLaunchPid } from './switch-history.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 
 /** The bootstrap supplies only Linux bin directories. Also refuse symlinks back to Windows interop shims. */
@@ -107,13 +109,18 @@ export class LinuxDiscoveries {
   private readonly pending = new Map<string, CodexSessionDiscovery | AntigravitySessionDiscovery>()
   private readonly taken = new Set<string>()
 
-  private create(cwd: string, cli: 'codex' | 'antigravity', before?: string[]) {
+  private create(cwd: string, cli: 'codex' | 'antigravity', launchId?: string, before?: string[]) {
     const claim = (id: string) => {
       if (this.taken.has(id)) return false
       this.taken.add(id)
       return true
     }
-    const restored = before ? { before } : {}
+    // A concurrent switch can publish a native session even when its worker never returns an ID.
+    // Verify ownership before reserving any candidate, including during a final check or restored scan.
+    const restored = { ...(before ? { before } : {}), ...(launchId ? { mayClaim: async (id: string) => {
+      const pid = await linuxLaunchPid(launchId).catch(() => null)
+      return ownsDiscoveredCloseSummary(cli, id, pid, process.env)
+    } } : {}) }
     return cli === 'codex' ? new CodexSessionDiscovery({ root: codexSessionsRoot(), cwd, claim, ...restored })
       : new AntigravitySessionDiscovery({ root: antigravityDataRoot(), cwd, claim, ...restored })
   }
@@ -123,7 +130,7 @@ export class LinuxDiscoveries {
     // IDs other tabs hold now, including ones claimed on a worker that has since gone away.
     for (const id of request.taken ?? []) if (typeof id === 'string') this.taken.add(id.toLowerCase())
     if (action === 'start') {
-      const scan = this.create(cwd, cli)
+      const scan = this.create(cwd, cli, request.launchId)
       this.pending.set(key, scan)
       await scan.ready()
       const snapshot = scan.snapshotEntries()
@@ -134,7 +141,7 @@ export class LinuxDiscoveries {
     if (!scan) {
       if (request.snapshot === undefined) throw new Error('Linux session discovery disconnected.')
       if (!validSnapshot(request.snapshot)) throw new Error('Invalid Linux session discovery snapshot.')
-      const restored = this.create(cwd, cli, request.snapshot)
+      const restored = this.create(cwd, cli, request.launchId, request.snapshot)
       this.pending.set(key, restored)
       await restored.ready()
       scan = restored
