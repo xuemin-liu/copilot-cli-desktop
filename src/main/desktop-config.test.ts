@@ -171,6 +171,8 @@ test('worktree timeout defaults to ten minutes, validates saved values and persi
 test('activateWorkspaceProfile creates a profile on first use and reuses it afterward', () => {
   const config: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG, profiles: [] }
   const first = activateWorkspaceProfile(config, 'C:\\work\\project-a')
+  assert.equal(first.useDesktopDefaults, true)
+  assert.deepEqual(first.overriddenFields, [])
   assert.equal(first.permissionPreset, 'default')
   assert.equal(first.defaultResumeMode, 'auto-resume')
   assert.equal(first.launch.mode, 'interactive')
@@ -183,6 +185,28 @@ test('activateWorkspaceProfile creates a profile on first use and reuses it afte
   const reactivatedFirst = activateWorkspaceProfile(config, 'C:\\work\\project-a')
   assert.equal(reactivatedFirst.id, first.id)
   assert.equal(config.profiles.length, 2, 'reactivating an existing profile does not duplicate it')
+})
+
+test('new project, general and WSL workspaces inherit Desktop defaults when saved and reopened', async () => {
+  await withTempFile(async filename => {
+    const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
+    config.workspaceDefaults.permissionPreset = 'read-only'
+    config.workspaceDefaults.otherCli = { codex: { model: 'example-model', reasoningEffort: 'high', sandbox: 'read-only' } }
+    activateWorkspaceProfile(config, 'project')
+    activateWorkspaceProfile(config, 'general', new Set(), { general: true })
+    activateWorkspaceProfile(config, { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/project' })
+    await writeDesktopConfig(filename, config)
+    const reloaded = await readDesktopConfigSnapshot(filename)
+    assert.equal(reloaded.readOnlyReason, undefined)
+    for (const profile of reloaded.config.profiles) {
+      assert.equal(profile.useDesktopDefaults, true)
+      assert.deepEqual(profile.overriddenFields, [])
+      assert.equal(profile.inactiveLaunchPins, undefined)
+      assert.equal(profile.permissionPreset, 'read-only')
+      assert.deepEqual(profile.otherCli, config.workspaceDefaults.otherCli)
+    }
+    assert.equal(reloaded.config.profiles.length, 3)
+  })
 })
 
 test('activateWorkspaceProfile never evicts a profile with open session tabs', () => {
@@ -900,6 +924,7 @@ test('the original version 1 launch shape stays writable when launch fields evol
     assert.equal(next.readOnlyReason, undefined, 'migrate earlier settings before enforcing a new schema')
     assert.equal(next.config.profiles.length, 1)
     assert.deepEqual(next.config.profiles[0]!.overriddenFields, [])
+    assert.equal(next.config.profiles[0]!.useDesktopDefaults, undefined)
   })
 })
 

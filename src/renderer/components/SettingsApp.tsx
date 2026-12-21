@@ -751,16 +751,16 @@ function WorkspaceProfileEditor({
             <input type="checkbox" checked={follow} disabled={saving}
               aria-describedby={`launch-help-${profile.id}`}
               onChange={event => setModeDraft(event.target.checked)} />
-            Override default — use Desktop defaults for this workspace
+            Use Desktop defaults for this workspace
           </label>
           <p id={`launch-help-${profile.id}`}>
             {firstUse
               ? follow
-                ? 'Uncheck to customize a copy of the current defaults.'
+                ? 'This workspace follows Desktop defaults. Uncheck to customize launch settings.'
                 : 'Saving pins all fields, including permissions, unless you choose “Use Desktop default” for a field.'
               : follow
-                ? 'Your saved launch settings are kept. Uncheck to restore them.'
-                : 'Check to use Desktop defaults without replacing your saved launch settings.'}
+                ? 'This workspace follows Desktop defaults. Uncheck to restore your saved overrides.'
+                : 'Workspace overrides are enabled. Check to use Desktop defaults and keep your saved overrides.'}
             {follow && Object.keys(changes).length > 0 && ' Unsaved launch edits will be discarded on save.'}
           </p>
         </div>
