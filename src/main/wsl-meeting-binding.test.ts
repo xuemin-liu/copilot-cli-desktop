@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { repository } from './test/meeting-repository.js'
+import { fileURLToPath } from 'node:url'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { appendFile, lstat, mkdir, mkdtemp, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
@@ -15,7 +17,7 @@ import { WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
-import type { WslMeetingRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, type WslMeetingRequest } from './wsl-protocol.js'
 
 async function directory(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'wsl-binding-'))
@@ -64,6 +66,7 @@ test('WSL host authorization uses the active root request and keeps the user tex
   await log.snapshot()
   assert.equal(await log.active(), null)
   for (const [content, intent] of [['/deliver-pr protected', 'deliver-pr'], ['unrelated\n/deliver-pr protected', 'other'],
+    ['/review-and-fix-local check', 'review-and-fix-local'], ['/review-and-fix-locality', 'other'],
     ['/review-meeting test', 'review-meeting'], ['/co-work task', 'co-work'], ['/host-meeting test', 'host-meeting']]) {
     const offset = (await lstat(path)).size
     await appendFile(path, ask(content) + record('user.message', { content: '/deliver-pr stale' }, { agentId: 'sub' }))
@@ -81,6 +84,10 @@ test('WSL host authorization uses the active root request and keeps the user tex
 
 test('Ask off covers active Copilot reviews and plain follow-ups, leaving other workflows interactive', () => {
   const intent = new WslReviewIntent()
+  const verified = intent.capture('review-and-fix-local', false)!
+  assert.equal(verified.quiet, false)
+  intent.invalidate()
+  assert.equal(verified.current(), false)
   for (const kind of ['review-meeting', 'other'] as const) {
     assert.equal(intent.capture(kind, false)?.quiet, true)
     assert.equal(intent.capture(kind, true)?.quiet, false)
@@ -141,9 +148,59 @@ test('WSL host files stay on Linux and argument parsing refuses links, oversized
   await assert.rejects(parse(...start, path, '-Topic', 'other'))
   await assert.rejects(parse('propose-close', '-File', path, '-Changes'))
   await assert.rejects(parse('start', '-Token', 'forged', '-File', path))
+  const local = { snapshot: 'a'.repeat(64), untracked: ['one.txt'] }
+  const file = join(dir, 'selection.json')
+  const args = ['start', '-Reviewers', '-RequireCode', '-File', path, '-LocalReview', file]
+  const explicit = { ...prompt, intent: 'review-and-fix-local' } as const
+  for (const bad of [{ ...local, extra: true }, { ...local, untracked: ['a', 'a'] }, { ...local, untracked: ['../x'] }]) {
+    await writeFile(file, JSON.stringify(bad))
+    await assert.rejects(parseWslMeetingCommand(dir, args, '', explicit))
+  }
+  await writeFile(file, JSON.stringify(local))
+  await assert.rejects(parse(...args))
+  await assert.rejects(parseWslMeetingCommand(dir, [...args, '-Changes'], '', explicit))
+  await assert.rejects(parse('round', '-File', path, '-LocalReview', 'linked'))
+  await assert.rejects(parse('show', '-Name', 'post', '-VerifySnapshot', local.snapshot))
+  assert.deepEqual(await parse('round', '-File', path, '-LocalReview', file),
+    { command: 'round', text: 'Opening ✓', localReview: local, changes: false })
   await writeFile(path, 'a'.repeat(256 * 1024 + 1))
   await assert.rejects(parse(...start, path))
 })
+
+test('Linux workspace worker recaptures the exact CLI snapshot and refuses stale or filtered material',
+  { skip: process.platform !== 'linux', timeout: 30_000 }, async t => {
+    const repo = await repository()
+    t.after(repo.cleanup)
+    const worker = spawn(process.execPath, [fileURLToPath(new URL('./wsl-worker.bundle.mjs', import.meta.url)),
+      '0123456789abcdef', repo.folder], { stdio: ['pipe', 'pipe', 'inherit'] })
+    const stopped = once(worker, 'exit')
+    t.after(async () => { worker.stdin.end(); await stopped })
+    const replies = new EventEmitter()
+    const frames = new FrameReader(message => {
+      if (message.event === 'approval') worker.stdin.write(encodeFrame({ id: message.id, approvalResult: false }))
+      else if (message.id) replies.emit(String(message.id), message)
+    })
+    worker.stdout.on('data', chunk => frames.push(chunk))
+    const untracked = ['new.txt']
+    const capture = async (snapshot: string) => {
+      const answer = once(replies, '1')
+      worker.stdin.write(encodeFrame({ id: 1, request: { op: 'meeting-changes', localReview: { snapshot, untracked } } }))
+      return (await answer)[0]
+    }
+    const path = join(repo.folder, 'new.txt')
+    await writeFile(path, 'public change\n')
+    await writeFile(join(repo.folder, 'other.txt'), 'unselected\n')
+    const { snapshot } = repo.snapshot(untracked)
+    const reply = await capture(snapshot)
+    assert.equal(reply.error, undefined)
+    assert.match(reply.result, new RegExp(snapshot))
+    assert.match(reply.result, /public change/)
+    assert.doesNotMatch(reply.result, /unselected/)
+    await writeFile(path, 'other content\n')
+    assert.match((await capture(snapshot)).error, /snapshot changed/i)
+    await writeFile(path, '-----BEGIN PRIVATE KEY-----\n')
+    assert.match((await capture(repo.snapshot(untracked).snapshot)).error, /filter/i)
+  })
 
 test('other Linux CLIs use their own process tree and require Desktop confirmation, including launches without a discovered id', { skip: process.platform !== 'linux' }, async t => {
   const root = await directory(t)
@@ -167,6 +224,16 @@ test('other Linux CLIs use their own process tree and require Desktop confirmati
         { command: 'join', id: 'K7QF', role: 'reviewer', offset: 0 },
         { command: 'start', topic: 'Plan', text: 'Review the plan', changes: false, coWork: false, reviewers: true, prompt },
         { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40), prompt },
+      ])
+      const work = await directory(t)
+      const localReview = { snapshot: 'b'.repeat(64), untracked: ['new.txt'] }
+      await writeFile(join(work, 'local.json'), JSON.stringify(localReview))
+      await promisify(execFile)('sh', [join(dir, 'meeting.sh'), 'start', '-File', join(root, 'meeting.md'),
+        '-Topic', 'Review', '-Reviewers', '-RequireCode', '-LocalReview', 'local.json'], { cwd: work })
+      await run('show', '-Name', 'changes', '-VerifySnapshot', localReview.snapshot)
+      assert.deepEqual(seen.slice(3), [
+        { command: 'start', topic: 'Review', text: 'Review the plan', changes: false, coWork: false, reviewers: true, requireCode: true, localReview, prompt },
+        { command: 'show', name: 'changes', round: 1, offset: 0, verifySnapshot: localReview.snapshot },
       ])
       await assert.rejects(run('join'))
     } finally { await relay.close() }

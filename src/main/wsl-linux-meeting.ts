@@ -19,7 +19,8 @@ To host when asked, use the bundled host-meeting, co-work, review-meeting or del
 Read any missing skill with node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide <name>.
 Write posts as regular UTF-8 files in /tmp. Desktop may ask before starting and always asks before sharing uncommitted changes.
 Use sh "$COPILOT_DESKTOP_MEETING_HELPER" start -Topic "topic" -File /tmp/post.md and add -CoWork or -Reviewers as requested.
-For review-meeting only, add -RequireCode with -Reviewers if the review needs a checkout. Report a failure without dropping the flag.
+For explicit review-and-fix-local use its bundled guide and keep both files in /tmp. Start with -Reviewers -RequireCode -LocalReview <descriptor.json>. Never substitute -Changes.
+For review-meeting, add -RequireCode with -Reviewers if the review needs a checkout. Report a failure without dropping the flag.
 Tell the person which commit reviewers have or why they have only posts and approved patches.
 Tell the person the meeting ID immediately. As host, run next, read every reply and answer with round -File /tmp/answer.md,
 propose-close -File /tmp/items.md, or end. Use next again through the vote. Never end a turn to wait for delivery in WSL.
@@ -47,8 +48,10 @@ function helper(secret: string): string {
 import { resolve } from 'node:path'
 const fail = message => { console.error(message); process.exitCode = 1 }
 const args = process.argv.slice(2)
-const file = args.indexOf('-File')
-if (file > 0 && args[file + 1]) args[file + 1] = resolve(args[file + 1])
+for (const flag of ['-File', '-LocalReview']) {
+  const file = args.indexOf(flag)
+  if (file > 0 && args[file + 1]) args[file + 1] = resolve(args[file + 1])
+}
 let text = ''
 if (args[0] === 'reply') {
   if (args.length !== 1 || process.stdin.isTTY) { fail('Send your reply on standard input with a quoted here-document.'); process.exit(1) }

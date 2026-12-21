@@ -9,10 +9,10 @@ export class WslReviewIntent {
   invalidate(): void { this.generation++ }
 
   capture(intent: WslHostPrompt['intent'], ask: boolean) {
-    if (intent !== 'review-meeting' && intent !== 'other') return
+    if (intent !== 'review-meeting' && intent !== 'other' && intent !== 'review-and-fix-local') return
     const generation = this.generation
     return {
-      quiet: !ask,
+      quiet: intent !== 'review-and-fix-local' && !ask,
       current: () => generation === this.generation,
     }
   }

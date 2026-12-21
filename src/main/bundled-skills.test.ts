@@ -348,11 +348,12 @@ test('an edit that may change the start of the line leaves its first key unknown
   assert.equal(draft.panelMayBeOpen, false, 'a plain prompt with an ordinary typo fix')
 })
 
-test('only native MCP hosts offer verified local review', () => {
+test('verified local review needs native MCP or a provisioned WSL session', () => {
   assert.equal(skillInvocation('codex', 'review-and-fix-local'), '$review-and-fix-local ')
   for (const cli of SESSION_CLIS) {
     assert.equal(!!bundledSkillProblem({ cli }, 'review-and-fix-local'), cli === 'copilot')
     assert.ok(bundledSkillProblem({ cli, wslDistro: 'Debian' }, 'review-and-fix-local'))
+    assert.equal(bundledSkillProblem({ cli, wslDistro: 'Debian', wslSkills: ['review-and-fix-local'] }, 'review-and-fix-local'), null)
   }
   assert.ok(bundledSkillProblem({}, 'review-and-fix-local'))
 })

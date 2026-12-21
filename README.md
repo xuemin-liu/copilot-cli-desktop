@@ -621,8 +621,16 @@ review within the meeting round limit. The private report lists evidence, fixes,
 yourself and rerun to check that exact index. The workflow never publishes or writes to a remote. The approved
 changes still go to your configured model providers and Desktop keeps the meeting record locally.
 
-Use Desktop MCP tools for the host and all reviewers. WSL and helper-only sessions, including file-only Copilot
-reviewers, cannot attest page delivery. Missing seats or changes, filtered secrets, binary files, unsupported index
+In **WSL**, use **Skills → review-and-fix-local** in a shell-enabled session at the Linux Git root.
+In WSL Copilot, begin the first line with `/review-and-fix-local`. Codex uses `$review-and-fix-local`.
+The Linux helper captures changes and the host makes authorized fixes in WSL. Reviewers run on Windows.
+Desktop asks before checking Windows projects, approving the checkout and reviewers, and sharing snapshots.
+Saved permissions for ordinary meetings do not apply. Exactly one trusted Windows project must match the
+Linux origin and already contain the Linux commit on an origin-tracking branch. Desktop does not fetch.
+A Linux-only commit or repository without an origin cannot use this workflow in WSL. Restarting ends the meeting.
+
+All reviewers need native Desktop MCP tools. File-only Copilot reviewers cannot verify delivery.
+Missing seats or changes, filtered secrets, binary files, unsupported index
 entries and oversized patches block automatic fixes and sign-off. The combined attachment must fit in five million
 characters. Select up to 100 new regular files of at most 512 KiB each.
 

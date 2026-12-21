@@ -1,0 +1,35 @@
+import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
+import type { WslRevision } from './wsl-review-repo.js'
+import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { validLocalReview } from './local-review-delivery.js'
+
+export function validWslLocalReview(value: unknown): value is LocalReview {
+  if (!validLocalReview(value) || Object.keys(value).length !== 2) return false
+  return new Set(value.untracked).size === value.untracked.length
+    && value.untracked.every(path => !/[\p{Cc}\p{Cf}\\:\uFFFD]/u.test(path)
+      && !path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))
+    && JSON.stringify(value).length <= 256 * 1024
+}
+
+export function selectionKey(local: LocalReview): string {
+  return JSON.stringify([...local.untracked].sort())
+}
+
+export function matchesLocalRevision(live: WslRevision | string, approved: WslRevision): boolean {
+  return typeof live !== 'string' && live.head === approved.head && live.repository === approved.repository
+}
+
+export function checkLocalAttachment(patch: string, head: string, selection: string): void {
+  if (patch.length > MAX_MEETING_PATCH_CHARS || Buffer.byteLength(JSON.stringify(patch)) > 12 * 1024 * 1024
+    || shareablePatch(patch) !== patch) throw new Error('The Linux snapshot cannot be shared intact.')
+  // hostChanges checks the digest before handing us the worker response.
+  const manifest = JSON.parse(patch.split('\n', 2)[1]!)
+  const layer = manifest?.layers?.[3]
+  if (manifest?.head !== head || layer?.name !== 'selected' || JSON.stringify(layer.paths) !== selection) {
+    throw new Error('The Linux snapshot does not match the approved commit or selected files.')
+  }
+}
+
+export function validVerification(name: string, offset: number, id: unknown): boolean {
+  return name === 'changes' && offset === 0 && typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+}
