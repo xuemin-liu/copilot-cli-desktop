@@ -22,21 +22,17 @@ async function fixture(t: TestContext) {
 test('WSL transfers only the bundled guides and their PR programs, controls insertion per launch', async () => {
   const skills = await bundle()
   assert.deepEqual(Object.keys(skills.files).filter(name => !name.startsWith('skills/')).sort(), [
-    'pr-approve.mjs', 'pr-forge.mjs', 'pr-poll.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs',
+    'local-review-snapshot.mjs', 'local-review.mjs', 'pr-approve.mjs', 'pr-forge.mjs', 'pr-poll.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs',
   ])
   assert.ok(encodeFrame({ skills }).length < 2 ** 20)
   for (const name of PR_WORKFLOW_SKILL_NAMES) {
     const source = skills.files['skills/' + name + '/SKILL.md']!
     assert.ok(source.includes('name: ' + name))
     assert.ok(!source.includes('\r'))
-    if (name === 'review-and-fix-local') {
-      assert.match(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name)!, /local Claude Code/)
-      continue
-    }
     assert.equal(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name), null)
     assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name))
     assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10' }, name))
-    assert.equal(bundledSkillProblem({}, name), null)
+    assert.equal(bundledSkillProblem({ cli: 'codex' }, name), null)
   }
 })
 

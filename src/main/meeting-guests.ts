@@ -901,6 +901,11 @@ export interface GuestDeps {
   waitingOn(seat: GuestSeat): string | null
   /** The uncommitted changes of the host's folder (`seat.folder`). Throws with a message to show. `signal` stops the read. */
   changes(seat: GuestSeat, signal?: AbortSignal, local?: LocalReview): Promise<string>
+  /** Installed by the live WSL host relay only, never inferred from guest fields. */
+  wslLocalHost?: {
+    live(seat: GuestSeat): boolean
+    validate(local: LocalReview, patch: string): Promise<void>
+  }
   reviewRound?(id: string): ReviewRound | null
   /**
    * Asks the person whether a host that named its own folder may attach that folder's uncommitted changes. Left out,
@@ -1062,13 +1067,19 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         }
         if (late()) return later('the person has not answered yet whether you may read the changes this meeting shares')
       }
+      const verifiedChannel = via === 'mcp' ? !seat.wsl
+        : seat.wsl && seat.kind === 'host' && mailbox.localReview.active(seat) && deps.wslLocalHost?.live(seat)
       if (fields.verifySnapshot !== undefined) {
-        if (name !== 'changes' || seat.kind !== 'host' || offset !== 0) return { ok: false, message: 'Only the host can verify a changes attachment.' }
+        if (!verifiedChannel || name !== 'changes' || seat.kind !== 'host' || offset !== 0) return { ok: false, message: 'Only the host can verify a changes attachment.' }
         return mailbox.localReview.verify(mailbox, seat, deps.reviewRound?.(seat.meetingId) ?? null, round, text, fields.verifySnapshot)
       }
-      const page = text.slice(offset, offset + GUEST_PAGE_CHARS)
-      const end = offset + page.length
-      if (name === 'changes' && via === 'mcp' && !signal?.aborted) mailbox.localReview.page(seat, round, text, offset, end)
+      // The shell encodes each page independently as UTF-8. Never credit half a surrogate pair.
+      const splitsPair = (at: number) => at > 0 && (text.codePointAt(at - 1) ?? 0) > 0xffff
+      if (splitsPair(offset)) return { ok: false, message: 'Use the continuation offset from the previous page.' }
+      let end = Math.min(text.length, offset + GUEST_PAGE_CHARS)
+      if (splitsPair(end)) end--
+      const page = text.slice(offset, end)
+      if (name === 'changes' && verifiedChannel && !signal?.aborted) mailbox.localReview.page(seat, round, text, offset, end)
       const more = end < text.length ? `\n[${text.length - end} more characters: ${guestMaterialCall(via, name, round, end)}]` : '\n[end]'
       return { ok: true, message: page + more }
     }
@@ -1188,7 +1199,9 @@ function hostChangesFolder(seat: GuestSeat): string | null {
  */
 async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, call: ChangesCall): Promise<ChangesOutcome> {
   const local = fields.localReview
-  if (local !== undefined && (!validLocalReview(local) || fields.changes !== undefined || call.via !== 'mcp' || seat.wsl)) {
+  const relay = call.via === 'helper' && seat.wsl && seat.kind === 'host' ? deps.wslLocalHost : undefined
+  const authorized = call.via === 'mcp' ? !seat.wsl : relay?.live(seat)
+  if (local !== undefined && (!validLocalReview(local) || fields.changes !== undefined || !authorized)) {
     return { kind: 'refused', response: { ok: false, message: 'Pass local_review with a snapshot and untracked list on local MCP, without changes.' } }
   }
   if (!local && !wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
@@ -1207,7 +1220,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
     if (seat.closed !== null) return { kind: 'closed' }
     if (!answer.done) return { kind: 'later', waitingFor: stage }
     if (!('value' in answer) || answer.value !== 'allowed') {
-      return { kind: 'refused', response: { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` } }
+      return { kind: 'refused', response: { ok: false, message: local ? 'Sharing declined. Stop this local review.' : `The person has not allowed attaching the uncommitted changes of ${folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` } }
     }
   }
   // A newer round superseded this call while the person was asked: the grant stands, but no Git is read for it.
@@ -1225,6 +1238,16 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if ('error' in read) return { kind: 'refused', response: { ok: false, message: read.error instanceof Error ? read.error.message : String(read.error) } }
   if (local && localSnapshotId(read.value) !== local.snapshot) {
     return { kind: 'refused', response: { ok: false, message: 'The supplied snapshot does not match the captured local changes.' } }
+  }
+  // A retry may reuse a completed read. Validate the live pin outside that cache.
+  if (local && relay) {
+    try {
+      await relay.validate(local, read.value)
+      if (!relay.live(seat)) throw new Error('This WSL host is no longer active.')
+    } catch (error) {
+      mailbox.dropRead(seat.id)
+      return { kind: 'refused', response: { ok: false, message: error instanceof Error ? error.message : 'Local review validation failed.' } }
+    }
   }
   return { kind: 'ready', changes: read.value }
 }
@@ -1263,7 +1286,9 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     mailbox.dropRead(seat.id)
     return {
       ok: true,
-      message: `${coWork ? 'Co-work meeting' : 'Meeting'} ${started.meetingId} is open.${validLocalReview(fields.localReview) ? ' Local snapshot ' + fields.localReview.snapshot + '.' : ''} Tell the person its id now, in a message that does not end your turn: they add ${coWork ? 'attendees' : 'reviewers'} by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
+      message: seat.wsl && validLocalReview(fields.localReview)
+        ? `Meeting ${started.meetingId} is open. Local snapshot ${fields.localReview.snapshot}. Share the meeting ID now. Only configured reviewers count. Run next for replies.`
+        : `${coWork ? 'Co-work meeting' : 'Meeting'} ${started.meetingId} is open.${validLocalReview(fields.localReview) ? ' Local snapshot ' + fields.localReview.snapshot + '.' : ''} Tell the person its id now, in a message that does not end your turn: they add ${coWork ? 'attendees' : 'reviewers'} by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
     }
   } finally {
     mailbox.endStartRun(seat.id, owner)

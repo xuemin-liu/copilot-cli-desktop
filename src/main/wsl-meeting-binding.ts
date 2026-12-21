@@ -21,6 +21,7 @@ function hostPrompt(content: string, offset: number): WslHostPrompt {
   const first = content.trimStart().split(/\r?\n/, 1)[0]!
   if (/^\/deliver-pr(?=\s|$)/i.test(first)) return { intent: 'deliver-pr', offset }
   if (/^(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(first)) return { intent: 'co-work', offset }
+  if (/^\/review-and-fix-local(?=\s|$)/i.test(first)) return { intent: 'review-and-fix-local', offset }
   if (/^\/review-meeting(?=\s|$)/i.test(first)) return { intent: 'review-meeting', offset }
   if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
   const asked = prReviewAndFixRequest(content)

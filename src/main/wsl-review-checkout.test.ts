@@ -7,7 +7,7 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import { GitTrustStore } from './git-trust.js'
 import { fullCommit, readReviewRepo, reviewRepository, validRevision } from './wsl-review-repo.js'
-import { checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
+import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
 
 test('WSL repository identity keeps scheme, port and path while dropping no embedded secrets', () => {
   const expected = 'https://github.com/org/app'
@@ -82,14 +82,24 @@ test('quiet meetings require exactly one trusted clone with the commit already o
   assert.equal(await localMeetingCheckout({ ...options, projects: () => [] }, revision), 'no-project')
   assert.equal(await localMeetingCheckout(options, { ...revision, repository: identity + 'Other' }), 'mismatch')
   assert.equal(await localMeetingCheckout(options, revision), 'commit') // present as HEAD only
+  const unexpected = async () => assert.fail('An unpinned checkout cannot be approved')
+  assert.match(String(await verifiedLocalCheckout(options, revision, unexpected)), /No fetch/)
   f.plain(second, 'update-ref', 'refs/remotes/origin/main', revision.head)
+  assert.match(String(await verifiedLocalCheckout(options, revision, async () => false)), /declined/)
   const selected = await localMeetingCheckout(options, revision)
   assert.ok(typeof selected !== 'string')
   assert.equal(selected.id, '1')
   assert.equal(selected.localCommit, revision.head)
+  assert.deepEqual(await verifiedLocalCheckout(options, revision, async () => true), selected)
+  assert.match(String(await verifiedLocalCheckout(options, revision, async () => {
+    f.plain(second, 'update-ref', '-d', 'refs/remotes/origin/main')
+    return true
+  })), /changed/)
+  f.plain(second, 'update-ref', 'refs/remotes/origin/main', revision.head)
   assert.equal(await sameWslCheckout(options, selected), true)
   f.plain(first, 'fetch', '-q', second, 'main:refs/remotes/origin/main')
   assert.equal(await localMeetingCheckout(options, revision), 'ambiguous')
+  assert.match(String(await verifiedLocalCheckout(options, revision, unexpected)), /exactly one/)
   const choice = checkoutChoice(selected)
   assert.deepEqual(await localMeetingCheckout(options, revision, choice), selected)
   assert.equal(await localMeetingCheckout(options, revision, { ...choice, id: '0' }), 'ambiguous')

@@ -1,3 +1,5 @@
+import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { validVerification, validWslLocalReview } from './wsl-local-review.js'
 import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MAX_MEETING_ROLE_CHARS, MAX_MEETING_TOPIC_CHARS } from './meeting-messages.js'
@@ -12,6 +14,10 @@ type Start = Extract<WslMeetingRequest, { command: 'start' }>
 function validRequest(value: unknown): value is WslMeetingRequest {
   if (!value || typeof value !== 'object') return false
   const request = value as WslMeetingRequest
+  if ('localReview' in request && (request.command !== 'start' && request.command !== 'round'
+    || !validWslLocalReview(request.localReview) || request.changes !== false)) return false
+  if ('verifySnapshot' in request && (request.command !== 'show'
+    || !validVerification(request.name, request.offset, request.verifySnapshot))) return false
   switch (request.command) {
     case 'pr-reviewers': return validWslPr(request, validPost)
     case 'join':
@@ -29,7 +35,10 @@ function validRequest(value: unknown): value is WslMeetingRequest {
         && !(request.coWork && request.reviewers) && Number.isSafeInteger(request.prompt?.offset) && request.prompt.offset >= 0
         && (request.requireCode === undefined || (typeof request.requireCode === 'boolean' && request.reviewers && request.prompt.intent !== 'deliver-pr'))
         && !('reviewDigest' in request.prompt)
-        && ['host-meeting', 'review-meeting', 'co-work', 'deliver-pr', 'other', 'confirm'].includes(request.prompt.intent)
+        && (request.localReview
+          ? request.requireCode === true && request.reviewers && !request.coWork
+            && (request.prompt.intent === 'review-and-fix-local' || request.prompt.intent === 'confirm')
+          : ['host-meeting', 'review-meeting', 'co-work', 'deliver-pr', 'other', 'confirm'].includes(request.prompt.intent))
     case 'propose-close': case 'round':
       return validPost(request.text) && typeof request.changes === 'boolean' && (!request.changes || request.command === 'round')
     case 'retry-reviewer': return typeof request.seatId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(request.seatId)
@@ -45,7 +54,8 @@ export interface WslHost {
   prReviewers?(request: WslPrAction, current: () => boolean, signal: AbortSignal): Promise<WslMeetingResponse>
   disconnect?(): void
   approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string; wanted(): boolean }, current: () => boolean): Promise<boolean | string>
-  changes(signal?: AbortSignal): Promise<string>
+  changes(signal?: AbortSignal, local?: LocalReview): Promise<string>
+  validateLocal?(local: LocalReview, patch: string): Promise<void>
   reviewersCurrent?(request: Start): boolean
   reviewers?(seat: GuestSeat, request: Start, current: () => boolean): Promise<string>
 }
@@ -115,9 +125,14 @@ export class WslMeeting implements WslRelayEndpoint {
         if (!current()) return 'denied'
         return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
       },
-      changes: async (_seat, signal) => {
+      ...(this.host?.validateLocal ? { wslLocalHost: {
+        live: (seat: GuestSeat) => this.live() && seat.closed === null
+          && (opening ? this.starting?.seat === seat : this.seat === seat),
+        validate: this.host.validateLocal,
+      } } : {}),
+      changes: async (_seat, signal, local) => {
         if (!this.host || signal?.aborted || !this.live()) throw new Error('This WSL session ended.')
-        return this.host.changes(signal)
+        return this.host.changes(signal, local)
       },
     }
   }
@@ -149,7 +164,8 @@ export class WslMeeting implements WslRelayEndpoint {
       this.starting = { key, seat }
     }
     const { seat } = this.starting
-    const result = await handleGuestRequest(this.mailbox, this.hostDeps(signal, value), seat, 'start', { topic, text, changes, coWork }, signal)
+    const result = await handleGuestRequest(this.mailbox, this.hostDeps(signal, value), seat, 'start', { topic, text, coWork,
+      ...(value.localReview ? { localReview: value.localReview } : { changes }) }, signal)
     if (!result.ok && reviewers && this.host.reviewersCurrent?.(value) === false) {
       return refuse('The request or reviewer settings changed. Ask again in a new message.')
     }
@@ -228,6 +244,9 @@ export class WslMeeting implements WslRelayEndpoint {
     if (!this.seat) return refuse('You are not in a meeting. Ask to join by meeting ID in a new message.')
     if (this.seat.kind === 'host' && value.command === 'leave') return refuse('Use end to stop the meeting you host.')
     const openHost = this.seat.kind === 'host' && this.seat.closed === null && this.deps.isOpen(this.seat.meetingId)
+    if ('localReview' in value || 'verifySnapshot' in value) {
+      if (!openHost || !this.mailbox.localReview.active(this.seat)) return refuse('This action requires a live verified local review host.')
+    }
     if (openHost && value.command === 'propose-close' && this.plan && !matchesWslPlan(this.plan, value.text)) {
       return refuse('Repeat the original delivery repository and branch header in the closing proposal.')
     }
@@ -236,8 +255,8 @@ export class WslMeeting implements WslRelayEndpoint {
       if (denied) return denied
     }
     // Never forward arbitrary fields or a guest-selected wait time into Desktop's general guest command handler.
-    const fields = value.command === 'show' ? { name: value.name, round: value.round, offset: value.offset }
-      : value.command === 'round' || value.command === 'propose-close' ? { text: value.text, changes: value.changes }
+    const fields = value.command === 'show' ? { name: value.name, round: value.round, offset: value.offset, verifySnapshot: value.verifySnapshot }
+      : value.command === 'round' || value.command === 'propose-close' ? { text: value.text, ...(value.localReview ? { localReview: value.localReview } : { changes: value.changes }) }
       : value.command === 'retry-reviewer' ? { seatId: value.seatId }
       : value.command === 'reply' ? { text: value.text } : value.command === 'next' ? { wait: 30 } : {}
     return handleGuestRequest(this.mailbox, this.seat.kind === 'host' ? this.hostDeps(signal) : this.deps, this.seat, value.command, fields, signal)

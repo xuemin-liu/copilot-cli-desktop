@@ -100,6 +100,17 @@ export async function localMeetingCheckout(options: CheckoutOptions, revision: W
   return selectCheckout(meeting, revision, null)
 }
 
+/** Local review must never consult saved fetch permissions, even with Ask off. */
+export async function verifiedLocalCheckout(options: CheckoutOptions, revision: WslRevision,
+  confirm: (checkout: WslCheckout) => Promise<boolean>): Promise<WslCheckout | string> {
+  const checkout = await localMeetingCheckout(options, revision)
+  if (checkout === 'commit') return 'The Linux commit must already be on an origin branch in the Windows clone. No fetch was attempted.'
+  if (checkout === 'ambiguous') return 'Local review needs exactly one matching Windows project with this origin and commit.'
+  if (typeof checkout === 'string') return checkoutHelp(checkout)
+  if (!await confirm(checkout)) return checkoutHelp('declined')
+  return await sameWslCheckout({ ...options, meeting: true }, checkout) ? checkout : checkoutHelp('changed')
+}
+
 async function selectCheckout(options: CheckoutOptions, revision: WslRevision,
   approve: ((candidate: WslCheckout) => Promise<boolean>) | null): Promise<WslCheckout | CheckoutProblem> {
   if (!validRevision(revision, options.meeting)) return 'mismatch'
