@@ -371,6 +371,7 @@ import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
+import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
 import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
@@ -1488,10 +1489,11 @@ function browserSessionRoot(): string { return join(app.getPath('userData'), 'br
 interface SessionToolLaunch {
   env: NodeJS.ProcessEnv
   bridge: PreparedSessionBridge
+  terminalArgs: string[]
 }
 
 async function prepareSessionTools(tabId: string, profileId: string, policy: SessionToolsPolicy,
-  environment: NodeJS.ProcessEnv = {}): Promise<SessionToolLaunch | null> {
+  environment: NodeJS.ProcessEnv = {}, launch?: { resolution: AgentCliResolution; cwd: string }): Promise<SessionToolLaunch | null> {
   if (!sessionBrowserAllowed(policy)) return null
   const env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, environment, logBrowserError, {
     isolated: true, terminal: policy.cli === 'codex' || sessionTerminalAllowed(policy), copilotInstructions: !policy.cli,
@@ -1499,8 +1501,13 @@ async function prepareSessionTools(tabId: string, profileId: string, policy: Ses
   const endpoint = env.COPILOT_DESKTOP_BROWSER_STATE!
   const directory = dirname(endpoint)
   try {
-    const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory, Boolean(env.COPILOT_DESKTOP_TERMINAL_HELPER))
-    return { env, bridge }
+    const windowsCodex = process.platform === 'win32' && policy.cli === 'codex' && launch
+    const terminalArgs = windowsCodex ? await prepareCodexTerminalMcp(directory,
+      (args, name) => codexAcceptsMcpOverride(windowsCodex.resolution, args, name, windowsCodex.cwd)).catch(() => []) : []
+    if (windowsCodex && !terminalArgs.length) logBrowserError('Codex terminal MCP setup failed. Only the shell helper is available. Check Codex MCP support and restart the session.')
+    const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory, Boolean(env.COPILOT_DESKTOP_TERMINAL_HELPER),
+      windowsCodex ? terminalArgs.length > 0 : undefined)
+    return { env, bridge, terminalArgs }
   } catch (error) {
     await rm(directory, { recursive: true, force: true }).catch(error => logBrowserError(String(error)))
     throw error
@@ -2381,7 +2388,8 @@ function navigableSessionIds(): ReadonlySet<string> {
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
   return { tabs: state.tabs.map(tab => tab.cli === 'codex'
-    ? { ...tab, terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
+    ? { ...tab, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
+      terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
       ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
     : tab.wslDistro && !tab.cli
       ? { ...tab, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
@@ -4904,7 +4912,8 @@ async function startOtherCliTab(
     }
     if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
       cli, ...(otherCliConfig ? { otherCliConfig } : {}),
-    }).catch(sessionToolSetupFailed)
+    }, {}, { resolution, cwd }).catch(sessionToolSetupFailed)
+    if (sessionTools) configArgs.push(...sessionTools.terminalArgs)
     if (options.checkSwitch) await options.checkSwitch(cwd)
   } catch (error) {
     await sessionTools?.bridge.dispose()
@@ -11821,7 +11830,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       setOtherCliBlocked(tabId, null)
       const meetingArgs = sideCli ? [] : await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)
       const inlineCodex = await supportsCodexInline(resolution)
-      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab).catch(handleToolSetupFailure)
+      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab, {}, { resolution, cwd }).catch(handleToolSetupFailure)
       stopRequested = true
       meetingHub.closeChatsForOwner(tabId)
       cancelHeldInput(tabId)
@@ -11879,7 +11888,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       if (sideCli !== 'codex') {
         try {
           const config = await configFor(sessionId, stored)
-          configArgs = [...checkedOtherCliArgs(cli, config, help), ...(sideCli ? CLAUDE_SIDE_CHAT_ARGS : meetingArgs)]
+          configArgs = [...checkedOtherCliArgs(cli, config, help), ...(sideCli ? CLAUDE_SIDE_CHAT_ARGS : meetingArgs), ...sessionTools?.terminalArgs ?? []]
         } catch (error) { return failStopped(error) }
       }
       let quotaSpawn: PreparedStatusLineSpawn | null = null
