@@ -3,6 +3,14 @@ import type { WslRevision } from './wsl-review-repo.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { validLocalReview } from './local-review-delivery.js'
 
+/** Called inside the dialog queue. Only a waiting request can open the dialog. Once shown,
+ * consent belongs to the same pending seat, even between the helper timeout and its retry. */
+export async function askLocalSharing(wanted: () => boolean, current: () => boolean,
+  show: () => Promise<boolean>): Promise<boolean | 'busy'> {
+  if (!wanted()) return 'busy'
+  return current() && await show() && current()
+}
+
 export function validWslLocalReview(value: unknown): value is LocalReview {
   if (!validLocalReview(value) || Object.keys(value).length !== 2) return false
   return new Set(value.untracked).size === value.untracked.length

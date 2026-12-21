@@ -3,7 +3,7 @@ import { repository } from './test/meeting-repository.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import { createHash } from 'node:crypto'
-import { checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { askLocalSharing, checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { execFile } from 'node:child_process'
 import { realpath, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
@@ -572,8 +572,10 @@ test('WSL review on a follow-up survives slow patch consent and expires on a new
 })
 
 test('a slow WSL patch answer belongs to the same seat after the helper times out, including on a later round', async () => {
-  for (const command of ['start', 'round']) {
+  for (const command of ['start', 'round', 'local']) {
     const { mailbox, deps, start, timers } = wslHost()
+    const body = 'private review'
+    const snapshot = createHash('sha256').update(body).digest('hex')
     let questions = 0, reads = 0
     let answer!: () => void
     const pending = new Promise<void>(resolve => { answer = resolve })
@@ -582,19 +584,22 @@ test('a slow WSL patch answer belongs to the same seat after the helper times ou
       () => ({ title: 'Linux', tag: 'private' }), {
         approve: async (request, live) => {
           if (request.command !== 'share-changes') return true
-          questions++
           wanted = request.wanted
           current = live
-          await pending
-          return live()
+          const show = async () => { questions++; await pending; return true }
+          if (command === 'local') return askLocalSharing(wanted, live, show)
+          return await show() && live()
         },
-        changes: async () => { reads++; return 'changed' },
+        validateLocal: async () => {},
+        changes: async () => { reads++; return command === 'local' ? '# Desktop local review v1 ' + snapshot + '\n' + body : 'changed' },
         reviewers: async () => 'Reviewers started.',
       })
     const opening = { ...start, prompt: { intent: 'other', offset: 42 }, reviewers: true }
     const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
     if (command === 'round') assert.ok((await send(opening)).ok)
-    const request = command === 'start' ? { ...opening, changes: true } : { command, text: 'Later', changes: true }
+    const request = command === 'local'
+      ? { ...opening, prompt: { intent: 'review-and-fix-local', offset: 42 }, requireCode: true, localReview: { snapshot, untracked: [] } }
+      : command === 'start' ? { ...opening, changes: true } : { command, text: 'Later', changes: true }
     const first = send(request)
     await new Promise<void>(resolve => setImmediate(resolve))
     assert.ok(wanted() && current())
@@ -609,6 +614,12 @@ test('a slow WSL patch answer belongs to the same seat after the helper times ou
     assert.deepEqual([questions, reads], [1, 1])
     endpoint.close()
   }
+})
+
+test('verified sharing skips an expired queued question and rejects a revoked pending grant', async () => {
+  let live = true
+  assert.equal(await askLocalSharing(() => false, () => live, async () => assert.fail('expired')), 'busy')
+  assert.equal(await askLocalSharing(() => true, () => live, async () => { live = false; return true }), false)
 })
 
 test('an aborted WSL helper invalidates the open patch decision', async () => {

@@ -20,7 +20,7 @@ import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,par
 import { prepareWslSession } from './wsl-session.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import { checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { askLocalSharing, checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
@@ -6710,10 +6710,13 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (request.command === 'share-changes') {
         if (pin.local) {
           const local = pin.local
-          return confirmWslAction(profile, 'Share verified Linux changes for this meeting?',
-            'Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. '
-            + 'Desktop keeps a local record. This permission covers updated snapshots with the same selection in this meeting.'
-            + selectionDetail(local.first), () => request.wanted() && current() && local.current() && approved?.current() === true)
+          const opening = approved
+          const active = () => current() && pin.local === local && local.current() && approved === opening && opening?.current() === true
+          return queueReviewerDecision(() => askLocalSharing(request.wanted, active, async () =>
+            await showWslQuestion(profile, 'Share verified Linux changes for this meeting?',
+              'Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. '
+              + 'Desktop keeps a local record. This permission covers updated snapshots with the same selection in this meeting.'
+              + selectionDetail(local.first), active, ['Don’t allow', 'Allow']) === 1))
         }
         const message = 'Share uncommitted Linux changes with this meeting?'
         if (!reviewPatches) return confirmWslAction(profile, message,
