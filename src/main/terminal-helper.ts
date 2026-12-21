@@ -13,8 +13,8 @@ try {
   } elseif ($Command -in @('list', 'read', 'interrupt', 'close')) {
     $body = @{action=$Command; id=$Argument; cursor=$Cursor} | ConvertTo-Json -Compress
   } else { throw 'Use list, read ID [cursor], interrupt ID, close ID, or request JSON_FILE.' }
-  $result = Invoke-RestMethod -Uri "http://127.0.0.1:$($control.port)/terminal" -Method Post -Headers @{Authorization="Bearer $($control.token)"} -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30
-  $result | ConvertTo-Json -Depth 12
+  $result = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "http://127.0.0.1:$($control.port)/terminal" -Method Post -Headers @{Authorization="Bearer $($control.token)"} -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30
+  [Text.Encoding]::UTF8.GetString($result.RawContentStream.ToArray())
 } catch {
   $message = $_.Exception.Message
   try {
@@ -51,7 +51,8 @@ export function terminalInstructions(platform = process.platform): string {
   const helper = platform === 'win32' ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_TERMINAL_HELPER"' : 'sh "$COPILOT_DESKTOP_TERMINAL_HELPER"'
   const bash = platform === 'win32' ? '\nIn Windows Bash use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$COPILOT_DESKTOP_TERMINAL_HELPER" list`.' : ''
   return `# Workspace terminal tools
-Codex without Desktop Allow all needs the user to choose Allow terminal in the session header. That grant permits only list, read, write and interrupt on this session's existing local terminals. Codex /permissions is separate. The helper also needs loopback network access to 127.0.0.1.
+Codex without Desktop Allow all needs the user to choose Allow terminal in the session header. That grant permits only list, read, write and interrupt on this session's existing Local terminals. It excludes WSL, SSH and shared terminals. Codex /permissions is separate. The shell helper also needs loopback network access to 127.0.0.1.
+${platform === 'win32' ? 'In Windows Codex, prefer the session_terminal MCP tool, including in General workspaces. If list is empty, open a Local terminal in this session. WSL panes require Desktop Allow all at launch. To paste for review, write text without a trailing carriage return or newline.' : ''}
 The app has project-owned Local, WSL and SSH terminal tabs. Call ${helper} list.${bash}
 Use ${helper} read TERMINAL_ID [cursor] to inspect bounded raw output. Keep the returned cursor for incremental reads; start > requested cursor means older output was discarded.
 Use ${helper} request ABSOLUTE_JSON_FILE for actions:

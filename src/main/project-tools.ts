@@ -25,6 +25,7 @@ import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
+import { terminalMcpResponse } from './codex-terminal-mcp.js'
 import type { WslRelayEndpoint } from './wsl-client.js'
 import { parseSessionCommand } from './wsl-session-command.js'
 import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
@@ -77,6 +78,7 @@ function wslFileRoot(target: WslLocation, root: string): boolean {
 const liveSession = (status: string | undefined): boolean => status === 'running' || status === 'approval-needed'
 interface Bridge {
   terminalHelperReady: boolean
+  terminalMcp?: boolean
   terminalGranted?: boolean
   server: Server | null
   wsl?: { distro: string; current(): boolean }
@@ -1695,22 +1697,32 @@ export class ProjectToolService {
     } else throw new Error('Unknown terminal action')
     return { ok: true }
   }
-  private async serveTerminal(request: IncomingMessage, response: ServerResponse, profileId: string, authorize: () => void, actor: ToolActor): Promise<void> {
+  private async serveTerminal(request: IncomingMessage, response: ServerResponse, profileId: string, authorize: () => void, actor: ToolActor, mcp = false): Promise<void> {
     try {
       if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
-      authorize()
+      if (!mcp) authorize()
       const chunks: Buffer[] = []; let size = 0
       for await (const chunk of request) { size += chunk.length; if (size > 131072) throw new Error('Request exceeds 128 KiB'); chunks.push(Buffer.from(chunk)) }
-      // Session changes while an HTTP body arrives must revoke the pending operation.
-      authorize()
-      const result = await this.terminalAction(profileId, JSON.parse(Buffer.concat(chunks).toString('utf8')), actor)
-      authorize()
+      const run = async (args: unknown) => {
+        // Session changes while an HTTP body arrives must revoke the pending operation.
+        authorize()
+        const result = await this.terminalAction(profileId, args, actor)
+        authorize()
+        return result
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      const result = mcp ? await terminalMcpResponse(body, run) : await run(body)
+      if (mcp && result === undefined) { response.writeHead(204); response.end(); return }
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(result))
     } catch (error) {
       if (!response.headersSent) response.writeHead(409, { 'content-type': 'application/json', 'cache-control': 'no-store' })
       response.end(JSON.stringify({ message: error instanceof Error ? error.message : 'Terminal request failed' }))
     }
   }
+  codexTerminalShellOnly(id: string): boolean {
+    return this.bridges.get(id)?.terminalMcp === false
+  }
+
   codexTerminalAccess(id: string): CodexTerminalAccess {
     const session = this.options.session(id)
     if (session?.cli !== 'codex' || !sessionBrowserAllowed(session) || !liveSession(session.status)) return 'ineligible'
@@ -1805,9 +1817,10 @@ export class ProjectToolService {
   }
 
   /** Prepare the next endpoint without changing the running process's bridge. */
-  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false): Promise<PreparedSessionBridge> {
+  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false, terminalMcp?: boolean): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
     const bridge: Bridge = { terminalHelperReady, server: null, token, endpoint, profileId, connected: false, pageId: null, uiPageId: null, revision: 0 }
+    if (terminalMcp !== undefined) bridge.terminalMcp = terminalMcp
     if (directory) bridge.directory = directory
     const server = createServer((request, response) => {
       const fail = (status: number, message: string): void => { if (!response.headersSent) response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify({ message })) }
@@ -1816,7 +1829,8 @@ export class ProjectToolService {
       if (request.headers.origin || request.headers.host !== `127.0.0.1:${port}`) { fail(403, 'Forbidden'); return }
       if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       this.refreshConnections()
-      if (request.url === '/terminal') {
+      const mcp = bridge.terminalMcp === true && request.url === '/terminal/mcp'
+      if (request.url === '/terminal' || mcp) {
         const actor: ToolActor = { ownerId: this.ownerFor(sessionId, profileId), sessionId }
         void this.serveTerminal(request, response, profileId, () => {
           this.refreshConnections()
@@ -1825,11 +1839,11 @@ export class ProjectToolService {
           const access = actor.ownLocalOnly ? this.codexTerminalAccess(sessionId) : 'allow-all'
           if (access !== 'allow-all' && access !== 'granted') {
             throw new Error(access === 'available'
-              ? 'Ask the user to click Allow terminal in the Codex session header. Codex /permissions does not grant Desktop terminal access.'
+              ? 'Ask the user to click Allow terminal in the Codex session header for this session’s Local terminals only. WSL and SSH require Desktop Allow all at launch. Codex /permissions does not grant Desktop terminal access.'
               : 'Terminal control requires an eligible local session with terminal access.')
           }
           if (this.bridges.get(sessionId) !== bridge || !bridge.connected) throw new Error('Terminal control requires a live session in its owning project.')
-        }, actor); return
+        }, actor, mcp); return
       }
       const session = this.options.session(sessionId)
       if (!this.bridgeAllowed(session)) { fail(403, 'Browser control is unavailable to read-only, side-chat, remote, or reviewer sessions.'); return }

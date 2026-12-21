@@ -116,6 +116,27 @@ The commands below for managing other kinds of terminal apply to local projects.
 
 ## CLI and shell access
 
+### Windows Codex, including General workspaces
+
+Ask Codex to use the `session_terminal` tool to list panes. Desktop starts the tool with each eligible
+Windows Codex process. It works even when sandboxed PowerShell reports **Access denied** on the shell
+helper or its guide. The protected session files stay private.
+
+Choose **Allow terminal** for this session’s **Local terminal** tabs and splits. An empty list means
+there are no eligible panes. This grant excludes WSL, SSH and shared tabs. For a Rocky Linux WSL
+pane, use a native WSL Copilot session in that distribution. Windows Codex can also use WSL panes
+when launched with Desktop **Allow all**, which grants much broader permissions. Changing Codex
+`/permissions` alone does not change Desktop’s grant.
+
+To review before running, ask Codex to read the intended pane and paste the command without Enter.
+The tool sends exactly the requested text. A carriage return or newline can execute it.
+
+**Shell only** means Desktop could not configure the tool. Check the app log and Codex MCP support,
+then restart the session. If the tool is missing at runtime, check the Codex MCP startup messages.
+The shell helper remains available where PowerShell has access to the protected files and loopback.
+
+### Shell helper
+
 New/resumed Copilot sessions receive terminal instructions and `COPILOT_DESKTOP_TERMINAL_HELPER`.
 The helper works without any Browser tab. On Windows:
 
