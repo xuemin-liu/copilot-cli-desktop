@@ -276,6 +276,13 @@ test('every bundled skill ships a SKILL.md and both meeting skills use the corre
   assert.doesNotMatch(host, /-Reviewers|reviewers: true/)
 })
 
+test('deliver-pr distinguishes optional and mandatory stops and reports limitations on every outcome', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
+  assert.match(guide, /If you cannot implement the request safely, you may stop/)
+  assert.match(guide, /If the design fundamentally differs from the user's request, you must stop, even if reviewers approved the plan or PR/)
+  assert.match(guide, /In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known/)
+})
+
 test('delivery and PR review skills default to targeted testing while preserving required checks', async () => {
   for (const name of ['deliver-pr', 'fix-pr', 'review-pr', 'review-and-fix-pr']) {
     const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
