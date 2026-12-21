@@ -381,3 +381,14 @@ test('fanOutAvailableSlots ignores hidden temporary reviewer tabs when computing
   })
   assert.equal(fanOutAvailableSlots(state, 3), 2, '1 regular host + 1 hidden reviewer under cap 3 leaves 2 fan-out slots')
 })
+
+test('a WSL tab keeps the Linux worktree it runs in, and a tab on this computer never has one', () => {
+  const worktree = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
+  const input = { id: 'a', title: 'A', workspaceProfileId: 'p', cliVersion: null, sessionPermissionPreset: null, permissionWarning: null, remote: false }
+  const started = createTab(EMPTY_TABS_STATE, { ...input, wslDistro: 'Ubuntu', wslWorktree: worktree })
+  assert.deepEqual(started.tabs[0]!.wslWorktree, worktree)
+  const saved = addDormantTab(started, { ...input, id: 'b', wslDistro: 'Ubuntu', wslWorktree: worktree })
+  assert.deepEqual(saved.tabs[1]!.wslWorktree, worktree)
+  assert.equal(addDormantTab(saved, { ...input, id: 'c', wslDistro: 'Ubuntu' }).tabs[2]!.wslWorktree, undefined)
+  assert.equal(createTab(saved, { ...input, id: 'd', wslWorktree: worktree }).tabs[2]!.wslWorktree, undefined)
+})

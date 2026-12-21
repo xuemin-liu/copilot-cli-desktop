@@ -11,7 +11,7 @@ import type { ProjectActivity } from './git-branch.js'
 import { inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 import type { HooksInventory } from './git-hooks.js'
 import { discoverRepos, inspectGitEntry, inspectRegisteredWorktree, inspectSessionWorktree, sameFolder } from './git-discovery.js'
-import type { DiscoveredRepo } from './git-discovery.js'
+import type { DiscoveredRepo, SessionWorktree } from './git-discovery.js'
 import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees, splitNul } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
 import { gitSucceeded } from './git-runner.js'
@@ -51,6 +51,8 @@ export interface GitServiceOptions {
   /** How long a write waits for another process's `index.lock` before saying so. */
   lockWaitMs?: number
   lockPollMs?: number
+  /** How many session folders a refresh examines. A list that is already limited to what the panel can hold sets its own. */
+  maxSessionWorktrees?: number
   /** The largest hook that can be hashed for approval; a bigger one can never be approved. Tests lower it. */
   maxHookBytes?: number
   /** Whether a Copilot session is working in this project. A branch switch is refused while one is. */
@@ -61,6 +63,13 @@ export interface GitServiceOptions {
   /** The folders the profile's Copilot sessions report as their cwd. Those that are linked worktrees of a listed
    * repository are shown as repositories of their own, for as long as a session reports them. */
   sessionWorktrees?(profileId: string): readonly string[]
+  /**
+   * Replaces the check of which session folder is a worktree to list, for a service whose project folder may be a
+   * subfolder of its repository or itself a linked worktree (a WSL workspace): the folder as a worktree of the
+   * project's repository, or null. Asked when the list is built and again before every command in such a worktree,
+   * so it also says whether the folder is still one the sessions run in.
+   */
+  sessionWorktreeOwner?(folder: string): Promise<SessionWorktree | null>
   /** One entry per live session of the whole app (anything but completed or crashed), whichever profile it belongs to:
    * the folder it reports, or null when it has not said. A worktree removal is refused while any live session runs in
    * it, and while any live session's folder is unknown or cannot be resolved, because it might be that one. The
@@ -79,7 +88,8 @@ export interface GitServiceOptions {
     directory: string
     prepare(repo: string, sources: string[]): Promise<void>
     verifyStorage(path: string): Promise<void>
-    move(repo: string, source: string, signal: AbortSignal): Promise<void>
+    /** `stillOwned` runs after the storage work, immediately before the item is moved; it throws to leave it in place. */
+    move(repo: string, source: string, signal: AbortSignal, stillOwned?: () => Promise<void>): Promise<void>
     confirm(repo: string, tracked: string[], untracked: string[]): Promise<boolean>
   }
   /** Limits on the saved copies, and the clock; tests lower and fix them. */
@@ -170,7 +180,7 @@ interface ProjectRuntime {
 }
 
 const MAX_DIFF_BYTES = 512 * 1024
-/** Session folders examined per refresh; the app allows 20 tabs. */
+/** Session folders examined per refresh, unless `maxSessionWorktrees` says otherwise. */
 const MAX_SESSION_WORKTREES = 24
 const STATUS_TIMEOUT_MS = 30_000
 /** Shown in place of the file list. Nothing is listed, so nothing can be staged or discarded by mistake. */
@@ -528,8 +538,9 @@ export class GitService {
     const mains = new Set(project.discoveredRepos.filter(repo => repo.kind !== 'parent').map(repo => repoTrustKey(repo.root)))
     const result: DiscoveredRepo[] = []
     const seen = new Set<string>()
-    for (const cwd of [...cwds].slice(0, MAX_SESSION_WORKTREES)) {
-      const found = await inspectSessionWorktree(cwd, mainRoot => mains.has(repoTrustKey(mainRoot)))
+    for (const cwd of [...cwds].slice(0, this.options.maxSessionWorktrees ?? MAX_SESSION_WORKTREES)) {
+      const found = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(cwd)
+        : await inspectSessionWorktree(cwd, mainRoot => mains.has(repoTrustKey(mainRoot)))
       if (!found) continue
       const key = repoTrustKey(found.root)
       if (seen.has(key) || mains.has(key)) continue
@@ -549,6 +560,22 @@ export class GitService {
   }
 
   /**
+   * A worktree entry is only as safe as its ownership: its pointers can be redirected while it is listed, and a session
+   * worktree stops being the project's when its last session closes. Returns false, with the repository marked, when
+   * the folder is no longer a worktree of the repository it was accepted for. Other entries have nothing to check.
+   */
+  private async ownedWorktree(repo: RepoRuntime): Promise<boolean> {
+    if (repo.discovered.kind !== 'worktree') return true
+    const root = repo.discovered.root
+    const main = repo.discovered.worktreeOf
+    const owned = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(root)
+      : main ? await inspectSessionWorktree(root, candidate => repoTrustKey(candidate) === repoTrustKey(main)) : null
+    if (!owned) { this.markError(repo, 'This folder is no longer a worktree of its repository'); return false }
+    if (owned.issue) { this.markError(repo, owned.issue); return false }
+    return true
+  }
+
+  /**
    * Everything that must hold before git is pointed at a repository: its `.git` pointers stay on local storage, git is
    * recent enough, and its own config either names no program or the user has accepted exactly that config. It runs before
    * every git command, not only at discovery, because the CLI or another process can change `.git` while the panel is open.
@@ -559,14 +586,7 @@ export class GitService {
     const entry = await inspectGitEntry(root)
     if (!entry) { this.markError(repo, 'The .git entry is gone'); return false }
     if (entry.issue ?? repo.discovered.issue) { this.markError(repo, entry.issue ?? repo.discovered.issue ?? 'Not safe to open'); return false }
-    // A worktree entry is only as safe as its ownership: its pointers can be redirected while it is listed, so they are
-    // checked again here, before every command, against the repository it was accepted for.
-    if (repo.discovered.kind === 'worktree') {
-      const main = repo.discovered.worktreeOf
-      const owned = main ? await inspectSessionWorktree(root, candidate => repoTrustKey(candidate) === repoTrustKey(main)) : null
-      if (!owned) { this.markError(repo, 'This folder is no longer a worktree of its repository'); return false }
-      if (owned.issue) { this.markError(repo, owned.issue); return false }
-    }
+    if (!await this.ownedWorktree(repo)) return false
     if (!runtime.executable.supported) { this.markError(repo, `${runtime.executable.version.text} is older than the supported minimum (2.30)`); return false }
     try {
       const scan = await scanRepoConfig(runtime.runner, root, signal, this.options.trustStore)
@@ -588,7 +608,8 @@ export class GitService {
     }
   }
 
-  private async refreshRepo(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, signal: AbortSignal): Promise<void> {
+  private async refreshRepo(project: ProjectRuntime, repo: RepoRuntime, shared: GitRuntime, signal: AbortSignal): Promise<void> {
+    const runtime = this.guarded(project, repo, shared)
     const root = repo.discovered.root
     const fail = (message: string): void => this.markError(repo, message)
     try {
@@ -742,7 +763,7 @@ export class GitService {
   async getDiff(subscriberId: number, profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile = false): Promise<GitDiffView> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const entry = repo.entries.get(entryId)
@@ -751,7 +772,8 @@ export class GitService {
     const root = repo.discovered.root
 
     if (entry.kind === 'untracked') {
-      const read = await readUntrackedFile(root, entry.path)
+      // The gate above read the repository's settings after it asked about ownership, and finding the file takes time too.
+      const read = await readUntrackedFile(root, entry.path, undefined, () => this.requireOwned(project, repo, runtime))
       if (read.kind === 'directory') return { ...base, kind: 'directory', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'binary') return { ...base, kind: 'binary', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'too-large') return { ...base, kind: 'too-large', text: '', truncated: true, added: null, deleted: null }
@@ -791,7 +813,7 @@ export class GitService {
   async getLog(subscriberId: number, profileId: string, repoId: string, limit: number, skip: number): Promise<GitLogEntry[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const result = await runtime.runner.run({ cwd: repo.discovered.root, args: logArgs({ limit, skip }), signal: project.abort.signal })
@@ -804,7 +826,7 @@ export class GitService {
   async getLogPage(subscriberId: number, profileId: string, repoId: string, limit: number, skip: number, headOid: string, cursor: string | null): Promise<GitLogPage> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const root = repo.discovered.root
@@ -833,7 +855,7 @@ export class GitService {
   private async readCommit(subscriberId: number, profileId: string, repoId: string, oid: string, path?: string): Promise<{ body: string; missingParent: string | null; changes: GitRunResult | null }> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const root = repo.discovered.root
@@ -893,8 +915,8 @@ export class GitService {
       // Accepting the include lines lets Git read the files they name. If those files bring in nothing more to
       // review, this was the whole question; otherwise the refresh below asks again, with their settings listed.
       await this.options.trustStore.approveIncludes(root, repo.scan.ownHash)
-      const runtime = await this.options.getRuntime()
-      const followed = runtime ? await scanRepoConfig(runtime.runner, root, undefined, this.options.trustStore) : null
+      const fresh = await this.options.getRuntime()
+      const followed = fresh ? await scanRepoConfig(this.guarded(project, repo, fresh).runner, root, undefined, this.options.trustStore) : null
       const same = followed?.includes === 'followed' && configItemsHash(followed.items) === configItemsHash(repo.scan.items)
       if (same) await this.options.trustStore.trust(root, followed.hash)
     } else {
@@ -955,13 +977,51 @@ export class GitService {
     this.repoFor(this.projectFor(subscriberId, profileId), repoId).writeAbort?.abort()
   }
 
+  /**
+   * The last thing before a command that changes something starts. A session worktree stops being the project's when its
+   * last session closes, and that can happen during any check that comes before a write, however late. So ownership is
+   * asked once more after all of them, with nothing awaited between the answer and the command.
+   */
+  private async requireOwned(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime): Promise<void> {
+    if (await this.ownedWorktree(repo)) return
+    project.view = this.buildView(project, runtime)
+    this.publish(project)
+    throw new Error(repo.error ?? 'This repository is not available')
+  }
+
+  /**
+   * The runtime for one repository's commands. In a worktree, each command asks about ownership before it starts, reads
+   * as well as writes: an operation is often several commands, and the folder can be withdrawn while an earlier one
+   * runs. What the next one would read or change is then no longer the project's. Other repositories get the runtime
+   * as it is.
+   */
+  private guarded(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime): GitRuntime {
+    if (repo.discovered.kind !== 'worktree') return runtime
+    const run = async (options: GitRunOptions): Promise<GitRunResult> => {
+      await this.requireOwned(project, repo, runtime)
+      return runtime.runner.run(options)
+    }
+    return { ...runtime, runner: { run } as unknown as GitRunner }
+  }
+
+  private async runtimeFor(project: ProjectRuntime, repo: RepoRuntime): Promise<GitRuntime | null> {
+    const runtime = await this.getRuntime()
+    return runtime && this.guarded(project, repo, runtime)
+  }
+
+  /** Every command of the panel that writes, to the folder, its repository or a remote, starts here. */
+  private async runChange(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions): Promise<GitRunResult> {
+    await this.requireOwned(project, repo, runtime)
+    return runtime.runner.run(options)
+  }
+
   /** git takes `index.lock` for the duration of a write; another process (Copilot, a hook) may hold it for a moment. */
-  private async runWithLockWait(runtime: GitRuntime, options: GitRunOptions, before?: () => Promise<void>): Promise<GitRunResult> {
+  private async runWithLockWait(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions, before?: () => Promise<void>): Promise<GitRunResult> {
     const deadline = Date.now() + (this.options.lockWaitMs ?? 10_000)
     for (;;) {
       // Whatever the caller checked must still hold at the moment of each attempt, not only before the first wait.
       if (before) await before()
-      const result = await runtime.runner.run(options)
+      const result = await this.runChange(project, repo, runtime, options)
       if (!isIndexLockFailure(result) || Date.now() >= deadline || options.signal?.aborted) return result
       await new Promise(resolve => setTimeout(resolve, this.options.lockPollMs ?? 400))
     }
@@ -1020,7 +1080,7 @@ export class GitService {
   private async sync(operation: SyncOperation, subscriberId: number, profileId: string, repoId: string, publishTo: string | null, expected: ExpectedBranch | null): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       await this.requireGate(project, repo, runtime, signal)
@@ -1113,7 +1173,7 @@ export class GitService {
       const environment = { sshBatchMode: sshCommand.exitCode === 1, extra: { GIT_ALLOW_PROTOCOL: ALLOWED_PROTOCOLS } }
       const emit = this.emitter(subscriberId, profileId, repoId, operation)
       const network = (args: string[]): Promise<GitRunResult> =>
-        runtime.runner.run({ cwd: root, kind: 'network', disableHooks: true, args, signal, environment, timeoutMs: 120_000, onOutput: emit })
+        this.runChange(project, repo, runtime, { cwd: root, kind: 'network', disableHooks: true, args, signal, environment, timeoutMs: 120_000, onOutput: emit })
 
       const syncFailure = async (result: GitRunResult): Promise<GitOperationResult> => {
         const status = await this.statusAfterWrite(project, repo)
@@ -1134,7 +1194,7 @@ export class GitService {
       if (operation === 'pull') {
         const fetched = await network(fetchArgs(remote))
         if (!gitSucceeded(fetched)) return syncFailure(fetched)
-        const merged = await this.runWithLockWait(runtime, {
+        const merged = await this.runWithLockWait(project, repo, runtime, {
           cwd: root, kind: 'write', disableHooks: true, args: fastForwardArgs(upstreamRef ?? ''), signal, timeoutMs: 120_000, onOutput: emit,
         }, async () => {
           await this.requireGate(project, repo, runtime, signal)
@@ -1156,8 +1216,9 @@ export class GitService {
       if (setUpstream) {
         // `push --set-upstream` needs a branch name as its source, so the upstream is written by name once the push has succeeded.
         for (const args of upstreamConfigArgs(head, remote, remoteBranch)) {
-          const written = await runtime.runner.run({ cwd: root, kind: 'write', disableHooks: true, args, signal, timeoutMs: 15_000 })
-          if (!gitSucceeded(written)) { upstreamNote = ' The branch was pushed, but its upstream could not be saved; set it in a terminal.'; break }
+          // The push is done either way: a folder that stopped being the project's meanwhile only loses the saved upstream.
+          const written = await this.runChange(project, repo, runtime, { cwd: root, kind: 'write', disableHooks: true, args, signal, timeoutMs: 15_000 }).catch(() => null)
+          if (!written || !gitSucceeded(written)) { upstreamNote = ' The branch was pushed, but its upstream could not be saved; set it in a terminal.'; break }
         }
       }
       const status = await this.statusAfterWrite(project, repo)
@@ -1174,7 +1235,7 @@ export class GitService {
   async getBranches(subscriberId: number, profileId: string, repoId: string): Promise<GitBranchView[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     return this.readBranches(runtime, repo.discovered.root, project.abort.signal)
@@ -1184,7 +1245,7 @@ export class GitService {
   async getWorktrees(subscriberId: number, profileId: string, repoId: string, priorityPath?: string, priorityRequest?: string): Promise<GitWorktreeView[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const root = repo.discovered.root
@@ -1385,7 +1446,7 @@ export class GitService {
     const repo = this.repoFor(project, repoId)
     if (typeof path !== 'string' || path.length === 0 || path.length > 4_096 || path.includes('\0')) throw new Error('Invalid worktree')
     return this.enqueueWrite(repo, async signal => {
-      const runtime = await this.getRuntime()
+      const runtime = await this.runtimeFor(project, repo)
       if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
       await this.requireGate(project, repo, runtime, signal)
       await this.freshenBeforeWrite(project, repo)
@@ -1452,9 +1513,9 @@ export class GitService {
           await this.requireGate(project, repo, runtime, signal)
           await checkProof(checked)
           // A lock wait would age the live GitHub proof. Leave the checkout for a fresh manual attempt.
-          result = await runtime.runner.run(command)
+          result = await this.runChange(project, repo, runtime, command)
         } else {
-          result = await this.runWithLockWait(runtime, command, async () => {
+          result = await this.runWithLockWait(project, repo, runtime, command, async () => {
             await this.requireGate(project, repo, runtime, signal)
             await checkLocal(checked)
           })
@@ -1500,7 +1561,7 @@ export class GitService {
   private async changeBranch(kind: 'create' | 'switch', subscriberId: number, profileId: string, repoId: string, name: string, expected: ExpectedHead): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     if (typeof name !== 'string' || name.includes('\0')) throw new Error('Invalid branch name')
     return this.enqueueWrite(repo, async signal => {
@@ -1548,7 +1609,7 @@ export class GitService {
       const emit = this.emitter(subscriberId, profileId, repoId, 'switch')
       let result: GitRunResult
       try {
-        result = await this.runWithLockWait(runtime, {
+        result = await this.runWithLockWait(project, repo, runtime, {
           cwd: root, kind: 'write', disableHooks: true, args: kind === 'create' ? createBranchArgs(name) : switchArgs(name), signal, timeoutMs: 120_000, onOutput: emit,
         }, async () => {
           // A confirmation window can stay open for a long time, and a lock wait for seconds: before every attempt it must still be the
@@ -1602,7 +1663,7 @@ export class GitService {
   async discard(subscriberId: number, profileId: string, repoId: string, entryIds: readonly string[], generation: number): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       await this.requireGate(project, repo, runtime, signal)
@@ -1637,6 +1698,12 @@ export class GitService {
       }
       const blocked = (problems: string[]): GitOperationResult =>
         refused('failed', `${problems.slice(0, 3).join('. ')}${problems.length > 3 ? ` (and ${problems.length - 3} more problems)` : ''}. Nothing was discarded.`)
+      const dropped = (saved: Snapshot | null): GitOperationResult => {
+        // The panel shows the repository as it now is: no longer this project's.
+        project.view = this.buildView(project, runtime)
+        this.publish(project)
+        return refused('failed', `${repo.error ?? 'This repository is not available'}. Nothing was discarded.${saved && saved.files > 0 ? ` A copy of the files is in ${saved.directory}.` : ''}`)
+      }
       const working = async (): Promise<GitOperationResult | null> => {
         if (signal.aborted) return refused('cancelled', 'Discard cancelled.')
         const activity = await this.options.sessionActivity?.(profileId)
@@ -1679,7 +1746,7 @@ export class GitService {
         let kept: Snapshot | null = null
         let result: GitRunResult
         try {
-          result = await this.runWithLockWait(runtime, {
+          result = await this.runWithLockWait(project, repo, runtime, {
             cwd: root, kind: 'write', disableHooks: true, args: restoreArgs(), stdin: `${tracked.join('\0')}\0`, signal, timeoutMs: 120_000,
             onOutput: this.emitter(subscriberId, profileId, repoId, 'discard'),
           }, async () => {
@@ -1694,6 +1761,8 @@ export class GitService {
               try {
                 await recovery?.prepare(root, second.trash)
                 signal.throwIfAborted()
+                // The copy reads every chosen file, so it is not started for a folder that has been withdrawn.
+                if (!await this.ownedWorktree(repo)) throw new WriteRefused(dropped(null))
                 kept = await saveSnapshot(snapshotDirectory!, root, tracked, this.options.now?.() ?? new Date(), limits)
               } catch (error) {
                 if (error instanceof DiscardRefused) throw new WriteRefused(refused('failed', error.message))
@@ -1709,6 +1778,9 @@ export class GitService {
               const busy = await working()
               if (busy) throw new WriteRefused(busy)
             }
+            // Saving the copy can take long, and the last session of a worktree can close meanwhile. Its sessions are then
+            // no longer among those just asked about, so the folder itself is checked once more, last of all.
+            if (!await this.ownedWorktree(repo)) throw new WriteRefused(dropped(kept as Snapshot | null))
           })
         } catch (error) {
           if (error instanceof WriteRefused) return error.result
@@ -1732,9 +1804,12 @@ export class GitService {
         if (busyNow) { problems.push(`${busyNow.message.split('.')[0]}`); break }
         const verdict = await checkTrashable(root, path)
         if (!verdict.ok) { problems.push(verdict.reason); continue }
+        // Last of all, as before every write: the worktree's last session can have closed during the checks above.
+        if (!await this.ownedWorktree(repo)) { problems.push(repo.error ?? 'This repository is not available'); break }
         try {
           signal.throwIfAborted()
-          if (recovery) await recovery.move(root, verdict.absolute, signal)
+          // Preparing recovery storage for the item takes time too, so the move asks once more itself, right before it renames.
+          if (recovery) await recovery.move(root, verdict.absolute, signal, async () => { if (!await this.ownedWorktree(repo)) throw new Error(repo.error ?? 'This repository is not available') })
           else await this.options.trash!(verdict.absolute)
           moved++
         } catch (error) { problems.push(`${path}: ${redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 200)}`) }
@@ -1776,7 +1851,7 @@ export class GitService {
   private async changeIndex(operation: 'stage' | 'unstage', subscriberId: number, profileId: string, repoId: string, entryIds: readonly string[], generation: number): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       // Everything is checked again now that this write has its turn: the list or the settings may have changed while it waited.
@@ -1785,12 +1860,13 @@ export class GitService {
       const entries = this.writableEntries(repo, entryIds, generation, operation)
       const paths = [...new Set(entries.flatMap(entry => operation === 'unstage' && entry.originalPath ? [entry.path, entry.originalPath] : [entry.path]))]
       const root = repo.discovered.root
-      const result = await this.runWithLockWait(runtime, {
+      const result = await this.runWithLockWait(project, repo, runtime, {
         cwd: root, kind: 'write', disableHooks: true, signal, timeoutMs: 120_000,
         args: operation === 'stage' ? stageArgs() : unstageArgs(repo.status?.branch.oid != null),
         stdin: `${paths.join('\0')}\0`,
         onOutput: this.emitter(subscriberId, profileId, repoId, operation),
-      })
+        // A lock wait takes seconds: a worktree whose last session closed meanwhile, or settings that changed, stop the retry.
+      }, () => this.requireGate(project, repo, runtime, signal))
       const status = await this.statusAfterWrite(project, repo)
       if (!gitSucceeded(result)) return { ...this.failure(result, root, `git ${operation === 'stage' ? 'add' : 'restore'}`), status }
       const count = entries.length
@@ -1812,7 +1888,7 @@ export class GitService {
   async getHeadCommit(subscriberId: number, profileId: string, repoId: string): Promise<GitHeadCommitView> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
     const signal = project.abort.signal
@@ -1841,7 +1917,7 @@ export class GitService {
     if (message.length > 100_000 || message.includes('\0')) throw new Error('That commit message is not valid')
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    const runtime = await this.getRuntime()
+    const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     return this.enqueueWrite(repo, async signal => {
       await this.requireGate(project, repo, runtime, signal)
@@ -1966,6 +2042,7 @@ export class GitService {
         if (selected && approvalHead) {
           const done = await commitSelectedIndex({
             runner: runtime.runner, root, expected: approvalHead, entries: selected, message, signal, onOutput, validate,
+            beforeCommit: () => this.requireOwned(project, repo, runtime),
             validateRepository: recoverySignal => this.requireGate(project, repo, runtime, recoverySignal),
           })
           const fresh = await this.statusAfterWrite(project, repo).catch(() => null)
@@ -1986,7 +2063,7 @@ export class GitService {
               : fresh ? undefined : 'Git status could not be refreshed. Review the staged files before your next commit.'),
           })
         }
-        result = await this.runWithLockWait(runtime, {
+        result = await this.runWithLockWait(project, repo, runtime, {
           cwd: root, kind: 'write', args: commitArgs(amend !== null, headIsEmpty), stdin: message, signal, timeoutMs: 600_000, onOutput,
         }, validate)
       } catch (error) {

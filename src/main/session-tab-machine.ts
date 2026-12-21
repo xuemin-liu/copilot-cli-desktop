@@ -30,6 +30,8 @@ export const EMPTY_TABS_STATE: TabsState = { tabs: [], activeTabId: null }
 export interface NewTabInput {
   wslDistro?: string
   wslSkills?: NonNullable<DesktopSessionTab['wslSkills']>
+  /** The Linux worktree a WSL tab runs in, instead of its workspace's folder. Kept only with `wslDistro`. */
+  wslWorktree?: NonNullable<DesktopSessionTab['wslWorktree']>
   id: string
   title: string
   cli?: OtherCli
@@ -111,6 +113,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     title: input.title,
     ...(input.wslDistro ? { wslDistro: input.wslDistro } : {}),
     ...(input.wslDistro && input.wslSkills ? { wslSkills: input.wslSkills } : {}),
+    ...(input.wslDistro && input.wslWorktree ? { wslWorktree: input.wslWorktree } : {}),
     ...(input.cli ? { cli: input.cli } : {}),
     ...(input.otherCliConfig ? { otherCliConfig: input.otherCliConfig } : {}),
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),

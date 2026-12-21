@@ -20,7 +20,7 @@ import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OW
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { checkDistribution } from './wsl-process.js'
-import { wslKey, type WslLocation } from './wsl-location.js'
+import { wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
 import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
@@ -63,6 +63,17 @@ interface PanelProject extends ProjectTools {
   revisions: Record<string, number>
 }
 interface Group { browser: BrowserDebug; generation: string }
+/**
+ * Whether a File tab in a WSL workspace may name this root: the workspace's folder, or another folder of the same
+ * distribution, which is then a worktree one of its sessions ran in. This only keeps the tab. Nothing is read from
+ * such a folder until Linux has confirmed, at that moment, that it is a worktree of the workspace's repository.
+ */
+function wslFileRoot(target: WslLocation, root: string): boolean {
+  if (root === wslKey(target)) return true
+  const folder = wslKeyRoot(target, root)
+  return folder !== null && folder !== '/' && folder !== target.root
+}
+
 const liveSession = (status: string | undefined): boolean => status === 'running' || status === 'approval-needed'
 interface Bridge {
   terminalHelperReady: boolean
@@ -91,7 +102,13 @@ interface Options {
   documentWindow?(profileId: string, ownerId: string): BrowserWindow | null
   flushDocument?(sessionId: string): Promise<void>
   project(id: string): { name: string; path: string | null; wsl?: WslLocation } | undefined
-  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string }) | undefined
+  /**
+   * WSL only: the worktree a Linux shell owned by this session starts in, once Linux has confirmed it again, or
+   * undefined for the workspace's folder. Rejects when the session runs in a worktree that cannot be confirmed: its
+   * shell is then not started somewhere else instead.
+   */
+  wslTerminalRoot?(profileId: string, ownerId: string | undefined, started?: string): Promise<string | undefined>
+  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; wslWorktree?: { path: string } }) | undefined
   currentSession(): string | null
   currentProject?(): string | null
   activateProject?(id: string, ownerId?: string): Promise<unknown>
@@ -137,6 +154,8 @@ export class ProjectToolService {
     if (!tab.ownerId) this.focusPages.set(project.profileId, pageId)
   }
   private readonly splits = new Map<string, { profileId: string; parentId: string; tab: ToolTab }>()
+  /** Asks Windows whether the workspace's distribution is still installed. A member so that a test can answer in its place. */
+  private distributionCheck = checkDistribution
   private readonly terminalLifecycles = new Map<string, { profileId: string; bell(data: string): void; retry: ReturnType<typeof createReconnectController> }>()
   private readonly terminals = new ToolTerminals(undefined, {
     managed: (profileId, id, config, signal) => this.myTerminal(profileId).spawn(id, config.connectionId!, signal),
@@ -211,7 +230,7 @@ export class ProjectToolService {
             // Only the root and the path are saved. The root is checked against the project again before every read.
             const path = normalizeRelativePath(entry.file?.path)
             const root = entry.file?.root
-            if (path && typeof root === 'string' && (target ? root === wslKey(target) : root.length <= 4_096 && isAbsolute(root))
+            if (path && typeof root === 'string' && (target ? wslFileRoot(target, root) : root.length <= 4_096 && isAbsolute(root))
               && tabs.filter(tab => tab.kind === 'file').length < FILE_TAB_LIMIT) tabs.push({ id: entry.id, kind: 'file', title: basename(path), file: { root, path } })
           }
           if (entry.kind === 'folder' && (target || isWorkspaceFolderRoot(options.project(candidate.profileId)?.path))
@@ -226,6 +245,7 @@ export class ProjectToolService {
           seenIds.add(tab.id)
           if (ownerId) tab.ownerId = ownerId
           if (tab.kind === 'local' && typeof entry.localCwd === 'string' && isAbsolute(entry.localCwd)) tab.localCwd = entry.localCwd
+          if (tab.kind === 'wsl' && typeof entry.wslCwd === 'string' && entry.wslCwd.startsWith('/')) tab.wslCwd = entry.wslCwd
           if (typeof entry.label === 'string') tab.label = entry.label.trim().slice(0, 128)
           if (typeof entry.color === 'string' && /^#[0-9a-f]{6}$/i.test(entry.color)) tab.color = entry.color
           const windowBounds = readToolWindowBounds(entry.windowBounds)
@@ -643,7 +663,7 @@ export class ProjectToolService {
       const tabs = project.tabs.filter(tab => tab.kind !== 'new' && !tab.terminal?.temporary).map(tab => {
         let url: string | null = null
         try { url = tab.url ? restorableUrl(tab.url) : null } catch { /* Blank or invalid URL. */ }
-        return { id: tab.id, kind: tab.kind, ownerId: tab.ownerId, localCwd: tab.localCwd, label: tab.label,
+        return { id: tab.id, kind: tab.kind, ownerId: tab.ownerId, localCwd: tab.localCwd, wslCwd: tab.wslCwd, label: tab.label,
           color: tab.color, url: url ?? undefined, terminal: tab.terminal, gitSelectionKey: tab.gitSelectionKey, windowBounds: tab.windowBounds,
           file: tab.file ? { root: tab.file.root, path: tab.file.path } : undefined }
       })
@@ -1124,6 +1144,8 @@ export class ProjectToolService {
             const folder = actor?.localCwd ?? (newOwner && session?.workspaceProfileId === profileId && !session.remote ? session.sessionCwd ?? session.launchWorktreePath : undefined)
             if (folder && isAbsolute(folder)) tab.localCwd = folder
           }
+          // A WSL shell opened by a session that runs in a worktree belongs there, whoever owns the tab later.
+          if (action.kind === 'wsl' && target && newOwner && session?.wslWorktree && this.ownerFor(currentId ?? null, profileId) === newOwner) tab.wslCwd = session.wslWorktree.path
           tab.terminal = terminalLaunch(action.kind, action.terminal ?? {}, this.options.project(profileId)?.path ?? undefined).config
           if (tab.terminal.transport === 'managed') Object.assign(tab.terminal, this.myTerminal(profileId).connectionMetadata(tab.terminal.connectionId!))
           tab.title = this.terminalTitle(action.kind, tab.terminal)
@@ -1326,7 +1348,7 @@ export class ProjectToolService {
     const project = this.panel(this.project(profileId), options.ownerId)
     const path = normalizeRelativePath(file.path)
     const target = this.options.project(profileId)?.wsl
-    if (!path || (target ? file.root !== wslKey(target) : !isAbsolute(file.root))) throw new Error('Invalid file path')
+    if (!path || (target ? !wslFileRoot(target, file.root) : !isAbsolute(file.root))) throw new Error('Invalid file path')
     const key = fileTabKey(file.root, path)
     const find = (key: string): ToolTab | undefined => project.tabs.find(entry => entry.kind === 'file' && entry.ownerId === options.ownerId && entry.file && fileTabKey(entry.file.root, entry.file.path) === key)
     // A verified containing root can name the same file without requiring another tab.
@@ -1520,7 +1542,7 @@ export class ProjectToolService {
     const running = this.terminalStarts.get(id); if (running) return running
     const pending = (async () => {
       const target = this.options.project(profileId)?.wsl
-      if (target && this.terminalTab(profileId, id)?.kind !== 'ssh') await checkDistribution(target)
+      if (target && this.terminalTab(profileId, id)?.kind !== 'ssh') await this.distributionCheck(target)
       const env = target ? {} : await this.terminalEnvironment(profileId, id)
       const tab = this.terminalTab(profileId, id)
       if (this.stopping || this.cancelledStarts.has(id) || !tab || !isTerminalKind(tab.kind)) throw new Error('Terminal tab closed')
@@ -1548,8 +1570,14 @@ export class ProjectToolService {
       }
       if (target) {
         if (tab.kind !== 'ssh' && (tab.kind !== 'wsl' || tab.terminal?.distro !== target.name)) throw new Error('WSL terminal target changed.')
+        // A shell opened by a session that runs in a worktree starts there, as the session does, and keeps doing so:
+        // its splits and restarts run in the folder its first pane runs in, also once the tab has moved to the
+        // workspace. Linux confirms the folder before each launch, and a folder it no longer confirms starts nothing.
+        const folder = tab.kind === 'wsl' ? await this.options.wslTerminalRoot?.(profileId, tab.ownerId, tab.wslCwd) : undefined
+        if (this.stopping || this.cancelledStarts.has(id) || this.terminalTab(profileId, id) !== tab) throw new Error('Terminal tab closed')
+        if (folder !== undefined && tab.wslCwd !== folder) { tab.wslCwd = folder; this.save() }
         // The terminal manager chooses the native SSH or WSL environment. Neither gets a host helper bridge.
-        return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, null, {}, target)
+        return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, null, {}, folder === undefined ? target : { ...target, root: folder })
       }
       const terminalEnv = tab.kind === 'wsl' ? { ...env, COPILOT_DESKTOP_TERMINAL_HELPER: env.COPILOT_DESKTOP_TERMINAL_WSL_HELPER } : env
       return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, tab.localCwd ?? this.options.project(profileId)?.path ?? null, terminalEnv)

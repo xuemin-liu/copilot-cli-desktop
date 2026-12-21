@@ -1,5 +1,6 @@
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import type { WslDirectory } from './wsl-location.js'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
+import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import type { FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
 import type { SessionCli, SessionCliChoice } from './session-cli.js'
@@ -81,7 +82,7 @@ export type WslRequest =
   | { op: 'clis' }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
-  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. Desktop opens the folder as its own workspace. */
+  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. A session of the workspace then starts there. */
   | { op: 'worktree'; name: string; timeoutMinutes: number }
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
   | { op: 'worktrees'; path?: string }
@@ -91,6 +92,12 @@ export type WslRequest =
   | { op: 'read'; path: string; known: string | null }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
   | { op: 'pause'; paused: boolean }
+  /**
+   * The worktrees this workspace's sessions run in, each confirmed by the host as a worktree of the workspace's
+   * repository. The Git panel lists those that Linux confirms again, and only these may lie outside the workspace root.
+   * Each message replaces the list.
+   */
+  | { op: 'session-worktrees'; paths: string[] }
 
 interface Responses {
   browse: WslDirectory
@@ -110,6 +117,7 @@ interface Responses {
   read: FileViewResult
   git: unknown
   pause: void
+  'session-worktrees': null
 }
 export type WslResponse<T extends WslRequest> = Responses[T['op']]
 export type TrustAction = keyof GitTrustStore
@@ -117,6 +125,18 @@ export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areI
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard'])
 export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
+
+/**
+ * As many session worktrees as one workspace's Git panel follows: one for every session tab that can be open, so none
+ * is left out. The host sends no more, and the Linux Git panel examines as many.
+ */
+export const MAX_WSL_SESSION_WORKTREES = MAX_MAX_SESSION_TABS
+
+/** The list of a `session-worktrees` request, checked on both sides: absolute Linux folders, each once, never the file system root. */
+export function validSessionWorktrees(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= MAX_WSL_SESSION_WORKTREES && new Set(value).size === value.length
+    && value.every(path => validLinuxRoot(path) && path !== '/')
+}
 
 export interface DiscoveryStart { snapshot: string[] | null }
 

@@ -23,6 +23,28 @@ test('safeRepoSegments rejects traversal, devices, streams and trailing dots', (
   assert.deepEqual(safeRepoSegments('console.ts'), ['console.ts'], 'names that merely start like a device are fine')
 })
 
+test('a caller\'s check is asked once the path is resolved, before the file is opened and before it is read', async (t) => {
+  const repo = repoFolder(t)
+  const file = join(repo, 'a.txt')
+  writeFileSync(file, 'before\n')
+  let asked = 0
+  assert.deepEqual(await readUntrackedFile(repo, 'a.txt', undefined, async () => { asked++ }), { kind: 'text', text: 'before\n', truncated: false, totalBytes: 7 })
+  assert.equal(asked, 2)
+  // The folder is withdrawn while the path is resolved and the file changes afterwards: it is not opened.
+  asked = 0
+  await assert.rejects(readUntrackedFile(repo, 'a.txt', undefined, async () => { asked++; writeFileSync(file, 'after!\n'); throw new Error('withdrawn') }), /withdrawn/)
+  assert.equal(asked, 1)
+  // Withdrawn while it is opened: nothing is read from it, and it can be removed, so it was closed again.
+  asked = 0
+  await assert.rejects(readUntrackedFile(repo, 'a.txt', undefined, async () => { if (++asked === 2) throw new Error('withdrawn') }), /withdrawn/)
+  assert.equal(asked, 2)
+  rmSync(file)
+  // What is refused before any open is not asked about.
+  asked = 0
+  assert.equal((await readUntrackedFile(repo, 'a.txt', undefined, async () => { asked++ })).kind, 'unsafe')
+  assert.equal(asked, 0)
+})
+
 test('text files come back whole, with their size', async (t) => {
   const repo = repoFolder(t)
   writeFileSync(join(repo, 'a.txt'), 'one\ntwo\n')

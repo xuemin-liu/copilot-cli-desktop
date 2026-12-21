@@ -13,13 +13,13 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
-import { createLinuxWorktree, linuxWorktrees } from './wsl-linux-worktree.js'
+import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
-import { encodeFrame, FrameReader, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
@@ -108,8 +108,15 @@ function checkDiscard(prompt?: { repo: string; tracked: string[]; untracked: str
   })
 }
 
+/**
+ * The worktrees the workspace's sessions run in, as the host last listed them. They lie outside the workspace root, so
+ * each is confirmed here, when it is listed and before every command there: see `sessionWorktreeCheck`.
+ */
+let sessionFolders: readonly string[] = []
+const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
+
 const git = new GitService({
-  recovery: Object.assign(new WslRecovery(root), {
+  recovery: Object.assign(new WslRecovery(root, undefined, repo => sessionFolders.includes(repo)), {
     confirm: (repo: string, tracked: string[], untracked: string[]) => checkDiscard({ repo, tracked, untracked }),
   }),
   sessionActivity: async () => ({
@@ -118,6 +125,9 @@ const git = new GitService({
   trustStore,
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
   resolveProject: id => id === profileId && !picker ? root : null,
+  sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
+  sessionWorktreeOwner: sessionWorktree,
+  maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
   getRuntime: gitRuntime,
   discover: async (folder, options) => {
     const result = await discoverRepos(folder, options)
@@ -154,6 +164,14 @@ async function handle(request: WslRequest): Promise<unknown> {
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
   if (request.op === 'pause') return git.setPaused(request.paused)
+  if (request.op === 'session-worktrees') {
+    // Set before anything is awaited: a Git request sent after this one must already see the list.
+    if (!validSessionWorktrees(request.paths)) throw new Error('Invalid session worktrees.')
+    const changed = request.paths.length !== sessionFolders.length || request.paths.some(path => !sessionFolders.includes(path))
+    sessionFolders = [...request.paths]
+    if (changed) git.requestRefresh(profileId)
+    return null
+  }
   if (request.op === 'git') {
     const { channel, sender, args } = request
     if (!wslGitCommands.has(channel) || args[0] !== profileId) throw new Error('Unsupported WSL Git operation.')

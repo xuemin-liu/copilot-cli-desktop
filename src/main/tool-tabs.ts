@@ -126,6 +126,8 @@ export interface ToolTab {
   ownerId?: string | undefined
   gitSelectionKey?: string
   localCwd?: string
+  /** The worktree a WSL shell of a WSL workspace started in. Kept when the tab moves to the workspace; confirmed before each launch. */
+  wslCwd?: string
   terminal?: TerminalConfig
   file?: ToolFile
   /** The current File tab's live folder opener. This is never saved to the workspace manifest. */

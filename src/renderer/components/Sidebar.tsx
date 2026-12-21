@@ -444,7 +444,9 @@ export function Sidebar({
     const versionLabel = outdatedCli
       ? `Old CLI ${tab.cliVersion ?? ''}; ${tab.remote ? 'close and reconnect' : 'restart this session'} to use ${installedCliVersion ?? 'the installed version'}`
       : changedCli ? `${sessionCliLabel(tab.cli)} ${tab.cliVersion} runs here; restart this session to use ${installedOther}` : null
-    const worktreeLabel = tab.worktree ? (tab.worktree.branch ?? tab.worktree.name) : null
+    // A WSL session's worktree is a Linux folder, kept apart from the worktree fields of a session on this computer.
+    const worktree = tab.worktree ?? tab.wslWorktree
+    const worktreeLabel = worktree ? (worktree.branch ?? worktree.name) : null
     const fanOutLabel = tab.fanOutLabel ?? null
     // A Claude Code or Codex tab takes part as an outside agent, under a seat id; main names the tab that seat runs in.
     const hosts = (candidate: MeetingView): boolean => candidate.hostTabId === tab.id || candidate.hostDesktopTabId === tab.id
@@ -527,7 +529,7 @@ export function Sidebar({
         {cliLabel && <span className="session-cli-chip" title={`This tab runs ${cliLabel}${tab.cliVersion ? ` ${tab.cliVersion}` : ''}`}>{cliLabel}</span>}
         {meetingLabel && <span className={`session-meeting-chip${meeting?.stage === 'paused' ? ' session-meeting-paused' : ''}`} title={meetingLabel}>⇄ {meeting!.id}{hosting ? ' host' : ''} · R{meeting!.round}</span>}
         {fanOutLabel && <span className="session-fanout-chip" title={`Started together: ${fanOutLabel}`}>{fanOutLabel}</span>}
-        {worktreeLabel && <span className="session-worktree-chip" title={`Worktree ${tab.worktree?.path ?? ''}`}>⎇ {worktreeLabel}</span>}
+        {worktreeLabel && <span className="session-worktree-chip" title={`Worktree ${worktree?.path ?? ''}`}>⎇ {worktreeLabel}</span>}
         {secondary}
       </span>}
     </button>

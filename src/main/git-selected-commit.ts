@@ -214,6 +214,8 @@ export async function commitSelectedIndex(options: {
   runner: GitRunner; root: string; expected: GitCommitHead; entries: readonly GitStatusEntry[]; message: string
   signal: AbortSignal; onOutput: GitRunOptions['onOutput']
   validate(): Promise<void>; validateRepository(signal: AbortSignal): Promise<void>
+  /** Runs after every other check, immediately before Git is started to make the commit. Throws to stop it. */
+  beforeCommit?(): Promise<void>
 }): Promise<{ result: GitRunResult; commit: Commit | null; warning: string | undefined }> {
   const { runner, root, expected, entries, message, signal, onOutput } = options
   const run: Run = (args, extra) => runner.run({ cwd: root, args, signal, ...extra })
@@ -250,6 +252,7 @@ export async function commitSelectedIndex(options: {
     if (indexPath !== await gitPath(run, root, 'index')) throw new Error('The Git index location changed. Review the staged files and try again.')
     await ensureOrdinaryCommit(markerPaths, indexPath)
     const action = 'desktop-selected-' + randomUUID()
+    await options.beforeCommit?.()
     const result = await alternate(['-c', 'core.abbrev=' + oidLength, ...commitArgs()], {
       kind: 'write', stdin: message, timeoutMs: 600_000, onOutput, environment: { extra: { GIT_REFLOG_ACTION: action } },
     })

@@ -551,6 +551,16 @@ function useGitProject(profileId: string, folder?: string) {
  * have not chosen. Without `shown`, "the first repository with changes" is asked again on every update, so committing
  * the last change in one repository would put the Commit and Discard buttons under the pointer onto another.
  */
+/**
+ * The entry of the worktree a session runs in. In a WSL workspace that is the linked worktree in exactly that folder,
+ * as Linux spells it: one inside the workspace is listed under its relative path, like any repository found there, and
+ * Linux tells folder names apart by case. Elsewhere it is the session worktree listed under that absolute path.
+ */
+export function sessionWorktreeRepo(repos: readonly GitRepoSummary[], path: string, wsl: boolean): GitRepoSummary | undefined {
+  if (wsl) return repos.find(candidate => (candidate.kind === 'worktree' || candidate.linkedWorktree === true) && candidate.folder === path)
+  return repos.find(candidate => candidate.kind === 'worktree' && candidate.relativePath.toLowerCase() === path.toLowerCase())
+}
+
 export function pickRepo(view: GitProjectView, stored: string | null, shown: string | null = null): GitRepoSummary | null {
   return view.repos.find(repo => repo.relativePath === stored)
     ?? (shown === null ? undefined : view.repos.find(repo => repo.relativePath === shown))
@@ -896,9 +906,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (selectionKey !== profileId && readStoredRepo(selectionKey) !== null) return
     if (!sessionWorktreePath) { followedWorktree.current = null; return }
     if (!view || followedWorktree.current === sessionWorktreePath) return
-    const match = view.repos.find(candidate => candidate.kind === 'worktree' && candidate.relativePath.toLowerCase() === sessionWorktreePath.toLowerCase())
+    const match = sessionWorktreeRepo(view.repos, sessionWorktreePath, wsl)
     if (match && switchRepo(match, false)) followedWorktree.current = sessionWorktreePath
-  }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId])
+  }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId, wsl])
   const ready = repo?.state === 'ready'
   // Another workspace may still hold the same Git runtime, so repository IDs can survive this panel's reconnection.
   useLayoutEffect(() => {

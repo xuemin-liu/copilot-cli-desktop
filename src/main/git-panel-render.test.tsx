@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GitDiffView, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, canDiscard, draftOf, pickRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
 import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
@@ -22,6 +22,26 @@ import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSumm
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 
 const diff = (text: string, extra: Partial<GitDiff> = {}): GitDiff => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 1, ...extra })
+
+test('the worktree a session runs in is found by its folder in a WSL workspace, wherever the panel lists it', () => {
+  const repo = (relativePath: string, folder: string, extra: Partial<GitRepoSummary> = {}): GitRepoSummary => ({ relativePath, folder, changeCount: 1, state: 'ready', id: relativePath, kind: 'nested', ...extra } as GitRepoSummary)
+  // The workspace is a folder inside the repository. An unrelated repository with changes sorts first, and the
+  // session's worktree is listed beside it under its relative path, as any repository found there is.
+  const other = repo('a-other', '/home/u/repo/projects/a-other')
+  const nested = repo('z-task', '/home/u/repo/projects/z-task', { linkedWorktree: true })
+  assert.equal(pickRepo({ repos: [other, nested] } as Parameters<typeof pickRepo>[0], null), other, 'what is shown before the session\'s worktree is looked for')
+  assert.equal(sessionWorktreeRepo([other, nested], '/home/u/repo/projects/z-task', true), nested)
+  // Beside the repository it is listed under its absolute folder.
+  const beside = repo('/home/u/repo.worktrees/task', '/home/u/repo.worktrees/task', { kind: 'worktree' })
+  assert.equal(sessionWorktreeRepo([other, beside], beside.folder, true), beside)
+  // Linux tells names apart by case, and a repository that is no linked worktree is not the session's.
+  assert.equal(sessionWorktreeRepo([other, nested], '/home/u/repo/projects/Z-task', true), undefined)
+  assert.equal(sessionWorktreeRepo([other, nested], other.folder, true), undefined)
+  // On Windows it is the session worktree listed under that path, in any case, as before.
+  const host = repo('D:\\repo.worktrees\\Task', 'D:\\repo.worktrees\\Task', { kind: 'worktree' })
+  assert.equal(sessionWorktreeRepo([other, host], 'd:\\repo.worktrees\\task', false), host)
+  assert.equal(sessionWorktreeRepo([other, nested], nested.folder, false), undefined)
+})
 
 test('the panel keeps showing the repository it showed, until that one goes or the person chooses another', () => {
   const repo = (relativePath: string, changeCount: number): GitRepoSummary => ({ relativePath, changeCount, state: 'ready', id: relativePath } as GitRepoSummary)

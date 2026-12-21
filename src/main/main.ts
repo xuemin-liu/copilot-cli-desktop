@@ -27,9 +27,10 @@ import { validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
+import type { WslClient } from './wsl-client.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, listWslDistributions } from './wsl-process.js'
-import { isWslShare, localFolder, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
+import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
@@ -272,7 +273,7 @@ import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCa
 import { isValidSessionId } from './session-id.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
-import { continueProjectSettings, worktreeFolderName, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder, wslWorktreeList } from './wsl-worktree-workspace.js'
+import { linuxFoldersOverlap, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder, wslWorktreeHolding, wslWorktreeList } from './wsl-worktree-workspace.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
@@ -518,6 +519,15 @@ function projectTools(): ProjectToolService {
       return tab ? sessionWindows.get(tab.id) ?? null : null
     },
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
+    wslTerminalRoot: async (profileId, ownerId, started) => {
+      const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
+      const owner = ownerId === undefined ? undefined : tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId)
+      // The folder the shell first started in stays its folder, with or without the session that opened it.
+      const folder = started ?? owner?.wslWorktree?.path
+      if (!profile?.wsl || folder === undefined) return undefined
+      if (!await confirmWslWorktree(profile, folder, owner?.wslWorktree?.path === folder ? owner.id : undefined)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
+      return folder
+    },
     session: id => tabsState.tabs.find(tab => tab.id === id),
     currentSession: () => {
       if (multipleDocuments) return null
@@ -818,10 +828,13 @@ function toolWindowState(sender: Electron.WebContents): Record<string, unknown> 
   const target = (tab.kind === 'git' || isTerminalKind(tab.kind)) && toolPromptTarget(entry.profileId, tab.ownerId)
   return {
     profileId: entry.profileId, tab, folder: profile?.wsl?.root ?? profile?.path ?? null, wsl: !!profile?.wsl, general: Boolean(profile?.general),
-    worktreeSessions: sessions.flatMap(item => item.worktree ? [{ path: item.worktree.path, title: item.title }] : []),
-    sessionWorktreePath: owner?.worktree?.path ?? owner?.launchWorktreePath ?? null,
+    worktreeSessions: sessions.flatMap(item => {
+      const path = profile?.wsl ? item.wslWorktree?.path : item.worktree?.path
+      return path ? [{ path, title: item.title }] : []
+    }),
+    sessionWorktreePath: (profile?.wsl ? owner?.wslWorktree?.path : owner?.worktree?.path ?? owner?.launchWorktreePath) ?? null,
     ownerTitle: owner?.title ?? null,
-    promptTarget: target ? { id: target.id, title: target.title, cwd: target.sessionCwd ?? profile?.path ?? null,
+    promptTarget: target ? { id: target.id, title: target.title, cwd: (profile?.wsl ? target.wslWorktree?.path ?? profile.wsl.root : target.sessionCwd) ?? profile?.path ?? null,
       taskBlocker: toolResolveBlocker(target) } : null,
   }
 }
@@ -839,10 +852,14 @@ function mainWindowShown(): boolean {
 function gitWindowShown(): boolean {
   return toolWindows.list().some(entry => entry.kind === 'git' && entry.window.isVisible() && !entry.window.isMinimized())
 }
+/** Whether the main window, a Git tab's window or a session's window is on screen. */
+function gitViewShown(): boolean {
+  return mainWindowShown() || gitWindowShown() || (multipleDocuments &&
+    [...sessionWindows.values()].some(window => !window.isDestroyed() && window.isVisible() && !window.isMinimized()))
+}
 /** Git refreshes while the main window or a Git tab's window is on screen, and pauses when none is. */
 function recomputeGitPause(): void {
-  const paused = !mainWindowShown() && !gitWindowShown() && !(multipleDocuments &&
-    [...sessionWindows.values()].some(window => !window.isDestroyed() && window.isVisible() && !window.isMinimized()))
+  const paused = !gitViewShown()
   gitService?.setPaused(paused)
   wsl.pause(paused)
 }
@@ -1072,11 +1089,33 @@ const WORKTREE_BRANCH_POLL_MS = 5_000
 /** How often tab titles and Copilot session names are compared; Copilot has no event for a name. */
 const SESSION_NAME_POLL_MS = 3_000
 
+/**
+ * Whether a session may be changing files that a discard in this WSL workspace's Git panel could touch. The panel
+ * covers the workspace's folder and the worktrees its sessions run in, and another workspace of the same distribution
+ * can be open on one of those folders (a worktree opened as a workspace of its own, or the project above this one).
+ * So every WSL tab of the distribution counts whose folder is the same as one of this workspace's, inside it or
+ * around it. A tab's folder is the worktree saved with it even before Linux confirmed it: the cautious reading.
+ */
+function wslFolderActivity(profileId: string): boolean {
+  const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+  if (!target) return projectActivity(tabsState.tabs, profileId, Date.now()).busy
+  const mine = [target.root, ...wslSessionWorktrees(profileId)]
+  const related = tabsState.tabs.filter(tab => {
+    if (tab.workspaceProfileId === profileId) return true
+    const other = desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl
+    if (!other || other.guid !== target.guid) return false
+    const folder = tab.wslWorktree?.path ?? other.root
+    return mine.some(root => linuxFoldersOverlap(folder, root))
+  })
+  return projectActivity(related.map(tab => ({ ...tab, workspaceProfileId: profileId })), profileId, Date.now()).busy
+}
+
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
 const wsl = new WslWorkspaces({
+  sessionWorktrees: id => wslSessionWorktrees(id),
   discard: {
-    idle: id => !shuttingDown() && !projectActivity(tabsState.tabs, id, Date.now()).busy,
+    idle: id => !shuttingDown() && !wslFolderActivity(id),
     confirm: async (sender, message, detail, signal) => {
       const owner = shellWindowByContentsId(sender)
       if (!owner || owner.isDestroyed() || signal.aborted) return false
@@ -2420,6 +2459,7 @@ function syncWorkspaceState(): void {
 }
 
 function syncTabState(): void {
+  noteWslWorktrees()
   state.tabs = tabsState.tabs.map(tab => {
     const session = managedTabs.get(tab.id)?.session
     if (session?.displayReady) return { ...tab, displayReady: true }
@@ -2777,6 +2817,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
           ...(tab.launchWorktreePath ? { launchWorktreePath: tab.launchWorktreePath } : {}),
           ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
+          ...(profile.wsl && tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
           ...(tab.renamePending ? { renamePending: true as const } : {}),
@@ -3431,6 +3472,41 @@ async function refreshWorktreeBranches(): Promise<void> {
   if (changed) { syncTabState(); broadcastState() }
 }
 
+/** Slower than for a worktree on this computer: each read is a request to the distribution. */
+const WSL_WORKTREE_BRANCH_POLL_MS = 15_000
+let readingWslBranches = false
+/**
+ * The same for a WSL tab in a worktree, where the HEAD file is in Linux: the workspace's worker reads it, with no Git
+ * run, once per worktree whatever the number of tabs. Only while a window is on screen and for sessions that are
+ * running, so a hidden app does not keep a distribution awake, and one round at a time. A read that fails keeps the
+ * label; an answer that the folder is no worktree any more keeps it too, and the tab stops counting as confirmed.
+ */
+async function refreshWslWorktreeBranches(): Promise<void> {
+  if (readingWslBranches || shuttingDown() || !wslTabWorktrees.size || !gitViewShown()) return
+  readingWslBranches = true
+  try {
+    const asked = new Map<string, { profileId: string; root: string }>()
+    for (const [tabId, entry] of wslTabWorktrees) {
+      const status = tabsState.tabs.find(candidate => candidate.id === tabId)?.status
+      if (managedTabs.has(tabId) && (status === 'running' || status === 'approval-needed')) asked.set(entry.profileId + '\0' + entry.root, entry)
+    }
+    let changed = false
+    for (const { profileId, root } of asked.values()) {
+      const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
+      if (!profile?.wsl || shuttingDown()) continue
+      const found = await confirmWslWorktree(profile, root).catch(() => null)
+      if (!found) continue
+      tabsState = { ...tabsState, tabs: tabsState.tabs.map(candidate => {
+        const shown = candidate.wslWorktree
+        if (candidate.workspaceProfileId !== profileId || shown?.path !== root || (shown.branch === found.branch && shown.name === found.name)) return candidate
+        changed = true
+        return { ...candidate, wslWorktree: found }
+      }) }
+    }
+    if (changed) { syncTabState(); broadcastState(); persistProfileTabs() }
+  } finally { readingWslBranches = false }
+}
+
 /** Wires a session's lifecycle events to tab state for the given tab id.
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
@@ -3764,20 +3840,92 @@ function wslConversationIds(profileId: string): string[] {
   return tabsState.tabs.flatMap(tab => tab.workspaceProfileId === profileId && tab.lastSessionId ? [tab.lastSessionId] : [])
 }
 
-/** A Codex or Antigravity tab in WSL finds its new conversation through whichever connection the workspace has now. */
-function wslDiscovery(profileId: string) {
-  return wsl.discoverySource(profileId, () => wslConversationIds(profileId))
+/** A Codex or Antigravity tab in WSL finds its new conversation through whichever connection its folder has now. */
+function wslDiscovery(profileId: string, root?: string) {
+  return wsl.discoverySource(profileId, () => wslConversationIds(profileId), root)
 }
 
 /** What a person is told when the worktree they chose to start in is not one, or not one any more. */
 const NOT_A_PROJECT_WORKTREE = 'That folder is no longer a worktree of this project\'s repository'
 
 /**
- * A new session in a Git worktree of a WSL project: one Linux Git makes now, or with `worktreePath` one that exists. The
- * worktree opens as a WSL workspace of its own, because every WSL tool (Git panel, files, meetings, reviews, the terminal)
- * works on its workspace's one fixed folder, and the session then starts there like any other. An existing worktree that
- * already has a workspace starts in that one, with its settings. Nothing made here is removed again on a failure: a result
- * that is unknown or half applied is for the person to look at, not for a second change to guess about.
+ * The worktree each open WSL tab runs in, once Linux has confirmed in this run that it is one of its workspace's
+ * repository. Kept in memory only: what a saved tab names is a claim, and gives nothing until Linux confirms it. Only
+ * these folders are listed in the workspace's Git panel, may be asked about for Git trust, and count when a discard
+ * checks for a busy session.
+ */
+const wslTabWorktrees = new Map<string, { profileId: string; root: string }>()
+/** What each workspace's connection was last told, to tell it again only on a change. */
+const wslWorktreesTold = new Map<string, string>()
+
+function wslSessionWorktrees(profileId: string): string[] {
+  const roots = new Set<string>()
+  for (const [tabId, entry] of wslTabWorktrees) {
+    if (entry.profileId !== profileId) continue
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (tab?.workspaceProfileId === profileId && tab.wslWorktree?.path === entry.root) roots.add(entry.root)
+  }
+  return [...roots].sort()
+}
+
+/** Called whenever the tabs change: a closed tab's worktree leaves the list with it, and an open connection is told. */
+function noteWslWorktrees(): void {
+  if (!wslTabWorktrees.size && !wslWorktreesTold.size) return
+  for (const [tabId, entry] of [...wslTabWorktrees]) {
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (!tab || tab.workspaceProfileId !== entry.profileId || tab.wslWorktree?.path !== entry.root) wslTabWorktrees.delete(tabId)
+  }
+  const profiles = new Set([...wslWorktreesTold.keys(), ...[...wslTabWorktrees.values()].map(entry => entry.profileId)])
+  for (const id of profiles) {
+    const list = JSON.stringify(wslSessionWorktrees(id))
+    if ((wslWorktreesTold.get(id) ?? '[]') === list) continue
+    if (list === '[]') wslWorktreesTold.delete(id)
+    else wslWorktreesTold.set(id, list)
+    wsl.sessionWorktreesChanged(id)
+  }
+}
+
+/**
+ * Asks Linux, now, whether a folder is a linked worktree of the workspace's repository, and exactly that folder. The
+ * answer is the worktree, or null when Linux says it is not one: then no tab of the workspace counts as running in a
+ * confirmed worktree there any more. When Linux cannot be asked this throws and nothing changes, so a caller that is
+ * about to read from the folder stops, and a tab that was confirmed stays so. `tabId` names an open tab that runs
+ * there, which a positive answer confirms.
+ */
+async function confirmWslWorktree(profile: WorkspaceProfile, root: string, tabId?: string): Promise<SessionWorktreeInfo | null> {
+  const target = profile.wsl
+  if (!target || !wslWorktreeChoice(root, target.root)) return null
+  const answer = await wsl.forProfile(profile.id).call({ op: 'worktrees', path: root })
+  const current = desktopConfig.profiles.find(candidate => candidate.id === profile.id)?.wsl
+  if (!current || current.name !== target.name || wslKey(current) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
+  const found = wslChosenWorktree(answer, root, target.root)
+  if (!found) {
+    for (const [id, entry] of [...wslTabWorktrees]) if (entry.profileId === profile.id && entry.root === root) wslTabWorktrees.delete(id)
+  } else if (tabId !== undefined) {
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (tab?.workspaceProfileId === profile.id && tab.wslWorktree?.path === root && managedTabs.has(tabId)) wslTabWorktrees.set(tabId, { profileId: profile.id, root })
+  }
+  noteWslWorktrees()
+  return found
+}
+
+/**
+ * The connection for what a WSL session reads outside its terminal: the workspace's, or for a session in a worktree one
+ * rooted there, after Linux has confirmed the worktree again. Never kept by a caller: a connection closes when idle.
+ */
+async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string): Promise<WslClient> {
+  if (root === undefined) return wsl.forProfile(profile.id)
+  if (!await confirmWslWorktree(profile, root, tabId)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
+  return wsl.forSession(profile.id, root)
+}
+
+/**
+ * A new session in a Git worktree of a WSL project: one Linux Git makes now, or with `worktreePath` one that exists. It
+ * starts as a tab of the same workspace, as it does for a project on this computer, and runs in the worktree: Linux
+ * confirms the folder as a worktree of the workspace's repository, and the session, its conversation lookup, its
+ * meetings and reviews, the files it opens and its Git panel then use a connection rooted there. No workspace is added
+ * or selected. Nothing made here is removed again on a failure: a result that is unknown or half applied is for the
+ * person to look at, not for a second change to guess about.
  */
 async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions): Promise<DesktopState> {
   assertMainWindowSender(event)
@@ -3786,8 +3934,6 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
   /** The project as it is now: its settings may be edited while Linux works. */
   const ready = (): WorkspaceProfile => {
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
-    // Also for a worktree whose workspace exists: selecting it changes the saved workspaces too.
-    if (configWritesBlocked) throw new Error('Desktop cannot add a workspace right now.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
     if (!current?.wsl || current.wsl.name !== target.name || wslKey(current.wsl) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
@@ -3797,81 +3943,50 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
   ready()
   const chosen = choices.worktreePath
   if (chosen !== undefined && !wslWorktreeChoice(chosen, target.root)) throw new Error(NOT_A_PROJECT_WORKTREE)
-  // Held for the whole flow, like a session that is starting: the project cannot be dropped to make room for its own
-  // worktree or removed by hand, and an update waits.
-  const releases = [holdStartingWorkspace(source.id)]
+  // Held for the whole flow, like a session that is starting: the workspace cannot be removed, and an update waits.
+  const release = holdStartingWorkspace(source.id)
   pendingSessionCreations++
   try {
-    let name: string
+    /** What stands, in Linux, when the session then fails to start. Unset for an existing worktree: that one is as it was. */
+    let made: string | undefined
     let path: string | null
-    /** What stands, in Linux, when Desktop then fails to open the folder. */
-    let unopened: string
     if (chosen === undefined) {
-      const full = workspaceRoomProblem(desktopConfig, workspacesInUse())
-      if (full) throw new Error(full)
-      name = worktreeNameFor(title ?? source.name)
+      const name = worktreeNameFor(title ?? source.name)
       const answer = await wsl.forProfile(source.id).call({ op: 'worktree', name, timeoutMinutes: desktopConfig.worktreeTimeoutMinutes })
       path = wslWorktreeFolder(answer, name, target.root)
-      unopened = `The worktree ${name} was created${path ? ` at ${path}` : ''}, but Desktop could not open it`
-    } else {
-      // Linux changes nothing for this one, so until a workspace opens every failure is told as it is.
-      const answer = await wsl.forProfile(source.id).call({ op: 'worktrees', path: chosen })
+      made = `The worktree ${name} was created${path ? ` at ${path}` : ''}, but its session did not start`
+    } else path = chosen
+    try {
+      if (!path) throw new Error('Linux reported a folder Desktop cannot use')
       assertMainWindowSender(event)
-      ready()
-      // Exactly the folder that was chosen, and that folder is what Desktop then opens: never one Linux names instead.
-      if (!wslChosenWorktree(answer, chosen, target.root)) throw new Error(NOT_A_PROJECT_WORKTREE)
-      name = worktreeFolderName(chosen)
-      path = chosen
-      unopened = `Desktop could not open the worktree at ${chosen}`
-    }
-    const cannotOpen = (error: unknown): Error => new Error(`${unopened}: ${reason(error)}. Open it with Add workspace → WSL.`)
-    let listing: Awaited<ReturnType<typeof wsl.browse>>
-    try {
-      if (!path) throw new Error('Linux reported a folder Desktop cannot open')
-      // The same check as Add workspace → WSL, and it must name exactly the folder that was made or chosen.
-      listing = await wsl.browse({ name: target.name, guid: target.guid }, path)
-      if (listing.path !== path) throw new Error('The folder resolves somewhere else')
-    } catch (error) {
-      throw cannotOpen(error)
-    }
-    let added: WorkspaceProfile
-    try {
+      // Exactly the folder that was made or chosen, and that folder is where the session runs: never one Linux names instead.
+      const worktree = await confirmWslWorktree(ready(), path)
       assertMainWindowSender(event)
       const project = ready()
-      const known = new Set(desktopConfig.profiles.map((profile) => profile.id))
-      // With every workspace in use this adds none and says so. A worktree that has a workspace needs no room.
-      added = activateWorkspace(listing.target, { manualSessionStart: true })
-      // From here the workspace is shown, a new one with no tab yet. Saving it waits on the disk, and until its session
-      // is on the way nothing else would keep it from being dropped for another workspace or removed.
-      releases.push(holdStartingWorkspace(added.id))
-      // A workspace the worktree already had keeps its own settings and name.
-      if (!known.has(added.id)) continueProjectSettings(added, project, name)
-    } catch (error) {
-      // A new worktree exists by now, so its failure says where it is. An existing one is as it was.
-      throw chosen === undefined ? cannotOpen(error) : error
-    }
-    try {
-      // Shown, then saved, before the session starts: a session that fails leaves a workspace the window knows about.
-      await activateProfile(added.id, { allowFreshSession: false })
-      // Both are spent: the session starts in the workspace's own folder, and a WSL session takes no worktree choice.
+      if (!worktree) throw new Error(NOT_A_PROJECT_WORKTREE)
+      // Both are spent: the session is told its folder below, and takes no other worktree choice.
       const { worktree: _made, worktreePath: _chosen, ...rest } = choices
-      return await createSessionTab(added, 'new', null, [], null, title, dialogChoices(rest))
+      return await createSessionTab(project, 'new', null, [], null, title, { ...dialogChoices(rest), wslWorktree: worktree })
     } catch (error) {
-      throw new Error(`The worktree workspace ${added.name} is open in the sidebar, but its session did not start: ${reason(error)}. Start a session there.`)
+      if (made === undefined) throw error
+      throw new Error(`${made}: ${reason(error)}. To use it, choose it under Start in for a new session.`)
     }
   } finally {
     pendingSessionCreations--
-    for (const release of releases) release()
+    release()
   }
 }
 
-async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null): Promise<DesktopState> {
+/** `worktree`: the linked worktree the session runs in instead of the workspace's folder. The caller has just had Linux confirm it. */
+async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
+  worktree?: SessionWorktreeInfo): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forProfile(profile.id), request, wslDiscovery(profile.id), undefined, wslMeetingFor(profile, request.cli), wslWorkflows(), wslToolsFor(profile))
+    prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
+      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile))
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -3887,8 +4002,10 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     workspaceProfileId: profile.id, wslDistro: target.name,
     remote: false, lastSessionId: session.lastSessionId, privateOverrides,
     launchWorktree: false, autoTitle: false, ...config,
+    ...(worktree ? { wslWorktree: worktree } : {}),
   }, desktopConfig.maxSessionTabs)
   managedTabs.set(id, { session })
+  if (worktree) wslTabWorktrees.set(id, { profileId: profile.id, root: worktree.path })
   profilesWithSessionTabs.add(profile.id)
   desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
@@ -3939,6 +4056,8 @@ async function startSessionTab(
   sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
     newWorktree?: true
+    /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
+    wslWorktree?: SessionWorktreeInfo
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
     /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
@@ -3963,8 +4082,9 @@ async function startSessionTab(
       launch: { ...profile.launch, worktree: false }, preset: sessionPermissionPresetOverride ?? profile.permissionPreset,
       config: sideOptions.cli ? profile.otherCli?.[sideOptions.cli] : undefined,
       resumeMode: resumeModeOverride ?? 'new', id: restoreLastSessionId,
-    }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId)
+    }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree)
   }
+  if (sideOptions.wslWorktree) throw new Error('Only a WSL session runs in a Linux worktree.')
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
   if (sideOptions.sideChat) profile = sideChatProfile(profile, copilotCapabilities)
   // An existing worktree: chosen now, it must still be one of the project's, or nothing starts.
@@ -4963,8 +5083,8 @@ function dialogChoices(options: NewSessionOptions): { privateOverrides?: boolean
 
 /** The project with the choices made for one new session in the new-session dialog; the saved project is unchanged. */
 function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessionOptions): WorkspaceProfile | null {
-  // A WSL worktree session is started by startWslWorktreeSession, in a workspace of its own. Anything else that reaches
-  // here asking for one would otherwise start in the project folder without saying so.
+  // A WSL worktree session is started by startWslWorktreeSession, which has Linux confirm the folder. Anything else that
+  // reaches here asking for one would otherwise start in the project folder without saying so.
   if (profile?.wsl && (options.worktree || options.worktreePath)) throw new Error('WSL workspaces do not support worktree sessions.')
   const worktree = options.worktreePath !== undefined ? false : options.worktree
   if (!profile || worktree === undefined) return profile
@@ -6551,13 +6671,20 @@ async function approveWslCheckout(profile: WorkspaceProfile, revision: WslRevisi
   return pinned === true ? approved : pinned
 }
 
-async function readMeetingRevision(profile: WorkspaceProfile): Promise<WslRevision | string> {
-  const result = await wsl.forProfile(profile.id).call({ op: 'review-revision', meeting: true }).catch(() => null)
+/**
+ * `at`: for a session in a worktree, that folder and the tab. Its revision is read there, once Linux has confirmed the
+ * worktree again; a folder that is no longer one reads as no revision at all.
+ */
+interface WslSessionFolder { root: string | undefined; tabId(): string | undefined }
+
+async function readMeetingRevision(profile: WorkspaceProfile, at?: WslSessionFolder): Promise<WslRevision | string> {
+  const result = await wslSessionClient(profile, at?.root, at?.tabId()).then(client => client.call({ op: 'review-revision', meeting: true })).catch(() => null)
   return validRevision(result, true) ? result : linuxCheckoutHelp(result)
 }
 
-async function readWslRevision(profile: WorkspaceProfile, deliveryBranch?: string) {
-  const revision = await wsl.forProfile(profile.id).call({ op: 'review-revision', ...(deliveryBranch ? { deliveryBranch } : {}) }).catch(() => null)
+async function readWslRevision(profile: WorkspaceProfile, deliveryBranch?: string, at?: WslSessionFolder) {
+  const revision = await wslSessionClient(profile, at?.root, at?.tabId())
+    .then(client => client.call({ op: 'review-revision', ...(deliveryBranch ? { deliveryBranch } : {}) })).catch(() => null)
   return validRevision(revision) ? revision : null
 }
 
@@ -6577,18 +6704,19 @@ function wslToolsFor(profile: WorkspaceProfile) {
   }
 }
 
-function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli']): (session: PtySession) => WslMeeting {
+/** `root`: the worktree the session runs in, when it is not the workspace's folder. */
+function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string): (session: PtySession) => WslMeeting {
   const target = profile.wsl!
   return session => {
     const tabForLaunch = () => tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
     const intent = cli === 'copilot' ? new WslReviewIntent() : undefined
     if (intent) wslReviewIntents.set(session, intent)
-    const host = wslHostFor(profile, tabForLaunch, intent)
+    const host = wslHostFor(profile, tabForLaunch, intent, root)
     return new WslMeeting(guestMailbox, guestDeps, () => {
       const tab = tabForLaunch()
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
-        || !tab || tab.wslDistro !== target.name || (tab.cli ?? 'copilot') !== cli || tab.remote
+        || !tab || tab.wslDistro !== target.name || (tab.cli ?? 'copilot') !== cli || tab.remote || tab.wslWorktree?.path !== root
         || (intent && !session.lastSessionId) || tab.lastSessionId !== session.lastSessionId
         || (session.status !== 'running' && session.status !== 'approval-needed')) return null
       return { title: 'WSL · ' + tab.title, tag: meetingTabTag(tab.id) }
@@ -6606,7 +6734,9 @@ interface WslReviewGuard {
 /** Only a group created through this particular PTY can be observed or controlled here. Never
  * fall back to a saved group for the same tab and never forward native helper responses verbatim. */
 function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined,
-  delivery: WslDelivery, planned: () => WslCheckout | undefined) {
+  delivery: WslDelivery, planned: () => WslCheckout | undefined, root?: string) {
+  const at: WslSessionFolder = { root, tabId: () => tabForLaunch()?.id }
+  const asked = wslAsked(profile, root)
   let group: TempReviewerGroup | null = null
   let checkout: WslCheckout | undefined
   let approved: WslCheckout | undefined
@@ -6629,16 +6759,16 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
       if (request.action === 'start' || request.action === 'round') {
         const url = request.action === 'start' ? request.pr : group!.prUrl
         const pull = url && wslPull(url)
-        const revision = await readWslRevision(profile)
+        const revision = await readWslRevision(profile, undefined, at)
         if (!pull || !revision || revision.repository !== pull.repository) return 'Use the canonical PR URL for the trusted Linux workspace origin.'
         const required = request.action === 'round' ? checkout : request.prompt.intent === 'deliver-pr' ? planned() : undefined
-        const selected = await approveWslCheckout(profile, revision, [request.head, request.base],
+        const selected = await approveWslCheckout(asked, revision, [request.head, request.base],
           (request.action === 'start' ? 'PR review of ' : 'another review round for ') + pull.url, current, { required })
         if (typeof selected === 'string' || !current()) return WSL_CHECKOUT_REQUIRED
         approved = selected
         return true
       }
-      return !tab.cli || confirmWslAction(profile, 'Allow this WSL session to close its PR review?',
+      return !tab.cli || confirmWslAction(asked, 'Allow this WSL session to close its PR review?',
         String(group!.prUrl) + '\n' + group!.head + '\nAction: ' + request.action, current)
     },
     async run(request: WslPrAction, current: () => boolean, signal: AbortSignal) {
@@ -6647,7 +6777,7 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
       if (request.action === 'start' || request.action === 'round') {
         const selected = approved
         approved = undefined
-        if (!selected || (await readWslRevision(profile))?.repository !== selected.repository || !current()) return failure(WSL_CHECKOUT_REQUIRED)
+        if (!selected || (await readWslRevision(profile, undefined, at))?.repository !== selected.repository || !current()) return failure(WSL_CHECKOUT_REQUIRED)
         const wsl = { origin: selected.origin, head: request.head, base: request.base, current }
         if (request.action === 'start') {
           const grant = grantFor(request)
@@ -6686,7 +6816,23 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
   }
 }
 
-function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, intent: WslReviewIntent | undefined): WslHost {
+/**
+ * What a question about a WSL session names: the folder the session runs in. A permission given for the workspace's
+ * folder says nothing about a worktree beside it, so the person must see which of the two is asked about.
+ */
+function wslAsked(profile: WorkspaceProfile, root: string | undefined): WorkspaceProfile {
+  return root === undefined || !profile.wsl ? profile : { ...profile, wsl: { ...profile.wsl, root } }
+}
+
+/**
+ * `root`: the worktree the session runs in, when it is not the workspace's folder. Such a session is asked for every
+ * meeting: the permissions saved for the workspace's folder (sharing its changes, using and fetching a Windows
+ * checkout) are neither read nor written for it, and no question offers to save one.
+ */
+function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, intent: WslReviewIntent | undefined, root?: string): WslHost {
+  const at: WslSessionFolder = { root, tabId: () => tabForLaunch()?.id }
+  const asked = wslAsked(profile, root)
+  const worktree = root !== undefined
   const external = !intent
   let reviewPatches = false
   let pin: WslReviewPin = { project: '', commit: null }
@@ -6695,7 +6841,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
     + '\nSelected new files: ' + selectionKey(local)
   const delivery = new WslDelivery(deliveryGrants)
   let prepared: { grant: NativeDelivery; checkout: WslCheckout } | null = null
-  const pr = wslPrFor(profile, tabForLaunch, delivery, () => prepared?.checkout)
+  const pr = wslPrFor(profile, tabForLaunch, delivery, () => prepared?.checkout, root)
   return {
     external,
     prReviewers: pr.run,
@@ -6713,17 +6859,17 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
           const opening = approved
           const active = () => current() && pin.local === local && local.current() && approved === opening && opening?.current() === true
           return queueReviewerDecision(() => askLocalSharing(request.wanted, active, async () =>
-            await showWslQuestion(profile, 'Share verified Linux changes for this meeting?',
+            await showWslQuestion(asked, 'Share verified Linux changes for this meeting?',
               'Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. '
               + 'Desktop keeps a local record. This permission covers updated snapshots with the same selection in this meeting.'
               + selectionDetail(local.first), active, ['Don’t allow', 'Allow']) === 1))
         }
         const message = 'Share uncommitted Linux changes with this meeting?'
-        if (!reviewPatches) return confirmWslAction(profile, message,
+        if (!reviewPatches || worktree) return confirmWslAction(asked, message,
           'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current())
         const outcome = await meetingGrants().attachWslChanges(profile.wsl!, () => queueReviewerDecision(async () => {
           if (!request.wanted()) return 'busy'
-          const answer = await showWslQuestion(profile, message,
+          const answer = await showWslQuestion(asked, message,
             'Participants receive the Git patch, including new files. Desktop masks likely secrets but may miss some. '
             + 'Always allows future Copilot review meetings to share changes from this WSL folder without asking.',
             current, ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'])
@@ -6731,15 +6877,15 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         }), current, request.wanted)
         return outcome === 'busy' ? 'busy' : outcome === 'allowed'
       }
-      if (request.command === 'join' && external) return confirmWslAction(profile, 'Join meeting ' + request.id + ' from WSL?',
+      if (request.command === 'join' && external) return confirmWslAction(asked, 'Join meeting ' + request.id + ' from WSL?',
         'This session will receive meeting posts and can reply to the participants.' + (request.role ? '\nRole: ' + request.role : ''), current)
       if (request.command !== 'start') {
         if (!external || !['round', 'propose-close', 'end', 'retry-reviewer'].includes(request.command)) return false
         if (request.command === 'round' && request.localReview) {
-          return confirmWslAction(profile, 'Share the next verified Linux snapshot?', selectionDetail(request.localReview)
+          return confirmWslAction(asked, 'Share the next verified Linux snapshot?', selectionDetail(request.localReview)
             + '\n\n' + request.text.slice(0, 1200), current)
         }
-        return confirmWslAction(profile, 'Allow this WSL session to update its meeting?',
+        return confirmWslAction(asked, 'Allow this WSL session to update its meeting?',
           'Action: ' + request.command + ('text' in request ? '\n\n' + request.text.slice(0, 1200) : ''), current)
       }
       pin = { project: '', commit: null }
@@ -6749,7 +6895,8 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       let approval: WslReviewerApproval | undefined
       let localGuards: ReturnType<typeof localReviewGuards> | undefined
       const turn = request.reviewers ? intent?.capture(request.prompt.intent, desktopConfig.reviewerStartPrompt) : undefined
-      const quiet = turn?.quiet
+      // With Ask off a workspace session uses what was saved for its folder. Nothing is saved for a worktree, so it is asked.
+      const quiet = !worktree && turn?.quiet
       reviewPatches = !!turn && !request.localReview
       const authorize = (decision: WslReviewerApproval) => {
         if (!current()) return false
@@ -6788,14 +6935,14 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         const target = readDeliveryTarget(request.text)
         const sessionId = tabForLaunch()?.lastSessionId
         if (!target || !sessionId) return 'Start /deliver-pr from a running Linux Copilot session with the required plan header.'
-        const revision = await readWslRevision(profile, target.head)
+        const revision = await readWslRevision(profile, target.head, at)
         if (!revision) return 'Use the trusted Linux repository root, a matching push origin and a new task branch.'
-        const checkout = await approveWslCheckout(profile, revision, [revision.head],
+        const checkout = await approveWslCheckout(asked, revision, [revision.head],
           'a delivery plan with reviewers for ' + target.repository + ' (' + target.head + ' into ' + target.base + ')', current, { approval })
         if (typeof checkout === 'string' || !current()) return WSL_CHECKOUT_REQUIRED
         const grant = await prepareNativeDelivery(checkout.project, profile.id, sessionId, target).catch(() => null)
         if (!grant || grant.origin !== checkout.origin) return 'Check the Windows forge sign-in, origin, existing target and unused task branch.'
-        const live = await readWslRevision(profile, target.head)
+        const live = await readWslRevision(profile, target.head, at)
         if (!current() || live?.head !== revision.head || live.repository !== revision.repository) return 'The Linux repository changed. Start again.'
         const allowed = authorize(approval)
         if (allowed !== true) return allowed
@@ -6809,21 +6956,21 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (request.localReview) {
           if (!localGuards) return false
           const first = request.localReview
-          if (!await confirmWslAction(profile, 'Look for a Windows checkout for verified local review?',
+          if (!await confirmWslAction(asked, 'Look for a Windows checkout for verified local review?',
             'Desktop will check trusted projects for the Linux origin and commit, without fetching. '
             + 'You will approve the exact checkout and reviewers before anything is shared.', active)) return false
-          const revision = await readMeetingRevision(profile)
+          const revision = await readMeetingRevision(profile, at)
           if (typeof revision === 'string') return revision
           const runner = await meetingGitRunner()
           if (!runner || !active()) return false
           const checkout = await verifiedLocalCheckout(wslCheckoutOptions(runner, active), revision, candidate =>
-            confirmWslAction(profile, 'Approve this Windows checkout and local review team?',
+            confirmWslAction(asked, 'Approve this Windows checkout and local review team?',
               candidate.project + '\n' + revision.repository + '\n' + revision.head
               + (candidate.privateHistory ? '\nEach reviewer gets a private copy of the commit history.' : '')
               + '\nNo fetch. Fixes stay in WSL and require separate authorization.'
               + selectionDetail(first) + '\n\n' + wslReviewerDetail(decision, candidate.project, revision.head), active))
           if (typeof checkout === 'string') return checkout
-          const live = await readMeetingRevision(profile)
+          const live = await readMeetingRevision(profile, at)
           if (!matchesLocalRevision(live, revision)) {
             return 'The Linux revision changed. Start a new local review.'
           }
@@ -6836,12 +6983,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (!quiet && request.requireCode) {
           // The checkout prompt comes after discovery. Ask before even looking through local projects.
           const labels = decision.roster.reviewers.map(reviewer => reviewer.label).join(', ')
-          const check = await wslQuestion(profile, 'Check for a Windows checkout for this review meeting?',
+          const check = await wslQuestion(asked, 'Check for a Windows checkout for this review meeting?',
             'This review requires code. Desktop will look for a matching Windows project and ask you to approve the exact commit before starting reviewers.'
             + '\n\nReviewers: ' + labels + '.\n\nTopic: ' + request.topic, active, ['Don’t allow', 'Check for checkout'])
           if (check !== 1) return false
         } else if (!quiet) {
-          const mode = await wslQuestion(profile, 'Host a meeting with Desktop reviewers?',
+          const mode = await wslQuestion(asked, 'Host a meeting with Desktop reviewers?',
             'For code, choose Include code… and approve the matching Windows checkout and commit. Restarting this tab ends the meeting.\n\n'
             + 'If you choose Review posts and patches\n' + posts + '\n\nTopic: ' + request.topic,
             active, ['Don’t allow', 'Review posts and patches', 'Include code…'])
@@ -6850,14 +6997,14 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         const fallback = async (reason: string) => {
           if (!active()) return false
           if (request.requireCode) return 'Code required. No meeting started. ' + reason
-          if (!quiet && await wslQuestion(profile, 'Review the posts and patches without a checkout?',
+          if (!quiet && await wslQuestion(asked, 'Review the posts and patches without a checkout?',
             reason + '\n\nReviewers will start in empty folders and cannot inspect the repository.\n\n' + posts,
             active, ['Cancel', 'Review posts and patches']) !== 1) return false
           if (!active()) return false
           pin.postsReason = reason
           return authorize(decision)
         }
-        const revision = await readMeetingRevision(profile)
+        const revision = await readMeetingRevision(profile, at)
         if (!active()) return false
         if (typeof revision === 'string') return fallback(revision)
         let checkout: WslCheckout | CheckoutProblem
@@ -6868,25 +7015,25 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
           const saved = await meetingGrants().savedCheckout(profile.wsl!, revision.repository)
           checkout = await localMeetingCheckout(wslCheckoutOptions(runner, active), revision, saved)
         } else {
-          checkout = await approveWslCheckout(profile, revision, [revision.head], 'this review meeting', active, {
-            meeting: true, approval, ...(reviewPatches ? { remember: () => { remember = true } } : {}),
+          checkout = await approveWslCheckout(asked, revision, [revision.head], 'this review meeting', active, {
+            meeting: true, approval, ...(reviewPatches && !worktree ? { remember: () => { remember = true } } : {}),
           })
         }
         if (!active() || checkout === 'cancelled' || checkout === 'declined') return false
         if (checkout === 'changed') return checkoutHelp(checkout)
         if (typeof checkout === 'string') return fallback(checkoutHelp(checkout))
-        const live = await readMeetingRevision(profile)
+        const live = await readMeetingRevision(profile, at)
         if (!active()) return false
         if (typeof live === 'string') return live
         if (live.head !== revision.head || live.repository !== revision.repository) return 'The Linux revision changed. Start again.'
         checkout.localCommit = revision.head
-        if (remember) {
+        if (remember && !worktree) {
           await meetingGrants().rememberCheckout(profile.wsl!, revision.repository, checkoutChoice(checkout), active)
         }
         pin = { project: checkout.project, commit: revision.head, checkout }
         return authorize(decision)
       }
-      return confirmWslAction(profile, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
+      return confirmWslAction(asked, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
         'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
     },
     reviewersCurrent: request => approved?.request === JSON.stringify(request) && approved.current(),
@@ -6916,7 +7063,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (!runner || !await sameWslCheckout({ ...wslCheckoutOptions(runner, active), meeting: true }, checkout)) {
         throw new Error('The Windows checkout or review permission changed.')
       }
-      const live = await readMeetingRevision(profile)
+      const live = await readMeetingRevision(profile, at)
       if (!active() || !matchesLocalRevision(live, { head: commit, repository: checkout.repository })) {
         throw new Error('The approved Linux revision changed. Start a new local review.')
       }
@@ -6926,7 +7073,8 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (local && (!pin.local?.current() || pin.local.selection !== selectionKey(local))) {
         throw new Error('Local review authorization or selected files changed. Start a new review.')
       }
-      const patch = await wsl.forProfile(profile.id).call({ op: 'meeting-changes', ...(local ? { localReview: local } : {}) })
+      // The worktree is confirmed again for every patch: a later round reads a new one, and the folder may have changed.
+      const patch = await (await wslSessionClient(profile, root, tabForLaunch()?.id)).call({ op: 'meeting-changes', ...(local ? { localReview: local } : {}) })
       signal?.throwIfAborted()
       if (typeof patch !== 'string') throw new Error('Invalid Linux Git patch.')
       return patch
@@ -11221,11 +11369,21 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
   if (tab.sideChat || tab.launchWorktree || tab.launchWorktreePath) throw new Error('This saved session cannot be started in WSL.')
   const tabId = tab.id
   const previous = managedTabs.get(tabId)?.session
-  const prepare = () => prepareWslSession(wsl.forProfile(profile.id), {
+  const root = tab.wslWorktree?.path
+  let worktree: SessionWorktreeInfo | undefined
+  const prepare = async () => {
+    if (root !== undefined) {
+      // Before each of the two passes: the folder can stop being a worktree while the old process is being stopped.
+      const found = await confirmWslWorktree(profile, root)
+      if (!found) throw new Error(`${NOT_A_PROJECT_WORKTREE}: ${root}. Close this tab and start a new session.`)
+      worktree = found
+    }
+    return prepareWslSession(wsl.forSession(profile.id, root), {
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslDiscovery(profile.id), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot'), wslWorkflows(), wslToolsFor(profile))
+  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile))
+  }
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -11245,8 +11403,10 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     tabsState = { ...tabsState, tabs: tabsState.tabs.map(candidate => {
       if (candidate.id !== tabId) return candidate
       const { withholdAutoStart: _resumed, wslLaunchProblem: _issue, ...rest } = candidate
-      return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
+      // The name and branch Linux reports now, not the ones saved with the tab.
+      return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null, ...(worktree ? { wslWorktree: worktree } : {}) }
     }) }
+    if (worktree) wslTabWorktrees.set(tabId, { profileId: profile.id, root: worktree.path })
     tabsState = setTabStatus(tabsState, tabId, 'starting')
     tabsState = setTabLaunchConfig(tabsState, tabId, config)
     tabsState = setTabSessionId(tabsState, tabId, session.lastSessionId)
@@ -11809,6 +11969,8 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
   assertWorkspaceListed(profile)
   const id = `tab-${nextTabSequence++}`
   if (profile.wsl && (candidate.sideChat || candidate.launchWorktreePath || candidate.launchWorktree)) throw new Error('Unsupported WSL session type.')
+  // Checked against this workspace whatever the tab was read from. It names where the tab asks to run, and confirms nothing.
+  const wslWorktree = profile.wsl ? savedWslWorktree(candidate.wslWorktree, profile.wsl.root) : null
   const parent = tabsState.tabs.find(tab => tab.workspaceProfileId === profile.id && isSavedSideParent(tab, candidate))
   if (candidate.cli) {
     // Another CLI's tab: no Copilot permission or name to restore, and its folder is the one it started in. A side chat
@@ -11819,7 +11981,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
       id,
       title: candidate.title.trim().slice(0, 120) || sessionCliLabel(candidate.cli),
       cli: candidate.cli,
-      ...(profile.wsl ? { wslDistro: profile.wsl.name } : {}),
+      ...(profile.wsl ? { wslDistro: profile.wsl.name, ...(wslWorktree ? { wslWorktree } : {}) } : {}),
       ...(candidate.otherCliConfig && Object.keys(candidate.otherCliConfig).length > 0 ? { otherCliConfig: candidate.otherCliConfig } : {}),
       browserProfileId: selectBrowserProfileId(candidate.browserProfileId, tabsState.tabs.map(tab => tab.browserProfileId)),
       workspaceProfileId: profile.id,
@@ -11853,7 +12015,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
   tabsState = addDormantTab(tabsState, {
     id,
     title: candidate.title.trim().slice(0, 120) || profile.name,
-    ...(profile.wsl ? { wslDistro: profile.wsl.name, canFork: false } : {}),
+    ...(profile.wsl ? { wslDistro: profile.wsl.name, canFork: false, ...(wslWorktree ? { wslWorktree } : {}) } : {}),
     browserProfileId: selectBrowserProfileId(candidate.browserProfileId, tabsState.tabs.map(tab => tab.browserProfileId)),
     workspaceProfileId: profile.id,
     lastSessionId: candidate.lastSessionId,
@@ -16190,8 +16352,15 @@ async function trustedFile(profileId: unknown, toolTabId: unknown): Promise<{ fi
   const saved = projectTools().fileTab(profileId, toolTabId)
   if (profile.wsl) {
     // A guest root is never a trusted Windows path, including when outside file links are enabled.
-    if (saved.root !== wslKey(profile.wsl) || normalizeRelativePath(saved.path) !== saved.path) throw new Error('This WSL file is unavailable.')
-    return { file: saved, trusted: false, guest: profile.wsl }
+    if (normalizeRelativePath(saved.path) !== saved.path) throw new Error('This WSL file is unavailable.')
+    if (saved.root === wslKey(profile.wsl)) return { file: saved, trusted: false, guest: profile.wsl }
+    // Another folder of the distribution: a worktree a session of this workspace ran in. The saved root is only a claim,
+    // so Linux is asked now, as a project's worktree on this computer is looked up again before every read. A folder
+    // that is no longer one of the repository's worktrees has no guest, and reads as unavailable.
+    const folder = wslKeyRoot(profile.wsl, saved.root)
+    if (folder === null || !wslWorktreeChoice(folder, profile.wsl.root)) throw new Error('This WSL file is unavailable.')
+    if (!await confirmWslWorktree(profile, folder)) return { file: saved, trusted: false }
+    return { file: saved, trusted: false, guest: { ...profile.wsl, root: folder } }
   }
   // The saved root is only a claim. It is accepted when it is, on disk, the project folder or one of its worktrees, and
   // the read then uses that approved folder, never the saved spelling: on a file system that tells names apart by case,
@@ -16236,7 +16405,11 @@ async function revalidateFileTabs(): Promise<void> {
   // With no tools started there is no File tab to recheck; this must not start them.
   const tools = projectToolService
   if (!tools) return
-  const tabs = tools.state().projects.flatMap(project => project.tabs.filter(tab => tab.kind === 'file').map(tab => ({ profileId: project.profileId, id: tab.id })))
+  // Only files on this computer are opened from outside a workspace or watched. A WSL workspace's tabs are left alone:
+  // checking one can ask Linux about a worktree, and a setting for Windows files must not start a distribution.
+  const local = (profileId: string) => !desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+  const tabs = tools.state().projects.filter(project => local(project.profileId))
+    .flatMap(project => project.tabs.filter(tab => tab.kind === 'file').map(tab => ({ profileId: project.profileId, id: tab.id })))
   for (const tab of tabs) {
     const { trusted } = await trustedFile(tab.profileId, tab.id).catch(() => ({ trusted: false }))
     if (!trusted) tools.watchFile(tab.profileId, tab.id, null)
@@ -16356,15 +16529,27 @@ ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown
   return opened.ok ? { ok: true } : opened
 })
 
-async function openWslFile(event: IpcMainInvokeEvent, profile: WorkspaceProfile, base: string, candidate: string, location: unknown): Promise<OpenFileResult> {
+/**
+ * `worktrees`: the worktrees the path may lie in, tried before the workspace's folder: the one the clicking session
+ * runs in, the one the opening File tab reads from, or for the Git panel those the workspace's sessions run in. The
+ * one that holds the path is confirmed in Linux before the file is looked up there, and the file is then read through
+ * a connection rooted in it.
+ */
+async function openWslFile(event: IpcMainInvokeEvent, profile: WorkspaceProfile, base: string, candidate: string, location: unknown,
+  worktrees: readonly (string | undefined)[] = [], tabId?: string): Promise<OpenFileResult> {
   const target = profile.wsl
   const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null
   if (!target || !posix.isAbsolute(base) || where?.reveal || candidate.includes('\\') || /^[A-Za-z]:/.test(candidate)) {
     return { ok: false, reason: 'outside-workspace' }
   }
-  const path = posix.relative(target.root, posix.resolve(base, candidate))
+  const absolute = posix.resolve(base, candidate)
+  // A worktree can lie inside the workspace folder, so it is asked first, and the longest one that holds the path wins.
+  const worktree = wslWorktreeHolding(absolute, worktrees.filter((folder): folder is string => wslWorktreeChoice(folder, target.root))) ?? undefined
+  const folder = worktree ?? target.root
+  const path = posix.relative(folder, absolute)
   if (normalizeRelativePath(path) !== path) return { ok: false, reason: 'outside-workspace' }
-  const file = await wsl.forProfile(profile.id).call({ op: 'open', path })
+  if (worktree !== undefined && !await confirmWslWorktree(profile, worktree, tabId)) return { ok: false, reason: 'outside-workspace' }
+  const file = await wsl.forSession(profile.id, worktree).call({ op: 'open', path })
   if (!file.ok) return file
   const windowed = toolWindows.forSender(event.sender)
   if (windowed && windowed.profileId === profile.id) {
@@ -16374,7 +16559,7 @@ async function openWslFile(event: IpcMainInvokeEvent, profile: WorkspaceProfile,
   if ((!ownerId && profile.id !== desktopConfig.activeProfileId) || desktopConfig.profiles.find(p => p.id === profile.id)?.wsl?.guid !== target.guid) {
     throw new Error('Select the WSL workspace to view this file.')
   }
-  const opened = showFileInPanel(profile.id, { root: wslKey(target), path: file.path, ...filePosition(where) }, ownerId ? { ownerId } : {})
+  const opened = showFileInPanel(profile.id, { root: wslKey({ ...target, root: folder }), path: file.path, ...filePosition(where) }, ownerId ? { ownerId } : {})
   if (!ownerId && opened.ok && !opened.windowed && event.sender !== mainWindow?.webContents && mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
@@ -16409,7 +16594,8 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     if (!profile) throw new Error('The session workspace is unavailable')
     if (profile.wsl) {
       if (!ownsSessionTerminal(event, tab.id)) throw new Error('Invalid session window.')
-      return openWslFile(event, profile, profile.wsl.root, candidate, location)
+      // Relative paths start where the session runs.
+      return openWslFile(event, profile, tab.wslWorktree?.path ?? profile.wsl.root, candidate, location, [tab.wslWorktree?.path], tab.id)
     }
     roots = await fileRoots(profile, [tab.worktree?.path, tab.launchWorktreePath, tab.remote ? null : tab.sessionCwd])
     // Relative paths start where the session runs, when that is a folder a File tab may read.
@@ -16425,12 +16611,13 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     if (!profile) throw new Error('The workspace is unavailable')
     if (typeof from.fileTabId === 'string') {
       const opener = await trustedFile(profile.id, from.fileTabId)
-      if (opener.guest) return openWslFile(event, profile, posix.dirname(posix.join(opener.guest.root, opener.file.path)), candidate, location)
+      if (opener.guest) return openWslFile(event, profile, posix.dirname(posix.join(opener.guest.root, opener.file.path)), candidate, location, [opener.guest.root])
+      if (profile.wsl) return { ok: false, reason: 'outside-workspace' }
       if (!opener.trusted) return { ok: false, reason: 'outside-workspace' }
       roots = await fileRoots(profile, [opener.file.root])
       base = hostPath.dirname(hostPath.resolve(opener.file.root, opener.file.path))
     } else if (profile.wsl && typeof from.folder === 'string') {
-      return openWslFile(event, profile, from.folder, candidate, location)
+      return openWslFile(event, profile, from.folder, candidate, location, wslSessionWorktrees(profile.id))
     } else if (typeof from.folder === 'string' && hostPath.isAbsolute(from.folder)) {
       roots = await fileRoots(profile, [from.folder])
       base = from.folder
@@ -16547,7 +16734,8 @@ ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId:
   assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted, guest } = await trustedFile(profileId, toolTabId)
   const revision = typeof known === 'string' && known.length <= 64 ? known : null
-  if (guest && typeof profileId === 'string') return wsl.forProfile(profileId).call({ op: 'read', path: file.path, known: revision })
+  // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
+  if (guest && typeof profileId === 'string') return wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: revision })
   if (!trusted) return { status: 'root-missing' }
   return readFileView(file.root, file.path, revision)
 })
@@ -17548,6 +17736,7 @@ if (!app.requestSingleInstanceLock()) {
     // A queue turned on before any review ran has no follow-up database yet: it restarts from its own file.
     if(reopen.queue)void openReviewQueue().catch(()=>{})
     setInterval(() => observe(refreshWorktreeBranches(), 'Could not read a worktree branch'), WORKTREE_BRANCH_POLL_MS).unref()
+    setInterval(() => observe(refreshWslWorktreeBranches(), 'Could not read a WSL worktree branch'), WSL_WORKTREE_BRANCH_POLL_MS).unref()
     setInterval(() => observe(refreshSessionNames(), 'Could not read session names'), SESSION_NAME_POLL_MS).unref()
     app.setName('Copilot CLI Desktop')
     const aboutPanelOptions = buildAboutPanelOptions({
