@@ -6318,6 +6318,61 @@ test('agent switch rejects unsupported permission settings before spending a mod
     assert.deepEqual(capture.ids, [])
   }))
 
+async function storeHistoryFixture(root: string, id: string) {
+  const directory = join(root, 'session-state', id)
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, 'workspace.yaml'), `cwd: ${root}\nname: Original\nuser_named: true\n`)
+  await writeFile(join(directory, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: root } },
+  }) + '\n' + JSON.stringify({ type: 'user.message', data: { content: 'Original' } }) + '\n')
+}
+
+async function checkNativeHistoryPrivacy(h: Harness, root: string, id: string) {
+  const native = await h.request<DesktopState>('desktop:open-session-history', id)
+  assert.ok(h.spawns.at(-1)!.args.includes('--resume=' + id))
+  h.spawns.at(-1)!.emitData('private-redraw-via-native-history')
+  await h.request('desktop:close-tab', native.activeTabId!)
+  const sessions = join(root, 'logs', 'sessions')
+  for (const launch of await readdir(sessions).catch(() => [])) {
+    for (const file of await readdir(join(sessions, launch))) {
+      assert.doesNotMatch(await readFile(join(sessions, launch, file), 'utf8'), /private-redraw/)
+    }
+  }
+}
+
+test('native History resumes privately even when the Desktop archive is unreadable', () => fixture(async (h, root) => {
+  const { profile, capabilities } = configure(h, root)
+  const sessionArchive = { version: 1, summaries: {}, closed: [{}] }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), sessionArchive, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  await storeHistoryFixture(root, SOURCE)
+  await checkNativeHistoryPrivacy(h, root, SOURCE)
+  await h.flushConfig()
+  assert.deepEqual((await readDesktopConfig(join(root, 'desktop.json'))).sessionArchive, sessionArchive)
+}))
+
+test('agent switch protects the imported ID after launch failure and native conversation changes', () =>
+  switchFixture(async (h, root, profile, capture) => {
+    const source = await h.request('desktop:create-tab', 'new', profile.id, 'Original', { cli: 'claude' })
+    for (const fail of [true, false]) {
+      const preview = await previewSwitch(h, source.activeTabId!)
+      if (fail) h.setNextSpawn(async () => { throw new Error('launch failed') })
+      const result = await startSwitch(h, preview, 'copilot')
+      const id = capture.ids.at(-1)!
+      await storeHistoryFixture(root, id)
+      if (fail) {
+        assert.equal(result.retry, true)
+        await h.request('desktop:cancel-agent-switch', preview.token)
+      } else {
+        h.updateSessionId(result.tabId, FORK)
+        await h.request('desktop:close-tab', result.tabId)
+      }
+      await h.flushConfig()
+      assert.ok((await readDesktopConfig(join(root, 'desktop.json'))).importedCopilotIds?.includes(id))
+      await checkNativeHistoryPrivacy(h, root, id)
+    }
+  }))
+
 test('agent switch uses the reviewed Copilot model on import and keeps redraws private after History reopen', () =>
   switchFixture(async (h, root, profile, capture) => {
     profile.launch = { ...profile.launch, model: 'workspace-model', reasoningEffort: 'high' }
@@ -6326,12 +6381,7 @@ test('agent switch uses the reviewed Copilot model on import and keeps redraws p
     const first = h.spawns.at(-1)!
     assert.match(first.args.join(' '), /--model workspace-model --effort high/)
     const id = capture.ids[0]!
-    const directory = join(root, 'session-state', id)
-    await mkdir(directory, { recursive: true })
-    await writeFile(join(directory, 'workspace.yaml'), `cwd: ${root}\nname: Original\nuser_named: true\n`)
-    await writeFile(join(directory, 'events.jsonl'), JSON.stringify({
-      type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: root } },
-    }) + '\n' + JSON.stringify({ type: 'user.message', data: { content: 'Original' } }) + '\n')
+    await storeHistoryFixture(root, id)
     first.emitData('private-redraw-before')
     await h.request('desktop:close-tab', result.tabId)
     const page = await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
@@ -6342,16 +6392,7 @@ test('agent switch uses the reviewed Copilot model on import and keeps redraws p
     assert.ok(!second.args.includes('--model'))
     second.emitData('private-redraw-after')
     await h.request('desktop:close-tab', reopened.activeTabId!)
-    const native = await h.request<DesktopState>('desktop:open-session-history', id)
-    assert.ok(h.spawns.at(-1)!.args.includes('--resume=' + id))
-    h.spawns.at(-1)!.emitData('private-redraw-via-native-history')
-    await h.request('desktop:close-tab', native.activeTabId!)
-    const sessions = join(root, 'logs', 'sessions')
-    for (const launch of await readdir(sessions).catch(() => [])) {
-      for (const file of await readdir(join(sessions, launch))) {
-        assert.doesNotMatch(await readFile(join(sessions, launch, file), 'utf8'), /private-redraw/)
-      }
-    }
+    await checkNativeHistoryPrivacy(h, root, id)
   }))
 
 test('agent switch from Claude to Codex resumes the exact reviewed conversation once, without Copilot', () =>

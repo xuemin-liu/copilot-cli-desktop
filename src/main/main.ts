@@ -3542,6 +3542,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   followUpConfirmations.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
+  if (wiredTab?.lastSessionId && isProtectedCopilotImport(wiredTab.lastSessionId)) switchRecipients.add(id)
   if (wiredTab && usesHostCliQuota(wiredTab)) {
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
@@ -3670,6 +3671,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   })
   session.on('session-id', (sessionId: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    if (isProtectedCopilotImport(sessionId)) switchRecipients.add(id)
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
     if (previous !== sessionId) transferGrants.delete(session)
     if (previous && previous !== sessionId) {
@@ -12914,6 +12916,20 @@ function switchProcessId(session: PtySession): string {
 
 const switchRecipients = new Set<string>()
 
+function isProtectedCopilotImport(id: string): boolean {
+  return desktopConfig.importedCopilotIds?.includes(id.toLowerCase()) === true
+}
+
+function protectHistoryRedraws(id: string): boolean {
+  if (isProtectedCopilotImport(id)) return true
+  try {
+    return desktopSessionArchive().closed.some(row => !row.tab.cli && row.tab.lastSessionId === id && row.tab.switched)
+  } catch {
+    // Native History still works when Desktop's separate archive cannot be read.
+    return true
+  }
+}
+
 function switchSource(tabId: string) {
   const tab = tabsState.tabs.find(item => item.id === tabId)
   const profile = desktopConfig.profiles.find(item => item.id === tab?.workspaceProfileId)
@@ -13059,6 +13075,9 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       claims.add(id.toLowerCase())
     }
     pending.id = id
+    if (!profile.wsl && cli === 'copilot' && !isProtectedCopilotImport(id)) {
+      desktopConfig.importedCopilotIds = [...desktopConfig.importedCopilotIds ?? [], id.toLowerCase()]
+    }
   }
   let finishImport: ReturnType<typeof beginAntigravityImport> | undefined
   try {
@@ -13086,6 +13105,7 @@ async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitch
       }
       if (!pending.id) remember(await createContinuation(program, history, destination, beforeSend, remember))
       if (!pending.id) throw new Error(staleSwitch)
+      if (cli === 'copilot') await persistConfig()
       await verifyContinuation(program, history, destination, pending.id)
     }
   } finally { finishImport?.(!!pending.id) }
@@ -13379,8 +13399,7 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
   const tabId = addDormantSessionTab(target.profile, {
     title: session.name ?? session.firstPrompt ?? target.profile.name,
-    ...(desktopSessionArchive().closed.some(row => !row.tab.cli && row.tab.lastSessionId === sessionId && row.tab.switched)
-      ? { switched: true as const } : {}),
+    ...(protectHistoryRedraws(sessionId) ? { switched: true as const } : {}),
     lastSessionId: sessionId,
     autoTitle: !session.userNamed,
     // It resumes in the folder it ran in, never in a new worktree.

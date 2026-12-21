@@ -37,6 +37,8 @@ export interface DesktopConfig extends CliUpdatePreferences {
   profiles: WorkspaceProfile[]
   /** Validated by the session catalog when used. Preserve newer or damaged archives on unrelated config writes. */
   sessionArchive?: unknown
+  /** Copilot imports can outlive both their tab and archived Desktop record. Never log their terminal redraws. */
+  importedCopilotIds?: string[]
   activeProfileId: string | null
   lastRunVersion: string | null
   rollbackVersion: string | null
@@ -578,6 +580,8 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     workspaceDefaults,
     profiles,
     ...(Object.hasOwn(value, 'sessionArchive') ? { sessionArchive: value.sessionArchive } : {}),
+    ...(Array.isArray(value.importedCopilotIds) ? { importedCopilotIds: value.importedCopilotIds.filter(
+      (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
     activeProfileId: activeProfile?.id ?? null,
     lastRunVersion: typeof value.lastRunVersion === 'string' && /^[0-9A-Za-z.+-]{1,50}$/.test(value.lastRunVersion)
       ? value.lastRunVersion
