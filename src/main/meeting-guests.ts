@@ -1073,8 +1073,12 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         if (!verifiedChannel || name !== 'changes' || seat.kind !== 'host' || offset !== 0) return { ok: false, message: 'Only the host can verify a changes attachment.' }
         return mailbox.localReview.verify(mailbox, seat, deps.reviewRound?.(seat.meetingId) ?? null, round, text, fields.verifySnapshot)
       }
-      const page = text.slice(offset, offset + GUEST_PAGE_CHARS)
-      const end = offset + page.length
+      // The shell encodes each page independently as UTF-8. Never credit half a surrogate pair.
+      const splitsPair = (at: number) => at > 0 && (text.codePointAt(at - 1) ?? 0) > 0xffff
+      if (splitsPair(offset)) return { ok: false, message: 'Use the continuation offset from the previous page.' }
+      let end = Math.min(text.length, offset + GUEST_PAGE_CHARS)
+      if (splitsPair(end)) end--
+      const page = text.slice(offset, end)
       if (name === 'changes' && verifiedChannel && !signal?.aborted) mailbox.localReview.page(seat, round, text, offset, end)
       const more = end < text.length ? `\n[${text.length - end} more characters: ${guestMaterialCall(via, name, round, end)}]` : '\n[end]'
       return { ok: true, message: page + more }

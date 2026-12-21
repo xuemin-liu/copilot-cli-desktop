@@ -22,7 +22,7 @@ import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
-import { WslReviewIntent } from './wsl-review-intent.js'
+import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
@@ -6713,7 +6713,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
           return confirmWslAction(profile, 'Share verified Linux changes for this meeting?',
             'Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. '
             + 'Desktop keeps a local record. This permission covers updated snapshots with the same selection in this meeting.'
-            + selectionDetail(local.first), () => request.wanted() && current() && local.current())
+            + selectionDetail(local.first), () => request.wanted() && current() && local.current() && approved?.current() === true)
         }
         const message = 'Share uncommitted Linux changes with this meeting?'
         if (!reviewPatches) return confirmWslAction(profile, message,
@@ -6744,6 +6744,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       approved = undefined
       delivery.clear()
       let approval: WslReviewerApproval | undefined
+      let localGuards: ReturnType<typeof localReviewGuards> | undefined
       const turn = request.reviewers ? intent?.capture(request.prompt.intent, desktopConfig.reviewerStartPrompt) : undefined
       const quiet = turn?.quiet
       reviewPatches = !!turn && !request.localReview
@@ -6764,9 +6765,10 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         }
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
-        const valid = turn || request.localReview
-          ? meetingGrants().guard(() => unchanged() && (!turn || turn.current()) && (!request.localReview || guestMcp.url() !== null))
-          : unchanged
+        if (request.localReview) {
+          localGuards = localReviewGuards(meetingGrants().guard(() => guestMcp.url() !== null), unchanged, turn)
+        }
+        const valid = localGuards?.opening ?? (turn ? meetingGrants().guard(() => unchanged() && turn.current()) : unchanged)
         const roster = await meetingRoster(live).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
@@ -6802,6 +6804,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         const decision = approval
         const active = () => current() && decision.current()
         if (request.localReview) {
+          if (!localGuards) return false
           const first = request.localReview
           if (!await confirmWslAction(profile, 'Look for a Windows checkout for verified local review?',
             'Desktop will check trusted projects for the Linux origin and commit, without fetching. '
@@ -6823,7 +6826,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
           }
           if (!active()) return false
           pin = { project: checkout.project, commit: revision.head, checkout,
-            local: { first, selection: selectionKey(first), current: decision.current } }
+            local: { first, selection: selectionKey(first), current: localGuards.meeting } }
           return authorize(decision)
         }
         const posts = wslReviewerDetail(decision)

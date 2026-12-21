@@ -5,7 +5,7 @@ import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import { createHash } from 'node:crypto'
 import { checkLocalAttachment, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { realpath, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,6 +17,8 @@ import {
 } from './meeting-guests.js'
 import { MeetingControlServer } from './meeting-session.js'
 import { postMessage, roundPaths, voteMessage } from './meeting-messages.js'
+import { LinuxSessionRelay } from './wsl-linux-meeting.js'
+import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 
@@ -292,7 +294,8 @@ function meeting(): {
 test('verified WSL host and managed MCP reviewer need the full staged and unstaged snapshot each round', async t => {
   const repo = await repository()
   t.after(repo.cleanup)
-  const file = join(repo.folder, 'login.cfg')
+  const root = await realpath(repo.folder)
+  const file = join(root, 'login.cfg')
   await writeFile(file, 'retry = -1\n')
   repo.git('add', 'login.cfg')
   await writeFile(file, 'retry = 1\n')
@@ -312,7 +315,7 @@ test('verified WSL host and managed MCP reviewer need the full staged and unstag
   const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
     external: true,
     approve: async request => { approved.push(request.command); return true },
-    changes: (_, local) => folderChanges(repo.folder, { ...repo, exactRoot: true }, local),
+    changes: (_, local) => folderChanges(root, { ...repo, exactRoot: true }, local),
     validateLocal: async (_, patch) => checkLocalAttachment(patch, manifest.head, selectionKey(localReview)),
     reviewers: async () => 'Reviewers starting.',
   })
@@ -378,6 +381,37 @@ test('verified WSL host and managed MCP reviewer need the full staged and unstag
     }
   }
   assert.equal(repo.git('ls-files', '--stage'), index)
+})
+
+test('WSL shell pages preserve a non-BMP character at the delivery boundary', { skip: process.platform !== 'linux' }, async t => {
+  const { mailbox, deps, hub } = meeting()
+  const root = await mkdtemp(join(tmpdir(), 'wsl-pages-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const body = 'a'.repeat(GUEST_PAGE_CHARS - '# Desktop local review v1 '.length - 66) + '😀test'
+  const snapshot = createHash('sha256').update(body).digest('hex')
+  const patch = '# Desktop local review v1 ' + snapshot + '\n' + body
+  assert.equal(patch.indexOf('😀'), GUEST_PAGE_CHARS - 1)
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
+    external: true, approve: async () => true, changes: async () => patch, validateLocal: async () => {},
+    reviewers: async () => 'Started',
+  })
+  const relay = new LinuxSessionRelay(root, null, event => {
+    const { id, request } = event as { id: number; request: unknown }
+    void endpoint.request(request, new AbortController().signal).then(answer => relay.answer(id, answer))
+  }, 'codex')
+  const dir = await relay.open()
+  t.after(async () => { endpoint.close(); hub.dispose(); await relay.close() })
+  await writeFile(join(dir, 'pid'), String(process.pid))
+  await writeFile(join(root, 'post'), 'Review')
+  await writeFile(join(root, 'selection'), JSON.stringify({ snapshot, untracked: [] }))
+  const run = async (...args: string[]) => (await promisify(execFile)('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root })).stdout
+  await run('start', '-Topic', 'Review', '-File', 'post', '-Reviewers', '-RequireCode', '-LocalReview', 'selection')
+  const show = (offset: number) => run('show', '-Name', 'changes', '-Offset', String(offset))
+  const first = await show(0)
+  assert.match(first, /-Offset 19999\]\n$/)
+  await assert.rejects(show(20000), /continuation offset/)
+  const last = await show(19999)
+  assert.equal(first.slice(0, first.lastIndexOf('\n[')) + last.slice(0, last.lastIndexOf('\n[')), patch)
 })
 
 test('a delayed WSL local review rechecks the origin on a cache hit and never shares on denial', async () => {

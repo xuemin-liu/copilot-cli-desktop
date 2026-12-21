@@ -13,7 +13,7 @@ import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
-import { WslReviewIntent } from './wsl-review-intent.js'
+import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
@@ -95,6 +95,24 @@ test('Ask off covers active Copilot reviews and plain follow-ups, leaving other 
   for (const kind of ['confirm', 'deliver-pr', 'review-and-fix-pr', 'co-work', 'host-meeting'] as const) {
     assert.equal(intent.capture(kind, false), undefined)
   }
+})
+
+test('local review stays authorized after a fix confirmation, but a pending start or revoked grant does not', () => {
+  const intent = new WslReviewIntent()
+  let authorized = true
+  let settings = true
+  const guards = localReviewGuards(() => authorized, () => settings, intent.capture('review-and-fix-local', false))
+  const external = localReviewGuards(() => authorized, () => settings)
+  assert.ok(guards.opening())
+  intent.invalidate()
+  assert.equal(guards.opening(), false)
+  assert.ok(external.opening())
+  settings = false
+  assert.equal(external.opening(), false)
+  assert.ok(guards.meeting() && external.meeting())
+  authorized = false
+  assert.equal(guards.meeting(), false)
+  assert.equal(external.meeting(), false)
 })
 
 test('a new submission or cancellation invalidates delayed starts even when the draft is unknown', () => {
