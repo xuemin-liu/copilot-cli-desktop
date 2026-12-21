@@ -130,6 +130,8 @@ interface Harness {
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string): void
+  /** A WSL shell of a WSL workspace starts without asking Windows for the distribution, which no test machine is asked to have. */
+  skipWslDistributionCheck(): void
   /** What main holds for a WSL workspace: the worktrees its tabs are confirmed to run in, and whether a discard there must wait. */
   wslFacts(profileId: string): { worktrees: string[]; busy: boolean }
   /** The meeting host of a WSL session, as its launch builds it. `root`: the worktree the session runs in. */
@@ -769,6 +771,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
           },
+          skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
           wslHost: (profileId, tabId, root, intent) => wslHostFor(desktopConfig.profiles.find(profile => profile.id === profileId),
             () => tabsState.tabs.find(tab => tab.id === tabId), intent, root),
@@ -7900,6 +7903,68 @@ test('a WSL tab saved in a worktree starts there only after Linux confirms the f
   const written = config.profiles[0]!.tabs
   assert.deepEqual(written.map(tab => tab.wslWorktree?.path), [feature.path, undefined, undefined, undefined, undefined])
   assert.equal(written.some(tab => tab.launchWorktreePath !== undefined), false)
+}))
+
+test('a shell opened by a WSL worktree session keeps that folder when it is moved to the workspace, split or restarted', async () => fixture(async (h) => {
+  const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
+  const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.skipWslDistributionCheck()
+  const feature = { path: '/home/u/repo.worktrees/feature-login', name: 'feature-login', branch: 'feature/login' }
+  let confirmed: unknown = [feature]
+  const asked: (string | undefined)[] = []
+  h.stubWsl((_profileId, request) => {
+    if (request.op !== 'worktrees') throw new Error('No Linux here')
+    asked.push(request.path)
+    return confirmed
+  }, path => path)
+  const terminal = <T = unknown>(request: Record<string, unknown>) => h.request<T>('desktop:tool-terminal', project.id, request)
+  let count = 0
+  /** The folder the shell that was just started runs in, as it was handed to wsl.exe. */
+  const launched = (what: string): string | undefined => {
+    assert.equal(h.spawns.length, ++count, what)
+    const args = h.spawns.at(-1)!.args
+    assert.deepEqual([args[0], args[1], args.at(-1)], ['--distribution', 'Ubuntu', 'shell'], what)
+    return args[args.indexOf('desktop') + 1]
+  }
+
+  // A shell of the workspace itself runs in the workspace's folder, before and after a restart.
+  const plain = await terminal<{ id: string; ownerId?: string }>({ action: 'create', kind: 'wsl' })
+  assert.equal(plain.ownerId, undefined)
+  assert.equal(launched('the workspace\'s shell'), '/home/u/repo')
+  await terminal({ action: 'restart', id: plain.id })
+  assert.equal(launched('its restart'), '/home/u/repo')
+  assert.deepEqual(asked, [], 'no worktree is asked about for it')
+
+  const tabId = await h.createWslCopilot(project.id, new WslReviewIntent(), feature)
+  const owner = (await h.request('desktop:get-state')).tabs.find(candidate => candidate.id === tabId)!.browserProfileId ?? tabId
+  count = h.spawns.length
+  asked.length = 0
+  const shell = await terminal<{ id: string; ownerId?: string }>({ action: 'create', kind: 'wsl' })
+  assert.equal(shell.ownerId, owner, 'the shell belongs to the session')
+  assert.equal(launched('the session\'s shell'), feature.path)
+  // Moved to the workspace: no session owns it now. It is still the shell of that worktree, and so are its panes.
+  await h.request('desktop:tools-action', project.id, { type: 'promote', id: shell.id })
+  const moved = ((await h.request('desktop:tools-state', 800)) as { projects: { profileId: string; tabs: { id: string; ownerId?: string; wslCwd?: string }[] }[] })
+    .projects.find(entry => entry.profileId === project.id)!.tabs.find(entry => entry.id === shell.id)!
+  assert.deepEqual([moved.ownerId, moved.wslCwd], [undefined, feature.path], 'the tab itself holds the folder, which is what is saved with it')
+  asked.length = 0
+  await terminal({ action: 'split', id: shell.id })
+  assert.equal(launched('its split, after the move'), feature.path)
+  await terminal({ action: 'restart', id: shell.id })
+  assert.equal(launched('its restart, after the move'), feature.path)
+  assert.deepEqual(asked, [feature.path, feature.path], 'Linux confirmed the folder before each launch')
+  // The session closes: the shell stays what it was.
+  await h.request('desktop:close-tab', tabId)
+  count = h.spawns.length
+  await terminal({ action: 'restart', id: shell.id })
+  assert.equal(launched('its restart, with the session gone'), feature.path)
+  // The folder is no longer a worktree of the repository: nothing starts, least of all in the workspace's own folder.
+  confirmed = []
+  await assert.rejects(terminal({ action: 'restart', id: shell.id }), /no longer a worktree of this project/)
+  assert.equal(h.spawns.length, count)
 }))
 
 test('a WSL session running in a worktree keeps its files, its Git panel, discard checks and meeting consent in that folder', async () => fixture(async (h, directory) => {

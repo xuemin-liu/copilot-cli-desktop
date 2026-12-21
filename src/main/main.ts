@@ -519,12 +519,13 @@ function projectTools(): ProjectToolService {
       return tab ? sessionWindows.get(tab.id) ?? null : null
     },
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
-    wslTerminalRoot: async (profileId, ownerId) => {
+    wslTerminalRoot: async (profileId, ownerId, started) => {
       const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
-      const owner = ownerId === undefined ? undefined : tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId)
-      const folder = owner?.wslWorktree?.path
-      if (!profile?.wsl || !owner || folder === undefined) return undefined
-      if (!await confirmWslWorktree(profile, folder, owner.id)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
+      const owner = ownerId === undefined ? undefined : tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId)
+      // The folder the shell first started in stays its folder, with or without the session that opened it.
+      const folder = started ?? owner?.wslWorktree?.path
+      if (!profile?.wsl || folder === undefined) return undefined
+      if (!await confirmWslWorktree(profile, folder, owner?.wslWorktree?.path === folder ? owner.id : undefined)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
       return folder
     },
     session: id => tabsState.tabs.find(tab => tab.id === id),
