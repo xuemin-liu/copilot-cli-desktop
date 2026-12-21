@@ -32,7 +32,7 @@ function fixture() {
       return [{ pid, cwd, cmd: fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean).join(' ').slice(0, 400) }]
     } catch { return [] }
   })
-  if (action === 'create') {
+  if (action === 'create') try {
     fs.mkdirSync(root + '/src', { recursive: true })
     git(root, 'init', '-q', '-b', 'main')
     fs.writeFileSync(root + '/src/a.txt', 'in the workspace folder\n')
@@ -53,6 +53,10 @@ function fixture() {
     if (!cli.startsWith('/')) throw Error('Pass an absolute Linux Copilot CLI path')
     fs.symlinkSync(cli, bin + '/copilot')
     return process.stdout.write(base)
+  } catch (error) {
+    // The caller learns the folder only from a finished setup, so a failed one removes it here.
+    fs.rmSync(base, { recursive: true, force: true })
+    throw error
   }
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
   if (action === 'switch') return void git(feature, 'checkout', '-q', '-b', extra)

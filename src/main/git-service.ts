@@ -559,6 +559,22 @@ export class GitService {
   }
 
   /**
+   * A worktree entry is only as safe as its ownership: its pointers can be redirected while it is listed, and a session
+   * worktree stops being the project's when its last session closes. Returns false, with the repository marked, when
+   * the folder is no longer a worktree of the repository it was accepted for. Other entries have nothing to check.
+   */
+  private async ownedWorktree(repo: RepoRuntime): Promise<boolean> {
+    if (repo.discovered.kind !== 'worktree') return true
+    const root = repo.discovered.root
+    const main = repo.discovered.worktreeOf
+    const owned = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(root)
+      : main ? await inspectSessionWorktree(root, candidate => repoTrustKey(candidate) === repoTrustKey(main)) : null
+    if (!owned) { this.markError(repo, 'This folder is no longer a worktree of its repository'); return false }
+    if (owned.issue) { this.markError(repo, owned.issue); return false }
+    return true
+  }
+
+  /**
    * Everything that must hold before git is pointed at a repository: its `.git` pointers stay on local storage, git is
    * recent enough, and its own config either names no program or the user has accepted exactly that config. It runs before
    * every git command, not only at discovery, because the CLI or another process can change `.git` while the panel is open.
@@ -569,15 +585,7 @@ export class GitService {
     const entry = await inspectGitEntry(root)
     if (!entry) { this.markError(repo, 'The .git entry is gone'); return false }
     if (entry.issue ?? repo.discovered.issue) { this.markError(repo, entry.issue ?? repo.discovered.issue ?? 'Not safe to open'); return false }
-    // A worktree entry is only as safe as its ownership: its pointers can be redirected while it is listed, so they are
-    // checked again here, before every command, against the repository it was accepted for.
-    if (repo.discovered.kind === 'worktree') {
-      const main = repo.discovered.worktreeOf
-      const owned = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(root)
-        : main ? await inspectSessionWorktree(root, candidate => repoTrustKey(candidate) === repoTrustKey(main)) : null
-      if (!owned) { this.markError(repo, 'This folder is no longer a worktree of its repository'); return false }
-      if (owned.issue) { this.markError(repo, owned.issue); return false }
-    }
+    if (!await this.ownedWorktree(repo)) return false
     if (!runtime.executable.supported) { this.markError(repo, `${runtime.executable.version.text} is older than the supported minimum (2.30)`); return false }
     try {
       const scan = await scanRepoConfig(runtime.runner, root, signal, this.options.trustStore)
@@ -1648,6 +1656,12 @@ export class GitService {
       }
       const blocked = (problems: string[]): GitOperationResult =>
         refused('failed', `${problems.slice(0, 3).join('. ')}${problems.length > 3 ? ` (and ${problems.length - 3} more problems)` : ''}. Nothing was discarded.`)
+      const dropped = (saved: Snapshot | null): GitOperationResult => {
+        // The panel shows the repository as it now is: no longer this project's.
+        project.view = this.buildView(project, runtime)
+        this.publish(project)
+        return refused('failed', `${repo.error ?? 'This repository is not available'}. Nothing was discarded.${saved && saved.files > 0 ? ` A copy of the files is in ${saved.directory}.` : ''}`)
+      }
       const working = async (): Promise<GitOperationResult | null> => {
         if (signal.aborted) return refused('cancelled', 'Discard cancelled.')
         const activity = await this.options.sessionActivity?.(profileId)
@@ -1720,6 +1734,9 @@ export class GitService {
               const busy = await working()
               if (busy) throw new WriteRefused(busy)
             }
+            // Saving the copy can take long, and the last session of a worktree can close meanwhile. Its sessions are then
+            // no longer among those just asked about, so the folder itself is checked once more, last of all.
+            if (!await this.ownedWorktree(repo)) throw new WriteRefused(dropped(kept as Snapshot | null))
           })
         } catch (error) {
           if (error instanceof WriteRefused) return error.result
@@ -1741,6 +1758,7 @@ export class GitService {
       for (const path of untracked) {
         const busyNow = await working()
         if (busyNow) { problems.push(`${busyNow.message.split('.')[0]}`); break }
+        if (!await this.ownedWorktree(repo)) { problems.push(repo.error ?? 'This repository is not available'); break }
         const verdict = await checkTrashable(root, path)
         if (!verdict.ok) { problems.push(verdict.reason); continue }
         try {

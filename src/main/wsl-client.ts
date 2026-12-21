@@ -347,7 +347,12 @@ export class WslClient {
       const current = () => !signal.aborted && this.subscriptions.get(sender) === state.subscription && this.pending.get(id) === pending
       if (!current()) return
       if (prompt === undefined) {
-        discardResult = host.idle(this.profileId) === true
+        // Linux checks the folder against its list of session worktrees after this answer. Sessions that have left the
+        // list are not among those asked about here, so the answer is yes only when Linux holds the list as it is
+        // now, or has it on the way: a list that was sent leaves before this answer does.
+        const list = JSON.stringify(this.sessionWorktrees())
+        const told = this.tellingWorktrees ? this.tellingWorktrees.list === list : this.toldWorktrees === list
+        discardResult = (!this.options.sessionWorktrees || told) && host.idle(this.profileId) === true
         return
       }
       const repo = typeof args[1] === 'string' && this.repositories.get(args[1])

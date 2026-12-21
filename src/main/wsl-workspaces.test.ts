@@ -153,7 +153,7 @@ interface RigClient { id: string; target: WslLocation; options: ConstructorParam
  */
 const HOLD = Symbol('hold')
 function rig(answer: (request: WslRequest, worker: RigWorker, id: number) => unknown = () => null) {
-  const state = { location: project as WslLocation | undefined, listed: [] as string[] }
+  const state = { location: project as WslLocation | undefined, listed: [] as string[], idle: false }
   const made: RigClient[] = []
   const userData = mkdtempSync(join(tmpdir(), 'wsl-workspaces-'))
   const spawnFor = (entry: RigClient) => () => {
@@ -185,7 +185,7 @@ function rig(answer: (request: WslRequest, worker: RigWorker, id: number) => unk
     return child as unknown as ChildProcessWithoutNullStreams
   }
   const wsl = new WslWorkspaces({
-    discard: { idle: () => false, confirm: async () => false },
+    discard: { idle: () => state.idle, confirm: async () => false },
     userData: () => userData,
     profile: id => id === profileId && state.location ? { id, wsl: state.location } as unknown as WorkspaceProfile : undefined,
     notify() {},
@@ -363,6 +363,56 @@ test('the worker is told which worktrees the sessions run in before the Git requ
     wsl.sessionWorktreesChanged(profileId)
     await flush()
     assert.equal(wsl.existing(profileId), undefined)
+  } finally { cleanup() }
+})
+
+test('a discard is told no session is working only while the worker holds the current worktree list', async () => {
+  let mode: 'answer' | 'hold' | 'refuse' = 'answer'
+  let discardId = 0
+  const { wsl, state, of, cleanup } = rig((request, _worker, id) => {
+    if (request.op === 'git' && request.channel === 'discard') { discardId = id; return HOLD }
+    if (request.op === 'git') return request.channel === 'open' ? { repos: [] } : null
+    if (request.op !== 'session-worktrees' || mode === 'answer') return null
+    if (mode === 'refuse') throw new Error('WSL is busy. Try again.')
+    return HOLD
+  })
+  try {
+    state.idle = true
+    state.listed = [worktree]
+    await wsl.git(profileId, 7, 'open', [profileId])
+    const client = wsl.forProfile(profileId)
+    const worker = of(client).workers[0]!
+    void Promise.resolve(wsl.git(profileId, 7, 'discard', [profileId, 'r', ['e1'], 1])).catch(() => {})
+    await flush()
+    assert.ok(discardId > 0)
+    let check = 100
+    // What the worker asks before it writes: is any session working under this workspace's folders?
+    const idle = async (): Promise<unknown> => {
+      worker.send({ event: 'discard', id: discardId, check: ++check })
+      await flush(); await flush()
+      return (worker.others.find(message => message.id === check) as { discardResult?: unknown } | undefined)?.discardResult
+    }
+    assert.equal(await idle(), true, 'the worker holds the list')
+
+    // The worktree's tab closes and the message that says so is refused: the worker still lists the folder, and the
+    // closed tab's worktree is no longer among the folders whose sessions count. No write may go on then.
+    state.listed = []
+    mode = 'refuse'
+    wsl.sessionWorktreesChanged(profileId)
+    await flush(); await flush()
+    assert.equal(await idle(), false)
+
+    // The next Git request sends the list again. Once it is on its way the answer follows it, so the worker reads the
+    // list first.
+    mode = 'hold'
+    void Promise.resolve(wsl.git(profileId, 7, 'status', [profileId, 'r'])).catch(() => {})
+    await flush()
+    assert.deepEqual(worker.requests.findLast(request => request.op === 'session-worktrees'), { op: 'session-worktrees', paths: [] })
+    assert.equal(await idle(), true)
+
+    // A session really working is still a no.
+    state.idle = false
+    assert.equal(await idle(), false)
   } finally { cleanup() }
 })
 

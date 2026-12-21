@@ -3035,6 +3035,79 @@ shardedTest('staging in a WSL session worktree stops when its last session close
   assert.equal(h.fixture.plain(task, 'diff', '--cached', '--name-only').trim(), '', 'nothing was staged')
 })
 
+shardedTest('discarding in a WSL session worktree stops when its last session closes while the copy is saved', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  let closeDuringCopy = false
+  const kit = discardKit(t, () => true, {
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    // The clock is read when the copy is made, after every check that comes before it.
+    now: () => { if (closeDuringCopy) reported = []; return new Date('2026-10-09T12:00:00.000Z') },
+  })
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n', 'b.txt': 'bee\n' }), kit.options)
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  writeFileSync(join(task, 'a.txt'), 'my edit\n')
+  writeFileSync(join(task, 'b.txt'), 'other edit\n')
+  reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  assert.equal(repo.relativePath, task)
+  const restores = () => h.runs.filter(run => run.args[0] === 'restore' && run.cwd === task).length
+
+  // While the session stays open the discard goes through.
+  const first = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const done = await h.service.discard(SUBSCRIBER, PROFILE, repo.id, [idOf(first, 'b.txt')], first.generation)
+  assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
+  assert.equal(text(join(task, 'b.txt')), 'bee\n')
+  assert.equal(restores(), 1)
+
+  // The tab closes while the copy is made: the copy is kept and nothing is restored.
+  const current = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  closeDuringCopy = true
+  const result = await h.service.discard(SUBSCRIBER, PROFILE, repo.id, [idOf(current, 'a.txt')], current.generation)
+  assert.deepEqual([result.ok, result.reason], [false, 'failed'], result.message)
+  assert.match(result.message, /no longer a worktree of its repository\. Nothing was discarded\. A copy of the files is in /)
+  assert.equal(text(join(task, 'a.txt')), 'my edit\n', 'the tracked change is intact')
+  assert.equal(restores(), 1, 'Git was not asked to restore anything in the dropped worktree')
+  const kept = /A copy of the files is in (.+)\.$/.exec(result.message)?.[1] ?? ''
+  assert.ok(kept.startsWith(kit.snapshots) && existsSync(kept), `the copy made before the tab closed is kept: ${kept}`)
+})
+
+shardedTest('moving untracked items out of a WSL session worktree stops when its last session closes between two of them', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  const kit: DiscardKit = discardKit(t, () => true, {
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    trash: async (absolute) => {
+      kit.trashed.push(absolute)
+      renameSync(absolute, join(kit.bin, `${kit.trashed.length}-${basename(absolute)}`))
+      reported = []
+    },
+  })
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n' }), kit.options)
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  writeFileSync(join(task, 'x.txt'), 'x\n')
+  writeFileSync(join(task, 'y.txt'), 'y\n')
+  reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  const current = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const result = await h.service.discard(SUBSCRIBER, PROFILE, repo.id, [idOf(current, 'x.txt'), idOf(current, 'y.txt')], current.generation)
+  assert.deepEqual([result.ok, result.reason], [false, 'failed'], result.message)
+  assert.match(result.message, /1 of 2 untracked items was not moved/)
+  assert.match(result.message, /no longer a worktree of its repository/)
+  assert.equal(kit.trashed.length, 1, 'only the item moved before the tab closed')
+  assert.equal(['x.txt', 'y.txt'].filter(name => existsSync(join(task, name))).length, 1, 'the other is still in the worktree')
+})
+
 shardedTest('a WSL workspace\'s panel follows as many session worktrees as its sessions can run in', { skip }, async (t) => {
   let reported: string[] = []
   let workspace = ''
