@@ -601,6 +601,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     prVerificationMode: config.prVerificationMode,
     prReviewRoundLimit: config.prReviewRoundLimit,
     prReviewMaxRounds: config.prReviewMaxRounds,
+    prReviewerTimeoutMinutes: config.prReviewerTimeoutMinutes,
     minorFindingDeferral: config.minorFindingDeferral,
     minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
@@ -622,6 +623,16 @@ test('a failed preference save restores the values it changed but not a newer ch
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('PR reviewer timeout defaults to 45 minutes independently of the meeting timeout', () => {
+  assert.equal(normalizeDesktopConfig({ meetingRoundTimeoutMinutes: 30 }).prReviewerTimeoutMinutes, 45)
+  for (const prReviewerTimeoutMinutes of [0, 121, 1.5, '60', null]) {
+    assert.equal(normalizeDesktopConfig({ prReviewerTimeoutMinutes }).prReviewerTimeoutMinutes, 45)
+  }
+  for (const prReviewerTimeoutMinutes of [1, 60, 120]) {
+    assert.equal(normalizeDesktopConfig({ prReviewerTimeoutMinutes }).prReviewerTimeoutMinutes, prReviewerTimeoutMinutes)
+  }
 })
 
 test('the PR review round limit defaults to nine and persists opt-out and a custom count', async () => {
