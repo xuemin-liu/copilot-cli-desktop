@@ -56,6 +56,12 @@ export interface RestoredTab {
   launchWorktreePath?: string
   /** This other-CLI tab created the linked checkout. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
+  /**
+   * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
+   * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
+   * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
+   */
+  wslWorktree?: SessionWorktreeInfo
   /** The session's browser keeps DevTools settings and Local Overrides to itself. */
   privateOverrides?: true
   /** The title follows Copilot's name for the session. Absent in config files written by older releases. */
@@ -177,6 +183,12 @@ export interface DesktopSessionTab {
   launchWorktreePath?: string
   /** This other-CLI tab created the linked checkout. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
+  /**
+   * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
+   * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
+   * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
+   */
+  wslWorktree?: SessionWorktreeInfo
   /** The session's browser keeps DevTools settings and Local Overrides (its folder and its on/off switch) to itself instead
    * of using the ones every session shares. Chosen when the session starts; saved. */
   privateOverrides?: true

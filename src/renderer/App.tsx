@@ -452,13 +452,11 @@ export function App(): JSX.Element {
   const newSessionExisting = newSessionStart?.existing ?? null
   const newSessionWorktree = newSessionStart?.newWorktree ?? false
   const newSessionWslWorktree = !!newSessionProfile?.wsl && newSessionWorktree
-  // A WSL worktree is a workspace of its own. For an existing one, the workspace it already has: the same distribution
-  // registration and exactly that folder, as Desktop itself tells workspaces apart.
+  // A WSL worktree session is a tab of this workspace, like one in a project on this computer.
   const newSessionWslExisting = newSessionProfile?.wsl && newSessionExisting !== null ? newSessionExisting : null
-  const wslWorktreeWorkspace = (path: string): DesktopState['profiles'][number] | null => {
-    const guid = newSessionProfile?.wsl?.guid
-    return guid ? state.profiles.find((profile) => profile.wsl?.guid === guid && profile.wsl.root === path) ?? null : null
-  }
+  // This workspace's tabs that run in a worktree. Linux tells folder names apart by case, so the path is matched as written.
+  const wslWorktreeUsers = (path: string): string[] => state.tabs
+    .filter((tab) => tab.workspaceProfileId === newSessionProfileId && tab.wslWorktree?.path === path).map((tab) => tab.title)
   // Which CLIs are installed, looked up each time the dialog opens: one installed a moment ago is offered at once.
   const [sessionClis, setSessionClis] = useState<SessionCliChoice[] | null>(null)
   const newSessionOpen = inputDialog?.kind === 'new-session'
@@ -694,8 +692,8 @@ export function App(): JSX.Element {
     }
     if (inputDialog.kind === 'new-session') {
       // An empty name keeps the default shown in the box: the project's name.
-      // A WSL worktree, new or existing, opens as a workspace of its own, which becomes the active one. Keep the dialog on
-      // the project it was opened for, so trying again after a failure does not start in that other workspace instead.
+      // Linux can take a while over a WSL worktree. Keep the dialog on the project it was opened for, so trying again after
+      // a failure starts in that workspace, whichever one is selected by then.
       setInputDialog({ ...inputDialog, ...((newSessionWslWorktree || newSessionWslExisting !== null) && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
       // Only a choice made here is sent; otherwise the project's setting applies.
       const options = {
@@ -1298,9 +1296,9 @@ export function App(): JSX.Element {
                   <option value="folder">The project folder</option>
                   <option value="new">A new Git worktree</option>
                   {newSessionWorktrees.map((worktree) => {
-                    const open = wslWorktreeWorkspace(worktree.path)
+                    const users = wslWorktreeUsers(worktree.path)
                     return <option key={worktree.path} value={`existing:${worktree.path}`} title={worktree.path}>
-                      Worktree {worktree.branch ?? `${worktree.name} (detached)`}{open ? ` · open as ${open.name}` : ''}
+                      Worktree {worktree.branch ?? `${worktree.name} (detached)`}{users.length > 0 ? ` · used by ${users.join(', ')}` : ''}
                     </option>
                   })}
                 </select>
@@ -1324,14 +1322,10 @@ export function App(): JSX.Element {
               {workspaceLabel(newSessionProfile)}<br />{sessionClis === null ? 'Checking Linux CLIs…'
                 : 'Uses Linux sign-in and CLI settings. Attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
               {newSessionWslWorktree && <><br />Desktop creates the worktree and its branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionProfile.name)}-…</code>,
-                in Linux next to the repository and opens it as a separate WSL workspace. A large repository can take a while. Desktop does not remove the worktree.</>}
-              {newSessionWslExisting !== null && (() => {
-                const open = wslWorktreeWorkspace(newSessionWslExisting)
-                return open
-                  ? <><br />It starts in the workspace <strong>{open.name}</strong>, which is already open for the worktree <code>{newSessionWslExisting}</code>, with that workspace’s settings.</>
-                  : <><br />It starts in the existing worktree <code>{newSessionWslExisting}</code>, on whatever it has checked out.
-                    Desktop opens it as a separate WSL workspace with this project’s session settings and reviewers.</>
-              })()}
+                in Linux next to the repository, and the session starts there as a tab of this workspace. A large repository can take a while.
+                Desktop does not remove the worktree.</>}
+              {newSessionWslExisting !== null && <><br />It starts in the existing worktree <code>{newSessionWslExisting}</code>, on whatever it has checked out,
+                as a tab of this workspace.</>}
             </p>}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>

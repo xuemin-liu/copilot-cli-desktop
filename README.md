@@ -990,7 +990,7 @@ binary on PATH they log that and exit successfully.
 With `copilot` installed locally, `pnpm smoke` resolves it and spawns a real,
 short-lived pty session end to end.
 
-On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project.
+On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project. `corepack pnpm wsl:worktree-check Rocky10` checks, the same way, that a session started in an existing Linux worktree is a tab of the workspace it was started from.
 Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
 It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
 commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
@@ -1116,21 +1116,28 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Worktrees.** In the new-session dialog, set **Start in** to **A new Git worktree**. Desktop creates the worktree
-  and a branch of the same name with Linux Git, in `<repository>.worktrees` next to the main checkout, and opens it
-  as a separate WSL workspace with the project’s session settings and reviewers. The session starts there. The
-  workspace must be the repository root, and repository Git settings that need review must be reviewed in the Git
-  panel first. The new workspace asks for that review again.
+  and a branch of the same name with Linux Git, in `<repository>.worktrees` next to the main checkout. The session
+  starts there as a tab of the same workspace, as it does for a project on this computer, and its tab shows the
+  worktree's branch. The workspace must be the repository root, and repository Git settings that need review must be
+  reviewed in the Git panel first.
 
-  **Start in** also lists the repository’s existing linked worktrees, up to 50, by branch. Choosing one opens that
-  folder as a separate WSL workspace with the project’s session settings and reviewers, and starts the session
-  there on whatever it has checked out. A worktree that already has a workspace is marked **open as** with the
-  workspace’s name: the session starts in that workspace with its own settings, which can differ from the
-  project’s. The list is read from the files Git keeps, without running Git, so it needs no review and the
-  workspace can be a folder inside the repository. Worktrees of a bare repository or of one with a separate Git
-  directory are not listed. Open such a folder with **Add workspace → WSL**.
+  **Start in** also lists the repository's existing linked worktrees, up to 50, by branch. Choosing one starts the
+  session in that folder, on whatever it has checked out, again as a tab of the same workspace. A worktree that a tab
+  of the workspace already runs in is marked **used by** with the tab's name. The list is read from the files Git
+  keeps, without running Git, so it needs no review and the workspace can be a folder inside the repository.
+  Worktrees of a bare repository or of one with a separate Git directory are not listed. Open such a folder with
+  **Add workspace → WSL**.
 
-  Desktop does not remove any of these worktrees: remove the workspace, then run
-  `git worktree remove <path>` and delete the branch in a WSL terminal. A checkout that times out or is interrupted
+  A session in a worktree uses that folder for its CLI, its meetings and reviews, the files opened from its terminal
+  and a Linux shell opened for it. The Git panel lists the worktree while a session runs in it and asks for a review
+  of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
+  read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
+  is no longer one does not start and says so. For such a session Desktop asks about sharing uncommitted changes and
+  about using a Windows checkout in every meeting: the answers saved for the workspace folder do not apply to a
+  worktree, and none is saved for it.
+
+  Desktop does not remove any of these worktrees, also when the tab closes: run `git worktree remove <path>` and
+  delete the branch in a WSL terminal. A checkout that times out or is interrupted
   can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
   `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
   need a longer **Worktree timeout (minutes)** in Settings. Submodules are not supported.

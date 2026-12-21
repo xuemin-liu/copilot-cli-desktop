@@ -20,6 +20,7 @@ import { DEFAULT_PROVIDER_CONFIG, normalizeProviderConfig, type CopilotProviderC
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { RestoredTab, WorkspaceProfile } from './types.js'
 import { readWslLocation, wslKey, type WslLocation, type WorkspaceLocation } from './wsl-location.js'
+import { savedWslWorktree } from './wsl-worktree-workspace.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
@@ -378,7 +379,8 @@ function otherCliTabFields(cli: OtherCli, config: unknown): Pick<RestoredTab, 'c
   return { cli, ...(Object.keys(otherCliConfig).length > 0 ? { otherCliConfig } : {}) }
 }
 
-export function readRestoredTabs(value: unknown): RestoredTab[] {
+/** `wslRoot`: the Linux folder of the WSL workspace the tabs belong to. Only such a tab can name a Linux worktree. */
+export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[] {
   if (!Array.isArray(value)) return []
   const tabs: RestoredTab[] = []
   for (const candidate of value) {
@@ -396,6 +398,7 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
     // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
     if (sideChat && isOtherCli(tab.cli) && !isSideChatOtherCli(tab.cli)) continue
     const cliFields: Pick<RestoredTab, 'cli' | 'otherCliConfig'> = isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}
+    const wslWorktree = wslRoot === undefined || sideChat ? null : savedWslWorktree(tab.wslWorktree, wslRoot)
     if (sideChat && cliFields.otherCliConfig) {
       const selection = otherCliModelSelection(cliFields.otherCliConfig)
       if (selection) cliFields.otherCliConfig = selection
@@ -425,6 +428,7 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
           launchWorktreePath: tab.launchWorktreePath,
           ...(cliFields.cli && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const } : {}),
         } : {}),
+      ...(wslWorktree ? { wslWorktree } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
       ...(sideChat ? {
@@ -532,7 +536,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       const id = typeof profile.id === 'string' && STORED_PROFILE_ID.test(profile.id) && !taken.has(profile.id)
         ? profile.id
         : newWorkspaceProfileId(normalized, taken)
-      const tabs = readRestoredTabs(profile.tabs)
+      const tabs = readRestoredTabs(profile.tabs, typeof normalized === 'string' ? undefined : normalized.root)
       for (const tab of tabs) {
         if (!tab.catalogId) continue
         if (catalogIds.has(tab.catalogId)) delete tab.catalogId

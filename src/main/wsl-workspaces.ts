@@ -4,11 +4,17 @@ import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslDiscardHost } from './wsl-client.js'
 import { validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
+import { wslWorktreeChoice } from './wsl-worktree-workspace.js'
 
 type ClientFactory = (profileId: string, target: WslLocation, options: ConstructorParameters<typeof WslClient>[2]) => WslClient
 
 export class WslWorkspaces {
   private readonly projects = new Map<string, WslClient>()
+  /**
+   * One connection per worktree a workspace's sessions run in, beside the workspace's own. Each is rooted at its worktree,
+   * so the worker keeps everything it does inside that one folder, exactly as it does for a workspace's folder.
+   */
+  private readonly sessions = new Map<string, { profileId: string; workspace: string; client: WslClient }>()
   private readonly stores = new Map<string, GitTrustStore>()
   /** One folder-picker connection per distribution, reused across listings until it idles out. */
   private readonly pickers = new Map<string, WslClient>()
@@ -21,6 +27,8 @@ export class WslWorkspaces {
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress', value: unknown): void
+    /** The worktrees a workspace's sessions run in now, each confirmed as one of its repository's. Its Git panel lists them. */
+    sessionWorktrees?(id: string): readonly string[]
     /** Tests replace the worker connection. */
     createClient?: ClientFactory
   }) {
@@ -66,12 +74,18 @@ export class WslWorkspaces {
     return store
   }
 
+  /** A workspace that moved to another distribution or folder leaves its sessions' worktrees behind too. */
+  private closeSessions(id: string, keep?: string): void {
+    for (const entry of [...this.sessions.values()]) if (entry.profileId === id && entry.workspace !== keep) entry.client.close()
+  }
+
   forProfile(id: string): WslClient {
     const target = this.options.profile(id)?.wsl
     if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
     const existing = this.projects.get(id)
     if (existing && existing.target.name === target.name && wslKey(existing.target) === wslKey(target)) return existing
     existing?.close()
+    this.closeSessions(id, target.name + '\0' + wslKey(target))
     const client: WslClient = this.createClient(id, target, {
       trust: this.trust(target),
       discard: this.options.discard,
@@ -79,6 +93,7 @@ export class WslWorkspaces {
         if (this.projects.get(id) === client) this.options.notify(sender, id, event, value)
       },
       disconnected: () => { if (this.projects.get(id) === client) this.projects.delete(id) },
+      sessionWorktrees: () => this.options.sessionWorktrees?.(id) ?? [],
     })
     this.projects.set(id, client)
     return client
@@ -92,11 +107,50 @@ export class WslWorkspaces {
       && wslKey(client.target) === wslKey(target) ? client : undefined
   }
 
-  /** How a Linux session-ID discovery in this workspace reaches the worker, wherever the connection is now. */
-  discoverySource(id: string, taken: () => string[]): WslDiscoverySource {
+  private sessionKey(id: string, root: string): string { return id + '\0' + root }
+
+  /**
+   * The connection for a session of this workspace: the workspace's own, or with `root` one rooted at the worktree the
+   * session runs in. The caller has confirmed that folder as a worktree of the workspace's repository. Such a connection
+   * carries the session's launch, its conversation discovery, its files and its review reads. It gets no Git panel
+   * requests, no discard and no notifications, so the only Git approvals it can be asked about are read checks of its
+   * own folder. It idles out like any other and is opened again by the next call.
+   */
+  forSession(id: string, root?: string | null): WslClient {
+    const target = this.options.profile(id)?.wsl
+    if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
+    if (root === undefined || root === null || root === target.root) return this.forProfile(id)
+    if (!wslWorktreeChoice(root, target.root)) throw new Error('Invalid Linux worktree.')
+    const key = this.sessionKey(id, root)
+    const workspace = target.name + '\0' + wslKey(target)
+    const existing = this.sessions.get(key)
+    if (existing && !existing.client.closed && existing.workspace === workspace) return existing.client
+    existing?.client.close()
+    const client: WslClient = this.createClient(id, { name: target.name, guid: target.guid, root }, {
+      trust: this.trust(target),
+      disconnected: () => { if (this.sessions.get(key)?.client === client) this.sessions.delete(key) },
+    })
+    this.sessions.set(key, { profileId: id, workspace, client })
+    return client
+  }
+
+  /** As `existing`, for a session's connection. Never creates or starts one. */
+  existingSession(id: string, root?: string | null): WslClient | undefined {
+    const target = this.options.profile(id)?.wsl
+    if (!target || this.stopped) return undefined
+    if (root === undefined || root === null || root === target.root) return this.existing(id)
+    const entry = this.sessions.get(this.sessionKey(id, root))
+    return entry && !entry.client.closed && entry.workspace === target.name + '\0' + wslKey(target) ? entry.client : undefined
+  }
+
+  /**
+   * How a Linux session-ID discovery reaches the worker of the folder its session runs in, wherever the connection is
+   * now. Conversation IDs are claimed for the whole workspace, whichever folder a session runs in.
+   */
+  discoverySource(id: string, taken: () => string[], root?: string | null): WslDiscoverySource {
     let claims = this.claims.get(id)
     if (!claims) this.claims.set(id, claims = new Set())
-    return { current: () => this.forProfile(id), existing: () => this.existing(id), taken, claims }
+    return { current: () => this.forSession(id, root), existing: () => this.existingSession(id, root), taken, claims }
   }
 
   git(id: string, sender: number, channel: string, args: unknown[]): Promise<unknown> | undefined {
@@ -105,14 +159,22 @@ export class WslWorkspaces {
     return this.forProfile(id).git(sender, channel, args)
   }
 
+  /** The worktrees a workspace's sessions run in changed. Told to a connection that is open; none is started for it. */
+  sessionWorktreesChanged(id: string): void {
+    void this.existing(id)?.syncSessionWorktrees().catch(() => {})
+  }
+
   busy(id: string): boolean { return this.projects.get(id)?.busy ?? false }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }
   pause(paused: boolean): void {
     for (const client of this.projects.values()) void client.call({ op: 'pause', paused }).catch(() => {})
   }
-  remove(id: string): void { this.projects.get(id)?.close() }
+  remove(id: string): void {
+    this.projects.get(id)?.close()
+    this.closeSessions(id)
+  }
   dispose(): void {
     this.stopped = true
-    for (const client of [...this.pickers.values(), ...this.projects.values()]) client.close()
+    for (const client of [...this.pickers.values(), ...this.projects.values(), ...[...this.sessions.values()].map(entry => entry.client)]) client.close()
   }
 }

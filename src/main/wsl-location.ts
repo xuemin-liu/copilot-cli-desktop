@@ -38,6 +38,17 @@ export function wslKey(target: WslLocation): string {
   return 'wsl:' + target.guid + ':' + target.root
 }
 
+/**
+ * The Linux folder a key names in this distribution, or null for another distribution's key or anything else. Saying
+ * which folder a key names allows nothing: a caller decides whether that folder may be used.
+ */
+export function wslKeyRoot(distribution: Pick<WslLocation, 'guid'>, key: unknown): string | null {
+  const prefix = 'wsl:' + distribution.guid + ':'
+  if (typeof key !== 'string' || !key.startsWith(prefix)) return null
+  const root = key.slice(prefix.length)
+  return validLinuxRoot(root) ? root : null
+}
+
 export function workspaceLabel(location: WorkspaceLocation): string {
   return location.wsl ? 'WSL · ' + location.wsl.name + ' · ' + location.wsl.root : location.path
 }

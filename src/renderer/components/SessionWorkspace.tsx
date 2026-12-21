@@ -162,7 +162,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
             <header className="session-pane-header">
               <span className="session-pane-title" title={tab.title}>{tab.title}
                 {tab.cli && <span className="session-cli-chip" title={`This tab runs ${sessionCliLabel(tab.cli)}${tab.cliVersion ? ` ${tab.cliVersion}` : ''}`}>{sessionCliLabel(tab.cli)}</span>}
-                {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
+                {(tab.worktree ?? tab.wslWorktree) && <span className="session-worktree-chip" title={`Worktree ${(tab.worktree ?? tab.wslWorktree)!.path}`}>⎇ {(tab.worktree ?? tab.wslWorktree)!.branch ?? (tab.worktree ?? tab.wslWorktree)!.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
               {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)

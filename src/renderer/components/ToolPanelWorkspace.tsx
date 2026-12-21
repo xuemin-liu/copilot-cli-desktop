@@ -89,7 +89,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   })
   // Git can paste Linux diff text into the workspace's CLI. Other tools still require a host session.
   const prompt = profile?.wsl ? null : gitSession
-  const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: gitSession.sessionCwd ?? profile?.wsl?.root ?? profile?.path ?? null,
+  const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
     taskBlocker: profile?.wsl ? 'Automatic tasks are unavailable for WSL sessions.'
       : sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
@@ -226,8 +226,11 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       const active = shown && view.tabId !== null && view.tabId === selected?.id
       return <div key={view.key} className="tool-git-host" hidden={!active} role="tabpanel" id={view.tabId ? `tool-content-${view.tabId}` : undefined}>
         <GitPanel embedded active={active} profileId={project.profileId} folder={profile?.wsl?.root ?? profile?.path ?? undefined} wsl={!!profile?.wsl} selectionKey={view.selectionKey} promptTarget={promptTarget} toolTabId={view.tabId ?? undefined}
-          sessionWorktreePath={owner?.worktree?.path ?? owner?.launchWorktreePath}
-          worktreeSessions={sessions.flatMap(tab => tab.worktree ? [{ path: tab.worktree.path, title: tab.title }] : [])}
+          sessionWorktreePath={profile?.wsl ? owner?.wslWorktree?.path : owner?.worktree?.path ?? owner?.launchWorktreePath}
+          worktreeSessions={sessions.flatMap(tab => {
+            const path = profile?.wsl ? tab.wslWorktree?.path : tab.worktree?.path
+            return path ? [{ path, title: tab.title }] : []
+          })}
           onClose={() => { if (view.tabId) action({ type: 'close', id: view.tabId }) }} />
       </div>
     })}

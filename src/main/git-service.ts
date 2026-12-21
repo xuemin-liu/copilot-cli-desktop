@@ -11,7 +11,7 @@ import type { ProjectActivity } from './git-branch.js'
 import { inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 import type { HooksInventory } from './git-hooks.js'
 import { discoverRepos, inspectGitEntry, inspectRegisteredWorktree, inspectSessionWorktree, sameFolder } from './git-discovery.js'
-import type { DiscoveredRepo } from './git-discovery.js'
+import type { DiscoveredRepo, SessionWorktree } from './git-discovery.js'
 import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees, splitNul } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
 import { gitSucceeded } from './git-runner.js'
@@ -61,6 +61,13 @@ export interface GitServiceOptions {
   /** The folders the profile's Copilot sessions report as their cwd. Those that are linked worktrees of a listed
    * repository are shown as repositories of their own, for as long as a session reports them. */
   sessionWorktrees?(profileId: string): readonly string[]
+  /**
+   * Replaces the check of which session folder is a worktree to list, for a service whose project folder may be a
+   * subfolder of its repository or itself a linked worktree (a WSL workspace): the folder as a worktree of the
+   * project's repository, or null. Asked when the list is built and again before every command in such a worktree,
+   * so it also says whether the folder is still one the sessions run in.
+   */
+  sessionWorktreeOwner?(folder: string): Promise<SessionWorktree | null>
   /** One entry per live session of the whole app (anything but completed or crashed), whichever profile it belongs to:
    * the folder it reports, or null when it has not said. A worktree removal is refused while any live session runs in
    * it, and while any live session's folder is unknown or cannot be resolved, because it might be that one. The
@@ -529,7 +536,8 @@ export class GitService {
     const result: DiscoveredRepo[] = []
     const seen = new Set<string>()
     for (const cwd of [...cwds].slice(0, MAX_SESSION_WORKTREES)) {
-      const found = await inspectSessionWorktree(cwd, mainRoot => mains.has(repoTrustKey(mainRoot)))
+      const found = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(cwd)
+        : await inspectSessionWorktree(cwd, mainRoot => mains.has(repoTrustKey(mainRoot)))
       if (!found) continue
       const key = repoTrustKey(found.root)
       if (seen.has(key) || mains.has(key)) continue
@@ -563,7 +571,8 @@ export class GitService {
     // checked again here, before every command, against the repository it was accepted for.
     if (repo.discovered.kind === 'worktree') {
       const main = repo.discovered.worktreeOf
-      const owned = main ? await inspectSessionWorktree(root, candidate => repoTrustKey(candidate) === repoTrustKey(main)) : null
+      const owned = this.options.sessionWorktreeOwner ? await this.options.sessionWorktreeOwner(root)
+        : main ? await inspectSessionWorktree(root, candidate => repoTrustKey(candidate) === repoTrustKey(main)) : null
       if (!owned) { this.markError(repo, 'This folder is no longer a worktree of its repository'); return false }
       if (owned.issue) { this.markError(repo, owned.issue); return false }
     }

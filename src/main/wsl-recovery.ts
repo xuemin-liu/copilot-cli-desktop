@@ -11,7 +11,12 @@ const differentDevice = 'Untracked items must be on the same filesystem as the L
 export class WslRecovery {
   readonly directory: string
 
-  constructor(private readonly workspace: string, private readonly home = homedir()) {
+  /**
+   * `sessionWorktree` says whether a repository outside the workspace is one of the worktrees its sessions run in, as
+   * the host listed them. Nothing else outside the workspace is ever discarded from.
+   */
+  constructor(private readonly workspace: string, private readonly home = homedir(),
+    private readonly sessionWorktree: (repo: string) => boolean = () => false) {
     this.directory = join(home, WSL_RECOVERY)
   }
 
@@ -25,8 +30,11 @@ export class WslRecovery {
   }
 
   async prepare(repo: string, sources: string[]): Promise<void> {
+    // A session worktree lies beside the workspace, so the recovery folder is kept apart from it the same way.
+    const outside = !isSameOrInside(repo, this.workspace)
     if (!validLinuxRoot(this.home) || /^\/mnt\/[a-z](\/|$)/i.test(this.home)
-      || await realpath(this.workspace) !== this.workspace || await realpath(repo) !== repo || !isSameOrInside(repo, this.workspace)
+      || await realpath(this.workspace) !== this.workspace || await realpath(repo) !== repo
+      || (outside && (!this.sessionWorktree(repo) || isSameOrInside(this.directory, repo) || isSameOrInside(repo, this.directory)))
       || isSameOrInside(this.directory, this.workspace) || isSameOrInside(this.workspace, this.directory)) {
       throw new Error('Discard requires a Linux recovery folder outside the workspace. Open the project folder directly.')
     }

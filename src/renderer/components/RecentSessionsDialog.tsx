@@ -136,13 +136,14 @@ function RecentSessionsDialog({ state, picker, current, finish, choose }: {
       {ids.map((id, i) => {
         const tab = state.tabs.find(item => item.id === id)!
         const profile = state.profiles.find(item => item.id === tab.workspaceProfileId)
-        const path = tab.worktree?.path ?? tab.launchWorktreePath ?? tab.sessionCwd ?? (profile && workspaceLabel(profile))
+        const worktree = tab.worktree ?? tab.wslWorktree
+        const path = worktree?.path ?? tab.launchWorktreePath ?? tab.sessionCwd ?? (profile && workspaceLabel(profile))
         return <div key={id} id={'recent-option-' + i} role="option" aria-selected={id === selected}
           aria-current={id === current} onClick={() => close(id)}>
           <strong>{tab.title}</strong>
           <span>{[sessionCliLabel(tab.cli), tab.sideChat && 'Side chat', tab.reviewer && 'Reviewer',
             tab.status === 'dormant' && 'Dormant', id === current && 'Current'].filter(Boolean).join(' · ')}</span>
-          <small>{[profile?.name, tab.worktree?.branch, path].filter(Boolean).join(' · ')}</small>
+          <small>{[profile?.name, worktree?.branch, path].filter(Boolean).join(' · ')}</small>
         </div>
       })}
     </div>

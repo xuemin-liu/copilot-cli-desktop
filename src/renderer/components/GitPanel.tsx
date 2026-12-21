@@ -896,9 +896,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (selectionKey !== profileId && readStoredRepo(selectionKey) !== null) return
     if (!sessionWorktreePath) { followedWorktree.current = null; return }
     if (!view || followedWorktree.current === sessionWorktreePath) return
-    const match = view.repos.find(candidate => candidate.kind === 'worktree' && candidate.relativePath.toLowerCase() === sessionWorktreePath.toLowerCase())
+    // Linux tells folder names apart by case, so a WSL worktree is matched as written.
+    const same = (path: string) => wsl ? path === sessionWorktreePath : path.toLowerCase() === sessionWorktreePath.toLowerCase()
+    const match = view.repos.find(candidate => candidate.kind === 'worktree' && same(candidate.relativePath))
     if (match && switchRepo(match, false)) followedWorktree.current = sessionWorktreePath
-  }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId])
+  }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId, wsl])
   const ready = repo?.state === 'ready'
   // Another workspace may still hold the same Git runtime, so repository IDs can survive this panel's reconnection.
   useLayoutEffect(() => {
