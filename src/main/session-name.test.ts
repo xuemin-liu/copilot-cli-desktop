@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { newSessionOptions, newSessionTitle, worktreeNamePrefix } from './session-name.js'
+import { newSessionOptions, newSessionStartIn, newSessionTitle, worktreeNamePrefix, type StartInChoice } from './session-name.js'
 import { worktreeNameFor } from './session-store-discovery.js'
 
 test('an empty or missing new-session name means the default, and a typed one is trimmed and bounded', () => {
@@ -47,4 +47,36 @@ test('a new session\'s choices are optional booleans; anything else is refused',
   assert.deepEqual(newSessionOptions({ worktree: false, worktreePath: 'D:\\wt' }), { worktree: false, worktreePath: 'D:\\wt' })
   assert.throws(() => newSessionOptions({ worktree: true, worktreePath: 'D:\\wt' }), /Invalid session options/, 'a new worktree and an existing one')
   for (const bad of ['', 42, 'D:\\a\nb', 'x'.repeat(4_097)]) assert.throws(() => newSessionOptions({ worktreePath: bad }), /Invalid session options/)
+})
+
+test('a WSL project always offers its existing worktrees and keeps the one chosen, whatever it resumes and whichever CLI runs', () => {
+  const wsl = (choice: Partial<StartInChoice>) => newSessionStartIn({ wsl: true, fresh: false, worktree: null, worktreePath: null, defaultWorktree: false, ...choice })
+  const chosen = '/home/u/repo.worktrees/feature'
+  // `fresh` is false for Copilot in a project that took "continue" or the picker from the Desktop defaults, and true for
+  // another CLI: switching between them in the dialog must not hide the list or drop the choice.
+  for (const fresh of [false, true]) {
+    assert.deepEqual(wsl({ fresh }), { offersExisting: true, existing: null, newWorktree: false, options: { worktree: false } })
+    assert.deepEqual(wsl({ fresh, worktree: false, worktreePath: chosen }),
+      { offersExisting: true, existing: chosen, newWorktree: false, options: { worktreePath: chosen } })
+    assert.deepEqual(wsl({ fresh, worktree: true }), { offersExisting: true, existing: null, newWorktree: true, options: { worktree: true } })
+    assert.deepEqual(wsl({ fresh, worktree: false }), { offersExisting: true, existing: null, newWorktree: false, options: { worktree: false } })
+    // The project's own worktree setting does not apply in WSL: only a choice made in the dialog does.
+    assert.deepEqual(wsl({ fresh, defaultWorktree: true }), { offersExisting: true, existing: null, newWorktree: false, options: { worktree: false } })
+  }
+  // What is sent is what main accepts: an existing worktree and a new one are never sent together.
+  assert.deepEqual(newSessionOptions(wsl({ worktree: false, worktreePath: chosen }).options), { worktreePath: chosen })
+})
+
+test('a local project offers existing worktrees only for a new session, and sends only a choice made in the dialog', () => {
+  const local = (choice: Partial<StartInChoice>) => newSessionStartIn({ wsl: false, fresh: true, worktree: null, worktreePath: null, defaultWorktree: false, ...choice })
+  const chosen = 'D:\\repo.worktrees\\feature'
+  assert.deepEqual(local({}), { offersExisting: true, existing: null, newWorktree: false, options: {} })
+  assert.deepEqual(local({ defaultWorktree: true }), { offersExisting: true, existing: null, newWorktree: true, options: {} })
+  assert.deepEqual(local({ defaultWorktree: true, worktree: false }), { offersExisting: true, existing: null, newWorktree: false, options: { worktree: false } })
+  assert.deepEqual(local({ worktree: true }), { offersExisting: true, existing: null, newWorktree: true, options: { worktree: true } })
+  assert.deepEqual(local({ worktree: false, worktreePath: chosen, defaultWorktree: true }),
+    { offersExisting: true, existing: chosen, newWorktree: false, options: { worktreePath: chosen } })
+  // Resuming an earlier session keeps the folder it ran in: nothing is offered and nothing is sent.
+  assert.deepEqual(local({ fresh: false, worktree: true, worktreePath: chosen, defaultWorktree: true }),
+    { offersExisting: false, existing: null, newWorktree: false, options: {} })
 })

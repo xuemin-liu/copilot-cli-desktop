@@ -29,6 +29,36 @@ export interface NewSessionOptions {
   cli?: OtherCli
 }
 
+/** What the new-session dialog holds about where a session starts. */
+export interface StartInChoice {
+  /** A WSL project. Every session there is new, and the project's own worktree setting does not apply. */
+  wsl: boolean
+  /** A local project starts a new session, instead of resuming an earlier one where it ran. */
+  fresh: boolean
+  /** The choice made in the dialog for a new worktree, or null when none was made. */
+  worktree: boolean | null
+  /** The existing worktree chosen in the dialog, or null. */
+  worktreePath: string | null
+  /** What a local project does without a choice: its worktree setting, for Copilot. */
+  defaultWorktree: boolean
+}
+
+/**
+ * Where a new session starts, from the dialog's choices: whether the project's existing worktrees are offered, which one
+ * is chosen, whether a new one is made, and what is sent to start it. A WSL project is always fresh, whatever resume mode
+ * it took from the Desktop defaults and whichever CLI is chosen, so an existing worktree chosen there is never dropped.
+ */
+export function newSessionStartIn(choice: StartInChoice): { offersExisting: boolean; existing: string | null; newWorktree: boolean; options: Pick<NewSessionOptions, 'worktree' | 'worktreePath'> } {
+  const offersExisting = choice.wsl || choice.fresh
+  const existing = offersExisting ? choice.worktreePath : null
+  const newWorktree = offersExisting && existing === null && (choice.wsl ? choice.worktree === true : choice.worktree ?? choice.defaultWorktree)
+  // Only a choice made in the dialog is sent for a local project; otherwise its setting applies. WSL always says which.
+  const options = existing !== null ? { worktreePath: existing }
+    : choice.wsl ? { worktree: newWorktree }
+      : choice.worktree === null || !choice.fresh ? {} : { worktree: choice.worktree }
+  return { offersExisting, existing, newWorktree, options }
+}
+
 export function newSessionOptions(value: unknown): NewSessionOptions {
   if (value === undefined || value === null) return {}
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid session options')

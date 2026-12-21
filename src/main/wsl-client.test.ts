@@ -347,6 +347,24 @@ test('a read that times out fails alone; its one late answer is dropped and a se
   assert.equal(client.closed, true)
 })
 
+test('listing existing worktrees is a read: it times out alone and another request still goes through', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const listed = client.call({ op: 'worktrees' })
+  const chosen = client.call({ op: 'worktrees', path: '/home/u/repo.worktrees/a' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const read of [listed, chosen]) {
+    await assert.rejects(read, (error: Error) => error instanceof WslReadTimeout && /did not answer in time\. Try again/.test(error.message))
+  }
+  assert.equal(client.closed, false)
+  const again = client.call({ op: 'worktrees' })
+  await flush()
+  answer(4, [{ path: '/home/u/repo.worktrees/a', name: 'a', branch: null }])
+  assert.deepEqual(await again, [{ path: '/home/u/repo.worktrees/a', name: 'a', branch: null }])
+  assert.equal(client.closed, false)
+})
+
 test('an answer nobody asked for closes the channel', async t => {
   const { client, answer, flush } = await connected(t)
   answer(99, null)

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import type { GitRunOptions, GitRunResult } from './git-runner.js'
-import { createLinuxWorktree, WSL_WORKTREE_ROOT_REQUIRED, WSL_WORKTREE_TRUST_REQUIRED, type LinuxWorktreeChecks } from './wsl-linux-worktree.js'
+import { createLinuxWorktree, linuxWorktrees, WSL_WORKTREE_ROOT_REQUIRED, WSL_WORKTREE_TRUST_REQUIRED, type LinuxWorktreeChecks } from './wsl-linux-worktree.js'
 import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 const name = 'desktop-fix-login-abcdef'
@@ -172,5 +172,88 @@ test('with real Git: the worktree and branch exist, no hook runs, and review and
     const parent = realpathSync.native(fixture.repo('super'))
     fixture.plain(parent, 'submodule', 'add', '-q', library, 'lib')
     await assert.rejects(createLinuxWorktree(join(parent, 'lib'), { name: 'desktop-lib-abcdef', timeoutMinutes: 10 }, git, trusted), /unavailable for submodules/)
+  } finally { fixture.cleanup() }
+})
+
+test('existing worktrees are listed as folders Desktop can open, never the workspace itself or the file system root', async () => {
+  const found = (path: string, branch: string | null = 'feature') => ({ root: path, name: path.split('/').at(-1)!, branch })
+  const asked: string[] = []
+  const lookups = {
+    list: async (folder: string) => {
+      asked.push(folder)
+      return [found('/home/u/repo.worktrees/a'), found(root), found('/'), found('relative/b'), found('/home/u/repo.worktrees/c\nd'),
+        found('C:\\wt\\e'), found('/home/u/repo.worktrees/detached', null)]
+    },
+    resolve: async () => { throw new Error('a listing resolves nothing') },
+  }
+  assert.deepEqual(await linuxWorktrees(root, undefined, lookups), [
+    { path: '/home/u/repo.worktrees/a', name: 'a', branch: 'feature' },
+    { path: '/home/u/repo.worktrees/detached', name: 'detached', branch: null },
+  ])
+  assert.deepEqual(asked, [root])
+  assert.deepEqual(await linuxWorktrees(root, undefined, { list: async () => [] }), [])
+})
+
+test('a chosen worktree is checked by itself, and only a Linux folder is looked at', async () => {
+  const asked: [string, string][] = []
+  const lookups = {
+    list: async () => { throw new Error('a choice lists nothing') },
+    resolve: async (folder: string, path: string) => {
+      asked.push([folder, path])
+      // Links are followed: the answer is where the folder really is.
+      return path === '/home/u/link' ? { root: '/home/u/repo.worktrees/real', name: 'real', branch: null }
+        : path === '/home/u/gone' ? null : { root: path, name: 'registered', branch: 'topic' }
+    },
+  }
+  assert.deepEqual(await linuxWorktrees(root, '/home/u/repo.worktrees/a', lookups), [{ path: '/home/u/repo.worktrees/a', name: 'registered', branch: 'topic' }])
+  assert.deepEqual(await linuxWorktrees(root, '/home/u/link', lookups), [{ path: '/home/u/repo.worktrees/real', name: 'real', branch: null }])
+  assert.deepEqual(await linuxWorktrees(root, '/home/u/gone', lookups), [])
+  // The workspace itself is never a worktree to open beside it.
+  assert.deepEqual(await linuxWorktrees(root, root, lookups), [])
+  assert.equal(asked.length, 4)
+  for (const bad of ['', 'relative', 'C:\\wt', '/home/u/../x', '/home/u/a\nb', 42, null, {}]) {
+    assert.deepEqual(await linuxWorktrees(root, bad, lookups), [], JSON.stringify(bad))
+  }
+  assert.equal(asked.length, 4, 'nothing but a Linux folder reaches the file system')
+})
+
+// Linux paths and links again: the rules above use pretend answers on the Windows runners.
+test('with real Git: existing worktrees are found without running Git, from the root, a subfolder or another worktree', { skip: process.platform === 'win32' }, async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  try {
+    const repo = realpathSync.native(fixture.repo('project'))
+    const base = realpathSync.native(fixture.root)
+    const feature = join(base, 'wt', 'feature')
+    const detached = join(base, 'wt', 'detached')
+    fixture.plain(repo, 'worktree', 'add', '-q', '-b', 'feature/login', feature)
+    fixture.plain(repo, 'worktree', 'add', '-q', '--detach', detached)
+    const both = [{ path: detached, name: 'detached', branch: null }, { path: feature, name: 'feature', branch: 'feature/login' }]
+    assert.deepEqual(await linuxWorktrees(repo, undefined), both)
+    // A folder inside the repository lists them too: nothing is checked out, so it need not be the root.
+    mkdirSync(join(repo, 'packages', 'app'), { recursive: true })
+    assert.deepEqual(await linuxWorktrees(join(repo, 'packages', 'app'), undefined), both)
+    // From a worktree: the others, not itself, and not the main checkout.
+    assert.deepEqual(await linuxWorktrees(feature, undefined), [both[0]])
+
+    assert.deepEqual(await linuxWorktrees(repo, feature), [both[1]])
+    assert.deepEqual(await linuxWorktrees(repo, repo), [])
+    assert.deepEqual(await linuxWorktrees(repo, join(base, 'wt')), [])
+    // Another repository's worktree is not this project's.
+    const other = realpathSync.native(fixture.repo('other'))
+    const foreign = join(base, 'wt', 'foreign')
+    fixture.plain(other, 'worktree', 'add', '-q', '-b', 'x', foreign)
+    assert.deepEqual(await linuxWorktrees(repo, foreign), [])
+    assert.deepEqual((await linuxWorktrees(repo, undefined)).map(worktree => worktree.path), [detached, feature])
+
+    // A listed folder that became a link to another worktree answers with that other folder, which Desktop then refuses.
+    const moved = join(base, 'wt', 'feature-moved')
+    renameSync(feature, moved)
+    symlinkSync(detached, feature, 'dir')
+    assert.deepEqual(await linuxWorktrees(repo, feature), [both[0]])
+    rmSync(feature)
+    // A registration whose folder is gone is neither listed nor accepted.
+    assert.deepEqual(await linuxWorktrees(repo, feature), [])
+    assert.deepEqual(await linuxWorktrees(repo, undefined), [both[0]])
   } finally { fixture.cleanup() }
 })

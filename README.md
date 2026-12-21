@@ -1119,8 +1119,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   and a branch of the same name with Linux Git, in `<repository>.worktrees` next to the main checkout, and opens it
   as a separate WSL workspace with the project’s session settings and reviewers. The session starts there. The
   workspace must be the repository root, and repository Git settings that need review must be reviewed in the Git
-  panel first. The new workspace asks for that review again. To use an existing worktree, open its folder with
-  **Add workspace → WSL**. Desktop does not remove these worktrees: remove the workspace, then run
+  panel first. The new workspace asks for that review again.
+
+  **Start in** also lists the repository’s existing linked worktrees, up to 50, by branch. Choosing one opens that
+  folder as a separate WSL workspace with the project’s session settings and reviewers, and starts the session
+  there on whatever it has checked out. A worktree that already has a workspace is marked **open as** with the
+  workspace’s name: the session starts in that workspace with its own settings, which can differ from the
+  project’s. The list is read from the files Git keeps, without running Git, so it needs no review and the
+  workspace can be a folder inside the repository. Worktrees of a bare repository or of one with a separate Git
+  directory are not listed. Open such a folder with **Add workspace → WSL**.
+
+  Desktop does not remove any of these worktrees: remove the workspace, then run
   `git worktree remove <path>` and delete the branch in a WSL terminal. A checkout that times out or is interrupted
   can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
   `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
