@@ -429,8 +429,9 @@ export class WslClient {
     try {
       await (this.connecting ??= this.start())
       if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
-      // Reads that timed out may still be running in Linux, so they count against the limit until answered.
-      if (this.pending.size + this.expired.size >= 128) throw new Error('WSL is busy. Try again.')
+      // Reads that timed out may still be running in Linux, so they count against the limit until answered. The list of
+      // session worktrees is not held back by it: it takes folders away from requests that are already waiting there.
+      if (request.op !== 'session-worktrees' && this.pending.size + this.expired.size >= 128) throw new Error('WSL is busy. Try again.')
       const id = ++this.nextId
       const frame = encodeFrame({ id, request })
       beforeSend?.()

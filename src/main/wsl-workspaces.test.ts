@@ -366,6 +366,28 @@ test('the worker is told which worktrees the sessions run in before the Git requ
   } finally { cleanup() }
 })
 
+test('a closed tab\'s worktree is withdrawn from a worker that has as many requests waiting as it may', async () => {
+  const { wsl, state, of, cleanup } = rig(request => {
+    if (request.op !== 'git') return null
+    return request.channel === 'open' ? { repos: [] } : HOLD
+  })
+  try {
+    state.listed = [worktree]
+    await wsl.git(profileId, 7, 'open', [profileId])
+    const worker = of(wsl.forProfile(profileId)).workers[0]!
+    const status = () => Promise.resolve(wsl.git(profileId, 7, 'status', [profileId, 'r']))
+    for (let index = 0; index < 128; index++) void status().catch(() => {})
+    await flush()
+    assert.equal(ops(worker).filter(op => op === 'git:status').length, 128)
+    await assert.rejects(status(), /WSL is busy/)
+    // One of the waiting requests may be a write in the worktree whose tab now closes.
+    state.listed = []
+    wsl.sessionWorktreesChanged(profileId)
+    await flush(); await flush()
+    assert.deepEqual(worker.requests.at(-1), { op: 'session-worktrees', paths: [] })
+  } finally { cleanup() }
+})
+
 test('a discard is told no session is working only while the worker holds the current worktree list', async () => {
   let mode: 'answer' | 'hold' | 'refuse' = 'answer'
   let discardId = 0

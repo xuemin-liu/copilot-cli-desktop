@@ -974,13 +974,31 @@ export class GitService {
     this.repoFor(this.projectFor(subscriberId, profileId), repoId).writeAbort?.abort()
   }
 
+  /**
+   * The last thing before a command that changes something starts. A session worktree stops being the project's when its
+   * last session closes, and that can happen during any check that comes before a write, however late. So ownership is
+   * asked once more after all of them, with nothing awaited between the answer and the command.
+   */
+  private async requireOwned(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime): Promise<void> {
+    if (await this.ownedWorktree(repo)) return
+    project.view = this.buildView(project, runtime)
+    this.publish(project)
+    throw new Error(repo.error ?? 'This repository is not available')
+  }
+
+  /** Every command of the panel that writes, to the folder, its repository or a remote, starts here. */
+  private async runChange(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions): Promise<GitRunResult> {
+    await this.requireOwned(project, repo, runtime)
+    return runtime.runner.run(options)
+  }
+
   /** git takes `index.lock` for the duration of a write; another process (Copilot, a hook) may hold it for a moment. */
-  private async runWithLockWait(runtime: GitRuntime, options: GitRunOptions, before?: () => Promise<void>): Promise<GitRunResult> {
+  private async runWithLockWait(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions, before?: () => Promise<void>): Promise<GitRunResult> {
     const deadline = Date.now() + (this.options.lockWaitMs ?? 10_000)
     for (;;) {
       // Whatever the caller checked must still hold at the moment of each attempt, not only before the first wait.
       if (before) await before()
-      const result = await runtime.runner.run(options)
+      const result = await this.runChange(project, repo, runtime, options)
       if (!isIndexLockFailure(result) || Date.now() >= deadline || options.signal?.aborted) return result
       await new Promise(resolve => setTimeout(resolve, this.options.lockPollMs ?? 400))
     }
@@ -1132,7 +1150,7 @@ export class GitService {
       const environment = { sshBatchMode: sshCommand.exitCode === 1, extra: { GIT_ALLOW_PROTOCOL: ALLOWED_PROTOCOLS } }
       const emit = this.emitter(subscriberId, profileId, repoId, operation)
       const network = (args: string[]): Promise<GitRunResult> =>
-        runtime.runner.run({ cwd: root, kind: 'network', disableHooks: true, args, signal, environment, timeoutMs: 120_000, onOutput: emit })
+        this.runChange(project, repo, runtime, { cwd: root, kind: 'network', disableHooks: true, args, signal, environment, timeoutMs: 120_000, onOutput: emit })
 
       const syncFailure = async (result: GitRunResult): Promise<GitOperationResult> => {
         const status = await this.statusAfterWrite(project, repo)
@@ -1153,7 +1171,7 @@ export class GitService {
       if (operation === 'pull') {
         const fetched = await network(fetchArgs(remote))
         if (!gitSucceeded(fetched)) return syncFailure(fetched)
-        const merged = await this.runWithLockWait(runtime, {
+        const merged = await this.runWithLockWait(project, repo, runtime, {
           cwd: root, kind: 'write', disableHooks: true, args: fastForwardArgs(upstreamRef ?? ''), signal, timeoutMs: 120_000, onOutput: emit,
         }, async () => {
           await this.requireGate(project, repo, runtime, signal)
@@ -1175,8 +1193,9 @@ export class GitService {
       if (setUpstream) {
         // `push --set-upstream` needs a branch name as its source, so the upstream is written by name once the push has succeeded.
         for (const args of upstreamConfigArgs(head, remote, remoteBranch)) {
-          const written = await runtime.runner.run({ cwd: root, kind: 'write', disableHooks: true, args, signal, timeoutMs: 15_000 })
-          if (!gitSucceeded(written)) { upstreamNote = ' The branch was pushed, but its upstream could not be saved; set it in a terminal.'; break }
+          // The push is done either way: a folder that stopped being the project's meanwhile only loses the saved upstream.
+          const written = await this.runChange(project, repo, runtime, { cwd: root, kind: 'write', disableHooks: true, args, signal, timeoutMs: 15_000 }).catch(() => null)
+          if (!written || !gitSucceeded(written)) { upstreamNote = ' The branch was pushed, but its upstream could not be saved; set it in a terminal.'; break }
         }
       }
       const status = await this.statusAfterWrite(project, repo)
@@ -1471,9 +1490,9 @@ export class GitService {
           await this.requireGate(project, repo, runtime, signal)
           await checkProof(checked)
           // A lock wait would age the live GitHub proof. Leave the checkout for a fresh manual attempt.
-          result = await runtime.runner.run(command)
+          result = await this.runChange(project, repo, runtime, command)
         } else {
-          result = await this.runWithLockWait(runtime, command, async () => {
+          result = await this.runWithLockWait(project, repo, runtime, command, async () => {
             await this.requireGate(project, repo, runtime, signal)
             await checkLocal(checked)
           })
@@ -1567,7 +1586,7 @@ export class GitService {
       const emit = this.emitter(subscriberId, profileId, repoId, 'switch')
       let result: GitRunResult
       try {
-        result = await this.runWithLockWait(runtime, {
+        result = await this.runWithLockWait(project, repo, runtime, {
           cwd: root, kind: 'write', disableHooks: true, args: kind === 'create' ? createBranchArgs(name) : switchArgs(name), signal, timeoutMs: 120_000, onOutput: emit,
         }, async () => {
           // A confirmation window can stay open for a long time, and a lock wait for seconds: before every attempt it must still be the
@@ -1704,7 +1723,7 @@ export class GitService {
         let kept: Snapshot | null = null
         let result: GitRunResult
         try {
-          result = await this.runWithLockWait(runtime, {
+          result = await this.runWithLockWait(project, repo, runtime, {
             cwd: root, kind: 'write', disableHooks: true, args: restoreArgs(), stdin: `${tracked.join('\0')}\0`, signal, timeoutMs: 120_000,
             onOutput: this.emitter(subscriberId, profileId, repoId, 'discard'),
           }, async () => {
@@ -1758,9 +1777,10 @@ export class GitService {
       for (const path of untracked) {
         const busyNow = await working()
         if (busyNow) { problems.push(`${busyNow.message.split('.')[0]}`); break }
-        if (!await this.ownedWorktree(repo)) { problems.push(repo.error ?? 'This repository is not available'); break }
         const verdict = await checkTrashable(root, path)
         if (!verdict.ok) { problems.push(verdict.reason); continue }
+        // Last of all, as before every write: the worktree's last session can have closed during the checks above.
+        if (!await this.ownedWorktree(repo)) { problems.push(repo.error ?? 'This repository is not available'); break }
         try {
           signal.throwIfAborted()
           if (recovery) await recovery.move(root, verdict.absolute, signal)
@@ -1814,7 +1834,7 @@ export class GitService {
       const entries = this.writableEntries(repo, entryIds, generation, operation)
       const paths = [...new Set(entries.flatMap(entry => operation === 'unstage' && entry.originalPath ? [entry.path, entry.originalPath] : [entry.path]))]
       const root = repo.discovered.root
-      const result = await this.runWithLockWait(runtime, {
+      const result = await this.runWithLockWait(project, repo, runtime, {
         cwd: root, kind: 'write', disableHooks: true, signal, timeoutMs: 120_000,
         args: operation === 'stage' ? stageArgs() : unstageArgs(repo.status?.branch.oid != null),
         stdin: `${paths.join('\0')}\0`,
@@ -1996,6 +2016,7 @@ export class GitService {
         if (selected && approvalHead) {
           const done = await commitSelectedIndex({
             runner: runtime.runner, root, expected: approvalHead, entries: selected, message, signal, onOutput, validate,
+            beforeCommit: () => this.requireOwned(project, repo, runtime),
             validateRepository: recoverySignal => this.requireGate(project, repo, runtime, recoverySignal),
           })
           const fresh = await this.statusAfterWrite(project, repo).catch(() => null)
@@ -2016,7 +2037,7 @@ export class GitService {
               : fresh ? undefined : 'Git status could not be refreshed. Review the staged files before your next commit.'),
           })
         }
-        result = await this.runWithLockWait(runtime, {
+        result = await this.runWithLockWait(project, repo, runtime, {
           cwd: root, kind: 'write', args: commitArgs(amend !== null, headIsEmpty), stdin: message, signal, timeoutMs: 600_000, onOutput,
         }, validate)
       } catch (error) {

@@ -3035,6 +3035,136 @@ shardedTest('staging in a WSL session worktree stops when its last session close
   assert.equal(h.fixture.plain(task, 'diff', '--cached', '--name-only').trim(), '', 'nothing was staged')
 })
 
+/**
+ * A WSL workspace's panel with one linked worktree that a session runs in, as the Linux worker sets it up. `prepare` changes
+ * files in the worktree before the panel opens. `close` is the worktree's last tab closing: the folder leaves the list.
+ */
+async function sessionWorktreePanel(t: test.TestContext, files: Record<string, string>, prepare: (task: string, f: GitFixture) => void) {
+  const state = { reported: [] as string[], workspace: '' }
+  const h = await harness(t, (f, project) => committed(f, project, files), {
+    sessionWorktrees: () => state.reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(state.workspace, () => state.reported)(folder),
+  })
+  state.workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  prepare(task, h.fixture)
+  state.reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  assert.equal(repo.relativePath, task)
+  const inTask = (run: GitRunOptions): boolean => run.cwd === task
+  return {
+    h, task, repoId: repo.id, inTask,
+    close: () => { state.reported = [] },
+    status: () => h.service.getStatus(SUBSCRIBER, PROFILE, repo.id),
+    git: (...args: string[]) => h.fixture.plain(task, ...args).trim(),
+  }
+}
+
+/** What a write that must not happen answered: its refusal, whether it came as a result or as an error. */
+async function refusal(write: () => Promise<{ ok: boolean; message: string }>): Promise<string> {
+  try {
+    const result = await write()
+    assert.equal(result.ok, false, `the write went through: ${result.message}`)
+    return result.message
+  } catch (error) {
+    if (error instanceof assert.AssertionError) throw error
+    return (error as Error).message
+  }
+}
+
+for (const operation of ['stage', 'unstage'] as const) {
+  shardedTest(`${operation === 'stage' ? 'staging' : 'unstaging'} in a WSL session worktree stops when its last session closes during the last settings check`, { skip }, async (t) => {
+    const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, (task, f) => {
+      writeFileSync(join(task, 'f0.txt'), '0\n')
+      writeFileSync(join(task, 'f1.txt'), '1\n')
+      if (operation === 'unstage') f.plain(task, 'add', '.')
+    })
+    const { h, repoId } = panel
+    const change = (ids: string[], generation: number) => h.service[operation](SUBSCRIBER, PROFILE, repoId, ids, generation)
+    const staged = () => panel.git('diff', '--cached', '--name-only').split('\n').filter(Boolean).sort()
+
+    // While the session stays open the write goes through.
+    const first = await panel.status()
+    const done = await change([idOf(first, 'f0.txt')], first.generation)
+    assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
+    assert.deepEqual(staged(), operation === 'stage' ? ['f0.txt'] : ['f1.txt'])
+
+    // The index is not locked, so there is one attempt. Its settings check is the one that follows the worktree's fresh
+    // status read, and the tab closes while that check reads the repository's config: after the folder was last found
+    // to be owned. A worktree's settings are its repository's, so that read does not run in the worktree's folder.
+    const current = await panel.status()
+    let refreshed = false
+    let closed = false
+    h.afterCommand(run => {
+      if (panel.inTask(run) && run.args.includes('status')) refreshed = true
+      return refreshed && run.args.includes('extensions.worktreeConfig')
+    }, () => { closed = true; panel.close() })
+    const writes = h.runs.filter(run => run.kind === 'write' && panel.inTask(run)).length
+    assert.match(await refusal(() => change([idOf(current, 'f1.txt')], current.generation)), /no longer a worktree of its repository/)
+    assert.equal(closed, true, 'the tab closed during the settings check')
+    assert.equal(h.runs.filter(run => run.kind === 'write' && panel.inTask(run)).length, writes, 'Git was not asked to write')
+    assert.deepEqual(staged(), operation === 'stage' ? ['f0.txt'] : ['f1.txt'], 'the index is as it was')
+  })
+}
+
+for (const mode of ['whole', 'selected'] as const) {
+  shardedTest(`a ${mode === 'selected' ? 'commit of selected files' : 'commit'} in a WSL session worktree stops when its last session closes during the last checks`, { skip }, async (t) => {
+    const marker = join(tmpdir(), `git-hook-session-worktree-${mode}-${process.pid}.marker`)
+    rmSync(marker, { force: true })
+    t.after(() => rmSync(marker, { force: true }))
+    const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n', 'b.txt': 'bee\n' }, (task, f) => {
+      writeFileSync(join(task, 'a.txt'), 'two\n')
+      f.plain(task, 'add', 'a.txt')
+      writeFileSync(join(task, 'b.txt'), 'buzz\n')
+    })
+    const { h, repoId } = panel
+    // A linked worktree runs the hooks of the repository it belongs to.
+    hookFile(h.project, 'pre-commit', `echo ran >> "${shellPath(marker)}"`)
+    const isStagedRead = (run: GitRunOptions): boolean => panel.inTask(run) && run.args.includes('--cached') && run.args.includes('--raw')
+    const commit = async (path: string, hash: string | null) => {
+      const current = await panel.status()
+      return mode === 'whole'
+        ? h.service.commit(SUBSCRIBER, PROFILE, repoId, `change ${path}`, current.generation, hash)
+        : h.service.commitSelected(SUBSCRIBER, PROFILE, repoId, [idOf(current, path)], `change ${path}`, current.generation, hash, { branch: current.summary.branch, headOid: current.summary.headOid })
+    }
+
+    // While the session stays open: the hook is approved once, runs, and the commit is made.
+    const asked = await commit('a.txt', null)
+    assert.deepEqual([asked.ok, asked.reason], [false, 'hooks-need-approval'], asked.message)
+    const from = h.runs.length
+    const made = await commit('a.txt', asked.hooksHash)
+    assert.equal(made.ok, true, `${made.reason}: ${made.message}`)
+    assert.equal(existsSync(marker), true, 'the approved hook ran')
+    // How often the staged contents are read before Git is started: the last of these reads is the last check of all.
+    const reads = h.runs.slice(from, h.runs.findIndex((run, index) => index >= from && run.kind === 'write' && run.args.includes('commit'))).filter(isStagedRead).length
+    assert.ok(reads >= 2, `the staged contents are read again before the commit: ${reads}`)
+    rmSync(marker, { force: true })
+
+    const next = await panel.status()
+    const stagedNext = await h.service.stage(SUBSCRIBER, PROFILE, repoId, [idOf(next, 'b.txt')], next.generation)
+    assert.equal(stagedNext.ok, true, stagedNext.message)
+    const head = panel.git('rev-parse', 'HEAD')
+
+    // The tab closes during the last read before Git is started. A selected commit checks where the index is once more
+    // after that read, so there the tab closes during that check.
+    let seen = 0
+    let closed = false
+    h.afterCommand(run => {
+      if (isStagedRead(run)) seen++
+      if (seen < reads) return false
+      return mode === 'whole' ? isStagedRead(run) : panel.inTask(run) && run.args.includes('--git-path') && run.args.includes('index')
+    }, () => { closed = true; panel.close() })
+    assert.match(await refusal(() => commit('b.txt', asked.hooksHash)), /no longer a worktree of its repository/)
+    assert.equal(closed, true, 'the tab closed during the last check')
+    assert.equal(panel.git('rev-parse', 'HEAD'), head, 'no commit was made')
+    assert.equal(existsSync(marker), false, 'the hook did not run')
+    assert.equal(panel.git('diff', '--cached', '--name-only'), 'b.txt', 'the staged change is still staged')
+  })
+}
+
 shardedTest('discarding in a WSL session worktree stops when its last session closes while the copy is saved', { skip }, async (t) => {
   let reported: string[] = []
   let workspace = ''
