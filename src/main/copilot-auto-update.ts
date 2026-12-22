@@ -1,5 +1,6 @@
+import { createRequire } from 'node:module'
 import { lstat, readFile, readlink, realpath, stat } from 'node:fs/promises'
-import { dirname, join, parse } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 
 export const COPILOT_UPDATE_CHANNELS = ['stable', 'prerelease'] as const
@@ -14,6 +15,68 @@ export interface CopilotAutoUpdateState {
 const MAX_SETTINGS_BYTES = 1024 * 1024
 const MAX_SYMLINK_DEPTH = 40
 const IS_WINDOWS = process.platform === 'win32'
+const WIN_FILE_ATTRIBUTE_DIRECTORY = 0x10
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+const WIN_IO_REPARSE_TAG_MOUNT_POINT = 0xa0000003
+const WIN_IO_REPARSE_TAG_SYMLINK = 0xa000000c
+const WIN_FIND_DATA_SIZE = 592
+const WIN_FIND_DATA_RESERVED0_OFFSET = 36
+
+interface WindowsFindApi {
+  findFirst: (path: string, data: Buffer) => number | bigint
+  findClose: (handle: number | bigint) => boolean
+}
+
+let windowsFindApi: WindowsFindApi | null | undefined
+
+function loadWindowsFindApi(): WindowsFindApi | null {
+  if (!IS_WINDOWS) return null
+  if (windowsFindApi !== undefined) return windowsFindApi
+  try {
+    const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
+    const kernel32 = koffi.load('kernel32.dll')
+    windowsFindApi = {
+      findFirst: kernel32.func('intptr __stdcall FindFirstFileW(str16 path, _Out_ uint8_t *data)'),
+      findClose: kernel32.func('bool __stdcall FindClose(intptr handle)'),
+    }
+  } catch {
+    windowsFindApi = null
+  }
+  return windowsFindApi
+}
+
+function toWin32QueryPath(value: string): string {
+  const trimmed = value.replace(/[\\/]+$/, '')
+  if (!trimmed || trimmed.startsWith('\\\\?\\')) return trimmed
+  if (trimmed.startsWith('\\\\')) return `\\\\?\\UNC\\${trimmed.slice(2)}`
+  return `\\\\?\\${trimmed}`
+}
+
+interface WindowsReparseInfo {
+  isDirectory: boolean
+  isReparsePoint: boolean
+  reparseTag: number | null
+}
+
+function inspectWindowsPath(path: string): WindowsReparseInfo | null {
+  const api = loadWindowsFindApi()
+  if (!api) return null
+  const queryPath = toWin32QueryPath(resolve(path))
+  const data = Buffer.alloc(WIN_FIND_DATA_SIZE)
+  const handle = api.findFirst(queryPath, data)
+  if (handle === -1 || handle === -1n) return null
+  try {
+    const attributes = data.readUInt32LE(0)
+    const isReparsePoint = (attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) !== 0
+    return {
+      isDirectory: (attributes & WIN_FILE_ATTRIBUTE_DIRECTORY) !== 0,
+      isReparsePoint,
+      reparseTag: isReparsePoint ? data.readUInt32LE(WIN_FIND_DATA_RESERVED0_OFFSET) : null,
+    }
+  } finally {
+    api.findClose(handle)
+  }
+}
 
 export function isCopilotUpdateChannel(value: unknown): value is CopilotUpdateChannel {
   return COPILOT_UPDATE_CHANNELS.includes(value as CopilotUpdateChannel)
@@ -35,43 +98,152 @@ function fsError(code: string, message: string, path: string): NodeJS.ErrnoExcep
   return error
 }
 
-function endsWithPathSeparator(value: string): boolean {
-  return value.endsWith('/') || (IS_WINDOWS && value.endsWith('\\'))
+function endsWithPathSeparator(value: string, windows = IS_WINDOWS): boolean {
+  return value.endsWith('/') || (windows && value.endsWith('\\'))
 }
 
-function splitPathSegments(value: string): string[] {
-  return (IS_WINDOWS ? value.split(/[\\/]+/) : value.split(/\/+/)).filter(Boolean)
+function splitPathSegments(value: string, windows = IS_WINDOWS): string[] {
+  return (windows ? value.split(/[\\/]+/) : value.split(/\/+/)).filter(Boolean)
 }
 
-function parseLinkTarget(
-  rawTarget: string,
-  parentDir: string,
-): { baseDir: string; segments: string[]; absolute: boolean } {
-  if (IS_WINDOWS && /^[a-zA-Z]:(?![\\/])/.test(rawTarget)) {
-    throw fsError('EINVAL', `Unsupported drive-relative symlink target: ${rawTarget}`, rawTarget)
-  }
-  if (IS_WINDOWS) {
-    const extendedUnc = /^\\\\\?\\UNC\\[^\\/]+\\[^\\/]+(?:[\\/]|$)/i.exec(rawTarget)
+/** Match the root prefix of a path, preserving Windows extended-length UNC roots (`\\?\UNC\server\share\`). */
+export function matchPathRoot(value: string, windows = IS_WINDOWS): { root: string; prefixLength: number } {
+  if (windows) {
+    const extendedUnc = /^\\\\\?\\UNC\\[^\\/]+\\[^\\/]+(?:[\\/]|$)/i.exec(value)
     if (extendedUnc) {
       const matched = extendedUnc[0]
       const root = matched.endsWith('\\') || matched.endsWith('/') ? matched : `${matched}\\`
-      return { baseDir: root, segments: splitPathSegments(rawTarget.slice(matched.length)), absolute: true }
+      return { root, prefixLength: matched.length }
+    }
+    const extendedDrive = /^\\\\\?\\[a-zA-Z]:[\\/]/i.exec(value)
+    if (extendedDrive) {
+      return { root: extendedDrive[0], prefixLength: extendedDrive[0].length }
+    }
+    const unc = /^\\\\[^\\/]+\\[^\\/]+(?:[\\/]|$)/.exec(value)
+    if (unc) {
+      const matched = unc[0]
+      const root = matched.endsWith('\\') || matched.endsWith('/') ? matched : `${matched}\\`
+      return { root, prefixLength: matched.length }
+    }
+    const drive = /^[a-zA-Z]:[\\/]/.exec(value)
+    if (drive) {
+      return { root: drive[0], prefixLength: drive[0].length }
+    }
+    if (value.startsWith('\\') || value.startsWith('/')) {
+      return { root: value.slice(0, 1), prefixLength: 1 }
+    }
+    return { root: '', prefixLength: 0 }
+  }
+  const parsedRoot = parse(value).root
+  return { root: parsedRoot, prefixLength: parsedRoot.length }
+}
+
+/** Step to the parent directory without ascending above the path root (including `\\?\UNC\server\share\`). */
+export function parentDirectoryClamped(dir: string, windows = IS_WINDOWS): string {
+  const { root } = matchPathRoot(dir, windows)
+  if (!root) return dirname(dir)
+  const normalizedDir = dir.replace(windows ? /[\\/]+$/ : /\/+$/, '')
+  const normalizedRoot = root.replace(windows ? /[\\/]+$/ : /\/+$/, '')
+  if (windows ? normalizedDir.toLowerCase() === normalizedRoot.toLowerCase() : normalizedDir === normalizedRoot) {
+    return root
+  }
+  const lastSep = windows ? Math.max(normalizedDir.lastIndexOf('\\'), normalizedDir.lastIndexOf('/')) : normalizedDir.lastIndexOf('/')
+  if (lastSep < root.length) return root
+  return normalizedDir.slice(0, lastSep)
+}
+
+function collapseWindowsDotDot(segments: string[], absolute: boolean): string[] {
+  const out: string[] = []
+  for (const segment of segments) {
+    if (segment === '.') continue
+    if (segment === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop()
+      else if (!absolute) out.push('..')
+    } else {
+      out.push(segment)
     }
   }
-  const parsed = parse(rawTarget)
-  if (!parsed.root) {
-    return { baseDir: parentDir, segments: splitPathSegments(rawTarget), absolute: false }
+  return out
+}
+
+export function parseLinkTarget(
+  rawTarget: string,
+  parentDir: string,
+  windows = IS_WINDOWS,
+): { baseDir: string; segments: string[]; absolute: boolean } {
+  if (windows && /^[a-zA-Z]:(?![\\/])/.test(rawTarget)) {
+    throw fsError('EINVAL', `Unsupported drive-relative symlink target: ${rawTarget}`, rawTarget)
   }
-  const root = IS_WINDOWS && (parsed.root === '\\' || parsed.root === '/')
-    ? parse(parentDir).root
-    : parsed.root
-  return { baseDir: root, segments: splitPathSegments(rawTarget.slice(parsed.root.length)), absolute: true }
+  const matched = matchPathRoot(rawTarget, windows)
+  if (!matched.root) {
+    return { baseDir: parentDir, segments: splitPathSegments(rawTarget, windows), absolute: false }
+  }
+  const root = windows && (matched.root === '\\' || matched.root === '/')
+    ? matchPathRoot(parentDir, true).root
+    : matched.root
+  return { baseDir: root, segments: splitPathSegments(rawTarget.slice(matched.prefixLength), windows), absolute: true }
+}
+
+/**
+ * Resolve the parent directory of a Windows symbolic link while matching Win32 traversal:
+ * expand directory symlinks (`IO_REPARSE_TAG_SYMLINK`), but keep directory junctions
+ * (`IO_REPARSE_TAG_MOUNT_POINT`) logical because Win32 resolves relative `..` lexically
+ * across junctions.
+ */
+async function resolveWindowsParentDir(
+  parentPath: string,
+  rootPath: string,
+  hopsState: { count: number },
+): Promise<string> {
+  const absoluteParent = resolve(parentPath)
+  const matched = matchPathRoot(absoluteParent, true)
+  let dir = matched.root
+  const queue = splitPathSegments(absoluteParent.slice(matched.prefixLength), true)
+
+  while (queue.length > 0) {
+    const segment = queue.shift()!
+    if (segment === '.') continue
+    if (segment === '..') {
+      dir = parentDirectoryClamped(dir, true)
+      continue
+    }
+    const next = join(dir, segment)
+    const info = inspectWindowsPath(next)
+    if (!info) {
+      throw fsError('EPERM', `Unable to inspect Windows directory component: ${next}`, next)
+    }
+    if (!info.isReparsePoint || info.reparseTag === WIN_IO_REPARSE_TAG_MOUNT_POINT) {
+      dir = next
+      continue
+    }
+    if (info.reparseTag !== WIN_IO_REPARSE_TAG_SYMLINK) {
+      throw fsError('EPERM', `Unsupported Windows reparse point in settings path: ${next}`, next)
+    }
+    if (hopsState.count >= MAX_SYMLINK_DEPTH) {
+      throw fsError('ELOOP', `Too many levels of symbolic links while resolving ${rootPath}`, next)
+    }
+    hopsState.count += 1
+    const subTarget = await readlink(next)
+    if (!subTarget) {
+      throw fsError('ENOENT', `Empty symbolic link target: ${next}`, next)
+    }
+    const parsedSub = parseLinkTarget(subTarget, dir, true)
+    const normalizedSub = subTarget.startsWith('\\\\?\\')
+      ? parsedSub.segments
+      : collapseWindowsDotDot(parsedSub.segments, parsedSub.absolute)
+    if (parsedSub.absolute) {
+      dir = parsedSub.baseDir
+    }
+    queue.unshift(...normalizedSub)
+  }
+
+  return dir
 }
 
 /** Resolve symbolic links so atomic rewrites update the link target rather than replacing the link. */
 async function resolveSettingsWritePath(path: string): Promise<string> {
   let current = path
-  let hops = 0
+  const hopsState = { count: 0 }
 
   while (true) {
     try {
@@ -89,26 +261,43 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
     }
     if (!info.isSymbolicLink()) return current
 
-    if (hops >= MAX_SYMLINK_DEPTH) {
+    if (IS_WINDOWS) {
+      const winInfo = inspectWindowsPath(current)
+      if (!winInfo) {
+        throw fsError('EPERM', `Unable to inspect Windows symbolic link: ${current}`, current)
+      }
+      if (winInfo.isDirectory) {
+        throw fsError('EISDIR', `Copilot settings link points to a directory: ${current}`, current)
+      }
+    }
+
+    if (hopsState.count >= MAX_SYMLINK_DEPTH) {
       throw fsError('ELOOP', `Too many levels of symbolic links while resolving ${path}`, current)
     }
-    hops += 1
+    hopsState.count += 1
 
     const rawTarget = await readlink(current)
     if (!rawTarget || endsWithPathSeparator(rawTarget)) {
       throw fsError('EISDIR', `Copilot settings link points to a directory: ${current}`, current)
     }
 
-    const parentDir = await realpath(dirname(current))
-    const { baseDir, segments } = parseLinkTarget(rawTarget, parentDir)
-    const finalLeaf = segments.pop()
+    const parentDir = IS_WINDOWS
+      ? await resolveWindowsParentDir(dirname(current), path, hopsState)
+      : await realpath(dirname(current))
+    const parsedTarget = parseLinkTarget(rawTarget, parentDir)
+    const rawSegments = [...parsedTarget.segments]
+    const finalLeaf = rawSegments.pop()
     if (!finalLeaf || finalLeaf === '.' || finalLeaf === '..') {
       throw fsError('EISDIR', `Copilot settings link points to a directory: ${current}`, current)
     }
 
-    let dir = baseDir
+    const dirSegments = IS_WINDOWS && !rawTarget.startsWith('\\\\?\\')
+      ? collapseWindowsDotDot(rawSegments, parsedTarget.absolute)
+      : rawSegments
+
+    let dir = parsedTarget.baseDir
     let missingTail = false
-    const queue = [...segments]
+    const queue = [...dirSegments]
     while (queue.length > 0) {
       const segment = queue.shift()!
       if (segment === '.') continue
@@ -116,12 +305,63 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
         if (missingTail) {
           throw fsError('ENOENT', `Cannot traverse parent directory through missing path: ${dir}`, dir)
         }
-        dir = dirname(dir)
+        dir = parentDirectoryClamped(dir)
         continue
       }
       const next = join(dir, segment)
       if (missingTail) {
         dir = next
+        continue
+      }
+      if (IS_WINDOWS) {
+        let segLstat
+        try {
+          segLstat = await lstat(next)
+        } catch (lstatError) {
+          if (isEnoent(lstatError)) {
+            missingTail = true
+            dir = next
+            continue
+          }
+          throw lstatError
+        }
+        if (!segLstat.isSymbolicLink()) {
+          if (!segLstat.isDirectory()) {
+            throw fsError('ENOTDIR', `Not a directory: ${next}`, next)
+          }
+          dir = next
+          continue
+        }
+        const winSeg = inspectWindowsPath(next)
+        if (!winSeg) {
+          throw fsError('EPERM', `Unable to inspect Windows directory link: ${next}`, next)
+        }
+        if (!winSeg.isDirectory) {
+          throw fsError('ENOTDIR', `Not a directory: ${next}`, next)
+        }
+        if (winSeg.reparseTag === WIN_IO_REPARSE_TAG_MOUNT_POINT) {
+          dir = next
+          continue
+        }
+        if (winSeg.reparseTag !== WIN_IO_REPARSE_TAG_SYMLINK) {
+          throw fsError('EPERM', `Unsupported Windows reparse point in settings path: ${next}`, next)
+        }
+        if (hopsState.count >= MAX_SYMLINK_DEPTH) {
+          throw fsError('ELOOP', `Too many levels of symbolic links while resolving ${path}`, next)
+        }
+        hopsState.count += 1
+        const subTarget = await readlink(next)
+        if (!subTarget) {
+          throw fsError('ENOENT', `Empty symbolic link target: ${next}`, next)
+        }
+        const parsedSub = parseLinkTarget(subTarget, dir, true)
+        const normalizedSub = subTarget.startsWith('\\\\?\\')
+          ? parsedSub.segments
+          : collapseWindowsDotDot(parsedSub.segments, parsedSub.absolute)
+        if (parsedSub.absolute) {
+          dir = parsedSub.baseDir
+        }
+        queue.unshift(...normalizedSub)
         continue
       }
       try {
@@ -150,10 +390,10 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
           dir = next
           continue
         }
-        if (hops >= MAX_SYMLINK_DEPTH) {
+        if (hopsState.count >= MAX_SYMLINK_DEPTH) {
           throw fsError('ELOOP', `Too many levels of symbolic links while resolving ${path}`, next)
         }
-        hops += 1
+        hopsState.count += 1
         const subTarget = await readlink(next)
         if (!subTarget) {
           throw fsError('ENOENT', `Empty symbolic link target: ${next}`, next)

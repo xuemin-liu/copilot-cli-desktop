@@ -6,6 +6,9 @@ import test, { type TestContext } from 'node:test'
 import {
   effectiveCopilotAutoUpdate,
   isCopilotUpdateChannel,
+  matchPathRoot,
+  parentDirectoryClamped,
+  parseLinkTarget,
   readCopilotAutoUpdate,
   writeCopilotAutoUpdate,
 } from './copilot-auto-update.js'
@@ -258,8 +261,10 @@ test('dangling symlinks with directory intent or traversal through missing dirs 
       // On Windows, Win32 collapses missing-dir/.. to the existing parent directory,
       // causing realpath on the file symlink to reject with EPERM before dangling fallback.
       ['final-dotdot.json', 'missing-dir/..', process.platform === 'win32' ? ['EISDIR', 'EPERM'] : ['EISDIR']],
-      ['missing-parent-dotdot.json', 'missing-dir/../prefs.json', ['ENOENT']],
     ]
+    if (process.platform !== 'win32') {
+      cases.push(['missing-parent-dotdot.json', 'missing-dir/../prefs.json', ['ENOENT']])
+    }
 
     for (const [name, target, expectedCodes] of cases) {
       const link = join(root, name)
@@ -274,6 +279,129 @@ test('dangling symlinks with directory intent or traversal through missing dirs 
     await assert.rejects(() => lstat(join(root, 'missing-dir')), { code: 'ENOENT' })
     await assert.rejects(() => lstat(join(root, 'prefs.json')), { code: 'ENOENT' })
   })
+})
+
+test('Windows dangling symlinks match native lexical .. collapse and junction parent traversal', async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('Windows-specific symlink and junction traversal test')
+    return
+  }
+  await withTempDir(async (root) => {
+    // 1. Intermediate regular directory symlink followed by .. (relative and absolute).
+    const copilotDir = join(root, '.copilot')
+    const dotSub = join(root, 'dotfiles', 'sub')
+    await mkdir(copilotDir, { recursive: true })
+    await mkdir(dotSub, { recursive: true })
+    if (!await createSymlinkOrSkip(t, dotSub, join(copilotDir, 'via'), 'dir')) return
+
+    const physicalSentinel = join(root, 'dotfiles', 'prefs.json')
+    await writeFile(physicalSentinel, JSON.stringify({ sentinel: true }), 'utf8')
+
+    const relLink = join(copilotDir, 'settings.json')
+    if (!await createSymlinkOrSkip(t, 'via\\..\\prefs.json', relLink, 'file')) return
+
+    await writeCopilotAutoUpdate(relLink, false, 'prerelease')
+    assert.equal((await lstat(relLink)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(join(copilotDir, 'prefs.json'), 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(relLink), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+    assert.deepEqual(JSON.parse(await readFile(physicalSentinel, 'utf8')), { sentinel: true })
+
+    // Absolute target containing via\..\abs-prefs.json.
+    const absLink = join(copilotDir, 'abs-settings.json')
+    if (!await createSymlinkOrSkip(t, `${copilotDir}\\via\\..\\abs-prefs.json`, absLink, 'file')) return
+    await writeCopilotAutoUpdate(absLink, false, 'stable')
+    assert.deepEqual(await readCopilotAutoUpdate(absLink), {
+      enabled: false,
+      channel: 'stable',
+      error: null,
+    })
+    assert.deepEqual(JSON.parse(await readFile(join(copilotDir, 'abs-prefs.json'), 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'stable',
+    })
+
+    // 2. Junction parent + relative .. resolves lexically across the junction.
+    const realDeep = join(root, 'real', 'deep', 'sub')
+    await mkdir(realDeep, { recursive: true })
+    const juncParent = join(root, 'junc-parent')
+    await symlink(join(root, 'real', 'deep'), juncParent, 'junction')
+    const realSentinel = join(root, 'real', 'junc-prefs.json')
+    await writeFile(realSentinel, JSON.stringify({ sentinel: 'real' }), 'utf8')
+
+    const juncChildLink = join(juncParent, 'sub', 'settings.json')
+    if (!await createSymlinkOrSkip(t, '..\\..\\junc-prefs.json', juncChildLink, 'file')) return
+
+    await writeCopilotAutoUpdate(juncChildLink, false, 'prerelease')
+    assert.equal((await lstat(juncChildLink)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(join(root, 'junc-prefs.json'), 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(juncChildLink), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+    assert.deepEqual(JSON.parse(await readFile(realSentinel, 'utf8')), { sentinel: 'real' })
+  })
+})
+
+test('Windows dangling directory links (junction and dir symlink) are rejected without creating a file', async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('Windows-specific directory reparse attribute check')
+    return
+  }
+  await withTempDir(async (root) => {
+    const missingForJunc = join(root, 'missing-junction-target')
+    const juncLink = join(root, 'settings-junc.json')
+    await symlink(missingForJunc, juncLink, 'junction')
+
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(juncLink, false, 'prerelease'),
+      (error: NodeJS.ErrnoException) => error.code === 'EISDIR',
+    )
+    assert.equal((await lstat(juncLink)).isSymbolicLink(), true)
+    await assert.rejects(() => lstat(missingForJunc), { code: 'ENOENT' })
+
+    const missingForDir = join(root, 'missing-dir-symlink-target')
+    const dirLink = join(root, 'settings-dir.json')
+    if (!await createSymlinkOrSkip(t, missingForDir, dirLink, 'dir')) return
+
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(dirLink, false, 'prerelease'),
+      (error: NodeJS.ErrnoException) => error.code === 'EISDIR',
+    )
+    assert.equal((await lstat(dirLink)).isSymbolicLink(), true)
+    await assert.rejects(() => lstat(missingForDir), { code: 'ENOENT' })
+  })
+})
+
+test('Windows extended-length UNC roots stay intact on root-relative targets and .. clamping', () => {
+  const uncParent = '\\\\?\\UNC\\srv\\shr\\team\\copilot'
+  assert.deepEqual(matchPathRoot(uncParent, true), {
+    root: '\\\\?\\UNC\\srv\\shr\\',
+    prefixLength: 16,
+  })
+  assert.deepEqual(parseLinkTarget('\\dotfiles\\settings.json', uncParent, true), {
+    baseDir: '\\\\?\\UNC\\srv\\shr\\',
+    segments: ['dotfiles', 'settings.json'],
+    absolute: true,
+  })
+  assert.equal(parentDirectoryClamped('\\\\?\\UNC\\srv\\shr\\', true), '\\\\?\\UNC\\srv\\shr\\')
+  assert.equal(parentDirectoryClamped('\\\\?\\UNC\\srv\\shr\\sub', true), '\\\\?\\UNC\\srv\\shr\\')
+  assert.equal(parentDirectoryClamped('\\\\?\\UNC\\srv\\shr\\sub\\nested', true), '\\\\?\\UNC\\srv\\shr\\sub')
+  assert.equal(parentDirectoryClamped('C:\\', true), 'C:\\')
+  assert.equal(parentDirectoryClamped('C:\\sub', true), 'C:\\')
+  assert.equal(parentDirectoryClamped('/', false), '/')
+  assert.equal(parentDirectoryClamped('/sub', false), '/')
+  assert.equal(parentDirectoryClamped('/a/b', false), '/a')
 })
 
 test('circular symlinks and chains deeper than 40 hops reject with ELOOP', async (t) => {
