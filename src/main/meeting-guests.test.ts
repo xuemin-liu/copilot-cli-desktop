@@ -317,6 +317,7 @@ test('verified WSL host and managed MCP reviewer need the full staged and unstag
   const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
     external: true,
     approve: async request => { approved.push(request.command); return true },
+    reviewConsent: opening => ({ share: !!opening.localReview, current: () => true }),
     changes: (_, local) => folderChanges(root, { ...repo, exactRoot: true }, local),
     validateLocal: async (_, patch) => checkLocalAttachment(patch, manifest.head, selectionKey(localReview)),
     reviewers: async () => 'Reviewers starting.',
@@ -331,7 +332,7 @@ test('verified WSL host and managed MCP reviewer need the full staged and unstag
   }
   assert.deepEqual(approved, [])
   assert.match((await send(start)).message, new RegExp(snapshot))
-  assert.deepEqual(approved, ['start', 'share-changes'])
+  assert.deepEqual(approved, ['start'])
   const host = mailbox.seatsOf('K7QF')[0]!
   const reviewer = mailbox.invite('K7QF', 'Codex', null, { managed: true, granted: true }).seat
   group.stage = 'starting'
@@ -382,6 +383,7 @@ test('verified WSL host and managed MCP reviewer need the full staged and unstag
       assert.ok(JSON.parse(verdict.stdout).blockers.includes('staged review pending'))
     }
   }
+  assert.deepEqual(approved, ['start'])
   assert.equal(repo.git('ls-files', '--stage'), index)
 })
 
@@ -794,8 +796,10 @@ test('a delayed WSL local review rechecks the origin on a cache hit and never sh
   const patch = '# Desktop local review v1 ' + snapshot + '\n' + body
   let reads = 0
   let allowed = false
+  const prompts: string[] = []
   const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
-    approve: async request => request.command !== 'share-changes' || allowed,
+    approve: async request => { prompts.push(request.command); return allowed },
+    reviewConsent: () => ({ share: true, current: () => true }),
     reviewers: async () => assert.fail('No reviewers should launch'),
     changes: async () => { reads++; timers.advance(21_000); return patch },
     validateLocal: async (local, text) => {
@@ -806,12 +810,16 @@ test('a delayed WSL local review rechecks the origin on a cache hit and never sh
   const start = () => endpoint.request({ command: 'start', prompt: { intent: 'review-and-fix-local', offset: 1 },
     text: 'Review', topic: 'Local', changes: false, coWork: false, reviewers: true, requireCode: true,
     localReview: { snapshot, untracked: [] } }, new AbortController().signal)
-  assert.match((await start()).message, /declined/)
+  assert.match((await start()).message, /did not allow/)
   assert.equal(reads, 0)
   allowed = true
   assert.match((await start()).message, /Run start again/)
   live.repository += '-other'
   assert.match((await start()).message, /Origin changed/)
+  allowed = false
+  live.repository = pinned.repository
+  assert.match((await start()).message, /did not allow/)
+  assert.deepEqual(prompts, ['start', 'start', 'start'])
   assert.equal(reads, 1)
   assert.deepEqual(hub.views(), [])
   assert.throws(() => checkLocalAttachment(patch, pinned.head, '["extra"]'))
@@ -894,6 +902,112 @@ test('WSL hosting requires live permission, one matching request, and a fresh ho
   assert.deepEqual(interrupted.hub.views(), [])
 })
 
+test('WSL reviewer permission covers updates through closing, with separate permission for added patches', async () => {
+  for (const external of [true, false]) for (const changes of [true, false]) {
+    const { mailbox, deps, start } = wslHost()
+    const prompts: string[] = []
+    let valid = true
+    const endpoint = new WslMeeting(mailbox, { ...deps,
+      post: () => ({ ok: true, message: 'posted' }),
+      retryReviewer: () => ({ ok: true, message: 'retry' }),
+    }, () => ({ title: 'WSL', tag: 'tab' }), {
+      external,
+      approve: async request => { prompts.push(request.command); return true },
+      reviewConsent: opening => ({ share: opening.changes, current: () => valid }),
+      changes: async () => 'patch',
+      reviewers: async () => 'Ready',
+    })
+    const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
+    const opening = { ...start, changes, reviewers: true, prompt: { intent: external ? 'confirm' : 'review-meeting', offset: 1 } }
+    assert.equal((await send(opening)).ok, true)
+    const round = { command: 'round', text: 'Check', changes: true }
+    const retry = { command: 'retry-reviewer', seatId: 'one' }
+    const close = { command: 'propose-close', text: 'Done', changes: false }
+    for (const action of [round, round, retry, close]) {
+      const response = await send(action)
+      assert.ok(response.ok, response.message)
+    }
+    valid = false
+    for (const action of [round, retry, close]) assert.match((await send(action)).message, /permission changed/)
+    assert.equal((await send({ command: 'end' })).ok, true)
+    assert.deepEqual(prompts, changes ? ['start'] : ['start', 'share-changes'])
+    assert.equal((await send({ ...opening, prompt: { ...opening.prompt, offset: 2 } })).ok, false)
+    assert.equal(prompts.at(-1), 'start')
+    endpoint.close()
+  }
+})
+
+test('unattended WSL reviews can add a patch later but must validate cached reads until posting', async () => {
+  const { mailbox, deps, start } = wslHost()
+  let current = true
+  const asked: string[] = []
+  let posted = 0, validated = 0
+  const endpoint = new WslMeeting(mailbox, { ...deps, post: () => {
+    posted++
+    return { ok: true, message: 'posted' }
+  } }, () => ({ title: 'Linux', tag: 'tab' }), {
+    external: true,
+    approve: async request => { asked.push(request.command); return true },
+    reviewConsent: () => ({ share: true, unattended: true, current: () => current }),
+    reviewers: async () => 'Started',
+    validateLocal: async () => assert.fail('ordinary review'),
+    validateUnattended: async () => { if (++validated === 2) current = false },
+    changes: async () => 'patch',
+  })
+  const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
+  const opening = { ...start, reviewers: true, prompt: { intent: 'confirm', offset: 0 } }
+  assert.equal((await send(opening)).ok, true)
+  const round = { command: 'round', text: 'Later', changes: true }
+  assert.equal((await send(round)).ok, true)
+  assert.equal((await send(round)).ok, false)
+  assert.equal(validated, 2)
+  assert.equal(posted, 1)
+  assert.deepEqual(asked, ['start'])
+  assert.equal((await send({ command: 'end' })).ok, true)
+  endpoint.close()
+})
+
+test('WSL reviewer answers expire, abort and cannot authorize a replacement request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  for (const reason of ['expired', 'aborted', 'different', 'queued']) {
+    const { mailbox, deps, start } = wslHost()
+    const abort = new AbortController()
+    let finish!: (allowed: boolean) => void
+    let valid!: () => boolean, waiting!: () => boolean
+    const result = new Promise<boolean>(resolve => { finish = resolve })
+    let asks = 0
+    const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
+      approve: async (_, current, wanted) => {
+        if (++asks > 1) return false
+        valid = current
+        waiting = wanted!
+        await result
+        return reason === 'queued' && !waiting() ? 'busy' : true
+      },
+      reviewConsent: () => ({ share: false, current: () => true }),
+      changes: async () => '', reviewers: async () => assert.fail('No launch'),
+    })
+    const opening = { ...start, reviewers: true, prompt: { intent: 'review-meeting', offset: 1 } }
+    const first = endpoint.request(opening, abort.signal)
+    await Promise.resolve()
+    assert.equal(waiting(), true)
+    if (reason === 'aborted') abort.abort()
+    t.mock.timers.tick(20_000)
+    assert.equal((await first).ok, false)
+    assert.equal(waiting(), false)
+    finish(true)
+    await Promise.resolve()
+    if (reason === 'expired') t.mock.timers.tick(300_000)
+    const send = (request: unknown) => endpoint.request(request, new AbortController().signal)
+    if (reason === 'different') assert.equal((await send({ ...opening, topic: 'Other' })).ok, false)
+    if (reason === 'queued') assert.equal((await send(opening)).ok, false)
+    assert.equal(valid(), false)
+    assert.equal((await send(opening)).ok, false)
+    assert.equal(asks, reason === 'different' ? 3 : 2)
+    endpoint.close()
+  }
+})
+
 test('a slow WSL checkout only authorizes one start across identical helper retries', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { mailbox, deps, start, hub } = wslHost()
@@ -902,6 +1016,7 @@ test('a slow WSL checkout only authorizes one start across identical helper retr
   let approvals = 0, launches = 0
   const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
     approve: async () => { approvals++; return pending },
+    reviewConsent: () => ({ share: false, current: () => true }),
     changes: async () => '',
     reviewers: async () => { launches++; return 'Reviewers started.' },
   })

@@ -7,7 +7,8 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import { GitTrustStore } from './git-trust.js'
 import { fullCommit, readReviewRepo, reviewRepository, validRevision } from './wsl-review-repo.js'
-import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
+import { unattendedCheckout, verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, meetingCheckoutChoices, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
+import { wslReviewDialog } from './wsl-review-dialog.js'
 
 test('WSL repository identity keeps scheme, port and path while dropping no embedded secrets', () => {
   const expected = 'https://github.com/org/app'
@@ -82,6 +83,22 @@ test('quiet meetings require exactly one trusted clone with the commit already o
   assert.equal(await localMeetingCheckout({ ...options, projects: () => [] }, revision), 'no-project')
   assert.equal(await localMeetingCheckout(options, { ...revision, repository: identity + 'Other' }), 'mismatch')
   assert.equal(await localMeetingCheckout(options, revision), 'commit') // present as HEAD only
+  const candidates = await meetingCheckoutChoices(options, revision)
+  assert.deepEqual(candidates.map(c => c.id), ['0', '1'])
+  const request = { topic: 'Plan', changes: false }
+  const dialog = wslReviewDialog(request, revision, candidates, true)
+  assert.deepEqual(dialog.choices.map(c => [c.label, c.checkout?.id]), [
+    ['Posts only', undefined], ['Include code 1', '0'], ['Include code 2', '1'],
+  ])
+  assert.ok(dialog.scope.includes('2. ' + candidates[1]!.project))
+  const required = { ...request, requireCode: true }
+  assert.deepEqual(wslReviewDialog(required, revision, [], false).choices, [])
+  assert.deepEqual(wslReviewDialog(required, revision, [...candidates, ...candidates, ...candidates], true).choices, [])
+  const privateCopy = { ...candidates[0]!, origin: 'https://hidden@bitbucket.org/team/project.git', privateHistory: true }
+  const known = wslReviewDialog(required, revision, [privateCopy], true)
+  assert.doesNotMatch(known.scope, /hidden@/)
+  assert.deepEqual(known.choices.map(c => c.remember), [undefined, true])
+  assert.equal(wslReviewDialog(required, revision, [privateCopy], false).choices.length, 1)
   const unexpected = async () => assert.fail('An unpinned checkout cannot be approved')
   assert.match(String(await verifiedLocalCheckout(options, revision, unexpected)), /No fetch/)
   f.plain(second, 'update-ref', 'refs/remotes/origin/main', revision.head)
@@ -89,6 +106,9 @@ test('quiet meetings require exactly one trusted clone with the commit already o
   const selected = await localMeetingCheckout(options, revision)
   assert.ok(typeof selected !== 'string')
   assert.equal(selected.id, '1')
+  const grant = { ...checkoutChoice(selected), repository: selected.repository }
+  assert.deepEqual(await unattendedCheckout(options, revision, grant), selected)
+  assert.equal(await unattendedCheckout(options, revision, { ...grant, id: '0' }), null)
   assert.equal(selected.localCommit, revision.head)
   assert.deepEqual(await verifiedLocalCheckout(options, revision, async () => true), selected)
   assert.match(String(await verifiedLocalCheckout(options, revision, async () => {
@@ -106,6 +126,7 @@ test('quiet meetings require exactly one trusted clone with the commit already o
   assert.equal(await localMeetingCheckout(options, revision, checkoutChoice({ ...selected, privateHistory: true })), 'ambiguous')
   f.plain(second, 'update-ref', '-d', 'refs/remotes/origin/main')
   assert.equal(await sameWslCheckout(options, selected), false)
+  assert.equal(await unattendedCheckout(options, revision, grant), null)
   assert.equal(await localMeetingCheckout({ ...options, current: () => false }, revision), 'cancelled')
   f.plain(first, 'config', 'http.extraHeader', 'test: placeholder')
   assert.equal(await localMeetingCheckout({ ...options, projects: () => projects.slice(0, 1) }, revision), 'trust')

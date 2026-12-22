@@ -17,11 +17,12 @@ ${cli === 'copilot' ? "The helper reads the ID and role from the person's messag
 Do not use PowerShell or look for Windows files.
 To host when asked, use the bundled host-meeting, co-work, review-meeting or deliver-pr skill.
 Read any missing skill with node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide <name>.
-Write posts as regular UTF-8 files in /tmp. Desktop may ask before starting and always asks before sharing uncommitted changes.
+Write posts as regular UTF-8 files in /tmp. Reviewer meeting approval covers requested attachments and later rounds through closing. Adding changes later requires patch permission.
+Unattended review may already be authorized in Settings. If verification fails, stop and report it. Do not switch checkout or retry with fewer flags.
 Use sh "$COPILOT_DESKTOP_MEETING_HELPER" start -Topic "topic" -File /tmp/post.md and add -CoWork or -Reviewers as requested.
 For explicit review-and-fix-local use its bundled guide and keep both files in /tmp. Start with -Reviewers -RequireCode -LocalReview <descriptor.json>. Never substitute -Changes.
 For review-meeting, add -RequireCode with -Reviewers if the review needs a checkout. Report a failure without dropping the flag.
-Tell the person which commit reviewers have or why they have only posts and approved patches.
+Tell the person which commit reviewers have or that they have only posts and approved patches.
 Tell the person the meeting ID immediately. As host, run next, read every reply and answer with round -File /tmp/answer.md,
 propose-close -File /tmp/items.md, or end. Use next again through the vote. Never end a turn to wait for delivery in WSL.
 Only run one command at a time. If Desktop is still waiting for approval, repeat the indicated command.

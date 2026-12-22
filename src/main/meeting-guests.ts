@@ -912,6 +912,7 @@ export interface GuestDeps {
   wslLocalHost?: {
     live(seat: GuestSeat): boolean
     validate(local: LocalReview, patch: string): Promise<void>
+    validateUnattended?(): Promise<void>
   }
   /** Installed by the live relay of a Windows Copilot host tab only, never inferred from guest fields. */
   nativeLocalHost?: {
@@ -951,7 +952,7 @@ export interface GuestDeps {
   prReviewersFinish?(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<GuestResponse>
 }
 
-export interface GuestResponse { ok: boolean; message: string }
+export interface GuestResponse { ok: boolean; message: string; retryStart?: true }
 
 /** `-Changes` from the helper (form "1" or JSON true), `changes: true` from the tools. */
 const wantsChanges = (value: unknown): boolean => value === true || value === 'true' || value === '1'
@@ -1272,9 +1273,10 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
     return { kind: 'refused', response: { ok: false, message: 'The supplied snapshot does not match the captured local changes.' } }
   }
   // A retry may reuse a completed read. Validate the live pin outside that cache.
-  if (local && relay) {
+  if (relay && (local || relay.validateUnattended)) {
     try {
-      await relay.validate(local, read.value)
+      if (local) await relay.validate(local, read.value)
+      else await relay.validateUnattended!()
       if (!relay.live(seat)) throw new Error('This WSL host is no longer active.')
     } catch (error) {
       mailbox.dropRead(seat.id)
@@ -1303,13 +1305,18 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     if (got.kind === 'closed') return { ok: false, message: mailbox.closing(seat) }
     if (got.kind === 'refused') return got.response
-    if (got.kind === 'later') return { ok: false, message: `Nothing was started yet: the desktop is waiting for ${got.waitingFor}. Run start again now with the same post: it picks up where this one stopped.` }
+    // Only the WSL relay retains a pending seat based on this distinction. Keep it off the guest wire.
+    const later = (waitingFor: string): GuestResponse => ({
+      ok: false, ...(seat.wsl ? { retryStart: true } : {}),
+      message: `Nothing was started yet: the desktop is waiting for ${waitingFor}. Run start again now with the same post: it picks up where this one stopped.`,
+    })
+    if (got.kind === 'later') return later(got.waitingFor)
     // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
     if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
     if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     // Its time ran out on the way here after all: the read stays for the retry, and nothing is started from this call.
     if (deadline !== null && got.changes !== null && mailbox.now() >= deadline) {
-      return { ok: false, message: `Nothing was started yet: the desktop is waiting for Git to read the uncommitted changes of ${hostChangesFolder(seat)}. Run start again now with the same post: it picks up where this one stopped.` }
+      return later(`Git to read the uncommitted changes of ${hostChangesFolder(seat)}`)
     }
     const started = coWork ? deps.start(seat, topic, text, got.changes, true) : deps.start(seat, topic, text, got.changes)
     if ('error' in started) return { ok: false, message: started.error }

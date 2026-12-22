@@ -14,7 +14,7 @@ function mockProvider(quiet) {
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
     const reviewing = latest.includes('wsl-review-check')
-    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied))/.exec(latest)?.[1] ?? ''
+    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied|auto))/.exec(latest)?.[1] ?? ''
     const delivery = latest.includes('wsl-deliver-check')
     const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
     if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
@@ -23,7 +23,7 @@ function mockProvider(quiet) {
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
     const action = run + 'pr-reviewers -Action '
     const start = run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"'
-      + (variant === '-required' || (quiet && variant === '-code') ? ' -RequireCode' : ['-patch', '-repeat', '-denied'].includes(variant) ? ' -Changes' : '')
+      + (variant === '-required' || (quiet && variant === '-code') ? ' -RequireCode' : ['-patch', '-repeat', '-denied', '-auto'].includes(variant) ? ' -Changes' : '')
       + ' 2>&1 | tee result' + variant
     // A local checkout can take longer than one helper call on a busy machine. Follow the same
     // retry instructions as the host, without retrying a refusal.

@@ -94,6 +94,35 @@ test('only a waiting WSL helper opens the question, and a visible Always choice 
   assert.equal(await h.make().attachWslChanges(linux, async () => assert.fail(), live), 'allowed')
 })
 
+test('unattended review grants require explicit scope, persist independently and revoke only affected guards', async t => {
+  const h = await setup(t)
+  const entry = { ...choice, workspace: 'wsl:' + linux.guid + ':' + linux.root, profileId: 'linux',
+    repository, settings: 'c'.repeat(64), scope: 'root' as const }
+  await writeFile(h.file, JSON.stringify({ version: 2, folders: [], wslFolders: [], checkouts: [], unattended: [entry] }))
+  assert.deepEqual(await h.grants.unattendedReviews(), [])
+  await h.grants.setUnattended('linux', entry)
+  const reopened = h.make()
+  assert.deepEqual(await reopened.unattendedReviews(), [entry])
+  assert.equal(await reopened.savedCheckout(linux, repository), undefined)
+  const current = reopened.reviewGuard('linux', choice.id, live)
+  const other = reopened.reviewGuard('other', 'elsewhere', live)
+  await reopened.forgetWorkspace(choice.id)
+  assert.equal(current(), false)
+  assert.equal(other(), true)
+  assert.deepEqual(await h.make().unattendedReviews(), [])
+  await reopened.setUnattended('linux', entry)
+  const pending = reopened.reviewGuard('linux', choice.id, live)
+  await reopened.clear()
+  assert.equal(pending(), false)
+  assert.equal(other(), false)
+  await assert.rejects(reopened.setUnattended('linux', entry, pending))
+  assert.deepEqual(await h.make().unattendedReviews(), [])
+  await writeFile(h.file, JSON.stringify({ version: 3, unattended: [
+    { ...entry, scope: 'all' }, { ...entry, settings: 'bad' }, { ...entry, repository: 'https://user@bitbucket.org/org/repo' },
+  ] }))
+  assert.deepEqual(await h.make().unattendedReviews(), [])
+})
+
 test('a failed preference save keeps the current approval without granting a future checkout or patch', async t => {
   const h = await setup(t)
   // A regular file cannot be the parent directory of the grants file.
@@ -129,7 +158,7 @@ test('forgetting either workspace removes only the affected WSL grants, includin
 test('malformed or legacy data cannot authorize WSL permissions', async t => {
   const h = await setup(t)
   const workspace = 'wsl:' + linux.guid + ':' + linux.root
-  for (const version of [1, 2, 3]) {
+  for (const version of [1, 2, 4]) {
     await writeFile(h.file, JSON.stringify({ version, folders: [workspace], wslFolders: version === 2 ? [true] : [workspace],
       checkouts: [{ workspace, repository, ...choice, fingerprint: version === 2 ? 'bad' : choice.fingerprint }] }))
     const reopened = h.make()
