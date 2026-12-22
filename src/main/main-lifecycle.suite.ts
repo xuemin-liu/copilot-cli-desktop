@@ -12436,6 +12436,14 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   git('remote', 'set-url', 'origin', 'https://bitbucket.org/owner/repo.git')
   assert.match(await refused('https://bitbucket.org/other/repo/pull-requests/42'), /does not match/)
   assert.deepEqual(await start('https://bitbucket.org/owner/repo/pull-requests/42'), [])
+  for (const [origin, url] of [
+    ['git@ssh.dev.azure.com:v3/org/proj/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],
+    ['https://bitbucket.example.com/scm/proj/repo.git', 'https://bitbucket.example.com/projects/PROJ/repos/repo/pull-requests/42/overview'],
+  ] as const) {
+    git('remote', 'set-url', 'origin', origin)
+    assert.match(await refused(url.replace(/\/proj\//i, '/other/')), /does not match/)
+    assert.deepEqual(await start(url), [])
+  }
   git('remote', 'set-url', 'origin', 'https://github.com/owner/repo.git')
   await writeFile(join(repo, '.mcp.json'), '{}')
   git('add', '.mcp.json')

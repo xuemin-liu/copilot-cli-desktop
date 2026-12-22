@@ -1007,6 +1007,22 @@ test('pr-seat-receipt.mjs stops at its deadline when the desktop never answers, 
   }
 })
 
+test('reviewer PR URLs match Azure Repos and Bitbucket Data Center clone transports by project and repository', () => {
+  for (const [origin, url] of [
+    ['git@ssh.dev.azure.com:v3/org/proj/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],
+    ['https://dev.azure.com/org/proj/_git/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],
+    ['https://bitbucket.example.com/scm/proj/repo.git', 'https://bitbucket.example.com/projects/PROJ/repos/repo/pull-requests/42/overview'],
+    ['https://forge.example.com/context/scm/proj/repo.git', 'https://forge.example.com/context/projects/PROJ/repos/repo/pull-requests/42'],
+    ['ssh://git@forge.example.com:7999/proj/repo.git', 'https://forge.example.com/projects/PROJ/repos/repo/pull-requests/42'],
+  ] as const) {
+    assert.ok(reviewOriginMatchesPull(origin, url, 42), origin)
+    for (const wrong of [url.replace(/\/proj\//i, '/other/'), url.replace('/repo/', '/other/'), url.replace('.com/', '.com.example/')]) {
+      assert.equal(reviewOriginMatchesPull(origin, wrong, 42, 'allow-custom-path'), false, wrong)
+    }
+    assert.equal(reviewOriginMatchesPull(origin, url, 43), false)
+  }
+})
+
 test('nested checkout review binds the PR URL to the remote repository, not just its host', () => {
   const url = 'http://forge:3000/org/service/pulls/12'
   const origin = 'http://forge:3000/org/service.git'
