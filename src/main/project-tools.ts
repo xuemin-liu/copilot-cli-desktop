@@ -558,11 +558,10 @@ export class ProjectToolService {
     return this.options.currentSession() === sessionId
       && (this.options.currentProject ? this.options.currentProject() === profileId : true)
   }
-  /** Whether `sessionId` currently has a live, policy-allowed bridge that can call `git-notes`. */
+  /** Whether `sessionId` currently has a live, policy-allowed bridge that can call `git-notes`. Pure state check. */
   hasGitNotesBridge(sessionId: string): boolean {
     const bridge = this.bridges.get(sessionId)
     if (!bridge || this.stopping) return false
-    this.refreshConnections()
     const session = this.options.session(sessionId)
     return Boolean(bridge.connected && this.ownerFor(sessionId, bridge.profileId) && session && liveSession(session.status) && this.bridgeAllowed(session, bridge))
   }

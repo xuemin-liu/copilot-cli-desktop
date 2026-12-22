@@ -197,12 +197,7 @@ function buildLineMap(lines: readonly NumberedDiffLine[], limit: number): {
     const line = lines[order]!
     if (line.newLine !== null) {
       bySideLine.set(`new:${line.newLine}`, { order, line })
-    }
-    if (line.oldLine !== null && line.newLine === null) {
-      bySideLine.set(`old:${line.oldLine}`, { order, line })
-    }
-    // Also index context lines on old side for old-side anchoring lookups if needed.
-    if (line.oldLine !== null && !bySideLine.has(`old:${line.oldLine}`)) {
+    } else if (line.oldLine !== null) {
       bySideLine.set(`old:${line.oldLine}`, { order, line })
     }
   }
@@ -234,7 +229,7 @@ function extractRangeQuote(
   let redacted = withholdContent
   for (let i = start.order; i <= end.order; i++) {
     const entry = lines[i]!
-    const num = side === 'new' ? entry.newLine : entry.oldLine
+    const num = side === 'new' ? entry.newLine : (entry.newLine === null ? entry.oldLine : null)
     if (num === null) continue
     if (num < startLine || num > endLine) continue
     if (redactedKeys.has(`${side}:${num}`)) redacted = true
@@ -259,7 +254,7 @@ function findUniqueRangeQuote(
   const bounded = Math.min(lines.length, limit)
   for (let i = 0; i < bounded; i++) {
     const entry = lines[i]!
-    const num = side === 'new' ? entry.newLine : entry.oldLine
+    const num = side === 'new' ? entry.newLine : (entry.newLine === null ? entry.oldLine : null)
     if (num === null) continue
     if (redactedKeys.has(`${side}:${num}`)) {
       stream.push({ lineNum: num, text: '\0REDACTED\0' })
@@ -446,40 +441,50 @@ export class GitDiffNotesService {
     return next
   }
 
+  private cloneWorkspace(data: StoredWorkspaceNotes): StoredWorkspaceNotes {
+    const buckets: Record<string, StoredBucket> = Object.create(null) as Record<string, StoredBucket>
+    for (const [k, b] of Object.entries(data.buckets)) {
+      buckets[k] = { repoFolder: b.repoFolder, path: b.path, staged: b.staged, notes: b.notes.map(n => this.cloneNote(n)) }
+    }
+    return { version: 1, buckets }
+  }
+
   private async loadWorkspace(profileId: string): Promise<StoredWorkspaceNotes> {
     const cached = this.cache.get(profileId)
-    if (cached) return cached
+    if (cached) return this.cloneWorkspace(cached)
     try {
       const raw = JSON.parse(await readFile(this.storePath(profileId), 'utf8')) as unknown
-      if (raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as { version?: unknown }).version === 1) {
-        const buckets: Record<string, StoredBucket> = Object.create(null) as Record<string, StoredBucket>
-        const src = (raw as { buckets?: unknown }).buckets
-        if (src && typeof src === 'object' && !Array.isArray(src)) {
-          for (const [k, entry] of Object.entries(src as Record<string, unknown>)) {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
-            const b = entry as Partial<StoredBucket>
-            if (typeof b.repoFolder === 'string' && typeof b.path === 'string' && typeof b.staged === 'boolean' && Array.isArray(b.notes)) {
-              buckets[k] = { repoFolder: b.repoFolder, path: b.path, staged: b.staged, notes: b.notes as GitDiffNote[] }
-            }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw as { version?: unknown }).version !== 1) {
+        throw new Error('Stored Git diff notes file is invalid.')
+      }
+      const buckets: Record<string, StoredBucket> = Object.create(null) as Record<string, StoredBucket>
+      const src = (raw as { buckets?: unknown }).buckets
+      if (src && typeof src === 'object' && !Array.isArray(src)) {
+        for (const [k, entry] of Object.entries(src as Record<string, unknown>)) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+          const b = entry as Partial<StoredBucket>
+          if (typeof b.repoFolder === 'string' && typeof b.path === 'string' && typeof b.staged === 'boolean' && Array.isArray(b.notes)) {
+            buckets[k] = { repoFolder: b.repoFolder, path: b.path, staged: b.staged, notes: b.notes as GitDiffNote[] }
           }
         }
-        const loaded: StoredWorkspaceNotes = { version: 1, buckets }
-        this.cache.set(profileId, loaded)
-        return loaded
       }
+      const loaded: StoredWorkspaceNotes = { version: 1, buckets }
+      this.cache.set(profileId, loaded)
+      return this.cloneWorkspace(loaded)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        // Ignore corrupt store rather than crashing the Git panel; start empty.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        const empty: StoredWorkspaceNotes = { version: 1, buckets: Object.create(null) as Record<string, StoredBucket> }
+        this.cache.set(profileId, empty)
+        return this.cloneWorkspace(empty)
       }
+      throw error
     }
-    const empty: StoredWorkspaceNotes = { version: 1, buckets: Object.create(null) as Record<string, StoredBucket> }
-    this.cache.set(profileId, empty)
-    return empty
   }
 
   private async saveWorkspace(profileId: string, data: StoredWorkspaceNotes): Promise<void> {
     await mkdir(this.dir, { recursive: true, mode: 0o700 })
     await writeFileAtomic(this.storePath(profileId), JSON.stringify(data, null, 2))
+    this.cache.set(profileId, this.cloneWorkspace(data))
   }
 
   private totalNotes(data: StoredWorkspaceNotes): number {

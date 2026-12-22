@@ -16757,6 +16757,7 @@ ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId
   }
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
   if (!tab) return { result: 'refused' as const, message: 'The target session is no longer open in this workspace.' }
+  projectTools().refreshConnections()
   if (!projectTools().hasGitNotesBridge(tabId)) {
     return { result: 'refused' as const, message: 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.' }
   }

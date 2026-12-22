@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -482,4 +483,81 @@ test('parseGitNotesRequest rejects unknown actions, unexpected fields, and inval
   assert.throws(() => parseGitNotesRequest({ action: 'add', contextId: 'bad', notes: [] }), /valid contextId/)
   assert.throws(() => parseGitNotesRequest({ action: 'add', contextId: 'ctx-0123456789abcdef', notes: [{ side: 'new', startLine: 10, endLine: 5, body: 'bad' }] }), /Invalid note endLine/)
   assert.throws(() => parseGitNotesRequest({ action: 'reply', noteId: 'bad', text: 'hi' }), /Invalid noteId/)
+})
+
+test('old-side anchoring rejects context lines so old: matches GitDiffView deleted-only coordinates', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-old-side-'))
+  try {
+    const fx = makeFixture(dir)
+    fx.service.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    const cur = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string }
+    // In SAMPLE_HUNK: old line 10 is context (' const keep = 1'), old line 11 is deleted ('-const oldVal = 2'), old line 12 is context (' export { keep }').
+    const res = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur.contextId,
+      notes: [
+        { side: 'old', startLine: 11, endLine: 12, body: 'Ends on context line' },
+        { side: 'old', startLine: 11, endLine: 11, body: 'Deleted line only' },
+      ],
+    }) as { added: Array<{ side: string; startLine: number; endLine: number }>; skipped: Array<{ reason: string }> }
+    assert.equal(res.skipped.length, 1)
+    assert.equal(res.skipped[0]!.reason, 'invalid-line-range')
+    assert.equal(res.added.length, 1)
+    assert.deepEqual({ side: res.added[0]!.side, startLine: res.added[0]!.startLine, endLine: res.added[0]!.endLine }, { side: 'old', startLine: 11, endLine: 11 })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('transient store read failure does not overwrite existing notes and failed saves leave no phantom cache entries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-durability-'))
+  try {
+    // 1. Failed save (git-diff-notes path obstructed by a file) must not leave phantom notes in memory
+    const blockedPath = join(dir, 'git-diff-notes')
+    await writeFile(blockedPath, 'obstructing file', 'utf8')
+    const fx = makeFixture(dir)
+    fx.service.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    const cur = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string }
+    await assert.rejects(() => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur.contextId,
+      notes: [{ side: 'new', startLine: 11, endLine: 11, body: 'First attempt fails save' }],
+    }))
+    // Remove obstruction and retry identical request: must persist (not return already-noted!)
+    await rm(blockedPath, { force: true })
+    const retried = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur.contextId,
+      notes: [{ side: 'new', startLine: 11, endLine: 11, body: 'First attempt fails save' }],
+    }) as { added: Array<{ id: string }>; skipped: unknown[] }
+    assert.equal(retried.added.length, 1)
+    assert.equal(retried.skipped.length, 0)
+
+    // 2. Corrupt/unreadable existing store must propagate error and NOT cache an empty workspace that erases prior notes
+    const storeFile = join(dir, 'git-diff-notes', `${createHash('sha256').update(PROFILE).digest('hex')}.json`)
+    const originalBytes = await readFile(storeFile, 'utf8')
+    await writeFile(storeFile, '{corrupt-transient', 'utf8')
+    const fresh = new GitDiffNotesService(fx.deps)
+    fresh.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    await assert.rejects(() => fresh.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }))
+    // Restore readable file; fresh service must reload note 1 and preserve it when adding note 2
+    await writeFile(storeFile, originalBytes, 'utf8')
+    const cur2 = await fresh.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string; notes: unknown[] }
+    assert.equal(cur2.notes.length, 1)
+    await fresh.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur2.contextId,
+      notes: [{ side: 'new', startLine: 12, endLine: 12, body: 'Second note' }],
+    })
+    const finalNotes = await fresh.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+    assert.equal(finalNotes.notes.length, 2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -350,8 +350,9 @@ export function composeAddDiffNotesPrompt(input: {
   platform?: NodeJS.Platform
   wsl?: boolean
 }): string {
-  const helper = noteHelperCommand(input.platform ?? process.platform, Boolean(input.wsl))
-  const guide = input.wsl || (input.platform ?? process.platform) !== 'win32'
+  const hostPlatform = input.platform ?? (typeof process !== 'undefined' ? process.platform : 'linux')
+  const helper = noteHelperCommand(hostPlatform, Boolean(input.wsl))
+  const guide = input.wsl || hostPlatform !== 'win32'
     ? '"$COPILOT_DESKTOP_GIT_NOTES_GUIDE"'
     : '"$env:COPILOT_DESKTOP_GIT_NOTES_GUIDE"'
   const prompt = [
@@ -399,8 +400,9 @@ export interface NoteQuestionPromptInput {
  * and recent thread history using `fenceFor(...)` so backticks inside code or notes can never break framing.
  */
 export function composeNoteQuestionPrompt(input: NoteQuestionPromptInput): string {
-  const helper = noteHelperCommand(input.platform ?? process.platform, Boolean(input.wsl))
-  const guide = input.wsl || (input.platform ?? process.platform) !== 'win32'
+  const hostPlatform = input.platform ?? (typeof process !== 'undefined' ? process.platform : 'linux')
+  const helper = noteHelperCommand(hostPlatform, Boolean(input.wsl))
+  const guide = input.wsl || hostPlatform !== 'win32'
     ? '"$COPILOT_DESKTOP_GIT_NOTES_GUIDE"'
     : '"$env:COPILOT_DESKTOP_GIT_NOTES_GUIDE"'
   const lineRange = input.startLine === input.endLine

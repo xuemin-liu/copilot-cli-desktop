@@ -12,7 +12,7 @@ export async function handleGitNotesHttpRequest(
 ): Promise<void> {
   try {
     if (request.method !== 'POST') {
-      response.writeHead(405, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      response.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(JSON.stringify({ message: 'Method not allowed' }))
       return
     }
@@ -29,13 +29,13 @@ export async function handleGitNotesHttpRequest(
     const result = await dispatch(ownerId, body)
     authorize()
     if (!response.destroyed && !response.headersSent) {
-      response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(JSON.stringify(result))
     }
   } catch (error) {
     if (!response.destroyed && !response.headersSent) {
       const status = error instanceof Error && /forbidden|unauthorized|read-only/i.test(error.message) ? 403 : 409
-      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(JSON.stringify({ message: error instanceof Error ? error.message : 'Git notes request failed' }))
     }
   }
@@ -143,8 +143,9 @@ try {
     'add' {
       $raw = if ($Arg1) { Read-BoundedFile $Arg1 262144 } else { Read-BoundedStdin 262144 }
       $parsed = $raw | ConvertFrom-Json
-      if ($parsed -is [System.Collections.IDictionary] -or $parsed.PSObject.Properties['action']) {
-        $parsed | Add-Member -NotePropertyName action -NotePropertyValue 'add' -Force
+      if ($null -ne $parsed -and ($parsed -is [pscustomobject] -or $parsed -is [System.Collections.IDictionary])) {
+        if ($parsed -is [System.Collections.IDictionary]) { $parsed['action'] = 'add' }
+        else { $parsed | Add-Member -NotePropertyName action -NotePropertyValue 'add' -Force }
         $body = $parsed | ConvertTo-Json -Depth 12 -Compress
       } else {
         throw 'add requires a JSON object with contextId and notes.'
@@ -154,7 +155,11 @@ try {
       if ($Arg1 -and (Test-Path -LiteralPath $Arg1 -PathType Leaf) -and !$Arg2) {
         $raw = Read-BoundedFile $Arg1 65536
         $parsed = $raw | ConvertFrom-Json
-        $parsed | Add-Member -NotePropertyName action -NotePropertyValue 'reply' -Force
+        if ($null -eq $parsed -or !($parsed -is [pscustomobject] -or $parsed -is [System.Collections.IDictionary])) {
+          throw 'reply JSON file must contain an object.'
+        }
+        if ($parsed -is [System.Collections.IDictionary]) { $parsed['action'] = 'reply' }
+        else { $parsed | Add-Member -NotePropertyName action -NotePropertyValue 'reply' -Force }
         $body = $parsed | ConvertTo-Json -Depth 12 -Compress
       } else {
         if (!$Arg1) { throw 'Use reply NOTE_ID [QUESTION_ID] (text on stdin) or reply JSON_FILE.' }
@@ -174,13 +179,20 @@ try {
       throw 'Use current, list [CONTEXT_ID], add [JSON_FILE], reply NOTE_ID [QUESTION_ID] (or JSON_FILE), or delete NOTE_ID [CONTEXT_ID].'
     }
   }
-  $result = Invoke-RestMethod -Uri "http://127.0.0.1:$($control.port)/git-notes" -Method Post -Headers @{ Authorization = "Bearer $($control.token)" } -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30
-  $result | ConvertTo-Json -Depth 16
+  $resp = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri "http://127.0.0.1:$($control.port)/git-notes" -Method Post -Headers @{ Authorization = "Bearer $($control.token)" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30
+  [Console]::Out.WriteLine([Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()))
 } catch {
   $message = $_.Exception.Message
   try {
-    $details = $_.ErrorDetails.Message | ConvertFrom-Json
-    if ($details.message) { $message = $details.message }
+    if ($_.Exception.Response) {
+      $sr = [System.IO.StreamReader]::new($_.Exception.Response.GetResponseStream(), [System.Text.UTF8Encoding]::new($false))
+      $errBody = $sr.ReadToEnd()
+      $details = $errBody | ConvertFrom-Json
+      if ($details.message) { $message = $details.message }
+    } elseif ($_.ErrorDetails.Message) {
+      $details = $_.ErrorDetails.Message | ConvertFrom-Json
+      if ($details.message) { $message = $details.message }
+    }
   } catch {}
   [Console]::Error.WriteLine("Git notes request failed: " + $message)
   exit 1
@@ -200,7 +212,7 @@ command=$1
 arg1=$2
 arg2=$3
 json_escape() {
-  awk 'BEGIN { ORS = "" } { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\r/, "\\r"); gsub(/\t/, "\\t"); if (NR > 1) printf "\\n"; printf "%s", $0 }'
+  awk 'BEGIN { ORS = "" } { gsub(/\\/, "&&"); gsub(/"/, "\\\""); gsub(/\r/, "\\r"); gsub(/\t/, "\\t"); if (NR > 1) printf "\\n"; printf "%s", $0 }'
 }
 read_stdin_bounded() {
   if [ -t 0 ]; then echo 'Provide input on stdin or as a JSON file path.' >&2; exit 1; fi

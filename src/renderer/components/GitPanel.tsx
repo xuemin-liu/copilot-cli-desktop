@@ -32,7 +32,7 @@ import { GitReviewCard } from './GitReviewCard.js'
 import { GitRepoOverview } from './GitRepoOverview.js'
 import { Splitter } from './Splitter.js'
 import { WSL_RECOVERY } from '../../main/wsl-location.js'
-import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
+import { TRASH_LABEL, isMac, isShortcutModifier, isWindows } from '../platform.js'
 import { markedEntries, nextMarks } from '../git-marks.js'
 import type { MarkMode, MarkSide, Marks } from '../git-marks.js'
 import { GIT_CURSOR_CONTEXT_EVENT } from '../git-cursor-context.js'
@@ -993,8 +993,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     return () => { stale = true }
   }, [profileId, diffKey, waitingForStatus, view, focusReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
-  const [aiNotes, setAiNotes] = useState<GitDiffNote[]>([])
+  const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
+  const [aiNotes, setAiNotes] = useState<{ key: string; items: GitDiffNote[] } | null>(null)
   const [notesReload, setNotesReload] = useState(0)
+  const currentAiNotes = notesKey && aiNotes?.key === notesKey ? aiNotes.items : []
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
   useEffect(() => {
     if (!toolTabId || !window.copilotDesktop.gitDiffContext) return
@@ -1022,16 +1024,17 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     })
   }, [profileId])
   useEffect(() => {
-    if (!repo || !selection || !diffReady || !window.copilotDesktop.gitNotesGet) {
-      if (!selection) setAiNotes([])
+    if (!repo || !selection || !notesKey || !diffReady || !window.copilotDesktop.gitNotesGet) {
+      if (!notesKey) setAiNotes(null)
       return
     }
     let stale = false
+    const key = notesKey
     window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile)
-      .then(result => { if (!stale) setAiNotes(result.notes) })
-      .catch(() => undefined)
+      .then(result => { if (!stale) setAiNotes({ key, items: result.notes }) })
+      .catch(() => { if (!stale) setAiNotes(current => current?.key === key ? null : current) })
     return () => { stale = true }
-  }, [profileId, repo?.id, selection?.path, selection?.staged, wholeFile, diffReady, diffKey, notesReload])
+  }, [profileId, repo?.id, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, notesReload])
   const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
   const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
@@ -1198,7 +1201,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const requestAiNotes = (): void => {
     if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes) return
     setInterruptedAction(null)
-    const text = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: selection.path, staged: selection.staged, wsl })
+    const platform: NodeJS.Platform = isWindows ? 'win32' : isMac ? 'darwin' : 'linux'
+    const text = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: selection.path, staged: selection.staged, platform, wsl })
     void pasteContext(promptTarget.id, text, 'diff').then(ok => {
       if (ok) updateFeedback(repo.id, { area: 'diff', notice: `Asked “${promptTarget.title}” to add AI notes for ${selection.path}. Press Enter to send.` })
     }, cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
@@ -1878,7 +1882,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                           comments={{ refreshing: !diffReady, items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
                           notes={{
-                            items: aiNotes,
+                            items: currentAiNotes,
                             refreshing: !diffReady,
                             canAsk: canUseGitNotes,
                             askUnavailable: gitNotesUnavailable,
@@ -1887,9 +1891,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             onDeleteQuestion: deleteAiNoteQuestion,
                           }} />
                       )}
-                      {!diffError && selectedEntry !== null && aiNotes.length > 0 && (
+                      {!diffError && selectedEntry !== null && currentAiNotes.length > 0 && (
                         <div className="git-diff-notes-bar">
-                          <span className="git-diff-notes-count">{aiNotes.length} AI note{aiNotes.length === 1 ? '' : 's'}</span>
+                          <span className="git-diff-notes-count">{currentAiNotes.length} AI note{currentAiNotes.length === 1 ? '' : 's'}</span>
                           <button type="button" disabled={!diffReady} onClick={clearAiNotes} title="Remove every AI note on this file">Clear notes</button>
                         </div>
                       )}
