@@ -97,7 +97,7 @@ function closeServer(server: Server): Promise<void> {
   return new Promise((resolveClose) => server.close(() => resolveClose()))
 }
 
-test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve approvalForHead across --mark, detect comment edits, and invalidate approval when base moves while head stays', async () => {
+test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve approvalForHead across --mark, detect comment edits, and invalidate approval when base moves while head stays', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pr-poll-gitea-'))
   let currentHead = HEAD_1
   let currentBase = BASE_1
@@ -249,6 +249,89 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
     const gitOrigin = `${httpOrigin}/daq/service.git`
     const stateFile = join(dir, 'state.json')
     const env = { GITEA_TOKEN: 'test-gitea-token', GITEA_URL: httpOrigin }
+
+    await t.test('late feedback below the watermark is new until its version is acknowledged', async subtest => {
+      const path = join(dir, 'late.json')
+      const poll = async (...args: string[]) => {
+        const run = await runNodeScript(PR_POLL, ['12', path, '--pr-url', prUrl, '--origin', gitOrigin, ...args], { env })
+        assert.equal(run.code, 0, run.stderr)
+        return run.stdout.trim()
+      }
+      const snapshot = async (...args: string[]) => {
+        const result = await poll(...args)
+        assert.ok(result.startsWith('{'), result)
+        return JSON.parse(result)
+      }
+      const mark = (id?: string, through = '11,21,31') =>
+        poll('--mark', '--through', through, '--head', HEAD_1, ...(id ? ['--snapshot-id', id] : []))
+      const ids = (items: { id: number }[]) => items.map(item => item.id)
+      subtest.after(() => {
+        reviews.length = 2
+        reviewInlineByReviewId.delete(8)
+        issueComments.length = 0
+      })
+      issueComments.push({ id: 31, body: 'Already handled' })
+      await poll('--init')
+      const original = readFileSync(path, 'utf8')
+      const late = { ...reviews[0], id: 9, state: 'REQUEST_CHANGES', body: 'Submitted late' }
+      reviews.push(late, { ...reviews[1], id: 8 })
+      reviewInlineByReviewId.set(8, [{ ...reviewInlineByReviewId.get(11)![0], id: 20 }])
+      issueComments.push({ id: 30, body: 'Late comment' }, { id: 29, body: '🤖 My reply' })
+
+      const fresh = await snapshot()
+      assert.deepEqual(ids(fresh.newReviews), [9], 'an empty COMMENTED review is still suppressed')
+      assert.equal(fresh.newReviews[0].state, 'CHANGES_REQUESTED')
+      assert.deepEqual(ids(fresh.newInline), [20])
+      assert.deepEqual(ids(fresh.newIssue), [30])
+      assert.equal(fresh.edited, false)
+      const inverse = await snapshot('--invert')
+      assert.deepEqual(ids(inverse.newIssue), [29])
+      assert.deepEqual(inverse.newReviews, [])
+      assert.deepEqual(inverse.newInline, [])
+
+      // Neither a partial acknowledgment nor an older snapshot can consume review 9.
+      await mark(inverse.snapshotId, '5,21,31')
+      const waited = await snapshot('--wait', '1', '--max', '1')
+      assert.deepEqual(ids(waited.newReviews), [9])
+      assert.deepEqual(waited.newInline, [])
+      assert.deepEqual(waited.newIssue, [])
+      assert.equal(waited.edited, false)
+      reviews.splice(2, 1)
+      await mark(waited.snapshotId)
+      reviews.push(late)
+      assert.equal(await poll(), 'NO_CHANGE', 'a handled version missing at mark time stays handled')
+      late.body = 'Edited after submission'
+      const edited = await snapshot('--snapshot')
+      assert.equal(edited.newReviews[0].edited, true)
+      await mark(edited.snapshotId)
+      assert.equal(await poll(), 'NO_CHANGE')
+
+      const older = await snapshot('--snapshot')
+      reviews.push({ ...late, id: 7, state: 'APPROVED', body: 'Looks good' })
+      await mark(older.snapshotId)
+      await mark() // No pending snapshot and no new IDs crossed.
+      const approval = await snapshot('--snapshot')
+      assert.deepEqual(ids(approval.newReviews), [7])
+      assert.equal(approval.edited, false)
+      assert.equal(approval.approvedReview, true)
+      await mark(approval.snapshotId)
+      assert.equal(await poll(), 'NO_CHANGE')
+      assert.equal((await snapshot('--snapshot')).approvalForHead, true)
+
+      // Legacy kinds rely on the watermark alone. An empty map is different, even at equality.
+      const state = JSON.parse(original)
+      delete state.versions
+      writeFileSync(path, JSON.stringify(state))
+      assert.equal(await poll(), 'NO_CHANGE')
+      await mark(undefined, '5,0,0')
+      assert.equal(await poll(), 'NO_CHANGE')
+      writeFileSync(path, JSON.stringify({ ...state, versions: { issue: {} } }))
+      const partial = await snapshot('--snapshot')
+      assert.deepEqual(ids(partial.newIssue), [31, 30])
+      assert.deepEqual(partial.newReviews, [])
+      assert.deepEqual(partial.newInline, [])
+      assert.equal(partial.edited, false)
+    })
 
     // 1. Cleartext http:// is refused when origin is https:// and --allow-http-origin is omitted:
     const httpRefused = await runNodeScript(

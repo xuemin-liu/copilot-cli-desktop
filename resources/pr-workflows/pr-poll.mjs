@@ -88,25 +88,11 @@ async function evaluateOnce({ prArg, stateFile }) {
     }
   }
 
-  const buildVersionMap = (items, maxId, prevMap = {}, deliveredMap = null) => {
-    const nextMap = { ...prevMap }
-    for (const item of items) {
-      if (maxId === null || item.id <= maxId) {
-        const key = String(item.id)
-        if (deliveredMap !== null) {
-          if (Object.hasOwn(deliveredMap, key)) {
-            nextMap[key] = deliveredMap[key]
-          } else if (!Object.hasOwn(nextMap, key)) {
-            // Item ID <= watermark was NOT present in the acknowledged snapshot; store an empty sentinel instead of
-            // stamping the live version so a subsequent poll still wakes and delivers this unseen/edited item.
-            nextMap[key] = ''
-          }
-        } else if (!Object.hasOwn(nextMap, key)) {
-          nextMap[key] = item.versionKey
-        }
-      }
-    }
-    return nextMap
+  // Older state files have only the highest IDs. An empty per-kind map, by contrast,
+  // is evidence that no versions of that kind were acknowledged.
+  const versionsFor = (versions, kind) => {
+    const map = versions?.[kind]
+    return map && typeof map === 'object' && !Array.isArray(map) ? map : null
   }
 
   const buildLiveVersionMap = (items) => {
@@ -152,7 +138,6 @@ async function evaluateOnce({ prArg, stateFile }) {
     }
     next.headSha = nextHeadSha
     next.baseSha = nextBaseSha
-    const prevVersions = typeof state.versions === 'object' && state.versions !== null ? state.versions : {}
     const pendingSnapshots = Array.isArray(state.pendingSnapshots)
       ? state.pendingSnapshots.filter((entry) => entry && typeof entry.id === 'string' && typeof entry.versions === 'object' && entry.versions !== null)
       : []
@@ -174,6 +159,31 @@ async function evaluateOnce({ prArg, stateFile }) {
         remainingSnapshots = pendingSnapshots.slice(1)
       }
     }
+    const buildVersionMap = (items, kind, maxKey) => {
+      const previous = versionsFor(state.versions, kind)
+      const delivered = versionsFor(deliveredVersions, kind)
+      const watermark = state[maxKey] ?? 0
+      const limit = previous ? target[maxKey] : next[maxKey]
+      const versions = { ...previous }
+      // A handled item can be absent during the mark-time fetch. Record the exact
+      // delivered version, even then, but never advance past a partial --through.
+      if (delivered) {
+        for (const [id, version] of Object.entries(delivered)) {
+          if (Number(id) <= limit) versions[id] = version
+        }
+      }
+      for (const item of items) {
+        if (item.id > limit || Object.hasOwn(versions, item.id)) continue
+        // Never silently acknowledge a late arrival below a versioned watermark.
+        // Newly crossed IDs missing from a snapshot retain the existing edit sentinel.
+        if (item.id <= watermark) {
+          if (!previous) versions[item.id] = item.versionKey
+        } else {
+          versions[item.id] = delivered ? '' : item.versionKey
+        }
+      }
+      return versions
+    }
     next.versions = flag('--init')
       ? {
           reviews: buildLiveVersionMap(reviews),
@@ -181,9 +191,9 @@ async function evaluateOnce({ prArg, stateFile }) {
           issue: buildLiveVersionMap(issue),
         }
       : {
-          reviews: buildVersionMap(reviews, next.maxReviewId, prevVersions.reviews, deliveredVersions?.reviews ?? null),
-          inline: buildVersionMap(inline, next.maxInlineId, prevVersions.inline, deliveredVersions?.inline ?? null),
-          issue: buildVersionMap(issue, next.maxIssueId, prevVersions.issue, deliveredVersions?.issue ?? null),
+          reviews: buildVersionMap(reviews, 'reviews', 'maxReviewId'),
+          inline: buildVersionMap(inline, 'inline', 'maxInlineId'),
+          issue: buildVersionMap(issue, 'issue', 'maxIssueId'),
         }
     if (flag('--init') || remainingSnapshots.length === 0) {
       delete next.pendingSnapshots
@@ -208,16 +218,16 @@ async function evaluateOnce({ prArg, stateFile }) {
   const CLIP = 8000
 
   const freshOrEdited = (items, kindKey, maxKey) => {
-    const knownVersions = state.versions?.[kindKey] ?? null
+    const knownVersions = versionsFor(state.versions, kindKey)
     const watermark = state[maxKey] ?? 0
     const result = []
     for (const item of items) {
       if (own(item)) continue
-      if (item.id > watermark) {
+      if (item.id > watermark || (knownVersions && !Object.hasOwn(knownVersions, item.id))) {
         result.push({ ...item, edited: false })
         continue
       }
-      if (knownVersions && Object.hasOwn(knownVersions, String(item.id)) && knownVersions[String(item.id)] !== item.versionKey) {
+      if (knownVersions && knownVersions[item.id] !== item.versionKey) {
         result.push({ ...item, edited: true })
       }
     }
