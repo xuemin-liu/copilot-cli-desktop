@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import type { WorkspaceProfile } from './types.js'
+import { WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
+
+const profile = (id: string, name = id): WorkspaceProfile => ({
+  id,
+  name,
+  path: `D:\\projects\\${id}`,
+  permissionPreset: 'default',
+  defaultResumeMode: 'new',
+  launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG },
+  tabs: [],
+})
+
+test('resolveAutomationProject keeps valid selections and falls back when creating or pausing', () => {
+  const a = profile('proj-a', 'Project A')
+  const b = profile('proj-b', 'Project B')
+  const c = profile('proj-c', 'Project C')
+
+  assert.equal(resolveAutomationProject([], ''), '')
+  assert.equal(resolveAutomationProject([], 'proj-a'), '')
+  assert.equal(resolveAutomationProject([a, b], ''), 'proj-a', 'adding the first projects selects the first project')
+  assert.equal(resolveAutomationProject([a, b], 'proj-b'), 'proj-b', 'valid selection is retained')
+  assert.equal(resolveAutomationProject([a, b, c], 'proj-b'), 'proj-b', 'growing the list keeps the selected project')
+  assert.equal(resolveAutomationProject([b, c], 'proj-b'), 'proj-b', 'removing an unselected project keeps the selected project')
+  assert.equal(resolveAutomationProject([a], 'proj-b'), 'proj-a', 'removing the selected project falls back to the first remaining project')
+  assert.equal(resolveAutomationProject([], 'proj-a'), '', 'removing the last project clears the selection')
+})
+
+test('resolveAutomationProject requires explicit replacement when editing a rule whose project is unavailable', () => {
+  const a = profile('proj-a', 'Project A')
+  const b = profile('proj-b', 'Project B')
+
+  assert.equal(resolveAutomationProject([a, b], 'proj-b', true), 'proj-b', 'keeps the rule project when still present')
+  assert.equal(resolveAutomationProject([a], 'proj-b', true), '', 'does not silently retarget when only one project remains')
+  assert.equal(resolveAutomationProject([a, b], 'proj-gone', true), '', 'does not silently retarget when multiple projects remain')
+  assert.equal(resolveAutomationProject([], 'proj-b', true), '', 'stays empty when no projects remain')
+})
+
+test('WorkflowAutomations disables project actions with no profiles and binds Pause/Resume to the selected profile', () => {
+  const emptyHtml = renderToStaticMarkup(
+    <WorkflowAutomations profiles={[]} rules={[]} previews={[]} paused={false} pausedProjects={[]} />,
+  )
+  assert.match(emptyHtml, /<button type="button" disabled="">Pause project<\/button>/)
+  assert.match(emptyHtml, /<button disabled="" type="submit">Create Preview rule<\/button>/)
+
+  const a = profile('proj-a', 'Project A')
+  const b = profile('proj-b', 'Project B')
+  const pausedHtml = renderToStaticMarkup(
+    <WorkflowAutomations profiles={[a, b]} rules={[]} previews={[]} paused={false} pausedProjects={['proj-a']} />,
+  )
+  assert.match(pausedHtml, /<option value="proj-a" selected="">Project A<\/option>/)
+  assert.match(pausedHtml, /<button type="button">Resume project<\/button>/)
+  assert.match(pausedHtml, /<button type="submit">Create Preview rule<\/button>/)
+
+  const activeHtml = renderToStaticMarkup(
+    <WorkflowAutomations profiles={[a, b]} rules={[]} previews={[]} paused={false} pausedProjects={['proj-b']} />,
+  )
+  assert.match(activeHtml, /<button type="button">Pause project<\/button>/)
+})
