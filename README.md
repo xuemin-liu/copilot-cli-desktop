@@ -318,7 +318,7 @@ newly discovered live Codex and Antigravity conversations on Windows, where Desk
 
 In a local or WSL project session, the **Skills** menu lists the bundled skills for your CLI, including
 `review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `review-and-fix-local`, `host-meeting`, `co-work`, `deliver-pr`,
-`report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
+`work-issue`, `report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
 request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
 `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
@@ -333,6 +333,11 @@ It is never sent: add your input and press Enter.
   (close it with Esc). Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions and
   reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
+
+Select `work-issue` to claim an open repository issue atomically before coding so multiple agents across machines do not
+work on the same issue simultaneously. It checks live remote claim branches, open PRs, and existing Project status or
+labels, publishes a create-only `issue-<number>` claim ref before editing, marks the issue `In Progress` when the
+repository has an existing Project status or label, links `Closes #<number>` on the PR, and cleans up safely if stopped early.
 
 Select `report-desktop-issue` and say whether to file a public [Copilot CLI Desktop issue](https://github.com/xuemin-liu/copilot-cli-desktop/issues)
 or prepare a draft. For example, “File an issue about the Skills menu closing when I switch sessions” requests publication
