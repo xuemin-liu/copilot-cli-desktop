@@ -32,6 +32,19 @@ test('quoted secrets and already masked values preserve surrounding punctuation 
   }
 })
 
+test('shell continuations are joined for masking only, leaving surrounding lines alone', () => {
+  for (const newline of ['\n', '\r\n']) {
+    const continued = '\\' + newline
+    const before = 'echo ' + continued + 'hello' + newline
+    for (const prefix of ['TOKEN=', 'tool --secret ']) {
+      for (const value of [continued + 'private', 'partial' + continued + 'private', continued + '"private text"']) {
+        const input = before + prefix + value + newline + 'done'
+        assert.equal(redactDiagnosticText(input), before + prefix + '[REDACTED]' + newline + 'done')
+      }
+    }
+  }
+})
+
 test('query masks are stable with quoted spaces and overlapping fields', () => {
   for (const [input, expected] of [
     ['Use https://example.org/?token="a b".', 'Use https://example.org/?token=[REDACTED].'],

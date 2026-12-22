@@ -8,7 +8,11 @@ import type { WorkflowTask, TaskContext, TaskArtifact, TaskValidation, TaskRepor
 
 function text(value: unknown, limit: number): string {
   if (typeof value !== 'string' || value.length > 16_000) throw new Error('Invalid workflow text')
-  const masked = redactDiagnosticText(value.replace(/\r\n?|\n/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, ''))
+  // Check continuations before flattening task text. The same lines can contain
+  // independent assignments, so preserve their boundaries when removing controls.
+  const source = value.replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' || char === '\r' ? char : '')
+  const flat = /[\r\n]/.test(source) ? redactDiagnosticText(source).replace(/\r\n?|\n/g, ' ') : source
+  const masked = redactDiagnosticText(flat)
   // A cut can create a token boundary. Keep the same limit on the second pass so that
   // previously stored markers cut at exactly the field limit still round-trip.
   return masked.length <= limit ? masked : redactDiagnosticText(masked.slice(0, limit)).slice(0, limit)

@@ -4,6 +4,8 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity } from './workflow-deliveries.js'
+import { githubBatchInput } from './workflow-feedback-batch.js'
+import { KEEP_GOING_MARKER, nudgeText } from './keep-going.js'
 import { WorkflowStore } from './workflow-store.js'
 import {DatabaseSync} from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
@@ -109,6 +111,49 @@ test('adjacent headers and JSON are masked before a preceding value can hide the
       assert.equal(rows.length, cases.length)
       assert.doesNotMatch(JSON.stringify(rows), unsafe)
     }
+  } finally { store.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('shell continuations and multiline values stay masked in tasks, follow-ups and Keep going', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-continuation-'))
+  const tasks = join(dir, 'tasks.sqlite')
+  const deliveries = join(dir, 'deliveries.sqlite')
+  let store = new WorkflowStore(tasks)
+  let journal = new WorkflowDeliveries(deliveries)
+  const head = 'a'.repeat(40)
+  const events = [{ source: 'github/comment/1', version: 'b'.repeat(64), actorId: 7, kind: 'review' as const, head, at: 1, body: 'Review' }]
+  let n = 0
+  try {
+    for (const newline of ['\n', '\r\n']) {
+      for (const prefix of ['export TOKEN=', 'tool --password ']) {
+        const sessionId = '11111111-1111-4111-8111-' + String(++n).padStart(12, '0')
+        const task = store.submitted(sessionId, 'project', prefix + '\\' + newline + 'private-part')
+        assert.equal(task.title, prefix + '[REDACTED]')
+        assert.equal(task.request, task.title)
+        const batch = journal.enqueue(githubBatchInput(sessionId, 'scope', task.request, head, events))
+        assert.ok(batch.text.includes(task.title))
+        assert.doesNotMatch(batch.text, /private-part/)
+      }
+      for (const prefix of ['export PASSWORD=', 'tool --secret ']) {
+        const extra = prefix + "'first" + newline + "private-part\\'"
+        const text = nudgeText('abc', false, extra)
+        const saved = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'keep-going', revision: String(++n), text })
+        assert.ok(saved.text.includes(prefix + '[REDACTED]'))
+        assert.ok(saved.text.includes(KEEP_GOING_MARKER))
+        assert.doesNotMatch(saved.text, /first|private-part/)
+      }
+    }
+    for (const [path, sql] of [[deliveries, 'SELECT body FROM deliveries'], [tasks, 'SELECT value FROM tasks']] as const) {
+      const db = new DatabaseSync(path, { readOnly: true })
+      try { assert.doesNotMatch(JSON.stringify(db.prepare(sql).all()), /private-part/) } finally { db.close() }
+    }
+    store.close()
+    store = new WorkflowStore(tasks)
+    journal.close()
+    journal = new WorkflowDeliveries(deliveries)
+    assert.equal(store.list().length, 4)
+    assert.equal(journal.list().length, 8)
+    assert.doesNotMatch(JSON.stringify([store.list(), journal.list()]), /private-part/)
   } finally { store.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
 })
 

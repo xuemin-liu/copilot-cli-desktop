@@ -7,8 +7,9 @@ const query = /[?&](?:api[_-]?key|access[_-]?token|token)=/gi
 
 // Identify fields on the original text. Replacing a quoted value and its suffix first
 // could consume the key of an adjacent secret, leaving its contents unrecognizable.
-function maskFields(value: string): string {
-  const spans: { start: number; end: number }[] = []
+interface Mask { start: number; end: number }
+function fieldMasks(value: string): Mask[] {
+  const spans: Mask[] = []
   for (const [key, delimiter] of [[assignment, /[\s,;&]/], [flag, /\s/], [query, /[&#\s]/]] as const) {
     let scanned = 0
     for (const match of value.matchAll(key)) {
@@ -18,9 +19,14 @@ function maskFields(value: string): string {
       if (quote === '"' || quote === "'") {
         end++
         // Each opener is unescaped, so a quoted scan stops by the next opener of its kind.
-        while (end < value.length && value[end] !== quote) end += value[end] === '\\' ? 2 : 1
+        let lastPossibleClose = start
+        while (end < value.length && value[end] !== quote) {
+          if (value[end] === '\\' && value[end + 1] === quote) lastPossibleClose = end + 1
+          end += value[end] === '\\' ? 2 : 1
+        }
         if (end >= value.length) {
-          const lineEnd = value.indexOf('\n', start)
+          // A literal trailing backslash may have hidden the closing quote on a later line.
+          const lineEnd = value.indexOf('\n', lastPossibleClose)
           spans.push({ start, end: lineEnd < 0 ? value.length : lineEnd })
           continue
         }
@@ -51,6 +57,28 @@ function maskFields(value: string): string {
   ]) {
     for (const match of value.matchAll(field)) {
       spans.push({ start: match.index + match[1]!.length, end: match.index + match[0].length })
+    }
+  }
+  return spans
+}
+
+function maskFields(value: string): string {
+  const spans = fieldMasks(value)
+  // Also recognize shell continuations, mapping the joined value back to the original
+  // prompt so line breaks outside a sensitive field stay intact.
+  if (/\\[\r\n]/.test(value)) {
+    const offsets = new Uint32Array(value.length + 1)
+    const joined = value.replace(/\\(?:\r\n?|\n)/g, '')
+    let length = 0
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === '\\' && (value[i + 1] === '\r' || value[i + 1] === '\n')) {
+        i += value[i + 1] === '\r' && value[i + 2] === '\n' ? 2 : 1
+      } else {
+        offsets[++length] = i + 1
+      }
+    }
+    for (const span of fieldMasks(joined)) {
+      spans.push({ start: offsets[span.start]!, end: offsets[span.end]! })
     }
   }
   // A literal backslash before a closing quote can also look like an escape. Mask
