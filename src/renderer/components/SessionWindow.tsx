@@ -12,11 +12,13 @@ import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { KeepGoingBar } from './KeepGoingBar.js'
 import { keepGoingAvailable } from '../keep-going-format.js'
+import { sessionCloseButtonLabel, sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, onManageSkillPacks, tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
+export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
+  tabs?: readonly Pick<DesktopSessionTab, 'id' | 'status'>[]
   active?: boolean
   focused?: boolean
   scheduleError?: string | null
@@ -30,6 +32,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   toolsControl?: ReactNode
   chatControl?: ReactNode
   onReturn: () => void
+  onClose?: (options?: SessionCloseOptions) => void
   onRestart: () => void
   onShowLog: () => void
   onChooseFolder?: () => void
@@ -59,6 +62,12 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
       <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">{multipleDocuments ? 'Close window' : 'Return to main window'}</button>
+      {multipleDocuments && onClose && <button type="button" className="session-close"
+        data-close-session-id={tab.id}
+        onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
+        onClick={(event) => onClose({ skipConfirm: shouldSkipCloseConfirm(event), source: 'window' })}
+        aria-label={`${sessionCloseButtonLabel(tab)} ${tab.title}`}
+        title={sessionCloseButtonTitle(tab, tabs)}>{sessionCloseButtonLabel(tab)}</button>}
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
     {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}

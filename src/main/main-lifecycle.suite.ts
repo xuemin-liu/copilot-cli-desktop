@@ -6401,6 +6401,168 @@ test('a concurrent ordinary close overlapping a failed manual summary save prese
   assert.ok(!Object.values(saved.sessionArchive.summaries).includes('Failed manual note'))
 }))
 
+test('multiple-document close summary authorizes only the owning window and isolates concurrent previews', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [
+    { title: 'Session A', lastSessionId: SOURCE, active: true },
+    { title: 'Session B', lastSessionId: FORK },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  harness.windowFor().emit('show')
+  await harness.restore()
+  const state = await harness.request('desktop:get-state') as DesktopState
+  const tabA = state.tabs.find(tab => tab.title === 'Session A')!.id
+  const tabB = state.tabs.find(tab => tab.title === 'Session B')!.id
+  await harness.request('desktop:restart-tab', tabB)
+  await harness.request('desktop:activate-tab', tabA)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  harness.setCloseSummaryGenerator(async (_signal, _cli, id) => ({ source: 'local', text: `Summary for ${id}` }))
+
+  // Single-document pop-out cannot prepare, cancel, or submit a close summary preview.
+  await harness.request('desktop:pop-out-tab', tabA)
+  await assert.rejects(async () => harness.requestIn(tabA, 'desktop:prepare-close-summary', tabA, SOURCE), /Invalid session summary request/)
+  await assert.rejects(async () => harness.requestIn(tabA, 'desktop:cancel-close-summary', SOURCE), /Invalid session summary request/)
+  await assert.rejects(async () => harness.requestIn(tabA, 'desktop:close-tab', tabA, SOURCE), /Invalid session summary preview/)
+  await harness.request('desktop:dock-tab', tabA)
+
+  // Switch to multiple-document mode and open both session windows.
+  await harness.requestSettings('desktop-settings:update-preferences', { multipleDocuments: true })
+  await harness.request('desktop:activate-tab', tabA)
+  await harness.request('desktop:activate-tab', tabB)
+
+  // Cross-window summary preparation is rejected; sibling cancel cannot abort another window's request.
+  await assert.rejects(async () => harness.requestIn(tabB, 'desktop:prepare-close-summary', tabA, SOURCE), /Invalid session summary request/)
+  const previewA = await harness.requestIn(tabA, 'desktop:prepare-close-summary', tabA, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  assert.equal(previewA.text, `Summary for ${SOURCE}`)
+  await harness.requestIn(tabB, 'desktop:cancel-close-summary', SOURCE)
+
+  // Concurrent preparation in window B does not evict window A's ready preview, and closing window B aborts only window B's request.
+  let signalB!: AbortSignal
+  let startedB!: () => void
+  const waitingB = new Promise<void>(resolve => { startedB = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signalB = signal
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'Late B' }), { once: true })
+    startedB()
+  }))
+  const pendingB = harness.requestIn(tabB, 'desktop:prepare-close-summary', tabB, FORK)
+  await waitingB
+  // Sibling window A trying to cancel B's request is a no-op.
+  await harness.requestIn(tabA, 'desktop:cancel-close-summary', FORK)
+  assert.equal(signalB.aborted, false)
+  // Closing window B cancels B's in-flight summary without affecting A's ready preview.
+  harness.windowFor(tabB).close()
+  assert.equal(await pendingB, null)
+  assert.equal(signalB.aborted, true)
+
+  // Confirming A from A's own window destroys A's window and saves A's preview.
+  await harness.requestIn(tabA, 'desktop:close-tab', tabA, previewA.token)
+  assert.equal(harness.windowFor(tabA)?.destroyed ?? true, true)
+  const closedA = (await list()).find(row => row.title === 'Session A')
+  assert.equal(closedA?.status, 'closed')
+  assert.equal(closedA?.summary, `Summary for ${SOURCE}`)
+
+  // Late cancel from an open document window after completion is a harmless no-op.
+  await harness.request('desktop:activate-tab', tabB)
+  await harness.requestIn(tabB, 'desktop:cancel-close-summary', FORK)
+}))
+
+test('same-tab beforeunload Stay preserves a peer window close summary and committed close aborts peer generation', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Guarded session', lastSessionId: SOURCE, active: true }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  harness.windowFor().emit('show')
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  await harness.request('desktop:activate-tab', tabId)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+
+  let count = 0
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: `Preview ${++count}` }))
+  const launcherPreview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  const docPreview = await harness.requestIn(tabId, 'desktop:prepare-close-summary', tabId, FORK) as import('./session-close-summary.js').CloseSummaryPreview
+  assert.equal(launcherPreview.text, 'Preview 1')
+  assert.equal(docPreview.text, 'Preview 2')
+
+  // Guarded browser tab vetoes launcher close (Stay); document window's ready preview survives intact.
+  await harness.requestIn(tabId, 'desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tabId, launcherPreview.token)
+  assert.equal((await list())[0]?.status, 'running')
+
+  // Start a fresh in-flight summary in launcher, then confirm the surviving document preview.
+  let launcherSignal!: AbortSignal
+  let launcherStarted!: () => void
+  const waitingLauncher = new Promise<void>(resolve => { launcherStarted = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    launcherSignal = signal
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'Aborted launcher preview' }), { once: true })
+    launcherStarted()
+  }))
+  const pendingLauncher = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  await waitingLauncher
+
+  await harness.requestIn(tabId, 'desktop:close-tab', tabId, docPreview.token)
+  assert.equal(await pendingLauncher, null)
+  assert.equal(launcherSignal.aborted, true, 'committed close aborts peer window summary generation')
+  const [closed] = await list()
+  assert.equal(closed?.status, 'closed')
+  assert.equal(closed?.summary, 'Preview 2', 'surviving document preview was persisted after peer Stay')
+}))
+
+test('mainWindow reload cancels its close summary and destroyed document summary write failure alerts launcher', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Notice session', lastSessionId: SOURCE, active: true }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  harness.windowFor().emit('show')
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  await harness.request('desktop:activate-tab', tabId)
+
+  const startPendingInMain = async (reqId: string) => {
+    let signal!: AbortSignal
+    let started!: () => void
+    const ready = new Promise<void>(resolve => { started = resolve })
+    harness.setCloseSummaryGenerator(s => new Promise(resolve => {
+      signal = s
+      s.addEventListener('abort', () => resolve({ source: 'local', text: 'Aborted' }), { once: true })
+      started()
+    }))
+    const pending = harness.request('desktop:prepare-close-summary', tabId, reqId)
+    await ready
+    return { pending, signal }
+  }
+
+  const nav = await startPendingInMain(SOURCE)
+  harness.windowFor().webContents.emit('did-navigate')
+  assert.equal(await nav.pending, null)
+  assert.equal(nav.signal.aborted, true, 'mainWindow did-navigate aborts its pending close summary')
+
+  const gone = await startPendingInMain(FORK)
+  harness.windowFor().webContents.emit('render-process-gone', {}, { reason: 'clean-exit' })
+  assert.equal(await gone.pending, null)
+  assert.equal(gone.signal.aborted, true, 'mainWindow render-process-gone aborts its pending close summary')
+
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Unwritable note' }))
+  const preview = await harness.requestIn(tabId, 'desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  const docWindow = harness.windowFor(tabId)
+  harness.blockCloseSummaryConfigWrites()
+  await assert.rejects(harness.requestIn(tabId, 'desktop:close-tab', tabId, preview.token), /summary could not be saved/)
+  assert.equal(docWindow.destroyed, true)
+  assert.ok(
+    harness.windowFor().messages.some(
+      message => message.channel === 'desktop:tool-window-notice'
+        && message.payload === 'The session closed, but its summary could not be saved.',
+    ),
+    'destroyed session window surfaces summary write failure directly to the launcher alert channel',
+  )
+}))
+
 test('session transfer resolves only catalog entries in the main window and can read closed history offline', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.tabs = [{ title: 'Fixture', lastSessionId: SOURCE }]
