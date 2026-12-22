@@ -19,6 +19,8 @@ export interface MeetingOutboxDeps {
   now(): number
   /** Why the session cannot take its next message now, in words for the person; a refusal alone may say little. */
   blockReason?(tabId: string): string | null
+  /** Synchronous check of the actual head after skips, cancellations and session verification. */
+  deliveryBlocked?(delivery: MeetingDelivery): string | null
 }
 
 /** A message that is waiting to be typed, and why. A session stays blocked with no error, so this is the only trace of it. */
@@ -55,6 +57,7 @@ export class MeetingOutbox {
   cancel(meetingId: string, tabId?: string): void {
     for (const [id, queue] of this.queues) {
       if (tabId !== undefined && id !== tabId) continue
+      if (queue.items[0]?.meetingId === meetingId) queue.blocked = null
       queue.items = queue.items.filter((item) => item.meetingId !== meetingId)
     }
   }
@@ -118,7 +121,8 @@ export class MeetingOutbox {
   /** The next pump could type something here: a message no person discarded and nothing settled, with no turn of its own running. */
   canDeliver(tabId: string): boolean {
     const queue = this.queues.get(tabId)
-    return Boolean(queue && !queue.inTurn && queue.items.some((delivery) => !this.deps.settled?.(tabId, delivery)))
+    const next = queue && !queue.inTurn && queue.items.find(delivery => !this.deps.settled?.(tabId, delivery))
+    return !!next && !this.deps.deliveryBlocked?.(next)
   }
 
   /** Recipients that could receive an item on the next pump; no inventory work for running turns or settling commands. */
@@ -132,7 +136,12 @@ export class MeetingOutbox {
     for (const [tabId, queue] of this.queues) {
       while (queue.items.length && !queue.inTurn && this.deps.now() >= queue.settleUntil) {
         const delivery = queue.items[0]!
-        if(this.deps.settled?.(tabId,delivery)){queue.items.shift();continue}
+        if (this.deps.settled?.(tabId, delivery)) { queue.items.shift(); queue.blocked = null; continue }
+        const blocked = this.deps.deliveryBlocked?.(delivery)
+        if (blocked) {
+          queue.blocked = { reason: blocked, since: queue.blocked?.since ?? this.deps.now() }
+          break
+        }
         if (delivery.kind === 'add-dir') {
           if (!this.deps.sendCommand(tabId, `/add-dir ${delivery.text}`)) { this.block(tabId, queue, 'The session cannot take a command now.'); break }
           queue.blocked = null

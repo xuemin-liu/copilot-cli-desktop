@@ -203,6 +203,7 @@ interface Harness {
   runStartupConfigAndSweepForTest(options?: { failSave?: boolean; earlySweepBeforeConfigRead?: boolean; betweenReadAndRecovery?: () => Promise<void>; afterRecoveryRevalidation?: () => Promise<void>; afterBackupRename?: () => Promise<void>; beforeFallbackCopy?: () => Promise<void>; betweenLoadAndStartupSave?: () => Promise<void> }): Promise<{ hold: string | null; writesBlocked: boolean; newlyPreserved: boolean }>
   meetingIsGathering(meetingId: string): boolean
   interruptOwnedTurn(tabId:string,foreign:boolean):void
+  meetingWriteTime(now: number): void
   meetingWrite(meetingId:string,path:string,text:string):Promise<boolean>
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
@@ -1218,7 +1219,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const timer=setTimeout(()=>{},100000);timer.unref();automaticTurns.set(tabId,{deliveryId:delivery.id,grant,session,timer,stopping:false,authorized:()=>false});
             interruptAutomatic(grant);endAutomatic(tabId,false);
           },
-          meetingWrite: async(id,path,text)=>{meetingHub.effects.write(id,path,text);await meetingWrites.get(id);return meetingWriteFailures.has(id)},
+          meetingWriteTime: now => { meetingWrites.now = () => now },
+          meetingWrite: async(id,path,text)=>{meetingHub.effects.write(id,path,text);await meetingWrites.get(id);return meetingWrites.hasFailure(id)},
           holdMeetingWrite,
           flushMeetingWrites: async id => { await meetingWrites.get(id) },
           composedPaste: tabId=>sendSessionTask(tabId,'Person-composed task'),
@@ -9960,6 +9962,36 @@ for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation throu
   }finally{authorized=false;await launch.catch(()=>{})}
 }))
 
+test('meeting material is retried before Copilot receives the queued post after a file error', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Host', lastSessionId: SOURCE }]
+  const path = join(directory, 'session-state', SOURCE, 'events.jsonl')
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, JSON.stringify({ type: 'session.start', data: { sessionId: SOURCE, startTime: new Date().toISOString() } }) + '\n')
+  await h.restoreSaved()
+  const tab = (await h.request('desktop:get-state')).activeTabId!
+  h.configureBinding(tab, 10, [10, 11])
+  await h.refreshRecords(tab)
+  const spawn = h.spawns[0]!
+  spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await pause(1600)
+  h.meetingWriteTime(0)
+  const post = join(directory, 'meetings', 'TEST', 'round-1', 'post.md')
+  await mkdir(post, { recursive: true })
+  assert.equal(await h.meetingWrite('TEST', post, 'private material'), true)
+  h.queueMeetingDelivery(tab, 'post', 'queued reviewer message')
+  await h.pumpMeetingDelivery()
+  assert.match(h.meetingBlockReason(tab)!, /meeting file.*retry/)
+  assert.doesNotMatch(h.meetingBlockReason(tab)!, /post\.md|private material/)
+  assert.equal(spawn.written.some(text => text.includes('queued reviewer message')), false)
+  await rm(post, { recursive: true })
+  h.meetingWriteTime(1000)
+  await h.pumpMeetingDelivery()
+  assert.equal(await readFile(post, 'utf8'), 'private material')
+  await h.pumpMeetingDelivery()
+  assert.equal(spawn.written.filter(text => text.includes('queued reviewer message')).length, 1)
+}))
+
 test('a successful write to another meeting file cannot clear a failed snapshot/material write',async()=>fixture(async(h,directory)=>{
   configure(h,directory)
   const folder=join(directory,'meetings','K7QF'),blocked=join(folder,'post.md')
@@ -10685,7 +10717,9 @@ test('a live conversation turn clears uncertain command state so dialog-like ass
   assert.ok(spawn.written.some(chunk => chunk.includes('Reviewer reply digest')), 'meeting delivery is not blocked by a false-positive dialog check')
 }))
 
-test('manual host post waits for durable snapshot before cancelling prior digest and preserves recovery across restart if snapshot write fails', async () => fixture(async (h, directory) => {
+for (const repair of [false, true]) test('manual host post waits for durable snapshot before cancelling prior digest and preserves recovery ' +
+  (repair ? 'after a successful retry' : 'across restart if snapshot write fails'), async () => fixture(async (h, directory) => {
+  h.meetingWriteTime(0)
   const { profile } = configure(h, directory)
   profile.defaultResumeMode = 'new'
   const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
@@ -10778,6 +10812,14 @@ test('manual host post waits for durable snapshot before cancelling prior digest
     'failed snapshot write preserves uncertain host handoff for restart recovery',
   )
 
+  if (repair) {
+    h.meetingWriteTime(1000)
+    await h.pumpMeetingDelivery()
+    const snapshot = JSON.parse(await readFile(join(directory, 'meetings', meetingId, 'meeting.json'), 'utf8'))
+    assert.equal(snapshot.round, 2)
+    assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.id === stale!.id)?.state, 'cancelled')
+    return
+  }
   // Verify the restart boundary: shut down the first instance and restore from the on-disk snapshot + SQLite journal.
   const meetingFolder = join(directory, 'meetings', meetingId)
   const saved = JSON.parse(await readFile(join(meetingFolder, 'meeting.json'), 'utf8'))
