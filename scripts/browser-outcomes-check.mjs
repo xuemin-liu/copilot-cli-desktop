@@ -376,6 +376,25 @@ if (!process.versions.electron) {
         fill('#rich', 'a  b'), fill('#rich', 'a\n\nb'), fill('#rich', 'two\r\nlines'), visibleField])
       assert.equal(multiline.status, 'passed', JSON.stringify(multiline))
       assert.equal(await fillPage.executeJavaScript("document.querySelector('#styled').textContent"), 'mixed Case')
+      await fillPage.executeJavaScript(`(() => {
+        document.body.insertAdjacentHTML('beforeend', '<div id="lines" contenteditable>old<!--anchor--></div><div id="semantic" contenteditable><header>old</header></div><div id="indent" contenteditable>\\n  <p>old</p>\\n</div><div id="pre" contenteditable style="white-space:pre">old</div>')
+      })()`)
+      const visibleEditor = { action: 'assert', selector: '#semantic', condition: 'visible' }
+      const lines = await execute([fill('#indent', 'new'), fill('#indent', ''), fill('#lines', 'new'), fill('#lines', ''),
+        fill('#lines', '\nb'), fill('#lines', '\n\nb'), fill('#lines', '\n'), fill('#semantic', 'a\nb'), fill('#pre', '  pre  '), visibleEditor])
+      assert.equal(lines.status, 'passed', JSON.stringify(lines))
+      // Turn two leading newlines into one, and split a single line in two. Neither should verify.
+      await fillPage.executeJavaScript(`(() => {
+        const change = (id, html) => {
+          document.querySelector(id).oninput = event => { if (event.target.textContent) event.target.innerHTML = html }
+        }
+        change('#lines', '<br><div>b</div>')
+        change('#semantic', '<header>a</header><header>b</header>')
+      })()`)
+      for (const edit of [fill('#lines', '\n\nb'), fill('#semantic', 'ab')]) {
+        const changed = await execute([edit, visibleEditor])
+        assert.deepEqual([changed.steps[0].status, changed.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(changed))
+      }
       for (const value of ['', 'new']) {
         const stopped = await execute([fill('#blocked', value), visibleField])
         assert.equal(stopped.status, 'failed', JSON.stringify(stopped))

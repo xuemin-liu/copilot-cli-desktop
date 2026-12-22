@@ -356,18 +356,25 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         // line boundaries Chromium creates with block siblings. A trailing BR holds the caret on an empty line.
         if (target.querySelector('img,hr,svg,canvas,iframe,object,embed,video,audio,input,select,textarea,button')) return { passed: false }
         const editorText = (parent: Element): string => {
-          let text = '', hasContent = false, previousBlock = false
+          const collapses = getComputedStyle(parent).whiteSpaceCollapse === 'collapse'
+          let text = '', indentation = '', previous: 'block' | 'br' | 'inline' | undefined
           for (const child of parent.childNodes) {
-            if (!(child instanceof Element || child instanceof Text) || child instanceof Text && !child.data) continue
-            const block = child instanceof Element && /^(DIV|P|LI|UL|OL|H[1-6]|BLOCKQUOTE|PRE|SECTION|ARTICLE)$/.test(child.tagName)
-            if (hasContent && (block || previousBlock)) text += '\n'
+            if (child instanceof Text) {
+              if (!child.data) continue
+              // Ignore source indentation next to blocks, but keep whitespace between inline runs.
+              if (collapses && /^[\t\n\r\f ]+$/.test(child.data)) { indentation += child.data; continue }
+            } else if (!(child instanceof Element)) continue
+            const block = child instanceof Element && /^(block|list-item|flow-root|flex|grid|table)/.test(getComputedStyle(child).display)
+            // A BR only separates lines when followed by more inline content. A following block
+            // already provides that boundary, and a final BR is the editor's caret placeholder.
+            if (previous && (block || previous === 'block' || previous === 'br')) text += '\n'
+            if (!block && previous !== 'block') text += indentation
+            indentation = ''
             if (child instanceof Text) text += child.data
-            else if (child instanceof HTMLBRElement) text += child.nextSibling ? '\n' : ''
-            else text += editorText(child)
-            previousBlock = block
-            hasContent = true
+            else if (!(child instanceof HTMLBRElement)) text += editorText(child)
+            previous = block ? 'block' : child instanceof HTMLBRElement ? 'br' : 'inline'
           }
-          return text
+          return previous === 'block' ? text : text + indentation
         }
         matches = editorText(target).replace(/\u00a0/g, ' ') === expected.replace(/\u00a0/g, ' ')
       }
