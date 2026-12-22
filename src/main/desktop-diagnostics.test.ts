@@ -32,6 +32,21 @@ test('quoted secrets and already masked values preserve surrounding punctuation 
   }
 })
 
+test('query masks are stable with quoted spaces and overlapping fields', () => {
+  for (const [input, expected] of [
+    ['Use https://example.org/?token="a b".', 'Use https://example.org/?token=[REDACTED].'],
+    ['Use https://example.org/?access_token="a b").', 'Use https://example.org/?access_token=[REDACTED]).'],
+    ['Cookie: redirect=/signin?token=', 'Cookie: [REDACTED]'],
+    ['Cookie: session=x&token=', 'Cookie: [REDACTED]'],
+    ['/signin?token=', '/signin?token=[REDACTED]'],
+    ["TOKEN='a'|https://user:abc,private-password@host", 'TOKEN=[REDACTED]'],
+    ["TOKEN='a'".repeat(20_000), 'TOKEN=[REDACTED]'],
+  ] as const) {
+    assert.equal(redactDiagnosticText(input), expected)
+    assert.equal(redactDiagnosticText(expected), expected)
+  }
+})
+
 test('partial masks and attached credentials are masked through the actual delimiter', () => {
   for (const value of ['[RED', '[REDACTED]more', '[REDACTED].more', '[REDACTED]-more', '[REDACTED]"more"', 'foo)bar', '"a b"more']) {
     assert.equal(redactDiagnosticText('secret=[REDACTED]. token=' + value), 'secret=[REDACTED]. token=[REDACTED]')

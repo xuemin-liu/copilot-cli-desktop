@@ -73,6 +73,19 @@ test('adjacent headers and JSON are masked before a preceding value can hide the
     "TOKEN='a'|Authorization: Basic cHJpdmF0ZQ==",
     "TOKEN='a'|Cookie: session=private-cookie",
     "TOKEN='a'|https://user:abc,private-password@host",
+    "TOKEN='test\\' curl -H 'password: private-pass'",
+    "TOKEN='test\\' 'password = private-pass'",
+    "TOKEN='test\\' curl -H 'X-Auth-Token: private-token' https://example.org",
+    "TOKEN='test\\' curl -H 'X-APIKey: private-key' https://example.org",
+    'TOKEN="C:\\temp\\" curl -H "token: private-token"',
+    "TOKEN='a'|password: private-pass",
+    "TOKEN='a'|password = private-pass",
+    "TOKEN='a'password: private-pass",
+    '--token "a",--secret private-flag',
+    'Use https://example.org/?token="a b".',
+    'Use https://example.org/?access_token="a b").',
+    'Cookie: redirect=/signin?token=',
+    'Cookie: session=x&token=',
   ]
   const unsafe = /private-|cHJpdmF0ZQ==/
   try {
