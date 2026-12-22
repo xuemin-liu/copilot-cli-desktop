@@ -48,25 +48,97 @@ export function popupStep(step: BrowserTestStep): boolean {
 }
 /** Steps that only read the page: they never deliver input. */
 export const OBSERVATION_ACTIONS: readonly string[] = ['discover', 'inspect', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics']
+const preexpandedInputs = new WeakSet<readonly string[]>()
+const URL_QUERY_DUMMY = 'https://example.test/?q='
+
+function percentHex(byte: number): string {
+  return `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
+}
+
+function whatwgSpecialQueryEncode(value: string): string {
+  const bytes = Buffer.from(value, 'utf8')
+  let out = ''
+  for (const byte of bytes) {
+    if (byte <= 0x20 || byte >= 0x7f || byte === 0x22 || byte === 0x23 || byte === 0x27 || byte === 0x3c || byte === 0x3e) {
+      out += percentHex(byte)
+    } else {
+      out += String.fromCharCode(byte)
+    }
+  }
+  return out
+}
+
+export function inputRedactionVariants(value: string): string[] {
+  if (!value) return []
+  if (!/[^A-Za-z0-9\-_.]/.test(value)) return [value]
+  const variants = new Set<string>([value])
+  const addPercent = (encoded: string): void => {
+    if (!encoded) return
+    variants.add(encoded)
+    const lower = encoded.replace(/%[0-9A-F]{2}/g, match => match.toLowerCase())
+    if (lower !== encoded) variants.add(lower)
+  }
+  try {
+    const comp = encodeURIComponent(value)
+    addPercent(comp)
+    const compPlus = comp.replaceAll('%20', '+')
+    if (!/^\++$/.test(compPlus)) addPercent(compPlus)
+    addPercent(comp.replace(/[!'()*]/g, ch => percentHex(ch.charCodeAt(0))))
+  } catch { /* lone UTF-16 surrogates */ }
+  const form = new URLSearchParams([['', value]]).toString().slice(1)
+  if (form) {
+    if (!/^\++$/.test(form)) addPercent(form)
+    addPercent(form.replaceAll('+', '%20'))
+  }
+  try {
+    addPercent(encodeURI(value))
+  } catch { /* lone UTF-16 surrogates */ }
+  addPercent(whatwgSpecialQueryEncode(value))
+  try {
+    const serialized = new URL(`${URL_QUERY_DUMMY}${value}`).href.slice(URL_QUERY_DUMMY.length)
+    if (serialized.length >= Math.min(4, value.length)) addPercent(serialized)
+  } catch { /* ignore invalid URL construction */ }
+  const jsonEscaped = JSON.stringify(value).slice(1, -1)
+  if (jsonEscaped) variants.add(jsonEscaped)
+  return [...variants]
+}
+
+export function expandRedactionInputs(inputs: readonly string[]): readonly string[] {
+  const unique = new Set<string>()
+  for (const input of inputs) {
+    for (const variant of inputRedactionVariants(input)) unique.add(variant)
+  }
+  const expanded = Object.freeze([...unique].sort((a, b) => b.length - a.length))
+  preexpandedInputs.add(expanded)
+  return expanded
+}
+
 export function testInputs(plan: BrowserTestPlan): string[] {
   return plan.steps.filter(step => step.action === 'fill' || step.action === 'select').map(step => step.value!).filter(Boolean).sort((a, b) => b.length - a.length)
 }
-/** Replaces every supplied input value in text, and the start of one (4 characters or more) left at
- * the end by an earlier cut, such as the capture limit. Run it before any further cutting. */
-export function redactInputs(text: string, inputs: string[]): string {
-  for (const input of inputs) if (text.includes(input)) text = text.split(input).join('[redacted]')
-  for (const input of inputs) {
+/** Replaces every supplied input value (raw, URL/form-encoded, and JSON-escaped) in text, and the
+ * longest start of one (4 characters or more) left at the end by an earlier cut, such as the capture
+ * limit. Run it before any further cutting. */
+export function redactInputs(text: string, inputs: readonly string[]): string {
+  if (!text || inputs.length === 0) return text
+  const terms = preexpandedInputs.has(inputs) ? inputs : expandRedactionInputs(inputs)
+  for (const input of terms) if (text.includes(input)) text = text.split(input).join('[redacted]')
+  let longest = 0
+  for (const input of terms) {
+    if (input.length - 1 <= longest) continue
     const length = prefixAtEnd(input, text)
-    if (length >= Math.min(4, input.length)) text = `${text.slice(0, text.length - length)}[redacted]`
+    if (length >= Math.min(4, input.length) && length > longest) longest = length
   }
+  if (longest > 0) text = `${text.slice(0, text.length - longest)}[redacted]`
   return text
 }
 /** The longest proper prefix of `input` that `text` ends with, in linear time: the page controls the
  * text, so a quadratic search could stall the main process. One prefix-function (KMP) pass over
- * input, a separator plan values never contain, and the end of the text. */
+ * bounded input, a separator plan values never contain, and the end of the text. */
 function prefixAtEnd(input: string, text: string): number {
-  if (input.length < 2 || !text) return 0
-  const s = `${input}\u0000${text.slice(-(input.length - 1))}`
+  const max = Math.min(input.length - 1, text.length)
+  if (max < 1) return 0
+  const s = `${input.slice(0, max)}\u0000${text.slice(-max)}`
   const pi = new Int32Array(s.length)
   for (let i = 1; i < s.length; i++) {
     let k = pi[i - 1]!
@@ -77,7 +149,7 @@ function prefixAtEnd(input: string, text: string): number {
   return pi[s.length - 1]!
 }
 export function redactTestEvidence(plan: BrowserTestPlan, value: unknown): any {
-  const inputs = testInputs(plan)
+  const inputs = expandRedactionInputs(testInputs(plan))
   let inputRedacted = false
   // Inputs first: the credential filter below may cut text, and a cut value is no longer recognizable.
   const walk = (value: any): any => {
@@ -107,7 +179,7 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
   const timer = setTimeout(() => expired.abort(), plan.timeoutMs ?? 120000)
   const signal = AbortSignal.any([cancelled, expired.signal])
   // Input values never appear in reports, including a value copied into a label.
-  const inputs = testInputs(plan)
+  const inputs = expandRedactionInputs(testInputs(plan))
   const safe = (text: string): string => String(redactBrowserValue(redactInputs(text, inputs)).value)
   const clean = (value: unknown): any => typeof value === 'string' ? safe(value) : Array.isArray(value) ? value.map(clean)
     : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, value]) => [key, clean(value)])) : value

@@ -3,7 +3,8 @@ import test from 'node:test'
 import { ConsoleBuffer } from './browser-console-buffer.js'
 import { TestConsoleWatch, type ConsoleMessage, type ConsoleSource } from './browser-test-console.js'
 import { globMatches, validateBrowserTestPlan, type BrowserTestStep } from './browser-test-plan.js'
-import { redactInputs, redactTestEvidence, runBrowserTest } from './browser-test-runner.js'
+import { expandRedactionInputs, inputRedactionVariants, redactInputs, redactTestEvidence, runBrowserTest, testInputs } from './browser-test-runner.js'
+import { sanitizedUrl } from './browser-url-sanitize.js'
 import { sanitizedText } from './browser-privacy.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
@@ -168,6 +169,83 @@ test('redactInputs removes whole values and the start of one left at the end of 
   assert.equal(redactInputs('ends with SEC', ['SECRET-1']), 'ends with SEC', 'fewer than four characters are kept')
   assert.equal(redactInputs('ab', ['ab']), '[redacted]')
   assert.equal(redactInputs('nothing here', ['SECRET-1']), 'nothing here')
+})
+
+test('redactInputs removes URL-encoded, form-encoded, WHATWG query, strict RFC 3986, lowercase-hex, and JSON-escaped forms', () => {
+  const secret = 'p@ss word!"x'
+  const formEncoded = new URLSearchParams([['q', secret]]).toString()
+  assert.equal(redactInputs(`https://example.test/?q=${encodeURIComponent(secret)}`, [secret]), 'https://example.test/?q=[redacted]')
+  assert.equal(redactInputs(`https://example.test/?${formEncoded}`, [secret]), 'https://example.test/?q=[redacted]')
+  assert.equal(redactInputs(`https://example.test/?q=${new URLSearchParams([['', secret]]).toString().slice(1).replaceAll('+', '%20')}`, [secret]), 'https://example.test/?q=[redacted]')
+  assert.equal(redactInputs(sanitizedUrl(`https://example.test/?q=${secret}`), [secret]), 'https://example.test/?q=[redacted]')
+  assert.equal(redactInputs(JSON.stringify({ value: secret }), [secret]), '{"value":"[redacted]"}')
+  assert.equal(redactInputs('cut at p%40ss%20w', [secret]), 'cut at [redacted]', 'truncated URL-encoded prefix at end')
+  assert.equal(redactInputs('cut at p@ss word!\\"', [secret]), 'cut at [redacted]', 'truncated JSON-escaped prefix at end')
+
+  // Tilde surrounded by alphanumerics (form-encoded %7E / %7e)
+  assert.equal(redactInputs('q=abc%7Edef&r=abc%7edef', ['abc~def']), 'q=[redacted]&r=[redacted]')
+
+  // Strict RFC 3986 component encoding with *, ~, !, '
+  const strict = "p@ss word!*~'x"
+  assert.equal(redactInputs('q=p%40ss%20word%21%2A~%27x&r=p%40ss%20word%21%2a~%27x', [strict]), 'q=[redacted]&r=[redacted]')
+
+  // WHATWG special-query literal brackets/percent/pipe/hash/newlines and lowercase hex
+  for (const value of ['sec[ret] 42%', 'p@ss [word]!"x', 'a|b "c"', 'a#secret word', 'v\nw z', 'café€']) {
+    const href = new URL(`https://example.test/?q=${value}`).href
+    assert.equal(redactInputs(href, [value]), 'https://example.test/?q=[redacted]', `WHATWG href for ${JSON.stringify(value)}`)
+  }
+  assert.equal(redactInputs(sanitizedUrl('https://example.test/?q=sec[ret] 42%'), ['sec[ret] 42%']), 'https://example.test/?q=[redacted]')
+  assert.equal(redactInputs('path=a%2fb%3ac', ['a/b:c']), 'path=[redacted]', 'lowercase hex percent-encoding')
+
+  // Lone UTF-16 surrogates do not throw
+  assert.doesNotThrow(() => inputRedactionVariants('bad\uD800val'))
+  assert.equal(redactInputs('bad\\ud800val', ['bad\uD800val']), '[redacted]')
+
+  // Whitespace-only input redacts space and %20 without masking + in timestamps or URLs
+  assert.equal(redactInputs('2026-12-22T00:00:00+00:00%20x', [' ']), '2026-12-22T00:00:00+00:00[redacted]x')
+})
+
+test('redactInputs replaces the longest trailing prefix across raw and encoded variants', () => {
+  const input = 'abcd xyzabcd!tail'
+  assert.equal(redactInputs('cut at abcd xyzabcd', [input]), 'cut at [redacted]')
+  assert.equal(redactInputs('cut at abcd+xyzabcd', [input]), 'cut at [redacted]')
+})
+
+test('testInputs stays raw and expandRedactionInputs does not double-encode', () => {
+  const secret = 'p@ss word!"x'
+  const plan_ = plan([{ action: 'fill', label: 'Type', selector: '#f', value: secret }, assertion])
+  assert.deepEqual(testInputs(plan_), [secret])
+  const expanded = expandRedactionInputs(testInputs(plan_))
+  assert.ok(!expanded.some(term => term.includes('%2540')), 'must not double-encode %40 into %2540')
+  assert.equal(redactInputs(`https://example.test/?q=${encodeURIComponent(secret)}`, expanded), 'https://example.test/?q=[redacted]')
+})
+
+test('encoded inputs stay linear under crafted long special-character workloads', () => {
+  const inputs = Array.from({ length: 10 }, (_, i) => '€! "'.repeat(1024) + String.fromCharCode(67 + i).repeat(4096))
+  const expanded = expandRedactionInputs(inputs)
+  const messages = Array(50).fill('€! "'.repeat(1024))
+  const started = performance.now()
+  for (const message of messages) redactInputs(message, expanded)
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 3000, `10 crafted encoded inputs (${expanded.length} variants) over 50 messages took ${Math.round(elapsed)} ms`)
+})
+
+test('TestConsoleWatch redacts encoded inputs in live console messages and errors', () => {
+  const secret = 'p@ss word!"x'
+  const { source, log } = page()
+  const plan_ = plan([{ action: 'fill', label: 'Type', selector: '#f', value: secret }, assertion], { failOnConsoleError: true })
+  const watch = new TestConsoleWatch(plan_, 1, source)
+  try {
+    const start = watch.mark()
+    log(`Request failed: https://example.test/?${new URLSearchParams([['q', secret]]).toString()} payload=${JSON.stringify({ v: secret })}`, 'error')
+    const slice = watch.slice(start)
+    const errors = watch.takeErrors()
+    for (const serialized of [JSON.stringify(slice), JSON.stringify(errors)]) {
+      assert.ok(!serialized.includes('p%40ss'), 'URL/form-encoded secret must be redacted')
+      assert.ok(!serialized.includes('word!\\"x'), 'JSON-escaped secret must be redacted')
+      assert.ok(serialized.includes('[redacted]'))
+    }
+  } finally { watch.dispose() }
 })
 
 test('the trailing-prefix check is linear: a page cannot stall the main process with crafted text', () => {
