@@ -2623,7 +2623,9 @@ function destroySessionWindow(id: string): void {
   const window = sessionWindows.get(id)
   if (!window) return
   if (!window.isDestroyed()) {
-    const actor = documentActor(window.webContents)
+    const sender = window.webContents
+    cancelCloseSummaryForSender(sender)
+    const actor = documentActor(sender)
     if (actor) projectToolService?.resetDocument(actor.ownerId)
   }
   sessionWindows.delete(id)
@@ -2714,6 +2716,7 @@ function popOutSessionTab(tabId: string, focus = true): void {
     title: sessionWindowTitle(tab),
     webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
   })
+  const sender = window.webContents
   sessionWindows.set(tabId, window)
   hardenPopoutWindow(window)
   installGitShortcut(window)
@@ -2756,6 +2759,7 @@ function popOutSessionTab(tabId: string, focus = true): void {
     })
   })
   window.on('closed', () => {
+    cancelCloseSummaryForSender(sender)
     if (sessionWindows.get(tabId) !== window) return
     sessionWindows.delete(tabId)
     windowPeeks.delete(tabId)
@@ -11343,7 +11347,7 @@ interface WorktreeClose {
 }
 const worktreeCloses = new Map<string, WorktreeClose>()
 
-async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string } = {}): Promise<DesktopState> {
+async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string; sender?: CloseSummarySender } = {}): Promise<DesktopState> {
   const previous = worktreeCloses.get(tabId)
   if (previous) return previous.result
   const session = managedTabs.get(tabId)?.session
@@ -11390,8 +11394,8 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
   }
 }
 
-async function queueSessionClose(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string }, early?: () => Promise<ToolRelease> | undefined): Promise<DesktopState> {
-  const preview = takeCloseSummary(tabId, options.summaryToken)
+async function queueSessionClose(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string; sender?: CloseSummarySender }, early?: () => Promise<ToolRelease> | undefined): Promise<DesktopState> {
+  const preview = takeCloseSummary(tabId, options.summaryToken, options.sender)
   cancelHeldInput(tabId)
   // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
@@ -11405,6 +11409,7 @@ async function queueSessionClose(tabId: string, options: { failedCatalogResume?:
   return queueTabTransition(tabId, async () => {
     const finishTools = await (early?.() ?? projectTools().releaseSession(tabId, false))
     if (!finishTools) return snapshot()
+    cancelCloseSummariesForTab(tabId)
     try {
       const closingBeforeStop = tabsState.tabs.find((tab) => tab.id === tabId)
       const closingSessionId = managedTabs.get(tabId)?.session.lastSessionId ?? closingBeforeStop?.lastSessionId ?? null
@@ -11530,7 +11535,7 @@ async function queueSessionClose(tabId: string, options: { failedCatalogResume?:
       refreshMenus()
       if (closing?.reviewer) void sweepReviewerAreas().catch(() => {})
       if (closing && !options.failedCatalogResume) cleanUpSessionWorktree(closing)
-      if (summarySaveFailed) throw new Error('The session closed, but its summary could not be saved.')
+      if (summarySaveFailed) throw new Error(CLOSE_SUMMARY_SAVE_FAILED)
       return snapshot()
     } finally { finishTools() }
   })
@@ -12559,26 +12564,45 @@ interface CloseSummaryTarget {
   catalogNoteRevision: number | undefined
 }
 
+const CLOSE_SUMMARY_SAVE_FAILED = 'The session closed, but its summary could not be saved.'
+
+type CloseSummarySender = IpcMainInvokeEvent['sender']
 type CloseSummaryReady = CloseSummaryTarget & { preview: CloseSummaryPreview }
 
 interface CloseSummaryRequest {
+  sender: CloseSummarySender
   tabId: string
   requestId: string
   controller: AbortController
   ready?: CloseSummaryReady
 }
 
-let closeSummaryRequest: CloseSummaryRequest | undefined
+const closeSummaryRequests = new Map<CloseSummarySender, CloseSummaryRequest>()
 const summaryNoteRevisions = new Map<string, number>()
 
-function cancelCloseSummary(request = closeSummaryRequest): void {
-  if (!request || closeSummaryRequest !== request) return
-  closeSummaryRequest = undefined
+function cancelCloseSummary(request: CloseSummaryRequest | undefined): void {
+  if (!request || closeSummaryRequests.get(request.sender) !== request) return
+  closeSummaryRequests.delete(request.sender)
   request.controller.abort()
 }
 
-function takeCloseSummary(tabId: string, token: string | undefined): CloseSummaryReady | undefined {
-  const request = closeSummaryRequest
+function cancelCloseSummaryForSender(sender: CloseSummarySender | undefined): void {
+  if (sender) cancelCloseSummary(closeSummaryRequests.get(sender))
+}
+
+function cancelCloseSummariesForTab(tabId: string): void {
+  for (const request of [...closeSummaryRequests.values()]) {
+    if (request.tabId === tabId) cancelCloseSummary(request)
+  }
+}
+
+function cancelAllCloseSummaries(): void {
+  for (const request of [...closeSummaryRequests.values()]) cancelCloseSummary(request)
+}
+
+function takeCloseSummary(tabId: string, token: string | undefined, sender?: CloseSummarySender): CloseSummaryReady | undefined {
+  if (!sender) return undefined
+  const request = closeSummaryRequests.get(sender)
   if (request?.tabId !== tabId) return undefined
   cancelCloseSummary(request)
   return request.ready?.preview.token === token ? request.ready : undefined
@@ -12620,15 +12644,16 @@ async function matchesCloseSummarySession(request: Omit<CloseSummaryTarget, 'not
     && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
 }
 
-async function prepareCloseSummary(tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
-  cancelCloseSummary()
+async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
+  cancelCloseSummaryForSender(sender)
+  if (sender.isDestroyed()) return null
   const tab = tabsState.tabs.find(tab => tab.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const launch = session?.closeSummaryLaunch
   if (!tab || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
     || shuttingDown() || configWritesBlocked) return null
-  const request: CloseSummaryRequest = { tabId, requestId, controller: new AbortController() }
-  closeSummaryRequest = request
+  const request: CloseSummaryRequest = { sender, tabId, requestId, controller: new AbortController() }
+  closeSummaryRequests.set(sender, request)
   const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
   try {
     if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
@@ -12650,7 +12675,7 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
     signal.throwIfAborted()
     const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
     if (!summary || !await matchesCloseSummarySession(target, signal)) return null
-    if (closeSummaryRequest !== request || signal.aborted) return null
+    if (closeSummaryRequests.get(sender) !== request || sender.isDestroyed() || signal.aborted) return null
     const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
     request.ready = { ...target, preview }
     return preview
@@ -14423,13 +14448,17 @@ function createWindow(
     event.preventDefault()
     observe(promptForWindowClose(window), 'Could not show close confirmation')
   })
+  const mainSender = window.webContents
   // A replacement renderer has no import previews. Loading a file viewer's
   // embedded frame (for example, an email body) keeps the current renderer.
-  window.webContents.on('did-navigate', resetSessionTransfers)
+  mainSender.on('did-navigate', () => {
+    resetSessionTransfers()
+    cancelCloseSummaryForSender(mainSender)
+  })
   recoverMainWindowPage(window)
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
-    cancelCloseSummary()
+    cancelCloseSummaryForSender(mainSender)
     mainWindow = null
     // Auxiliary windows must not keep the app alive after closing the main
     // window with Quit selected. before-quit owns all session cleanup.
@@ -14446,9 +14475,11 @@ function createWindow(
  */
 function recoverMainWindowPage(window: BrowserWindow): void {
   let reloads = new ReloadBudget()
+  const sender = window.webContents
   const reload = (): void => observe(window.loadFile(rendererPath('index.html')), 'Could not reload application window')
-  window.webContents.on('render-process-gone', (_event, details) => {
+  sender.on('render-process-gone', (_event, details) => {
     resetSessionTransfers()
+    cancelCloseSummaryForSender(sender)
     const exit = describeProcessExit(details)
     if (window.isDestroyed() || shuttingDown() || details?.reason === 'clean-exit') {
       void writeAppLog(`Main window page process ended: ${exit}`)
@@ -15374,23 +15405,40 @@ ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => 
   if (typeof tabId !== 'string' || typeof title !== 'string') throw new Error('Invalid session title')
   return renameSessionTab(tabId, title)
 })
-ipcMain.handle('desktop:close-tab', (event, tabId: unknown, summaryToken: unknown) => {
+function canManageCloseSummary(event: IpcMainInvokeEvent, tabId: string): boolean {
+  return event.sender === mainWindow?.webContents || (multipleDocuments && ownsSessionTerminal(event, tabId))
+}
+
+ipcMain.handle('desktop:close-tab', async (event, tabId: unknown, summaryToken: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
   assertSessionCommandSender(event, tabId)
-  if (summaryToken === undefined) return closeSessionTab(tabId)
-  if (event.sender !== mainWindow?.webContents || !isForkSessionId(summaryToken)) throw new Error('Invalid session summary preview')
-  return closeSessionTab(tabId, { summaryToken })
+  if (summaryToken !== undefined && (!canManageCloseSummary(event, tabId) || !isForkSessionId(summaryToken))) {
+    throw new Error('Invalid session summary preview')
+  }
+  try {
+    return await closeSessionTab(tabId, {
+      sender: event.sender,
+      ...(typeof summaryToken === 'string' ? { summaryToken } : {}),
+    })
+  } catch (error) {
+    if (error instanceof Error && error.message === CLOSE_SUMMARY_SAVE_FAILED && event.sender.isDestroyed() && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('desktop:tool-window-notice', error.message)
+    }
+    throw error
+  }
 })
 ipcMain.handle('desktop:prepare-close-summary', (event, tabId: unknown, requestId: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || typeof tabId !== 'string' || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
-  return prepareCloseSummary(tabId, requestId)
+  if (typeof tabId !== 'string' || !isForkSessionId(requestId) || !canManageCloseSummary(event, tabId)) throw new Error('Invalid session summary request')
+  return prepareCloseSummary(event.sender, tabId, requestId)
 })
 ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
-  if (closeSummaryRequest?.requestId === requestId) cancelCloseSummary(closeSummaryRequest)
+  const allowedSender = event.sender === mainWindow?.webContents || (multipleDocuments && sessionWindowId(event.sender) !== undefined)
+  if (!allowedSender || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
+  const request = closeSummaryRequests.get(event.sender)
+  if (request?.requestId === requestId) cancelCloseSummary(request)
 })
 ipcMain.handle('desktop:list-session-history', (event) => {
   assertTrustedIpcSender(event)
@@ -18399,7 +18447,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
-  cancelCloseSummary()
+  cancelAllCloseSummaries()
   followUpConfirmations.clearAll()
   // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
   if (codexUpdateState.status === 'updating' && codexStartupUpdate) {
