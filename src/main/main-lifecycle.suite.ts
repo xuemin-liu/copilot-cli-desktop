@@ -17,7 +17,7 @@ import { readMigrationArchive, writeMigrationArchive } from './migration-archive
 import { fileEntry } from './migration-inventory.js'
 import { MigrationImportFailure } from './migration-import.js'
 import { realPathNative } from './real-path.js'
-import { findGitForTests } from './fixtures/git-fixture.js'
+import { findGitForTests, supportsNulWorktreeList } from './fixtures/git-fixture.js'
 import type { MeetingCommand, MeetingRequest, MeetingResponse, MeetingStartReceipt } from './meeting-session.js'
 import type { SessionBindingReader } from './session-binding.js'
 import type { CliQuotasState } from './cli-quota-types.js'
@@ -10005,7 +10005,9 @@ test('closing a worktree session reports failed cleanup without promising the fo
     await harness.request('desktop:close-tab', second.tabId)
     await harness.worktreeCleanups()
     const latest = notices.filter(n => n.title === 'Worktree cleanup failed').at(-1)
-    assert.match(latest?.body ?? '', /^Git still lists the worktree\. The path is missing\./)
+    const { plain } = await worktreeRepository(directory, git.path)
+    assert.match(latest?.body ?? '', supportsNulWorktreeList(plain, second.repo) ? /^Git still lists the worktree\./ : /^Git registration is unknown\./)
+    assert.match(latest!.body, /The path is missing\..*Branch cleanup was skipped\..*Could not remove worktree/)
     assert.doesNotMatch(latest!.body, /was kept/)
     assert.equal(existsSync(second.worktree), false)
   })

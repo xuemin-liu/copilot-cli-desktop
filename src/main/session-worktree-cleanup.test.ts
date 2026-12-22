@@ -13,7 +13,7 @@ import {
   worktreeCleanupPrompt,
   type DesktopWorktreeState,
 } from './session-worktree-cleanup.js'
-import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
+import { createGitFixture, supportsNulWorktreeList, type GitFixture } from './fixtures/git-fixture.js'
 import { TRASH_NAME } from './host-path.js'
 
 const name = 'desktop-fix-the-bug-abc123'
@@ -207,6 +207,7 @@ test('a failed remove can leave files after Git has unregistered the checkout', 
     const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
     assert.ok(inspected)
     const commands: string[][] = []
+    const listed = supportsNulWorktreeList(fixture.plain, repo)
     await assert.rejects(removeDesktopWorktree(inspected, async request => {
       commands.push([...request.args])
       const result = await fixture.runner.run(request)
@@ -216,7 +217,11 @@ test('a failed remove can leave files after Git has unregistered the checkout', 
       mkdirSync(worktree)
       writeFileSync(join(worktree, 'leftover'), 'locked')
       return { ...result, exitCode: 1, stderr: 'cannot delete file' }
-    }, { trash: trashByDeleting }), /Git no longer lists the worktree\. The folder remains\. Some files may have been deleted\. Branch cleanup was skipped\..*cannot delete file/)
+    }, { trash: trashByDeleting }), (error: Error) => {
+      assert.match(error.message, listed ? /^Git no longer lists the worktree\./ : /^Git registration is unknown\./)
+      assert.match(error.message, /The folder remains\. Some files may have been deleted\. Branch cleanup was skipped\..*cannot delete file/)
+      return true
+    })
     assert.deepEqual(commands, [['worktree', 'remove', '--', inspected.path], ['worktree', 'list', '--porcelain', '-z']])
     assert.ok(existsSync(join(worktree, 'leftover')))
     assert.ok(branches(fixture, repo).includes(name))
@@ -244,10 +249,15 @@ test('if Git refuses to unregister a trashed worktree, no branch or config clean
     assert.ok(inspected)
     fixture.plain(repo, 'worktree', 'lock', worktree)
     const commands: { args: readonly string[]; cwd: string; kind: string | undefined }[] = []
+    const listed = supportsNulWorktreeList(fixture.plain, repo)
     await assert.rejects(removeDesktopWorktree(inspected, request => {
       commands.push({ args: request.args, cwd: request.cwd, kind: request.kind })
       return fixture.runner.run(request)
-    }, { trash: trashByDeleting }), /Git still lists the worktree\. The path is missing\. Check the .* Branch cleanup was skipped\..*Could not remove worktree/)
+    }, { trash: trashByDeleting }), (error: Error) => {
+      assert.match(error.message, listed ? /^Git still lists the worktree\./ : /^Git registration is unknown\./)
+      assert.match(error.message, /The path is missing\. Check the .* Branch cleanup was skipped\..*Could not remove worktree/)
+      return true
+    })
     assert.deepEqual(commands, [
       { args: ['worktree', 'remove', '--', inspected.path], cwd: inspected.mainPath, kind: 'write' },
       { args: ['worktree', 'list', '--porcelain', '-z'], cwd: inspected.mainPath, kind: 'read' },
