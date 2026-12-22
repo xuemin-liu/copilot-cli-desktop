@@ -184,7 +184,7 @@ import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-targe
 import { GitTrustStore } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
-import { GitDiffNotesService, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
+import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
 import { composeNoteQuestionPrompt } from './git-prompt.js'
 import type { GitDiffView, GitRepoStatusView } from './git-types.js'
 import { configureWindowsProcessWatchdogReporter } from './windows-process-watchdog.js'
@@ -3878,7 +3878,7 @@ function activateWorkspace(folder: string | WslLocation, options: { general?: bo
       unrestoredProfileTabs.delete(evicted.id)
       lastFocusedWorkspaceTab.delete(evicted.id)
       observe(projectToolService?.removeProject(evicted.id) ?? Promise.resolve(), `Could not clean up the workspace ${evicted.name}`)
-      observe(gitDiffNotesService?.removeWorkspace(evicted.id) ?? Promise.resolve(), `Could not clean up diff notes for ${evicted.name}`)
+      observe(gitDiffNotesService ? gitDiffNotesService.removeWorkspace(evicted.id) : removeWorkspaceGitDiffNotes(app.getPath('userData'), evicted.id), `Could not clean up diff notes for ${evicted.name}`)
       void writeAppLog(`The workspace ${evicted.name} (${workspaceLabel(evicted)}) was dropped to make room for ${typeof folder === 'string' ? folder : folder.root}; it had no sessions or tools.`).catch(() => {})
     },
   })
@@ -13733,7 +13733,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
     }
   }
   await projectToolService?.removeProject(profileId)
-  await gitDiffNotesService?.removeWorkspace(profileId)
+  await (gitDiffNotesService ? gitDiffNotesService.removeWorkspace(profileId) : removeWorkspaceGitDiffNotes(app.getPath('userData'), profileId))
   broadcastState()
   refreshMenus()
 }

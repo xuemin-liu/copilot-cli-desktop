@@ -161,6 +161,15 @@ function maskAndClean(text: string, maxChars: number): string {
   return maskSecrets(cleanText(text, maxChars)).text
 }
 
+export function gitDiffNotesStorePath(userData: string, profileId: string): string {
+  return join(userData, 'git-diff-notes', `${hashText(profileId)}.json`)
+}
+
+/** Unconditional on-disk cleanup when a workspace is removed or evicted before `GitDiffNotesService` is instantiated. */
+export async function removeWorkspaceGitDiffNotes(userData: string, profileId: string): Promise<void> {
+  await rm(gitDiffNotesStorePath(userData, profileId), { force: true }).catch(() => undefined)
+}
+
 function fileBucketKey(repoFolder: string, path: string, staged: boolean): string {
   return `${repoFolder}\0${staged ? 'staged' : 'working'}\0${path}`
 }
@@ -308,6 +317,10 @@ function annotateDiffForCli(
     } else if (entry.oldLine !== null) {
       prefix = `old:${entry.oldLine} `
       content = redactedKeys.has(`old:${entry.oldLine}`) ? '-[REDACTED PRIVATE KEY]' : maskSecrets(content).text
+    } else if (entry.kind === 'hunk') {
+      // Discard Git's optional hunk-header source suffix (which may copy lines from inside a private-key block).
+      const header = /^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)/.exec(content)
+      content = header ? header[1]! : '@@'
     } else {
       content = maskSecrets(content).text
     }
@@ -428,7 +441,7 @@ export class GitDiffNotesService {
   }
 
   private storePath(profileId: string): string {
-    return join(this.dir, `${hashText(profileId)}.json`)
+    return gitDiffNotesStorePath(this.deps.userData, profileId)
   }
 
   private enqueue<T>(profileId: string, work: () => Promise<T>): Promise<T> {
@@ -605,7 +618,7 @@ export class GitDiffNotesService {
   ): Promise<AuthoritativeDiffSnapshot> {
     const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
     if (!repo) throw new Error('The Git repository is no longer available.')
-    const readOnce = async (): Promise<{ entryId: string; hunkDiff: GitDiffView; wholeDiff: GitDiffView }> => {
+    const readOnce = async (): Promise<{ entryId: string; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }> => {
       const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
       const entry = findEntryOnSide(status, path, staged)
       if (!entry) throw new Error('The selected file is no longer in this Git view.')
@@ -613,19 +626,19 @@ export class GitDiffNotesService {
         this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, false),
         this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, true),
       ])
-      return { entryId: entry.id, hunkDiff, wholeDiff }
+      return { entryId: entry.id, originalPath: entry.originalPath, hunkDiff, wholeDiff }
     }
-    let result: { entryId: string; hunkDiff: GitDiffView; wholeDiff: GitDiffView }
+    let result: { entryId: string; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }
     try {
       result = await readOnce()
     } catch (error) {
       if (!isStaleGitError(error)) throw error
       result = await readOnce()
     }
-    const { entryId, hunkDiff, wholeDiff } = result
+    const { entryId, originalPath, hunkDiff, wholeDiff } = result
     const viewDiff = wholeFile ? wholeDiff : hunkDiff
     const diffHash = hashText(`${viewDiff.kind}\0${viewDiff.truncated ? '1' : '0'}\0${viewDiff.text}`)
-    const sensitivePath = looksSensitivePath(path)
+    const sensitivePath = looksSensitivePath(path) || (originalPath !== null && looksSensitivePath(originalPath))
     let withholdContent = sensitivePath
     let redactedKeys = new Set<string>()
     if (!sensitivePath && viewDiff.kind === 'text') {

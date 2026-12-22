@@ -9,6 +9,7 @@ import {
   GitDiffNotesService,
   MAX_THREAD_MESSAGES,
   parseGitNotesRequest,
+  removeWorkspaceGitDiffNotes,
   type GitDiffNotesChangedEvent,
   type GitDiffNotesDeps,
 } from './git-diff-notes.js'
@@ -514,14 +515,15 @@ test('old-side anchoring rejects context lines so old: matches GitDiffView delet
 test('transient store read failure does not overwrite existing notes and failed saves leave no phantom cache entries', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'git-notes-durability-'))
   try {
-    // 1. Failed save (git-diff-notes path obstructed by a file) must not leave phantom notes in memory
-    const blockedPath = join(dir, 'git-diff-notes')
-    await writeFile(blockedPath, 'obstructing file', 'utf8')
+    // 1. Call current first so ENOENT initializes the empty cache cleanly on Linux and Windows,
+    //    then obstruct the notes directory so the add save fails with EEXIST/ENOTDIR.
     const fx = makeFixture(dir)
     fx.service.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     })
     const cur = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string }
+    const blockedPath = join(dir, 'git-diff-notes')
+    await writeFile(blockedPath, 'obstructing file', 'utf8')
     await assert.rejects(() => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
       action: 'add',
       contextId: cur.contextId,
@@ -557,6 +559,96 @@ test('transient store read failure does not overwrite existing notes and failed 
     })
     const finalNotes = await fresh.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
     assert.equal(finalNotes.notes.length, 2)
+
+    // 3. Unconditional on-disk cleanup removes the persisted file even before any service instance is created
+    await removeWorkspaceGitDiffNotes(dir, PROFILE)
+    await assert.rejects(() => stat(storeFile), { code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('hunk header source suffix is stripped and staged rename from sensitive originalPath is withheld', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-hunk-rename-'))
+  try {
+    const fx = makeFixture(dir)
+    const wholeWithKey = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,7 +1,7 @@',
+      ' -----BEGIN PRIVATE KEY-----',
+      ' SyntheticPayloadRow',
+      ' line3',
+      ' line4',
+      ' line5',
+      '-OLD_LINE_6',
+      '+NEW_LINE_6',
+      ' -----END PRIVATE KEY-----',
+    ].join('\n')
+    const hunkWithHeaderSuffix = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -3,5 +3,5 @@ SyntheticPayloadRow',
+      ' line3',
+      ' line4',
+      ' line5',
+      '-OLD_LINE_6',
+      '+NEW_LINE_6',
+    ].join('\n')
+    fx.setDiff(hunkWithHeaderSuffix, wholeWithKey)
+    fx.service.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    const cur = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { diff: string }
+    assert.doesNotMatch(cur.diff, /SyntheticPayloadRow|OLD_LINE_6|NEW_LINE_6/)
+    assert.match(cur.diff, /@@ -3,5 \+3,5 @@/)
+
+    // Staged rename from .env -> config.txt must be treated as sensitive across current, add, and Ask
+    const renameDeps: GitDiffNotesDeps = {
+      ...fx.deps,
+      readRepoStatus: async (_p, _s, repoId) => ({
+        repoId,
+        generation: 1,
+        summary: {
+          id: repoId, name: 'demo', relativePath: '.', folder: '/repo/demo', kind: 'project', state: 'ready',
+          branch: 'main', detached: false, merging: false, worktreeOf: null, upstream: null, ahead: 0, behind: 0,
+          changeCount: 1, generation: 1, headOid: 'a'.repeat(40), error: null, reviewItems: [], configHash: null, resolver: null,
+        },
+        truncated: false,
+        totalEntries: 1,
+        staged: [{ id: 'e1-r', path: 'config.txt', originalPath: '.env', kind: 'renamed', index: 'R', worktree: '.', isDirectory: false, submodule: false }],
+        unstaged: [],
+        untracked: [],
+        conflicted: [],
+      }),
+      readRepoDiff: async () => ({
+        entryId: 'e1-r',
+        path: 'config.txt',
+        kind: 'text',
+        text: ['diff --git a/.env b/.env', '--- a/.env', '+++ /dev/null', '@@ -1 +0,0 @@', '-API_SETTING=super_secret_value', 'diff --git a/config.txt b/config.txt', '--- /dev/null', '+++ b/config.txt', '@@ -0,0 +1 @@', '+API_SETTING=super_secret_value'].join('\n'),
+        truncated: false,
+        added: 1,
+        deleted: 1,
+      }),
+    }
+    const renameSvc = new GitDiffNotesService(renameDeps)
+    renameSvc.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'config.txt', staged: true, wholeFile: false,
+    })
+    const renameCur = await renameSvc.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
+      contextId: string; sensitive: boolean; diff: string | null
+    }
+    assert.equal(renameCur.sensitive, true)
+    assert.equal(renameCur.diff, null)
+    const renameAdded = await renameSvc.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: renameCur.contextId,
+      notes: [{ side: 'old', startLine: 1, endLine: 1, body: 'Explains moved config' }],
+    }) as { added: Array<{ id: string; redacted: boolean; quote: string }> }
+    assert.equal(renameAdded.added[0]!.redacted, true)
+    assert.equal(renameAdded.added[0]!.quote, '')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
