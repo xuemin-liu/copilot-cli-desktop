@@ -48,15 +48,24 @@ Claim an open issue atomically before analyzing code or making edits so multiple
    git push --porcelain --force-with-lease=refs/heads/issue-<number>: origin <base-oid>:refs/heads/issue-<number>
    ```
 
-   Still require exit code `0` and porcelain `*` for `refs/heads/issue-<number>`. Mark this claim as base-only: because a shared `<base-oid>` cannot distinguish a later stale-claim takeover at the same base commit, never auto-delete it on abort—preserve it and report it for coordinated cleanup.
+   Still require exit code `0` and porcelain `*` for `refs/heads/issue-<number>`. After a successful base-only claim, start implementation on a clean local branch at the exact `<base-oid>` (preserving any unrelated work) so the rejected marker commit is dropped, and verify the rejected marker is absent from the outgoing history before pushing. Mark this claim as base-only: because a shared `<base-oid>` cannot distinguish a later stale-claim takeover at the same base commit, never auto-delete it on abort—preserve it and report it for coordinated cleanup.
 4. **No exclusive claim or no push access:** Do not silently proceed to edits or publishing based on a non-exclusive label or Project status write alone. Report the blocker and stop before editing unless the user explicitly approves proceeding without an exclusive branch lock.
 5. **Update visible status or label (only after winning the exclusive branch claim):** Before mutating shared state, record the issue's exact prior Project Status value (including unset) and whether the repository already defines an `in-progress` label. If the issue belongs to a Project with an `In Progress` status option and the authenticated token has Project write permission, move Status to `In Progress`. Otherwise, if an existing `in-progress` label exists, add it. Never invent new Project boards or labels unasked, and do not block solely because a repository lacks a Project board or label once the atomic branch claim succeeded.
 
 ## 4. Implement, validate, and open the linked PR
 
 1. Implement the fix on the claimed branch. Follow Desktop's validation policy: run only tests relevant to the changed functionality by default plus required local typecheck and build checks, and avoid unrequested full local regression suites unless explicitly requested, required locally by the repository, or justified by shared-infrastructure changes.
-2. Immediately before opening the PR, recheck live host state to confirm the issue is still open and no competing open PR (including from a non-canonical branch) already addresses `#<number>`.
-3. Push implementation commits to the claimed branch (never unconditional force-push), open the PR linking the issue (for example `Closes #<number>`), move Project Status to `In Review` if that option exists, and clean up any `in-progress` label this agent added when transitioning to review or after merge/close so a reopened issue is not skipped indefinitely.
+2. Immediately before publishing or changing issue state, recheck live host state to confirm the issue is still open and no competing open PR (including from a non-canonical branch) already addresses `#<number>`, and verify that the implementation branch descends from the acquired tip (`<claim-oid>` for a unique-marker claim, or `<base-oid>` with no rejected marker commit for a base-only claim).
+3. Publish implementation commits with an explicit expected-OID lease—never an unleased push or unconditional force-push:
+   - For a unique-marker claim, require the remote ref to still match the expected tip (`<claim-oid>` on the first implementation push, or `<last-pushed-oid>` on subsequent pushes):
+
+     ```text
+     git push --porcelain --force-with-lease=refs/heads/issue-<number>:<expected-oid> origin HEAD:refs/heads/issue-<number>
+     ```
+
+     If rejected because the remote ref moved or disappeared, ownership was lost—stop without publishing or changing issue status or labels and report the lost claim.
+   - For a base-only claim, because a bare `<base-oid>` cannot distinguish an intact claim from a replacement claim at the same base commit, require explicit user or maintainer coordination before publishing or changing issue status or labels, and still guard any confirmed push with the expected-OID lease above so a missing or moved ref is rejected.
+4. Once the leased push succeeds, open the PR linking the issue (for example `Closes #<number>`), move Project Status to `In Review` if that option exists, and clean up any `in-progress` label this agent added when transitioning to review or after merge/close so a reopened issue is not skipped indefinitely.
 
 ## 5. Ownership-verified release and cleanup on early stop or blocker
 
