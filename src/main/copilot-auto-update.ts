@@ -208,6 +208,14 @@ async function resolveWindowsParentDir(
       continue
     }
     const next = join(dir, segment)
+    const segLstat = await lstat(next)
+    if (!segLstat.isSymbolicLink()) {
+      if (!segLstat.isDirectory()) {
+        throw fsError('ENOTDIR', `Not a directory: ${next}`, next)
+      }
+      dir = next
+      continue
+    }
     const info = inspectWindowsPath(next)
     if (!info) {
       throw fsError('EPERM', `Unable to inspect Windows directory component: ${next}`, next)

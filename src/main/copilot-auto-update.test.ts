@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -418,7 +418,27 @@ test('circular symlinks and chains deeper than 40 hops reject with ELOOP', async
     assert.equal((await lstat(linkA)).isSymbolicLink(), true)
     assert.equal((await lstat(linkB)).isSymbolicLink(), true)
 
-    // 40 chained dangling hops succeed.
+    // Portable multi-hop dangling chain succeeds on all platforms (including macOS MAXSYMLINKS=32).
+    const chain10 = join(root, 'chain10')
+    await mkdir(chain10, { recursive: true })
+    const target10 = join(chain10, 'final.json')
+    for (let i = 10; i >= 1; i -= 1) {
+      const next = i === 10 ? 'final.json' : `hop-${i + 1}.json`
+      if (!await createSymlinkOrSkip(t, next, join(chain10, `hop-${i}.json`))) return
+    }
+    await writeCopilotAutoUpdate(join(chain10, 'hop-1.json'), false, 'prerelease')
+    assert.deepEqual(JSON.parse(await readFile(target10, 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(join(chain10, 'hop-1.json')), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+
+    // 40-hop boundary: succeeds when native traversal reaches ENOENT (Linux/Windows),
+    // and safely propagates ELOOP when the OS enforces a lower ceiling (e.g. macOS MAXSYMLINKS=32).
     const chain40 = join(root, 'chain40')
     await mkdir(chain40, { recursive: true })
     const target40 = join(chain40, 'final.json')
@@ -426,11 +446,27 @@ test('circular symlinks and chains deeper than 40 hops reject with ELOOP', async
       const next = i === 40 ? 'final.json' : `hop-${i + 1}.json`
       if (!await createSymlinkOrSkip(t, next, join(chain40, `hop-${i}.json`))) return
     }
-    await writeCopilotAutoUpdate(join(chain40, 'hop-1.json'), false, 'prerelease')
-    assert.deepEqual(JSON.parse(await readFile(target40, 'utf8')), {
-      autoUpdate: false,
-      autoUpdatesChannel: 'prerelease',
-    })
+    const hop40 = join(chain40, 'hop-1.json')
+    const native40Code = await realpath(hop40).then(() => 'OK', (error: NodeJS.ErrnoException) => error.code)
+    assert.ok(native40Code === 'ENOENT' || native40Code === 'ELOOP', `Unexpected native realpath code: ${native40Code}`)
+    if (native40Code === 'ENOENT') {
+      await writeCopilotAutoUpdate(hop40, false, 'prerelease')
+      assert.deepEqual(JSON.parse(await readFile(target40, 'utf8')), {
+        autoUpdate: false,
+        autoUpdatesChannel: 'prerelease',
+      })
+      assert.deepEqual(await readCopilotAutoUpdate(hop40), {
+        enabled: false,
+        channel: 'prerelease',
+        error: null,
+      })
+    } else {
+      await assert.rejects(
+        () => writeCopilotAutoUpdate(hop40, false, 'prerelease'),
+        (error: NodeJS.ErrnoException) => error.code === 'ELOOP',
+      )
+      await assert.rejects(() => lstat(target40), { code: 'ENOENT' })
+    }
 
     // 41 chained dangling hops reject with ELOOP without creating final.json.
     const chain41 = join(root, 'chain41')
