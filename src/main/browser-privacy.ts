@@ -5,6 +5,31 @@ export { MAX_TELEMETRY_TEXT, sanitizedUrl }
 
 const SENSITIVE_NAME = /auth|token|secret|api[-_]?key|cookie|csrf|xsrf|session|credential|password/i
 const WHOLE_LINE_HEADER = /^(?:(?:proxy-)?authorization|set-cookie|cookie)$/i
+
+/** Scan a single-line balanced `{...}` or `[...]` literal; returns the end index if balanced, else -1. */
+function scanInlineComposite(text: string, start: number): number {
+  let depth = 0
+  let end = start
+  while (end < text.length && text[end] !== '\r' && text[end] !== '\n') {
+    const ch = text[end++]!
+    if (ch === '"' || ch === "'") {
+      while (end < text.length && text[end] !== '\r' && text[end] !== '\n') {
+        const inner = text[end++]!
+        if (inner === '\\') {
+          if (end < text.length && text[end] !== '\r' && text[end] !== '\n') end++
+        } else if (inner === ch) break
+      }
+    } else if (ch === '{' || ch === '[') {
+      depth++
+    } else if (ch === '}' || ch === ']') {
+      depth--
+      if (depth === 0) return end
+      if (depth < 0) return -1
+    }
+  }
+  return -1
+}
+
 /** Best-effort filtering of recognizable credentials; arbitrary prose is not safe. */
 export function sanitizedText(value: string): string {
   const truncated = value.length > MAX_TELEMETRY_TEXT
@@ -14,30 +39,30 @@ export function sanitizedText(value: string): string {
     .replace(/\bBearer\s+[\w.+\/~=-]+/gi, 'Bearer [redacted]')
   // Start only at a token boundary, consume the key once, then test its name.
   // Matching a keyword inside an unanchored greedy key retries every suffix.
-  const fields = /(?<![\w-])(["']?)([\w-]+)["']?\s*([:=])(\s*)/g
+  const fields = /(?<![\w-])(["']?)([\w-]+)(["']?)\s*([:=])(\s*)/g
   const nextColonHeader = /(?:(["'])([\w-]+)\1[ \t]*:|([\w-]+)[ \t]*:(?:[ \t]|$|\r|\n))/y
-  const nextFieldKey = /(["']?)([\w-]+)\1[ \t]*[:=]/y
   const structuredQuoteEnd = /[ \t]*(?:[}\])]|,(?:[ \t]*(?:["']?[\w-]+["']?[ \t]*:|[}\])])|[ \t]*(?:\r|\n|$))|(?:\r|\n|$))/y
+  const structuredScalar = /(?:null|true|false|undefined|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y
   const chunks: string[] = []
   let copied = 0
   let match: RegExpExecArray | null
   while ((match = fields.exec(text))) {
     const openQuote = match[1]!
     const name = match[2]!
-    const separator = match[3]!
-    const whitespace = match[4]!
+    const closeQuote = match[3]!
+    const separator = match[4]!
+    const whitespace = match[5]!
     if (!SENSITIVE_NAME.test(name)) continue
     const start = fields.lastIndex
+    const isQuotedKey = openQuote !== '' && closeQuote === openQuote
     const isQueryParam = separator === '=' && match.index > 0 && (text[match.index - 1] === '?' || text[match.index - 1] === '&')
     const isWholeLineHeader = WHOLE_LINE_HEADER.test(name) && !isQueryParam
     if (/[\r\n]/.test(whitespace)) {
-      if (isWholeLineHeader && separator === ':') {
-        nextColonHeader.lastIndex = start
-        if (nextColonHeader.test(text)) continue
-      } else {
-        nextFieldKey.lastIndex = start
-        const nextKey = nextFieldKey.exec(text)
-        if (nextKey && SENSITIVE_NAME.test(nextKey[2]!)) continue
+      nextColonHeader.lastIndex = start
+      const nextHeader = nextColonHeader.exec(text)
+      if (nextHeader) {
+        const nextName = nextHeader[2] ?? nextHeader[3] ?? ''
+        if ((isWholeLineHeader && separator === ':') || SENSITIVE_NAME.test(nextName)) continue
       }
     }
     let end = start
@@ -50,14 +75,33 @@ export function sanitizedText(value: string): string {
         if (character === '\\') end = Math.min(text.length, end + 1)
         else if (character === quote) break
       }
-      if (isWholeLineHeader && !openQuote && separator === ':' && end < text.length && text[end] !== '\r' && text[end] !== '\n') {
+      if (isWholeLineHeader && !isQuotedKey && separator === ':' && end < text.length && text[end] !== '\r' && text[end] !== '\n') {
         structuredQuoteEnd.lastIndex = end
         if (!structuredQuoteEnd.test(text)) {
           while (end < text.length && text[end] !== '\r' && text[end] !== '\n') end++
         }
       }
     } else if (isWholeLineHeader) {
-      while (end < text.length && text[end] !== '\r' && text[end] !== '\n') end++
+      let structuredEnd = -1
+      if (separator === ':') {
+        structuredScalar.lastIndex = start
+        const scalar = structuredScalar.exec(text)
+        if (scalar) {
+          structuredQuoteEnd.lastIndex = structuredScalar.lastIndex
+          if (structuredQuoteEnd.test(text)) structuredEnd = structuredScalar.lastIndex
+        } else if (quote === '{' || quote === '[') {
+          const compositeEnd = scanInlineComposite(text, start)
+          if (compositeEnd !== -1) {
+            structuredQuoteEnd.lastIndex = compositeEnd
+            if (structuredQuoteEnd.test(text)) structuredEnd = compositeEnd
+          }
+        }
+      }
+      if (structuredEnd !== -1) {
+        end = structuredEnd
+      } else {
+        while (end < text.length && text[end] !== '\r' && text[end] !== '\n') end++
+      }
     } else {
       while (end < text.length && !/[\s,;&}]/.test(text[end]!)) end++
     }

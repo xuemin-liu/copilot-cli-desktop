@@ -82,6 +82,13 @@ test('Authorization, Proxy-Authorization, Cookie, and Set-Cookie headers redact 
     ['Cookie: "a" =1; sid=secret2', 'Cookie: [redacted]'],
     ['Cookie: "a=1" ; sid=secret2', 'Cookie: [redacted]'],
     ['Cookie: "a=1", sid=secret2', 'Cookie: [redacted]'],
+    ["Error: invalid header 'Cookie: \"a=1\"; sid=secret2'", "Error: invalid header 'Cookie: [redacted]"],
+    ["Error: invalid header 'Cookie: \"a\"=1; b=secret2'", "Error: invalid header 'Cookie: [redacted]"],
+    ['Error: invalid header "Cookie: \'a=1\'; sid=secret2"', 'Error: invalid header "Cookie: [redacted]'],
+    ["Error: invalid header 'Cookie: \"a=1\", sid=secret2'", "Error: invalid header 'Cookie: [redacted]"],
+    ['Cookie: {"u":"alice"}; sid=secret2', 'Cookie: [redacted]'],
+    ['Cookie: 123=secret1; sid=secret2', 'Cookie: [redacted]'],
+    ['Authorization: true secret-token', 'Authorization: [redacted]'],
   ] as const
   for (const [input, expected] of singleLines) {
     assert.equal(sanitizedText(input), expected, input)
@@ -133,6 +140,39 @@ test('whole-line header scanning preserves structured objects, query strings, an
     sanitizedText('{\n  "Authorization":\n    "Basic dXNlcjpwYXNz",\n  "Accept": "application/json"\n}'),
     '{\n  "Authorization":\n    [redacted],\n  "Accept": "application/json"\n}',
   )
+  // Non-string scalar and inline composite values in JSON/JS objects preserve sibling fields and redact following credentials.
+  assert.equal(
+    sanitizedText('{"Cookie":null,"Authorization":\n  "Basic dXNlcjpwYXNz"}'),
+    '{"Cookie":[redacted],"Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{ Authorization: null, password:\n  "mysecret" }'),
+    '{ Authorization: [redacted], password:\n  [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('{"Authorization":null,"Accept":"application/json"}'),
+    '{"Authorization":[redacted],"Accept":"application/json"}',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: null, Accept: "text/html" }'),
+    '{ Cookie: [redacted], Accept: "text/html" }',
+  )
+  assert.equal(
+    sanitizedText('{"headers":{"Authorization":null},"url":"/api/v1/user","status":401}'),
+    '{"headers":{"Authorization":[redacted]},"url":"/api/v1/user","status":401}',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: undefined, Authorization: false, status: 401 }'),
+    '{ Cookie: [redacted], Authorization: [redacted], status: 401 }',
+  )
+  assert.equal(
+    sanitizedText('{"Cookie":["a=secret1","b=secret2"],"Authorization":\n  "Basic dXNlcjpwYXNz"}'),
+    '{"Cookie":[redacted],"Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"Cookie":{"a":"secret1"},"Accept":"application/json"}'),
+    '{"Cookie":[redacted],"Accept":"application/json"}',
+  )
 
   // Empty header lines and newline handoffs (LF and CRLF).
   assert.equal(sanitizedText('Authorization:\nAccept: application/json'), 'Authorization:\nAccept: application/json')
@@ -142,7 +182,10 @@ test('whole-line header scanning preserves structured objects, query strings, an
   assert.equal(sanitizedText('X-Api-Key:\r\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\r\nAuthorization: [redacted]')
   assert.equal(sanitizedText('X-Api-Key:\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\nAuthorization: [redacted]')
 
-  // Next-line values (folded headers, assignments, and non-sensitive colon values under generic fields).
+  // Next-line values (including base64 = padding, folded headers, assignments, and colon values under generic fields).
+  assert.equal(sanitizedText('password:\n  MySecret123='), 'password:\n  [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\n  x4Auth9Pn6o='), 'X-Api-Key:\r\n  [redacted]')
+  assert.equal(sanitizedText('Authorization=\n  x4Auth9Pn6o='), 'Authorization=\n  [redacted]')
   assert.equal(sanitizedText('Authorization:\n  dXNlcjpwYXNz'), 'Authorization:\n  [redacted]')
   assert.equal(sanitizedText('Authorization=\n  dXNlcjpwYXNz'), 'Authorization=\n  [redacted]')
   assert.equal(sanitizedText('Authorization:\n  user:secretpass'), 'Authorization:\n  [redacted]')
