@@ -460,6 +460,8 @@ export class BrowserDebug {
     return { window: page.window !== null, ready: this.pageVisible(id) && host.isVisible() && !host.isMinimized() }
   }
 
+  get readerBusy(): boolean { return this.reader.isBusy }
+
   get windowMoveBusy(): boolean {
     return this.recording !== null || this.pendingClose.size > 0 || this.reader.windowMoveBusy
       || [...this.pages.values()].some(page => page.chrome?.reviewBusy)

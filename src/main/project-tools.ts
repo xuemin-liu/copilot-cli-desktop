@@ -874,7 +874,9 @@ export class ProjectToolService {
         values => completeProjectDevtoolsSharing(this.options.userData, partitionId, values))
     } else tab.pageId = group.browser.createPage()
     tab.resource = `tool:${tab.id}`
-    if (!panel.documentPanel) group.browser.selectUiPage(tab.pageId)
+    if (!panel.documentPanel && (!isGlobal || (this.shownProject === panel.profileId && panel.visible && panel.activeId === tab.id))) {
+      group.browser.selectUiPage(tab.pageId)
+    }
     // A new page creation selects already, so selectUiPage may not record it: enroll it before its first navigation.
     group.browser.followRecording(tab.pageId)
     if (tab.url) {
@@ -1542,6 +1544,7 @@ export class ProjectToolService {
         this.promotingTabs.add(tab.id)
         let promoted: ToolTab | null = null
         let closedSource = false
+        let replacedActive = false
         try {
           if (tab.pageId !== undefined && sourceGroup) {
             const closed = await sourceGroup.browser.closePage(tab.pageId)
@@ -1567,13 +1570,15 @@ export class ProjectToolService {
           currentRoot.tabs.splice(sourceIndex, 1)
           this.global.tabs.push(promoted)
           for (const [key, layout] of Object.entries(currentRoot.layouts)) {
-            if (layout.activeId === tab.id) layout.activeId = promoted.id
+            if (layout.activeId === tab.id) {
+              layout.activeId = promoted.id
+              currentRoot.revisions[key] = ++this.selectionStamp
+            }
           }
-          if (currentRoot.activeId === tab.id || (foreground && currentRoot.ownerId === owner)) {
-            this.showDockedTab(currentRoot, promoted)
-          } else if (owner) {
-            currentRoot.layouts[owner] = { ...currentRoot.layouts[owner], activeId: promoted.id, visible: true }
-            currentRoot.revisions[owner] = ++this.selectionStamp
+          replacedActive = currentRoot.activeId === tab.id
+          if (replacedActive) {
+            currentRoot.activeId = promoted.id
+            currentRoot.selectionRevision = ++this.selectionStamp
           }
         } finally {
           this.promotingTabs.delete(tab.id)
@@ -1593,7 +1598,7 @@ export class ProjectToolService {
             throw error
           }
           const currentRoot = this.projects.get(profileId)
-          if (promoted.pageId !== undefined && foreground && currentRoot?.activeId === promoted.id && currentRoot.ownerId === owner) {
+          if (promoted.pageId !== undefined && replacedActive && currentRoot?.visible && currentRoot.activeId === promoted.id && currentRoot.ownerId === owner) {
             this.focusGlobalPage(promoted.pageId, profileId, owner)
           }
           const globalGroup = this.groups.get(GLOBAL_TOOLS_KEY)
@@ -2238,9 +2243,12 @@ export class ProjectToolService {
     return { tabs, timestamp: new Date().toISOString() }
   }
   private bridgeSelect(sessionId: string, bridge: Bridge, arg: string): { pageId: number; state: 'selected' } {
+    const current = bridge.pageId !== null ? this.bridgeGroupForPage(bridge.profileId, bridge.pageId) : undefined
+    if (current?.group.browser.readerBusy) throw new Error('Another browser inspection or approval is in progress. Retry after it finishes.')
     const pageId = Number(arg)
     const found = this.bridgeGroupForPage(bridge.profileId, pageId)
     if (!found || !this.bridgeAllowsPage(sessionId, bridge.profileId, pageId)) throw new Error('Page is unavailable in this session.')
+    if (found.group.browser.readerBusy) throw new Error('Another browser inspection or approval is in progress. Retry after it finishes.')
     const cursor = this.browserCursor(sessionId, bridge, found.groupKey, found.group)
     cursor.validate()
     cursor.select(pageId)

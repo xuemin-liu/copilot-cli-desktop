@@ -764,6 +764,8 @@ export class BrowserReader {
     return page?.dialog ? { type: page.dialog.type, message: page.dialog.message, pageId: page.contents.id } : null
   }
 
+  get isBusy(): boolean { return this.busy }
+
   get windowMoveBusy(): boolean {
     return this.busy || this.testState.running || this.picking || [...this.readers.values()].some(page => page.dialog !== null)
   }

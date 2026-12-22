@@ -517,6 +517,34 @@ if (!process.versions.electron) {
     tools.showProject('p1')
     await tools.action('p1', { type: 'close', id: winTestTab.id })
 
+    // Concurrent CLI /read/select (same group or cross-group to global) must be rejected while /test is running
+    // and must NOT cancel the running test!
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/concurrent-sel-other` })
+    const concOtherTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/concurrent-sel-other'))
+    await until(() => wc(concOtherTab.pageId)?.getURL().includes('/concurrent-sel-other') && !wc(concOtherTab.pageId).isLoading(), 'concOtherTab loaded')
+    assert.equal((await httpReq(ep1, `/read/select?arg=${p1Tab.pageId}`, 'POST')).status, 200)
+    const busySelPlan = {
+      description: 'concurrent select rejected during test',
+      expected: 'busy-sel-ready appears',
+      steps: [
+        { action: 'waitFor', selector: '#busy-sel-ready', condition: 'visible', timeoutMs: 8000 },
+        { action: 'assert', selector: '#busy-sel-ready', condition: 'visible' },
+      ],
+    }
+    const busySelPromise = httpReq(ep1, '/test', 'POST', busySelPlan)
+    await delay(150)
+    const sameGroupSel = await httpReq(ep1, `/read/select?arg=${concOtherTab.pageId}`, 'POST')
+    assert.equal(sameGroupSel.status, 400, `same-group select during /test should fail 400: ${sameGroupSel.text}`)
+    assert.match(sameGroupSel.json.message, /Another browser inspection/)
+    const crossGroupSel = await httpReq(ep1, `/read/select?arg=${g1.pageId}`, 'POST')
+    assert.equal(crossGroupSel.status, 400, `cross-group select during /test should fail 400: ${crossGroupSel.text}`)
+    assert.match(crossGroupSel.json.message, /Another browser inspection/)
+    await wc(p1Tab.pageId).executeJavaScript(`(() => { const d = document.createElement('div'); d.id = 'busy-sel-ready'; d.textContent = 'ok'; document.body.appendChild(d) })()`)
+    const busySelRes = await busySelPromise
+    assert.equal(busySelRes.status, 200, `test should pass after rejected concurrent selects: ${busySelRes.text}`)
+    assert.equal(busySelRes.json.status, 'passed', `test expected passed, got: ${busySelRes.text}`)
+    await tools.action('p1', { type: 'close', id: concOtherTab.id })
+
     // 4. Promotion tests!
     currentProject = 'p1'; currentSession = 's1'
     tools.showProject('p1')
@@ -638,6 +666,30 @@ if (!process.versions.electron) {
     assert.equal((await httpReq(ep2, '/status')).json.activePageId, p2FocusTab.pageId, 'completing pending promotion in p1 must not redirect p2 CLI')
     const retainedAfterDelayed = tools.state().global.tabs[0]
     assert.ok(retainedAfterDelayed?.pageId !== undefined)
+
+    // Slow-close promote-global must preserve a later tab selection made while closePage is still in flight!
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/slow-close-keep` })
+    const slowKeepTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/slow-close-keep'))
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/slow-close-src` })
+    const slowPromoTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/slow-close-src'))
+    await until(() => wc(slowKeepTab.pageId)?.getURL().includes('/slow-close-keep') && !wc(slowKeepTab.pageId).isLoading()
+      && wc(slowPromoTab.pageId)?.getURL().includes('/slow-close-src') && !wc(slowPromoTab.pageId).isLoading(), 'slow-close tabs loaded')
+    await wc(slowPromoTab.pageId).executeJavaScript(`window.onbeforeunload=()=>{const end=Date.now()+600;while(Date.now()<end){}};void 0`)
+    const slowPromoPromise = tools.action('p1', { type: 'promote-global', id: slowPromoTab.id })
+    await delay(150)
+    assert.equal(tools.promotingTabs.has(slowPromoTab.id), true, 'slow-close promotion is still pending')
+    await tools.action('p1', { type: 'select', id: slowKeepTab.id })
+    assert.equal((await httpReq(ep1, '/status')).json.activePageId, slowKeepTab.pageId, 'CLI targets slowKeepTab while slow close is pending')
+    await slowPromoPromise
+    assert.equal(tools.state().projects.find(p => p.profileId === 'p1').activeId, slowKeepTab.id, 'panel keeps newer tab selection after slow-close promotion')
+    assert.equal((await httpReq(ep1, '/status')).json.activePageId, slowKeepTab.pageId, 'CLI keeps newer tab selection after slow-close promotion')
+    const slowPromoted = tools.state().global.tabs.find(t => t.url?.includes('/slow-close-src'))
+    assert.ok(slowPromoted?.pageId !== undefined, 'slow-close promotion still created global tab')
+    await until(() => wc(slowPromoted.pageId)?.getURL().includes('/slow-close-src') && !wc(slowPromoted.pageId).isLoading(), 'slowPromoted loaded')
+    await tools.action('p1', { type: 'close', id: slowPromoted.id })
+    await tools.action('p1', { type: 'close', id: slowKeepTab.id })
 
     // removeProject('p2') leaves global tabs and global group intact!
     await tools.removeProject('p2')
