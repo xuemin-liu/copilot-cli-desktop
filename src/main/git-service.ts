@@ -1897,10 +1897,10 @@ export class GitService {
     const parents = await run(headParentsArgs())
     if (!gitSucceeded(parents)) throw new Error('There is no commit yet')
     const [oid = '', ...parentIds] = parents.stdout.toString('utf8').trim().split(' ')
-    const message = await run(headMessageArgs())
+    const message = await run(headMessageArgs(oid))
     // A read that failed, timed out or was cut short is an error, never "nothing": an empty list would mean "not published".
     if (!gitSucceeded(message)) throw new Error('Could not read the message of the last commit')
-    const published = await run(publishedRefsArgs())
+    const published = await run(publishedRefsArgs(oid))
     if (!gitSucceeded(published)) throw new Error('Could not tell where the last commit is published')
     // The message becomes the editable text of the amend, so it is loaded whole or not at all: a shortened copy would silently replace it.
     const full = message.stdout.toString('utf8').replace(/\r\n/g, '\n').trimEnd()
