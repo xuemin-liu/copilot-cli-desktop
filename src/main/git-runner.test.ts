@@ -139,16 +139,36 @@ test('a commit message goes through stdin and keeps its text', { skip }, async (
   assert.equal(fixture.plain(repo, 'log', '-1', '--format=%B').trim(), message.trim())
 })
 
-test('a post-commit background job does not hold up the commit', { skip }, async t => {
+test('a post-commit background job can write to inherited pipes after the commit returns', { skip }, async t => {
   const fixture = (await createGitFixture())!
   t.after(() => fixture.cleanup())
   const repo = fixture.repo('background')
-  // Sleep outside the fixture so the job cannot keep it locked on Windows.
-  writeFileSync(join(repo, '.git', 'hooks', 'post-commit'), '#!/bin/sh\ncd ../.. || exit 1\necho started >&2\nsleep 5 &\n', { mode: 0o755 })
-  const result = await fixture.runner.run({ cwd: repo, kind: 'write', args: ['commit', '--allow-empty', '-m', 'background'] })
+  const job = join(fixture.root, 'job.cjs')
+  // Wait for the caller before writing. A runner waiting for EOF cannot complete this handshake.
+  writeFileSync(job, `
+    const fs = require('node:fs')
+    const deadline = Date.now() + 10000
+    const poll = setInterval(() => {
+      if (Date.now() > deadline) process.exit(1)
+      if (!fs.existsSync(__filename + '.returned')) return
+      clearInterval(poll)
+      process.stdout.write('late stdout')
+      process.stderr.write('late stderr')
+      setTimeout(() => fs.writeFileSync(__filename + '.done', ''), 150)
+    }, 50)
+  `)
+  // Run outside the fixture so the job cannot keep it locked on Windows.
+  writeFileSync(join(repo, '.git', 'hooks', 'post-commit'),
+    `#!/bin/sh\ncd ../.. || exit 1\necho started >&2\n"${shellPath(process.execPath)}" "${shellPath(job)}" &\n`, { mode: 0o755 })
+  const output: string[] = []
+  const result = await fixture.runner.run({ cwd: repo, kind: 'write', args: ['commit', '--allow-empty', '-m', 'background'],
+    onOutput: (_stream, text) => output.push(text) })
+  writeFileSync(job + '.returned', '')
   assert.ok(gitSucceeded(result), result.stderr)
   assert.match(result.stderr, /started/)
-  assert.ok(result.durationMs < 4500, `commit waited ${result.durationMs} ms`)
+  for (let i = 0; i < 100 && !existsSync(job + '.done'); i++) await new Promise(resolve => setTimeout(resolve, 50))
+  assert.ok(existsSync(job + '.done'), 'the background job finished after writing progress')
+  assert.doesNotMatch(output.join(''), /late std/)
   assert.equal(fixture.plain(repo, 'log', '-1', '--format=%s').trim(), 'background')
 })
 
@@ -182,7 +202,11 @@ test('a finished commit drains its summary but ignores late cancellation, overfl
   assert.ok(gitSucceeded(done))
   assert.equal(done.stdout.toString(), '[main abc] title')
   assert.equal(done.stderr, 'diagnostic')
-  assert.ok(child.stdout.destroyed && child.stderr.destroyed)
+  for (const stream of [child.stdout, child.stderr]) {
+    assert.equal(stream.destroyed, false)
+    assert.equal(stream.listenerCount('data'), 0)
+    assert.equal(stream.readableFlowing, true)
+  }
   child.emit('close', 0)
   child.stdout.emit('data', Buffer.from('late'))
   child.stderr.emit('data', Buffer.from('late'))
