@@ -1628,7 +1628,8 @@ export function SettingsApp(): JSX.Element | null {
         {isWindows && snapshot.profiles.some(p => p.wsl) && <>
           <h3>Unattended WSL reviews</h3>
           <p className="settings-disclaimer">
-            Allow all four CLIs and their helper processes to start reviews and share changes without another prompt.
+            Allow all four CLIs to start reviews and share changes without Desktop prompts. Copilot still needs
+            a new user message for each new review. Other CLIs and their helper processes can start multiple reviews per message.
             Desktop checks the saved reviewer settings, repository and Windows checkout each time. No automatic fetch.
             {snapshot.reviewerStartPrompt && ' Ask is on, so unattended reviews are paused.'}
             {reviewerDraft && ' Save reviewer changes before setup.'}

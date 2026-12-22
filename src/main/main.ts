@@ -6769,7 +6769,7 @@ async function configureUnattendedReview(profile: WorkspaceProfile, owner: Brows
   const roster = await meetingRoster(profile)
   const settings = reviewSettings(profile, roster)
   const scope = [
-    'Copilot, Claude Code, Codex and Antigravity sessions in this workspace, including their helper processes, can repeatedly start reviews without a new message or approval.',
+    'All four CLIs can review without Desktop approval prompts. Copilot needs a new user message for each new review. Claude Code, Codex, Antigravity and their helper processes can start multiple reviews without another message.',
     'Reviewers and model providers receive posts and requested Git patches, including new files and verified snapshots. Desktop keeps local records. Patches may contain secrets.',
     'The host may send further changes, retry reviewers and close the meeting. Fixes need separate authorization.',
     'Each review uses the Linux commit already on an origin branch in this Windows checkout. No fetch.',

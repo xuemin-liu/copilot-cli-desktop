@@ -8501,6 +8501,7 @@ test('unattended WSL review only uses a Settings-approved checkout and fails clo
     assert.equal(setup.length, 1)
     assert.ok(setup[0]!.detail.includes(repo))
     assert.match(setup[0]!.detail, /helper processes/)
+    assert.match(setup[0]!.detail, /Copilot needs a new user message for each new review/)
     const prompts = h.answerMessageBoxes(0)
     assert.equal(await host.approve(start, live), true)
     assert.equal(host.reviewConsent!(start)?.unattended, true)

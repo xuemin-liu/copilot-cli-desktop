@@ -1258,8 +1258,9 @@ Choose **Set up** beside a trusted WSL workspace with exactly one matching trust
 Check the listed reviewers, permissions and checkout. Choose **This folder** or **Folder and worktrees**
 to include its current and future verified worktrees. Leave **Ask before starting hidden reviewers** off.
 
-This lets Copilot, Claude Code, Codex, Antigravity and their helper processes request repeated ordinary
-or verified local reviews without a new message. They can share posts and Git patches, including new
+All four CLIs can run ordinary and verified local reviews without Desktop prompts. Copilot requires
+a new user message for each new review. Claude Code, Codex, Antigravity and their helper processes can
+request multiple reviews without another message. They can share posts and Git patches, including new
 files, with reviewers and model providers through closing. Reviewers may run with full account permissions.
 Desktop keeps local meeting records. This setting grants no edit, publication or PR approval authority.
 
