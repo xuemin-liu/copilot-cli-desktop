@@ -15,7 +15,7 @@ import { parseSessionCommand } from './wsl-session-command.js'
 import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { bundledSkillsPickerShown } from './bundled-skills.js'
 import { permitsWslApproval, WslClient } from './wsl-client.js'
-import { isWslShare, localFolder, readWslLocation, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
+import { isWslShare, localFolder, readWslLocation, trimLinuxPath, validLinuxRoot, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
 import { registeredDistributions, wslEnvironment, wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, MAX_FRAME_BYTES, wslGitCommands, type WslRequest, type WslResponse, type WslSession } from './wsl-protocol.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
@@ -82,6 +82,14 @@ test('a Linux location is canonical, never a drive, a switch, a network path or 
     assert.throws(() => wslLaunch({ ...guest, name }, 'node'))
   }
   assert.equal(readWslLocation({ ...guest, guid: 'example' }), null)
+})
+
+test('a typed Linux folder may end in slashes, and nothing else about it is changed', () => {
+  for (const [typed, folder] of [['/home/sam/app/', '/home/sam/app'], ['/home/sam/app///', '/home/sam/app'], ['/home/sam/app', '/home/sam/app'],
+    ['/', '/'], ['///', '/'], ['', ''], ['home/', 'home/'], ['~/app/', '~/app/'], ['//server/share/', '//server/share']] as const) {
+    assert.equal(trimLinuxPath(typed), folder, typed)
+  }
+  assert.equal(validLinuxRoot('/home/sam/app/'), false, 'a stored folder still has one spelling')
 })
 
 test('registration discovery accepts BOM, CRLF, UTF-16LE and UTF-8 and rejects ambiguous or unlisted names', () => {

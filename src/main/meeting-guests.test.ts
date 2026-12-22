@@ -987,6 +987,39 @@ test('a slow WSL patch answer belongs to the same seat after the helper times ou
   }
 })
 
+test('a WSL question about a meeting is withdrawn when that meeting closes while the tab stays open', async () => {
+  const { mailbox, deps, start, hub } = wslHost()
+  let current: (() => boolean) | undefined
+  let answer!: (allowed: boolean) => void
+  let hold = false
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    external: true,
+    approve: (_request, live) => {
+      current = live
+      return hold ? new Promise<boolean>(resolve => { answer = resolve }) : Promise.resolve(true)
+    },
+    changes: async () => '',
+  })
+  const send = (value: unknown) => endpoint.request(value, new AbortController().signal)
+  assert.ok((await send({ ...start, prompt: { intent: 'confirm', offset: 0 } })).ok)
+  hold = true
+  const round = send({ command: 'round', text: 'Later', changes: false })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(current!(), true)
+  const seat = mailbox.seatsOf('K7QF')[0]!
+  hub.end(seat.id)
+  assert.equal(current!(), false, 'the question can be taken off the screen')
+  answer(true)
+  assert.match((await round).message, /no longer open. Nothing was done/)
+  assert.equal(hub.isOpen('K7QF'), false)
+  // Nobody is asked about joining a meeting that is not there.
+  mailbox.close(seat.id, 'closed')
+  current = undefined
+  assert.match((await send({ command: 'join', id: 'K7QF', role: null, offset: 0 })).message, /no open meeting/)
+  assert.equal(current, undefined)
+  endpoint.close()
+})
+
 test('verified sharing skips an expired queued question and rejects a revoked pending grant', async () => {
   let live = true
   assert.equal(await askLocalSharing(() => false, () => live, async () => assert.fail('expired')), 'busy')

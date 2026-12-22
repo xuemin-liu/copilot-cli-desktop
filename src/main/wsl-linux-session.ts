@@ -13,7 +13,7 @@ import { buildPermissionArgs, permissionCompatibilityWarning } from './permissio
 import { checkedSessionLaunchArgs } from './session-launch.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from './session-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
-import { storedSessionCwd } from './session-catalog.js'
+import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { linuxLaunchPid } from './switch-history.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
@@ -42,15 +42,20 @@ export function linuxClis(): Promise<SessionCliChoice[]> {
   }))
 }
 
-async function storedCopilot(id: string, cwd: string): Promise<boolean> {
+/**
+ * Null: Copilot stored nothing under this ID. `moved`: the conversation began in this folder and /cwd took it elsewhere, or
+ * where it is now cannot be read, so the resume has to bring it back.
+ */
+async function storedCopilot(id: string, cwd: string): Promise<'here' | 'moved' | null> {
   const root = copilotSessionRoot(process.env)
   try { await stat(join(root, id, 'events.jsonl')) } catch (error) {
     // An unnamed tab may have been closed before its first prompt. Preserve its original ID.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
   }
-  if (await storedSessionCwd(root, id) !== cwd) throw new Error('The saved Linux Copilot session no longer belongs to this workspace.')
-  return true
+  if (await copilotFolder(root, id) === cwd) return 'here'
+  if (await copilotStartedIn(root, id, cwd)) return 'moved'
+  throw new Error('The saved Linux Copilot session no longer belongs to this workspace.')
 }
 
 export async function linuxSession(cwd: string, session: WslSession): Promise<LinuxCommand> {
@@ -68,7 +73,11 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     const caps = await discoverCopilotCapabilities(resolution)
     if (!caps.sessionIdentity) throw new Error('Update Linux Copilot CLI to a version supporting --session-id and --name.')
     const sessionId = id ?? randomUUID()
-    const resume = id !== null && await storedCopilot(id, cwd)
+    const stored = id === null ? null : await storedCopilot(id, cwd)
+    if (stored === 'moved' && !caps.changeDirectory) {
+      throw new Error('This conversation left the workspace folder with /cwd. Update Linux Copilot CLI to a version supporting -C, then restart the tab to bring it back.')
+    }
+    const resume = stored !== null
     const args = [...prefixArgs, '--mouse=on', resume ? '--resume=' + sessionId : '--session-id=' + sessionId]
     if (resume && caps.changeDirectory) args.push('-C', cwd)
     // Linux folder names can contain double quotes. Copilot refuses those in --name, even on

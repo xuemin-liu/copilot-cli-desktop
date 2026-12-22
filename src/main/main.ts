@@ -27,6 +27,7 @@ import type { LocalReview } from '../../resources/pr-workflows/local-review-snap
 import { askLocalSharing, checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey, wslLocalRosterProblem } from './wsl-local-review.js'
 import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
+import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
@@ -3805,12 +3806,13 @@ function assertWorkspaceListed(profile: WorkspaceProfile): void {
 
 /**
  * Workspaces the profile limit must not drop: a session uses or is starting in it, it has sessions saved to open again,
- * or tools are open in it. Making room is then the person's choice (Remove workspace), not a side effect of adding one.
+ * tools are open in it, or a Git change is running in its Linux folder. Making room is then the person's choice (Remove
+ * workspace), not a side effect of adding one.
  */
 function workspacesInUse(): Set<string> {
   return new Set([
     ...tabsState.tabs.map((tab) => tab.workspaceProfileId), ...startingWorkspaceSessions.keys(),
-    ...desktopConfig.profiles.filter((profile) => profile.tabs.length > 0).map((profile) => profile.id),
+    ...desktopConfig.profiles.filter((profile) => profile.tabs.length > 0 || (profile.wsl && wsl.busy(profile.id))).map((profile) => profile.id),
     ...unrestoredProfileTabs.keys(),
     ...(projectSchedules?.list().map(row => row.projectId) ?? []),
     ...(projectToolService?.projectsWithTools() ?? []),
@@ -6672,24 +6674,32 @@ const meetingHub = new MeetingHub(meetingRoot, {
 // each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
 function guestRoot(): string { return join(app.getPath('userData'), 'meeting-guest') }
 
-async function wslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[]): Promise<number> {
-  return queueReviewerDecision(() => showWslQuestion(profile, message, detail, current, buttons))
+async function wslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[], alive = current): Promise<number> {
+  return queueReviewerDecision(() => showWslQuestion(profile, message, detail, current, buttons, alive))
 }
 
-async function showWslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[]): Promise<number> {
+/**
+ * The button pressed, or `WSL_QUESTION_CLOSED` when the request ended first. `current` decides whether an answer counts, and
+ * `alive` whether the question stays up: they differ where a caller that is between two retries may still collect the answer.
+ */
+async function showWslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[], alive = current): Promise<number> {
   const owner = mainWindow
-  if (!owner || owner.isDestroyed() || !current()) return 0
+  if (!owner || owner.isDestroyed()) return 0
+  if (!current()) return WSL_QUESTION_CLOSED
   if (!owner.isVisible()) owner.show()
   owner.focus()
-  const { response } = await dialog.showMessageBox(owner, {
-    type: 'question', title: 'WSL meeting', message, detail: workspaceLabel(profile) + '\n\n' + detail,
-    buttons, defaultId: 0, cancelId: 0, noLink: true,
-  })
-  return current() ? response : 0
+  const watch = watchQuestion(alive)
+  try {
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question', title: 'WSL meeting', message, detail: workspaceLabel(profile) + '\n\n' + detail,
+      buttons, defaultId: 0, cancelId: 0, noLink: true, signal: watch.signal,
+    })
+    return !watch.signal.aborted && current() ? response : WSL_QUESTION_CLOSED
+  } finally { watch.stop() }
 }
 
-async function confirmWslAction(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean): Promise<boolean> {
-  return await wslQuestion(profile, message, detail, current, ['Don’t allow', 'Allow']) === 1
+async function confirmWslAction(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, alive = current): Promise<boolean> {
+  return await wslQuestion(profile, message, detail, current, ['Don’t allow', 'Allow'], alive) === 1
 }
 
 function wslCheckoutOptions(runner: GitRunner, current: () => boolean) {
@@ -6854,6 +6864,9 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
           return 'The delivery review needs a positive vote on the matching proposal in the same /deliver-pr turn.'
         }
       } else if (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group) return closed
+      // A question about a review that ends meanwhile goes away with it.
+      const asking = request.action === 'start' ? null : group
+      const open = () => current() && (asking === null || (group === asking && asking.stage !== 'ended' && tempReviewers.activeForHost(tab.id) === asking))
       if (request.action === 'start' || request.action === 'round') {
         const url = request.action === 'start' ? request.pr : group!.prUrl
         const pull = url && wslPull(url)
@@ -6861,13 +6874,15 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         if (!pull || !revision || revision.repository !== pull.repository) return 'Use the canonical PR URL for the trusted Linux workspace origin.'
         const required = request.action === 'round' ? checkout : request.prompt.intent === 'deliver-pr' ? planned() : undefined
         const selected = await approveWslCheckout(asked, revision, [request.head, request.base],
-          (request.action === 'start' ? 'PR review of ' : 'another review round for ') + pull.url, current, { required })
+          (request.action === 'start' ? 'PR review of ' : 'another review round for ') + pull.url, open, { required })
+        if (current() && !open()) return closed
         if (typeof selected === 'string' || !current()) return WSL_CHECKOUT_REQUIRED
         approved = selected
         return true
       }
-      return !tab.cli || confirmWslAction(asked, 'Allow this WSL session to close its PR review?',
-        String(group!.prUrl) + '\n' + group!.head + '\nAction: ' + request.action, current)
+      if (!tab.cli || await confirmWslAction(asked, 'Allow this WSL session to close its PR review?',
+        String(group!.prUrl) + '\n' + group!.head + '\nAction: ' + request.action, open)) return true
+      return current() && !open() ? closed : false
     },
     async run(request: WslPrAction, current: () => boolean, signal: AbortSignal) {
       const tab = tabForLaunch()
@@ -6964,14 +6979,15 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         }
         const message = 'Share uncommitted Linux changes with this meeting?'
         if (!reviewPatches || worktree) return confirmWslAction(asked, message,
-          'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current())
+          'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current(), current)
         const outcome = await meetingGrants().attachWslChanges(profile.wsl!, () => queueReviewerDecision(async () => {
           if (!request.wanted()) return 'busy'
           const answer = await showWslQuestion(asked, message,
             'Participants receive the Git patch, including new files. Desktop masks likely secrets but may miss some. '
             + 'Always allows future Copilot review meetings to share changes from this WSL folder without asking.',
             current, ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'])
-          return answer === 2 ? 'always' : answer === 1 ? 'once' : 'deny'
+          // Nobody refused a question that was withdrawn, so no refusal is remembered for it.
+          return answer === WSL_QUESTION_CLOSED ? 'busy' : answer === 2 ? 'always' : answer === 1 ? 'once' : 'deny'
         }), current, request.wanted)
         return outcome === 'busy' ? 'busy' : outcome === 'allowed'
       }

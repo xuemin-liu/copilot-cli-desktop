@@ -107,6 +107,16 @@ test('the folder picker reuses one connection per distribution until it drops, m
   await assert.rejects(wsl.browse(distro, null), /Choose a WSL distribution/)
 })
 
+test('the picker opens a folder typed with a trailing slash, and still refuses anything else that is not one folder', async () => {
+  const { wsl, workers } = workspaces(() => listing({ path: '/home/user/app' }))
+  assert.equal((await wsl.browse(distro, '/home/user/app/')).target.root, '/home/user/app')
+  assert.deepEqual(workers[0]!.requests, [{ op: 'browse', path: '/home/user/app' }])
+  for (const path of ['', 'app/', '~/app', '/home//user', '/home/../etc/', '//server/share/', 7]) {
+    await assert.rejects(wsl.browse(distro, path), /absolute Linux folder/, String(path))
+  }
+  wsl.dispose()
+})
+
 test('the picker passes on a valid home folder only', async () => {
   let reply: unknown
   const { wsl } = workspaces(() => reply)

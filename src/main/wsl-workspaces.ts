@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslDiscardHost } from './wsl-client.js'
-import { validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
+import { trimLinuxPath, validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
 import { wslWorktreeChoice } from './wsl-worktree-workspace.js'
 
@@ -46,7 +46,8 @@ export class WslWorkspaces {
     return picker
   }
 
-  async browse(distribution: unknown, path: unknown): Promise<WslDirectory & { target: WslLocation }> {
+  async browse(distribution: unknown, requested: unknown): Promise<WslDirectory & { target: WslLocation }> {
+    const path = typeof requested === 'string' ? trimLinuxPath(requested) : requested
     if (this.stopped || !validDistribution(distribution) || (path !== null && !validLinuxRoot(path))) {
       throw new Error('Choose a WSL distribution and an absolute Linux folder.')
     }

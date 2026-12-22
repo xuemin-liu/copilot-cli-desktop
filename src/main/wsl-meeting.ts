@@ -76,13 +76,14 @@ export class WslMeeting implements WslRelayEndpoint {
 
   // A slow modal must not outlive the helper socket and silently perform the action. A retry
   // with identical arguments collects the answer and rechecks the live launch before acting.
-  private async permission(request: WslMeetingRequest, signal: AbortSignal): Promise<WslMeetingResponse | null> {
+  // `open`: what the request is about is still there. A question about a meeting that closed is withdrawn.
+  private async permission(request: WslMeetingRequest, signal: AbortSignal, open = () => true): Promise<WslMeetingResponse | null> {
     if (!this.host) return refuse('Desktop approval is unavailable.')
     const key = JSON.stringify(request)
     // A different command abandons the old prompt. Late clicks cannot grant it authority.
     if (this.question && this.question.key !== key) this.question = undefined
     const question: NonNullable<typeof this.question> = this.question ??= { key, result: Promise.resolve().then(() =>
-      this.host!.approve(request, () => this.live() && this.question === question)).catch(() => false) }
+      this.host!.approve(request, () => this.live() && this.question === question && open())).catch(() => false) }
     const cancel = () => { if (this.question === question) this.question = undefined }
     signal.addEventListener('abort', cancel, { once: true })
     let timer: NodeJS.Timeout | undefined
@@ -94,6 +95,10 @@ export class WslMeeting implements WslRelayEndpoint {
     if (signal.aborted || !this.live() || this.question !== question) {
       if (this.question === question) this.question = undefined
       return refuse('This request was cancelled.')
+    }
+    if (!open()) {
+      this.question = undefined
+      return refuse('That meeting is no longer open. Nothing was done.')
     }
     if (answer === null) return refuse('Desktop is still preparing the request or waiting for approval. Repeat the same command to finish. Do not run next yet.')
     this.question = undefined
@@ -219,8 +224,8 @@ export class WslMeeting implements WslRelayEndpoint {
         this.consumed = Math.max(offset, this.consumed)
       } else {
         if (!this.host?.external && offset <= this.consumed) return refuse('That seat is closed. Ask to join in a new message.')
-        if (this.host?.external) {
-          const denied = await this.permission(value, signal)
+        if (this.host?.external && this.deps.isOpen(id)) {
+          const denied = await this.permission(value, signal, () => this.deps.isOpen(id))
           if (denied) return denied
         }
         if (!this.deps.isOpen(id)) return refuse(`There is no open meeting ${id}.`)
@@ -251,7 +256,8 @@ export class WslMeeting implements WslRelayEndpoint {
       return refuse('Repeat the original delivery repository and branch header in the closing proposal.')
     }
     if (openHost && this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
-      const denied = await this.permission(value, signal)
+      const seat = this.seat
+      const denied = await this.permission(value, signal, () => this.seat === seat && seat.closed === null && this.deps.isOpen(seat.meetingId))
       if (denied) return denied
     }
     // Never forward arbitrary fields or a guest-selected wait time into Desktop's general guest command handler.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -63,6 +63,30 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   const imported = await linuxSession(cwd, { ...request, id, imported: true })
   assert.ok(imported.args.includes('--resume=' + id) && imported.args.includes('test-model'))
   await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, id }), /no longer belongs/)
+
+  // /cwd rewrites the folder in workspace.yaml. The tab still restarts, back in its own folder.
+  const state = join(copilotSessionRoot(process.env), id)
+  const began = (folder: string) => write(join(state, 'events.jsonl'),
+    JSON.stringify({ type: 'session.start', data: { startTime: '2026-01-01T00:00:00Z', sessionId: id, context: { cwd: folder } } }) + '\n')
+  await began(cwd)
+  for (const folder of [cwd + '/packages', '/elsewhere', '/' + 'x'.repeat(2000)]) {
+    await write(join(state, 'workspace.yaml'), 'cwd: ' + folder + '\n')
+    const back = await linuxSession(cwd, { ...request, id })
+    assert.ok(back.args.includes('--resume=' + id))
+    assert.equal(back.args[back.args.indexOf('-C') + 1], cwd)
+  }
+  // A conversation that began elsewhere is another workspace's, even one that worked in this folder's subfolder last.
+  await began('/elsewhere')
+  await write(join(state, 'workspace.yaml'), 'cwd: ' + cwd + '/packages\n')
+  await assert.rejects(linuxSession(cwd, { ...request, id }), /no longer belongs/)
+  // Without -C Copilot would resume in the other folder. One that never moved needs no -C.
+  await began(cwd)
+  const program = await readFile(join(bin, 'copilot'), 'utf8')
+  await write(join(bin, 'copilot'), program.replace('; echo "-C <directory>"', ''))
+  await assert.rejects(linuxSession(cwd, { ...request, id }), /version supporting -C/)
+  await write(join(state, 'workspace.yaml'), 'cwd: ' + cwd + '\n')
+  assert.ok((await linuxSession(cwd, { ...request, id })).args.includes('--resume=' + id))
+  await write(join(bin, 'copilot'), program)
 
   const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })
   assert.deepEqual(claude.args, ['--model', 'test-model', '--session-id', claude.sessionId])
