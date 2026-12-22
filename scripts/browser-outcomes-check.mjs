@@ -403,6 +403,32 @@ if (!process.versions.electron) {
       }
       const truncated = await execute([fill('#short', 'longer'), visibleField])
       assert.deepEqual([truncated.steps[0].status, truncated.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(truncated))
+      await fillPage.executeJavaScript(`(() => {
+        document.body.insertAdjacentHTML('beforeend', '<input id="box" value="old"><input id="other" value="other"><div id="formatted" contenteditable>old</div>')
+        const other = document.querySelector('#other')
+        other.oninput = () => { other.dataset.edited = 'yes' }
+        document.querySelector('#box').onselect = () => { other.focus(); other.select() }
+        document.querySelector('#formatted').oninput = event => {
+          if (event.inputType === 'insertText') event.target.innerHTML = '<strong>a<br></strong>b'
+        }
+      })()`)
+      for (const value of ['new', '']) {
+        // Recreate the input so both attempts start without a selection retained from the earlier focus change.
+        await fillPage.executeJavaScript(`(() => {
+          const box = document.querySelector('#box')
+          const fresh = box.cloneNode()
+          fresh.onselect = box.onselect
+          box.replaceWith(fresh)
+        })()`)
+        const redirected = await execute([fill('#box', value), visibleField])
+        assert.equal(redirected.status, 'failed', JSON.stringify(redirected))
+        assert.match(JSON.stringify(redirected), /Input focus changed/)
+        assert.deepEqual(await fillPage.executeJavaScript("['#box', '#other'].map(id => document.querySelector(id).value).concat(document.querySelector('#other').hasAttribute('data-edited'))"), ['old', 'other', false])
+      }
+      for (const [value, expected] of [['a\nb', 'passed'], ['ab', 'failed']]) {
+        const formatted = await execute([fill('#formatted', value), visibleField])
+        assert.equal(formatted.status, expected, JSON.stringify(formatted))
+      }
       results.verifiedFill = true
 
       // A popup opened a moment after the click, while the wait runs.

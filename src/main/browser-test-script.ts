@@ -347,6 +347,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const target = (globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element }> })
         .__desktopTestTargets?.get(args.reference)?.element
       if (!(target instanceof HTMLElement) || target.ownerDocument !== document) return { passed: false }
+      if (args.clearing && (!target.isConnected || (target.getRootNode() as Document | ShadowRoot).activeElement !== target)) {
+        return { error: 'Input focus changed during the action.' }
+      }
       const expected: string = args.clearing ? '' : target instanceof HTMLInputElement ? args.value : args.value.replace(/\r\n?/g, '\n')
       let matches: boolean
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
@@ -356,24 +359,29 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         // line boundaries Chromium creates with block siblings. A trailing BR holds the caret on an empty line.
         if (target.querySelector('img,hr,svg,canvas,iframe,object,embed,video,audio,input,select,textarea,button')) return { passed: false }
         const editorText = (parent: Element): string => {
-          const collapses = getComputedStyle(parent).whiteSpaceCollapse === 'collapse'
           let text = '', indentation = '', previous: 'block' | 'br' | 'inline' | undefined
-          for (const child of parent.childNodes) {
-            if (child instanceof Text) {
-              if (!child.data) continue
-              // Ignore source indentation next to blocks, but keep whitespace between inline runs.
-              if (collapses && /^[\t\n\r\f ]+$/.test(child.data)) { indentation += child.data; continue }
-            } else if (!(child instanceof Element)) continue
-            const block = child instanceof Element && /^(block|list-item|flow-root|flex|grid|table)/.test(getComputedStyle(child).display)
-            // A BR only separates lines when followed by more inline content. A following block
-            // already provides that boundary, and a final BR is the editor's caret placeholder.
-            if (previous && (block || previous === 'block' || previous === 'br')) text += '\n'
-            if (!block && previous !== 'block') text += indentation
-            indentation = ''
-            if (child instanceof Text) text += child.data
-            else if (!(child instanceof HTMLBRElement)) text += editorText(child)
-            previous = block ? 'block' : child instanceof HTMLBRElement ? 'br' : 'inline'
+          const visit = (container: Element): void => {
+            const collapses = getComputedStyle(container).whiteSpaceCollapse === 'collapse'
+            for (const child of container.childNodes) {
+              if (child instanceof Text) {
+                if (!child.data) continue
+                // Ignore source indentation next to blocks, but keep whitespace between inline runs.
+                if (collapses && /^[\t\n\r\f ]+$/.test(child.data)) { indentation += child.data; continue }
+              } else if (!(child instanceof Element)) continue
+              const block = child instanceof Element && /^(block|list-item|flow-root|flex|grid|table)/.test(getComputedStyle(child).display)
+              // Inline formatting does not end the line. Carry pending breaks across wrapper boundaries.
+              if (!block && child instanceof Element && !(child instanceof HTMLBRElement)) { visit(child); continue }
+              // A BR only separates lines when followed by more inline content. A following block
+              // already provides that boundary, and a final BR is the editor's caret placeholder.
+              if (previous && (block || previous === 'block' || previous === 'br')) text += '\n'
+              if (!block && previous !== 'block') text += indentation
+              indentation = ''
+              if (child instanceof Text) text += child.data
+              else if (!(child instanceof HTMLBRElement)) text += editorText(child)
+              previous = block ? 'block' : child instanceof HTMLBRElement ? 'br' : 'inline'
+            }
           }
+          visit(parent)
           return previous === 'block' ? text : text + indentation
         }
         matches = editorText(target).replace(/\u00a0/g, ' ') === expected.replace(/\u00a0/g, ' ')
@@ -1277,28 +1285,31 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return { passed: true }
     }
     if (!(target instanceof HTMLElement)) return { error: 'Target is not an HTML control.' }
-    if (operation === 'fill' || operation === 'selectFill') {
+    if (operation === 'fill' || operation === 'selectFill' || operation === 'checkSelection') {
       if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement && /^(text|search|email|url|tel|password|number)$/.test(target.type)) {
         if (target.readOnly) return { error: 'Field is read-only.' }
       } else if (!target.isContentEditable) return { error: 'Target is not an editable text field.' }
     }
-    if (operation === 'selectFill') {
+    if (operation === 'selectFill' || operation === 'checkSelection') {
       const root = target.getRootNode() as Document | ShadowRoot
       if (root.activeElement !== target) return { error: 'Input focus changed during the action.' }
       const failed = { error: 'Could not select the entire field for replacement.' }
       if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-        target.select()
+        if (operation === 'selectFill') target.select()
         // Email and number support select() but do not expose selection offsets.
         if (target.selectionStart !== null && (target.selectionStart !== 0 || target.selectionEnd !== target.value.length)) return failed
       } else {
-        const range = document.createRange()
-        range.selectNodeContents(target)
         const selection = getSelection()
         if (!selection) return failed
-        selection.removeAllRanges()
-        selection.addRange(range)
+        if (operation === 'selectFill') {
+          const range = document.createRange()
+          range.selectNodeContents(target)
+          selection.removeAllRanges()
+          selection.addRange(range)
+        }
         const [selected] = selection.getComposedRanges({ shadowRoots: root instanceof ShadowRoot ? [root] : [] })
-        if (!selected || !target.contains(selected.startContainer) || !target.contains(selected.endContainer)) return failed
+        if (!selected || selected.startContainer !== target || selected.startOffset !== 0 ||
+          selected.endContainer !== target || selected.endOffset !== target.childNodes.length) return failed
       }
       return root.activeElement === target ? { passed: true } : failed
     }

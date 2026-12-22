@@ -2415,8 +2415,14 @@ export class BrowserReader {
       /** Resolves true when the key's release was acknowledged on the page the test runs on. */
       const key = async (info: KeyInfo): Promise<boolean> => {
         check()
+        if (step.action === 'fill') {
+          await targetPoint(true)
+          await evaluate('selectFill')
+          // select() queues events. Let their handlers run before checking the frame, field and selection again.
+          if (!(await evaluate('settle')).painted && !this.testingHidden(page.contents.id)) notPainting()
+        }
         await targetPoint(true)
-        await evaluate(step.action === 'fill' ? 'selectFill' : 'focused')
+        await evaluate(step.action === 'fill' ? 'checkSelection' : 'focused')
         let released = false
         try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal).catch(keyPopup) }
         finally {
@@ -2432,7 +2438,7 @@ export class BrowserReader {
       if (step.action === 'fill') {
         acknowledged = await key(testKey('Backspace', 0))
         if (step.value) {
-          check(); await targetPoint(true); await evaluate('focused')
+          check(); await targetPoint(true)
           if (!(await evaluate('verifyFill', { clearing: true })).passed) throw new Error('The field was not cleared. No replacement text was sent.')
           await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal); acknowledged = true
         }
