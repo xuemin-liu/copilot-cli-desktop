@@ -3550,6 +3550,47 @@ test('manual launches before restoration preserve pending tabs on disk and acros
   })
 })
 
+test('saving a summary before restoration keeps a previously active legacy tab identifiable on restart', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  profile.tabs = [{ title: 'Legacy', lastSessionId: SOURCE, active: true }]
+  h.createTestWindow()
+  const state = await h.request('desktop:create-tab', 'new', profile.id, 'Manual')
+  await h.request('desktop:unload-tab', state.activeTabId)
+  const query = { text: 'Legacy', workspaceId: profile.id, cli: null, status: null, offset: 0 }
+  const legacy = async () => (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows[0]!
+  const id = (await legacy()).id
+  await h.request('desktop:save-session-summary', id, 'Keep my note')
+  await h.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles[0]!.tabs.find(tab => tab.title === 'Legacy')?.catalogId, id)
+  await h.resetRuntimeForColdStartForTest()
+  h.configure(saved, capabilities)
+  assert.equal((await legacy()).summary, 'Keep my note')
+}))
+
+test('reopening a closed session before restoration respects the saved workspace tab limit', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  profile.tabs = Array.from({ length: MAX_MAX_SESSION_TABS - 1 }, (_, i) => ({ title: 'Saved ' + i, lastSessionId: null }))
+  const row: ClosedDesktopSession = {
+    id: randomUUID(), workspaceId: profile.id, workspaceName: profile.name, workspacePath: directory,
+    cwd: directory, tab: { title: 'Closed', lastSessionId: SOURCE }, closedAt: Date.now(),
+  }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+    sessionArchive: { version: 1, closed: [row], summaries: {} } }, capabilities)
+  h.createTestWindow()
+  const store = join(directory, 'session-state', SOURCE)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: directory } },
+  }) + '\n')
+  await h.request('desktop:create-tab', 'new', profile.id, 'Manual')
+  await assert.rejects(h.request('desktop:open-desktop-session', row.id), /saved tabs/)
+  assert.equal(h.spawns.length, 1)
+  await h.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles[0]!.tabs.at(-1)?.title, 'Saved ' + (MAX_MAX_SESSION_TABS - 2))
+}))
+
 test('launches before restoration cannot exceed the saved workspace tab limit', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.tabs = Array.from({ length: MAX_MAX_SESSION_TABS - 1 }, (_, i) => ({ title: 'Saved ' + i, lastSessionId: null }))

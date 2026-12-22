@@ -2898,6 +2898,9 @@ function writeProfileTabsIntoConfig(): void {
       const focused = profile.tabs.some(tab => tab.active)
       for (const saved of pending) {
         if (focused && saved.active) {
+          // Sessions may assign a legacy tab its first catalog ID after this write.
+          // Establish it before copying so a summary stays attached across restarts.
+          if (!profile.wsl && !saved.sideChat) desktopCatalogId(saved)
           const { active, ...remaining } = saved
           profile.tabs.push(remaining)
         } else profile.tabs.push(saved)
@@ -13572,6 +13575,7 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<De
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) {
     throw new Error(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
   }
+  assertSavedTabCapacity(profile.id)
   const remaining = coldCatalogTabs(profile)
   const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
   if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
@@ -13634,6 +13638,7 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   if (opened) return activateSessionTab(opened.id)
   // Listing the project's saved tabs may have used up the room checked above; this tab is new, so the setting applies.
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
+  assertSavedTabCapacity(target.profile.id)
   const tabId = addDormantSessionTab(target.profile, {
     title: session.name ?? session.firstPrompt ?? target.profile.name,
     ...(protectHistoryRedraws(sessionId) ? { switched: true as const } : {}),
