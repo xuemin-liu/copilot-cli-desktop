@@ -1662,19 +1662,32 @@ test('a seat closed while the person is asked is granted nothing, and its change
   assert.equal(hub.views().length, 0)
 })
 
-test('an early open-meeting answer is checked again after the tab lookup: a meeting closed meanwhile is not reported open (#314)', async () => {
+test('configured review resolves the Antigravity peer before opening or reading a patch', async () => {
   const { hub, mailbox, deps } = meeting()
-  const prepared = held<string>()
-  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
-  const host = await desk.open('antigravity')
+  const tag = '0123456789abcdef0123456789abcdef'
   const lookup = held<string | null>()
-  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, undefined, () => lookup.promise)
-  await soon(80)
-  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
-  hub.end(seat.id)
-  lookup.settle('0123456789abcdef0123456789abcdef')
-  assert.doesNotMatch((await starting).text, /is open/)
-  prepared.settle('')
+  let reads = 0
+  let live = true
+  const desk = starts(mailbox, { ...deps,
+    prepareReview: async caller => caller === tag ? { tag, current: () => live } : 'Unbound',
+    approveChanges: async () => assert.fail('unexpected permission dialog'),
+    changes: async () => { reads++; return 'patch' },
+    startReviewers: async () => 'Started',
+  })
+  const host = await desk.open('antigravity')
+  const args = { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true, changes: true }
+  assert.equal((await desk.call(host, 'meeting_start', args)).isError, true)
+  const starting = desk.call(host, 'meeting_start', args, undefined, () => lookup.promise)
+  await soon(20)
+  assert.equal(mailbox.seatsOf('K7QF').length, 0)
+  assert.equal(reads, 0)
+  lookup.settle(tag)
+  assert.match((await starting).text, /is open/)
+  assert.equal(reads, 1)
+  live = false
+  assert.equal((await desk.call(host, 'meeting_round', { post: 'new', changes: true })).isError, true)
+  assert.equal(reads, 1)
+  hub.end(mailbox.seatsOf('K7QF').find(seat => seat.kind === 'host')!.id)
 })
 
 test('an unknown invitation does not take the unread answer of the session\'s earlier start (#314)', async () => {

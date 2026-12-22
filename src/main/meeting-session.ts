@@ -173,6 +173,7 @@ try {
     if ($Command -eq 'propose-close') { throw 'propose-close takes no -Changes.' }
     Invoke-MeetingGit rev-parse --is-inside-work-tree | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '-Changes needs a Git repository in the current folder.' }
+    $meetingBody.changesRoot = Invoke-MeetingGit rev-parse --show-toplevel
     $meetingPatch = New-Object System.Text.StringBuilder
     Invoke-MeetingGit rev-parse --verify --quiet HEAD | Out-Null
     if ($LASTEXITCODE -eq 0) {
@@ -371,6 +372,7 @@ if [ -n "$record_id" ]; then printf 'form-string = "record_id=%s"\n' "$record_id
 if [ "$confirmed_remote_record" -eq 1 ]; then printf 'form-string = "confirmed_remote_record=1"\n' >> "$work/config"; fi
 if [ "$changes" -eq 1 ]; then
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail '-Changes needs a Git repository in the current folder.'
+  printf 'form-string = "changesRoot=%s"\n' "$(quote "$(git rev-parse --show-toplevel)")" >> "$work/config"
   : > "$work/changes"
   if git rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
     git -c core.quotepath=false diff HEAD --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ >> "$work/changes" 2>/dev/null
@@ -521,7 +523,7 @@ export async function prepareMeetingSessionEnvironment(directory: string, contro
   }
 }
 
-export interface MeetingRequest extends PrReviewerFinishOptions { topic: string; text: string; changes: string | null; sessionId?: string
+export interface MeetingRequest extends PrReviewerFinishOptions { changesRoot?: string; topic: string; text: string; changes: string | null; sessionId?: string
   seatId?: string
   /** pr-reply: the inline comment id to answer, or "conversation". */
   page?: string; to?: string
@@ -669,6 +671,7 @@ export class MeetingControlServer {
           const confirmedRemoteTags = body.confirmed_remote_tags === true || body.confirmed_remote_tags === '1'
           const confirmedRemoteRecord = body.confirmed_remote_record === true || body.confirmed_remote_record === '1'
           const answer = await this.handle(tabId, command as MeetingCommand, { topic: text('topic'), text: text('text'), changes: typeof body.changes === 'string' ? body.changes : null,
+            ...(body.changesRoot !== undefined ? { changesRoot: text('changesRoot') } : {}),
             ...(command === 'retry-reviewer' ? { seatId: text('seatId') } : {}),
             ...(body.sessionId !== undefined ? { sessionId: text('sessionId') } : {}), ...(body.to !== undefined ? { to: text('to') } : {}), ...(body.page !== undefined ? { page: text('page') } : {}),
             ...(body.action !== undefined ? { action: text('action') } : {}), ...(body.pr !== undefined ? { pr: text('pr') } : {}),

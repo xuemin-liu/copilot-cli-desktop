@@ -71,28 +71,23 @@ test('turn checkpoints are on by default and turn off only for an explicit false
 test('reviewer entries migrate legacy CLIs and round-trip global and workspace overrides', async () => {
   assert.deepEqual(DEFAULT_DESKTOP_CONFIG.reviewerEntries.map((entry) => entry.cli), ['copilot'])
   assert.equal(DEFAULT_DESKTOP_CONFIG.reviewerAllowAll, true)
+  assert.equal('reviewerStartPrompt' in normalizeDesktopConfig({ reviewerStartPrompt: true }), false)
   assert.deepEqual(normalizeDesktopConfig({}).reviewerEntries.map((entry) => entry.cli), ['copilot'])
   assert.equal(normalizeDesktopConfig({}).reviewerAllowAll, true)
   for (const value of ['false', 0, null, {}]) assert.equal(normalizeDesktopConfig({ reviewerAllowAll: value }).reviewerAllowAll, true, String(value))
   assert.equal(normalizeDesktopConfig({ reviewerAllowAll: false }).reviewerAllowAll, false)
-  assert.equal(DEFAULT_DESKTOP_CONFIG.reviewerStartPrompt, false)
-  assert.equal(normalizeDesktopConfig({}).reviewerStartPrompt, false)
-  for (const value of ['true', 1, null, {}]) assert.equal(normalizeDesktopConfig({ reviewerStartPrompt: value }).reviewerStartPrompt, false, String(value))
-  assert.equal(normalizeDesktopConfig({ reviewerStartPrompt: true }).reviewerStartPrompt, true)
   assert.deepEqual(normalizeDesktopConfig({ reviewerClis: ['antigravity', 'codex', 'claude'] }).reviewerEntries.map((entry) => entry.cli), ['claude', 'codex', 'antigravity'])
   assert.deepEqual(normalizeDesktopConfig({ reviewerClis: ['unknown-cli'] }).reviewerEntries.map((entry) => entry.cli), ['copilot'])
   await withTempFile(async filename => {
     const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
     config.reviewerEntries = [{ id: 'one', cli: 'codex', model: 'first', reasoningEffort: 'high' }, { id: 'two', cli: 'codex', model: 'second' }]
     config.reviewerAllowAll = false
-    config.reviewerStartPrompt = true
     const profile = activateWorkspaceProfile(config, 'C:\\work\\reviewers')
     profile.reviewerEntries = [{ id: 'workspace', cli: 'claude' }]
     await writeDesktopConfig(filename, config)
     const loaded = await readDesktopConfig(filename)
     assert.deepEqual(loaded.reviewerEntries, config.reviewerEntries)
     assert.equal(loaded.reviewerAllowAll, false)
-    assert.equal(loaded.reviewerStartPrompt, true)
     assert.deepEqual(loaded.profiles[0]?.reviewerEntries, profile.reviewerEntries)
     assert.deepEqual(normalizeDesktopConfig({ profiles: [{ ...profile, reviewerEntries: undefined, reviewerClis: ['codex'] }] }).profiles[0]?.reviewerEntries, [{ id: 'legacy-codex', cli: 'codex' }])
   })
@@ -597,7 +592,6 @@ test('a failed preference save restores the values it changed but not a newer ch
     turnCheckpoints: config.turnCheckpoints,
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
-    reviewerStartPrompt: config.reviewerStartPrompt,
     prVerificationMode: config.prVerificationMode,
     prReviewRoundLimit: config.prReviewRoundLimit,
     prReviewMaxRounds: config.prReviewMaxRounds,

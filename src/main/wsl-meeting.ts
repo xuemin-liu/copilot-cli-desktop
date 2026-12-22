@@ -11,7 +11,7 @@ import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
 const validPost = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= MAX_MEETING_POST_CHARS && !text.includes('\0')
 type Start = Extract<WslMeetingRequest, { command: 'start' }>
 const REVIEW_START_MS = 5 * 60_000
-interface ReviewConsent { share: boolean; current(): boolean; unattended?: boolean }
+interface ReviewConsent { share: boolean; current(): boolean }
 
 function validRequest(value: unknown): value is WslMeetingRequest {
   if (!value || typeof value !== 'object') return false
@@ -56,7 +56,7 @@ export interface WslHost {
   prReviewers?(request: WslPrAction, current: () => boolean, signal: AbortSignal): Promise<WslMeetingResponse>
   disconnect?(): void
   approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string; wanted(): boolean }, current: () => boolean, wanted?: () => boolean): Promise<boolean | string>
-  /** Only Desktop can issue this grant, for the exact opening it showed. */
+  /** Only Desktop can issue this grant, for the exact opening it validated. */
   reviewConsent?(request: Start): ReviewConsent | undefined
   abandonReview?(): void
   changes(signal?: AbortSignal, local?: LocalReview): Promise<string>
@@ -143,7 +143,7 @@ export class WslMeeting implements WslRelayEndpoint {
         const current = () => !signal.aborted && active(seat)
         if (!current() || !wanted()) return 'denied'
         if (opening && pending?.consent?.share) return 'allowed'
-        if (!opening && review?.consent.unattended) return 'allowed'
+        if (!opening && review?.consent.share) return 'allowed'
         const answer = await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId, wanted }, current)
         if (!current()) return 'denied'
         return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
@@ -182,7 +182,7 @@ export class WslMeeting implements WslRelayEndpoint {
     if (this.starting && (key !== this.starting.key || Date.now() >= this.starting.expires)) this.abandonStart()
     if (!this.starting) {
       this.review = undefined
-      const scoped = reviewers && !plan && !!this.host.reviewConsent
+      const scoped = reviewers && !!this.host.reviewConsent
       const opening = { expires: scoped ? Date.now() + REVIEW_START_MS : Infinity }
       const denied = await this.permission(value, signal, undefined, opening)
       if (denied) return denied

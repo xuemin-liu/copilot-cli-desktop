@@ -32,7 +32,7 @@ When `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, run 
 
 Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` for the **review-meeting** and **review-and-fix-pr** commands. Use regular UTF-8 files you own in the project or `/tmp`. If Desktop is waiting for approval, repeat the same command when instructed. Keep the original turn active through the vote and review. Run `next` after the opening, replies and proposal until the helper reports the agreed outcome. WSL receives the result directly. The instructions about ending a turn and waiting for a wake apply only outside WSL.
 
-In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the PR review to this launch, the original request and the matching agreed plan. Use `pr-reviewers -Action start` in that same turn. Other WSL CLIs require the person's explicit Desktop confirmations. Verify the agreed result yourself before proceeding. Restarting or closing the tab ends the run.
+In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the PR review to this launch, the original request and the matching agreed plan. Use `pr-reviewers -Action start` in that same turn. Configured reviewers start automatically for all four CLIs. Verify the agreed result yourself before proceeding. Restarting or closing the tab ends the run.
 
 ## Preflight and agree on the plan
 

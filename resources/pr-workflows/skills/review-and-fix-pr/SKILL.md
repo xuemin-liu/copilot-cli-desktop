@@ -31,7 +31,7 @@ Never spawn CLI processes manually or self-approve your own PR — Desktop creat
 
 ## WSL sessions
 
-When the helper is under `/tmp/copilot-meeting-*`, use the Linux shell helper above even if other tools are available. In Copilot start with the person's active `/review-and-fix-pr` request or the agreed `/deliver-pr` turn. Other CLIs require explicit Desktop confirmations. Work from the Linux repository root with Linux Git and forge access. On GitHub verify that Linux `gh` is installed and authenticated. Use the canonical PR URL without credentials or query parameters.
+When the helper is under `/tmp/copilot-meeting-*`, use the Linux shell helper above even if other tools are available. In Copilot start with the person's active `/review-and-fix-pr` request or the agreed `/deliver-pr` turn. Configured reviewers start automatically for all four CLIs. Work from the Linux repository root with Linux Git and forge access. On GitHub verify that Linux `gh` is installed and authenticated. Use the canonical PR URL without credentials or query parameters.
 
 Desktop launches the configured Windows reviewers from an approved local Windows project with the same origin. Both projects need trusted Git settings. The forge must verify an open same-repository pull request and both exact commits. If the clone is missing, ask the person to open it as a local Desktop project. If access fails, check the two sign-ins independently. Use `status` after interruptions. Closing or restarting this tab stops its reviewers.
 
@@ -48,7 +48,7 @@ Keep command calls serial. Allow at least 60 seconds per call and repeat the exa
    - **MCP**: call `pr_reviewers_start` with `{ folder: "<checkout-path>", pr: <number>, pr_url: "<url>", head: "<full-head-sha>", base: "<full-base-sha>" }` (save the returned `hostKey` in case your MCP session reconnects). If the workspace itself is not a Git repository, pass the absolute path of the repository or registered linked worktree inside it. The main repository must also be inside the workspace and its `origin` must match the PR URL.
    - **Helper**: run `pr-reviewers -Action start -Pr "<url>" -Head <full-head-sha> -Base <full-base-sha>`.
 3. Read `expectedReviewerTags` and `group.seats` from the returned JSON (for example `["[Copilot CLI]", "[Claude Code]"]`). Each configured reviewer entry starts hidden in the background without stealing focus and begins running `review-pr` against the PR on its host.
-4. The desktop may first ask the person to allow the reviewers, and may ask again in a later round. It asks when its "Ask before starting hidden reviewers" setting is on, when it cannot verify the pull request as the person's own (it can verify that only on GitHub), and when the repository holds repo-local CLI/MCP configuration or its changes could not be scanned for it. When `pr_reviewers_round` (Helper: `-Action round`) answers "Answer the question about hidden reviewers first", tell the person to answer the question in the desktop. If they decline, status reports `"done": true` with `outcome: "stopped"`.
+4. Configured reviewers start automatically. Report checkout or revision failures. Desktop blocks execution when a PR changes CLI or MCP startup configuration or the scan cannot finish.
 
 ### 2. Run `fix-pr` Directly on the PR Host
 Follow the **`fix-pr`** skill against the PR on its host (if this session cannot load it as a skill, print it with `node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide fix-pr`):

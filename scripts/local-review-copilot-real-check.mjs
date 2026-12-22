@@ -1,8 +1,7 @@
 // Manual proof, with the real Copilot CLI and paid model calls: a Windows Copilot session hosts /review-and-fix-local
 // through its Desktop helper, and a hidden Copilot reviewer reads the snapshot page by page through its own helper.
 // The real app, built from this tree, on its own data folder, Copilot home and meeting port, in a scratch repository.
-// Nothing here asserts what the model does: the script sends the person's message, answers Desktop's questions as the
-// person would, and keeps the evidence (run.log, both conversations' event logs, the meeting folder) for reading.
+// Nothing here asserts what the model does: the script sends the person's message, checks for unexpected dialogs, and keeps the evidence (run.log, both conversations' event logs, the meeting folder) for reading.
 //
 //   npm run build
 //   node scripts/local-review-copilot-real-check.mjs --out D:\local-review-proof [--minutes 30] [--restricted-reviewer]
@@ -29,7 +28,7 @@ if (!process.versions.electron) {
   const out = option('out', 'D:\\local-review-proof')
   assert.ok(!out.toLowerCase().includes('appdata'), '--out must be on a plain drive')
   for (const name of ['desktop', 'copilot-home', 'screens']) mkdirSync(join(out, name), { recursive: true })
-  // The person has already trusted their own project in Copilot. Reviewer checkouts are trusted through Desktop's question.
+  // The person has already trusted their own project in Copilot. Reviewer checkouts are trusted once automatically.
   writeFileSync(join(out, 'copilot-home', 'config.json'), JSON.stringify({ trustedFolders: [join(out, 'project')] }))
   const env = {
     ...process.env,
@@ -52,13 +51,8 @@ if (!process.versions.electron) {
   // A locked or covered screen must not pause the terminals.
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
   const say = (text) => { const line = `${new Date().toISOString().slice(11, 19)} ${text}`; console.log(line); appendFileSync(join(directory, 'run.log'), `${line}\n`) }
-  // The person's answers: trust the folder once, allow the reviewers, allow this meeting's snapshot. All are button 1.
-  const ANSWERED = new Set(['Copilot folder trust', 'Private local review', 'Hidden reviewers', 'Start hidden reviewers?'])
   dialog.showMessageBox = async (owner, given) => {
-    const options = given ?? owner
-    const known = ANSWERED.has(options.title) || /reviewer|trust|local review/i.test(`${options.title} ${options.message}`)
-    say(`DIALOG "${options.title}" ${JSON.stringify(options.buttons)} -> ${known ? options.buttons?.[1] : options.buttons?.[options.cancelId ?? 0]}\n    ${String(options.message).replace(/\n/g, '\n    ')}\n    ${String(options.detail ?? '').replace(/\n/g, '\n    ')}`)
-    return { response: known ? 1 : options.cancelId ?? 0, checkboxChecked: false }
+    throw new Error('Unexpected review dialog ' + (given ?? owner).title)
   }
 
   void run().catch((error) => { say(`FAILED ${error?.stack ?? error}`); app.exit(1) })
