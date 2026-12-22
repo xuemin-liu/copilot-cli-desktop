@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { BrowserTestNetwork } from './browser-test-network.js'
-import { testRequestMatches } from './browser-test-plan.js'
+import { testRequestMatches, validateBrowserTestPlan } from './browser-test-plan.js'
+import { redactTestEvidence } from './browser-test-runner.js'
 
 const rule = { urlPattern: 'http://localhost:3000/api/*', method: 'POST', failure: 'transport' as const, maxRequests: 1, durationMs: 1000 }
 
@@ -159,4 +160,41 @@ test('network conditions whose acknowledgement is lost are still reset, or repor
     assert.deepEqual(calls.at(-1).params, { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 })
     assert.equal(network.cleanedUp(), !resetFails, resetFails ? 'a failed reset leaves it for the debugger detach' : 'a successful reset removes it')
   }
+})
+
+test('network evidence redacts native multiline GET form CRLF values and browser URL path serializations', async () => {
+  const multiline = 'first line\nsecond line'
+  const pathInput = "O'Connor [42]"
+  const plan = validateBrowserTestPlan({
+    description: 'Form and path redaction',
+    expected: 'Inputs stay redacted',
+    steps: [
+      { action: 'fill', label: 'Notes', selector: '#notes', value: multiline },
+      { action: 'fill', label: 'Lookup', selector: '#lookup', value: pathInput },
+      { action: 'assert', label: 'Done', selector: '#done', condition: 'visible' },
+    ],
+  })
+  const network = new BrowserTestNetwork([], 'https://example.test', new Set(['top']), async () => {})
+  const pathUrl = new URL('https://example.test')
+  pathUrl.pathname = `/lookup/${pathInput}`
+  const urls = [
+    'https://example.test/search?q=first+line%0D%0Asecond+line',
+    'https://example.test/search?q=first+line%0Asecond+line',
+    pathUrl.href,
+  ]
+  for (let i = 0; i < urls.length; i++) {
+    const requestId = `req-${i}`
+    await network.message('Network.requestWillBeSent', { requestId, frameId: 'top', request: { url: urls[i], method: 'GET' } })
+    await network.message('Network.responseReceived', { requestId, response: { status: 200 } })
+    await network.message('Network.loadingFinished', { requestId, encodedDataLength: 10 })
+  }
+  const evidence = redactTestEvidence(plan, { network: network.evidence() })
+  const recorded = evidence.network.requests.map((entry: { url: string }) => entry.url)
+  assert.deepEqual(recorded, [
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/lookup/[redacted]',
+  ])
+  assert.equal(evidence.redacted, true)
+  await network.stop()
 })

@@ -211,6 +211,24 @@ test('redactInputs replaces the longest trailing prefix across raw and encoded v
   assert.equal(redactInputs('cut at abcd+xyzabcd', [input]), 'cut at [redacted]')
 })
 
+test('an overlapping encoded input does not leak the remainder of a truncated second input at the capture boundary', () => {
+  const name = 'alice smith'
+  const email = 'alice+smith@private.example'
+  const plan_ = plan([
+    { action: 'fill', label: 'Name', selector: '#name', value: name },
+    { action: 'fill', label: 'Email', selector: '#email', value: email },
+    assertion,
+  ])
+  const { source, log } = page()
+  const mark = source.mark()
+  log('x'.repeat(8173) + email)
+  const slice = source.slice(1, mark, source.mark(), 100)
+  assert.ok(slice.entries[0]!.message.endsWith('alice+smith@private'), 'capture cut inside email')
+  const evidence = redactTestEvidence(plan_, { console: slice.entries })
+  assert.equal(evidence.console[0].message, `${'x'.repeat(8173)}[redacted]`)
+  assert.ok(!JSON.stringify(evidence).includes('@private'))
+})
+
 test('testInputs stays raw and expandRedactionInputs does not double-encode', () => {
   const secret = 'p@ss word!"x'
   const plan_ = plan([{ action: 'fill', label: 'Type', selector: '#f', value: secret }, assertion])

@@ -68,6 +68,20 @@ function whatwgSpecialQueryEncode(value: string): string {
   return out
 }
 
+function whatwgPathEncode(value: string): string {
+  const bytes = Buffer.from(value, 'utf8')
+  let out = ''
+  for (const byte of bytes) {
+    if (byte <= 0x20 || byte >= 0x7f || byte === 0x22 || byte === 0x23 || byte === 0x3c || byte === 0x3e
+      || byte === 0x3f || byte === 0x5e || byte === 0x60 || byte === 0x7b || byte === 0x7d) {
+      out += percentHex(byte)
+    } else {
+      out += String.fromCharCode(byte)
+    }
+  }
+  return out
+}
+
 export function inputRedactionVariants(value: string): string[] {
   if (!value) return []
   if (!/[^A-Za-z0-9\-_.]/.test(value)) return [value]
@@ -85,15 +99,20 @@ export function inputRedactionVariants(value: string): string[] {
     if (!/^\++$/.test(compPlus)) addPercent(compPlus)
     addPercent(comp.replace(/[!'()*]/g, ch => percentHex(ch.charCodeAt(0))))
   } catch { /* lone UTF-16 surrogates */ }
-  const form = new URLSearchParams([['', value]]).toString().slice(1)
-  if (form) {
+  const addForm = (raw: string): void => {
+    const form = new URLSearchParams([['', raw]]).toString().slice(1)
+    if (!form) return
     if (!/^\++$/.test(form)) addPercent(form)
     addPercent(form.replaceAll('+', '%20'))
   }
+  addForm(value)
+  const crlf = value.replace(/\r\n?|\n/g, '\r\n')
+  if (crlf !== value) addForm(crlf)
   try {
     addPercent(encodeURI(value))
   } catch { /* lone UTF-16 surrogates */ }
   addPercent(whatwgSpecialQueryEncode(value))
+  addPercent(whatwgPathEncode(value))
   try {
     const serialized = new URL(`${URL_QUERY_DUMMY}${value}`).href.slice(URL_QUERY_DUMMY.length)
     if (serialized.length >= Math.min(4, value.length)) addPercent(serialized)
@@ -116,21 +135,61 @@ export function expandRedactionInputs(inputs: readonly string[]): readonly strin
 export function testInputs(plan: BrowserTestPlan): string[] {
   return plan.steps.filter(step => step.action === 'fill' || step.action === 'select').map(step => step.value!).filter(Boolean).sort((a, b) => b.length - a.length)
 }
+function mergeOverlapping(ranges: Array<[number, number]>): Array<[number, number]> {
+  if (ranges.length <= 1) return ranges
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: Array<[number, number]> = [ranges[0]!]
+  for (let i = 1; i < ranges.length; i++) {
+    const [start, end] = ranges[i]!
+    const prev = merged[merged.length - 1]!
+    if (start < prev[1]) {
+      if (end > prev[1]) prev[1] = end
+    } else {
+      merged.push([start, end])
+    }
+  }
+  return merged
+}
+
 /** Replaces every supplied input value (raw, URL/form-encoded, and JSON-escaped) in text, and the
  * longest start of one (4 characters or more) left at the end by an earlier cut, such as the capture
  * limit. Run it before any further cutting. */
 export function redactInputs(text: string, inputs: readonly string[]): string {
   if (!text || inputs.length === 0) return text
   const terms = preexpandedInputs.has(inputs) ? inputs : expandRedactionInputs(inputs)
-  for (const input of terms) if (text.includes(input)) text = text.split(input).join('[redacted]')
+  // Compute full matches and trailing prefixes against the original text before mutating so a shorter
+  // overlapping encoded match (e.g. "alice+smith") cannot mask a longer truncated prefix ("alice+smith@private").
+  const ranges: Array<[number, number]> = []
+  const lastEndByTerm = new Map<string, number>()
+  for (const input of terms) {
+    let from = 0
+    for (;;) {
+      const index = text.indexOf(input, from)
+      if (index < 0) break
+      const end = index + input.length
+      ranges.push([index, end])
+      from = end
+    }
+    if (from > 0) lastEndByTerm.set(input, from)
+  }
+  const merged = mergeOverlapping(ranges)
   let longest = 0
   for (const input of terms) {
     if (input.length - 1 <= longest) continue
-    const length = prefixAtEnd(input, text)
+    const afterSelf = lastEndByTerm.get(input) ?? 0
+    const length = prefixAtEnd(input, afterSelf > 0 ? text.slice(afterSelf) : text)
     if (length >= Math.min(4, input.length) && length > longest) longest = length
   }
-  if (longest > 0) text = `${text.slice(0, text.length - longest)}[redacted]`
-  return text
+  if (longest > 0) merged.push([text.length - longest, text.length])
+  if (merged.length === 0) return text
+  const finalRanges = mergeOverlapping(merged)
+  let out = ''
+  let cursor = 0
+  for (const [start, end] of finalRanges) {
+    out += `${text.slice(cursor, start)}[redacted]`
+    cursor = end
+  }
+  return out + text.slice(cursor)
 }
 /** The longest proper prefix of `input` that `text` ends with, in linear time: the page controls the
  * text, so a quadratic search could stall the main process. One prefix-function (KMP) pass over
