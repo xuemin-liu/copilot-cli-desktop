@@ -34,17 +34,18 @@ export class MeetingWrites {
     this.enqueue(id, () => this.attempt(id, target, text))
   }
 
-  private async attempt(id: string, target: string, text: string): Promise<void> {
+  private async attempt(id: string, target: string, text: string, retry?: Failure): Promise<void> {
     try {
       await this.persist(id, target, text)
     } catch {
       const files = this.failures.get(id) ?? new Map<string, Failure>()
-      const prior = files.get(target)
-      const delay = Math.min(30_000, (prior?.delay ?? 500) * 2)
+      // A new snapshot (especially the final close) gets its own backoff and expiry.
+      const firstFailure = !files.has(target)
+      const delay = retry ? Math.min(30_000, retry.delay * 2) : 1_000
       const now = this.now()
-      files.set(target, { text, due: now + delay, delay, since: prior?.since ?? now })
+      files.set(target, { text, due: now + delay, delay, since: retry?.since ?? now })
       this.failures.set(id, files)
-      if (!prior) this.failed(id)
+      if (firstFailure) this.failed(id)
       return
     }
     const files = this.failures.get(id)
@@ -67,7 +68,7 @@ export class MeetingWrites {
       const batch = this.enqueue(id, async () => {
         for (const [path, file] of files) {
           if (this.pending.get(id) !== batch) break
-          if (file.due <= now) await this.attempt(id, path, file.text)
+          if (file.due <= now) await this.attempt(id, path, file.text, file)
         }
       })
     }

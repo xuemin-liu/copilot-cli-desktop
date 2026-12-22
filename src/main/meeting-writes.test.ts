@@ -58,6 +58,37 @@ test('a newer snapshot supersedes a queued retry and a recovered meeting release
   assert.equal([...writes.values()].length, 0)
 })
 
+for (const closeAt of [32_000, 62_000]) test('a failed close gets its own retries after an outage lasting ' + closeAt + ' ms', async () => {
+  let now = 0
+  let writable = false
+  let persisted = 'waiting'
+  const attempts: string[] = []
+  const writes = new MeetingWrites(async (_, __, text) => {
+    attempts.push(text)
+    if (!writable) throw new Error('disk full')
+    persisted = text
+  }, () => {}, () => now)
+  writes.write('A', 'meeting.json', 'active')
+  await writes.get('A')
+  for (const due of [1000, 3000, 7000, 15000, 31000, 61000]) {
+    if (due >= closeAt) break
+    now = due
+    writes.retryDue(() => true)
+    await writes.get('A')
+  }
+  now = closeAt
+  writes.write('A', 'meeting.json', 'closed')
+  await writes.get('A')
+  assert.equal(persisted, 'waiting')
+  writable = true
+  now += 1000
+  writes.retryDue(() => false)
+  await writes.get('A')
+  assert.deepEqual(attempts.slice(-2), ['closed', 'closed'])
+  assert.equal(persisted, 'closed')
+  assert.equal(writes.needsRetry, false)
+})
+
 test('an abandoned meeting gets a retry for its last snapshot without retaining failed material indefinitely', async () => {
   let now = 0
   let attempts = 0

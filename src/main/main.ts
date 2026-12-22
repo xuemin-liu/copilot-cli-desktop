@@ -6457,8 +6457,7 @@ function meetingPauseForPerson(pause: 'retained' | 'verifying'): string {
  */
 function meetingBlockReason(tabId: string): string | null {
   const next = meetingOutbox.next(tabId)
-  const blocked = next && meetingWrites.blocked(next.meetingId)
-  if (blocked) return blocked
+  if (next && meetingWrites.hasFailure(next.meetingId)) return meetingWrites.blocked(next.meetingId)
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const draft = promptDrafts.get(tabId)
