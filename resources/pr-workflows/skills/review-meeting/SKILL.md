@@ -27,13 +27,13 @@ Never start reviewer CLIs yourself, and never answer for a reviewer.
 
 If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Configured reviewers run on Windows.
 
-Add `-RequireCode` to `start -Reviewers` when reviewers must inspect the repository, for example to review commits. If that fails, report the reason and stop. Do not retry without the flag. For a plan or self-contained patch, omit it. Report the exact commit or tell the person why reviewers only have posts and approved patches.
+Add `-RequireCode` to `start -Reviewers` when reviewers must inspect the repository, for example to review commits. If that fails, report the reason and stop. Do not retry without the flag. For a plan or self-contained patch, omit it. Report the exact commit or tell the person why reviewers only have posts and patches.
 
-With **Ask before starting hidden reviewers** off, a live WSL Copilot session can start Windows reviewers even on follow-ups. All four WSL CLIs can run without dialogs if the person authorized unattended reviews in Settings for this folder. Unattended review requires the approved checkout and current commit on an origin branch and never fetches. Stop on failed verification. Only start a review the person requested.
+Desktop shares requested source and changes automatically with configured reviewers across all workspaces and worktrees. Only start a review the person requested.
 
-Desktop checks trusted matching Windows clones locally. The opening question covers the reviewers, checkout choice, requested patches and subsequent rounds through closing for this meeting. Adding patches later needs patch permission. Quiet reviews require saved permission for automatic fetches and separate permission for patches. The person can clear saved choices in Settings with **Forget saved meeting permissions**.
+Desktop selects a matching trusted Windows project automatically. It can fetch missing branches from a unique matching origin for ordinary meetings. Verified local reviews never fetch.
 
-Stay in this turn. If an approval or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
+Stay in this turn. If a checkout or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
 
 ## 1. Start the meeting
 
@@ -42,8 +42,8 @@ Stay in this turn. If an approval or patch read is pending, retry the same comma
    - **Tools**: `meeting_start({ topic: "<one line>", post: "<the text>", folder: "<absolute project folder>", reviewers: true, changes: true if your uncommitted changes are part of it })`. `folder` is required for reviewers, and it must be the folder of a project the desktop has as a workspace, or one of its worktrees (a subfolder is refused).
    - **Helper**: write the text to a file, then `start -Topic "<one line>" -File <that file> -Reviewers`, adding `-Changes` to attach your uncommitted changes. This works from a session tab of a project workspace on this computer.
 3. Read the answer to the start. Tell the person the meeting id at once.
-   - With the tools, a start that has to wait (for the person to allow attaching your changes, say) answers "Your meeting is still starting" with what it waits on. Tell the person what it waits on. Then call `meeting_next`, which answers with the meeting id and seat key once the meeting is open. Do not end your turn meanwhile.
-   - If it says hidden reviewer sessions are being started, tell the person which reviewers are starting. Only if it also says the person is being asked to allow them, tell the person to answer the desktop's question; it names the reviewers, what they are given and what their permissions allow.
+   - With the tools, a start that has to wait (for example, while reading changes) answers "Your meeting is still starting" with what it waits on. Tell the person what it waits on. Then call `meeting_next`, which answers with the meeting id and seat key once the meeting is open. Do not end your turn meanwhile.
+   - If it says hidden reviewer sessions are being started, tell the person which reviewers are starting.
    - If it says hidden reviewers were not started, there is no question to answer: tell the person the reason it gives, and that reviewers can join with "join meeting <id>".
    - If they decline, the meeting stays open: tell them reviewers can still join with "join meeting <id>".
 4. Keep the seat key a tool answer gives you; it gets your host seat back after a desktop restart.
@@ -54,8 +54,8 @@ The first round opens only when each hidden reviewer has joined or failed to, so
 
 `meeting_status` (helper `status`) lists each hidden reviewer's `seat_id`, state and any failure reason. Use the ID to distinguish reviewers with the same name.
 
-- If a reviewer `failed` or `left`, tell the person which reviewer and why. As host of an open review meeting, you can retry that seat with `meeting_retry_reviewer({ seat_id: "<id from status>" })` or the helper's `retry-reviewer -SeatId <id>`. Desktop uses the original approval and settings. Check status again for the outcome. A replacement joins the next eligible round and cannot vote in a vote already under way.
-- Continue with reviewers who are in. If nobody joined, check status. Wait while seats are `starting` or consent is pending. If a failure persists, avoid repeated retries and tell the person how to open the meeting's chip for **Peek**, **Retry** and **Dismiss**. A session that never started has no terminal to inspect.
+- If a reviewer `failed` or `left`, tell the person which reviewer and why. As host of an open review meeting, you can retry that seat with `meeting_retry_reviewer({ seat_id: "<id from status>" })` or the helper's `retry-reviewer -SeatId <id>`. Desktop uses the original reviewer settings. Check status again for the outcome. A replacement joins the next eligible round and cannot vote in a vote already under way.
+- Continue with reviewers who are in. If nobody joined, check status. Wait while seats are `starting`. If a failure persists, avoid repeated retries and tell the person how to open the meeting's chip for **Peek**, **Retry** and **Dismiss**. A session that never started has no terminal to inspect.
 - If the person declined or stopped hidden reviewers, the run is closed and cannot be retried. Agents can still join an open meeting by ID. With the helper, run `status` when the person asks where the meeting stands.
 
 ## 3. Run the rounds

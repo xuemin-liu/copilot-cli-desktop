@@ -75,8 +75,6 @@ export interface DesktopConfig extends CliUpdatePreferences {
   reviewerEntries: ReviewerEntry[]
   /** Launch hidden temporary PR reviewer sessions with allow-all flags so background reviews do not block on prompts. */
   reviewerAllowAll: boolean
-  /** Ask before hidden reviewers start for a meeting or a pull request. Off (the default): they start at once, unless the pull request is not verified as the person's own, its repository has repo-local CLI/MCP configuration, or its changes could not be read. */
-  reviewerStartPrompt: boolean
   prVerificationMode: PrVerificationMode
   prReviewRoundLimit: boolean
   prReviewMaxRounds: number
@@ -98,7 +96,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
   'prVerificationMode' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -205,7 +203,6 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   turnCheckpoints: true,
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
   reviewerAllowAll: true,
-  reviewerStartPrompt: false,
   prReviewRoundLimit: true,
   prVerificationMode: DEFAULT_PR_VERIFICATION,
   prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
@@ -623,7 +620,6 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     minorFindingDeferral: value.minorFindingDeferral === true,
     minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
-    reviewerStartPrompt: value.reviewerStartPrompt === true,
     prReviewRoundLimit: value.prReviewRoundLimit !== false,
     prVerificationMode: isPrVerificationMode(value.prVerificationMode) ? value.prVerificationMode : DEFAULT_PR_VERIFICATION,
     prReviewerTimeoutMinutes: isPrReviewerTimeoutMinutes(value.prReviewerTimeoutMinutes)

@@ -1,9 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic-file.js'
 import { pathKey } from './host-path.js'
-import { wslKey, type WslLocation } from './wsl-location.js'
-import { reviewRepository } from './wsl-review-repo.js'
-
 /**
  * What a person is asked when an outside agent wants something it could take on its own word otherwise: to attach the
  * uncommitted changes of a folder it named, or to read the changes a meeting shares after joining with only the
@@ -45,46 +42,14 @@ export interface MeetingGrantOptions {
 export const GRANT_DENIAL_MS = 5 * 60_000
 const MAX_REMEMBERED = 200
 
-export interface SavedCheckout {
-  workspace: string
-  repository: string
-  id: string
-  fingerprint: string
-}
-
-export interface UnattendedReview extends SavedCheckout {
-  profileId: string
-  settings: string
-  scope: 'root' | 'worktrees'
-}
-
-interface Saved {
-  folders: string[]
-  wslFolders: string[]
-  checkouts: SavedCheckout[]
-  unattended: UnattendedReview[]
-}
-
-function empty(): Saved { return { folders: [], wslFolders: [], checkouts: [], unattended: [] } }
+interface Saved { folders: string[] }
+function empty(): Saved { return { folders: [] } }
 function name(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 8192
 }
-function checkout(value: unknown): value is SavedCheckout {
-  const c = value as Partial<SavedCheckout> | null
-  return !!c && name(c.workspace) && name(c.repository) && name(c.id) && name(c.fingerprint) && /^[0-9a-f]{64}$/.test(c.fingerprint)
-}
-
-function unattended(value: unknown): value is UnattendedReview {
-  const entry = value as UnattendedReview
-  return checkout(entry) && name(entry.profileId) && reviewRepository(entry.repository, true) === entry.repository
-    && name(entry.settings) && /^[0-9a-f]{64}$/.test(entry.settings)
-    && (entry.scope === 'root' || entry.scope === 'worktrees')
-}
-
 export class MeetingGrants {
   private remembered: Promise<Saved> | null = null
   private generation = 0
-  private readonly revisions = new Map<string, number>()
   private asking = false
   private readonly denied = new Map<string, number>()
   private writes: Promise<void> = Promise.resolve()
@@ -102,9 +67,6 @@ export class MeetingGrants {
     if (![1, 2, 3].includes(saved?.version)) return empty()
     return {
       folders: Array.isArray(saved.folders) ? saved.folders.filter(name).slice(-MAX_REMEMBERED) : [],
-      wslFolders: saved.version >= 2 && Array.isArray(saved.wslFolders) ? saved.wslFolders.filter(name).slice(-MAX_REMEMBERED) : [],
-      checkouts: saved.version >= 2 && Array.isArray(saved.checkouts) ? saved.checkouts.filter(checkout).slice(-MAX_REMEMBERED) : [],
-      unattended: saved.version === 3 && Array.isArray(saved.unattended) ? saved.unattended.filter(unattended).slice(-MAX_REMEMBERED) : [],
     }
   }
 
@@ -141,62 +103,6 @@ export class MeetingGrants {
     catch { if (current()) this.options.saveFailed?.() }
   }
 
-  forgetWorkspace(id: string, target?: WslLocation): Promise<void> {
-    this.invalidate(id)
-    const workspace = target && wslKey(target)
-    return this.update(old => {
-      const checkouts = old.checkouts.filter(c => c.id !== id && c.workspace !== workspace)
-      const wslFolders = old.wslFolders.filter(path => path !== workspace)
-      const unattended = old.unattended.filter(c => c.id !== id && c.profileId !== id && c.workspace !== workspace)
-      return checkouts.length === old.checkouts.length && wslFolders.length === old.wslFolders.length && unattended.length === old.unattended.length
-        ? old : { ...old, checkouts, wslFolders, unattended }
-    })
-  }
-
-  private invalidate(id: string): void {
-    this.revisions.set(id, (this.revisions.get(id) ?? 0) + 1)
-  }
-
-  reviewGuard(profileId: string, windowsId: string, current: () => boolean): () => boolean {
-    const profile = this.revisions.get(profileId), windows = this.revisions.get(windowsId)
-    return this.guard(() => profile === this.revisions.get(profileId) && windows === this.revisions.get(windowsId) && current())
-  }
-
-  async unattendedReviews(): Promise<readonly UnattendedReview[]> {
-    await this.writes
-    return (await this.load()).unattended
-  }
-
-  async setUnattended(profileId: string, grant?: UnattendedReview, current = () => true): Promise<void> {
-    if (grant && (!unattended(grant) || grant.profileId !== profileId)) throw new Error('Invalid review permission.')
-    if (!grant) this.invalidate(profileId)
-    await this.update(old => {
-      const entries = old.unattended.filter(c => c.profileId !== profileId)
-      if (grant) {
-        if (entries.length >= MAX_REMEMBERED) throw new Error('Remove an unused review permission first.')
-        entries.push(grant)
-      }
-      return { ...old, unattended: entries }
-    }, current)
-    if (grant) {
-      if (!current()) throw new Error('The review settings changed. Try again.')
-      this.invalidate(profileId)
-    }
-  }
-
-  async savedCheckout(target: WslLocation, repository: string): Promise<SavedCheckout | undefined> {
-    await this.writes
-    return (await this.load()).checkouts.find(c => c.workspace === wslKey(target) && c.repository === repository)
-  }
-
-  rememberCheckout(target: WslLocation, repository: string, choice: Pick<SavedCheckout, 'id' | 'fingerprint'>, wanted: () => boolean): Promise<void> {
-    const entry = { workspace: wslKey(target), repository, id: choice.id, fingerprint: choice.fingerprint }
-    return this.remember(old => {
-      const others = old.checkouts.filter(c => c.workspace !== entry.workspace || c.repository !== repository)
-      return { ...old, checkouts: [...others, entry].slice(-MAX_REMEMBERED) }
-    }, this.guard(wanted))
-  }
-
   /**
    * One question at a time, and none again soon after a "no". Anything that goes wrong is a "no". `wanted` is asked right
    * before the window opens: a request nobody waits for any more is not put, and nothing is recorded for it.
@@ -226,12 +132,7 @@ export class MeetingGrants {
     return this.attach('folders', pathKey(canonical), () => this.options.ask({ kind: 'attach-changes', agent, folder: canonical, meetingId: null }), wanted)
   }
 
-  /** Only the owning Desktop profile supplies this identity. Linux roots are case-sensitive even on Windows. */
-  attachWslChanges(target: WslLocation, ask: Ask, valid: () => boolean, wanted = valid): Promise<GrantOutcome> {
-    return this.attach('wslFolders', wslKey(target), ask, wanted, valid)
-  }
-
-  private async attach(list: 'folders' | 'wslFolders', key: string, ask: Ask, wanted = () => true, valid = () => true): Promise<GrantOutcome> {
+  private async attach(list: 'folders', key: string, ask: Ask, wanted = () => true, valid = () => true): Promise<GrantOutcome> {
     const current = this.guard(valid)
     await this.writes
     const remembered = await this.load()

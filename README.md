@@ -618,8 +618,8 @@ Use `/review-and-fix-local` in Claude Code or Antigravity. A Git checkout with a
 no remote or a read-only Bitbucket remote. For review alone, use `/review-meeting`.
 
 On **Windows**, a Copilot session of a local project can host it too. Send a message that begins with
-`/review-and-fix-local` from a session whose folder is the Git root. Desktop asks before each meeting shares
-the changes, and never saves that answer. The session works through the whole review in that one turn. Closing
+`/review-and-fix-local` from a session whose folder is the Git root. Configured reviewers receive the changes automatically.
+The session works through the whole review in that one turn. Closing
 or restarting the tab, or switching its conversation, ends the review. A follow-up message, a side chat and a
 remote session cannot host. On macOS and Linux, use Claude Code, Codex or Antigravity.
 
@@ -635,10 +635,8 @@ In **WSL**, use **Skills → review-and-fix-local** in a shell-enabled session a
 In WSL Copilot, begin the first line with `/review-and-fix-local`. Codex uses `$review-and-fix-local`.
 The Linux helper captures changes and the host makes authorized fixes in WSL. Reviewers run on Windows.
 Desktop looks for exactly one trusted Windows project with the same origin and the Linux commit already
-on an origin-tracking branch. This local check never fetches. One dialog shows the checkout, commit,
-reviewers, snapshot and selected new files. Approving it covers the meeting and later snapshots with
-the same file selection. You can [authorize unattended WSL reviews](#reviewing-code-and-prs-from-wsl)
-instead. Ordinary saved checkout and patch permissions do not apply. Fixes still need your authorization.
+on an origin-tracking branch. This local check never fetches. Desktop shares the verified
+snapshot and later updates with the configured reviewers automatically. Fixes still need your authorization.
 A Linux-only commit or repository without an origin cannot use this workflow in WSL. Restarting ends the meeting.
 
 Reviewers need a channel on which Desktop counts the pages it serves: Claude Code, Codex and Antigravity
@@ -652,26 +650,22 @@ characters. Select up to 100 new regular files of at most 512 KiB each.
 
 ### Hidden reviewers the desktop starts
 
-If Copilot asks for folder trust, Desktop shows the reviewer, meeting ID and exact temporary folder.
-Choose **Trust once** to continue for this session, or **Cancel reviewer** to stop that seat and report
-the decision to the host. Each new folder may need approval, including on Retry. Allow-all does not
-grant folder trust. If Desktop cannot verify Copilot’s one-time choice, **Open Peek** lets you check
-the prompt yourself. Retry if the session cannot join.
+Desktop selects Copilot's one-time folder trust only when it can verify the exact temporary
+checkout and the one-time choice. An unverifiable prompt stops that seat and reports a gap.
 
 Instead of asking each reviewer to join, have the desktop start them. Ask the host session for it: **"review this plan
 in a meeting"** or `/review-meeting`. The bundled `review-meeting` skill starts the meeting with reviewers, and the
 desktop starts one hidden session for each row under **Settings → Reviewers**. A workspace can choose its own list.
 Each row follows that workspace's model and reasoning settings unless you choose overrides. You can add the same CLI more than once.
 
-- **They start without a question** by default, as soon as your agent asks for them. Because the meeting tools need no
-  sign-in, any program on this computer could start them too. Turn on **Settings → Reviewers → Ask before starting
-  hidden reviewers** to be asked first, once per meeting, with no as the default answer. The question names the
-  reviewers, the commit they get, that later rounds and attachments are covered, and what their permissions allow.
-  Decline, and the meeting stays open for reviewers who join by id. For a pull request the question always comes when
-  the pull request is not verified as opened by your GitHub account, when the repository has repo-local CLI or MCP
-  configuration (hooks among it), or when the desktop could not read what the pull request changes.
+- **Adding a reviewer authorizes source access.** Configured reviewers can read the host's source,
+  diffs and shared new files across workspaces and worktrees. They can send that material to their
+  AI providers using your accounts. Desktop starts, updates, retries and closes the review without
+  asking again. Manual attendees retain separate access controls.
+- PR reviewers can use existing repository configuration. Desktop stops before launching a PR revision
+  with changed CLI or MCP startup configuration or an incomplete configuration scan.
 - **Round 1 waits** until each hidden reviewer has joined or failed to, so a fast reviewer does not answer alone. Each
-  reviewer has four minutes from its own start to join; your answer to the question and the preparation of the
+  reviewer has four minutes from its own start to join; the preparation of the
   checkouts come before that.
 - **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or
   left, with **Peek** to look at its terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
@@ -1163,9 +1157,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   and a Linux shell opened for it. The Git panel lists the worktree while a session runs in it and asks for a review
   of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
   read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
-  is no longer one does not start and says so. For such a session Desktop asks about sharing uncommitted changes and
-  about using a Windows checkout in every meeting: the answers saved for the workspace folder do not apply to a
-  worktree, and none is saved for it.
+  is no longer one does not start and says so. Configured reviewers automatically receive requested
+  changes from the session's worktree. Desktop selects a matching Windows checkout for code review.
 
   Desktop does not remove any of these worktrees, also when the tab closes: run `git worktree remove <path>` and
   delete the branch in a WSL terminal. A checkout that times out or is interrupted
@@ -1225,7 +1218,8 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 
 To host, choose **Skills → host-meeting** to invite people by ID, **co-work** to coordinate work, or
 **review-meeting** to start the reviewers configured in Desktop. Describe the goal and send the prompt.
-Answer any Desktop confirmation and approve uncommitted Linux changes separately. Share the ID the host
+Manual meetings ask before sharing uncommitted Linux changes. Configured reviewers receive requested
+changes automatically. Share the ID the host
 returns. The meeting strip shows participants, reviewer status and the closing vote.
 
 In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
@@ -1253,57 +1247,15 @@ the attendee needs a new join message. Windows meeting credentials stay on the h
 
 ### Reviewing code and PRs from WSL
 
-**To run reviews without dialogs**, open **Settings → Reviewers → Unattended WSL reviews**.
-Choose **Set up** beside a trusted WSL workspace with exactly one matching trusted Windows project.
-Check the listed reviewers, permissions and checkout. Choose **This folder** or **Folder and worktrees**
-to include its current and future verified worktrees. Leave **Ask before starting hidden reviewers** off.
+Adding a reviewer in **Settings → Reviewers** lets it review code from any workspace and its
+worktrees. Copilot CLI, Claude Code, Codex CLI and Antigravity CLI use the same rule.
+The Linux host can share diffs, verified snapshots and selected new files without another prompt.
 
-All four CLIs can run ordinary and verified local reviews without Desktop prompts. Copilot requires
-a new user message for each new review. Claude Code, Codex, Antigravity and their helper processes can
-request multiple reviews without another message. They can share posts and Git patches, including new
-files, with reviewers and model providers through closing. Reviewers may run with full account permissions.
-Desktop keeps local meeting records. This setting grants no edit, publication or PR approval authority.
-
-Each unattended review requires the exact Linux commit on an origin branch in the approved Windows
-checkout. Desktop never fetches for it. If verification fails, check both Git panels and use
-**Review permission** to confirm any changed settings. A Copilot reviewer that needs folder trust stops
-and reports a coverage gap. Turn **Ask** on for interactive reviews. **Revoke** disables automation for
-that workspace and blocks further updates and retries in its unattended meetings. End those meetings to
-stop reviewers already running.
-
-**Without unattended permission**, ordinary review meetings work as follows.
-
-In a WSL Copilot tab, type `/review-meeting` or insert it from **Skills**, describe the review and press
-Enter. With **Ask before starting hidden reviewers** off, a live WSL Copilot session can start the
-configured Windows reviewers without confirmation, including on follow-ups and edited or recalled
-commands. This trusts the session to request reviewers with your configured permissions even when
-Desktop cannot verify exactly what you typed. An active Copilot turn in the original tab is required.
-
-Desktop uses the exact Linux commit if one trusted Windows project matches the origin and already has
-that commit on a remote-tracking branch of origin. Automatic fetches require a saved checkout choice.
-If no single checkout qualifies, reviewers can still receive posts and approved patches. For reviews
-that need the repository, use `start -Reviewers -RequireCode`. This stops if no checkout qualifies.
-
-Turn on **Ask before starting hidden reviewers** to choose each time. Other WSL CLIs and sessions
-in a separate worktree ask once. Desktop checks trusted Windows projects locally before showing one
-dialog for the meeting. Open both repository roots in Desktop and check Git settings and origins.
-
-- **Posts only** or **Posts and patches** starts reviewers in empty folders.
-- **Include code** lets Desktop fetch origin branches if needed and give each reviewer a detached
-  checkout at the Linux commit. If several projects match, choose the numbered path. If the choice
-  cannot be verified, the meeting stops. Push the commit to an origin branch first.
-- **Always use this checkout**, when offered, saves checkout and fetch permission for future Copilot
-  reviews with Ask off in this WSL distribution, folder and repository. Patch permission stays separate.
-
-The opening approval covers later rounds, retrying those reviewers, proposing a close and ending
-that meeting. If the opening request includes `-Changes`, it also covers later patches in the meeting.
-Patches can include new files. Desktop masks likely secrets but can miss some. Adding changes later
-or starting quietly requires patch permission if you haven't already granted it. When offered,
-**Always allow for this folder** saves that permission for Copilot reviews of the same Linux folder.
-Worktree sessions neither use nor save these choices.
-
-**Forget saved meeting permissions** clears unattended, patch and checkout choices. It also blocks further
-updates and reviewer retries in running WSL reviewer meetings. End the meeting and start again.
+Desktop looks for a trusted Windows project with the same origin and exact commits. For ordinary
+meetings and PRs it can fetch missing branches from a unique matching project. Verified local
+reviews use an existing origin-tracking commit and never fetch. If multiple projects qualify,
+keep one matching clone open. An ordinary meeting can continue with posts and patches when
+no checkout is available. Use `-RequireCode` to require a checkout.
 
 For Bitbucket Cloud meetings, the following origins match the same repository.
 
@@ -1312,7 +1264,7 @@ For Bitbucket Cloud meetings, the following origins match the same repository.
 - `https://bitbucket.org/workspace/repo.git` or `https://username@bitbucket.org/workspace/repo.git`
 
 Keep the workspace and repository names consistent, including case. Keep passwords and tokens out
-of Git URLs. If the Windows HTTPS origin includes a Bitbucket username, Desktop copies the approved
+of Git URLs. If the Windows HTTPS origin includes a Bitbucket username, Desktop copies the matching
 commit and its history into a private repository per reviewer. This keeps the original Git configuration
 out of the checkout and uses additional time and disk space. Use an origin without a username to avoid
 that copy. See [Bitbucket clone URLs](https://support.atlassian.com/bitbucket-cloud/docs/change-the-remote-url-to-your-repository/)

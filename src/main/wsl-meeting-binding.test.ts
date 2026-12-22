@@ -93,18 +93,16 @@ test('WSL host authorization uses the active root request and keeps the user tex
   assert.equal((await log.active())?.host.intent, 'other')
 })
 
-test('Ask off covers active Copilot reviews and plain follow-ups, leaving other workflows interactive', () => {
+test('a new submission cancels pending Copilot reviews and follow-ups', () => {
   const intent = new WslReviewIntent()
-  const verified = intent.capture('review-and-fix-local', false)!
-  assert.equal(verified.quiet, false)
+  const verified = intent.capture('review-and-fix-local')!
   intent.invalidate()
   assert.equal(verified.current(), false)
   for (const kind of ['review-meeting', 'other'] as const) {
-    assert.equal(intent.capture(kind, false)?.quiet, true)
-    assert.equal(intent.capture(kind, true)?.quiet, false)
+    assert.equal(intent.capture(kind)?.current(), true)
   }
   for (const kind of ['confirm', 'deliver-pr', 'review-and-fix-pr', 'co-work', 'host-meeting'] as const) {
-    assert.equal(intent.capture(kind, false), undefined)
+    assert.equal(intent.capture(kind), undefined)
   }
 })
 
@@ -112,7 +110,7 @@ test('local review stays authorized after a fix confirmation, but a pending star
   const intent = new WslReviewIntent()
   let authorized = true
   let settings = true
-  const guards = localReviewGuards(() => authorized, () => settings, intent.capture('review-and-fix-local', false))
+  const guards = localReviewGuards(() => authorized, () => settings, intent.capture('review-and-fix-local'))
   const external = localReviewGuards(() => authorized, () => settings)
   assert.ok(guards.opening())
   intent.invalidate()
@@ -131,16 +129,16 @@ test('a new submission or cancellation invalidates delayed starts even when the 
   const draft = new PromptDraft()
   const type = (data: string) => { if (draft.note(data) !== undefined) intent.invalidate() }
   for (const input of ['\x1b[A', '/rev\t', '/review-meeting plan\x1b[D', 'text\n/review-meeting plan', 'review this too']) {
-    const before = intent.capture('review-meeting', false)!
+    const before = intent.capture('review-meeting')!
     type(input)
     type('\r')
     assert.equal(before.current(), false)
-    const after = intent.capture('other', false)!
-    assert.ok(after.quiet && after.current())
+    const after = intent.capture('other')!
+    assert.ok(after.current())
     type('\x03')
     assert.equal(after.current(), false)
   }
-  const waiting = intent.capture('review-meeting', true)!
+  const waiting = intent.capture('review-meeting')!
   type('\x1b')
   assert.equal(waiting.current(), false)
 })
