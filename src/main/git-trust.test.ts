@@ -44,6 +44,20 @@ test('the config hash ignores order and changes with any value', () => {
   assert.match(configItemsHash([]), /^[0-9a-f]{64}$/)
 })
 
+test('configured hook names, order and repeated values are part of repository trust', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const repo = f.repo('configured')
+  for (const value of ['true', 'false', 'true']) f.plain(repo, 'config', '--add', 'hook.One.check.command', value)
+  f.plain(repo, 'config', 'hook.one.check.event', 'pre-commit')
+  const { items, hash } = await scanRepoConfig(f.runner, repo)
+  assert.deepEqual(items.map(item => item.key), [...Array(3).fill('hook.One.check.command'), 'hook.one.check.event'])
+  assert.notEqual(hash, configItemsHash(items.slice(1)))
+  assert.notEqual(hash, configItemsHash([items[1]!, items[0]!, ...items.slice(2)]))
+  assert.throws(() => parseConfigScan('file:x\0hook.One.enabled\0'), /explicit/)
+  assert.equal(parseConfigScan('file:x\0hook.One.enabled\n\0')[0]?.value, '')
+})
+
 test('scanRepoConfig lists only settings that can run a program', { skip }, async (t) => {
   const fixture = (await createGitFixture())!
   t.after(() => fixture.cleanup())

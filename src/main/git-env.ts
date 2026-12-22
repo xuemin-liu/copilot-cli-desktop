@@ -79,6 +79,28 @@ export function gitArgsPrefix(kind: GitCommandKind, hooksDirectory: string, disa
   return prefix
 }
 
+// Git 2.55 added event switches. They also apply to child Git commands in a new worktree,
+// where a conditional include may register hooks the parent cannot see.
+export const DISABLE_HOOK_EVENTS = [
+  'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit',
+  'prepare-commit-msg', 'commit-msg', 'post-commit', 'pre-rebase', 'post-checkout', 'post-merge',
+  'pre-push', 'pre-receive', 'update', 'proc-receive', 'post-receive', 'post-update',
+  'reference-transaction', 'push-to-checkout', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate',
+  'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit',
+  'post-index-change',
+].flatMap(event => ['-c', 'hook.' + event + '.enabled=false'])
+
+/** Index of the subcommand after the global options Desktop uses. */
+export function gitCommandIndex(args: readonly string[]): number {
+  let i = 0
+  while (args[i]?.startsWith('-')) {
+    const flag = args[i]!
+    if (flag === '--version') break
+    i += ['-c', '-C', '--git-dir', '--work-tree', '--namespace'].includes(flag) ? 2 : 1
+  }
+  return i
+}
+
 /** Reject text that cannot be a single, literal command-line argument. */
 export function assertGitArgument(value: string, label = 'git argument'): void {
   if (typeof value !== 'string') throw new Error(`${label} must be text`)

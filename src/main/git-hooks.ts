@@ -8,9 +8,8 @@ import { gitSucceeded } from './git-runner.js'
 import type { GitRunner } from './git-runner.js'
 
 /**
- * Hooks are programs in the repository's `.git/hooks` folder that git runs around a commit. A repository can arrive with
- * them (an unpacked archive, a copied folder), and the trust check on the repository's config does not see them, so a
- * commit must not run them until the user has seen their names and approved their exact contents.
+ * A commit can run both hook files and commands registered in Git settings. Approve the
+ * file contents and command configuration together, separately from repository trust.
  */
 
 /** Hooks a commit can run: the commit sequence itself, the index and reference updates it makes, and nothing else. */
@@ -71,7 +70,40 @@ export function inspectCommitHooks(runner: GitRunner, repoRoot: string, signal?:
   return inspectHooks(runner, repoRoot, COMMIT_HOOKS, signal, maxBytes)
 }
 
-/** The repository's hooks among `names`, with a digest of each one's complete contents. */
+/** Read all scopes together. An event and its command can be defined in different files.
+ * Count disabled registrations conservatively, respecting explicit event list resets. */
+async function configuredHooks(runner: GitRunner, cwd: string, events: ReadonlySet<string>, signal?: AbortSignal) {
+  const result = await runner.run({
+    cwd, signal, kind: 'write', timeoutMs: 15_000,
+    args: ['config', '--includes', '-z', '--get-regexp', '^hook\\.'],
+  })
+  if (result.timedOut || result.cancelled || result.stdoutTruncated || (result.exitCode !== 0 && result.exitCode !== 1)) {
+    throw new Error('Could not check configured Git hooks')
+  }
+  const registrations = new Map<string, Set<string>>()
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout)
+  for (const record of text.split('\0')) {
+    if (!record) continue
+    const newline = record.indexOf('\n')
+    const key = newline < 0 ? record : record.slice(0, newline)
+    if (!key.endsWith('.event')) continue
+    const name = key.slice('hook.'.length, -'.event'.length)
+    if (newline < 0 || !name || name.length > 256) throw new Error('Cannot verify this configured Git hook')
+    const event = record.slice(newline + 1)
+    if (!event) registrations.delete(name)
+    else if (events.has(event)) {
+      const active = registrations.get(name) ?? new Set<string>()
+      active.add(event)
+      registrations.set(name, active)
+    }
+  }
+  const labels = [...registrations].flatMap(([name, active]) =>
+    [...active].map(event => event + ' (configured ' + JSON.stringify(name) + ')'))
+  if (labels.join(', ').length > 8_000) throw new Error('Too many configured Git hooks to review')
+  return { labels, bytes: result.stdout }
+}
+
+/** The repository's file and configured hooks for these events. */
 export async function inspectHooks(runner: GitRunner, repoRoot: string, hookNames: ReadonlySet<string>, signal?: AbortSignal, maxBytes = MAX_HOOK_BYTES): Promise<HooksInventory> {
   // Not a read: reads point `core.hooksPath` at an empty folder, which would make git report that folder instead of the
   // repository's real one. `rev-parse` runs no hook, so asking without the override is safe.
@@ -98,6 +130,7 @@ export async function inspectHooks(runner: GitRunner, repoRoot: string, hookName
       found.push([name, result.digest])
     }
   }
-  const hash = createHash('sha256').update(JSON.stringify([directory.toLowerCase(), found])).digest('hex')
-  return { directory, hooks: [...new Set(found.map(([name]) => name))], unverifiable, hash }
+  const configured = await configuredHooks(runner, repoRoot, hookNames, signal)
+  const hash = createHash('sha256').update(JSON.stringify([directory.toLowerCase(), found])).update(configured.bytes).digest('hex')
+  return { directory, hooks: [...found.map(([name]) => name), ...configured.labels], unverifiable, hash }
 }
