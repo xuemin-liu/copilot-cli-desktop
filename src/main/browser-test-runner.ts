@@ -85,40 +85,78 @@ function whatwgPathEncode(value: string): string {
 export function inputRedactionVariants(value: string): string[] {
   if (!value) return []
   if (!/[^A-Za-z0-9\-_.]/.test(value)) return [value]
-  const variants = new Set<string>([value])
+  const variants = new Set<string>()
   const addPercent = (encoded: string): void => {
     if (!encoded) return
     variants.add(encoded)
     const lower = encoded.replace(/%[0-9A-F]{2}/g, match => match.toLowerCase())
     if (lower !== encoded) variants.add(lower)
   }
-  try {
-    const comp = encodeURIComponent(value)
-    addPercent(comp)
-    const compPlus = comp.replaceAll('%20', '+')
-    if (!/^\++$/.test(compPlus)) addPercent(compPlus)
-    addPercent(comp.replace(/[!'()*]/g, ch => percentHex(ch.charCodeAt(0))))
-  } catch { /* lone UTF-16 surrogates */ }
   const addForm = (raw: string): void => {
     const form = new URLSearchParams([['', raw]]).toString().slice(1)
     if (!form) return
     if (!/^\++$/.test(form)) addPercent(form)
     addPercent(form.replaceAll('+', '%20'))
   }
-  addForm(value)
+  const addVariantsFor = (raw: string): void => {
+    if (!raw) return
+    variants.add(raw)
+    try {
+      const comp = encodeURIComponent(raw)
+      addPercent(comp)
+      const compPlus = comp.replaceAll('%20', '+')
+      if (!/^\++$/.test(compPlus)) addPercent(compPlus)
+      addPercent(comp.replace(/[!'()*]/g, ch => percentHex(ch.charCodeAt(0))))
+    } catch { /* lone UTF-16 surrogates */ }
+    addForm(raw)
+    try {
+      addPercent(encodeURI(raw))
+    } catch { /* lone UTF-16 surrogates */ }
+    addPercent(whatwgSpecialQueryEncode(raw))
+    addPercent(whatwgPathEncode(raw))
+    if (raw.includes('\\')) {
+      const slashPath = raw.replaceAll('\\', '/')
+      if (!/^\/+$/.test(slashPath)) addPercent(whatwgPathEncode(slashPath))
+    }
+    try {
+      const serialized = new URL(`${URL_QUERY_DUMMY}${raw}`).href.slice(URL_QUERY_DUMMY.length)
+      if (serialized.length >= Math.min(4, raw.length)) addPercent(serialized)
+    } catch { /* ignore invalid URL construction */ }
+    // Capture-time URL sanitization rewrites `#...` to `#[redacted]`, which breaks a full match
+    // and sits after the prefix so prefixAtEnd cannot see it. Match `<encodedBeforeHash>#[redacted]`.
+    const hashIndex = raw.indexOf('#')
+    if (hashIndex > 0) {
+      const beforeHash = raw.slice(0, hashIndex)
+      const minPrefix = Math.min(4, raw.length)
+      const addHashBoundary = (encoded: string): void => {
+        if (!encoded || !encoded.trim() || /^\++$/.test(encoded) || /^\/+$/.test(encoded)) return
+        if (encoded.length >= minPrefix) addPercent(`${encoded}#[redacted]`)
+      }
+      addHashBoundary(beforeHash)
+      addHashBoundary(whatwgSpecialQueryEncode(beforeHash))
+      addHashBoundary(whatwgPathEncode(beforeHash))
+      if (beforeHash.includes('\\')) {
+        const slashBefore = beforeHash.replaceAll('\\', '/')
+        if (!/^\/+$/.test(slashBefore)) addHashBoundary(whatwgPathEncode(slashBefore))
+      }
+      const formBefore = new URLSearchParams([['', beforeHash]]).toString().slice(1)
+      if (formBefore) {
+        addHashBoundary(formBefore)
+        addHashBoundary(formBefore.replaceAll('+', '%20'))
+      }
+      try {
+        const serializedBefore = new URL(`${URL_QUERY_DUMMY}${beforeHash}`).href.slice(URL_QUERY_DUMMY.length)
+        addHashBoundary(serializedBefore)
+      } catch { /* ignore invalid URL construction */ }
+    }
+    const jsonEscaped = JSON.stringify(raw).slice(1, -1)
+    if (jsonEscaped) variants.add(jsonEscaped)
+  }
+  addVariantsFor(value)
+  const lf = value.replace(/\r\n?/g, '\n')
+  if (lf !== value && !/^\s+$/.test(lf)) addVariantsFor(lf)
   const crlf = value.replace(/\r\n?|\n/g, '\r\n')
   if (crlf !== value) addForm(crlf)
-  try {
-    addPercent(encodeURI(value))
-  } catch { /* lone UTF-16 surrogates */ }
-  addPercent(whatwgSpecialQueryEncode(value))
-  addPercent(whatwgPathEncode(value))
-  try {
-    const serialized = new URL(`${URL_QUERY_DUMMY}${value}`).href.slice(URL_QUERY_DUMMY.length)
-    if (serialized.length >= Math.min(4, value.length)) addPercent(serialized)
-  } catch { /* ignore invalid URL construction */ }
-  const jsonEscaped = JSON.stringify(value).slice(1, -1)
-  if (jsonEscaped) variants.add(jsonEscaped)
   return [...variants]
 }
 

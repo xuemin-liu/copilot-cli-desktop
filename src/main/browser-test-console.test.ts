@@ -229,6 +229,34 @@ test('an overlapping encoded input does not leak the remainder of a truncated se
   assert.ok(!JSON.stringify(evidence).includes('@private'))
 })
 
+test('CRLF plan inputs redact textarea-normalized LF JSON logs and URL fragment redaction boundaries', () => {
+  const multilineCrlf = 'first line\r\nsecond line'
+  const hashInput = 'private example#42'
+  const plan_ = plan([
+    { action: 'fill', label: 'Notes', selector: '#notes', value: multilineCrlf },
+    { action: 'fill', label: 'Query', selector: '#query', value: hashInput },
+    assertion,
+  ], { failOnConsoleError: true })
+  const { source, log } = page()
+  const watch = new TestConsoleWatch(plan_, 1, source)
+  const mark = watch.mark()
+  // Textarea .value returns LF for CRLF input.
+  log(JSON.stringify({ q: 'first line\nsecond line' }))
+  // Capture-time sanitizedText rewrites `#42` to `#[redacted]`, leaving `private%20example#[redacted]`.
+  log(new URL(`https://example.test/?q=${hashInput}`).href, 'error')
+  const stepConsole = watch.slice(mark)
+  const latched = watch.takeErrors()
+  watch.dispose()
+  assert.equal(stepConsole.entries[0]?.message, '{"q":"[redacted]"}')
+  assert.equal(stepConsole.entries[1]?.message, 'https://example.test/?q=[redacted]')
+  assert.equal(latched.errors[0]?.message, 'https://example.test/?q=[redacted]')
+  const evidence = redactTestEvidence(plan_, { console: source.slice(1, mark, source.mark(), 100).entries })
+  assert.equal(evidence.console[0].message, '{"q":"[redacted]"}')
+  assert.equal(evidence.console[1].message, 'https://example.test/?q=[redacted]')
+  assert.ok(!JSON.stringify(evidence).includes('private%20example'))
+  assert.ok(!JSON.stringify(evidence).includes('first line'))
+})
+
 test('testInputs stays raw and expandRedactionInputs does not double-encode', () => {
   const secret = 'p@ss word!"x'
   const plan_ = plan([{ action: 'fill', label: 'Type', selector: '#f', value: secret }, assertion])
