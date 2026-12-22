@@ -166,6 +166,7 @@ export class WslWorkspaces {
   }
 
   busy(id: string): boolean { return this.projects.get(id)?.busy ?? false }
+  repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }
   pause(paused: boolean): void {
     for (const client of this.projects.values()) void client.call({ op: 'pause', paused }).catch(() => {})

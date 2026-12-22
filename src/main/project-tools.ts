@@ -25,6 +25,7 @@ import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
+import { handleGitNotesHttpRequest } from './git-notes-helper.js'
 import { terminalMcpResponse } from './codex-terminal-mcp.js'
 import type { WslRelayEndpoint } from './wsl-client.js'
 import { parseSessionCommand } from './wsl-session-command.js'
@@ -129,6 +130,8 @@ interface Options {
   deliverPrompt?(window: BaseWindow, profileId: string, sessionId: string, text: string, current: () => boolean): Promise<{ result: 'pasted' | 'cancelled' } | { result: 'refused'; message: string }>
   /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
   saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
+  /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
+  gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
   changed(): void
   error(error: unknown): void
 }
@@ -537,6 +540,31 @@ export class ProjectToolService {
     if (!this.projects.get(profileId)?.tabs.some(entry => entry.id === id && entry.kind === 'git') || !this.rendersTab(profileId, id, senderId)) return null
     const drafts = this.gitDrafts.get(id)
     return drafts ? structuredClone(drafts) : null
+  }
+  /** Resolve a Git tab's current owner only if `senderId` is the renderer currently showing it. */
+  resolveGitTab(profileId: string, id: string, senderId: number): { ownerId: string | undefined; detached: boolean } | null {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
+    if (!tab || !this.rendersTab(profileId, id, senderId)) return null
+    return { ownerId: tab.ownerId, detached: tab.detached === true }
+  }
+  /** Whether an eligible live session may read a shared workspace Git tab of `profileId`. */
+  canAccessSharedTab(sessionId: string, profileId: string): boolean {
+    const owner = this.ownerFor(sessionId, profileId)
+    if (!owner) return false
+    const session = this.options.session(sessionId)
+    const bridge = this.bridges.get(sessionId)
+    if (!session || !liveSession(session.status) || !this.bridgeAllowed(session, bridge)) return false
+    if (this.options.multipleDocuments?.()) return true
+    return this.options.currentSession() === sessionId
+      && (this.options.currentProject ? this.options.currentProject() === profileId : true)
+  }
+  /** Whether `sessionId` currently has a live, policy-allowed bridge that can call `git-notes`. */
+  hasGitNotesBridge(sessionId: string): boolean {
+    const bridge = this.bridges.get(sessionId)
+    if (!bridge || this.stopping) return false
+    this.refreshConnections()
+    const session = this.options.session(sessionId)
+    return Boolean(bridge.connected && this.ownerFor(sessionId, bridge.profileId) && session && liveSession(session.status) && this.bridgeAllowed(session, bridge))
   }
   setToolWindowBounds(profileId: string, id: string, value: ToolWindowBounds): void {
     if (this.stopping) return
@@ -2163,6 +2191,12 @@ export class ProjectToolService {
       response.end(JSON.stringify({ message: error instanceof Error ? error.message : 'Terminal request failed' }))
     }
   }
+  private async serveGitNotes(request: IncomingMessage, response: ServerResponse, sessionId: string, profileId: string, authorize: () => string): Promise<void> {
+    await handleGitNotesHttpRequest(request, response, authorize, async (ownerId, body) => {
+      if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
+      return this.options.gitNotesAction(sessionId, profileId, ownerId, body)
+    })
+  }
   codexTerminalShellOnly(id: string): boolean {
     return this.bridges.get(id)?.terminalMcp === false
   }
@@ -2267,6 +2301,11 @@ export class ProjectToolService {
       if (tool.kind === 'terminal') {
         dispatch()
         return this.terminalAction(profileId, tool.request, { sessionId, ownerId, ownWslDistro: distro })
+      }
+      if (tool.kind === 'git-notes') {
+        if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
+        dispatch()
+        return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
       }
       const groups = this.bridgeAccessibleGroups(profileId)
       if (!groups.length) throw new Error('Open a Browser tab in this session, then run tabs and select a page ID.')
@@ -2378,6 +2417,18 @@ export class ProjectToolService {
       if (!this.bridgeAllowed(session)) { fail(403, 'Browser control is unavailable to read-only, side-chat, remote, or reviewer sessions.'); return }
       if (!liveSession(session?.status)) { fail(409, 'CLI session is not running; resume it to use the browser.'); return }
       if (!bridge.connected) { fail(409, 'Browser control requires a live session in its owning project.'); return }
+      if (request.url === '/git-notes') {
+        void this.serveGitNotes(request, response, sessionId, profileId, () => {
+          this.refreshConnections()
+          const current = this.options.session(sessionId)
+          const ownerId = this.ownerFor(sessionId, profileId)
+          if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected || !liveSession(current?.status) || !this.bridgeAllowed(current, bridge)) {
+            throw new Error('Git diff notes require a live, eligible session in its owning project.')
+          }
+          return ownerId
+        })
+        return
+      }
       // Recordings the user added to this session's prompt stay readable after the project's last browser page closes.
       if (/^\/read\/recordings?(?:\?|$)/.test(request.url ?? '')) { this.serveRecordings(request, response, sessionId, profileId, port); return }
       const groups = this.bridgeAccessibleGroups(profileId)

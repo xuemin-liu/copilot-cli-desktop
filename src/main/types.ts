@@ -121,6 +121,8 @@ export interface DesktopSessionTab {
   wslDistro?: string
   /** Derived for renderer snapshots from the current Linux launch only. */
   wslSessionTools?: 'ready' | 'restart' | 'restricted'
+  /** Derived for renderer snapshots only: whether this session has a live git-notes tool bridge. */
+  gitNotesReady?: boolean
   /** Only the skills verified in the Linux CLI's own home for this launch. */
   wslSkills?: import('./bundled-skills.js').PrWorkflowSkillName[]
   /** Last failed WSL launch. Never persisted with the saved session. */

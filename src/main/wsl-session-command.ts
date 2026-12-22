@@ -1,7 +1,9 @@
 import { BROWSER_READ_COMMANDS, validateBrowserReadCommand } from '../cli/browser-read-command.js'
+import { parseGitNotesRequest, type GitDiffNotesRequest } from './git-diff-notes.js'
 
 type ToolCommand =
   | { kind: 'terminal'; request: Record<string, unknown> }
+  | { kind: 'git-notes'; request: GitDiffNotesRequest }
   | { kind: 'browser'; command: string; args: string[]; plan?: unknown }
 
 /** Treat the worker's input as untrusted even after the Linux session check. */
@@ -24,6 +26,10 @@ export function parseSessionCommand(value: unknown): ToolCommand {
       || (action === 'write' ? typeof text !== 'string' || text.length > 64000 : text !== undefined)
       || (cursor !== undefined && (action !== 'read' || typeof cursor !== 'number' || !Number.isSafeInteger(cursor) || cursor < 0))) throw invalid()
     return { kind, request }
+  }
+  if (kind === 'git-notes') {
+    const raw = fields(tool, ['kind', 'request']).request
+    return { kind, request: parseGitNotesRequest(raw) }
   }
   if (kind !== 'browser') throw invalid()
   const { command, args, plan } = fields(tool, ['kind', 'command', 'args', 'plan'])

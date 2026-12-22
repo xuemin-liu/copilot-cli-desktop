@@ -7,6 +7,7 @@ import { isSessionTabId } from './external-targets.js'
 import { BROWSER_TEST_ROLLBACK } from './browser-test-rollback.js'
 import { BROWSER_TEST_HELPER } from './browser-test-helper.js'
 import { TERMINAL_HELPER_PS, TERMINAL_HELPER_SH, TERMINAL_HELPER_WSL, terminalInstructions } from './terminal-helper.js'
+import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions } from './git-notes-helper.js'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 export function browserSessionPaths(root: string, tabId: string): { directory: string; endpoint: string; settings: string; helper: string } {
@@ -904,6 +905,10 @@ export async function prepareBrowserSessionEnvironment(root: string, tabId: stri
     } else await writeFileAtomic(paths.helper, BROWSER_HELPER_SH)
     const guide = join(paths.directory, '.github', 'instructions', 'browser.instructions.md')
     await writeFileAtomic(guide, BROWSER_INSTRUCTIONS)
+    const gitNotesHelper = join(paths.directory, process.platform === 'win32' ? 'git-notes.ps1' : 'git-notes.sh')
+    await writeFileAtomic(gitNotesHelper, process.platform === 'win32' ? GIT_NOTES_HELPER_PS : GIT_NOTES_HELPER_SH)
+    const gitNotesGuide = join(paths.directory, '.github', 'instructions', 'git-notes.instructions.md')
+    await writeFileAtomic(gitNotesGuide, gitNotesInstructions())
     let terminal: NodeJS.ProcessEnv = {}
     if (options.terminal !== false) {
       terminal = await writeTerminalHelpers(paths.directory, paths.endpoint)
@@ -917,6 +922,9 @@ export async function prepareBrowserSessionEnvironment(root: string, tabId: stri
       COPILOT_DESKTOP_BROWSER_STATE: paths.endpoint,
       COPILOT_DESKTOP_BROWSER_HELPER: paths.helper,
       COPILOT_DESKTOP_BROWSER_GUIDE: guide,
+      COPILOT_DESKTOP_GIT_NOTES_STATE: paths.endpoint,
+      COPILOT_DESKTOP_GIT_NOTES_HELPER: gitNotesHelper,
+      COPILOT_DESKTOP_GIT_NOTES_GUIDE: gitNotesGuide,
       ...terminal,
       ...(options.copilotInstructions !== false
         ? { COPILOT_CUSTOM_INSTRUCTIONS_DIRS: [...new Set([...existing, paths.directory])].join(',') } : {}),
