@@ -48,6 +48,20 @@ export async function copilotStartedIn(store: string, id: string, folder: string
   } catch { return false }
 }
 
+/** Any kind of entry counts, a broken link too. An error other than absence is the caller's to refuse on. */
+async function present(path: string): Promise<boolean> {
+  try { await lstat(path); return true } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+/** A checkout or worktree has a `.git` entry. A bare repository, or a Git directory kept elsewhere, is told as Git does it. */
+async function holdsRepository(folder: string): Promise<boolean> {
+  const has = (name: string) => present(posix.join(folder, name))
+  return await has('.git') || (await has('HEAD') && (await has('commondir') || (await has('objects') && await has('refs'))))
+}
+
 /**
  * Whether `folder` is `root` or a real folder inside it that belongs to the same checkout. Reviews and patches read `root`,
  * so a nested repository or worktree, or Git's own files, count as somewhere else. Anything that cannot be checked does too.
@@ -62,11 +76,7 @@ export async function worksInFolder(root: string, folder: string): Promise<boole
     let path = root
     for (const part of parts) {
       path = posix.join(path, part)
-      const nested = await lstat(posix.join(path, '.git')).then(() => true, (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return false
-        throw error
-      })
-      if (nested) return false
+      if (await holdsRepository(path)) return false
     }
     return true
   } catch { return false }

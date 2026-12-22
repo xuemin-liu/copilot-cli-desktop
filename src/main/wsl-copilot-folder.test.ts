@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -65,6 +66,14 @@ test('a session may work in its folder or below it, in the same checkout only', 
   await writeFile(join(root, 'vendor', 'lib', '.git'), 'gitdir: elsewhere\n')
   for (const outside of [home, join(home, 'other'), join(home, 'project-two'), root + '/out', root + '/.git', root + '/.git/objects',
     root + '/vendor/lib', root + '/vendor/lib/src', root + '/missing']) assert.equal(await worksInFolder(root, outside), false, outside)
+  // A bare repository has no .git entry. A folder that only shares some of its names is an ordinary one.
+  execFileSync('git', ['init', '--quiet', '--bare', join(root, 'cache.git')], { env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' } })
+  await mkdir(join(root, 'model', 'objects'), { recursive: true })
+  await mkdir(join(root, 'model', 'refs'))
+  await mkdir(join(root, 'admin'))
+  for (const name of ['HEAD', 'commondir']) await writeFile(join(root, 'admin', name), 'x\n')
+  for (const bare of ['/cache.git', '/cache.git/refs/heads', '/admin']) assert.equal(await worksInFolder(root, root + bare), false, bare)
+  assert.equal(await worksInFolder(root, root + '/model/objects'), true)
   await symlink('/nowhere', join(root, 'src', '.git'))
   assert.equal(await worksInFolder(root, root + '/src/deep'), false, 'a broken link named .git still marks another checkout')
 })
