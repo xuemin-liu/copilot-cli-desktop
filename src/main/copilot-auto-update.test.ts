@@ -519,3 +519,60 @@ test('directory links reject writes to a directory target and preserve linked pa
     })
   })
 })
+
+test('Linux non-UTF-8 symlink targets never corrupt U+FFFD sibling paths', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux-specific raw-byte filename test')
+    return
+  }
+  await withTempDir(async (root) => {
+    const rawDir = Buffer.concat([Buffer.from(`${root}/`), Buffer.from('café', 'latin1')])
+    const replacementDir = join(root, 'caf\uFFFD')
+    await mkdir(rawDir, { recursive: true })
+    await mkdir(replacementDir, { recursive: true })
+
+    const rawSettings = Buffer.concat([rawDir, Buffer.from('/settings.json')])
+    const replacementSettings = join(replacementDir, 'settings.json')
+    await writeFile(rawSettings, JSON.stringify({ keep: 42 }), 'utf8')
+    await writeFile(replacementSettings, JSON.stringify({ sentinel: true }), 'utf8')
+
+    // 1. Linked parent dir to non-UTF-8 dir with regular settings.json updates the intended file.
+    const linkedParent = join(root, '.copilot')
+    await symlink(rawDir, linkedParent, 'dir')
+    const settingsThroughParent = join(linkedParent, 'settings.json')
+    await writeCopilotAutoUpdate(settingsThroughParent, false, 'prerelease')
+    assert.equal((await lstat(linkedParent)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(rawSettings, 'utf8')), {
+      keep: 42,
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(settingsThroughParent), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+    assert.deepEqual(JSON.parse(await readFile(replacementSettings, 'utf8')), { sentinel: true })
+
+    // 2. Direct file symlink to an existing non-UTF-8 path rejects with EINVAL and preserves the sibling.
+    const existingFileLink = join(root, 'existing-raw-link.json')
+    await symlink(rawSettings, existingFileLink, 'file')
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(existingFileLink, true, 'stable'),
+      (error: NodeJS.ErrnoException) => error.code === 'EINVAL',
+    )
+    assert.equal((await lstat(existingFileLink)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(replacementSettings, 'utf8')), { sentinel: true })
+
+    // 3. Dangling file symlink to a non-UTF-8 path rejects with EINVAL without creating a U+FFFD file.
+    const danglingRawTarget = Buffer.concat([rawDir, Buffer.from('/dangling.json')])
+    const danglingFileLink = join(root, 'dangling-raw-link.json')
+    await symlink(danglingRawTarget, danglingFileLink, 'file')
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(danglingFileLink, false, 'prerelease'),
+      (error: NodeJS.ErrnoException) => error.code === 'EINVAL',
+    )
+    assert.equal((await lstat(danglingFileLink)).isSymbolicLink(), true)
+    await assert.rejects(() => lstat(join(replacementDir, 'dangling.json')), { code: 'ENOENT' })
+  })
+})

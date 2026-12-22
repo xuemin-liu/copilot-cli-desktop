@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import { createRequire } from 'node:module'
 import { lstat, readFile, readlink, realpath, stat } from 'node:fs/promises'
 import { dirname, join, parse, resolve } from 'node:path'
@@ -248,18 +249,29 @@ async function resolveWindowsParentDir(
   return dir
 }
 
+function decodePosixPathBuffer(bytes: Buffer, path: string): string {
+  if (!isUtf8(bytes)) {
+    throw fsError('EINVAL', `Copilot settings link resolves to a non-UTF-8 path: ${path}`, path)
+  }
+  return bytes.toString('utf8')
+}
+
+async function realpathUtf8(path: string): Promise<string> {
+  if (IS_WINDOWS) return realpath(path)
+  return decodePosixPathBuffer(await realpath(path, { encoding: 'buffer' }), path)
+}
+
+async function readlinkUtf8(path: string): Promise<string> {
+  if (IS_WINDOWS) return readlink(path)
+  return decodePosixPathBuffer(await readlink(path, { encoding: 'buffer' }), path)
+}
+
 /** Resolve symbolic links so atomic rewrites update the link target rather than replacing the link. */
 async function resolveSettingsWritePath(path: string): Promise<string> {
   let current = path
   const hopsState = { count: 0 }
 
   while (true) {
-    try {
-      return await realpath(current)
-    } catch (error) {
-      if (!isEnoent(error)) throw error
-    }
-
     let info
     try {
       info = await lstat(current)
@@ -268,6 +280,12 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
       throw error
     }
     if (!info.isSymbolicLink()) return current
+
+    try {
+      return await realpathUtf8(current)
+    } catch (error) {
+      if (!isEnoent(error)) throw error
+    }
 
     if (IS_WINDOWS) {
       const winInfo = inspectWindowsPath(current)
@@ -284,14 +302,14 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
     }
     hopsState.count += 1
 
-    const rawTarget = await readlink(current)
+    const rawTarget = await readlinkUtf8(current)
     if (!rawTarget || endsWithPathSeparator(rawTarget)) {
       throw fsError('EISDIR', `Copilot settings link points to a directory: ${current}`, current)
     }
 
     const parentDir = IS_WINDOWS
       ? await resolveWindowsParentDir(dirname(current), path, hopsState)
-      : await realpath(dirname(current))
+      : await realpathUtf8(dirname(current))
     const parsedTarget = parseLinkTarget(rawTarget, parentDir)
     const rawSegments = [...parsedTarget.segments]
     const finalLeaf = rawSegments.pop()
@@ -373,7 +391,7 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
         continue
       }
       try {
-        const resolved = await realpath(next)
+        const resolved = await realpathUtf8(next)
         if (!(await stat(resolved)).isDirectory()) {
           throw fsError('ENOTDIR', `Not a directory: ${resolved}`, resolved)
         }
@@ -402,7 +420,7 @@ async function resolveSettingsWritePath(path: string): Promise<string> {
           throw fsError('ELOOP', `Too many levels of symbolic links while resolving ${path}`, next)
         }
         hopsState.count += 1
-        const subTarget = await readlink(next)
+        const subTarget = await readlinkUtf8(next)
         if (!subTarget) {
           throw fsError('ENOENT', `Empty symbolic link target: ${next}`, next)
         }
