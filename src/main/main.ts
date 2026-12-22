@@ -184,6 +184,9 @@ import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-targe
 import { GitTrustStore } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
+import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
+import { composeNoteQuestionPrompt } from './git-prompt.js'
+import type { GitDiffView, GitRepoStatusView } from './git-types.js'
 import { configureWindowsProcessWatchdogReporter } from './windows-process-watchdog.js'
 import { describeProcessExit, observeProcessFailures, ReloadBudget } from './process-diagnostics.js'
 import { fanOutReadiness } from './fan-out-readiness.js'
@@ -568,6 +571,7 @@ function projectTools(): ProjectToolService {
       return deliverPromptToSession(window, profileId, sessionId, paste, current, write => { write(); return null })
     },
     saveRecording: (window, name, json) => saveBrowserRecording(window, name, json),
+    gitNotesAction: (sessionId, profileId, ownerId, request) => gitDiffNotes().handleCliRequest(sessionId, profileId, ownerId, request),
     windows: {
       open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
       flush: async id => {
@@ -843,7 +847,7 @@ function toolWindowState(sender: Electron.WebContents): Record<string, unknown> 
     sessionWorktreePath: (profile?.wsl ? owner?.wslWorktree?.path : owner?.worktree?.path ?? owner?.launchWorktreePath) ?? null,
     ownerTitle: owner?.title ?? null,
     promptTarget: target ? { id: target.id, title: target.title, cwd: (profile?.wsl ? target.wslWorktree?.path ?? profile.wsl.root : target.sessionCwd) ?? profile?.path ?? null,
-      taskBlocker: toolResolveBlocker(target) } : null,
+      taskBlocker: toolResolveBlocker(target), gitNotesReady: projectToolService?.hasGitNotesBridge(target.id) ?? false } : null,
   }
 }
 function notifyToolWindows(): void {
@@ -2391,14 +2395,17 @@ function navigableSessionIds(): ReadonlySet<string> {
 
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
-  return { tabs: state.tabs.map(tab => tab.cli === 'codex'
-    ? { ...tab, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
-      terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
-      ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
-    : tab.wslDistro && !tab.cli
-      ? { ...tab, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
-        : projectToolService?.hasSessionBridge(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'ready' : 'restart' }
-      : { ...tab }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
+  return { tabs: state.tabs.map(tab => {
+    const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
+    return tab.cli === 'codex'
+      ? { ...tab, gitNotesReady, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
+        terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
+        ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
+      : tab.wslDistro && !tab.cli
+        ? { ...tab, gitNotesReady, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
+          : projectToolService?.hasSessionBridge(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'ready' : 'restart' }
+        : { ...tab, gitNotesReady }
+  }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
 }
 
 /**
@@ -3875,6 +3882,7 @@ function activateWorkspace(folder: string | WslLocation, options: { general?: bo
       unrestoredProfileTabs.delete(evicted.id)
       lastFocusedWorkspaceTab.delete(evicted.id)
       observe(projectToolService?.removeProject(evicted.id) ?? Promise.resolve(), `Could not clean up the workspace ${evicted.name}`)
+      observe(gitDiffNotesService ? gitDiffNotesService.removeWorkspace(evicted.id) : removeWorkspaceGitDiffNotes(app.getPath('userData'), evicted.id), `Could not clean up diff notes for ${evicted.name}`)
       void writeAppLog(`The workspace ${evicted.name} (${workspaceLabel(evicted)}) was dropped to make room for ${typeof folder === 'string' ? folder : folder.root}; it had no sessions or tools.`).catch(() => {})
     },
   })
@@ -13750,6 +13758,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
     }
   }
   await projectToolService?.removeProject(profileId)
+  await (gitDiffNotesService ? gitDiffNotesService.removeWorkspace(profileId) : removeWorkspaceGitDiffNotes(app.getPath('userData'), profileId))
   broadcastState()
   refreshMenus()
 }
@@ -15058,7 +15067,7 @@ registerGitIpc({
     }
   },
   workspaceGit: (profileId, sender, channel, args) => wsl.git(profileId, sender, channel, args),
-  releaseWorkspaceGit: sender => wsl.unsubscribe(sender),
+  releaseWorkspaceGit: sender => { wsl.unsubscribe(sender); gitDiffNotesService?.releaseSender(sender) },
   assertTrustedSender: (event: GitIpcEvent) => assertTrustedIpcSender(event as unknown as IpcMainInvokeEvent),
   isMainWindowSender: (event: GitIpcEvent) => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id,
   // A Git tab's own window reaches its own workspace only.
@@ -16648,6 +16657,219 @@ ipcMain.handle('desktop:git-resolve', (event, profileId: unknown, repoId: unknow
   const decision = gitResolvers.request(folder, tabId, title, sessionStateOf, () => sendSessionTask(tabId, text))
   if (decision.result !== 'refused') service.requestRefresh(profileId)
   return decision
+})
+
+let gitDiffNotesService: GitDiffNotesService | null = null
+const watchedGitNotesSenders = new Set<number>()
+
+function broadcastGitNotesChanged(payload: GitDiffNotesChangedEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:git-notes-changed', payload)
+  for (const [tabId, win] of sessionWindows) {
+    if (win.isDestroyed()) continue
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (tab?.workspaceProfileId === payload.profileId) win.webContents.send('desktop:git-notes-changed', payload)
+  }
+  for (const entry of toolWindows.list()) {
+    if (entry.kind === 'git' && entry.profileId === payload.profileId && !entry.window.isDestroyed()) {
+      entry.window.webContents.send('desktop:git-notes-changed', payload)
+    }
+  }
+}
+
+function gitDiffNotes(): GitDiffNotesService {
+  return gitDiffNotesService ??= new GitDiffNotesService({
+    userData: app.getPath('userData'),
+    resolveTab: (profileId, toolTabId, senderId) => projectTools().resolveGitTab(profileId, toolTabId, senderId),
+    canAccessSharedTab: (sessionId, profileId) => projectTools().canAccessSharedTab(sessionId, profileId),
+    readRepoStatus: async (profileId, senderId, repoId): Promise<GitRepoStatusView> => {
+      const remote = wsl.git(profileId, senderId, 'status', [profileId, repoId])
+      if (remote) return await remote as GitRepoStatusView
+      const service = gitServiceInstance()
+      if (!service) throw new Error('The Git panel is not available while the app is closing')
+      return service.getStatus(senderId, profileId, repoId)
+    },
+    readRepoDiff: async (profileId, senderId, repoId, entryId, staged, wholeFile): Promise<GitDiffView> => {
+      const remote = wsl.git(profileId, senderId, 'diff', [profileId, repoId, entryId, staged, wholeFile])
+      if (remote) return await remote as GitDiffView
+      const service = gitServiceInstance()
+      if (!service) throw new Error('The Git panel is not available while the app is closing')
+      return service.getDiff(senderId, profileId, repoId, entryId, staged, wholeFile)
+    },
+    resolveRepoFolder: async (profileId, senderId, repoId): Promise<{ folder: string; name: string } | null> => {
+      const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
+      if (profile?.wsl) {
+        const folder = wsl.repoFolder(profileId, repoId)
+        if (!folder) return null
+        const parts = folder.split('/').filter(Boolean)
+        return { folder, name: parts.at(-1) ?? profile.name }
+      }
+      const service = gitServiceInstance()
+      if (!service) return null
+      try {
+        const folder = service.repoFolder(senderId, profileId, repoId)
+        return { folder, name: basename(folder) || profile?.name || folder }
+      } catch {
+        return null
+      }
+    },
+    onChanged: broadcastGitNotesChanged,
+  })
+}
+
+function assertGitNotesSender(event: IpcMainInvokeEvent, profileId: unknown): string {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || !/^[0-9a-f]{16}$/.test(profileId)) throw new Error('Invalid workspace')
+  const isMain = mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id
+  const entry = toolWindows.forSender(event.sender)
+  const isGitWin = documentActor(event.sender)?.profileId === profileId || Boolean(entry && entry.kind === 'git' && entry.profileId === profileId)
+  if (!isMain && !isGitWin) throw new Error('The Git panel is only available in the main window')
+  const senderId = event.sender.id
+  if (!watchedGitNotesSenders.has(senderId)) {
+    watchedGitNotesSenders.add(senderId)
+    const release = () => { gitDiffNotesService?.releaseSender(senderId) }
+    event.sender.on('render-process-gone', release)
+    event.sender.on('did-navigate', release)
+    event.sender.on('destroyed', () => { release(); watchedGitNotesSenders.delete(senderId) })
+  }
+  return profileId
+}
+
+function validGitRepoId(repoId: unknown): string {
+  if (typeof repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(repoId)) throw new Error('Invalid repository')
+  return repoId
+}
+
+function validGitFilePath(path: unknown): string {
+  if (typeof path !== 'string' || !path || path.includes('\0') || path.length > 32_767) throw new Error('Invalid file path')
+  return path
+}
+
+function hasActiveReservedTurn(tabId: string): boolean {
+  return automaticTurns.has(tabId) || meetingJournalTurns.has(tabId) || desktopSendTurns.has(tabId) || desktopSendsStarting.has(tabId)
+}
+
+ipcMain.handle('desktop:git-diff-context', (event, report: unknown, clearTarget?: unknown): void => {
+  if (report === null) {
+    if (!clearTarget || typeof clearTarget !== 'object' || Array.isArray(clearTarget)) return
+    const target = clearTarget as { profileId?: unknown; toolTabId?: unknown }
+    const profileId = assertGitNotesSender(event, target.profileId)
+    if (typeof target.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(target.toolTabId)) return
+    gitDiffNotes().reportDiffContext(event.sender.id, null, { profileId, toolTabId: target.toolTabId })
+    return
+  }
+  if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('Invalid diff context')
+  const r = report as Record<string, unknown>
+  const profileId = assertGitNotesSender(event, r.profileId)
+  if (typeof r.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.toolTabId)) throw new Error('Invalid Git tab')
+  const valid: GitDiffContextReport = {
+    profileId,
+    toolTabId: r.toolTabId,
+    repoId: validGitRepoId(r.repoId),
+    path: validGitFilePath(r.path),
+    staged: r.staged === true,
+    wholeFile: r.wholeFile === true,
+  }
+  gitDiffNotes().reportDiffContext(event.sender.id, valid)
+})
+
+ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown) => {
+  const pid = assertGitNotesSender(event, profileId)
+  if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
+  return gitDiffNotes().getFileNotes(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, wholeFile === true)
+})
+
+ipcMain.handle('desktop:git-notes-delete', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown) => {
+  const pid = assertGitNotesSender(event, profileId)
+  if (typeof staged !== 'boolean' || typeof noteId !== 'string') throw new Error('Invalid note request')
+  return gitDiffNotes().deleteNoteFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId)
+})
+
+ipcMain.handle('desktop:git-notes-clear', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown) => {
+  const pid = assertGitNotesSender(event, profileId)
+  if (typeof staged !== 'boolean') throw new Error('Invalid note request')
+  return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged)
+})
+
+ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {
+  const pid = assertGitNotesSender(event, profileId)
+  if (typeof staged !== 'boolean' || typeof noteId !== 'string' || typeof questionId !== 'string') throw new Error('Invalid question request')
+  return gitDiffNotes().deleteQuestionFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId, questionId)
+})
+
+ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile: unknown, noteId: unknown, tabId: unknown, question: unknown) => {
+  const pid = assertGitNotesSender(event, profileId)
+  const rid = validGitRepoId(repoId)
+  const filePath = validGitFilePath(path)
+  if (typeof staged !== 'boolean' || typeof wholeFile !== 'boolean' || typeof noteId !== 'string' || !isSessionTabId(tabId) || typeof question !== 'string' || !question.trim()) {
+    throw new Error('Invalid note question request')
+  }
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
+  if (!tab) return { result: 'refused' as const, message: 'The target session is no longer open in this workspace.' }
+  projectTools().refreshConnections()
+  if (!projectTools().hasGitNotesBridge(tabId)) {
+    return { result: 'refused' as const, message: 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.' }
+  }
+  const isDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
+  if (isDetachedGitWindow && tab.wslDistro) {
+    return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
+  }
+  const created = await gitDiffNotes().createQuestionFromUi({
+    profileId: pid,
+    senderId: event.sender.id,
+    repoId: rid,
+    path: filePath,
+    staged,
+    wholeFile,
+    noteId,
+    question,
+    targetSessionId: tabId,
+  })
+  const history = created.note.thread
+    .filter(m => m.id !== created.questionId)
+    .map(m => ({ role: m.role, text: m.text }))
+  const prompt = composeNoteQuestionPrompt({
+    repoName: created.repoName,
+    folder: created.repoFolder,
+    path: filePath,
+    staged,
+    noteId,
+    questionId: created.questionId,
+    side: created.note.side,
+    startLine: created.note.startLine,
+    endLine: created.note.endLine,
+    title: created.note.title,
+    noteBody: created.note.body,
+    excerpt: created.excerpt,
+    sensitive: created.sensitive,
+    history,
+    question,
+    wsl: Boolean(tab.wslDistro),
+  })
+  // Auto-send only from a terminal-owning renderer to an idle Host Copilot CLI with no active reserved turn.
+  const actor = documentActor(event.sender)
+  const isCurrentActive = multipleDocuments
+    ? actor?.sessionId === tabId && actor.profileId === pid
+    : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === pid
+  const canAutoSend = !isDetachedGitWindow && !tab.wslDistro && !tab.cli && ownsSessionTerminal(event, tabId) && isCurrentActive
+  if (canAutoSend && !hasActiveReservedTurn(tabId)) {
+    const decision = sendSessionTask(tabId, prompt, false, {
+      beforePaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
+      beforeEnter: () => {
+        if (hasActiveReservedTurn(tabId) || !projectTools().hasGitNotesBridge(tabId)) return false
+        void gitDiffNotes().markQuestionSubmitted(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+        return true
+      },
+      aborted: () => {
+        void gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+      },
+    })
+    if (decision.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
+    if (decision.result === 'refused') {
+      await gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+      return { result: 'refused' as const, message: decision.message }
+    }
+  }
+  return { result: 'paste' as const, questionId: created.questionId, prompt }
 })
 ipcMain.handle('desktop:resize-tab', (event, tabId: unknown, cols: unknown, rows: unknown) => {
   assertTrustedIpcSender(event)

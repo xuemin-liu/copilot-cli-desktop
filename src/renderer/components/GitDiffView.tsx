@@ -1,70 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
+import type { GitDiffNote } from '../../main/git-diff-notes.js'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
+import { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines } from '../../main/git-diff-lines.js'
+import type { DiffLineKind, NumberedDiffLine } from '../../main/git-diff-lines.js'
 
-export const MAX_RENDERED_LINES = 4_000
-
-export type DiffLineKind = 'meta' | 'hunk' | 'add' | 'del' | 'context'
-
-/** Classify one line of a unified diff for colouring. */
-export function diffLineKind(line: string): DiffLineKind {
-  if (line.startsWith('@@')) return 'hunk'
-  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('new file') || line.startsWith('deleted file') || line.startsWith('similarity ') || line.startsWith('rename ') || line.startsWith('old mode') || line.startsWith('new mode')) return 'meta'
-  if (line.startsWith('+')) return 'add'
-  if (line.startsWith('-')) return 'del'
-  return 'context'
-}
-
-export interface NumberedDiffLine {
-  text: string
-  kind: DiffLineKind
-  /** Line number in the old file (deleted and context lines), or null. */
-  oldLine: number | null
-  /** Line number in the new file (added and context lines), or null. */
-  newLine: number | null
-  /** Where the line sits in the new file, the same however much context the diff carries: its new line number, or for a
-   * deleted line, half a line before the new line that follows it. Null for lines without a number. */
-  position: number | null
-}
-
-/** Give each diff line its file line numbers from the hunk headers. Inside a hunk, a line is content classified by its
- * first character for as long as the header's counts say the hunk continues (so `+++i;` is an added line, not a file
- * header); `\ No newline at end of file` markers carry no number. Headers, metadata and lines outside any hunk carry
- * none either. */
-export function numberDiffLines(lines: readonly string[]): NumberedDiffLine[] {
-  let oldNext = 0
-  let newNext = 0
-  let oldLeft = 0
-  let newLeft = 0
-  return lines.map(text => {
-    if (oldLeft === 0 && newLeft === 0) {
-      const kind = diffLineKind(text)
-      if (kind === 'hunk') {
-        const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text)
-        if (header) {
-          oldNext = Number(header[1]); oldLeft = header[2] === undefined ? 1 : Number(header[2])
-          newNext = Number(header[3]); newLeft = header[4] === undefined ? 1 : Number(header[4])
-        }
-      }
-      return { text, kind, oldLine: null, newLine: null, position: null }
-    }
-    if (text.startsWith('\\')) return { text, kind: 'context', oldLine: null, newLine: null, position: null }
-    if (text.startsWith('+') && newLeft > 0) { newLeft -= 1; return { text, kind: 'add', oldLine: null, newLine: newNext, position: newNext++ } }
-    if (text.startsWith('-') && oldLeft > 0) { oldLeft -= 1; return { text, kind: 'del', oldLine: oldNext++, newLine: null, position: newNext - 0.5 } }
-    oldLeft = Math.max(0, oldLeft - 1)
-    newLeft = Math.max(0, newLeft - 1)
-    return { text, kind: 'context', oldLine: oldNext++, newLine: newNext, position: newNext++ }
-  })
-}
-
-/** The added and deleted lines of a diff with their line numbers, as one string: equal for two diffs of the same change
- * whatever context they carry, so switching to the whole file does not look like the change moved. */
-export function diffChangeSignature(text: string): string {
-  return numberDiffLines(text.replace(/\r\n/g, '\n').split('\n'))
-    .filter(line => line.kind === 'add' || line.kind === 'del')
-    .map(line => `${line.oldLine ?? ''}:${line.newLine ?? ''}:${line.text}`)
-    .join('\n')
-}
+export { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines }
+export type { DiffLineKind, NumberedDiffLine }
 
 export interface DiffCommentAnchor {
   side: 'new' | 'old'
@@ -94,6 +36,16 @@ export interface DiffCommentsProps {
   promptUnavailable?: string | undefined
 }
 
+export interface DiffNotesProps {
+  items: readonly GitDiffNote[]
+  refreshing?: boolean
+  canAsk: boolean
+  askUnavailable?: string | undefined
+  onAsk(noteId: string, question: string): Promise<boolean>
+  onDeleteNote(noteId: string): void
+  onDeleteQuestion(noteId: string, questionId: string): void
+}
+
 const NOTICE: Record<string, string> = {
   binary: 'Binary file: no text diff.',
   directory: 'Untracked folder. Its files are listed once Git sees them individually.',
@@ -102,6 +54,95 @@ const NOTICE: Record<string, string> = {
 }
 
 const MAX_COMMENT_INPUT = 2_000
+
+function noteRangeLabel(note: GitDiffNote): string {
+  if (note.unanchored) return 'Unanchored'
+  const prefix = note.side === 'old' ? 'Old line' : 'Line'
+  return note.startLine === note.endLine ? `${prefix} ${note.startLine}` : `${prefix}s ${note.startLine}–${note.endLine}`
+}
+
+function NoteCard({ note, notes, asking, onToggleAsk }: {
+  note: GitDiffNote
+  notes: DiffNotesProps
+  asking: boolean
+  onToggleAsk(): void
+}): JSX.Element {
+  const [question, setQuestion] = useState('')
+  const [sending, setSending] = useState(false)
+  const submit = async (): Promise<void> => {
+    const trimmed = question.trim()
+    if (!trimmed || sending || notes.refreshing || !notes.canAsk) return
+    setSending(true)
+    try {
+      const ok = await notes.onAsk(note.id, trimmed)
+      if (ok) {
+        setQuestion('')
+        onToggleAsk()
+      }
+    } finally {
+      setSending(false)
+    }
+  }
+  return (
+    <span className={`git-diff-note${note.stale ? ' git-diff-note-stale' : ''}`} role="note" aria-label={`AI Note on ${noteRangeLabel(note)}`}
+      onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
+      <span className="git-diff-note-head">
+        <span className="git-diff-note-badge">AI Note</span>
+        <span className="git-diff-note-range">{noteRangeLabel(note)}</span>
+        {note.title && <span className="git-diff-note-title">{note.title}</span>}
+        {note.stale && <span className="git-diff-note-stale-tag">Diff changed</span>}
+        <span className="git-diff-note-actions">
+          <button type="button" disabled={notes.refreshing || !notes.canAsk}
+            title={notes.canAsk ? 'Ask a follow-up question about this note' : notes.askUnavailable ?? 'Open an eligible CLI session first'}
+            onClick={onToggleAsk}>{asking ? 'Close' : 'Ask'}</button>
+          <button type="button" disabled={notes.refreshing} title="Remove this AI note"
+            onClick={() => notes.onDeleteNote(note.id)}>Remove</button>
+        </span>
+      </span>
+      <span className="git-diff-note-body">{note.body}</span>
+      {note.thread.length > 0 && (
+        <span className="git-diff-note-thread">
+          {note.thread.map(msg => (
+            <span key={msg.id} className={`git-diff-note-msg git-diff-note-msg-${msg.role}`}>
+              <span className="git-diff-note-msg-head">
+                <span className="git-diff-note-msg-role">{msg.role === 'user' ? 'You' : 'AI Reply'}</span>
+                {msg.role === 'user' && msg.status === 'pending' && (
+                  <>
+                    <span className="git-diff-note-pending">
+                      {msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…' : 'Pasted — press Enter in CLI to send'}
+                    </span>
+                    <button type="button" className="git-diff-note-remove-q" disabled={notes.refreshing}
+                      title="Remove this pending question"
+                      onClick={() => notes.onDeleteQuestion(note.id, msg.id)}>Remove</button>
+                  </>
+                )}
+              </span>
+              <span className="git-diff-note-msg-text">{msg.text}</span>
+            </span>
+          ))}
+        </span>
+      )}
+      {asking && (
+        <span className="git-diff-note-ask-form" onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
+          <textarea className="git-diff-comment-input" value={question} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
+            aria-label={`Ask a question about ${noteRangeLabel(note)}`}
+            placeholder="Ask why this is coded this way…"
+            onChange={event => setQuestion(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Escape') { event.preventDefault(); onToggleAsk() }
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit() }
+            }} />
+          <span className="git-diff-comment-actions">
+            <button type="button" disabled={sending || notes.refreshing || !question.trim() || !notes.canAsk}
+              title={notes.canAsk ? 'Confirm and send this question to the CLI (Ctrl+Enter)' : notes.askUnavailable ?? 'Open an eligible CLI session first'}
+              onClick={() => void submit()}>{sending ? 'Sending…' : 'Confirm & Send'}</button>
+            <button type="button" disabled={sending} onClick={onToggleAsk}>Cancel</button>
+          </span>
+        </span>
+      )}
+    </span>
+  )
+}
 
 function CommentEditor({ initial, refreshing, onSave, onCancel, onRemove, promptUnavailable }: {
   initial: string; refreshing: boolean; onSave(text: string, addToPrompt?: boolean): void; onCancel(): void; onRemove: (() => void) | null
@@ -160,7 +201,7 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
     const element = node instanceof Element ? node : node.parentElement
     // Chromium may represent column zero as the end of the gutter button.
     // Only code spans contribute rows, so this boundary excludes the untouched row.
-    if (root.contains(node) && element?.closest('.git-diff-comment, .git-diff-comment-editor')) return null
+    if (root.contains(node) && element?.closest('.git-diff-comment, .git-diff-comment-editor, .git-diff-note, .git-diff-note-ask-form')) return null
   }
   // A drag can end beyond the panel. Only intersect code in the originating diff.
   const code = document.createRange()
@@ -178,10 +219,11 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
   return selectedDiffRows(rows, start, end)
 }
 
-export function GitDiffView({ diff, comments, cursor, onCursor }: {
-  diff: GitDiff; comments?: DiffCommentsProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
+export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
+  diff: GitDiff; comments?: DiffCommentsProps; notes?: DiffNotesProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
 }): JSX.Element {
   const [editing, setEditing] = useState<string | null>(null)
+  const [askingNoteId, setAskingNoteId] = useState<string | null>(null)
   // Context lines can take comments too. Invalidate the editor on any content change,
   // leaving the scroll container mounted for the same file, side and view.
   useLayoutEffect(() => { setEditing(null) }, [diff.kind, diff.text, diff.truncated])
@@ -219,6 +261,23 @@ export function GitDiffView({ diff, comments, cursor, onCursor }: {
   const lines = diff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
   const shown = numberDiffLines(lines.slice(0, MAX_RENDERED_LINES))
   const cutOff = lines.length > shown.length || diff.truncated
+  const shownKeys = new Set<string>()
+  for (const line of shown) {
+    const k = diffCommentKey(line)
+    if (k !== null) shownKeys.add(k)
+  }
+  const anchoredNotes = new Map<string, GitDiffNote[]>()
+  const unanchoredNotes: GitDiffNote[] = []
+  for (const note of notes?.items ?? []) {
+    const anchorKey = `${note.side}:${note.endLine}`
+    if (!note.unanchored && shownKeys.has(anchorKey)) {
+      const list = anchoredNotes.get(anchorKey) ?? []
+      list.push(note)
+      anchoredNotes.set(anchorKey, list)
+    } else {
+      unanchoredNotes.push(note)
+    }
+  }
   return (
     <div className="git-diff" role="region" aria-label={`Diff of ${diff.path}`}>
       <div className="git-diff-stats" aria-hidden={diff.added === null}>
@@ -229,14 +288,15 @@ export function GitDiffView({ diff, comments, cursor, onCursor }: {
         {shown.map((line, index) => {
           const key = diffCommentKey(line)
           const existing = key !== null ? comments?.items.get(key) : undefined
+          const lineNotes = key !== null ? anchoredNotes.get(key) : undefined
           const where = line.newLine !== null ? `line ${line.newLine}` : `old line ${line.oldLine}`
           const anchor = (): DiffCommentAnchor => ({ side: line.newLine !== null ? 'new' : 'old', line: line.newLine ?? line.oldLine ?? 0, quote: line.text, order: index, position: line.position ?? 0 })
           return (
-            <span key={index} className={`git-diff-row${existing !== undefined ? ' git-diff-row-commented' : ''}`}>
+            <span key={index} className={`git-diff-row${existing !== undefined ? ' git-diff-row-commented' : ''}${lineNotes?.length ? ' git-diff-row-noted' : ''}`}>
               <span className={`git-diff-line git-diff-${line.kind}${cursor && index >= cursor.order && index <= (cursor.block?.end ?? cursor.order) ? ' git-diff-cursor' : ''}`}
                 onMouseDown={event => {
                   captured.current = false
-                  if (onCursor && event.button === 0 && !(event.target as Element).closest('button')) {
+                  if (onCursor && event.button === 0 && !(event.target as Element).closest('button, .git-diff-note, .git-diff-note-ask-form')) {
                     dragging.current = { diff, x: event.clientX, y: event.clientY }
                   }
                 }}
@@ -264,10 +324,23 @@ export function GitDiffView({ diff, comments, cursor, onCursor }: {
                   <button type="button" className="git-diff-comment-edit" disabled={comments.refreshing} onClick={() => setEditing(key)} title="Edit this comment">Edit</button>
                 </span>
               )}
+              {notes && lineNotes?.map(note => (
+                <NoteCard key={note.id} note={note} notes={notes} asking={askingNoteId === note.id}
+                  onToggleAsk={() => setAskingNoteId(current => current === note.id ? null : note.id)} />
+              ))}
             </span>
           )
         })}
       </pre>
+      {notes && unanchoredNotes.length > 0 && (
+        <div className="git-diff-notes-unanchored" role="region" aria-label="Unanchored AI notes">
+          <p className="git-diff-comments-stale" role="status">AI notes whose code lines moved or are outside the current diff view:</p>
+          {unanchoredNotes.map(note => (
+            <NoteCard key={note.id} note={note} notes={notes} asking={askingNoteId === note.id}
+              onToggleAsk={() => setAskingNoteId(current => current === note.id ? null : note.id)} />
+          ))}
+        </div>
+      )}
       {cutOff && (
         <p className="git-diff-notice" role="status">
           {lines.length > shown.length ? `Showing the first ${shown.length.toLocaleString()} of ${lines.length.toLocaleString()} lines.` : 'The diff is larger than the panel reads, so it ends early.'}

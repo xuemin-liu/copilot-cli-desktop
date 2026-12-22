@@ -65,7 +65,7 @@ export type WslMeetingRequest =
   | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
-export interface WslToolBundle { program: string; browserGuide: string }
+export interface WslToolBundle { program: string; browserGuide: string; gitNotesGuide?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */

@@ -511,6 +511,10 @@ export class WslClient {
     if (this.subscriptions.has(sender)) void this.git(sender, 'close', [this.profileId]).catch(() => {})
   }
 
+  repoFolder(repoId: string): string | null {
+    return this.repositories.get(repoId) ?? null
+  }
+
   /** A live scan keeps this channel from idling out. A restored scan counts too, and a check that times out keeps it. */
   async discovery<T extends Extract<WslRequest, { op: 'discovery' }>>(request: T): Promise<WslResponse<T>> {
     if (request.action === 'start' || (request.action === 'check' && request.snapshot)) this.discoveries.add(request.key)

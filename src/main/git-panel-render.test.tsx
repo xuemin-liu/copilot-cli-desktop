@@ -1032,3 +1032,61 @@ test('Git selection maps rendered rows to both file sides and ignores metadata-o
   assert.equal(selectedDiffRows(rows, 2, 6)?.block?.label, 'old lines 6–19, new lines 7–35')
   assert.equal(selectedDiffRows(rows, 5, 5)?.block?.label, 'old line 19')
 })
+
+test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {
+  const sample = ['@@ -1,2 +1,3 @@', ' const a = 1', '+const b = 2', '+const c = 3'].join('\n')
+  const html = renderToStaticMarkup(<GitDiffView
+    diff={diff(sample)}
+    notes={{
+      items: [
+        {
+          id: 'n-11111111',
+          side: 'new',
+          startLine: 2,
+          endLine: 3,
+          quote: '+const b = 2\n+const c = 3',
+          redacted: false,
+          title: '<b>Why two constants</b>',
+          body: '<script>alert(1)</script>Explains separation.',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          stale: true,
+          thread: [
+            { id: 'q-11111111', role: 'user', text: 'Can we inline?', createdAt: '2026-01-01T00:01:00Z', status: 'answered' },
+            { id: 'r-11111111', role: 'assistant', text: 'Kept separate for readability.', createdAt: '2026-01-01T00:02:00Z', replyToId: 'q-11111111' },
+            { id: 'q-22222222', role: 'user', text: 'What about performance?', createdAt: '2026-01-01T00:03:00Z', status: 'pending', deliveryState: 'prepared' },
+            { id: 'q-33333333', role: 'user', text: 'Any memory impact?', createdAt: '2026-01-01T00:04:00Z', status: 'pending', deliveryState: 'submitted' },
+          ],
+        },
+        {
+          id: 'n-22222222',
+          side: 'new',
+          startLine: 99,
+          endLine: 99,
+          quote: '+gone',
+          redacted: false,
+          body: 'Moved note stays readable.',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          unanchored: true,
+          thread: [],
+        },
+      ],
+      canAsk: false,
+      askUnavailable: 'Bridge unavailable',
+      onAsk: async () => true,
+      onDeleteNote: () => undefined,
+      onDeleteQuestion: () => undefined,
+    }} />)
+  assert.doesNotMatch(html, /<script>|<b>Why/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;Explains separation\./)
+  assert.match(html, /Lines 2–3/)
+  assert.match(html, /Diff changed/)
+  assert.match(html, /Kept separate for readability\./)
+  assert.match(html, /Pasted — press Enter in CLI to send/)
+  assert.match(html, /Sent — waiting for CLI reply…/)
+  assert.match(html, /Unanchored AI notes/)
+  assert.match(html, /Moved note stays readable\./)
+  assert.match(html, /title="Bridge unavailable"/)
+  assert.match(html, /class="git-diff-note git-diff-note-stale"/)
+})

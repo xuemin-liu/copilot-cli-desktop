@@ -79,6 +79,7 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
   const prompt = profile?.wsl ? null : gitSession
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
+    gitNotesReady: Boolean(gitSession.gitNotesReady),
     taskBlocker: profile?.wsl ? 'Automatic tasks are unavailable for WSL sessions.'
       : sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   return { profile, sessions, launcher, prompt, promptTarget }

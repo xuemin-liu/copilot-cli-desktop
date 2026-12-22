@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { browserInstructions } from './browser-session.js'
+import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
 import { randomUUID } from 'node:crypto'
 // The global timer, so tests can drive the polling with mocked timers.
 const delay = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms).unref() })
@@ -227,6 +228,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
               program: await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8'),
               browserGuide: 'Use absolute paths on Linux storage. Recording sharing is unavailable in WSL.\n\n'
                 + browserInstructions('linux').split('## Workflow recordings')[0],
+              gitNotesGuide: WSL_GIT_NOTES_GUIDE,
             } })
         } catch {
           relay.close()

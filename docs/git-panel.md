@@ -293,6 +293,28 @@ comments and commit-message requests for review. Automatic tasks remain unavaila
 - In a Git tab opened in its own window (↗ in the tools panel), these buttons and **Resolve with Copilot** are disabled and
   say "Return this tab to the panel to send it to a session".
 
+## AI Diff Notes (Notebook mode)
+
+For notebook-style code review without cluttering source files with excessive comments, Desktop's Git diff panel lets
+an eligible CLI session attach explanatory **AI Notes** directly to changed lines or small code blocks, stored outside
+your repository under Desktop's app data.
+
+- **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
+  *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
+  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), skips code ranges that already have an anchored note (Desktop also
+  enforces overlap deduplication server-side and returns `already-noted`), and attaches notes without touching any source
+  files.
+- **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
+  For an idle docked Host Copilot session, Desktop submits the question directly (falling back to pasting when busy); for
+  WSL Copilot sessions, other CLIs, and detached Host Git windows, Desktop pastes the prompt for you to press Enter. The
+  CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the diff panel.
+- **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
+  native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
+  sessions.
+- **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
+  multiline private keys (classified independently across old and new file streams) are withheld/redacted from diff
+  excerpts, stored quotes, note text, and prompts. All note content is rendered as plain text.
+
 ## Worktree sessions
 
 A session started with **Start in: A new Git worktree** in the new-session dialog runs in a separate
