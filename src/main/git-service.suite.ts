@@ -2739,6 +2739,28 @@ shardedTest('an amend runs the repository\'s hooks, including post-rewrite, only
   assert.deepEqual(readFileSync(marker, 'utf8').split(/\r?\n/).filter(Boolean).sort(), ['post-rewrite', 'pre-commit'])
 })
 
+shardedTest('an amend approval cannot follow a branch switch at the same commit before refresh', { skip }, async (t) => {
+  const h = await withTwoCommits(t, (_f, project) => hookFile(project, 'pre-commit', 'exit 0'))
+  const { repoId, status } = await open(h)
+  const { generation } = await status()
+  const shown = headOf(h) as { branch: string; headOid: string }
+  const asked = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'amended', generation, null, shown)
+  assert.equal(asked.reason, 'hooks-need-approval')
+  h.fixture.plain(h.project, 'switch', '-q', '-c', 'other')
+  await assert.rejects(h.service.amend(SUBSCRIBER, PROFILE, repoId, 'amended', generation, asked.hooksHash, shown), GitStaleError)
+  assert.equal(localHead(h), shown.headOid)
+})
+
+shardedTest('Amend reads the message and publication of one commit even when HEAD changes between reads', { skip }, async (t) => {
+  const h = await withOrigin(t)
+  const { repoId } = await open(h)
+  const original = localHead(h)
+  h.afterCommand(run => run.args[0] === 'rev-list' && run.args.includes('--parents'), () => commitFile(h.fixture, h.project, 'later.txt', 'later'))
+  const info = await h.service.getHeadCommit(SUBSCRIBER, PROFILE, repoId)
+  assert.notEqual(localHead(h), original)
+  assert.deepEqual([info.oid, info.message, info.publishedTo], [original, 'init', ['origin/main']])
+})
+
 shardedTest('the last commit is described for the Amend control: its message, whether it is a merge, and where it is published', { skip }, async (t) => {
   const h = await withOrigin(t)
   const { repoId } = await open(h)
