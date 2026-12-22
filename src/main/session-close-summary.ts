@@ -262,7 +262,7 @@ function isModelSelectionOnly(args: string): boolean {
   if (words.length > 5 || /\s/.test(tier)) return false
   const isTierWord = /^(?:low|medium|med|high|xhigh|max|min|auto|default|fast|thinking|pro|flash|lite|neon|carbon|helium|hydrogen)$/i.test(tier)
   const looksLikeDisplayName = words.every(word => /^[A-Z0-9][A-Za-z0-9._+-]*$/.test(word))
-  return isTierWord || looksLikeDisplayName
+  return looksLikeDisplayName || (words.length === 1 && isTierWord)
 }
 
 function classifyAntigravityHistoryDisplay(display: string): 'plain' | 'slash' | null {
@@ -372,7 +372,10 @@ async function readAntigravitySummary(sessionId: string, env: NodeJS.ProcessEnv,
   const coversHistory = Boolean(index && latestTask
     && (index.verifiesLatestPrompt || singleTurnMatches)
     && Number.isFinite(index.lastInput) && typeof latestTask.timestamp === 'number' && latestTask.timestamp <= index.lastInput)
-  if (latestTask && !coversHistory) return firstGoal ? { request: firstGoal } : {}
+  if (latestTask && !coversHistory) {
+    const fallback = firstGoal || indexRequest
+    return fallback ? { request: fallback } : {}
+  }
   return { ...(request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 

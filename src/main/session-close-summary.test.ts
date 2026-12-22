@@ -586,12 +586,22 @@ test('Antigravity supports substantive slash tasks, ignores control commands, an
   assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
     { source: 'local', text: '/deliver-pr add close button' })
 
-  // One-shot prompt-bearing `/model <model-id> <prompt>` is substantive.
+  // One-shot prompt-bearing `/model <model-id> <prompt>` is substantive, including prompts ending in a tier word.
   await writeFile(history, jsonl(
     { conversationId: id, display: '/model gemini-4-neon-high fix tests', timestamp: 20 },
   ))
   assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
     { source: 'local', text: '/model gemini-4-neon-high fix tests' })
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high set priority (high)', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high set priority (high)' })
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high run checks (fast)', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high run checks (fast)' })
 
   // Bare slash, model-selection-only, and non-task control commands produce no fallback summary.
   await writeFile(history, jsonl(
@@ -646,6 +656,18 @@ test('Antigravity supports substantive slash tasks, ignores control commands, an
     await writeFile(history, jsonl(
       { conversationId: id, display: 'Fix login.', timestamp: 20 },
       { conversationId: id, display: '/review-pr 42', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high set priority (high)', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high run checks (fast)', timestamp: 50 },
     ))
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
       { source: 'local', text: 'Fix login.' })
@@ -725,6 +747,18 @@ test('Antigravity keeps disjoint head and tail reads on a 2.1 MiB history file w
   const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
   assert.deepEqual(await generateCloseSummary('antigravity', id, launch, new AbortController().signal),
     { source: 'local', text: 'Prompt in overlap band. · Latest reply — Overlap reply.' })
+
+  // Truncated >2.25 MiB history where the original goal is in the unread middle and the tail has only an unusable follow-up
+  // still preserves the usable indexed goal while suppressing the stale reply.
+  const headFiller = jsonl({ conversationId: other, display: 'h'.repeat(300 * 1024), timestamp: 1 })
+  const middleGoal = jsonl({ conversationId: id, display: prompt, timestamp: 20 })
+  const tailFiller = jsonl({ conversationId: other, display: 't'.repeat(2100 * 1024), timestamp: 30 })
+  for (const unusableFollowUp of ['```ts\nconst x = 1\n```', '0123456789abcdef'.repeat(4)]) {
+    const tailFollowUp = jsonl({ conversationId: id, display: unusableFollowUp, timestamp: 50 })
+    await writeFile(history, headFiller + middleGoal + tailFiller + tailFollowUp)
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, new AbortController().signal),
+      { source: 'local', text: prompt })
+  }
 })
 
 test('Antigravity retries transient SQLite busy locks within budget and aborts promptly during backoff', async t => {
