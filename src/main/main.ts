@@ -296,6 +296,7 @@ import { isPrVerificationMode, PR_VERIFICATION_LABELS, type PrVerificationMode }
 import { clearVerificationCopies, startVerificationAttempt } from './pr-verification-session.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
+import { MeetingWrites } from './meeting-writes.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
 import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, verifiedMeetingReply, type CompletedTurn } from './meeting-turns.js'
 import { NativeLocalHosts, type NativeHostOwner, type NativeHostTab, type NativeRelayCommand } from './native-local-host.js'
@@ -5591,8 +5592,14 @@ function sendSessionCommand(tabId: string, command: string,authorize?:()=>boolea
 // each session was asked and what it answered.
 function meetingRoot(): string { return join(app.getPath('userData'), 'meetings') }
 const meetingReaders = new Map<string, MeetingTurnReader>()
-const meetingWrites = new Map<string, Promise<void>>()
-const meetingWriteFailures=new Map<string,Set<string>>()
+const meetingWrites = new MeetingWrites(
+  (id, path, text) => writeMeetingFile(meetingRoot(), id, path, text),
+  id => {
+    void writeAppLog(`A meeting ${id} file could not be saved. Desktop will retry.`).catch(() => {})
+    if (!quittingAllSessions) scheduleMeetingPump()
+  },
+)
+const deferredHostReceipts = new Set<{ meetingId: string; sessionId: string; ids: Set<string> }>()
 const meetingCommands = new Map<string, Promise<unknown>>()
 const deliveryGrants = new Map<string, DeliveryGrant>()
 const DELIVERY_GRANT_MS = 2 * 60 * 60_000
@@ -5613,7 +5620,7 @@ function endMeetingJournal(tabId:string,answered:boolean):void {
   if(answered&&same&&!run.stopping){
     // Persist the meeting's round/reply state first. A crash in this gap remains uncertain, never an automatic repeat.
     void (meetingWrites.get(run.meetingId)??Promise.resolve()).then(()=>{
-      if(meetingWriteFailures.has(run.meetingId))deliveryJournal?.uncertain(run.id)
+      if(meetingWrites.hasFailure(run.meetingId))deliveryJournal?.uncertain(run.id)
       else if(deliveryJournal?.get(run.id)?.state==='submitted')deliveryJournal.answered(run.id)
       broadcastState();scheduleMeetingPump(0)
     }).catch(()=>{deliveryJournal?.uncertain(run.id);broadcastState()})
@@ -6449,6 +6456,9 @@ function meetingPauseForPerson(pause: 'retained' | 'verifying'): string {
  * "try again later", and a session can stay refused for good, so this is what makes that visible.
  */
 function meetingBlockReason(tabId: string): string | null {
+  const next = meetingOutbox.next(tabId)
+  const blocked = next && meetingWrites.blocked(next.meetingId)
+  if (blocked) return blocked
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const draft = promptDrafts.get(tabId)
@@ -6476,7 +6486,8 @@ async function clearRecalledPrompt(tabId: string): Promise<void> {
   const session = managedTabs.get(tabId)?.session
   const draft = promptDrafts.get(tabId)
   const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
-  const clearable = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
+  const head = meetingOutbox.next(tabId)
+  const clearable = (): boolean => head !== null && meetingOutbox.next(tabId) === head && managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
     && draft?.recalled === true && session?.activity === 'idle' && !heldInput.has(tabId) && draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)
     && meetingOutbox.canDeliver(tabId)
   if (!session || !draft || !sessionId || !clearable()) return
@@ -6517,7 +6528,9 @@ function lostMeetingDeliveries(): Array<{ tabId: string; meetingId: string; reas
 /** Every message the person should hear about by now. */
 function stalledMeetingDeliveries(): Array<{ tabId: string; meetingId: string; reason: string; since: number }> {
   const now = Date.now()
-  const blocked = meetingOutbox.blockedDeliveries().filter((item) => now - item.since >= (item.behindTurn ? MEETING_BEHIND_TURN_NOTICE_MS : MEETING_BLOCK_NOTICE_MS))
+  const blocked = meetingOutbox.blockedDeliveries().filter(item =>
+    (!item.behindTurn && meetingWrites.hasFailure(item.meetingId))
+    || now - item.since >= (item.behindTurn ? MEETING_BEHIND_TURN_NOTICE_MS : MEETING_BLOCK_NOTICE_MS))
   const lost = lostMeetingDeliveries().filter((item) => now - item.since >= MEETING_BLOCK_NOTICE_MS && !blocked.some((other) => other.tabId === item.tabId && other.meetingId === item.meetingId))
   return [...blocked, ...lost]
 }
@@ -6546,24 +6559,43 @@ async function pumpMeetingOutbox(): Promise<void> {
     do {
       meetingPumpAgain = false
       try {
+        if (shuttingDown()) return
+        if (meetingWrites.needsRetry) {
+          const scopes = new Set(deliveryViews().map(item => item.scope))
+          for (const prior of deferredHostReceipts) scopes.add('meeting/' + prior.meetingId)
+          meetingWrites.retryDue(id => !guestsReady || !!deliveryError || meetingHub.isOpen(id)
+            || meetingOutbox.hasMeetingWork(id) || scopes.has('meeting/' + id))
+        }
+        // A manual post supersedes only the host receipts captured before that post. Wait for
+        // its durable snapshot even if the original write failed and a later pump repaired it.
+        for (const prior of deferredHostReceipts) {
+          await meetingWrites.get(prior.meetingId)
+          if (meetingWrites.blocked(prior.meetingId) || !deliveryJournal || deliveryError) continue
+          settleHostDelivery(deliveryJournal, 'meeting/' + prior.meetingId, prior.sessionId, prior.ids)
+          deferredHostReceipts.delete(prior)
+          broadcastState()
+        }
         await Promise.all(meetingOutbox.readyTabs().map(async tabId => {
+          const next = meetingOutbox.next(tabId)
+          if (!next) return
+          await meetingWrites.get(next.meetingId)
+          if (meetingWrites.blocked(next.meetingId) || meetingOutbox.next(tabId) !== next) return
           await clearRecalledPrompt(tabId)
-          const next=meetingOutbox.next(tabId)
-          if(next){await meetingWrites.get(next.meetingId);if(meetingWriteFailures.has(next.meetingId))return}
           const session = managedTabs.get(tabId)?.session
           const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
           if (!session || !sessionId || !meetingPromptSettled(tabId)) return
           const ready = await session.prepareMeetingDelivery(sessionId)
-          meetingDeliveryChecks.set(tabId, () => managedTabs.get(tabId)?.session === session
+          meetingDeliveryChecks.set(tabId, () => meetingOutbox.next(tabId) === next && managedTabs.get(tabId)?.session === session
             && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId && ready())
         }))
+        if (shuttingDown()) return
         meetingOutbox.pump()
         for(const scope of new Set(deliveryViews().filter(d=>d.scope.startsWith('meeting/')).map(d=>d.scope))){
           const id=scope.slice('meeting/'.length)
           // Not before meetings are restored, when an open meeting only looks closed.
           if(guestsReady&&deliveryJournal&&!meetingHub.isOpen(id)&&!meetingOutbox.hasMeetingWork(id)){
             await meetingWrites.get(id)
-            if(!meetingWriteFailures.has(id)&&!meetingHub.isOpen(id)&&!meetingOutbox.hasMeetingWork(id))settleClosedMeeting(deliveryJournal,scope)
+            if(!meetingWrites.blocked(id)&&!meetingHub.isOpen(id)&&!meetingOutbox.hasMeetingWork(id))settleClosedMeeting(deliveryJournal,scope)
           }
         }
       } finally {
@@ -6573,13 +6605,14 @@ async function pumpMeetingOutbox(): Promise<void> {
     } while (meetingPumpAgain)
   })().finally(() => {
     meetingPumpPromise = null
-    if (meetingOutbox.hasWork()) scheduleMeetingPump()
+    if (!quittingAllSessions && (meetingOutbox.hasWork() || meetingWrites.needsRetry || deferredHostReceipts.size)) scheduleMeetingPump()
   })
   meetingPumpPromise = run
   return run
 }
 
 const meetingOutbox = new MeetingOutbox({
+  deliveryBlocked: delivery => meetingWrites.blocked(delivery.meetingId),
   settled:(tabId,delivery)=>{
     if(meetingHub.superseded(tabId,delivery))return true
     if(delivery.kind==='add-dir'||!deliveryJournal||deliveryError)return false
@@ -6658,16 +6691,7 @@ const meetingHub = new MeetingHub(meetingRoot, {
     for(const d of deliveryViews())if(d.scope===`meeting/${meetingId}`&&d.state==='queued'&&(!tabId||d.sessionId===sessionId))deliveryJournal?.discard(d.id)
   },
   write: (meetingId, path, text) => {
-    // One meeting's files are written in order, so the transcript on disk is always the latest one.
-    const previous = meetingWrites.get(meetingId) ?? Promise.resolve()
-    const next = previous.then(() => writeMeetingFile(meetingRoot(), meetingId, path, text)).then(()=>{
-      const failed=meetingWriteFailures.get(meetingId);failed?.delete(path)
-      if(failed?.size===0)meetingWriteFailures.delete(meetingId)
-    }).catch((error) => {
-      const failed=meetingWriteFailures.get(meetingId)??new Set<string>();failed.add(path);meetingWriteFailures.set(meetingId,failed)
-      return writeAppLog(`Could not write meeting ${meetingId} file: ${String(error)}`).catch(() => {})
-    })
-    meetingWrites.set(meetingId, next)
+    meetingWrites.write(meetingId, path, text)
   },
   changed: () => {
     // Not while meetings are being restored one by one: a guest's meeting may simply not be back yet.
@@ -11015,7 +11039,9 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
           // Wait for the new round's durable snapshot before cancelling the prior digest, so a write failure or abrupt exit
           // cannot leave a restored meeting in the old host round with an already-cancelled handoff.
           await pendingWrite
-          if (deliveryJournal && !deliveryError && !meetingWriteFailures.has(current.id)) {
+          if (meetingWrites.blocked(current.id)) {
+            deferredHostReceipts.add({ meetingId: current.id, sessionId: hostSessionId, ids: priorIds })
+          } else if (deliveryJournal && !deliveryError) {
             settleHostDelivery(deliveryJournal, scope, hostSessionId, priorIds)
             broadcastState()
           }
@@ -18343,6 +18369,7 @@ app.on('before-quit', (event) => {
       usageService = null
       cliQuotaService = null
       wsl.dispose()
+      clearTimeout(meetingPumpTimer ?? undefined)
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
       await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
