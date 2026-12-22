@@ -113,6 +113,25 @@ async function checkPrivateLayout(contents, screenshot, nativeImage) {
     assert.equal(large.imageBase64, undefined)
     assert.equal(await divCount(), count)
 
+    // A native disclosure triangle carries no private text. Chromium also computes pseudo styles
+    // on replaced controls and canvases that never paint those labels.
+    await contents.executeJavaScript(`(() => {
+      const root = document.querySelector('#layout')
+      root.replaceChildren(root.firstElementChild)
+      root.insertAdjacentHTML('beforeend', '<style>#layout { color:black } .label::before { content:"LABEL"; position:fixed; top:90px; left:80px; color:red; font:bold 32px monospace }</style>'
+        + '<details data-private><summary>Closed</summary>Body</details><details open><summary data-private>Open</summary>Body</details>'
+        + '<input class="label" type="text"><textarea class="label"></textarea><canvas class="label"></canvas>')
+    })()`)
+    await until(async () => redPixels(await capture()) === 0, 'unpainted labels on replaced elements')
+    const controls = await screenshot()
+    assert.equal(controls.state, 'available', controls.reason)
+    assert.equal(controls.redacted, true)
+    await contents.executeJavaScript('document.querySelector("#layout input").type = "checkbox"')
+    await until(async () => redPixels(await capture()) > 30, 'checkbox label is painted')
+    const checkbox = await screenshot()
+    assert.equal(checkbox.state, 'unavailable')
+    assert.equal(checkbox.imageBase64, undefined)
+
     // These labels have no text range, and a boxless pseudo can still paint with computed opacity zero.
     for (const rule of [
       'span { display:contents } span::before { content:attr(data-label); display:contents; opacity:0 }',

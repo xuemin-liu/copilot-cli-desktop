@@ -154,6 +154,12 @@ export function browserReadScript(operation: string, args: Record<string, unknow
         && !/^(?:none|normal|""|''|)$/.test(style.content)
     }
 
+    const plainMarkers = new Set(['none', 'disc', 'circle', 'square', 'disclosure-open', 'disclosure-closed'])
+    // In Chromium these replaced elements can have computed ::before/::after styles without
+    // generating the boxes. Other controls, notably checkboxes, can paint the labels.
+    const paintsLabels = (element: Element): boolean => !(element instanceof HTMLCanvasElement
+      || element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement && element.type === 'text'))
+
     // Follow the rendered tree. In particular, a public host's light children may be projected
     // into a private slot. Visit them there, with the slot's protection, including assigned text.
     const pending: { node: Node; protect: boolean }[] = [{ node: document.documentElement, protect: false }]
@@ -178,8 +184,8 @@ export function browserReadScript(operation: string, args: Record<string, unknow
         // Outside markers have no measurable DOM box either. Allow plain bullets but withhold
         // custom strings, images and counters that could display private data.
         const marker = style.display.includes('list-item') && (generated(node, '::marker')
-          || style.listStyleImage !== 'none' || !['none', 'disc', 'circle', 'square'].includes(style.listStyleType))
-        if (marker || generated(node, '::before') || generated(node, '::after')) {
+          || style.listStyleImage !== 'none' || !plainMarkers.has(style.listStyleType))
+        if (marker || (paintsLabels(node) && (generated(node, '::before') || generated(node, '::after')))) {
           // Both mask-state rechecks compare truncated, even if the host's box stayed unchanged.
           generatedContent = true
           truncated = true
