@@ -177,7 +177,8 @@ async function evaluateOnce({ prArg, stateFile }) {
         // Never silently acknowledge a late arrival below a versioned watermark.
         // Newly crossed IDs missing from a snapshot retain the existing edit sentinel.
         if (item.id <= watermark) {
-          if (!previous) versions[item.id] = item.versionKey
+          // Only a snapshot-free legacy migration has to baseline from live items.
+          if (!previous && !delivered) versions[item.id] = item.versionKey
         } else {
           versions[item.id] = delivered ? '' : item.versionKey
         }
