@@ -31,6 +31,8 @@ if (!process.versions.electron) {
       openSessionHistory: id => {window.fixture.calls.push('history:'+id);return window.fixture.failHistory?Promise.reject(new Error('Unavailable')):Promise.resolve();},
       createTask:(tabId,title,replace)=>{window.fixture.calls.push({kind:'createTask',tabId,title,replace});return Promise.resolve();},
       taskAction:(id,action)=>{window.fixture.calls.push({kind:'taskAction',id,action});return Promise.resolve();},
+      pauseAutomatic:(paused,projectId)=>{window.fixture.calls.push({kind:'pauseAutomatic',paused,projectId:projectId??null});return Promise.resolve();},
+      configureAutomation:(projectId,repository,template,actors,id)=>{window.fixture.calls.push({kind:'configureAutomation',projectId,repository,template,actors,id:id??null});return Promise.resolve();},
       reportSidebarView: view => { window.fixture.views.push(view); return Promise.resolve(); },
       onSidebarViewRequest: listener => { window.fixture.requestView = listener; return () => { window.fixture.requestView = null; }; },
     };
@@ -50,6 +52,8 @@ if (!process.versions.electron) {
     window.addEventListener('unhandledrejection', event => window.fixture.errors.push(String(event.reason)));
     const recordOpen = open => window.fixture.openChanges.push(open);
     function Fixture() {
+      const [profileList, setProfiles] = useState(profiles);
+      window.setProfiles = setProfiles;
       const [collapsed, setCollapsed] = useState(true);
       const [attentionTabs, setAttentionTabs] = useState([]);
       window.setAttentionTabs = setAttentionTabs;
@@ -57,9 +61,11 @@ if (!process.versions.electron) {
       window.setActiveTabId = setActiveTabId;
       const [tasks,setTasks]=useState([]);window.setTasks=setTasks;
       const [defaults,setDefaults]=useState([]);window.setDefaults=setDefaults;
+      const [automation,setAutomation]=useState({rules:[],previews:[]});window.setAutomation=setAutomation;
+      const [pausedProjects,setPausedProjects]=useState([]);window.setPausedProjects=setPausedProjects;
       window.setCollapsed = setCollapsed;
       return <>
-        <Sidebar profiles={profiles} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} activeProfileId="project-1" activeTabId={activeTabId}
+        <Sidebar profiles={profileList} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} workflowAutomation={automation} workflowPausedProjects={pausedProjects} activeProfileId="project-1" activeTabId={activeTabId}
           installedCliVersion={null} canOpenTab collapsed={collapsed}
           onProjectsOpenChange={recordOpen} onToggleCollapsed={() => setCollapsed(value => !value)}
           onSelectWorkspace={() => window.fixture.calls.push('add')}
@@ -528,6 +534,83 @@ if (!process.versions.electron) {
       assert.match(await ui('window.fixture.confirmation'),/Named history/)
       assert.match(await ui('window.fixture.confirmation'),/sessions, files, worktrees and handoff evidence are kept/i)
       checks.push('History deletion confirms the named task and the resources it preserves')
+
+      // Automation project picker stays synchronized across [] -> [A,B] -> select B -> [A] -> [A,B] -> [] and edit-target loss.
+      const mkProfile = (id, name) => ({ id, name, path: `D:/projects/${id}`, permissionPreset: 'default', defaultResumeMode: 'new', launch: {}, tabs: [] })
+      await ui(`window.setCollapsed(true);window.setProfiles([]);window.setPausedProjects(['proj-a']);window.setAutomation({rules:[],previews:[]})`)
+      await until(`!document.querySelector('.workflow-automations')`, 'automation section unmounts when sidebar collapses')
+      await ui(`window.setCollapsed(false)`)
+      await until(`!!document.querySelector('.workflow-automations')`, 'automation section mounts with empty profiles')
+      await ui(`document.querySelector('.workflow-automations').open=true`)
+      assert.deepEqual(await ui(`(() => { const root = document.querySelector('.workflow-automations'); const select = root.querySelector('label select'); const pause = root.querySelectorAll(':scope > button')[1]; const submit = root.querySelector('form button[type=submit]'); return { value: select.value, pauseDisabled: pause.disabled, pauseText: pause.textContent, submitDisabled: submit.disabled } })()`), {
+        value: '', pauseDisabled: true, pauseText: 'Pause project', submitDisabled: true,
+      }, 'empty profiles disables project pause and rule creation')
+
+      await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha'), mkProfile('proj-b', 'Beta')])})`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === 'proj-a'`, 'adding first workspaces selects Alpha')
+      assert.deepEqual(await ui(`(() => { const root = document.querySelector('.workflow-automations'); const pause = root.querySelectorAll(':scope > button')[1]; const submit = root.querySelector('form button[type=submit]'); return { pauseDisabled: pause.disabled, pauseText: pause.textContent, submitDisabled: submit.disabled } })()`), {
+        pauseDisabled: false, pauseText: 'Resume project', submitDisabled: false,
+      })
+      await ui(`document.querySelector('.workflow-automations').querySelectorAll(':scope > button')[1].click()`)
+      await until(`window.fixture.calls.at(-1)?.kind === 'pauseAutomatic'`, 'Resume project sends Alpha')
+      assert.deepEqual(await ui(`window.fixture.calls.at(-1)`), { kind: 'pauseAutomatic', paused: false, projectId: 'proj-a' })
+
+      await ui(`(() => { const select = document.querySelector('.workflow-automations label select'); select.value = 'proj-b'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+      await until(`document.querySelector('.workflow-automations').querySelectorAll(':scope > button')[1]?.textContent === 'Pause project'`, 'selecting Beta shows Pause project')
+      await ui(`document.querySelector('.workflow-automations').querySelectorAll(':scope > button')[1].click()`)
+      await until(`window.fixture.calls.at(-1)?.projectId === 'proj-b'`, 'Pause project sends Beta')
+      assert.deepEqual(await ui(`window.fixture.calls.at(-1)`), { kind: 'pauseAutomatic', paused: true, projectId: 'proj-b' })
+
+      // Remove selected Beta -> falls back to Alpha and stays on Alpha even if Beta is later re-added.
+      await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha')])})`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === 'proj-a'`, 'removing Beta switches selection to Alpha')
+      assert.equal(await ui(`document.querySelector('.workflow-automations').querySelectorAll(':scope > button')[1].textContent`), 'Resume project')
+      await ui(`(() => { const form = document.querySelector('.workflow-automations form'); const inputs = form.querySelectorAll('input'); const setInput = (el, val) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val); el.dispatchEvent(new Event('input', { bubbles: true })); }; setInput(inputs[0], 'owner/repo'); setInput(inputs[1], 'teammate') })()`)
+      await ui(`document.querySelector('.workflow-automations form button[type=submit]').click()`)
+      await until(`window.fixture.calls.at(-1)?.kind === 'configureAutomation'`, 'rule creation sends Alpha')
+      assert.deepEqual(await ui(`window.fixture.calls.at(-1)`), { kind: 'configureAutomation', projectId: 'proj-a', repository: 'owner/repo', template: 'assigned-issue', actors: ['teammate'], id: null })
+
+      await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha'), mkProfile('proj-b', 'Beta')])})`)
+      await ui('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+      assert.equal(await ui(`document.querySelector('.workflow-automations label select').value`), 'proj-a', 're-adding Beta does not yank selection away from Alpha')
+
+      // Editing a rule whose project disappears requires explicit replacement, even with only one remaining project or after re-addition.
+      const ruleB = { id: 'rule-b', projectId: 'proj-b', scopeKey: 'scope-b', repository: 'owner/repo', template: 'assigned-issue', actors: [{ id: '1', login: 'teammate' }], mode: 'preview', health: 'preview', launches: 0, revision: 'r1' }
+      await ui(`window.setAutomation({ rules: ${JSON.stringify([ruleB])}, previews: [] })`)
+      await until(`document.querySelector('.workflow-automations ul li button')?.textContent === 'Edit rule'`, 'rule renders Edit rule button')
+      await ui(`document.querySelector('.workflow-automations ul li button').click()`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === 'proj-b'`, 'Edit rule selects rule project Beta')
+      await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha')])})`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === ''`, 'removing edited project switches to Choose a project placeholder')
+      assert.deepEqual(await ui(`(() => { const root = document.querySelector('.workflow-automations'); const select = root.querySelector('label select'); const pause = root.querySelectorAll(':scope > button')[1]; const submit = root.querySelector('form button[type=submit]'); return { value: select.value, firstOption: select.options[0]?.textContent, pauseDisabled: pause.disabled, submitDisabled: submit.disabled, submitText: submit.textContent } })()`), {
+        value: '', firstOption: 'Choose a project', pauseDisabled: true, submitDisabled: true, submitText: 'Save changes in Preview',
+      })
+      await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha'), mkProfile('proj-b', 'Beta')])})`)
+      await ui('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+      assert.deepEqual(await ui(`(() => { const root = document.querySelector('.workflow-automations'); return { value: root.querySelector('label select').value, submitDisabled: root.querySelector('form button[type=submit]').disabled } })()`), {
+        value: '', submitDisabled: true,
+      }, 're-adding Beta mid-edit does not silently re-enable Save')
+      await ui(`(() => { const select = document.querySelector('.workflow-automations label select'); select.value = 'proj-a'; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
+      await until(`!document.querySelector('.workflow-automations form button[type=submit]')?.disabled`, 'explicitly choosing Alpha enables Save')
+      await ui(`document.querySelector('.workflow-automations form button[type=submit]').click()`)
+      await until(`window.fixture.calls.at(-1)?.id === 'rule-b'`, 'explicitly retargeted edit saves with Alpha')
+      assert.deepEqual(await ui(`window.fixture.calls.at(-1)`), { kind: 'configureAutomation', projectId: 'proj-a', repository: 'owner/repo', template: 'assigned-issue', actors: ['teammate'], id: 'rule-b' })
+
+      // Clicking Edit rule when its project is already absent also requires explicit choice.
+      await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha')])})`)
+      await ui(`document.querySelector('.workflow-automations ul li button').click()`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === '' && document.querySelector('.workflow-automations form button[type=submit]')?.disabled`, 'editing a rule with missing project starts at Choose a project with Save disabled')
+      await ui(`document.querySelector('.workflow-automations form button[type=button]').click()`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === 'proj-a'`, 'Cancel editing restores fallback selection')
+
+      // Removing all workspaces disables Pause/Save and dispatches no project IPC calls.
+      const callsBeforeEmpty = await ui(`window.fixture.calls.length`)
+      await ui(`window.setProfiles([])`)
+      await until(`document.querySelector('.workflow-automations label select')?.value === '' && document.querySelector('.workflow-automations').querySelectorAll(':scope > button')[1]?.disabled && document.querySelector('.workflow-automations form button[type=submit]')?.disabled`, 'removing last workspace disables project actions')
+      await ui(`document.querySelector('.workflow-automations form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))`)
+      await ui('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+      assert.equal(await ui(`window.fixture.calls.length`), callsBeforeEmpty, 'no project IPC calls when profiles are empty')
+      checks.push('Automation project picker tracks added, removed, re-added, and missing-edit-target workspaces')
 
       assert.deepEqual(await ui('window.fixture.errors'), [])
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks, bounds, electron: process.versions.electron }, null, 2))
