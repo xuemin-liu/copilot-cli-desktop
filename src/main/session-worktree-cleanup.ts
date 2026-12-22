@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises'
 import { hostPath, TRASH_NAME } from './host-path.js'
 import { realPathNative } from './real-path.js'
 import { gitSucceeded } from './git-runner.js'
@@ -144,12 +145,20 @@ export async function removeDesktopWorktree(state: DesktopWorktreeState, runGit:
     }
     return result
   }
-  if (state.changes === 0) {
-    await run(['worktree', 'remove', '--', state.path])
-  } else {
+  if (state.changes > 0) {
+    if (!hostPath.isAbsolute(state.path) || state.path.endsWith('/') || state.path.endsWith(hostPath.sep)) {
+      throw new Error(`Invalid worktree path: ${state.path}`)
+    }
     await options.trash(state.path)
-    await run(['worktree', 'prune'])
+    // Do not let Git remove a replacement at the same path, even a dangling symlink.
+    const replacement = await lstat(state.path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    if (replacement) throw new Error(`Worktree path still exists after moving to the ${TRASH_NAME}: ${state.path}`)
   }
+  // Git can unregister a missing worktree by path. Pruning here would also forget unrelated offline checkouts.
+  await run(['worktree', 'remove', '--', state.path])
   const branch = ownBranch(state)
   if (!branch || !removalDeletesBranch(state)) return { branchDeleted: false }
   // Compare-and-delete: a branch moved since it was checked is left alone.

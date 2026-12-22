@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import test from 'node:test'
 import {
@@ -145,6 +145,76 @@ test('uncommitted changes need a confirmation, and then go to the trash', async 
     await removeDesktopWorktree(inspected, run, { trash: async path => { trashed.push(path); await trashByDeleting(path) } })
     assert.deepEqual(trashed.map(path => path.toLowerCase()), [real.toLowerCase()])
     assert.equal(fixture.plain(repo, 'worktree', 'list', '--porcelain').includes(name), false, 'git forgot the worktree')
+  })
+})
+
+test('trashing a changed session preserves an offline worktree, its detached HEAD and its index', async t => {
+  await withWorktree(t, async (fixture, repo, worktree) => {
+    const sibling = join(fixture.root, 'other checkout')
+    const offline = join(fixture.root, 'offline')
+    fixture.plain(repo, 'worktree', 'add', '-q', '--detach', sibling, 'HEAD')
+    fixture.plain(sibling, 'commit', '-q', '--allow-empty', '-m', 'detached work')
+    const head = fixture.plain(sibling, 'rev-parse', 'HEAD')
+    writeFileSync(join(sibling, 'a.txt'), 'staged only\n')
+    fixture.plain(sibling, 'add', 'a.txt')
+    writeFileSync(join(sibling, 'a.txt'), 'unstaged\n')
+    renameSync(sibling, offline)
+
+    writeFileSync(join(worktree, 'a.txt'), 'changed\n')
+    const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
+    assert.ok(inspected)
+    const removed = await removeDesktopWorktree(inspected, request => fixture.runner.run(request), { trash: trashByDeleting })
+    assert.equal(removed.branchDeleted, true)
+    const list = fixture.plain(repo, 'worktree', 'list', '--porcelain')
+    assert.equal(list.includes(name), false)
+    assert.ok(list.includes(head.trim()), 'Git still registers the offline worktree')
+
+    renameSync(offline, sibling)
+    assert.equal(fixture.plain(sibling, 'rev-parse', 'HEAD'), head)
+    assert.equal(fixture.plain(sibling, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), 'HEAD')
+    assert.equal(fixture.plain(sibling, 'show', ':a.txt'), 'staged only\n')
+  })
+})
+
+test('a replacement directory after trash stops cleanup before Git runs', async t => {
+  await withWorktree(t, async (fixture, repo, worktree) => {
+    writeFileSync(join(worktree, 'a.txt'), 'changed\n')
+    const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
+    assert.ok(inspected)
+    await assert.rejects(removeDesktopWorktree(inspected, async () => assert.fail('unexpected Git command'), {
+      trash: async path => { await trashByDeleting(path); mkdirSync(path) },
+    }), /path still exists/)
+    assert.ok(existsSync(worktree))
+    assert.ok(fixture.plain(repo, 'worktree', 'list', '--porcelain').includes(name))
+    assert.ok(branches(fixture, repo).includes(name))
+  })
+})
+
+test('dirty cleanup refuses ambiguous paths before trash and propagates unexpected lstat errors', async () => {
+  const noGit = async (): Promise<never> => assert.fail('unexpected Git command')
+  for (const path of [name, join(WORKTREES, name) + sep]) {
+    await assert.rejects(removeDesktopWorktree(state({ path, changes: 1 }), noGit, {
+      trash: async () => assert.fail('unexpected trash'),
+    }), /Invalid worktree path/)
+  }
+  await assert.rejects(removeDesktopWorktree(state({ path: join(WORKTREES, name + '\0'), changes: 1 }), noGit, {
+    trash: async () => {},
+  }), { code: 'ERR_INVALID_ARG_VALUE' })
+})
+
+test('if Git refuses to unregister a trashed worktree, no branch or config cleanup follows', async t => {
+  await withWorktree(t, async (fixture, repo, worktree) => {
+    writeFileSync(join(worktree, 'a.txt'), 'changed\n')
+    const inspected = await inspectDesktopWorktree(worktree, request => fixture.runner.run(request))
+    assert.ok(inspected)
+    fixture.plain(repo, 'worktree', 'lock', worktree)
+    const commands: string[][] = []
+    await assert.rejects(removeDesktopWorktree(inspected, request => {
+      commands.push([...request.args])
+      return fixture.runner.run(request)
+    }, { trash: trashByDeleting }), /Could not remove worktree/)
+    assert.deepEqual(commands, [['worktree', 'remove', '--', inspected.path]])
+    assert.ok(branches(fixture, repo).includes(name))
   })
 })
 
