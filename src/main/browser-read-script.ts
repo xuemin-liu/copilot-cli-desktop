@@ -138,29 +138,68 @@ export function browserReadScript(operation: string, args: Record<string, unknow
     }
     const overlays = new Set<Element>(reader.masks)
     const rectangles: { x: number; y: number; width: number; height: number }[] = []
-    // Cross-origin frames are deliberately covered; their text is read separately.
-    const cover = (element: Element): void => {
-      const box = element.getBoundingClientRect()
-      if (!box.width || !box.height) return
-      rectangles.push({ x: box.x, y: box.y, width: box.width, height: box.height })
-      if (!install) return
-      const mask = document.createElement('div')
-      mask.style.cssText = `position:fixed!important;left:${box.left}px!important;top:${box.top}px!important;width:${box.width}px!important;height:${box.height}px!important;background:#111!important;color:#fff!important;z-index:2147483647!important;pointer-events:none!important;opacity:1!important;`
-      mask.textContent = '[redacted]'; document.documentElement.append(mask); reader.masks.push(mask)
-    }
-    let visited = 0
+    const limit = 20000
+    const range = document.createRange()
     let truncated = false
-    const walk = (root: Document | ShadowRoot): void => {
-      for (const element of Array.from(root.querySelectorAll('*'))) {
-        if (overlays.has(element)) continue
-        if (++visited > 20000) { truncated = true; return }
-        if (masked(element) || (!args.includeCanvas && element.matches('canvas'))) cover(element)
-        if (element.shadowRoot) walk(element.shadowRoot)
+    let generatedContent = false
+    const cover = (box: DOMRect): void => {
+      if (!box.width || !box.height) return
+      if (rectangles.length >= limit) { truncated = true; return }
+      rectangles.push({ x: box.x, y: box.y, width: box.width, height: box.height })
+    }
+    // Generated text can paint anywhere, without exposing a DOM range or a box of its own.
+    const generated = (element: Element, pseudo: string): boolean => {
+      const style = getComputedStyle(element, pseudo)
+      return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0
+        && !/^(?:none|normal|""|''|)$/.test(style.content)
+    }
+
+    // Follow the rendered tree. In particular, a public host's light children may be projected
+    // into a private slot. Visit them there, with the slot's protection, including assigned text.
+    const pending: { node: Node; protect: boolean }[] = [{ node: document.documentElement, protect: false }]
+    let visited = 0
+    while (pending.length && !truncated) {
+      const { node, protect } = pending.pop()!
+      if (++visited > limit) { truncated = true; break }
+      if (node instanceof Text && protect && node.data.trim()) {
+        // Text can overflow even a nonempty parent. A display:contents parent has no box at all.
+        range.selectNodeContents(node)
+        const boxes = range.getClientRects()
+        if (boxes.length > limit - rectangles.length) { truncated = true; break }
+        for (const box of boxes) cover(box)
+      }
+      if (!(node instanceof Element)) continue
+      // content-visibility:hidden need not suppress children of a boxless element.
+      if (getComputedStyle(node).display === 'none') continue
+      if (node.childNodes.length > limit) { truncated = true; break }
+      const privateNode = protect || masked(node) || (!args.includeCanvas && node.matches('canvas'))
+      if (privateNode) {
+        cover(node.getBoundingClientRect())
+        if (generated(node, '::before') || generated(node, '::after')) {
+          // Both mask-state rechecks compare truncated, even if the host's box stayed unchanged.
+          generatedContent = true
+          truncated = true
+          break
+        }
+      }
+      const assigned = node instanceof HTMLSlotElement ? node.assignedNodes() : null
+      const children = assigned?.length ? assigned : (node.shadowRoot ?? node).childNodes
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i]!
+        if (child instanceof Element && overlays.has(child)) continue
+        if (visited + pending.length >= limit) { truncated = true; break }
+        pending.push({ node: child, protect: privateNode })
       }
     }
-    walk(document)
-    const geometry = { viewport: { width: innerWidth, height: innerHeight }, rectangles, scrollX, scrollY, truncated }
-    if (!install) return geometry
+    const geometry = { viewport: { width: innerWidth, height: innerHeight }, rectangles, scrollX, scrollY, truncated, generatedContent }
+    if (!install || truncated) return geometry
+    // Measure the entire layout before adding any overlays. Tiny fragments must not spill labels into public content.
+    for (const box of rectangles) {
+      const mask = document.createElement('div')
+      mask.style.cssText = `position:fixed!important;left:${box.x}px!important;top:${box.y}px!important;width:${box.width}px!important;height:${box.height}px!important;background:#111!important;z-index:2147483647!important;pointer-events:none!important;opacity:1!important;overflow:hidden!important;margin:0!important;padding:0!important;border:0!important;`
+      document.documentElement.append(mask)
+      reader.masks.push(mask)
+    }
     // Current rectangles cannot cover secrets in an older layout. Require a paint
     // before capture, and fail closed if an occluded page cannot confirm it.
     return new Promise(resolve => {
