@@ -115,6 +115,15 @@ function parseRemoteOrigin(rawOrigin: string): {
   return null
 }
 
+// SSH endpoints whose public PR pages use a different hostname. Never rewrite a Git remote.
+const reviewWebHosts = new Map([
+  ['ssh.github.com:443', 'github.com'],
+  ['altssh.gitlab.com:443', 'gitlab.com'],
+  ['altssh.bitbucket.org:443', 'bitbucket.org'],
+  ['ssh.bitbucket.org', 'bitbucket.org'],
+  ['ssh.bitbucket.org:22', 'bitbucket.org'],
+])
+
 /** Check the URL independently: the evidence endpoint takes its repository path from origin when both are supplied. */
 export function reviewOriginMatchesPull(origin: string, prUrl: string, number: number, mode: 'strict' | 'allow-custom-path' = 'strict'): boolean {
   let url: URL
@@ -135,7 +144,8 @@ export function reviewOriginMatchesPull(origin: string, prUrl: string, number: n
       && webPath === azure[1] + '/' + azure[2] + '/_git/' + azure[3]
   }
   if (remote.scheme === 'ssh') {
-    if (remote.hostname !== url.hostname) return false // SSH and web ports are independent.
+    const webHost = reviewWebHosts.get(remote.host)
+    if (webHost ? url.origin !== 'https://' + webHost : remote.hostname !== url.hostname) return false
   } else if (remote.scheme + ':' !== url.protocol || remote.host !== url.host) return false
   if (webPath === clonePath) return true
 

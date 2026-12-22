@@ -12437,6 +12437,9 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   assert.match(await refused('https://bitbucket.org/other/repo/pull-requests/42'), /does not match/)
   assert.deepEqual(await start('https://bitbucket.org/owner/repo/pull-requests/42'), [])
   for (const [origin, url] of [
+    ['ssh://git@ssh.github.com:443/proj/repo.git', 'https://github.com/proj/repo/pull/42'],
+    ['ssh://git@altssh.gitlab.com:443/proj/repo.git', 'https://gitlab.com/proj/repo/-/merge_requests/42'],
+    ['ssh://git@altssh.bitbucket.org:443/proj/repo.git', 'https://bitbucket.org/proj/repo/pull-requests/42'],
     ['git@ssh.dev.azure.com:v3/org/proj/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],
     ['https://bitbucket.example.com/scm/proj/repo.git', 'https://bitbucket.example.com/projects/PROJ/repos/repo/pull-requests/42/overview'],
   ] as const) {

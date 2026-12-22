@@ -82,6 +82,8 @@ test('verified local meetings require exactly one trusted clone with the commit 
   assert.equal(await localMeetingCheckout({ ...options, projects: () => [] }, revision), 'no-project')
   assert.equal(await localMeetingCheckout(options, { ...revision, repository: identity + 'Other' }), 'mismatch')
   assert.equal(await localMeetingCheckout(options, revision), 'commit') // present as HEAD only
+  assert.equal(await chooseWslCheckout(options, revision, [revision.head]), 'ambiguous-fetch')
+  assert.match(checkoutHelp('ambiguous-fetch'), /Fetch the required commits in one clone/)
   f.plain(second, 'update-ref', 'refs/remotes/origin/main', revision.head)
   const selected = await localMeetingCheckout(options, revision)
   assert.ok(typeof selected !== 'string')

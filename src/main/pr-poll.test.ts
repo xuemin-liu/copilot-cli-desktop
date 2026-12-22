@@ -1007,6 +1007,21 @@ test('pr-seat-receipt.mjs stops at its deadline when the desktop never answers, 
   }
 })
 
+test('alternate SSH clone endpoints match only the canonical PR host, project and number', () => {
+  for (const [host, url] of [
+    ['ssh.github.com:443', 'https://github.com/owner/repo/pull/42'],
+    ['altssh.gitlab.com:443', 'https://gitlab.com/owner/repo/-/merge_requests/42'],
+    ['altssh.bitbucket.org:443', 'https://bitbucket.org/owner/repo/pull-requests/42'],
+    ['ssh.bitbucket.org:22', 'https://bitbucket.org/owner/repo/pull-requests/42'],
+  ] as const) {
+    const origin = 'ssh://git@' + host + '/owner/repo.git'
+    assert.ok(reviewOriginMatchesPull(origin, url, 42), origin)
+    for (const wrong of [url.replace('owner', 'other'), url.replace('/repo/', '/other/'), url.replace('https://', 'https://other.'), url.replace('42', '43')]) {
+      assert.equal(reviewOriginMatchesPull(origin, wrong, 42, 'allow-custom-path'), false, wrong)
+    }
+  }
+})
+
 test('reviewer PR URLs match Azure Repos and Bitbucket Data Center clone transports by project and repository', () => {
   for (const [origin, url] of [
     ['git@ssh.dev.azure.com:v3/org/proj/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],

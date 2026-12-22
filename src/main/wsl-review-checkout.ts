@@ -27,7 +27,7 @@ interface CheckoutOptions {
 // workspace matches without reading its origin, so do not claim that it does.
 const problems = ['no-project', 'root', 'git', 'head', 'mismatch', 'origin', 'trust', 'credentials'] as const
 type CandidateProblem = typeof problems[number]
-export type CheckoutProblem = CandidateProblem | 'changed' | 'commit' | 'cancelled' | 'ambiguous'
+export type CheckoutProblem = CandidateProblem | 'changed' | 'commit' | 'cancelled' | 'ambiguous' | 'ambiguous-fetch'
 
 export function checkoutHelp(problem: CheckoutProblem): string {
   switch (problem) {
@@ -42,6 +42,7 @@ export function checkoutHelp(problem: CheckoutProblem): string {
     case 'changed': return 'The approved Windows project or its Git settings changed. Check the clone and start again.'
     case 'commit': return 'Desktop could not verify the WSL commit on an origin branch. Push it to an origin branch, check Windows Git access and fetch the branch in the matching clone.'
     case 'cancelled': return 'This session ended.'
+    case 'ambiguous-fetch': return 'Several Windows projects match this origin. Fetch the required commits in one clone or keep only one matching project open so Desktop can fetch there.'
     case 'ambiguous': return 'Several Windows projects have this origin and commit. Keep one matching clone open in Desktop.'
   }
 }
@@ -113,7 +114,7 @@ async function selectCheckout(options: CheckoutOptions, revision: WslRevision,
   if (selected) return await sameWslCheckout(options, selected) ? selected : 'changed'
   if (!candidates.length) return reason
   if (!allowFetch) return 'commit'
-  return candidates.length === 1 ? candidates[0]! : 'ambiguous'
+  return candidates.length === 1 ? candidates[0]! : 'ambiguous-fetch'
 }
 
 export async function sameWslCheckout(options: CheckoutOptions, approved: WslCheckout): Promise<boolean> {
