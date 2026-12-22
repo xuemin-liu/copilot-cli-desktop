@@ -886,7 +886,80 @@ test('close summary refresh discovers a delayed Codex session before the next po
   assert.deepEqual(claims, [id])
 })
 
-test('PTY stop captures a Codex or Copilot worktree ID written between polls', async t => {
+for (const outcome of ['exit', 'stop', 'skip', 'error', 'disabled']) test('final discovery during ' + outcome + ' preserves event order', async () => {
+  const pty = new FakePty()
+  pty.pid = 0
+  let complete!: (id: string) => void
+  const check = new Promise<string>(resolve => { complete = resolve })
+  let checks = 0
+  const session = new PtySession({
+    file: 'codex', args: [], cwd: '.', spawnPty: fakeSpawnPty(pty),
+    discoverOnExit: () => outcome !== 'disabled',
+    sessionIdDiscovery: {
+      ready: async () => {}, find: async () => null, cancel() {},
+      check: async () => { checks++; if (outcome === 'error') throw new Error('missing'); return check },
+    },
+  })
+  await session.start()
+  const events: string[] = []
+  session.on('session-id', id => events.push(id))
+  session.on('exit', exit => events.push(exit.expected ? 'expected' : 'unexpected'))
+  const exited = once(session, 'exit')
+  const stopping = outcome === 'stop' ? session.stop() : null
+  pty.emit('exit', { exitCode: 1 })
+  const restarting = outcome === 'skip' ? session.stop({ skipDiscovery: true }) : null
+  complete('found')
+  await Promise.all([exited, stopping, restarting])
+  assert.equal(checks, outcome === 'disabled' ? 0 : 1)
+  assert.deepEqual(events, outcome === 'stop' ? ['found', 'expected'] : outcome === 'exit' ? ['found', 'unexpected'] : ['unexpected'])
+  assert.equal(session.status, stopping || restarting ? 'completed' : 'crashed')
+  assert.equal(session.monitorDiagnostic, null)
+  assert.deepEqual(pty.killed, [])
+})
+
+for (const stopFirst of [false, true]) for (const hit of [false, true]) test(
+  (stopFirst ? 'stop then exit' : 'exit') + ' joins a pending worktree listing and rescans only after a miss: ' + hit, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pty-exit-poll-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = '12345678-1234-4321-8765-123456789abc'
+  const worktreeName = 'desktop-tests-abc123'
+  let listed!: () => void, release!: () => void
+  const listing = new Promise<void>(resolve => { listed = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  let scans = 0
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: root, spawnPty: fakeSpawnPty(pty),
+    discoverSessionIdFromStore: {
+      root, worktreeName, launchCwd: root, since: Date.now(),
+      listSessions: async () => {
+        if (++scans === 1) return new Set()
+        if (scans === 2) { listed(); await held; if (!hit) return new Set() }
+        return new Set([id])
+      },
+    },
+  })
+  await session.start()
+  await listing
+  await mkdir(join(root, id))
+  await writeFile(join(root, id, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: join(root, worktreeName) } },
+  }) + '\n')
+  const exited = once(session, 'exit')
+  const events: string[] = []
+  session.on('session-id', value => events.push(value))
+  session.on('exit', () => events.push('exit'))
+  const stopping = stopFirst ? session.stop() : null
+  pty.emit('exit', { exitCode: 0 })
+  release()
+  await Promise.all([exited, stopping])
+  assert.deepEqual(events, [id, 'exit'])
+  assert.deepEqual(pty.killed, [])
+  assert.equal(session.lastSessionId, id)
+  assert.equal(session.monitorDiagnostic, null)
+  assert.equal(scans, hit ? 2 : 3)
+})
+
+for (const event of ['stop', 'exit']) test('PTY ' + event + ' captures a Codex or Copilot worktree ID written between polls', async t => {
   for (const cli of ['codex', 'copilot'] as const) await t.test(cli, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pty-final-store-check-'))
     const id = '12345678-1234-4321-8765-123456789abc'
@@ -904,7 +977,7 @@ test('PTY stop captures a Codex or Copilot worktree ID written between polls', a
     const pty = new FakePty()
     pty.pid = 0
     const session = new PtySession({ file: cli, args: [], cwd, spawnPty: fakeSpawnPty(pty),
-      sessionIdDiscovery: discovery, forceKillTimeoutMs: 50 })
+      sessionIdDiscovery: discovery, discoverOnExit: () => true, forceKillTimeoutMs: 50 })
     try {
       await session.start()
       await polled
@@ -921,7 +994,12 @@ test('PTY stop captures a Codex or Copilot worktree ID written between polls', a
         }) + '\n')
       }
       assert.equal(session.lastSessionId, null)
-      await session.stop()
+      if (event === 'stop') await session.stop()
+      else {
+        const exited = once(session, 'exit')
+        pty.emit('exit', { exitCode: 0 })
+        await exited
+      }
       assert.equal(session.lastSessionId, id)
     } finally {
       resume()

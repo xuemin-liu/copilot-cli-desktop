@@ -104,6 +104,7 @@ interface Harness {
   countBrowserSnapshots(resource: string): { count: number }
   /** What the next capability recheck finds, in place of asking a real CLI. Returns how many rechecks ran. */
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
+  holdDiscovery(tabId: string, wait: Promise<void>): void
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
   mockSwitchClis(): { writes: string[]; ids: string[]; text: string; owned: boolean }
@@ -736,6 +737,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           activityChanged(tabId) { managedTabs.get(tabId).session.emit('activity-detail', null); },
           countBroadcasts() { const original = broadcastState, calls = { count: 0 }; broadcastState = (...args) => { calls.count++; return original(...args); }; return calls; },
           blockSpawnPlan(work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { await work; return original(...args); }; },
+          holdDiscovery(tabId, wait) {
+            const discovery = managedTabs.get(tabId).session.storeDiscovery
+            const original = discovery.check.bind(discovery)
+            discovery.check = async (...args) => { await wait; return original(...args) }
+          },
           blockSessionStop(tabId,work,started) { const session=managedTabs.get(tabId).session; const original=session.stop.bind(session);session.stop=async()=>{started();await work;return original()}; },
           mockOtherCliForQuotaRestart({ holdQuotaSetup, onQuotaSetupEntered }) {
             otherCliLaunchResolution = async () => ({ kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '2.1.0', error: null, pathAdditions: [] });
@@ -6080,6 +6086,54 @@ test('canceling a close summary aborts generation and an edit after preview wins
   assert.equal((await list())[0]?.status, 'closed')
   assert.equal((await list())[0]?.summary, '')
 }))
+
+async function saveCodexRollout(root: string, id: string) {
+  const date = new Date().toISOString().slice(0, 10)
+  const folder = join(root, 'CODEX_HOME', 'sessions', ...date.split('-'))
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'rollout-' + date + '-' + id + '.jsonl'),
+    JSON.stringify({ type: 'session_meta', payload: { id, cwd: root } }) + '\n')
+}
+
+for (const cli of ['codex', 'antigravity'] as const) test('immediate Restart resumes the conversation first saved at ' + cli + ' exit', () =>
+  switchFixture(async (h, root, profile) => {
+    const { folders } = h.mockOtherCliSideChat()
+    const opened = await h.request('desktop:create-tab', 'new', profile.id, 'Fast exit', { cli })
+    const tab = opened.activeTabId!
+    folders.set(cli + ':' + SOURCE, root)
+    if (cli === 'codex') await saveCodexRollout(root, SOURCE)
+    else {
+      const store = join(root, 'ANTIGRAVITY_GEMINI_DIR', 'antigravity-cli')
+      await mkdir(join(store, 'conversations'), { recursive: true })
+      await writeFile(join(store, 'conversations', SOURCE + '.db'), 'conversation')
+      await writeFile(join(store, 'history.jsonl'), JSON.stringify({ conversationId: SOURCE, workspace: root }) + '\n')
+    }
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.lastSessionId, null)
+    h.spawns[0]!.emitExit()
+    const resumed = await h.request('desktop:restart-tab', tab)
+    assert.equal(resumed.tabs[0]!.lastSessionId, SOURCE)
+    assert.deepEqual(h.spawns[1]!.args.slice(-2), [cli === 'codex' ? 'resume' : '--conversation', SOURCE])
+    await h.flushConfig()
+    const saved = JSON.parse(await readFile(join(root, 'desktop.json'), 'utf8')) as DesktopConfig
+    assert.equal(saved.profiles[0]!.tabs[0]!.lastSessionId, SOURCE)
+  }))
+
+test('an exit scan cannot consume the ID of a Codex peer that opens during discovery', () =>
+  switchFixture(async (h, root, profile) => {
+    const first = (await h.request('desktop:create-tab', 'new', profile.id, 'First', { cli: 'codex' })).activeTabId!
+    let resume!: () => void
+    const wait = new Promise<void>(resolve => { resume = resolve })
+    h.holdDiscovery(first, wait)
+    h.spawns[0]!.emitExit()
+    try {
+      await h.request('desktop:create-tab', 'new', profile.id, 'Second', { cli: 'codex' })
+      await saveCodexRollout(root, SOURCE)
+    } finally { resume() }
+    const tabs = async () => (await h.request('desktop:get-state')).tabs
+    await waitFor(tabs, list => list[0]!.status === 'completed', 'first tab exited')
+    assert.equal((await tabs())[0]!.lastSessionId, null)
+    await waitFor(tabs, list => list[1]!.lastSessionId === SOURCE, 'live peer still claims its own ID')
+  }))
 
 test('close summary requires ownership for fresh Codex tabs and remembers it after exit', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)

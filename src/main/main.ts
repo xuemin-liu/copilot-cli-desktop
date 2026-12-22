@@ -4889,7 +4889,11 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
   const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
-  const session = new PtySession({
+  // The session may become ambiguous while the provider is scanning. Reserve the ID only
+  // if it can still be used, so a surviving tab can discover its own conversation.
+  const claim = (id: string): boolean => session.canClaimDiscovery && claimOtherCliSession(id)
+  const session: PtySession = new PtySession({
+    discoverOnExit: () => !ambiguousCloseSummarySessions.has(session),
     file: resolution.command,
     // Inline mode gives the embedded terminal scrollback. Keep it on the PTY's argv, outside shared Codex config args.
     args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, {
@@ -4908,12 +4912,12 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     processLabel: sessionCliLabel(cli),
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,
-      claim: claimOtherCliSession,
+      claim,
       skipFork: codexSideForkPending,
     }) } : {}),
     ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
       root: antigravityDataRoot(env), cwd,
-      claim: claimOtherCliSession,
+      claim,
       mayClaim: id => canClaimAntigravity(id, session, cwd, env),
     }) } : {}),
     ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
