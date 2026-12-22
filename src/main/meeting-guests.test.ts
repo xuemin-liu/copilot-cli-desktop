@@ -604,6 +604,29 @@ test('two identical relay starts during the sharing question open one meeting, a
   assert.ok(hosts.hosting('tab-a'))
 })
 
+test('overlapping relay starts keep one sharing question across the first deadline and retry', async t => {
+  const { timers, hub, state, hosts, start } = await nativeReview(t)
+  let allow!: () => void
+  state.hold = new Promise(resolve => { allow = resolve })
+  const first = start()
+  timers.advance(1_000)
+  const second = start()
+  timers.advance(19_000) // Only the first call reaches its deadline.
+  const [owner, waiter] = await Promise.all([first, second])
+  assert.match(owner.message, /^Nothing was started yet/)
+  assert.match(waiter.message, /run start again now/)
+  assert.equal(hub.views().length, 0)
+
+  allow()
+  await new Promise(resolve => setImmediate(resolve))
+  const retry = await start()
+  assert.ok(retry.ok, retry.message)
+  assert.equal(state.asked.length, 1, 'the late approval covers the identical retry')
+  assert.equal(hosts.seatOf('tab-a'), state.seats[0])
+  assert.equal(hub.views().length, 1)
+  assert.equal(state.reviewers, 1)
+})
+
 test('a "no" given after the helper stopped waiting still frees the tab, and a late "yes" is kept for the retry', async t => {
   const review = await nativeReview(t)
   const { hub, state, hosts, start } = review
@@ -641,6 +664,28 @@ test('a "no" given after the helper stopped waiting still frees the tab, and a l
   assert.ok(opened.ok, opened.message)
   assert.equal(state.asked.length, asked, 'the answer already given counts')
   assert.equal(hub.views().length, 1)
+})
+
+test('a live relay retry can ask to share after the first caller disconnects while the dialog is busy', async t => {
+  const { root, localReview, owner, state, hosts, start, timers, hub } = await nativeReview(t)
+  const cut = new AbortController()
+  state.answer = 'busy'
+  const first = hosts.start('tab-a', owner, { title: 'Fix login', tag: 'tag-a', folder: root },
+    { topic: 'Review', text: 'Check', localReview }, cut.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  cut.abort()
+  assert.match((await first).message, /^The call was cancelled/)
+  assert.equal(state.asked.length, 0)
+
+  state.answer = true
+  const retry = start()
+  timers.advance(2_000)
+  const opened = await retry
+  assert.ok(opened.ok, opened.message)
+  assert.deepEqual(state.asked, [localReview])
+  assert.equal(hosts.seatOf('tab-a'), state.seats[0])
+  assert.equal(hub.views().length, 1)
+  assert.equal(state.reviewers, 1)
 })
 
 test('a relay start the helper disconnected from, or that waits for its retry, never keeps the tab', async t => {
