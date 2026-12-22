@@ -2,37 +2,52 @@ import type { CopilotResolution, DesktopSessionTab } from './types.js'
 
 const marker = '[REDACTED]'
 const assignment = /\b(?:[A-Z][A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)\s*[:=]\s*/
-const flag = /(?:^|\s)--?(?:api[-_]?key|access[-_]?token|token|secret|password|passwd|private[-_]?key|access[-_]?key)(?:=|\s+)/
+const flag = /(?:^|[\s,;|&])--?(?:api[-_]?key|access[-_]?token|token|secret|password|passwd|private[-_]?key|access[-_]?key)(?:=|\s+)/
 const quotedStart = new RegExp('(?:' + assignment.source + '|' + flag.source + ')([\'"])', 'gim')
 const assignmentValue = new RegExp('(' + assignment.source + ')([^\\s,;&]+)', 'gi')
 const flagValue = new RegExp('(' + flag.source + ')(\\S+)', 'gim')
 
-// Mask quoted spans before consuming unquoted suffixes. Match each key independently so
-// an adjacent assignment or an ambiguous backslash cannot hide the next key from the scan.
-function maskQuotedValues(value: string): string {
-  let result = ''
-  let end = 0
+// Identify fields on the original text. Replacing a quoted value and its suffix first
+// could consume the key of an adjacent secret, leaving its contents unrecognizable.
+function maskFields(value: string): string {
+  const spans: { start: number; end: number }[] = []
   for (const match of value.matchAll(quotedStart)) {
     const quote = match[1]!
     const start = match.index + match[0].length - 1
     let close = start + 1
+    // Each opening quote is unescaped, so the scan stops by the next opener of its kind.
     while (close < value.length && value[close] !== quote) {
       close += value[close] === '\\' ? 2 : 1
     }
-    // Every opening quote is unescaped, so each scan stops by the next opener of its kind.
-    // A shell single quote can close after a literal backslash. Keep the following flag
-    // separate even if its opening quote looked like the end of the previous secret.
-    if (start === end - 1 && value[match.index - 1] === quote && value[match.index - 2] === '\\') {
-      result += match[0].slice(0, -1) + marker
-    } else if (start >= end) {
-      result += value.slice(end, start) + marker
-    }
     if (close >= value.length) {
       const lineEnd = value.indexOf('\n', start)
-      end = Math.max(end, lineEnd < 0 ? value.length : lineEnd)
+      spans.push({ start, end: lineEnd < 0 ? value.length : lineEnd })
     } else {
-      end = Math.max(end, close + 1)
+      spans.push({ start, end: close + 1 })
     }
+  }
+  for (const field of [
+    /("(?:apiKey|accessToken|token|secret|password|privateKey)"\s*:\s*")(?:[^"\\]|\\[\s\S])*/gi,
+    /\b(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi,
+    /\b(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+/gi,
+    /\b((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/gi,
+    /([?&](?:api[_-]?key|access[_-]?token|token)=)[^&#\s]*/gi,
+    /(https?:\/\/)[^@\s/]+(?=@)/gi,
+    // A patch can contain megabytes on a single line. Scan a possible URI scheme once, instead
+    // of retrying its entire suffix at every letter. Preserve any punctuation preceding it.
+    /(?<![a-z0-9+.-])([0-9+.-]*[a-z][a-z0-9+.-]*:\/\/)[^@\s/:]*:[^@\s/]*(?=@)/gi,
+  ]) {
+    for (const match of value.matchAll(field)) {
+      spans.push({ start: match.index + match[1]!.length, end: match.index + match[0].length })
+    }
+  }
+  // A literal backslash before a closing quote can also look like an escape. Mask
+  // the union of overlapping values rather than trusting either interpretation.
+  let result = ''
+  let end = 0
+  for (const span of spans.sort((a, b) => a.start - b.start)) {
+    if (span.start >= end) result += value.slice(end, span.start) + marker
+    end = Math.max(end, span.end)
   }
   return result + value.slice(end)
 }
@@ -44,18 +59,9 @@ function maskValue(_match: string, prefix: string, value: string): string {
 }
 
 export function redactDiagnosticText(value: string): string {
-  return maskQuotedValues(value)
+  return maskFields(value)
     .replace(assignmentValue, maskValue)
     .replace(flagValue, maskValue)
-    .replace(/("(?:apiKey|accessToken|token|secret|password|privateKey)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"')
-    .replace(/\b(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, '$1[REDACTED]')
-    .replace(/\b(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+/gi, '$1[REDACTED]')
-    .replace(/\b((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]')
-    .replace(/([?&](?:api[_-]?key|access[_-]?token|token)=)[^&#\s]*/gi, '$1[REDACTED]')
-    .replace(/(https?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
-    // A patch can contain megabytes on a single line. Scan a possible URI scheme once, instead
-    // of retrying its entire suffix at every letter. Preserve any punctuation preceding it.
-    .replace(/(?<![a-z0-9+.-])([0-9+.-]*[a-z][a-z0-9+.-]*:\/\/)[^@\s/:]*:[^@\s/]*@/gi, '$1[REDACTED]@')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[REDACTED]')
     .replace(/\bgh[opsur]_[A-Za-z0-9]{16,}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED]')

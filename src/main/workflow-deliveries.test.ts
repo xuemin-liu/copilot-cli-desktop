@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity } from './workflow-deliveries.js'
+import { WorkflowStore } from './workflow-store.js'
 import {DatabaseSync} from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
 
@@ -42,7 +43,7 @@ test('a literal trailing backslash on a shell argument does not expose the next 
   try {
     const delivery = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'follow-up', revision: '1',
       text: "tool --password 'test\\' --secret 'my example value'" })
-    const expected = 'tool --password [REDACTED] --secret [REDACTED]'
+    const expected = 'tool --password [REDACTED]'
     assert.equal(delivery.text, expected)
     const db = new DatabaseSync(path, { readOnly: true })
     try {
@@ -52,6 +53,50 @@ test('a literal trailing backslash on a shell argument does not expose the next 
     journal = new WorkflowDeliveries(path)
     assert.equal(journal.get(delivery.id)?.text, expected)
   } finally { journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('adjacent headers and JSON are masked before a preceding value can hide their keys', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-adjacent-'))
+  const deliveries = join(dir, 'deliveries.sqlite')
+  const tasks = join(dir, 'tasks.sqlite')
+  let journal = new WorkflowDeliveries(deliveries)
+  let store = new WorkflowStore(tasks)
+  const cases = [
+    "TOKEN='test\\' curl -H 'Authorization: Bearer private-bearer'",
+    "tool --password 'test\\' -H 'Authorization: Basic cHJpdmF0ZQ=='",
+    "TOKEN='test\\' curl -H 'Cookie: session=private-cookie'",
+    "tool --password 'test\\' curl --data '{\"password\":\"my private-json\"}'",
+    'TOKEN="C:\\temp\\" curl -H "Authorization: Bearer private-bearer"',
+    'TOKEN=\'a\'{"password": "private-json"}',
+    '--token "a"{"password": "private-json"}',
+    "TOKEN='a'|Authorization: Bearer private-bearer",
+    "TOKEN='a'|Authorization: Basic cHJpdmF0ZQ==",
+    "TOKEN='a'|Cookie: session=private-cookie",
+    "TOKEN='a'|https://user:abc,private-password@host",
+  ]
+  const unsafe = /private-|cHJpdmF0ZQ==/
+  try {
+    for (const [i, text] of cases.entries()) {
+      const sessionId = '11111111-1111-4111-8111-' + String(i).padStart(12, '0')
+      const delivery = journal.enqueue({ sessionId, scope: 'scope', source: 'follow-up', revision: '1', text })
+      const task = store.submitted(sessionId, 'project', text)
+      assert.doesNotMatch(delivery.text, unsafe)
+      assert.doesNotMatch(task.request, unsafe)
+      assert.ok(delivery.text.includes('[REDACTED]'))
+    }
+    for (const [path, sql] of [[deliveries, 'SELECT body FROM deliveries'], [tasks, 'SELECT value FROM tasks']] as const) {
+      const db = new DatabaseSync(path, { readOnly: true })
+      try { assert.doesNotMatch(JSON.stringify(db.prepare(sql).all()), unsafe) } finally { db.close() }
+    }
+    journal.close()
+    journal = new WorkflowDeliveries(deliveries)
+    store.close()
+    store = new WorkflowStore(tasks)
+    for (const rows of [journal.list(), store.list()]) {
+      assert.equal(rows.length, cases.length)
+      assert.doesNotMatch(JSON.stringify(rows), unsafe)
+    }
+  } finally { store.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
 })
 
 test('legacy receipts for GitHub owner batch survive migration and remain ordinary sources',async()=>{

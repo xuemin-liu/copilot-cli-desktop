@@ -24,7 +24,7 @@ test('quoted secrets and already masked values preserve surrounding punctuation 
     ["--password 'a\\'b c']),", '--password [REDACTED]]),'],
     ["TOKEN='a'|PASSWORD='my example value'", 'TOKEN=[REDACTED]'],
     ["TOKEN='a'PASSWORD='my,example,value'", 'TOKEN=[REDACTED]'],
-    ["tool --password 'test\\' --secret 'my example value'", 'tool --password [REDACTED] --secret [REDACTED]'],
+    ["tool --password 'test\\' --secret 'my example value'", 'tool --password [REDACTED]'],
     ['https://example.com/?token="abc"#frag', 'https://example.com/?token=[REDACTED]'],
   ] as const) {
     assert.equal(redactDiagnosticText(input), expected)
@@ -38,6 +38,12 @@ test('partial masks and attached credentials are masked through the actual delim
   }
   for (const value of ['[REDACTED],more', '[REDACTED]&more', '"a b",more', '"a b"more']) {
     assert.equal(redactDiagnosticText('--token ' + value), '--token [REDACTED]')
+  }
+  for (const separator of [',', ';', '|', '&']) {
+    const input = "TOKEN='one'" + separator + '--token "two private words"'
+    const masked = redactDiagnosticText(input)
+    assert.doesNotMatch(masked, /one|two|private|words/)
+    assert.equal(redactDiagnosticText(masked), masked)
   }
   const long = '.'.repeat(500_000)
   assert.equal(redactDiagnosticText('token=[REDACTED]' + long + 'x'), 'token=[REDACTED]')
