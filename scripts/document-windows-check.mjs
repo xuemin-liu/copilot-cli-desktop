@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BrowserWindow, webContents } from 'electron'
+import { ProjectToolService } from '../dist/src/main/project-tools.js'
 
 export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows, p1, p2, workspace, directory }) {
   const state = () => ui('window.copilotDesktop.getState()')
@@ -195,22 +196,52 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await invoke(win, 'unloadTab', secondId)
   assert.equal(toolWindows().length, 1)
   await action(again, { type: 'close', id: terminal.id })
-  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab.
-  for (const message of ['first moved draft', 'second moved draft']) {
+  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab,
+  // including when tools-changed renders before the promote IPC reply resolves.
+  for (const [index, message] of ['first moved draft', 'second moved draft'].entries()) {
     const id = (await project(again)).activeId
-    await run(again.webContents, `(() => {
-      ${typeDraft(message)}
-      document.querySelector('[title="Move this tab to the shared workspace"]').click()
-    })()`)
-    await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
-    assert.equal((await project(win)).activeId, id)
-    assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
-    assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
-    await action(again, { type: 'add', kind: 'git' })
-    await until(box, 'new session Git tab', again.webContents)
-    assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
-    await action(win, { type: 'close', id })
-    await until(`!${box}`, 'workspace Git tab closed')
+    const holdReply = index === 1
+    const originalAction = ProjectToolService.prototype.action
+    let releasePromote
+    let promoteReplyHeld = false
+    if (holdReply) {
+      const holdPromise = new Promise(resolve => { releasePromote = resolve })
+      ProjectToolService.prototype.action = async function (profileId, request, actor) {
+        const result = await originalAction.call(this, profileId, request, actor)
+        if (request?.type === 'promote' && request.id === id) {
+          promoteReplyHeld = true
+          await holdPromise
+        }
+        return result
+      }
+    }
+    try {
+      await run(again.webContents, `(() => {
+        ${typeDraft(message)}
+        document.querySelector('[title="Move this tab to the shared workspace"]').click()
+      })()`)
+      await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
+      assert.equal((await project(win)).activeId, id)
+      assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
+      assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
+      if (holdReply) {
+        await waitFor(() => promoteReplyHeld, 'promote IPC reply held after tools-changed')
+        await waitFor(async () => await run(again.webContents, `(() => {
+          const hosts = [...document.querySelectorAll('.tool-git-host')]
+          return hosts.length === 1 && hosts[0].hidden === true
+        })()`), 'departing Git host hidden while promote reply is still pending', again.webContents)
+        releasePromote()
+        await waitFor(async () => (await run(again.webContents, 'document.querySelectorAll(".tool-git-host").length')) === 0, 'moved Git view removed after held reply resolves', again.webContents)
+      }
+      await action(again, { type: 'add', kind: 'git' })
+      await until(box, 'new session Git tab', again.webContents)
+      assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
+      await action(win, { type: 'close', id })
+      await until(`!${box}`, 'workspace Git tab closed')
+    } finally {
+      ProjectToolService.prototype.action = originalAction
+      releasePromote?.()
+    }
   }
   await shortcut(again, 'W')
   await waitFor(() => again.isDestroyed(), 'close shortcut closes the window')

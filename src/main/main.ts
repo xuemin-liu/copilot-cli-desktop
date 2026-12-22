@@ -1161,7 +1161,7 @@ async function toggleBrowserGit(pageId: number): Promise<void> {
       if (actor) await projectTools().action(page.profileId, { type: 'add', kind: 'git' }, actor)
       return
     }
-  } else if (multipleDocuments && page.profileId !== desktopConfig.activeProfileId) {
+  } else if (!page.global && multipleDocuments && page.profileId !== desktopConfig.activeProfileId) {
     await activateProfile(page.profileId)
     if (desktopConfig.activeProfileId !== page.profileId) return
   }
