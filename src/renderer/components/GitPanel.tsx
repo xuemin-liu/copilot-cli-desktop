@@ -92,7 +92,7 @@ type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
 type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
-interface RepoFeedback { area: FeedbackArea; notice?: string; error?: string; warning?: string | undefined; output?: string }
+interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
   repoId: string
@@ -1332,6 +1332,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const toggleAmend = (on: boolean): void => {
     if (!repo || (on && (!repo.headOid || repo.statusLoaded === false || repo.state !== 'ready'))) return
     const next = on && repo.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
+    if (on && feedback?.amendLost) {
+      const { amendLost: _lost, ...previous } = feedback
+      updateFeedback(repo.id, previous)
+    }
     setAmend(next ? { repoId: repo.id, target: next } : null)
     setHooks(null)
     amendPrefill.current = message.trim() === '' ? next : null
@@ -1351,12 +1355,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (!amend || !amendLost || operation !== null) return
     setAmend(current => current === amend ? null : current)
     setHooks(null)
-    const error = amendLostMessage(amendLost)
     setFeedbackByRepo(current => {
       const previous = current.get(amend.repoId)
+      // Keep the write result in its own tab. Show one cancellation alongside the draft in Changes.
       const next: RepoFeedback = previous && (previous.area === 'branch' || previous.area === 'sync')
-        ? { ...previous, warning: [previous.warning, error].filter(Boolean).join(' ') }
-        : { area: 'commit', error }
+        ? { ...previous, amendLost }
+        : { area: 'commit', amendLost }
       return new Map(current).set(amend.repoId, next)
     })
   }, [amend, amendLost, operation])
@@ -1377,6 +1381,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         <button type="button" onClick={cancelWrite}>Cancel</button>
         <GitOutput text={progress} live />
       </div>
+    }
+    if (area === 'commit' && feedback?.amendLost) {
+      return <GitFeedback feedback={{ area, error: amendLostMessage(feedback.amendLost) }} />
     }
     return feedback?.area === area && (feedback.notice || feedback.error || feedback.warning || feedback.output)
       ? <GitFeedback key={repoId} feedback={feedback} /> : null
