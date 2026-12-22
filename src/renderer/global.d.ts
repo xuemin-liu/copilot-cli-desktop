@@ -291,6 +291,7 @@ export interface CopilotDesktopBridge {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences {
+  unattendedReviews: { profileId: string; scope: 'root' | 'worktrees' }[]
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -351,6 +352,7 @@ export interface CopilotDesktopSettingsBridge {
   setLaunchAtLogin(enabled: boolean): Promise<DesktopSettingsSnapshot>
   clearSharedBrowserData(): Promise<void>
   clearBrowserHistory(): Promise<void>
+  unattendedReview(id: string, enabled: boolean): Promise<DesktopSettingsSnapshot>
   clearMeetingPermissions(): Promise<void>
   updateWorkspaceDefaults(edit: DefaultsEdit): Promise<DesktopSettingsSnapshot>
   updateWorkspaceProfile(

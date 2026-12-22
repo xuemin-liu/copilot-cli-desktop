@@ -25,7 +25,8 @@ import { createContinuation, verifyContinuation, type SwitchDestination } from '
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { askLocalSharing, checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey, wslLocalRosterProblem } from './wsl-local-review.js'
-import { verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
+import { unattendedCheckout, verifiedLocalCheckout, checkoutChoice, checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, meetingCheckoutChoices, pinWslReview, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
+import { wslReviewDialog } from './wsl-review-dialog.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
@@ -6716,7 +6717,8 @@ interface WslReviewPin {
   commit: string | null
   checkout?: WslCheckout
   postsReason?: string
-  local?: { selection: string; first: LocalReview; current(): boolean }
+  local?: { selection: string; current(): boolean }
+  review?: { share: boolean; current(): boolean; unattended?: boolean }
 }
 
 interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
@@ -6738,6 +6740,64 @@ function meetingCapacityError(count: number, used: number): string | null {
   return null
 }
 
+/** The Ask switch pauses automation. It is intentionally outside the saved fingerprint. */
+function reviewSettings(profile: WorkspaceProfile, roster?: MeetingRoster): string {
+  const input = [workspaceReviewerList(profile, desktopConfig.reviewerEntries), profile.launch, profile.otherCli,
+    profile.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider, roster]
+  return createHash('sha256').update(JSON.stringify(input, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)).digest('hex')
+}
+
+async function configureUnattendedReview(profile: WorkspaceProfile, owner: BrowserWindow): Promise<void> {
+  const target = profile.wsl!
+  const grants = meetingGrants()
+  const snapshot = reviewSettings(profile)
+  const live = grants.guard(() => {
+    const p = desktopConfig.profiles.find(p => p.id === profile.id)
+    return !owner.isDestroyed() && !!p?.wsl && wslKey(p.wsl) === wslKey(target) && reviewSettings(p) === snapshot
+  })
+  const revision = await readMeetingRevision(profile)
+  if (typeof revision === 'string') throw new Error(revision)
+  const runner = await meetingGitRunner()
+  if (!runner) throw new Error(checkoutHelp('git'))
+  const options = { ...wslCheckoutOptions(runner, live), meeting: true }
+  const matches = await meetingCheckoutChoices(options, revision)
+  const checkout = matches[0]
+  if (!checkout || matches.length !== 1) throw new Error('Open exactly one trusted Windows workspace with this origin, then try again.')
+  const current = grants.reviewGuard(profile.id, checkout.id, live)
+  const roster = await meetingRoster(profile)
+  const settings = reviewSettings(profile, roster)
+  const scope = [
+    'All four CLIs can review without Desktop approval prompts. Copilot needs a new user message for each new review. Claude Code, Codex, Antigravity and their helper processes can start multiple reviews without another message.',
+    'Reviewers and model providers receive posts and requested Git patches, including new files and verified snapshots. Desktop keeps local records. Patches may contain secrets.',
+    'The host may send further changes, retry reviewers and close the meeting. Fixes need separate authorization.',
+    'Each review uses the Linux commit already on an origin branch in this Windows checkout. No fetch.',
+    revision.repository, checkout.project,
+    ...(checkout.privateHistory ? ['Each reviewer gets a private copy of the commit history.'] : []),
+    'Including worktrees also allows current and future Git worktrees verified for this workspace. Turn Ask on to pause automation.',
+  ].join('\n')
+  const detail = meetingReviewerConsentDetail({ ...roster, allowAllFlags: MEETING_ALLOW_ALL_FLAGS,
+    commit: null, projectPath: '', hasChanges: true, wslScope: scope })
+  const response = await queueReviewerDecision(async () => {
+    if (!current()) return 0
+    const answer = await dialog.showMessageBox(owner, {
+      type: 'question', title: 'WSL review permissions', message: 'Allow unattended reviews with these reviewers?',
+      detail: workspaceLabel(profile) + '\n\n' + detail, defaultId: 0, cancelId: 0, noLink: true,
+      buttons: ['Don’t allow', 'This folder', 'Folder and worktrees'],
+    })
+    return answer.response
+  })
+  if (response !== 1 && response !== 2) return
+  const latest = await readMeetingRevision(profile)
+  if (!current() || !matchesLocalRevision(latest, revision) || settings !== reviewSettings(profile, await meetingRoster(profile))
+    || !await sameWslCheckout({ ...options, current }, checkout) || !current()) {
+    throw new Error('The project or review settings changed. Try again.')
+  }
+  await grants.setUnattended(profile.id, { profileId: profile.id, workspace: wslKey(target), repository: revision.repository,
+    ...checkoutChoice(checkout), settings, scope: response === 2 ? 'worktrees' : 'root' }, current)
+}
+
 interface WslReviewerApproval {
   request: string
   roster: MeetingRoster
@@ -6752,12 +6812,12 @@ function wslReviewerDetail(approval: WslReviewerApproval, projectPath = '', comm
 
 async function approveWslCheckout(profile: WorkspaceProfile, revision: WslRevision,
   commits: string[], purpose: string, current: () => boolean,
-  context: { required?: WslCheckout | undefined; meeting?: boolean; approval?: WslReviewerApproval; remember?: () => void } = {}): Promise<WslCheckout | CheckoutProblem> {
+  context: { required?: WslCheckout | undefined; approval?: WslReviewerApproval } = {}): Promise<WslCheckout | CheckoutProblem> {
   const runner = await meetingGitRunner()
   if (!runner) return 'git'
   if (!current()) return 'cancelled'
   const { required } = context
-  const options = { ...wslCheckoutOptions(runner, current), meeting: !!context.meeting }
+  const options = wslCheckoutOptions(runner, current)
   const approved = await chooseWslCheckout(options, revision, async candidate => {
     if (required && (candidate.id !== required.id || candidate.project !== required.project || candidate.origin !== required.origin)) return false
     const message = 'Use this Windows checkout for ' + purpose + '?'
@@ -6767,12 +6827,7 @@ async function approveWslCheckout(profile: WorkspaceProfile, revision: WslRevisi
         : 'Windows reviewers run in isolated worktrees at the specified revisions.')
       + '\n\n' + candidate.project + '\n' + (candidate.privateHistory ? candidate.repository : candidate.origin) + '\n' + commits.join('\n')
       + (context.approval ? '\n\n' + wslReviewerDetail(context.approval, candidate.project, revision.head) : '')
-    if (!context.remember) return confirmWslAction(profile, message, detail, current)
-    const choice = await wslQuestion(profile, message, detail
-      + '\n\nAlways allows future Copilot review meetings for this WSL folder and repository to fetch from this Windows origin when Ask is off.',
-    current, ['Don’t allow', 'Allow once', 'Always use and fetch for this folder'])
-    if (choice === 2) context.remember()
-    return choice === 1 || choice === 2
+    return confirmWslAction(profile, message, detail, current)
   })
   if (typeof approved === 'string') return approved
   const pinned = await pinWslReview(options, approved, commits)
@@ -6938,9 +6993,8 @@ function wslAsked(profile: WorkspaceProfile, root: string | undefined): Workspac
 }
 
 /**
- * `root`: the worktree the session runs in, when it is not the workspace's folder. Such a session is asked for every
- * meeting: the permissions saved for the workspace's folder (sharing its changes, using and fetching a Windows
- * checkout) are neither read nor written for it, and no question offers to save one.
+ * Only an explicit unattended grant including worktrees can cover a worktree. Ordinary saved
+ * patch and checkout choices always belong to the workspace root alone.
  */
 function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, intent: WslReviewIntent | undefined, root?: string): WslHost {
   const at: WslSessionFolder = { root, tabId: () => tabForLaunch()?.id }
@@ -6964,19 +7018,16 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       delivery.clear()
       pr.disconnect()
     },
-    approve: async (request, current) => {
+    reviewConsent: request => approved?.request === JSON.stringify(request) && approved.current() ? pin.review : undefined,
+    abandonReview: () => {
+      approved = undefined
+      pin = { project: '', commit: null }
+    },
+    approve: async (request, current, wanted = () => true) => {
       if (request.command === 'pr-reviewers') return pr.approve(request, current)
       if (request.command === 'share-changes') {
-        if (pin.local) {
-          const local = pin.local
-          const opening = approved
-          const active = () => current() && pin.local === local && local.current() && approved === opening && opening?.current() === true
-          return queueReviewerDecision(() => askLocalSharing(request.wanted, active, async () =>
-            await showWslQuestion(asked, 'Share verified Linux changes for this meeting?',
-              'Participants and their model providers receive the staged, unstaged and combined patches plus only the selected new files. '
-              + 'Desktop keeps a local record. This permission covers updated snapshots with the same selection in this meeting.'
-              + selectionDetail(local.first), active, ['Don’t allow', 'Allow']) === 1))
-        }
+        // The relay consumes combined consent only for the approved opening and its pending seat.
+        if (pin.local) return false
         const message = 'Share uncommitted Linux changes with this meeting?'
         if (!reviewPatches || worktree) return confirmWslAction(asked, message,
           'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current(), current)
@@ -7007,7 +7058,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       approved = undefined
       delivery.clear()
       let approval: WslReviewerApproval | undefined
-      let localGuards: ReturnType<typeof localReviewGuards> | undefined
+      let meetingCurrent = meetingGrants().guard(() => !!tabForLaunch())
       const turn = request.reviewers ? intent?.capture(request.prompt.intent, desktopConfig.reviewerStartPrompt) : undefined
       // With Ask off a workspace session uses what was saved for its folder. Nothing is saved for a worktree, so it is asked.
       const quiet = !worktree && turn?.quiet
@@ -7024,8 +7075,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (!live) return false
         const settings = () => {
           const p = workspace()
-          return p && JSON.stringify([workspaceReviewerList(p, desktopConfig.reviewerEntries), p.launch, p.otherCli,
-            p.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider, desktopConfig.reviewerStartPrompt])
+          return p?.wsl && JSON.stringify([wslKey(p.wsl), reviewSettings(p), desktopConfig.reviewerStartPrompt])
         }
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
@@ -7033,9 +7083,9 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         // taken before the roster is read, so permissions cleared during that lookup still end this request.
         let needsTools = true
         if (request.localReview) {
-          localGuards = localReviewGuards(meetingGrants().guard(() => !needsTools || guestMcp.url() !== null), unchanged, turn)
+          meetingCurrent = meetingGrants().guard(() => !!tabForLaunch() && (!needsTools || guestMcp.url() !== null))
         }
-        const valid = localGuards?.opening ?? (turn ? meetingGrants().guard(() => unchanged() && turn.current()) : unchanged)
+        const valid = localReviewGuards(() => meetingCurrent(), unchanged, turn).opening
         const roster = await meetingRoster(live).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
@@ -7070,84 +7120,102 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (approval) {
         const decision = approval
         const active = () => current() && decision.current()
-        if (request.localReview) {
-          if (!localGuards) return false
-          const first = request.localReview
-          if (!await confirmWslAction(asked, 'Look for a Windows checkout for verified local review?',
-            'Desktop will check trusted projects for the Linux origin and commit, without fetching. '
-            + 'You will approve the exact checkout and reviewers before anything is shared.', active)) return false
-          const revision = await readMeetingRevision(profile, at)
-          if (typeof revision === 'string') return revision
-          const runner = await meetingGitRunner()
-          if (!runner || !active()) return false
-          const checkout = await verifiedLocalCheckout(wslCheckoutOptions(runner, active), revision, candidate =>
-            confirmWslAction(asked, 'Approve this Windows checkout and local review team?',
-              candidate.project + '\n' + revision.repository + '\n' + revision.head
-              + (candidate.privateHistory ? '\nEach reviewer gets a private copy of the commit history.' : '')
-              + '\nNo fetch. Fixes stay in WSL and require separate authorization.'
-              + selectionDetail(first) + '\n\n' + wslReviewerDetail(decision, candidate.project, revision.head), active))
-          if (typeof checkout === 'string') return checkout
-          const live = await readMeetingRevision(profile, at)
-          if (!matchesLocalRevision(live, revision)) {
-            return 'The Linux revision changed. Start a new local review.'
-          }
-          if (!active()) return false
-          pin = { project: checkout.project, commit: revision.head, checkout,
-            local: { first, selection: selectionKey(first), current: localGuards.meeting } }
-          return authorize(decision)
-        }
-        const posts = wslReviewerDetail(decision)
-        if (!quiet && request.requireCode) {
-          // The checkout prompt comes after discovery. Ask before even looking through local projects.
-          const labels = decision.roster.reviewers.map(reviewer => reviewer.label).join(', ')
-          const check = await wslQuestion(asked, 'Check for a Windows checkout for this review meeting?',
-            'This review requires code. Desktop will look for a matching Windows project and ask you to approve the exact commit before starting reviewers.'
-            + '\n\nReviewers: ' + labels + '.\n\nTopic: ' + request.topic, active, ['Don’t allow', 'Check for checkout'])
-          if (check !== 1) return false
-        } else if (!quiet) {
-          const mode = await wslQuestion(asked, 'Host a meeting with Desktop reviewers?',
-            'For code, choose Include code… and approve the matching Windows checkout and commit. Restarting this tab ends the meeting.\n\n'
-            + 'If you choose Review posts and patches\n' + posts + '\n\nTopic: ' + request.topic,
-            active, ['Don’t allow', 'Review posts and patches', 'Include code…'])
-          if (mode !== 2) return mode === 1 && authorize(decision)
-        }
-        const fallback = async (reason: string) => {
-          if (!active()) return false
-          if (request.requireCode) return 'Code required. No meeting started. ' + reason
-          if (!quiet && await wslQuestion(asked, 'Review the posts and patches without a checkout?',
-            reason + '\n\nReviewers will start in empty folders and cannot inspect the repository.\n\n' + posts,
-            active, ['Cancel', 'Review posts and patches']) !== 1) return false
-          if (!active()) return false
-          pin.postsReason = reason
-          return authorize(decision)
-        }
+        // The trusted-project scan is local and read-only. Never tell a Linux caller which
+        // Windows check failed, how many candidates matched or whether the person declined.
+        const unavailable = 'No Windows review was approved. Check the trusted projects in Desktop and try again.'
         const revision = await readMeetingRevision(profile, at)
         if (!active()) return false
-        if (typeof revision === 'string') return fallback(revision)
-        let checkout: WslCheckout | CheckoutProblem
-        let remember = false
-        if (quiet) {
-          const runner = await meetingGitRunner()
-          if (!runner) return fallback(checkoutHelp('git'))
-          const saved = await meetingGrants().savedCheckout(profile.wsl!, revision.repository)
-          checkout = await localMeetingCheckout(wslCheckoutOptions(runner, active), revision, saved)
-        } else {
-          checkout = await approveWslCheckout(asked, revision, [revision.head], 'this review meeting', active, {
-            meeting: true, approval, ...(reviewPatches && !worktree ? { remember: () => { remember = true } } : {}),
-          })
+        if (typeof revision === 'string' && request.requireCode) return revision
+        const runner = typeof revision === 'string' ? null : await meetingGitRunner()
+        const options = runner && { ...wslCheckoutOptions(runner, active), meeting: true }
+        if (!active()) return false
+        const ask = async (candidates: WslCheckout[]) => {
+          const dialog = wslReviewDialog(request, revision, candidates, reviewPatches && !worktree)
+          if (!dialog.choices.length) return null
+          const detail = meetingReviewerConsentDetail({ ...decision.roster, allowAllFlags: MEETING_ALLOW_ALL_FLAGS,
+            commit: null, projectPath: '', hasChanges: decision.hasChanges, wslScope: dialog.scope })
+          const response = await queueReviewerDecision(() => wanted()
+            ? showWslQuestion(asked, dialog.message, 'Topic: ' + request.topic + '\n\n' + detail, active,
+              ['Don’t allow', ...dialog.choices.map(choice => choice.label)])
+            : Promise.resolve(WSL_QUESTION_CLOSED))
+          if (!active()) return null
+          return response === WSL_QUESTION_CLOSED ? 'busy' : dialog.choices[response - 1] ?? null
         }
-        if (!active() || checkout === 'cancelled' || checkout === 'declined') return false
-        if (checkout === 'changed') return checkoutHelp(checkout)
-        if (typeof checkout === 'string') return fallback(checkoutHelp(checkout))
+        const configured = !desktopConfig.reviewerStartPrompt && (external || turn)
+          ? (await meetingGrants().unattendedReviews()).find(g => g.profileId === profile.id) : undefined
+        const automatic = configured && (!worktree || configured.scope === 'worktrees') ? configured : undefined
+        if (!active()) return false
+        if (automatic) {
+          const live = meetingCurrent
+          const currentProfile = desktopConfig.profiles.find(p => p.id === profile.id)
+          if (!currentProfile?.wsl || wslKey(currentProfile.wsl) !== wslKey(profile.wsl!)) return false
+          const settings = reviewSettings(currentProfile)
+          meetingCurrent = meetingGrants().reviewGuard(profile.id, automatic.id, () => {
+            const p = desktopConfig.profiles.find(p => p.id === profile.id)
+            return live() && !desktopConfig.reviewerStartPrompt && !!p?.wsl && wslKey(p.wsl) === automatic.workspace
+              && desktopConfig.profiles.some(c => c.id === automatic.id && !c.wsl && !c.general)
+              && reviewSettings(p) === settings
+          })
+          const failed = 'Unattended review could not be verified. Check both Git panels, the origin branch and Settings → Reviewers.'
+          if (!options || typeof revision === 'string' || !active()
+            || reviewSettings(currentProfile, decision.roster) !== automatic.settings) return failed
+          const pinned = await unattendedCheckout(options, revision, automatic)
+          if (!pinned || !active() || !matchesLocalRevision(await readMeetingRevision(profile, at), revision) || !active()) return failed
+          pin = { project: pinned.project, commit: revision.head, checkout: pinned,
+            review: { share: true, current: meetingCurrent, unattended: true },
+            ...(request.localReview ? { local: { selection: selectionKey(request.localReview), current: meetingCurrent } } : {}) }
+          return authorize(decision)
+        }
+        const grant = { share: !quiet && decision.hasChanges, current: meetingCurrent }
+        let checkout: WslCheckout | undefined
+        let remember = false
+        if (request.localReview) {
+          if (!options || typeof revision === 'string') return unavailable
+          let busy = false
+          const result = await verifiedLocalCheckout(options, revision, async candidate => {
+            const answer = await ask([candidate])
+            if (answer === 'busy') busy = true
+            return active() && !!answer && answer !== 'busy' && answer.checkout === candidate
+          })
+          if (!active()) return false
+          if (typeof result === 'string') return busy ? 'busy' : unavailable
+          checkout = result
+        } else if (quiet) {
+          if (options && typeof revision !== 'string') {
+            const saved = await meetingGrants().savedCheckout(profile.wsl!, revision.repository)
+            const match = await localMeetingCheckout(options, revision, saved)
+            if (!active() || match === 'cancelled') return false
+            if (match === 'changed') return unavailable
+            if (typeof match !== 'string') checkout = match
+          }
+        } else {
+          const candidates = options && typeof revision !== 'string' ? await meetingCheckoutChoices(options, revision) : []
+          if (!active()) return false
+          const answer = await ask(candidates)
+          if (!active()) return false
+          if (answer === 'busy') return 'busy'
+          if (!answer) return unavailable
+          checkout = answer.checkout
+          remember = answer.remember === true
+          if (checkout && (!options || typeof revision === 'string'
+            || await pinWslReview(options, checkout, [revision.head]) !== true)) return unavailable
+        }
+        if (!active()) return false
+        if (!checkout || typeof revision === 'string') {
+          if (request.requireCode) return unavailable
+          pin = { project: '', commit: null, review: grant, postsReason: typeof revision === 'string' ? revision : '' }
+          return authorize(decision)
+        }
         const live = await readMeetingRevision(profile, at)
         if (!active()) return false
-        if (typeof live === 'string') return live
-        if (live.head !== revision.head || live.repository !== revision.repository) return 'The Linux revision changed. Start again.'
+        if (!matchesLocalRevision(live, revision)) return 'The Linux revision changed. Start again.'
         checkout.localCommit = revision.head
         if (remember && !worktree) {
           await meetingGrants().rememberCheckout(profile.wsl!, revision.repository, checkoutChoice(checkout), active)
         }
-        pin = { project: checkout.project, commit: revision.head, checkout }
+        if (!active()) return false
+        pin = { project: checkout.project, commit: revision.head, checkout, review: grant,
+          ...(request.localReview ? { local: { selection: selectionKey(request.localReview), current: meetingCurrent } } : {}) }
         return authorize(decision)
       }
       return confirmWslAction(asked, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
@@ -7170,6 +7238,16 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
         : 'Posts and approved patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
       return scope + message
+    },
+    validateUnattended: async () => {
+      const { checkout, commit, review } = pin
+      if (!review?.unattended) return
+      const runner = await meetingGitRunner()
+      const current = () => pin.review === review && review.current()
+      if (!runner || !checkout || !commit || !current()
+        || !await sameWslCheckout({ ...wslCheckoutOptions(runner, current), meeting: true }, checkout)
+        || !matchesLocalRevision(await readMeetingRevision(profile, at), { head: commit, repository: checkout.repository })
+        || !current()) throw new Error('Unattended review permission or revision changed. End this meeting and check Settings.')
     },
     validateLocal: async (local, patch) => {
       const { checkout, commit, local: consent } = pin
@@ -9506,6 +9584,8 @@ async function runMeetingReviewers(group: MeetingReviewerGroup, profile: Workspa
   group.projectPath = pinned.project
   group.commit = pinned.commit
   if (wslPin?.checkout) group.wslCheckout = wslPin.checkout
+  if (wslPin?.review) group.wslReviewCurrent = wslPin.review.current
+  if (wslPin?.review?.unattended) group.unattended = true
   const reviewers = [...group.seats.values()]
   const approved = await askMeetingReviewerConsent(group, meetingReviewerConsentDetail({ reviewers, allowAll: group.allowAll, allowAllFlags: MEETING_ALLOW_ALL_FLAGS, commit: group.commit, projectPath: group.projectPath, hasChanges, chat: group.chat === true }), () => !over())
   if (over()) return
@@ -9556,7 +9636,7 @@ async function launchMeetingReviewerSeatNow(
   const generation = seat.generation
   const cancelled = (): boolean => (
     signal.aborted || shuttingDown() || group.stage === 'ended' || group.seats.get(seat.id) !== seat || seat.generation !== generation
-    || seat.lifecycle !== 'starting' || !meetingHub.isOpen(group.meetingId)
+    || seat.lifecycle !== 'starting' || !meetingHub.isOpen(group.meetingId) || group.wslReviewCurrent?.() === false
   )
   const cli = seat.cli
   if (cli !== 'copilot' && guestMcp.url() === null) throw new Error('The meeting tools are not served on this computer, so this reviewer could not join.')
@@ -9849,8 +9929,9 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
 
 class MeetingTrustDeclined extends Error {}
 
-function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, tabId: string,
+async function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, tabId: string,
   session: PtySession, area: ReviewerArea, current: () => boolean): Promise<void> {
+  if (group.unattended) throw new MeetingTrustDeclined('Coverage gap. Copilot needs folder trust. Turn Ask on and start an interactive review.')
   return queueReviewerDecision(async () => {
     if (!current()) return
     const prompt = await session.settledMeetingFolderTrust()
@@ -9860,6 +9941,7 @@ function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewe
     const once = prompt === 'once'
     if (!owner.isVisible()) owner.show()
     owner.focus()
+    const watch = watchQuestion(current)
     const { response } = await dialog.showMessageBox(owner, {
       type: 'question', title: 'Copilot folder trust',
       message: seat.label + ' is waiting for folder trust in ' + (group.chat ? 'chat ' : 'meeting ') + group.meetingId + '.',
@@ -9867,8 +9949,8 @@ function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingReviewe
         + '\n\nCopilot may load folder configuration and run commands with the reviewer’s permissions. '
         + (once ? 'Trust this folder for this session only? Desktop will select Yes without saving trust.'
           : 'Desktop cannot verify the one-time choice. Check the folder in Peek and answer Copilot there. Retry if the session cannot join.'),
-      buttons: ['Cancel reviewer', once ? 'Trust once' : 'Open Peek'], defaultId: 0, cancelId: 0, noLink: true,
-    })
+      buttons: ['Cancel reviewer', once ? 'Trust once' : 'Open Peek'], defaultId: 0, cancelId: 0, noLink: true, signal: watch.signal,
+    }).finally(() => watch.stop())
     if (!current()) return
     if (response !== 1) throw new MeetingTrustDeclined('Folder trust was declined for this reviewer. Retry or Dismiss.')
     if (once && session.acceptMeetingFolderOnce()) return
@@ -9885,8 +9967,18 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
   const minutes = Math.max(1, Math.round(joinMs / 60_000))
   // The conversation the first prompt went to, and how many desktop prompts its reader had recorded before it.
   let primed: { sessionId: string; promptsBefore: number } | null = null
+  // A removed seat already has a cleanup owner. Revocation alone leaves the gate waiting
+  // for this join, so the launch failure handler must release its tab and settle the seat.
+  const stopped = () => {
+    if (!cancelled()) return false
+    if (group.stage !== 'ended' && group.seats.get(seat.id) === seat && seat.generation === generation
+      && seat.lifecycle === 'starting' && group.wslReviewCurrent?.() === false) {
+      throw new MeetingTrustDeclined('WSL review permission was revoked while Copilot was joining.')
+    }
+    return true
+  }
   for (;;) {
-    if (cancelled()) return
+    if (stopped()) return
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab || managedTabs.get(tabId)?.session !== session || tab.status === 'crashed' || tab.status === 'completed') return
     const reader = meetingReader(tabId)
@@ -9913,7 +10005,7 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
         // reached them. So the recipient is read afresh, as the meeting's own deliveries do, and that reading stops
         // holding with any input, output or binding change before the paste.
         const verified = await session.prepareMeetingDelivery(sessionId)
-        if (cancelled()) return
+        if (stopped()) return
         const sameRecipient = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId === sessionId
         // The desktop's own turn: a prompt the person did not type authorizes nothing (starting a meeting, for one).
         reader.expectDesktopPrompt(text)
@@ -10027,6 +10119,7 @@ function retryHostedReviewer(partyId: string, seatId: string, expected?: Pick<Me
 /** Validate and claim synchronously so callers see rejections before any background work begins. */
 function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, caller: 'ui' | 'host'): Promise<void> {
   if (shuttingDown() || !meetingHub.isOpen(group.meetingId)) throw new Error('The meeting is closed.')
+  if (group.wslReviewCurrent?.() === false) throw new Error('WSL review permission was revoked.')
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
   if (!profile) throw new Error('Workspace profile is no longer available')
   // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
@@ -10045,6 +10138,7 @@ function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, calle
 async function restartMeetingReviewer(group: MeetingReviewerGroup, previous: MeetingReviewerSeat, next: MeetingReviewerSeat, profile: WorkspaceProfile): Promise<void> {
   try {
     await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
+    if (group.wslReviewCurrent?.() === false) throw new Error('WSL review permission was revoked.')
     if (group.stage === 'ended' || group.seats.get(next.id) !== next || next.lifecycle !== 'starting'
       || shuttingDown() || !meetingHub.isOpen(group.meetingId)) return
     await launchMeetingReviewerSeat(group, next, profile)
@@ -14633,6 +14727,7 @@ async function showSettingsWindow(platform = process.platform): Promise<void> {
 }
 
 interface DesktopSettingsSnapshot extends DesktopPreferences {
+  unattendedReviews: { profileId: string; scope: 'root' | 'worktrees' }[]
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -14715,6 +14810,8 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   ])
   return {
     ...settingsPreferences(),
+    unattendedReviews: desktopConfig.profiles.some(p => p.wsl)
+      ? (await meetingGrants().unattendedReviews()).map(({ profileId, scope }) => ({ profileId, scope })) : [],
     workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
     workspaceRevision: workspaceRevision(desktopConfig),
     settingsReadOnly: configWritesBlocked,
@@ -17598,6 +17695,15 @@ ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
   let failed = false
   await clearBrowserStorage(electronSession.fromPartition(partition), message => { failed = true; logBrowserError(message) })
   if (failed) throw new Error('Some shared browser data could not be cleared. See the app log.')
+})
+ipcMain.handle('desktop-settings:unattended-review', async (event, id: unknown, enabled: unknown) => {
+  assertTrustedSettingsSender(event)
+  const profile = desktopConfig.profiles.find(p => p.id === id)
+  const owner = settingsWindow ?? mainWindow
+  if (!profile?.wsl || typeof enabled !== 'boolean' || !owner) throw new Error('Choose a WSL workspace in Settings.')
+  if (enabled) await configureUnattendedReview(profile, owner)
+  else await meetingGrants().setUnattended(profile.id)
+  return settingsSnapshot()
 })
 ipcMain.handle('desktop-settings:clear-meeting-permissions', async (event) => {
   assertTrustedSettingsSender(event)

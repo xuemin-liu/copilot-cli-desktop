@@ -78,6 +78,18 @@ export async function chooseWslCheckout(options: CheckoutOptions, revision: WslR
   return selectCheckout(options, revision, approve)
 }
 
+/** Discover choices without fetching. Never send these paths or lookup failures to the guest. */
+export async function meetingCheckoutChoices(options: CheckoutOptions, revision: WslRevision): Promise<WslCheckout[]> {
+  const choices: WslCheckout[] = []
+  if (!validRevision(revision, true)) return choices
+  for (const { id } of options.projects()) {
+    if (!options.current()) return []
+    const candidate = await local({ ...options, meeting: true }, id, revision.repository)
+    if (typeof candidate !== 'string') choices.push(candidate)
+  }
+  return options.current() ? choices : []
+}
+
 /** Bind the exact origin without saving a possibly user-qualified URL in meeting grants. */
 export function checkoutChoice({ id, project, repository, origin, privateHistory }: WslCheckout) {
   const fingerprint = createHash('sha256').update(JSON.stringify([id, project, repository, origin, privateHistory])).digest('hex')
@@ -98,6 +110,16 @@ export async function localMeetingCheckout(options: CheckoutOptions, revision: W
     }
   }
   return selectCheckout(meeting, revision, null)
+}
+
+/** Never fetch or consider a different project on a stored automation grant. */
+export async function unattendedCheckout(options: CheckoutOptions, revision: WslRevision,
+  grant: { id: string; fingerprint: string; repository: string }): Promise<WslCheckout | null> {
+  if (!validRevision(revision, true) || revision.repository !== grant.repository) return null
+  const candidate = await local({ ...options, meeting: true }, grant.id, revision.repository)
+  if (typeof candidate === 'string' || checkoutChoice(candidate).fingerprint !== grant.fingerprint || !options.current()) return null
+  if (!await isOnOriginBranch(options.runner, candidate.project, [], revision.head) || !options.current()) return null
+  return { ...candidate, localCommit: revision.head }
 }
 
 /** Local review must never consult saved fetch permissions, even with Ask off. */

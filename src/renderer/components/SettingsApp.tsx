@@ -1115,6 +1115,7 @@ export function SettingsApp(): JSX.Element | null {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [reviewerDraft, setReviewerDraft] = useState<ReviewerEntry[] | null>(null)
+  const [savingReviewPermission, setSavingReviewPermission] = useState(false)
   const [savingReviewers, setSavingReviewers] = useState(false)
   const [modelCatalogs, setModelCatalogs] = useState<ModelCatalogs>({})
   const [catalogRefresh, setCatalogRefresh] = useState(0)
@@ -1613,22 +1614,51 @@ export function SettingsApp(): JSX.Element | null {
         <p className="settings-disclaimer">
           Even when this is off, Desktop asks if it cannot verify the PR as yours on GitHub (including PRs on other
           hosts), cannot verify a new GitHub revision, finds repo-local CLI or MCP configuration such as hooks, or
-          cannot scan the changes. Sharing uncommitted changes requires separate permission. If Copilot asks to trust a temporary
-          folder, Desktop asks you once for that reviewer and session.
+          cannot scan the changes. Sharing uncommitted changes requires permission. If Copilot asks to trust a temporary
+          folder, Desktop asks once for that reviewer and session. Unattended WSL reviews stop that reviewer instead.
         </p>
         {isWindows && <p className="settings-disclaimer">
           With Ask off, a live WSL Copilot session can start Windows reviewers with the permissions above,
           even on a follow-up or when Desktop cannot verify what you typed. Reviewers get the exact commit
           from a matching trusted Windows project when available, otherwise only posts and approved patches.
           Desktop only fetches automatically if you previously chose Always for that checkout.
-          Turn Ask on to choose the checkout. Other WSL CLIs still ask.
+          Turn Ask on to choose the checkout. Other WSL CLIs and verified local reviews ask once per meeting
+          unless you allow unattended reviews below.
         </p>}
+        {isWindows && snapshot.profiles.some(p => p.wsl) && <>
+          <h3>Unattended WSL reviews</h3>
+          <p className="settings-disclaimer">
+            Allow all four CLIs to start reviews and share changes without Desktop prompts. Copilot still needs
+            a new user message for each new review. Other CLIs and their helper processes can start multiple reviews per message.
+            Desktop checks the saved reviewer settings, repository and Windows checkout each time. No automatic fetch.
+            {snapshot.reviewerStartPrompt && ' Ask is on, so unattended reviews are paused.'}
+            {reviewerDraft && ' Save reviewer changes before setup.'}
+          </p>
+          {snapshot.profiles.filter(p => p.wsl).map(profile => {
+            const grant = snapshot.unattendedReviews?.find(g => g.profileId === profile.id)
+            const change = (enabled: boolean) => {
+              setSavingReviewPermission(true)
+              void window.copilotDesktopSettings.unattendedReview(profile.id, enabled)
+                .then(refresh, (error: unknown) => notifyError(error, 'Could not change review permission'))
+                .finally(() => setSavingReviewPermission(false))
+            }
+            return <div key={profile.id} className="settings-row">
+              <span>{workspaceLabel(profile)}{grant && (grant.scope === 'worktrees' ? ' · Saved for folder and worktrees' : ' · Saved for folder')}</span>
+              <button type="button" disabled={savingReviewPermission || !!reviewerDraft || snapshot.settingsReadOnly}
+                onClick={() => change(true)}>{grant ? 'Review permission' : 'Set up'}</button>
+              {grant && <button type="button" disabled={savingReviewPermission} onClick={() => change(false)}>Revoke</button>}
+            </div>
+          })}
+        </>}
         <div className="settings-row">
           <button
             type="button"
             onClick={() =>
               void window.copilotDesktopSettings.clearMeetingPermissions()
-                .then(() => notify('Forgot saved meeting permissions.'), (error: unknown) => notifyError(error, 'Could not forget saved meeting permissions'))
+                .then(() => {
+                  setSnapshot(previous => previous && { ...previous, unattendedReviews: [] })
+                  notify('Forgot saved meeting permissions.')
+                }, (error: unknown) => notifyError(error, 'Could not forget saved meeting permissions'))
             }
           >
             Forget saved meeting permissions
@@ -1636,7 +1666,7 @@ export function SettingsApp(): JSX.Element | null {
         </div>
         <p className="settings-disclaimer">
           Clears saved permissions to share folder changes{isWindows && ' in Windows and WSL, plus saved Windows checkout and fetch choices'}.
-          Existing meetings keep their permissions.
+          {isWindows ? 'This also blocks further updates and reviewer retries in active WSL reviewer meetings. Other meetings keep their permissions.' : 'Existing meetings keep their permissions.'}
         </p>
         <div className="settings-row settings-deferral-row">
           <label className="settings-row-label">

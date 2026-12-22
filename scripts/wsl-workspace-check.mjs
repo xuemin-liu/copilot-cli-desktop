@@ -165,10 +165,10 @@ function fixture() {
   if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
-  if (action === 'review-result' && /^(-(?:code|mismatch|required|patch|repeat|denied))?$/.test(process.argv[4] ?? '')) {
+  if (action === 'review-result' && /^(-(?:code|mismatch|required|patch|repeat|denied|auto))?$/.test(process.argv[4] ?? '')) {
     return process.stdout.write(fs.readFileSync(root + '/result' + (process.argv[4] ?? ''), 'utf8'))
   }
-  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'reviewed-patch', 'reviewed-repeat', 'patch-waited', 'review-failed-denied', 'review-failed-cancel', 'review-failed-required'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
+  if (['reviewed', 'reviewed-code', 'reviewed-mismatch', 'reviewed-patch', 'reviewed-repeat', 'reviewed-auto', 'patch-waited', 'review-failed-denied', 'review-failed-cancel', 'review-failed-required'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'removed') {
     const helper = process.argv[4]
     if (!/^\/tmp\/copilot-(?:meeting-\w{6}\/meeting|tools-\w{6}\/browser)\.sh$/.test(helper)) throw Error('Invalid test helper path')
@@ -376,33 +376,35 @@ if (!process.versions.electron) {
       approvals.push(options.title)
       return { response: 1, checkboxChecked: false }
     }
+    if (reviewOnly && options?.title === 'WSL review permissions' && options.detail.includes(temporary)) {
+      assert.deepEqual(options.buttons, ['Don’t allow', 'This folder', 'Folder and worktrees'])
+      assert.match(options.detail, /Reviewers: Antigravity CLI/)
+      approvals.push(options.title)
+      return { response: 1, checkboxChecked: false }
+    }
     if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
       if (options.message.includes('another review round')) forge?.approveRound(options.detail)
       approvals.push(options.message)
-      if (/Host a meeting with Desktop reviewers|Review the posts and patches without|Use this Windows checkout for (this review meeting|a delivery plan)/.test(options.message)) {
+      if (/Allow this WSL review meeting|Use this Windows checkout for a delivery plan/.test(options.message)) {
         assert.match(options.detail, /Reviewers: Antigravity CLI/)
         assert.match(options.detail, /Allow all permissions/)
         assert.equal(options.cancelId, 0)
         assert.equal(options.defaultId, 0)
       }
-      if (options.message === 'Check for a Windows checkout for this review meeting?') {
-        assert.match(options.detail, /Topic: wsl-review-check-required/)
-        assert.match(options.detail, /Reviewers: Antigravity CLI/)
-        assert.equal(options.cancelId, 0)
-        assert.equal(options.defaultId, 0)
+      if (options.message === 'Allow this WSL review meeting?') {
+        assert.doesNotMatch(options.detail, /fixture-user/)
+        if (options.detail.includes('Topic: wsl-review-check-code')) {
+          assert.match(options.detail, /https:\/\/bitbucket.org\/org\/repo/)
+          assert.match(options.detail, /private copy/)
+          assert.deepEqual(options.buttons, ['Don’t allow', 'Posts only', 'Include code', 'Always use this checkout'])
+          return { response: 3, checkboxChecked: false }
+        }
+        if (options.detail.includes('Topic: wsl-review-check-')) {
+          assert.deepEqual(options.buttons, ['Don’t allow', 'Posts only'])
+          assert.match(options.detail, /empty folders/)
+          if (cancelFallback) return { response: 0, checkboxChecked: false }
+        }
         return { response: 1, checkboxChecked: false }
-      }
-      if (options.detail.includes('Topic: wsl-review-check-')) return { response: 2, checkboxChecked: false }
-      if (options.message.startsWith('Review the posts and patches without')) {
-        assert.match(options.detail, /No Windows project matched the WSL origin/)
-        assert.match(options.detail, /empty folders/)
-        if (cancelFallback) return { response: 0, checkboxChecked: false }
-      }
-      if (options.message === 'Use this Windows checkout for this review meeting?') {
-        assert.match(options.detail, /https:\/\/bitbucket.org\/org\/repo/)
-        assert.match(options.detail, /private repository/)
-        assert.deepEqual(options.buttons, ['Don’t allow', 'Allow once', 'Always use and fetch for this folder'])
-        return { response: 2, checkboxChecked: false }
       }
       if (options.message === 'Share uncommitted Linux changes with this meeting?' && approvals.length > 2) {
         assert.equal(options.defaultId, 0)
@@ -680,7 +682,7 @@ if (!process.versions.electron) {
     await review()
     await until(() => linux('reviewed', temporary) === 'true', 'Linux CLI received hidden reviewer vote')
     const quiet = !!process.env.WSL_CHECK_NO_START_PROMPT
-    assert.deepEqual(approvals.slice(2), quiet ? [] : ['Host a meeting with Desktop reviewers?'])
+    assert.deepEqual(approvals.slice(2), quiet ? [] : ['Allow this WSL review meeting?'])
     if (quiet) {
       assert.match(linux('review-result', temporary), /Reviewing Linux commit [0-9a-f]{40}/)
       await checkRepeat()
@@ -704,14 +706,12 @@ if (!process.versions.electron) {
       if (quiet || mode === 'required') {
         const result = linux('review-result', temporary, '-' + mode)
         assert.doesNotMatch(result, /fixture-user/)
-        if (mode === 'required') assert.match(result, /Code required\. No meeting started\. No Windows project matched/)
-        if (mode === 'mismatch') assert.match(result, /Posts and approved patches only\. Reviewers have no checkout\. No Windows project matched/)
+        if (mode === 'required') assert.match(result, /No Windows review was approved/)
+        if (mode === 'mismatch') assert.match(result, /Posts and approved patches only\. Reviewers have no checkout\./)
         if (mode === 'code') assert.match(result, /Reviewing Linux commit [0-9a-f]{40}/)
+        assert.doesNotMatch(result, /No Windows project matched/)
       }
-      const expected = mode === 'required' ? ['Check for a Windows checkout for this review meeting?']
-        : ['Host a meeting with Desktop reviewers?', mode === 'code'
-          ? 'Use this Windows checkout for this review meeting?' : 'Review the posts and patches without a checkout?']
-      assert.deepEqual(approvals.slice(before), quiet ? [] : expected)
+      assert.deepEqual(approvals.slice(before), quiet || mode === 'required' ? [] : ['Allow this WSL review meeting?'])
       console.log('Verified ' + mode + ' review dialogs ' + JSON.stringify(approvals.slice(before)))
       if (reviewOnly && !quiet && mode === 'code') {
         const settings = await openSettings()
@@ -735,7 +735,22 @@ if (!process.versions.electron) {
         const state = await permissions()
         return !state.wslFolders.length && !state.checkouts.length
       }, 'saved meeting permissions cleared')
+      const setup = approvals.length
+      await settings.webContents.executeJavaScript("Array.from(document.querySelectorAll('button')).find(b => b.textContent === 'Set up' && b.parentElement.textContent.includes('WSL')).click()")
+      await until(async () => (await permissions()).unattended?.length === 1, 'unattended review saved')
+      assert.deepEqual(approvals.slice(setup), ['WSL review permissions'])
       settings.close()
+      // The loopback forge is back in use. Drop the preceding Bitbucket private-copy assertions.
+      await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, '{}')
+      await review('auto')
+      await until(() => linux('reviewed-auto', temporary) === 'true', 'unattended review vote')
+      assert.match(linux('review-result', temporary, '-auto'), /Reviewing Linux commit [0-9a-f]{40}/)
+      assert.deepEqual(approvals.slice(setup + 1), [])
+      console.log('Verified zero dialogs from the first unattended start with changes through the closing vote.')
+      const revoke = await openSettings()
+      await until(() => revoke.webContents.executeJavaScript("Array.from(document.querySelectorAll('button')).some(b => b.textContent === 'Revoke' && b.parentElement.textContent.includes('WSL') && (b.click(), true))"), 'revoke unattended review')
+      await until(async () => (await permissions()).unattended?.length === 0, 'unattended review revoked')
+      revoke.close()
       if (quiet) {
         denyPatch = true
         const before = approvals.length

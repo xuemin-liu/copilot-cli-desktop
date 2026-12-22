@@ -143,6 +143,10 @@ interface Harness {
   wslFacts(profileId: string): { worktrees: string[]; busy: boolean }
   /** The meeting host of a WSL session, as its launch builds it. `root`: the worktree the session runs in. */
   wslHost(profileId: string, tabId: string, root?: string, intent?: WslReviewIntent): import('./wsl-meeting.js').WslHost
+  unattendedFolderTrust(): Promise<void>
+  startWslReviewer(profileId: string, tabId: string): Promise<{
+    id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null }
+  }>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
@@ -820,6 +824,27 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
+          async startWslReviewer(profileId, tabId) {
+            guestsReady = true;
+            app.isReady = () => true;
+            const host = wslHostFor(desktopConfig.profiles.find(p => p.id === profileId), () => tabsState.tabs.find(t => t.id === tabId));
+            const relay = new WslMeeting(guestMailbox, guestDeps, () => ({ title: 'Linux', tag: 'WSL' }), host);
+            const response = await relay.request({ command: 'start', topic: 'Review', text: 'Plan', changes: false,
+              coWork: false, reviewers: true, prompt: { intent: 'confirm', offset: 0 } }, new AbortController().signal);
+            const id = /Meeting ([A-Z0-9]+) is open/.exec(response.message)?.[1];
+            const group = id && meetingReviewers.forMeeting(id);
+            if (!group) throw new Error(response.message);
+            const seat = group.seats.get('one');
+            return {
+              id: group.id, close: () => relay.close(),
+              state: () => ({ stage: group.stage, lifecycle: seat.lifecycle, tabId: seat.tabId }),
+              join() {
+                if (!meetingReviewers.markJoined(seat, seat.generation)) throw new Error('Reviewer did not join');
+                settleMeetingReviewerGate(group);
+              },
+            };
+          },
+          unattendedFolderTrust: () => askMeetingFolderTrust({ unattended: true }, {}, 'tab', { settledMeetingFolderTrust: async () => 'once' }, {}, () => true),
           wslHost: (profileId, tabId, root, intent) => wslHostFor(desktopConfig.profiles.find(profile => profile.id === profileId),
             () => tabsState.tabs.find(tab => tab.id === tabId), intent, root),
           async createWslCopilot(profileId, intent, worktree) {
@@ -7575,7 +7600,7 @@ test('only Settings can forget saved meeting permissions', async () => fixture(a
   await assert.rejects(async () => h.request('desktop-settings:clear-meeting-permissions'), /untrusted renderer/i)
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).folders, ['existing'])
   await h.requestSettings('desktop-settings:clear-meeting-permissions')
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { version: 2, folders: [], wslFolders: [], checkouts: [] })
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { version: 3, folders: [], wslFolders: [], checkouts: [], unattended: [] })
 }))
 
 test('WSL Git context supersedes a review and tracks input held during the paste', async () => fixture(async (h, directory) => {
@@ -8405,6 +8430,209 @@ test('adding a workspace at the limit does not push out one with a Git change ru
   assert.ok(ids.includes(oldest.id), 'its Git change goes on')
   assert.ok(!ids.includes(beforeIt.id), 'the next least recently used one made room')
 }))
+
+test('revoking a WSL review settles a starting Copilot seat and refuses UI retry without removing a joined seat', async () => {
+  for (const joined of [false, true]) await fixture(async h => {
+    const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+      reviewerEntries: [{ id: 'one', cli: 'copilot' }] }, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    h.windowFor().emit('show')
+    h.stubWsl(() => ({ problem: 'origin' }), path => path)
+    h.answerMessageBoxes(1)
+    const tabId = await h.createWslCopilot(project.id)
+    const review = await h.startWslReviewer(project.id, tabId)
+    try {
+      await waitFor(review.state, s => !!s.tabId && s.lifecycle === 'starting', 'Copilot reviewer started')
+      if (joined) review.join()
+      const before = review.state()
+      await h.requestSettings('desktop-settings:clear-meeting-permissions')
+      if (joined) {
+        await assert.rejects(h.request('desktop:temp-reviewer-action', review.id, 'retry', 'one'), /permission was revoked/)
+        assert.deepEqual(review.state(), before)
+      } else {
+        await waitFor(review.state, s => s.stage === 'active' && s.lifecycle === 'failed' && !s.tabId, 'revoked reviewer released')
+      }
+    } finally { review.close() }
+  })
+})
+
+test('unattended WSL review only uses a Settings-approved checkout and fails closed on drift', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { repo, plain } = await worktreeRepository(directory, git.path)
+    const repository = 'https://example.invalid/owner/project'
+    plain(repo, 'remote', 'add', 'origin', repository + '.git')
+    plain(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const head = plain(repo, 'rev-parse', 'HEAD').trim()
+    const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+    const windows = createWorkspaceProfile(repo, 'default')
+    const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project, windows], activeProfileId: project.id,
+      reviewerEntries: [{ id: 'one', cli: 'copilot' as const }], reviewerAllowAll: true }
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    h.windowFor().emit('show')
+    const feature = { path: '/home/u/repo.worktrees/login', name: 'login', branch: 'login' }
+    let revision = { repository, head }
+    let worktrees = [feature]
+    h.stubWsl((_id, request) => {
+      if (request.op === 'review-revision') return revision
+      if (request.op === 'worktrees') return worktrees
+      throw new Error('Unexpected Linux operation')
+    }, path => path)
+    const intent = new WslReviewIntent()
+    const tabId = await h.createWslCopilot(project.id, intent)
+    const host = h.wslHost(project.id, tabId)
+    const copilot = h.wslHost(project.id, tabId, undefined, intent)
+    const featureId = await h.createWslCopilot(project.id, new WslReviewIntent(), feature)
+    const tree = h.wslHost(project.id, featureId, feature.path)
+    const start = { command: 'start', text: 'Plan', topic: 'Review', coWork: false, reviewers: true, changes: false,
+      prompt: { intent: 'confirm', offset: 42 } } as const
+    const local = { ...start, requireCode: true, localReview: { snapshot: 'a'.repeat(64), untracked: ['new.txt'] } }
+    const live = () => true
+    const channel = 'desktop-settings:unattended-review'
+    const set = (enabled: boolean) => h.requestSettings(channel, project.id, enabled) as Promise<{ unattendedReviews: { scope: string }[] }>
+    await assert.rejects(async () => h.request(channel, project.id, true), /untrusted renderer/i)
+    h.answerMessageBoxes(0)
+    assert.deepEqual((await set(true)).unattendedReviews, [])
+    const setup = h.answerMessageBoxes(1)
+    assert.equal((await set(true)).unattendedReviews[0]?.scope, 'root')
+    assert.equal(setup.length, 1)
+    assert.ok(setup[0]!.detail.includes(repo))
+    assert.match(setup[0]!.detail, /helper processes/)
+    assert.match(setup[0]!.detail, /Copilot needs a new user message for each new review/)
+    const prompts = h.answerMessageBoxes(0)
+    assert.equal(await host.approve(start, live), true)
+    assert.equal(host.reviewConsent!(start)?.unattended, true)
+    assert.equal(await host.approve(local, live), true)
+    const ordinary = { ...start, changes: true, prompt: { intent: 'review-meeting', offset: 43 } as const }
+    assert.equal(await copilot.approve(ordinary, live), true)
+    assert.equal(copilot.reviewConsent!(ordinary)?.share, true)
+    const grant = copilot.reviewConsent!(ordinary)!
+    await assert.rejects(h.unattendedFolderTrust(), /Coverage gap.*folder trust/)
+    await assert.rejects(h.unattendedFolderTrust(), /Coverage gap.*folder trust/)
+    assert.equal(prompts.length, 0)
+    assert.notEqual(await tree.approve(start, live), true)
+    assert.equal(prompts.length, 1)
+    config.reviewerStartPrompt = true
+    assert.equal(grant.current(), false)
+    assert.notEqual(await host.approve(start, live), true)
+    assert.equal(prompts.length, 2)
+    config.reviewerStartPrompt = false
+    assert.equal(await host.approve(start, live), true)
+    const active = host.reviewConsent!(start)!
+    config.reviewerAllowAll = false
+    assert.equal(active.current(), false)
+    assert.match(String(await host.approve(start, live)), /could not be verified/)
+    config.reviewerAllowAll = true
+    revision = { repository, head: 'b'.repeat(40) }
+    assert.match(String(await copilot.approve(ordinary, live)), /could not be verified/)
+    revision = { repository: repository + '-other', head }
+    assert.match(String(await host.approve(start, live)), /could not be verified/)
+    assert.equal(prompts.length, 2)
+    revision = { repository, head }
+    h.answerMessageBoxes(2)
+    assert.equal((await set(true)).unattendedReviews[0]?.scope, 'worktrees')
+    const none = h.answerMessageBoxes(0)
+    assert.equal(await tree.approve(start, live), true)
+    const access = tree.reviewConsent!(start)!
+    worktrees = []
+    await assert.rejects(tree.validateUnattended!(), /revision changed/)
+    await set(false)
+    assert.equal(access.current(), false)
+    assert.equal(none.length, 0)
+    assert.notEqual(await host.approve(local, live), true)
+    assert.equal(none.length, 1)
+  })
+})
+
+test('WSL reviewer approval combines the checkout and requested sharing for one meeting', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { repo, plain } = await worktreeRepository(directory, git.path)
+    const repository = 'https://example.invalid/owner/project'
+    plain(repo, 'remote', 'add', 'origin', repository + '.git')
+    plain(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const head = plain(repo, 'rev-parse', 'HEAD').trim()
+    const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+    const windows = createWorkspaceProfile(repo, 'default')
+    const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project, windows], activeProfileId: project.id,
+      reviewerEntries: [{ id: 'one', cli: 'copilot' as const }], reviewerAllowAll: true }
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    h.windowFor().emit('show')
+    let revision = { repository, head }
+    h.stubWsl((_id, request) => {
+      if (request.op === 'review-revision') return revision
+      throw new Error('Unexpected Linux operation')
+    }, path => path)
+    const intent = new WslReviewIntent()
+    const tabId = await h.createWslCopilot(project.id, intent)
+    const host = h.wslHost(project.id, tabId)
+    const start = { command: 'start', text: 'Plan', topic: 'Review files', coWork: false, reviewers: true, changes: false,
+      prompt: { intent: 'confirm', offset: 42 } } as const
+    const local = { ...start, requireCode: true, localReview: { snapshot: 'a'.repeat(64), untracked: ['new.txt'] } }
+    const live = () => true
+    const dialogs = h.answerMessageBoxes(1)
+    assert.equal(await host.approve(local, live), true)
+    assert.equal(dialogs.length, 1)
+    const dialog = dialogs[0]!
+    assert.deepEqual([dialog.defaultId, dialog.cancelId], [0, 0])
+    assert.deepEqual(dialog.buttons, ['Don’t allow', 'Allow'])
+    for (const value of [repo, repository, head, project.wsl!.root, start.topic, 'Copilot', 'No fetch', 'new.txt',
+      local.localReview.snapshot, 'without permission prompts', 'separate authorization']) assert.ok(dialog.detail.includes(value), value)
+    assert.equal(host.reviewConsent!(local)?.share, true)
+    assert.equal(host.reviewConsent!({ ...local, text: 'Changed' }), undefined)
+    const patches = { ...start, changes: true }
+    const code = h.answerMessageBoxes(2)
+    assert.equal(await host.approve(patches, live), true)
+    assert.deepEqual(code.map(d => d.buttons), [['Don’t allow', 'Posts and patches', 'Include code']])
+    assert.match(code[0]!.detail, /fetch/)
+    assert.equal(host.reviewConsent!(patches)?.share, true)
+    const posts = h.answerMessageBoxes(1)
+    assert.equal(await host.approve(start, live), true)
+    assert.equal(posts[0]!.buttons[1], 'Posts only')
+    assert.equal(host.reviewConsent!(start)?.share, false)
+    const required = h.answerMessageBoxes(0)
+    const declined = await host.approve(local, live)
+    assert.equal(required.length, 1)
+    assert.equal(typeof declined, 'string')
+    assert.equal(host.reviewConsent!(local), undefined)
+    revision = { repository: repository + '-other', head }
+    assert.equal(await host.approve(local, live), declined)
+    assert.equal(required.length, 1)
+    revision = { repository, head }
+    const stale = h.answerMessageBoxes(1, () => { revision = { repository, head: 'b'.repeat(40) } })
+    assert.match(String(await host.approve(local, live)), /Linux revision changed/)
+    assert.equal(stale.length, 1)
+    revision = { repository, head }
+    const copilot = h.wslHost(project.id, tabId, undefined, intent)
+    const quiet = { ...patches, prompt: { intent: 'review-meeting', offset: 43 } as const }
+    const silent = h.answerMessageBoxes(0)
+    assert.equal(await copilot.approve(quiet, live), true)
+    assert.equal(copilot.reviewConsent!(quiet)?.share, false)
+    assert.equal(silent.length, 0)
+    assert.equal(await copilot.approve({ ...local, prompt: { intent: 'review-and-fix-local', offset: 44 } }, live), declined)
+    assert.equal(silent.length, 1)
+    const invalidated = h.answerMessageBoxes(1, () => { config.reviewerAllowAll = false })
+    assert.equal(await host.approve(start, live), false)
+    assert.equal(invalidated.length, 1)
+    config.reviewerAllowAll = true
+    h.answerMessageBoxes(1, async () => { await h.requestSettings('desktop-settings:clear-meeting-permissions') })
+    assert.equal(await host.approve(local, live), false)
+    h.answerMessageBoxes(1, () => intent.invalidate())
+    assert.equal(await copilot.approve({ ...local, prompt: { intent: 'review-and-fix-local', offset: 45 } }, live), false)
+    const queued = h.answerMessageBoxes(1)
+    assert.equal(await host.approve(start, live, () => false), 'busy')
+    assert.equal(queued.length, 0)
+    const changed = h.answerMessageBoxes(2, () => { plain(repo, 'remote', 'remove', 'origin') })
+    assert.equal(await host.approve(patches, live), declined)
+    assert.equal(changed.length, 1)
+    assert.equal(host.reviewConsent!(patches), undefined)
+  })
+})
 
 test('a WSL session running in a worktree keeps its files, its Git panel, discard checks and meeting consent in that folder', async () => fixture(async (h, directory) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }

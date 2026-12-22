@@ -634,9 +634,11 @@ changes still go to your configured model providers and Desktop keeps the meetin
 In **WSL**, use **Skills → review-and-fix-local** in a shell-enabled session at the Linux Git root.
 In WSL Copilot, begin the first line with `/review-and-fix-local`. Codex uses `$review-and-fix-local`.
 The Linux helper captures changes and the host makes authorized fixes in WSL. Reviewers run on Windows.
-Desktop asks before checking Windows projects, approving the checkout and reviewers, and sharing snapshots.
-Saved permissions for ordinary meetings do not apply. Exactly one trusted Windows project must match the
-Linux origin and already contain the Linux commit on an origin-tracking branch. Desktop does not fetch.
+Desktop looks for exactly one trusted Windows project with the same origin and the Linux commit already
+on an origin-tracking branch. This local check never fetches. One dialog shows the checkout, commit,
+reviewers, snapshot and selected new files. Approving it covers the meeting and later snapshots with
+the same file selection. You can [authorize unattended WSL reviews](#reviewing-code-and-prs-from-wsl)
+instead. Ordinary saved checkout and patch permissions do not apply. Fixes still need your authorization.
 A Linux-only commit or repository without an origin cannot use this workflow in WSL. Restarting ends the meeting.
 
 Reviewers need a channel on which Desktop counts the pages it serves: Claude Code, Codex and Antigravity
@@ -1251,6 +1253,26 @@ the attendee needs a new join message. Windows meeting credentials stay on the h
 
 ### Reviewing code and PRs from WSL
 
+**To run reviews without dialogs**, open **Settings → Reviewers → Unattended WSL reviews**.
+Choose **Set up** beside a trusted WSL workspace with exactly one matching trusted Windows project.
+Check the listed reviewers, permissions and checkout. Choose **This folder** or **Folder and worktrees**
+to include its current and future verified worktrees. Leave **Ask before starting hidden reviewers** off.
+
+All four CLIs can run ordinary and verified local reviews without Desktop prompts. Copilot requires
+a new user message for each new review. Claude Code, Codex, Antigravity and their helper processes can
+request multiple reviews without another message. They can share posts and Git patches, including new
+files, with reviewers and model providers through closing. Reviewers may run with full account permissions.
+Desktop keeps local meeting records. This setting grants no edit, publication or PR approval authority.
+
+Each unattended review requires the exact Linux commit on an origin branch in the approved Windows
+checkout. Desktop never fetches for it. If verification fails, check both Git panels and use
+**Review permission** to confirm any changed settings. A Copilot reviewer that needs folder trust stops
+and reports a coverage gap. Turn **Ask** on for interactive reviews. **Revoke** disables automation for
+that workspace and blocks further updates and retries in its unattended meetings. End those meetings to
+stop reviewers already running.
+
+**Without unattended permission**, ordinary review meetings work as follows.
+
 In a WSL Copilot tab, type `/review-meeting` or insert it from **Skills**, describe the review and press
 Enter. With **Ask before starting hidden reviewers** off, a live WSL Copilot session can start the
 configured Windows reviewers without confirmation, including on follow-ups and edited or recalled
@@ -1259,30 +1281,29 @@ Desktop cannot verify exactly what you typed. An active Copilot turn in the orig
 
 Desktop uses the exact Linux commit if one trusted Windows project matches the origin and already has
 that commit on a remote-tracking branch of origin. Automatic fetches require a saved checkout choice.
-If no single checkout qualifies, the helper reports why reviewers have only posts and approved patches.
-For reviews that need
-repository access, the WSL helper's `start -Reviewers -RequireCode` stops before opening the meeting
-if it cannot provide that checkout. Fetch the branch in the Windows clone and try again.
+If no single checkout qualifies, reviewers can still receive posts and approved patches. For reviews
+that need the repository, use `start -Reviewers -RequireCode`. This stops if no checkout qualifies.
 
-Turn on **Ask before starting hidden reviewers** to choose what to share each time. Other WSL CLIs
-always require confirmation to start reviewers. For a plan or patch review, choose
-**Review posts and patches** to give reviewers empty working folders.
-For a code review, choose **Include code…**. Open the same repository as a local Windows project in Desktop
-and review Git settings in both workspaces. Open the repository roots and use matching origins. Desktop
-offers **Allow once** or **Always use and fetch for this folder**. The latter lets future Copilot reviews
-with Ask off use that trusted Windows clone and fetch its origin branches if needed. It applies only to
-that WSL distribution, Linux folder, repository and Windows checkout with the same origin.
-Reviewers use detached worktrees at the exact Linux commit. Push that commit to an origin branch first.
-If Desktop cannot match a clone
-or verify the commit, it explains what to check. Choose **Cancel** to stop and fix the problem.
-Continuing without a checkout lets reviewers see only posts and shared patches.
+Turn on **Ask before starting hidden reviewers** to choose each time. Other WSL CLIs and sessions
+in a separate worktree ask once. Desktop checks trusted Windows projects locally before showing one
+dialog for the meeting. Open both repository roots in Desktop and check Git settings and origins.
 
-Sharing uncommitted changes with `-Changes` is a separate permission. The patch can include new
-files. Desktop masks likely secrets but can miss some. Choose **Allow for this meeting** or
-**Always allow for this folder** to skip this question on future Copilot reviews of the same folder.
-Each WSL distribution and case-sensitive Linux path has its own permission. In Settings,
-**Forget saved meeting permissions** clears all saved Windows and WSL patch permissions and
-checkout choices for future meetings. Meetings already running keep their permissions.
+- **Posts only** or **Posts and patches** starts reviewers in empty folders.
+- **Include code** lets Desktop fetch origin branches if needed and give each reviewer a detached
+  checkout at the Linux commit. If several projects match, choose the numbered path. If the choice
+  cannot be verified, the meeting stops. Push the commit to an origin branch first.
+- **Always use this checkout**, when offered, saves checkout and fetch permission for future Copilot
+  reviews with Ask off in this WSL distribution, folder and repository. Patch permission stays separate.
+
+The opening approval covers later rounds, retrying those reviewers, proposing a close and ending
+that meeting. If the opening request includes `-Changes`, it also covers later patches in the meeting.
+Patches can include new files. Desktop masks likely secrets but can miss some. Adding changes later
+or starting quietly requires patch permission if you haven't already granted it. When offered,
+**Always allow for this folder** saves that permission for Copilot reviews of the same Linux folder.
+Worktree sessions neither use nor save these choices.
+
+**Forget saved meeting permissions** clears unattended, patch and checkout choices. It also blocks further
+updates and reviewer retries in running WSL reviewer meetings. End the meeting and start again.
 
 For Bitbucket Cloud meetings, the following origins match the same repository.
 
