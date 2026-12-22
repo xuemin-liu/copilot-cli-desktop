@@ -1157,9 +1157,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   and a Linux shell opened for it. The Git panel lists the worktree while a session runs in it and asks for a review
   of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
   read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
-  is no longer one does not start and says so. For such a session Desktop asks about sharing uncommitted changes and
-  about using a Windows checkout in every meeting: the answers saved for the workspace folder do not apply to a
-  worktree, and none is saved for it.
+  is no longer one does not start and says so. Configured reviewers automatically receive requested
+  changes from the session's worktree. Desktop selects a matching Windows checkout for code review.
 
   Desktop does not remove any of these worktrees, also when the tab closes: run `git worktree remove <path>` and
   delete the branch in a WSL terminal. A checkout that times out or is interrupted
@@ -1219,7 +1218,8 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 
 To host, choose **Skills → host-meeting** to invite people by ID, **co-work** to coordinate work, or
 **review-meeting** to start the reviewers configured in Desktop. Describe the goal and send the prompt.
-Answer any Desktop confirmation and approve uncommitted Linux changes separately. Share the ID the host
+Manual meetings ask before sharing uncommitted Linux changes. Configured reviewers receive requested
+changes automatically. Share the ID the host
 returns. The meeting strip shows participants, reviewer status and the closing vote.
 
 In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the

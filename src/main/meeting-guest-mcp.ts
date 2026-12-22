@@ -1018,16 +1018,23 @@ async function callTool(
     if (name === 'meeting_start') {
       const started = beginStart(session, mailbox, args, true, async (current) => {
         current.seatId = seat.id
-        if (args.reviewers === true && deps.prepareReview) {
-          const binding = await deps.prepareReview(session.desktopTag, seat.folder, false)
-          if (typeof binding === 'string') return toolText(binding, true)
-          seat.configuredHost = binding
+        const binding = args.reviewers === true && deps.prepareReview
+          ? await deps.prepareReview(session.desktopTag, seat.folder, false) : undefined
+        if (typeof binding === 'string') return toolText(binding, true)
+        // Another session can claim this invitation while its host is being checked.
+        if (seat.meetingId || seat.closed !== null || mailbox.startRunning(seat.id)) {
+          return toolText('This invitation changed during startup. Check the meeting status.', true)
         }
-        // No signal: the start goes on when its client gives up. A refusal leaves the invitation bound, to try again.
-        const answer = await handleGuestRequest(mailbox, deps, seat, 'start', { topic: args.topic, text: args.post, changes: args.changes }, undefined, 'mcp')
-        if (!answer.ok) return toolText(answer.message, true)
-        current.openText = answer.message
-        return toolText(answer.message + await startedReviewers(session, deps, seat, args, current))
+        if (binding) seat.configuredHost = binding
+        else delete seat.configuredHost
+        try {
+          const answer = await handleGuestRequest(mailbox, deps, seat, 'start', { topic: args.topic, text: args.post, changes: args.changes }, undefined, 'mcp')
+          if (!answer.ok) return toolText(answer.message, true)
+          current.openText = answer.message
+          return toolText(answer.message + await startedReviewers(session, deps, seat, args, current))
+        } finally {
+          if (!seat.meetingId && seat.configuredHost === binding) delete seat.configuredHost
+        }
       })
       return answerStart(sessions, session, mailbox, started, call, signal)
     }

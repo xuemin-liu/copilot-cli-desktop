@@ -8420,6 +8420,10 @@ async function startTempReviewersFlow(options: {
   if (options.nestedCheckout && (!prUrl || prNumber === null || !reviewOriginMatchesPull(origin, prUrl, prNumber))) {
     return { ok: false, message: 'Pass a pull request URL matching the selected checkout’s Git remote "origin".' }
   }
+  // A metadata outage cannot make a different repository's URL match this checkout.
+  if (ghRepo && prNumber !== null && prUrl && githubPullUrlKey(prUrl) !== `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()) {
+    return { ok: false, message: 'The reviewer URL does not match the GitHub pull request.' }
+  }
   const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
   const deliveryTarget = options.delivery?.grant.target
 
@@ -8507,11 +8511,6 @@ async function startTempReviewersFlow(options: {
       }
       if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
         revisions.base = snapshot.base.toLowerCase()
-      }
-      // Reviewers get prUrl: it must name the pull request checked here, or the check says nothing about it.
-      const checkedUrl = `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()
-      if (prUrl && githubPullUrlKey(prUrl) !== checkedUrl) {
-        return { ok: false, message: 'The reviewer URL does not match the GitHub pull request.' }
       }
     } catch {
       // The exact origin branch checks below still apply when metadata is unavailable.
@@ -8649,7 +8648,17 @@ async function startTempReviewersCommand(
   if (!profile || profile.wsl || profile.general) {
     return { ok: false, message: 'Start temporary PR reviewers from a project workspace.' }
   }
-  const folder = managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
+  const host = managedTabs.get(tab.id)?.session
+  const folder = host?.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
+  const conversation = sessionId ?? tab.lastSessionId ?? null
+  const hostCurrent = () => {
+    const live = resolveMeetingHostTab(tab.id)
+    if (!host || managedTabs.get(tab.id)?.session !== host || host.status !== 'running' || !live.ok
+      || live.profile.id !== profile.id || live.checkoutFolder !== folder) return false
+    if (tab.cli) return !conversation || live.hostTab?.lastSessionId === conversation
+    const binding = host.bindingDiagnostic
+    return host.sessionBindingReady && binding.kind === 'bound' && binding.sessionId === conversation
+  }
   let asked: ReturnType<typeof prReviewAndFixRequest> = null
   let delivery: Parameters<typeof startTempReviewersFlow>[0]['delivery']
   if (!tab.cli) {
@@ -8681,7 +8690,8 @@ async function startTempReviewersCommand(
   const res = await startTempReviewersFlow({
     profile,
     hostTabId: tab.id,
-    hostSessionId: sessionId ?? tab.lastSessionId ?? null,
+    hostSessionId: conversation,
+    hostCurrent,
     checkoutFolder: folder,
     prInput: request.pr,
     headInput: request.head,
@@ -10594,7 +10604,7 @@ async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, r
     if (!host.ok) return host
     const problem = await meetingPreflight(host.profile, false)
     if (problem) return { ok: false, message: problem }
-    if (request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, host.checkoutFolder))) {
+    if (request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, (await meetingReviewCommit(host.checkoutFolder)).project))) {
       return { ok: false, message: 'Run -Changes from the host checkout.' }
     }
     if (managedTabs.get(tabId)?.session !== session || session.status !== 'running' || shuttingDown()) {

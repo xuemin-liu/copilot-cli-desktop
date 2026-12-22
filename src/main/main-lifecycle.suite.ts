@@ -222,7 +222,7 @@ interface Harness {
   followupReadyFor(tabId:string):boolean
   meetingStartFailures: Record<string, string>
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
-    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId' | 'show' | 'localReview'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+    options?: Partial<Pick<MeetingRequest, 'action' | 'pr' | 'head' | 'base' | 'changesRoot' | 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId' | 'show' | 'localReview'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
   seedFailedReviewer(tabId: string, profileId: string, projectPath: string): void
   localReviewForTest(): {
     /** Saved meeting seats count as loaded, as they are once startup finishes. */
@@ -12135,6 +12135,60 @@ test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace
   assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false, 'Git workspace does not opt in to nested checkouts')
 }))
 
+for (const nested of [true, false]) {
+  test(nested ? 'native reviewer accepts a checkout root from its subfolder but rejects a sibling worktree'
+    : 'native reviewer cancels a PR launch when its host closes during metadata lookup', async t => {
+    const git = await findGitForTests()
+    if (!git) return t.skip('Git unavailable')
+    await fixture(async (h, directory) => {
+      const { repo, plain } = await worktreeRepository(directory, git.path)
+      const head = plain(repo, 'rev-parse', 'HEAD').trim()
+      plain(repo, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+      plain(repo, 'update-ref', 'refs/remotes/origin/main', head)
+      const folder = nested ? join(repo, 'modules') : repo
+      await mkdir(folder, { recursive: true })
+      const { profile } = configure(h, folder)
+      profile.defaultResumeMode = 'new'
+      h.createTestWindow()
+      const host = await h.createMain()
+      const tab = host.activeTabId!
+      const sessionId = host.tabs[0]!.lastSessionId!
+      const path = join(directory, 'session-state', sessionId, 'events.jsonl')
+      const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, line('session.start', { sessionId, startTime: new Date().toISOString() })
+        + line('user.message', { content: nested ? '/review-meeting review changes' : '/review-and-fix-pr 42', interactionId: 'first' }))
+      await writeFile(join(dirname(path), 'inuse.11.lock'), '')
+      h.configureBinding(tab, 10, [10, 11])
+      const prompts = h.answerMessageBoxes(0)
+      if (nested) {
+        const other = join(directory, 'other')
+        plain(repo, 'worktree', 'add', '-q', '--detach', other, 'HEAD')
+        const start = (changesRoot: string) => h.meetingCommand(tab, 'start', sessionId, 'Review changes',
+          { reviewers: true, changes: 'patch', changesRoot })
+        assert.match((await start(other)).message, /host checkout/)
+        const opened = await start(repo)
+        assert.ok(opened.ok, opened.message)
+        await h.meetingCommand(tab, 'end', sessionId)
+      } else {
+        let closed = false
+        h.setGithubApi(async () => {
+          await h.request('desktop:close-tab', tab)
+          closed = !(await h.request('desktop:get-state')).tabs.some(t => t.id === tab)
+          const owner = { full_name: 'owner/repo' }
+          return { state: 'open', user: { id: 77 }, head: { sha: head, ref: 'task', repo: owner }, base: { sha: head, ref: 'main', repo: owner } }
+        })
+        const result = await h.meetingCommand(tab, 'pr-reviewers', sessionId, '', { action: 'start', pr: '42', head, base: head })
+        assert.ok(closed, result.message)
+        assert.equal(result.ok, false)
+        assert.match(result.message, /review host changed/)
+        assert.equal((await h.request('desktop:get-state')).tempReviewerGroups?.length ?? 0, 0)
+      }
+      assert.equal(prompts.length, 0)
+    })
+  })
+}
+
 test('configured PR reviewers start without prompts and reject unsafe startup changes before launch', async () => fixture(async (h, directory) => {
   const repo = join(directory, 'repo')
   await mkdir(repo)
@@ -12186,6 +12240,8 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
     return result.message
   }
   assert.match(await refused('https://github.com/other/repo/pull/42'), /does not match/)
+  assert.match(await refused('https://github.com/other/repo/pull/99'), /does not match/)
+  assert.deepEqual(feedback, [], 'URL mismatch is rejected before the unavailable metadata call')
   await writeFile(join(repo, '.mcp.json'), '{}')
   git('add', '.mcp.json')
   git('commit', '-qm', 'add config')

@@ -1662,6 +1662,25 @@ test('a seat closed while the person is asked is granted nothing, and its change
   assert.equal(hub.views().length, 0)
 })
 
+test('a refused configured start leaves the same invitation usable for a manual host', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const { seat, token } = mailbox.invite('', 'Host', null, { kind: 'host', folder: ATTACH })
+  let live = true
+  const desk = starts(mailbox, { ...deps,
+    prepareReview: async () => ({ tag: 'fixture', current: () => live }),
+    changes: async () => 'patch',
+  })
+  const args = { invitation: token, topic: 'Review', changes: true }
+  const failed = await desk.call(await desk.open(), 'meeting_start', { ...args, reviewers: true, post: ' ' })
+  assert.equal(failed.isError, true)
+  assert.equal(seat.configuredHost, undefined)
+  live = false
+  const retry = await desk.call(await desk.open(), 'meeting_start', { ...args, post: 'Plan' })
+  assert.match(retry.text, /is open/)
+  assert.equal(seat.configuredHost, undefined)
+  hub.end(seat.id)
+})
+
 test('configured review resolves the Antigravity peer before opening or reading a patch', async () => {
   const { hub, mailbox, deps } = meeting()
   const tag = '0123456789abcdef0123456789abcdef'
