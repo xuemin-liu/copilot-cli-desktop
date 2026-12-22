@@ -2868,7 +2868,19 @@ function writeProfileTabsIntoConfig(): void {
             : parent?.browserProfileId ? { sideParentBrowserProfileId: parent.browserProfileId } : {}),
           ...(tab.sideChat && tab.sideForkSourceId ? { sideForkSourceId: tab.sideForkSourceId } : {}),
         }
-      }).concat(unrestoredProfileTabs.get(profile.id) ?? [])
+      })
+    // A newly focused tab supersedes the old selection. Leave the pending objects intact
+    // so restoration can drain them by identity and a failed launch can restore their focus.
+    const pending = unrestoredProfileTabs.get(profile.id)
+    if (pending) {
+      const focused = profile.tabs.some(tab => tab.active)
+      for (const saved of pending) {
+        if (focused && saved.active) {
+          const { active, ...remaining } = saved
+          profile.tabs.push(remaining)
+        } else profile.tabs.push(saved)
+      }
+    }
   }
 }
 
@@ -4065,7 +4077,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   managedTabs.set(id, { session })
   onCreated?.(id, session)
   if (worktree) wslTabWorktrees.set(id, { profileId: profile.id, root: worktree.path })
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
@@ -4293,8 +4305,7 @@ async function startSessionTab(
   }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, resumeMode === 'picker')
-  if (sideOptions.scheduledSpawn) retainUnrestoredTabs(profile.id)
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
   tabsState = sideOptions.scheduledSpawn ? { ...nextTabs, activeTabId: tabsState.activeTabId } : nextTabs
@@ -5064,8 +5075,7 @@ async function startOtherCliTab(
     cli,
     !side && (cli === 'claude' || cli === 'antigravity') ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
   )
-  if (options.scheduledSpawn) retainUnrestoredTabs(profile.id)
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id, session)
   if (!options.scheduledSpawn) desktopConfig.activeProfileId = profile.id
@@ -5630,12 +5640,15 @@ let projectScheduleError: string | undefined
 let projectScheduleTimer: NodeJS.Timeout | undefined
 const scheduledTabs = new WeakMap<PtySession, string>()
 
-// Copilot may be unavailable at startup, leaving saved tabs only in the profile. Keep them
-// before the first timer-created tab makes the live list authoritative for persistence.
-function retainUnrestoredTabs(projectId: string): void {
-  if (profilesWithSessionTabs.has(projectId) || unrestoredProfileTabs.has(projectId)) return
-  const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
-  if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+// A launch can precede startup restoration. Keep saved tabs before the live list becomes
+// authoritative for persistence, even if the launch fails or is a temporary reviewer.
+function registerNewProfileTab(projectId: string): void {
+  if (profilesWithSessionTabs.has(projectId)) return
+  if (!unrestoredProfileTabs.has(projectId)) {
+    const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
+    if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+  }
+  profilesWithSessionTabs.add(projectId)
 }
 
 function projectTarget(id: string, cli: SessionCli) {
@@ -8288,7 +8301,7 @@ async function launchTempReviewerSeatNow(
       })
       managedTabs.set(id, { session })
       trackSessionName(id, { ...process.env, ...plan.env }, false)
-      profilesWithSessionTabs.add(profile.id)
+      registerNewProfileTab(profile.id)
       if (deterministicSessionId) {
         seat.lastSessionId = deterministicSessionId
         usageService?.associate(deterministicSessionId, false)
@@ -8407,7 +8420,7 @@ async function launchTempReviewerSeatNow(
     })
     if (knownSessionId) seat.lastSessionId = knownSessionId
     managedTabs.set(id, { session })
-    profilesWithSessionTabs.add(profile.id)
+    registerNewProfileTab(profile.id)
     tabsState = createBackgroundTab(tabsState, {
       id,
       title,
@@ -9757,7 +9770,7 @@ async function launchMeetingReviewerSeatNow(
       tempReviewer: { groupId: group.id, seatId: seat.id, hostTabId: group.hostTabId, cli, repository: profile.name, prLabel: `Meeting ${group.meetingId}`, prNumber: null, prUrl: null, meetingId: group.meetingId },
     })
     managedTabs.set(id, { session })
-    profilesWithSessionTabs.add(profile.id)
+    registerNewProfileTab(profile.id)
     seat.tabId = id
     syncTabState()
     broadcastState()
@@ -9906,7 +9919,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, false)
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   if (deterministicSessionId) usageService?.associate(deterministicSessionId, false)
   seat.tabId = id
   syncTabState()
@@ -13689,7 +13702,12 @@ async function restoreTabsForProfile(
       else unrestoredProfileTabs.delete(profile.id)
     }
     const target = nonAmbiguousShown ?? nonAmbiguousLast ?? shown ?? last
-    if (!activate && shown) lastFocusedWorkspaceTab.set(profile.id, shown)
+    if (!activate && shown) {
+      const remembered = lastFocusedWorkspaceTab.get(profile.id)
+      if (!tabsState.tabs.some(tab => tab.workspaceProfileId === profile.id && tab.id === remembered && !tab.tempReviewer && !tab.reviewer && !tab.remote)) {
+        lastFocusedWorkspaceTab.set(profile.id, shown)
+      }
+    }
     publishRestoredTabs(profile, activate ? target : null)
     // A restore that showed its tab starts it, with its side chat on screen, and is over once they have started. One
     // that only listed its tabs starts nothing. Ambiguous pre-beforePaste tabs stay dormant until the person resumes them.

@@ -128,6 +128,7 @@ interface Harness {
   setNextSpawn(work: () => Promise<void>): void
   failNextSessionToolPreparation(): void
   flushConfig(): Promise<void>
+  registerAndSaveTab(profileId: string): void
   checkMigrationIdle(): void
   refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
@@ -804,6 +805,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           spawns,
           setNextSpawn,
           flushConfig: () => configWriteQueue,
+          registerAndSaveTab(profileId) { registerNewProfileTab(profileId); persistProfileTabs(); },
           failNextSessionToolPreparation() {
             const tools = projectTools(), prepare = tools.prepareBridge.bind(tools);
             tools.prepareBridge = async () => { tools.prepareBridge = prepare; throw new Error('Session tool endpoint unavailable'); };
@@ -3504,6 +3506,74 @@ test('a scheduled tab preserves saved tabs before workspace restoration, includi
     assert.match(h.spawns[0]!.args.at(-1)!, /scheduled · run/)
     assert.deepEqual(profile.tabs.map(tab => tab.title), [cli === 'codex' ? 'Scheduled · Codex CLI · timer' : 'Scheduled · Copilot CLI · timer', 'Saved session'])
     assert.equal(profile.tabs[1]?.lastSessionId, SOURCE)
+  })
+})
+
+test('manual launches before restoration preserve pending tabs on disk and across background listing', async () => {
+  for (const cli of ['copilot', 'codex'] as const) await fixture(async (h, directory) => {
+    const { profile, capabilities } = configure(h, directory)
+    const path = join(directory, 'second')
+    await mkdir(path)
+    const second = createWorkspaceProfile(path)
+    second.tabs = [
+      { title: 'Older', cli: 'claude', lastSessionId: SOURCE, active: true },
+      { title: 'Another', cli: 'claude', lastSessionId: SOURCE },
+    ]
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+    h.mockOtherCliSideChat()
+    const first = await h.createMain()
+    const opened = await h.request('desktop:create-tab', 'new', second.id, 'Manual', cli === 'codex' ? { cli } : undefined)
+    assert.equal(opened.tabs.length, 2, 'the launch does not restore pending tabs')
+    await h.flushConfig()
+    const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    const tabs = saved.profiles.find(p => p.id === second.id)!.tabs
+    assert.deepEqual(tabs.map(tab => tab.title), ['Manual', 'Older', 'Another'])
+    assert.deepEqual(tabs.filter(tab => tab.active).map(tab => tab.title), ['Manual'])
+    assert.deepEqual(tabs.slice(1).map(tab => [tab.cli, tab.lastSessionId]), [['claude', SOURCE], ['claude', SOURCE]])
+
+    if (cli === 'copilot') {
+      await h.resetRuntimeForColdStartForTest()
+      h.configure(saved, capabilities)
+      await h.restoreSaved()
+      const restored = await h.request('desktop:get-state')
+      assert.equal(restored.tabs.find(tab => tab.id === restored.activeTabId)?.title, 'Manual')
+      return
+    }
+    await h.request('desktop:activate-profile', first.activeProfileId)
+    await h.restoreSaved()
+    await h.restoreSaved()
+    const switched = await h.request('desktop:activate-profile', second.id)
+    assert.equal(switched.activeTabId, opened.activeTabId)
+    assert.deepEqual(switched.tabs.filter(tab => tab.workspaceProfileId === second.id).map(tab => [tab.title, tab.status]),
+      [['Manual', 'running'], ['Older', 'dormant'], ['Another', 'dormant']])
+    assert.equal(h.spawns.length, 2)
+  })
+})
+
+test('failed manual launches before restoration keep the saved selection', async () => {
+  for (const cli of ['copilot', 'codex'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE, active: true }]
+    h.mockOtherCliSideChat()
+    h.setNextSpawn(async () => { throw new Error('failed launch') })
+    await assert.rejects(h.request('desktop:create-tab', 'new', profile.id, 'Manual', cli === 'codex' ? { cli } : undefined), /failed launch/)
+    await h.flushConfig()
+    const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.deepEqual(saved.profiles[0]!.tabs.map(tab => [tab.lastSessionId, tab.active]), [[SOURCE, true]])
+  })
+})
+
+test('registering WSL and temporary reviewer tabs before restoration retains saved tabs only once', async () => {
+  for (const wsl of [true, false]) await fixture(async (h, directory) => {
+    const profile = createWorkspaceProfile(wsl ? { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' } : directory)
+    profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE, active: true }]
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+    if (wsl) await h.createWslCopilot(profile.id)
+    else await h.addBackgroundReviewer(profile.id, null)
+    h.registerAndSaveTab(profile.id)
+    h.registerAndSaveTab(profile.id)
+    assert.deepEqual(profile.tabs.map(tab => tab.title), wsl ? ['WSL Copilot', 'Saved'] : ['Saved'])
+    assert.equal(profile.tabs.at(-1)?.active, wsl ? undefined : true)
   })
 })
 
