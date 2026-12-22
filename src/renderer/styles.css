@@ -2460,7 +2460,10 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 #root > .tool-panel-workspace { height: 100%; }
 .tool-panel-workspace { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
 .session-tools-toggle { flex:none; white-space:nowrap; }
-.workspace-tools[hidden], .tool-browser-host[hidden], .tool-git-host[hidden] { display:none; }
+.workspace-tools[hidden], .tool-browser-host[hidden], .tool-git-host[hidden], .project-tools-content[hidden] { display:none; }
+.project-tools-content { display:contents; }
+.tool-launcher-global { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; color:#b7c0cf; }
+.tool-launcher-global input { flex:0 0 auto; width:auto; margin:0; }
 .tool-tab-strip { min-width:0; overflow-x:auto; scrollbar-width:thin; }
 .tool-tab { flex:0 0 auto; display:flex; align-items:center; border:1px solid transparent; border-radius:5px; max-width:220px; }
 .tool-tab-selected { background:#263b5b; border-color:#4f88ff; }

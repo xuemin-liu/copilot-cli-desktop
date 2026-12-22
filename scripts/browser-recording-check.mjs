@@ -44,6 +44,81 @@ if (!process.versions.electron) {
           <button id="frame-action" data-testid="frame-action">Frame action</button>`)
         return
       }
+      if (path === '/shadow-closed') {
+        response.end(`<!doctype html><title>Shadow roots</title><style>
+          body{margin:0;font:14px sans-serif}
+          closed-login,#closed-div,#closed-ce,#open-ce-host,#open-pw-host{position:absolute;left:20px;width:240px;height:30px;display:block}
+          closed-login{top:20px}
+          #closed-div{top:70px}
+          #closed-ce{top:120px}
+          #open-ce-host{top:170px;height:90px}
+          #open-pw-host{top:280px}
+        </style>
+        <closed-login id="closed-host"></closed-login>
+        <div id="closed-div"></div>
+        <div id="closed-ce" contenteditable="true">stale light text</div>
+        <div id="open-ce-host"></div>
+        <div id="open-pw-host"></div>
+        <script>
+          const inputs = {}
+          const makeClosedPw = (host, key) => {
+            const sr = host.attachShadow({ mode: 'closed' })
+            const input = document.createElement('input')
+            input.type = 'password'
+            input.style.cssText = 'width:100%;height:100%;box-sizing:border-box'
+            sr.append(input)
+            inputs[key] = input
+          }
+          customElements.define('closed-login', class extends HTMLElement {
+            constructor() { super(); makeClosedPw(this, 'closedCustom') }
+          })
+          makeClosedPw(document.getElementById('closed-div'), 'closedDiv')
+          makeClosedPw(document.getElementById('closed-ce'), 'closedCe')
+
+          const openCeRoot = document.getElementById('open-ce-host').attachShadow({ mode: 'open' })
+          const openCe = document.createElement('div')
+          openCe.id = 'open-ce'
+          openCe.setAttribute('contenteditable', 'true')
+          openCe.style.cssText = 'width:240px;height:30px;border:1px solid #888;box-sizing:border-box;margin-bottom:10px'
+          const nestedClosedCe = document.createElement('div')
+          nestedClosedCe.id = 'nested-closed-ce'
+          nestedClosedCe.setAttribute('contenteditable', 'true')
+          nestedClosedCe.textContent = 'nested stale'
+          nestedClosedCe.style.cssText = 'width:240px;height:30px;box-sizing:border-box'
+          makeClosedPw(nestedClosedCe, 'nestedClosedCe')
+          openCeRoot.append(openCe, nestedClosedCe)
+
+          const openPwRoot = document.getElementById('open-pw-host').attachShadow({ mode: 'open' })
+          const openPw = document.createElement('input')
+          openPw.id = 'open-pw'
+          openPw.type = 'password'
+          openPw.style.cssText = 'width:100%;height:100%;box-sizing:border-box'
+          openPwRoot.append(openPw)
+
+          window.__shadowValues = () => ({
+            closedCustom: inputs.closedCustom.value,
+            closedDiv: inputs.closedDiv.value,
+            closedCe: inputs.closedCe.value,
+            nestedClosedCe: inputs.nestedClosedCe.value,
+            openCe: openCe.textContent,
+            openPw: openPw.value,
+          })
+          window.__resetShadow = () => {
+            for (const input of Object.values(inputs)) input.value = ''
+            openCe.textContent = ''
+            openPw.value = ''
+          }
+          window.__selectClosedCeLight = () => {
+            const ce = document.getElementById('closed-ce')
+            const range = document.createRange()
+            range.selectNodeContents(ce)
+            const sel = document.getSelection()
+            sel.removeAllRanges()
+            sel.addRange(range)
+          }
+        </script>`)
+        return
+      }
       if (path.startsWith('/study/')) {
         response.end(`<!doctype html><title>Study viewer</title><style>body{margin:0;font:14px sans-serif}
           #mpr{position:absolute;left:20px;top:20px;width:400px;height:300px;background:#111}
@@ -391,6 +466,83 @@ if (!process.versions.electron) {
         ],
       }, new AbortController().signal)
       assert.equal(replayed.status, 'passed', JSON.stringify(replayed.steps))
+
+      // Closed shadow roots: neither typed text nor character counts nor non-navigation keys are recorded, even when
+      // includeText is enabled or when the closed shadow host is itself contenteditable.
+      await browser.navigate(`http://127.0.0.1:${port}/shadow-closed`)
+      await loaded(contents)
+      await delay(300)
+      const shadowCenter = async (hostSelector, innerSelector) => contents.executeJavaScript(`(() => {
+        const el = document.querySelector(${JSON.stringify(hostSelector)}).shadowRoot.querySelector(${JSON.stringify(innerSelector)})
+        const r = el.getBoundingClientRect()
+        return [r.left + r.width / 2, r.top + r.height / 2]
+      })()`)
+      for (const [owner, includeText] of [['s5', false], ['s6', true]]) {
+        await contents.executeJavaScript('window.__resetShadow()')
+        await browser.startRecording({ owner, eligible: () => true, includeText, labels: true })
+        await delay(300)
+
+        await click(contents, await center(contents, '#closed-host'))
+        await type(contents, 'SecretAlphax')
+        await key(contents, 'Backspace')
+        await key(contents, '2', ['alt'])
+        await key(contents, 'Enter')
+
+        await click(contents, await center(contents, '#closed-div'))
+        await type(contents, 'SecretBravox')
+        await key(contents, 'Backspace')
+        await key(contents, '2', ['alt'])
+        await key(contents, 'Enter')
+
+        // Stale light-DOM selection on a contenteditable closed shadow host must not fool the selection check.
+        await contents.executeJavaScript('window.__selectClosedCeLight()')
+        await click(contents, await center(contents, '#closed-ce'))
+        await type(contents, 'SecretCharlie')
+
+        await click(contents, await shadowCenter('#open-ce-host', '#open-ce'))
+        await type(contents, 'hello open shadow')
+
+        await click(contents, await shadowCenter('#open-ce-host', '#nested-closed-ce'))
+        await type(contents, 'SecretDelta')
+
+        await click(contents, await shadowCenter('#open-pw-host', '#open-pw'))
+        await type(contents, 'SecretEcho')
+
+        const values = await contents.executeJavaScript('window.__shadowValues()')
+        assert.deepEqual(values, {
+          closedCustom: 'SecretAlpha',
+          closedDiv: 'SecretBravo',
+          closedCe: 'SecretCharlie',
+          nestedClosedCe: 'SecretDelta',
+          openCe: 'hello open shadow',
+          openPw: 'SecretEcho',
+        }, `includeText=${includeText}: input reached every shadow control`)
+
+        const shadowLog = await browser.stopRecording(owner)
+        const shadowExported = shadowLog.export(Date.now())
+        const shadowJson = JSON.stringify(shadowExported)
+        for (const secret of ['SecretAlpha', 'SecretBravo', 'SecretCharlie', 'SecretDelta', 'SecretEcho']) {
+          assert.ok(!shadowJson.includes(secret), `includeText=${includeText}: shadow recording must not contain ${secret}`)
+        }
+        const shadowActions = shadowExported.actions
+        const closedSelectors = new Set(['#closed-host', '#closed-div', '#closed-ce', '#nested-closed-ce'])
+        const leakedTyping = shadowActions.filter(a => (a.type === 'keys' || a.type === 'type') && closedSelectors.has(a.target?.selector))
+        assert.deepEqual(leakedTyping, [], `includeText=${includeText}: no typing/keys recorded for closed shadow hosts`)
+        const leakedKeys = shadowActions.filter(a => a.type === 'key' && closedSelectors.has(a.target?.selector) && a.code !== 'Enter')
+        assert.deepEqual(leakedKeys, [], `includeText=${includeText}: no non-navigation keys recorded for closed shadow hosts`)
+        const closedEnters = shadowActions.filter(a => a.type === 'key' && (a.target?.selector === '#closed-host' || a.target?.selector === '#closed-div') && a.code === 'Enter')
+        assert.equal(closedEnters.length, 2, `includeText=${includeText}: Enter still recorded for closed shadow hosts`)
+        assert.ok(closedEnters.every(a => a.key === undefined), `includeText=${includeText}: Enter omits key on closed shadow hosts`)
+
+        const openPwActions = shadowActions.filter(a => a.target?.shadowHost === '#open-pw-host' && a.target?.tag === 'input')
+        assert.ok(openPwActions.length > 0 && openPwActions.every(a => a.target.sensitive === true && a.chars === undefined && a.text === undefined), `includeText=${includeText}: open shadow password remains protected`)
+
+        const openCeType = shadowActions.find(a => a.type === 'type' && a.target?.selector === '#open-ce')
+        assert.ok(openCeType, `includeText=${includeText}: open shadow contenteditable records typing`)
+        assert.equal(openCeType.chars, 'hello open shadow'.length)
+        assert.equal(openCeType.text, includeText ? 'hello open shadow' : undefined)
+      }
+
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, actions: actions.length }))
       console.log(`browser recording check passed: ${actions.length} actions`)
     } finally {
