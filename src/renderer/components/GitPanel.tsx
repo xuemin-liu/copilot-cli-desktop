@@ -807,7 +807,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // Comments on diff lines: one bucket per file and side (entry ids change with every status generation, so they are not
   // part of the key), each remembering the diff it was written against so the panel can warn when that has changed.
   const [comments, setComments] = useState<DiffCommentBuckets>(() => new Map())
-  const [reload, setReload] = useState(0)
+  const [focusReload, setFocusReload] = useState(0)
   const [feedbackByRepo, setFeedbackByRepo] = useState<ReadonlyMap<string, RepoFeedback>>(() => new Map())
   const updateFeedback = useCallback((repoId: string, feedback: RepoFeedback): void => {
     setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
@@ -973,7 +973,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, diffKey, waitingForStatus, reload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, diffKey, waitingForStatus, view, focusReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
   const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
@@ -1040,12 +1040,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const clearComments = (): void => { if (diffReady && commentKey) setComments(current => removeCommentBucket(current, commentKey)) }
 
   useEffect(() => {
-    const onFocus = (): void => setReload(count => count + 1)
+    const onFocus = (): void => setFocusReload(count => count + 1)
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [])
-  // A changed project view means files may have changed under a selection that still exists.
-  useEffect(() => { setReload(count => count + 1) }, [view])
 
   // Read details only for the selected target. Git may have advanced before the next status refresh.
   useEffect(() => {

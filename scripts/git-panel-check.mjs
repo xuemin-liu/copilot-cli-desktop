@@ -195,7 +195,8 @@ if (!process.versions.electron) {
     }
     const waitContext = async () => { if (contextGate) { contextWaiting = true; await contextGate } }
     const originalDiff = service.getDiff.bind(service)
-    service.getDiff = async (...args) => { const result = await originalDiff(...args); await waitContext(); return result }
+    let diffReads = 0
+    service.getDiff = async (...args) => { diffReads++; const result = await originalDiff(...args); await waitContext(); return result }
     let acceptCursorContext = true
     ipcMain.handle('desktop:get-tab-snapshot', () => ({ sequence: 0, data: '\x1b[?2004h> ' }))
     ipcMain.handle('desktop:resize-tab', () => undefined)
@@ -420,6 +421,19 @@ ${point.missing}`)
     assert.equal(await ui('document.querySelectorAll(".git-diff-hunk").length > 0'), true)
     assert.match(await text('.git-diff-side'), /working tree/)
     results.diff = true
+
+    if (cursorOnly) {
+      // An edit to an already modified file changes the content stamp without changing the entry ID.
+      const original = await readFile(join(alpha, 'a.txt'))
+      const before = diffReads
+      await writeFile(join(alpha, 'a.txt'), 'one\ncontent refresh\n')
+      service.requestRefresh(PROFILE)
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("+content refresh")', 'content stamp update')
+      assert.equal(diffReads - before, 1, 'one diff request for a content-only update')
+      await writeFile(join(alpha, 'a.txt'), original)
+      service.requestRefresh(PROFILE)
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("+two")', 'original line restored')
+    }
 
     // A clicked line becomes CLI context without a comment or an explicit paste.
     await click('.git-diff-add')
