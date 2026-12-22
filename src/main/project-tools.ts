@@ -91,6 +91,7 @@ interface Bridge {
   pageId: number | null
   uiPageId: number | null
   revision: number
+  globalRevision: number
   closing?: Promise<void>
 }
 export interface PreparedSessionBridge {
@@ -554,7 +555,7 @@ export class ProjectToolService {
     const windows = this.options.windows
     if (!windows) throw new Error('Tabs cannot open in their own window here')
     if (tab.kind === 'git' && this.options.gitBusy?.(project.profileId)) throw new Error(GIT_BUSY_MESSAGE)
-    const strip = panelTabs(project), index = strip.findIndex(entry => entry.id === tab.id)
+    const strip = this.projectPanelTabs(project), index = strip.findIndex(entry => entry.id === tab.id)
     const wasActive = project.activeId === tab.id
     tab.detached = true
     // The panel stays open, as after a browser page moves out: it shows the nearest docked tab, or its empty state.
@@ -577,7 +578,7 @@ export class ProjectToolService {
       this.fileWatchers.unwatch(tab.id)
     }
     if (select && this.canAccess(tab, project.ownerId, project.profileId)) this.showDockedTab(project, tab)
-    else if (!project.activeId && panelTabs(project).some(entry => entry.id === tab.id)) project.activeId = tab.id
+    else if (!project.activeId && this.projectPanelTabs(project).some(entry => entry.id === tab.id)) project.activeId = tab.id
   }
 
   private showDockedTab(project: PanelProject, tab: ToolTab): void {
@@ -645,7 +646,8 @@ export class ProjectToolService {
         const keepPrivateCursor = connected && !this.options.multipleDocuments?.() && id !== current
           && projectPages.some(tab => tab.ownerId === owner && tab.pageId === bridge.pageId)
         const nextPage = keepPrivateCursor ? bridge.pageId : pageId
-        if (bridge.connected !== connected || bridge.globalAccess !== globalAccess || bridge.pageId !== nextPage) bridge.revision++
+        if (bridge.connected !== connected || bridge.pageId !== nextPage) bridge.revision++
+        if (bridge.globalAccess !== globalAccess) bridge.globalRevision++
         bridge.connected = connected; bridge.globalAccess = globalAccess; bridge.pageId = nextPage; bridge.uiPageId = pageId
         changed = true
       }
@@ -686,7 +688,7 @@ export class ProjectToolService {
     const tab = this.projectPanelTabs(project).find(tab => tab.id === project.activeId)
     const session = this.options.currentSession()
     const live = session && liveSession(this.options.session(session)?.status)
-    if (project.visible && tab && (!tab.ownerId || live || tab.pageId !== undefined) && !this.releasing.has(tab.ownerId ?? '') && !this.promotingTabs.has(tab.id)) {
+    if (project.visible && tab && (!tab.ownerId || live || tab.pageId !== undefined) && !this.releasing.has(tab.ownerId ?? '') && !this.promotingTabs.has(tab.id) && !this.suspendingPages.has(tab.id)) {
       this.ensurePage(project, tab)
       if (tab.pageId !== undefined) this.groups.get(tab.global ? GLOBAL_TOOLS_KEY : project.profileId)?.browser.selectUiPage(tab.pageId)
     }
@@ -990,7 +992,7 @@ export class ProjectToolService {
       const shown = this.shownProject ? this.projects.get(this.shownProject) : undefined
       if ((removed || moved) && shown?.visible) {
         const selected = this.findTab(shown, shown.activeId)
-        if (selected && !this.releasing.has(selected.ownerId ?? '')) { try { this.restoreSelected(shown) } catch (error) { this.options.error(error) } }
+        if (selected && !this.releasing.has(selected.ownerId ?? '') && !this.suspendingPages.has(selected.id)) { try { this.restoreSelected(shown) } catch (error) { this.options.error(error) } }
       }
       this.syncShownBrowserBounds()
       this.save()
@@ -1041,7 +1043,7 @@ export class ProjectToolService {
     if (promoting) return
     if ((removed || moved) && project.visible && this.shownProject === groupKey) {
       const selected = this.findTab(project, project.activeId)
-      if (selected && !this.releasing.has(selected.ownerId ?? '')) { try { this.restoreSelected(project) } catch (error) { this.options.error(error) } }
+      if (selected && !this.releasing.has(selected.ownerId ?? '') && !this.suspendingPages.has(selected.id)) { try { this.restoreSelected(project) } catch (error) { this.options.error(error) } }
     }
     this.syncShownBrowserBounds()
     this.save()
@@ -1109,12 +1111,14 @@ export class ProjectToolService {
   }
   async startRecording(id: string, options: { includeText: boolean; labels: boolean }): Promise<RecordingSummary> {
     const { browser, isGlobal, profileId, owner, startedWorkspaceId, eligible } = this.recordingOwner(id)
-    if (isGlobal) this.activeGlobalRecording = { profileId, owner, startedWorkspaceId }
+    const previous = this.activeGlobalRecording
+    const next = isGlobal && !browser.activeRecording ? { profileId, owner, startedWorkspaceId } : null
+    if (next) this.activeGlobalRecording = next
     try {
       const log = await browser.startRecording({ owner, eligible, ...options })
       return log.summary(Date.now())
     } catch (error) {
-      if (isGlobal && !browser.activeRecording) this.activeGlobalRecording = null
+      if (next && this.activeGlobalRecording === next) this.activeGlobalRecording = previous
       throw error
     }
   }
@@ -1693,8 +1697,7 @@ export class ProjectToolService {
       }
     }
     const selected = this.findTab(project, project.activeId)
-    if (!project.documentPanel && action.type === 'close' && project.visible && this.shownProject === profileId && selected) this.restoreSelected(project)
-    const group = this.groups.get(selected?.global ? GLOBAL_TOOLS_KEY : profileId)
+    if (!project.documentPanel && (action.type === 'close' || action.type === 'pop-out') && project.visible && this.shownProject === profileId && selected) this.restoreSelected(project)
     if (!project.documentPanel) {
       this.syncShownBrowserBounds()
     } else if (project.visible && selected?.kind === 'browser' && (action.type === 'add' || action.type === 'select')) {
@@ -1716,7 +1719,7 @@ export class ProjectToolService {
     // Keep failed browser navigation gated until its group is closed and explicitly reopened.
     if (action.type === 'add' && action.kind === 'browser') await this.groups.get(action.scope === 'global' ? GLOBAL_TOOLS_KEY : profileId)?.browser.ready
     // A promoted page now belongs to the workspace, and so does what its window's Record or Stop acts for.
-    if (action.type === 'promote') group?.browser.syncWindows()
+    if (action.type === 'promote') this.groups.get(profileId)?.browser.syncWindows()
     return this.state()
   }
   private readonly fileWatchers = new FileWatchers(id => {
@@ -2235,7 +2238,7 @@ export class ProjectToolService {
     if (this.stopping || this.bridges.has(sessionId) || !distro || !wslSessionToolsAllowed(this.options.session(sessionId))) return
     const bridge: Bridge = {
       wsl: { distro, current }, terminalHelperReady: true, server: null, token: '', endpoint: '',
-      profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0,
+      profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
     const run = async (value: unknown, signal: AbortSignal, dispatch: () => void) => {
@@ -2300,7 +2303,7 @@ export class ProjectToolService {
   }
 
   private browserCursor(sessionId: string, bridge: Bridge, groupKey: string, group: Group): BrowserCursor {
-    const { profileId, revision } = bridge
+    const { profileId, revision, globalRevision } = bridge
     const allowsPage = (id: number): boolean => this.bridgeAllowsPage(sessionId, profileId, id)
     return {
       allowsPage,
@@ -2313,7 +2316,7 @@ export class ProjectToolService {
       validate: () => {
         this.syncConnections()
         const currentSession = this.options.session(sessionId)
-        if (!this.bridgeAllowed(currentSession, bridge) || !liveSession(currentSession?.status) || this.bridges.get(sessionId) !== bridge || !bridge.connected || bridge.revision !== revision || this.groups.get(groupKey) !== group) {
+        if (!this.bridgeAllowed(currentSession, bridge) || !liveSession(currentSession?.status) || this.bridges.get(sessionId) !== bridge || !bridge.connected || bridge.revision !== revision || (groupKey === GLOBAL_TOOLS_KEY && bridge.globalRevision !== globalRevision) || this.groups.get(groupKey) !== group) {
           throw new Error('Current session or browser page changed; retry from the active session.')
         }
       },
@@ -2329,7 +2332,7 @@ export class ProjectToolService {
   /** Prepare the next endpoint without changing the running process's bridge. */
   async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false, terminalMcp?: boolean): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
-    const bridge: Bridge = { terminalHelperReady, server: null, token, endpoint, profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0 }
+    const bridge: Bridge = { terminalHelperReady, server: null, token, endpoint, profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0 }
     if (terminalMcp !== undefined) bridge.terminalMcp = terminalMcp
     if (directory) bridge.directory = directory
     const server = createServer((request, response) => {

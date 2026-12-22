@@ -138,12 +138,22 @@ if (!process.versions.electron) {
     await click('.session-tools-toggle')
     await until(`document.querySelector('#tool-content-${globalTabId}:not([hidden])')`, 'global tab active in ws2')
     assert.equal(await ui(`document.querySelector('#tool-content-${globalTabId} .browser-panel') === window.__globalPanelEl`), true, 'same BrowserPanel mounted without remount')
-    assert.equal(await ui(`document.querySelector('#tool-content-${globalTabId}     input[aria-label="Web app URL"]').value`), 'draft-stays-across-workspaces', 'draft preserved across workspace switch')
+    assert.equal(await ui(`document.querySelector('#tool-content-${globalTabId} input[aria-label="Web app URL"]').value`), 'draft-stays-across-workspaces', 'draft preserved across workspace switch')
     await untilMain(() => childViewVisible(), 'native view visible again after tabMenuOpen reset')
 
-    // Switch back to Workspace 1 and test Global -> Chat -> Global (draft preserved, native view hidden during Chat, terminal width preserved).
+    // Now BOTH Workspace 1 and Workspace 2 have visible: true panels.
+    // Open tab context menu in Workspace 2, then switch to Workspace 1 -> menu MUST close and Workspace 1's view stay visible!
+    await ui(`(() => {
+      const tab = document.querySelector('[data-tab-id="${globalTabId}"]')
+      tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 900, clientY: 50 }))
+    })()`)
+    await until('document.querySelector(".tab-ctx-menu")', 'tab context menu open in ws2')
+    await delay(100)
+    assert.equal(childViewVisible(), false, 'native view hidden while ws2 tab menu is open')
     await ui(`window.copilotDesktop.activateProfile(${JSON.stringify(p1.id)})`)
     await until(`document.querySelector('#tool-content-${globalTabId}:not([hidden])')`, 'global tab active in ws1')
+    assert.equal(await ui('Boolean(document.querySelector(".tab-ctx-menu"))'), false, 'tab context menu closes when switching between two open panels')
+    await untilMain(() => childViewVisible(), 'native view visible in ws1 after keyed WorkspaceTabBar reset')
     await until('document.querySelector(".session-chat-toggle")', 'Chat button available')
     await click('.session-chat-toggle')
     await until('document.querySelector(".session-chat-panel:not([hidden])")', 'Chat panel visible')
@@ -367,16 +377,36 @@ if (!process.versions.electron) {
     // Verify bridge.revision increments when switching p1 -> p2 -> p1 even though bridge.pageId stays on p1Tab.pageId!
     const s1Bridge = tools.bridges.get('s1')
     const revBeforeSwitch = s1Bridge.revision
+    const globalRevBeforeSwitch = s1Bridge.globalRevision
     assert.equal(s1Bridge.pageId, p1Tab.pageId)
+    // Start a real background-ready /test on s1's private page, switch workspaces p1 -> p2 while waitFor is in flight,
+    // then satisfy the condition: the private test MUST finish instead of cancelling with client-disconnected!
+    tools.bounds(p1Tab.resource, { x: 0, y: 0, width: 800, height: 600 })
+    const testPlan = { description: 'private survives switch', expected: 'ready appears', steps: [{ action: 'waitFor', selector: '#ready', condition: 'visible', timeoutMs: 8000 }, { action: 'assert', selector: '#ready', condition: 'visible' }] }
+    const privateTestPromise = httpReq(ep1, '/test', 'POST', testPlan)
+    await delay(150)
     currentProject = 'p2'; currentSession = 's2'
     tools.showProject('p2')
-    assert.ok(s1Bridge.revision > revBeforeSwitch, 'leaving active workspace bumps revision even with private cursor')
+    assert.equal(s1Bridge.revision, revBeforeSwitch, 'leaving active workspace does NOT bump private revision')
+    assert.ok(s1Bridge.globalRevision > globalRevBeforeSwitch, 'leaving active workspace bumps globalRevision')
     assert.equal(s1Bridge.pageId, p1Tab.pageId, 'private cursor preserved')
-    // Attempting explicit global snapshot from s1 while in p2 fails!
+    // Attempting explicit global snapshot from s1 while in p2 still fails!
     assert.equal((await httpReq(ep1, `/read/snapshot?arg=${g1.pageId}`)).status, 400)
+    // Now make #ready visible in s1's private page while p2 is still in front: private test must pass!
+    await wc(p1Tab.pageId).executeJavaScript(`(() => { const d = document.createElement('div'); d.id = 'ready'; d.textContent = 'ok'; document.body.appendChild(d) })()`)
+    const privateTestRes = await privateTestPromise
+    assert.equal(privateTestRes.status, 200, `private test should survive workspace switch: ${privateTestRes.text}`)
+    assert.equal(privateTestRes.json.status, 'passed', `private test expected passed, got: ${privateTestRes.text}`)
     currentProject = 'p1'; currentSession = 's1'
     tools.showProject('p1')
-    assert.ok(s1Bridge.revision > revBeforeSwitch + 1, 'regaining global access bumps revision')
+    assert.ok(s1Bridge.globalRevision > globalRevBeforeSwitch + 1, 'regaining global access bumps globalRevision')
+    // Verify a global cursor captured in p1 is invalidated across p1 -> p2 -> p1 even with a private bridge.pageId!
+    const globalGroup = tools.groups.get(GLOBAL_TOOLS_KEY)
+    const capturedGlobalCursor = tools.browserCursor('s1', s1Bridge, GLOBAL_TOOLS_KEY, globalGroup)
+    capturedGlobalCursor.validate()
+    currentProject = 'p2'; currentSession = 's2'; tools.showProject('p2')
+    currentProject = 'p1'; currentSession = 's1'; tools.showProject('p1')
+    assert.throws(() => capturedGlobalCursor.validate(), /Current session or browser page changed/, 'global cursor invalidated across A->B->A')
 
     // showSessionWindow raises a popped-out global browser page!
     assert.equal((await httpReq(ep1, `/read/select?arg=${g1.pageId}`, 'POST')).status, 200)
@@ -392,9 +422,16 @@ if (!process.versions.electron) {
     multipleDocuments = false
     tools.refreshConnections()
 
-    // 3. Global recordings: start in p1/s1 -> switch to p2/s2 sweeps & files under (p1, s1Owner); s2 cannot see it; s1 reviews & shares!
+    // 3. Global recordings: start in p1/s1 -> a rejected startRecording from another session must NOT corrupt activeGlobalRecording!
     await tools.startRecording(g1.resource, { includeText: false, labels: true })
     assert.ok(tools.recordingState(g1.resource).active)
+    // Simulate a second owner attempting startRecording while s1's recording is still running (before sweep runs):
+    currentProject = 'p2'; currentSession = 's2'
+    await assert.rejects(tools.startRecording(g1.resource, { includeText: false, labels: true }), /Another session is recording/)
+    currentProject = 'p1'; currentSession = 's1'
+    assert.ok(tools.recordingState(g1.resource).active, 's1 recording stays active after rejected start from s2')
+    assert.equal(tools.recordingState(g1.resource).busy, false)
+    // Switch to p2/s2 sweeps & files under (p1, s1Owner); s2 cannot see it; s1 reviews & shares!
     currentProject = 'p2'; currentSession = 's2'
     tools.showProject('p2')
     await until(() => !tools.groups.get(GLOBAL_TOOLS_KEY)?.browser.activeRecording, 's1 global recording swept on workspace switch')
@@ -499,6 +536,34 @@ if (!process.versions.electron) {
     const retained = tools.state().global.tabs.find(t => t.url?.includes('/keep-on-ready-fail?x=9#hash'))
     assert.ok(retained, 'failed async ready retains retryable global tab with captured live URL')
     assert.equal(retained.pageId, undefined, 'failed global page was cleaned up and cannot be re-adopted')
+    assert.equal(tools.groups.get(GLOBAL_TOOLS_KEY)?.browser.pageCount ?? 0, 0, 'zero live global pages remain after failed ready')
+    // Retrying selection opens exactly 1 global tab and 1 live global page (no duplicate orphan tab)!
+    await tools.action('p1', { type: 'select', id: retained.id })
+    assert.equal(tools.state().global.tabs.length, 1, 'retrying failed promotion does not duplicate global tab')
+    assert.equal(tools.groups.get(GLOBAL_TOOLS_KEY)?.browser.pageCount, 1, 'retrying failed promotion opens exactly one live page')
+
+    // (c1) Popping out Git while a global browser tab is the sole remaining docked tab selects the global browser tab (not null),
+    // and promoting a popped-out session browser tab while a global tab is selected calls syncWindows on p1's group!
+    await tools.action('p1', { type: 'close', id: lazyId })
+    const stubWindows = { opened: [], open(p, t) { this.opened.push(t.id) }, close() {}, focus() { return true }, window() { return null } }
+    tools.options.windows = stubWindows
+    await tools.action('p1', { type: 'add', kind: 'git' })
+    const gitTabId = tools.state().projects.find(p => p.profileId === 'p1').activeId
+    await tools.action('p1', { type: 'pop-out', id: gitTabId })
+    assert.equal(tools.state().projects.find(p => p.profileId === 'p1').activeId, retained.id, 'popping out Git selects docked global browser tab')
+    await tools.action('p1', { type: 'close', id: gitTabId })
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/sync-win-promote` })
+    const syncPromoTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/sync-win-promote'))
+    await tools.action('p1', { type: 'pop-out', id: syncPromoTab.id })
+    await tools.action('p1', { type: 'select', id: retained.id })
+    let p1SyncCalls = 0
+    const p1Grp = tools.groups.get('p1').browser
+    const origSync = p1Grp.syncWindows.bind(p1Grp)
+    p1Grp.syncWindows = () => { p1SyncCalls++; return origSync() }
+    await tools.action('p1', { type: 'promote', id: syncPromoTab.id })
+    p1Grp.syncWindows = origSync
+    assert.equal(p1SyncCalls, 1, 'promote calls syncWindows on project group even when a global tab is selected')
+    await tools.action('p1', { type: 'close', id: syncPromoTab.id })
 
     // (d) Persistence round-trip (v4) + legacy v3 loading!
     // (c2) releaseSession overlap while beforeunload is open: releaseSession owns cleanup, no promotion or recreation!

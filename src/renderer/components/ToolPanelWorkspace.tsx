@@ -205,7 +205,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
         if (event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom) return
         openInWindow(tab, true)
       }}>
-      <WorkspaceTabBar host={{ ...terminalProject, tabState, active: shown, onMenu: setTabMenuOpen,
+      <WorkspaceTabBar key={activeProject.profileId} host={{ ...terminalProject, tabState, active: shown, onMenu: setTabMenuOpen,
         saveConnection: async (id: string) => { await window.copilotDesktop.toolsAction(activeProject.profileId, { type: 'save-connection', id, expectedOwnerId: activeProject.ownerId ?? null }); await terminalProject.load() },
         toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => moveTab(selected, { type: 'promote', id: selected.id })}>Move to workspace</button>}
           {allowGlobal && selected?.kind === 'browser' && !selected.global && !selected.detached && <button type="button" aria-label="Move to all workspaces" title="Make this browser tab available in all workspaces" onClick={() => requestPromoteGlobal(selected)}>All workspaces</button>}
