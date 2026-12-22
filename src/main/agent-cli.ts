@@ -718,8 +718,8 @@ export interface SessionIdDiscovery {
   /** Resolves once everything that existed before the spawn has been recorded. */
   ready(): Promise<void>
   find(): Promise<string | null>
-  /** One immediate check right before stopping, so a fast restart still captures a newly stored session. */
-  check?(): Promise<string | null>
+  /** A final check for fast restarts. After exit, repeat a joined poll if it missed the last write. */
+  check?(afterExit?: boolean): Promise<string | null>
   cancel(): void
 }
 
@@ -853,9 +853,10 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
     return null
   }
 
-  check(): Promise<string | null> {
+  check(afterExit = false): Promise<string | null> {
     if (this.foundId !== null) return Promise.resolve(this.foundId)
-    if (this.inFlight) return this.inFlight
+    // A poll that listed files before the process flushed its last record can miss it.
+    if (this.inFlight) return afterExit ? this.inFlight.then(id => id ?? this.check()) : this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
     return scan
@@ -995,9 +996,10 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
     return null
   }
 
-  check(): Promise<string | null> {
+  check(afterExit = false): Promise<string | null> {
     if (this.foundId !== null) return Promise.resolve(this.foundId)
-    if (this.inFlight) return this.inFlight
+    // A poll that listed files before the process flushed its last record can miss it.
+    if (this.inFlight) return afterExit ? this.inFlight.then(id => id ?? this.check()) : this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
     return scan
