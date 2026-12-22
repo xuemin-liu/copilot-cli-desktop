@@ -125,7 +125,10 @@ interface Harness {
   blockDormantFolderReads(work: Promise<void>): void
   /** Hold the linked-worktree lookup or the first verification after the launcher has resolved it. */
   blockWorktreeLookups(work: Promise<void>, started: () => void, holdRecheck?: boolean): void
-  setNextSpawn(work: () => Promise<void>): void
+  setNextSpawn(work: (options: { signal: AbortSignal }) => Promise<void>): void
+  onToolRelease(release: () => Promise<(() => void) | null>): void
+  onBridgeDisposal(dispose: () => Promise<void>): void
+  transitionsPending(): boolean
   failNextSessionToolPreparation(): void
   flushConfig(): Promise<void>
   registerAndSaveTab(profileId: string): void
@@ -491,7 +494,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export function setNextSpawn(work) { nextSpawn = work; }
         export async function spawnNodePty(file, args, options, initialArgs) {
           if (initialArgs) args = [...args, ...initialArgs()];
-          const work = nextSpawn; nextSpawn = null; if (work) await work();
+          const work = nextSpawn; nextSpawn = null; if (work) await work(options);
+          options.signal?.throwIfAborted();
           const exits = new Set();
           const dataListeners = new Set();
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
@@ -805,6 +809,16 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           checkMigrationIdle,
           spawns,
           setNextSpawn,
+          onToolRelease(release) { projectTools().releaseSession = release },
+          onBridgeDisposal(dispose) {
+            const service = projectTools()
+            const original = service.prepareBridge.bind(service)
+            service.prepareBridge = async (...args) => {
+              const bridge = await original(...args)
+              return { ...bridge, dispose: async () => { await dispose(); await bridge.dispose() } }
+            }
+          },
+          transitionsPending: () => tabTransitionQueue.size > 0 || worktreeCloses.size > 0,
           flushConfig: () => configWriteQueue,
           registerAndSaveTab(profileId) { registerNewProfileTab(profileId); persistProfileTabs(); },
           failNextSessionToolPreparation() {
@@ -8234,6 +8248,113 @@ test('a dormant other CLI protects its owned worktree, resumes there and drops o
     assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, repo))
   })
 })
+
+function checkoutGate() {
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  return { wait, release }
+}
+
+async function slowWorktree(h: Harness, directory: string) {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  await h.createMain()
+  const checkout = checkoutGate()
+  let signal: AbortSignal | undefined
+  h.setNextSpawn(async options => {
+    signal = options.signal
+    signal.addEventListener('abort', checkout.release, { once: true })
+    await checkout.wait
+  })
+  const launched = h.request('desktop:create-tab', 'new', profile.id, 'Checkout', { worktree: true })
+  void launched.catch(() => {})
+  await waitFor(() => signal, Boolean, 'checkout started')
+  const tab = (await h.request('desktop:get-state')).activeTabId!
+  return { tab, launched, signal: signal!, complete: checkout.release }
+}
+
+test('closing a starting worktree aborts checkout after one shared page decision and preserves siblings', async () => fixture(async (h, directory) => {
+  const start = await slowWorktree(h, directory)
+  const decision = checkoutGate()
+  let calls = 0, finishes = 0
+  h.onToolRelease(async () => { calls++; await decision.wait; return () => { finishes++ } })
+  const first = h.request('desktop:close-tab', start.tab)
+  const second = h.request('desktop:close-tab', start.tab)
+  try {
+    await waitFor(() => calls, Boolean, 'page veto checked')
+    assert.equal(start.signal.aborted, false)
+    decision.release()
+    await waitFor(() => start.signal.aborted, Boolean, 'checkout cancelled')
+    await assert.rejects(start.launched, /cancelled/)
+    await Promise.all([first, second])
+    assert.deepEqual([calls, finishes], [1, 1])
+    assert.equal(h.spawns.length, 1)
+    assert.equal(h.spawns[0]!.stopped, false)
+    const state = await h.request('desktop:get-state')
+    assert.equal(state.tabs.length, 1)
+    assert.notEqual(state.activeTabId, start.tab)
+    assert.equal(h.transitionsPending(), false)
+  } finally { decision.release(); start.complete() }
+}))
+
+for (const error of [false, true]) test('a ' + (error ? 'failed' : 'vetoed') + ' close leaves a starting worktree alone', async () => fixture(async (h, directory) => {
+  const start = await slowWorktree(h, directory)
+  h.onToolRelease(async () => { if (error) throw new Error('page error'); return null })
+  try {
+    const close = h.request('desktop:close-tab', start.tab)
+    if (error) await assert.rejects(close, /page error/)
+    else await close
+    assert.equal(start.signal.aborted, false)
+  } finally { start.complete() }
+  await start.launched
+  assert.equal(h.spawns.length, 2)
+  assert.equal(h.spawns[1]!.stopped, false)
+  h.onToolRelease(async () => () => {})
+  await h.request('desktop:close-tab', start.tab)
+  assert.equal(h.spawns[1]!.stopped, true)
+}))
+
+test('quit aborts a starting worktree without waiting for a page decision, and waits for bridge disposal', async () => fixture(async (h, directory) => {
+  const disposal = checkoutGate(), page = checkoutGate()
+  let disposing = false, released = false, finished = false, quit = false
+  h.onBridgeDisposal(async () => { disposing = true; await disposal.wait })
+  const start = await slowWorktree(h, directory)
+  h.onToolRelease(async () => { released = true; await page.wait; return () => { finished = true } })
+  const close = h.request('desktop:close-tab', start.tab)
+  try {
+    await waitFor(() => released, Boolean, 'page decision started')
+    assert.equal(h.beginQuit(), true)
+    const stopped = h.waitForQuit().then(() => { quit = true })
+    await waitFor(() => start.signal.aborted && disposing, Boolean, 'checkout aborted before disposal')
+    await pause(50)
+    assert.equal(quit, false)
+    disposal.release()
+    await waitFor(() => quit, Boolean, 'quit completed before page decision')
+    await stopped
+    await close
+    await assert.rejects(start.launched, /cancelled/)
+    assert.equal(h.spawns.length, 1)
+    assert.equal(h.transitionsPending(), false)
+  } finally { disposal.release(); page.release(); start.complete() }
+  await waitFor(() => finished, Boolean, 'late release finalized')
+}))
+
+for (const quit of [false, true]) test((quit ? 'quit' : 'close') + ' during restart prevents a replacement worktree launch', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id, 'Restart', { worktree: true })).activeTabId!
+  const stop = checkoutGate(), entered = checkoutGate()
+  h.blockSessionStop(tab, stop.wait, entered.release)
+  const restart = h.request('desktop:restart-tab', tab)
+  await entered.wait
+  const closed = quit ? (h.beginQuit(), h.waitForQuit()) : h.request('desktop:close-tab', tab)
+  stop.release()
+  await assert.rejects(restart, /cancelled|shutting down/)
+  await closed
+  assert.equal(h.spawns.length, 1)
+  assert.equal(h.spawns[0]!.stopped, true)
+  assert.equal(h.transitionsPending(), false)
+}))
 
 test('a session keeps its own worktree choice when it restarts before Copilot stored it', async () => {
   await fixture(async (harness, directory) => {

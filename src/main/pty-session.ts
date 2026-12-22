@@ -551,6 +551,16 @@ export class PtySession extends EventEmitter {
       : Promise.resolve()
   }
 
+  /** Only fresh local Copilot worktrees use store discovery by worktree name.
+   * Abort their checkout without racing the serialized stop of a running process. */
+  get preparingWorktree(): boolean {
+    return !!this.options.discoverSessionIdFromStore && !this.pty && this.status === 'starting' && !this.startupAbort.signal.aborted
+  }
+
+  cancelWorktreeStart(): void {
+    if (this.preparingWorktree) this.startupAbort.abort(new Error('Session startup cancelled'))
+  }
+
   async start(beforeSpawn?: (cwd: string) => Promise<void>): Promise<void> {
     if (this.pty) throw new Error('This session has already started')
     this.startupAbort.signal.throwIfAborted()
@@ -566,7 +576,9 @@ export class PtySession extends EventEmitter {
     let pty: PtyLike
     try {
       // Store discovery can outlive the folder or the source of a reviewed agent switch.
+      this.startupAbort.signal.throwIfAborted()
       if (beforeSpawn) await beforeSpawn(this.options.cwd)
+      this.startupAbort.signal.throwIfAborted()
       this.bindingStartedAt = Date.now()
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,
@@ -576,7 +588,7 @@ export class PtySession extends EventEmitter {
         signal: this.startupAbort.signal,
         worktreeTimeoutMinutes: this.options.worktreeTimeoutMinutes,
       })
-      if (this.stopping) {
+      if (this.stopping || this.startupAbort.signal.aborted) {
         pty.kill()
         pty.dispose?.()
         throw new Error('Session startup cancelled')
@@ -588,7 +600,7 @@ export class PtySession extends EventEmitter {
           pty.dispose?.()
           throw new Error(`${this.options.processLabel ?? 'copilot'} could not be started: ${error instanceof Error ? error.message : String(error)}`)
         }
-        if (this.stopping) {
+        if (this.stopping || this.startupAbort.signal.aborted) {
           pty.kill()
           pty.dispose?.()
           throw new Error('Session startup cancelled')
