@@ -346,6 +346,40 @@ if (!process.versions.electron) {
       assert.deepEqual([cleared.steps[0].status, cleared.steps[0].delivery], ['passed', 'delivered'])
       results.emptyFillRemovesField = true
 
+      const fillPage = webContents.fromId(await fresh())
+      const vanish = (await browserCommand(['test-targets'])).targets.find(target => target.selector === '#vanish')
+      assert.ok(vanish?.ref)
+      const byRef = await execute([{ action: 'fill', targetRef: vanish.ref, value: '' }, { action: 'assert', selector: '#vanish', condition: 'hidden' }])
+      assert.equal(byRef.status, 'passed', JSON.stringify(byRef))
+      await fillPage.executeJavaScript(`(() => {
+        document.body.innerHTML = '<input id="replace" value="old text"><input id="short" maxlength="3"><input id="blocked" value="original-private"><input id="email" type="email" value="old@example.test"><textarea id="multi">draft</textarea><div id="host"></div>'
+        const field = document.querySelector('#replace')
+        field.onfocus = () => field.setSelectionRange(3, 3)
+        field.onkeydown = event => { if (event.key.toLowerCase() === 'a') event.preventDefault() }
+        field.oninput = () => { if (field.value === 'new') alert('Updated') }
+        const blocked = document.querySelector('#blocked')
+        blocked.onbeforeinput = event => {
+          if (event.inputType.startsWith('delete')) event.preventDefault()
+          else blocked.dataset.inserted = 'yes'
+        }
+        document.querySelector('#host').attachShadow({mode:'open'}).innerHTML = '<div id="rich" contenteditable>old <b>text</b></div>'
+      })()`)
+      const fill = (selector, value, extra) => ({ action: 'fill', selector, value, ...extra })
+      const visibleField = { action: 'assert', selector: '#replace', condition: 'visible' }
+      const replaced = await execute([fill('#replace', 'new', { dialog: { accept: true, message: 'Updated' } }),
+        fill('#email', 'new@example.test'), fill('#multi', 'two\nlines'), fill('#rich', 'rich text'), fill('#rich', ''), visibleField])
+      assert.equal(replaced.status, 'passed', JSON.stringify(replaced))
+      assert.equal(await fillPage.executeJavaScript("document.querySelector('#replace').value"), 'new')
+      for (const value of ['', 'new']) {
+        const stopped = await execute([fill('#blocked', value), visibleField])
+        assert.equal(stopped.status, 'failed', JSON.stringify(stopped))
+        assert.doesNotMatch(JSON.stringify(stopped), /original-private/)
+        assert.equal(await fillPage.executeJavaScript("document.querySelector('#blocked').hasAttribute('data-inserted')"), false)
+      }
+      const truncated = await execute([fill('#short', 'longer'), visibleField])
+      assert.deepEqual([truncated.steps[0].status, truncated.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(truncated))
+      results.verifiedFill = true
+
       // A popup opened a moment after the click, while the wait runs.
       opener = await fresh()
       const later = await execute([{ action: 'click', selector: '#open-later' }, { ...popupOrWarning(), action: 'waitFor' }, { action: 'assert', selector: '#viewer-ready', condition: 'visible' }])

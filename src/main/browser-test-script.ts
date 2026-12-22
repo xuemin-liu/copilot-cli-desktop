@@ -341,6 +341,24 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           : 'Target document changed during the action. Inspect the canvas region again.' }) }
       }
     }
+    if (operation === 'verifyFill') {
+      // An input handler can remove the field synchronously. Check the original, even when a selector
+      // would now find a different field or its discovery reference has expired.
+      const target = (globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element }> })
+        .__desktopTestTargets?.get(args.reference)?.element
+      if (!(target instanceof HTMLElement) || target.ownerDocument !== document) return { passed: false }
+      const expected = args.clearing ? '' : args.value
+      let matches: boolean
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        matches = !target.validity.badInput && target.value === expected
+      } else {
+        // Chromium can leave a placeholder BR in an empty editor and use nonbreaking spaces to preserve runs.
+        const text = target.innerText.replace(/\u00a0/g, ' ')
+        matches = text === expected.replace(/\u00a0/g, ' ') || (expected === '' && text === '\n' && target.innerHTML === '<br>')
+      }
+      if (matches && !args.clearing) scalarState().filled.add(target)
+      return { passed: matches }
+    }
     const found = args.targetRef ? [fromRef(String(args.targetRef))] : find(String(args.selector))
     if (operation === 'inspectElement') {
       // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
@@ -1236,16 +1254,33 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       target.dispatchEvent(new Event('input', { bubbles: true })); target.dispatchEvent(new Event('change', { bubbles: true }))
       return { passed: true }
     }
-    if (operation === 'fill') {
+    if (!(target instanceof HTMLElement)) return { error: 'Target is not an HTML control.' }
+    if (operation === 'fill' || operation === 'selectFill') {
       if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement && /^(text|search|email|url|tel|password|number)$/.test(target.type)) {
         if (target.readOnly) return { error: 'Field is read-only.' }
-      } else if (!(target instanceof HTMLElement) || !target.isContentEditable) return { error: 'Target is not an editable text field.' }
+      } else if (!target.isContentEditable) return { error: 'Target is not an editable text field.' }
     }
-    if (!(target instanceof HTMLElement)) return { error: 'Target is not an HTML control.' }
-    // From here on the field holds what this run puts in it, so this run may compare its value.
-    if (operation === 'fill') scalarState().filled.add(target)
+    if (operation === 'selectFill') {
+      const root = target.getRootNode() as Document | ShadowRoot
+      if (root.activeElement !== target) return { error: 'Input focus changed during the action.' }
+      const failed = { error: 'Could not select the entire field for replacement.' }
+      if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+        target.select()
+        // Email and number support select() but do not expose selection offsets.
+        if (target.selectionStart !== null && (target.selectionStart !== 0 || target.selectionEnd !== target.value.length)) return failed
+      } else {
+        const range = document.createRange()
+        range.selectNodeContents(target)
+        const selection = getSelection()
+        if (!selection) return failed
+        selection.removeAllRanges()
+        selection.addRange(range)
+        const [selected] = selection.getComposedRanges({ shadowRoots: root instanceof ShadowRoot ? [root] : [] })
+        if (!selected || !target.contains(selected.startContainer) || !target.contains(selected.endContainer)) return failed
+      }
+      return root.activeElement === target ? { passed: true } : failed
+    }
     target.focus()
-    if (operation === 'fill' && target.isContentEditable) { const range = document.createRange(); range.selectNodeContents(target); const selection = getSelection(); selection?.removeAllRanges(); selection?.addRange(range) }
     return { passed: true }
   } catch (error) { return { error: error instanceof Error && /^(Target reference|Too many matches|Page inspection|Scalar (source|values|attribute))/.test(error.message) ? error.message : 'Invalid selector or page content unavailable within the inspection limit.' } }
 }

@@ -2413,12 +2413,12 @@ export class BrowserReader {
     if (step.action === 'fill' || step.action === 'press') {
       await evaluate(step.action)
       /** Resolves true when the key's release was acknowledged on the page the test runs on. */
-      const key = async (info: KeyInfo, keyModifiers = modifiers): Promise<boolean> => {
+      const key = async (info: KeyInfo): Promise<boolean> => {
         check()
         await targetPoint(true)
-        await evaluate('focused')
+        await evaluate(step.action === 'fill' ? 'selectFill' : 'focused')
         let released = false
-        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers: keyModifiers }, undefined, 10000, signal).catch(keyPopup) }
+        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal).catch(keyPopup) }
         finally {
           if (!page.contents.isDestroyed()) {
             const release = this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers }, undefined, 1000)
@@ -2430,18 +2430,22 @@ export class BrowserReader {
       }
       let acknowledged: boolean
       if (step.action === 'fill') {
-        const selectAll = process.platform === 'darwin' ? 4 : 2
-        await key(testKey('a', selectAll), selectAll); acknowledged = await key(testKey('Backspace', 0))
-        // An empty fill is complete once its Backspace is acknowledged: the field may be gone or replaced by then, and the target and
-        // focus probes only prepare text insertion.
+        acknowledged = await key(testKey('Backspace', 0))
         if (step.value) {
           check(); await targetPoint(true); await evaluate('focused')
+          if (!(await evaluate('verifyFill', { clearing: true })).passed) throw new Error('The field was not cleared. No replacement text was sent.')
           await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal); acknowledged = true
         }
       } else {
         acknowledged = await key(testKey(step.key!, modifiers))
       }
       if (acknowledged) await this.markDelivered()
+      if (step.action === 'fill') {
+        this.testPendingCheck = 'the filled value was not verified'
+        const verified = await evaluate('verifyFill').catch(() => null)
+        if (!verified?.passed) throw Object.assign(new Error('Could not verify that the field contains the requested text.'), { contract: true })
+        this.testPendingCheck = null
+      }
       check(); return { passed: true }
     }
     check()
