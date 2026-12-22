@@ -157,7 +157,7 @@ export class ProjectToolService {
   private focusPage(project: ProjectTools, pageId: number): void {
     const globalTab = this.global.tabs.find(entry => entry.pageId === pageId)
     if (globalTab) {
-      this.focusGlobalPage(pageId)
+      this.focusGlobalPage(pageId, project.profileId, project.ownerId)
       return
     }
     const tab = project.tabs.find(entry => entry.pageId === pageId)
@@ -165,14 +165,14 @@ export class ProjectToolService {
     this.focusPages.set(tab.ownerId ?? project.ownerId ?? project.profileId, pageId)
     if (!tab.ownerId) this.focusPages.set(project.profileId, pageId)
   }
-  private focusGlobalPage(pageId: number): void {
+  private focusGlobalPage(pageId: number, profileId?: string, owner?: string): void {
     if (!this.global.tabs.some(entry => entry.pageId === pageId)) return
-    this.focusPages.set(GLOBAL_TOOLS_KEY, pageId)
-    const active = this.activeWorkspaceId()
-    if (active) {
-      const owner = this.foreground(active)
-      if (owner) this.focusPages.set(owner, pageId)
-      this.focusPages.set(active, pageId)
+    const target = profileId ?? this.activeWorkspaceId()
+    if (!profileId || this.shownProject === profileId) this.focusPages.set(GLOBAL_TOOLS_KEY, pageId)
+    if (target) {
+      const targetOwner = profileId ? owner : this.foreground(target)
+      if (targetOwner) this.focusPages.set(targetOwner, pageId)
+      this.focusPages.set(target, pageId)
     }
   }
   private readonly splits = new Map<string, { profileId: string; parentId: string; tab: ToolTab }>()
@@ -428,10 +428,10 @@ export class ProjectToolService {
       if (key === GLOBAL_TOOLS_KEY) {
         if (shown && shown.visible && selected?.global && selected.pageId !== undefined && group.browser.hasPage(selected.pageId)) {
           group.browser.selectUiPage(selected.pageId)
-        } else group.browser.setBounds(null)
+        } else if (group.browser.hasDockedBounds) group.browser.setBounds(null)
       } else if (shown && key === shown.profileId && shown.visible && selected && !selected.global && selected.pageId !== undefined && group.browser.hasPage(selected.pageId)) {
         group.browser.selectUiPage(selected.pageId)
-      } else {
+      } else if (group.browser.hasDockedBounds) {
         group.browser.setBounds(null)
       }
     }
@@ -632,23 +632,30 @@ export class ProjectToolService {
       const project = this.projects.get(bridge.profileId)
       const group = this.groups.get(bridge.profileId), globalGroup = this.groups.get(GLOBAL_TOOLS_KEY)
       const hasLivePage = (pageId: number): boolean => Boolean(group?.browser.hasPage(pageId) || (globalAccess && globalGroup?.browser.hasPage(pageId)))
-      const focused = this.focusPages.get(owner ?? bridge.profileId) ?? this.focusPages.get(bridge.profileId) ?? (globalAccess ? this.focusPages.get(GLOBAL_TOOLS_KEY) : undefined)
+      const focused = this.focusPages.get(owner ?? bridge.profileId) ?? this.focusPages.get(bridge.profileId)
+      const globalFocused = globalAccess ? this.focusPages.get(GLOBAL_TOOLS_KEY) : undefined
       const projectPages = project?.tabs.filter(tab => tab.pageId !== undefined && this.canAccess(tab, owner, bridge.profileId)) ?? []
       const globalPages = globalAccess ? this.global.tabs.filter(tab => tab.pageId !== undefined) : []
       const pages = [...projectPages, ...globalPages]
       const selected = pages.find(tab => tab.pageId === focused && (id === current || tab.ownerId === owner))?.pageId
         ?? pages.find(tab => tab.pageId === bridge.uiPageId)?.pageId
-        ?? pages.find(tab => tab.id === project?.activeId)?.pageId ?? pages[0]?.pageId
+        ?? pages.find(tab => tab.id === project?.activeId)?.pageId
+        ?? pages.find(tab => tab.pageId === globalFocused && id === current)?.pageId
+        ?? pages[0]?.pageId
       const pageId = connected && selected !== undefined && hasLivePage(selected) ? selected : null
-      if (bridge.connected !== connected || bridge.globalAccess !== globalAccess || bridge.uiPageId !== pageId ||
+      if (bridge.globalAccess !== globalAccess) {
+        bridge.globalAccess = globalAccess
+        bridge.globalRevision++
+        changed = true
+      }
+      if (bridge.connected !== connected || bridge.uiPageId !== pageId ||
           (bridge.pageId !== null && !pages.some(tab => tab.pageId === bridge.pageId))) {
         // Each document is its own foreground panel. Selecting its private page also targets its agent.
         const keepPrivateCursor = connected && !this.options.multipleDocuments?.() && id !== current
           && projectPages.some(tab => tab.ownerId === owner && tab.pageId === bridge.pageId)
         const nextPage = keepPrivateCursor ? bridge.pageId : pageId
         if (bridge.connected !== connected || bridge.pageId !== nextPage) bridge.revision++
-        if (bridge.globalAccess !== globalAccess) bridge.globalRevision++
-        bridge.connected = connected; bridge.globalAccess = globalAccess; bridge.pageId = nextPage; bridge.uiPageId = pageId
+        bridge.connected = connected; bridge.pageId = nextPage; bridge.uiPageId = pageId
         changed = true
       }
     }
@@ -1585,12 +1592,19 @@ export class ProjectToolService {
             this.save()
             throw error
           }
+          const currentRoot = this.projects.get(profileId)
+          if (promoted.pageId !== undefined && foreground && currentRoot?.activeId === promoted.id && currentRoot.ownerId === owner) {
+            this.focusGlobalPage(promoted.pageId, profileId, owner)
+          }
           const globalGroup = this.groups.get(GLOBAL_TOOLS_KEY)
           if (globalGroup) {
             try {
               await globalGroup.browser.ready
             } catch (error) {
               const failedPageId = promoted.pageId
+              if (failedPageId !== undefined) {
+                for (const [key, value] of this.focusPages) if (value === failedPageId) this.focusPages.delete(key)
+              }
               if (failedPageId !== undefined && globalGroup.browser.hasPage(failedPageId)) {
                 this.suspendingPages.add(promoted.id)
                 try { await globalGroup.browser.closePage(failedPageId).catch(() => {}) }
@@ -1604,7 +1618,6 @@ export class ProjectToolService {
               throw error
             }
           }
-          if (promoted.pageId !== undefined) this.focusGlobalPage(promoted.pageId)
         }
         this.syncShownBrowserBounds()
         this.save()
@@ -1647,7 +1660,7 @@ export class ProjectToolService {
         // A page in its own window stays there: choosing it raises that window and leaves the panel as it is.
         if (tab.detached && tab.resource) {
           this.resource(tab.resource).browser.popOutPage(tab.pageId!)
-          if (isGlobalTab) this.focusGlobalPage(tab.pageId!)
+          if (isGlobalTab) this.focusGlobalPage(tab.pageId!, profileId, owner)
           else this.focusPage(project, tab.pageId!)
         } else if (this.detachedTool(tab)) this.options.windows?.focus(tab.id)
         else { this.ensurePage(project, tab); this.showDockedTab(project, tab) }
@@ -1687,7 +1700,7 @@ export class ProjectToolService {
         }
         else throw new Error('Unknown tab action')
         // The agent stays on the page that moved, wherever the panel goes next.
-        if (isGlobalTab) this.focusGlobalPage(tab.pageId!)
+        if (isGlobalTab) this.focusGlobalPage(tab.pageId!, profileId, owner)
         else this.focusPage(project, tab.pageId!)
         // Browser change notifications are queued. Refresh now so the IPC reply
         // cannot overwrite a newer notification with the old window ownership.
@@ -1711,7 +1724,7 @@ export class ProjectToolService {
     // Choosing or adding a browser tab points the agent at it; other changes leave its page alone.
     const chosen = !foreground ? null : action.type === 'select' ? action.id : action.type === 'add' ? project.activeId : null
     if (chosen && selected?.id === chosen && selected.kind === 'browser' && selected.pageId !== undefined && !selected.detached) {
-      if (selected.global) this.focusGlobalPage(selected.pageId)
+      if (selected.global) this.focusGlobalPage(selected.pageId, profileId, owner)
       else this.focusPage(project, selected.pageId)
     }
     this.save()

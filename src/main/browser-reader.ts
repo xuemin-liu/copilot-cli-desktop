@@ -273,8 +273,10 @@ export class BrowserReader {
   testingPage(id: number): boolean { return this.testPageId === id }
   testingHidden(id: number): boolean { return this.testingPage(id) && !this.shown(id) }
 
-  pageHidden(): void {
-    if (this.testProgress.visibilityRequired !== false) this.stopTest({ reason: 'page-hidden' })
+  pageHidden(checkVisibility = false): void {
+    if (this.testProgress.visibilityRequired === false) return
+    if (checkVisibility && this.testPageId !== null && this.shown(this.testPageId)) return
+    this.stopTest({ reason: 'page-hidden' })
   }
 
   private ready(id: number, visibilityRequired: boolean): boolean {

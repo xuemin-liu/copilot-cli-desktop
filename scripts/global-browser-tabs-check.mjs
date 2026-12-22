@@ -457,10 +457,65 @@ if (!process.versions.electron) {
     tools.showProject('p2')
     await until(() => !tools.recordingState(g1.resource).active, 'no-session global recording swept across workspace switch')
 
-    // removeProject('p2') leaves global tabs and global group intact!
-    await tools.removeProject('p2')
-    assert.equal(tools.state().global.tabs.length, 1)
-    assert.ok(tools.groups.has(GLOBAL_TOOLS_KEY))
+    // Leaving a workspace preserves an unset (closed-page 409) cursor on access-only globalAccess change,
+    // while still revoking an inaccessible global target!
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/close-cursor-target` })
+    const closedCursorTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/close-cursor-target'))
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/kept-ui-page` })
+    const keptUiTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/kept-ui-page'))
+    await until(() => wc(closedCursorTab.pageId)?.getURL().includes('/close-cursor-target') && !wc(closedCursorTab.pageId).isLoading()
+      && wc(keptUiTab.pageId)?.getURL().includes('/kept-ui-page') && !wc(keptUiTab.pageId).isLoading(), 'cursor-preservation tabs loaded')
+    assert.equal((await httpReq(ep1, `/read/select?arg=${closedCursorTab.pageId}`, 'POST')).status, 200)
+    await tools.action('p1', { type: 'close', id: closedCursorTab.id })
+    assert.equal((await httpReq(ep1, '/status')).status, 409, 'closed selected page returns 409 before switch')
+    currentProject = 'p2'; currentSession = 's2'
+    tools.showProject('p2')
+    assert.equal((await httpReq(ep1, '/status')).status, 409, 'leaving workspace must not silently retarget closed cursor')
+    // Also confirm an active global target IS still revoked when leaving workspace p1.
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
+    assert.equal((await httpReq(ep1, `/read/select?arg=${g1.pageId}`, 'POST')).status, 200)
+    assert.equal((await httpReq(ep1, '/status')).json.activePageId, g1.pageId)
+    currentProject = 'p2'; currentSession = 's2'
+    tools.showProject('p2')
+    assert.notEqual(s1Bridge.pageId, g1.pageId, 'leaving workspace still revokes global cursor target')
+    assert.equal((await httpReq(ep1, `/read/snapshot?arg=${g1.pageId}`)).status, 400)
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
+    await tools.action('p1', { type: 'close', id: keptUiTab.id })
+
+    // Resizing another workspace's panel must NOT cancel a visibility-dependent /test in workspace A's popped-out window!
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/win-resize-test` })
+    const winTestTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/win-resize-test'))
+    await until(() => wc(winTestTab.pageId)?.getURL().includes('/win-resize-test') && !wc(winTestTab.pageId).isLoading(), 'winTestTab loaded')
+    await tools.action('p1', { type: 'pop-out', id: winTestTab.id })
+    assert.equal((await httpReq(ep1, `/read/select?arg=${winTestTab.pageId}`, 'POST')).status, 200)
+    currentProject = 'p2'; currentSession = 's2'
+    tools.showProject('p2')
+    await tools.action('p2', { type: 'add', kind: 'git' })
+    const p2GitTabId = tools.state().projects.find(p => p.profileId === 'p2').activeId
+    const winPlan = {
+      description: 'window survives other workspace panel resize',
+      expected: 'ready visible and screenshot succeeds',
+      steps: [
+        { action: 'waitFor', selector: '#win-ready', condition: 'visible', timeoutMs: 8000 },
+        { action: 'screenshot' },
+        { action: 'assert', selector: '#win-ready', condition: 'visible' },
+      ],
+    }
+    const winTestPromise = httpReq(ep1, '/test', 'POST', winPlan)
+    await delay(150)
+    await tools.action('p2', { type: 'width', width: 550 })
+    await wc(winTestTab.pageId).executeJavaScript(`(() => { const d = document.createElement('div'); d.id = 'win-ready'; d.textContent = 'ok'; document.body.appendChild(d) })()`)
+    const winTestRes = await winTestPromise
+    assert.equal(winTestRes.status, 200, `window test should survive panel resize in other workspace: ${winTestRes.text}`)
+    assert.equal(winTestRes.json.status, 'passed', `window test expected passed, got: ${winTestRes.text}`)
+    await tools.action('p2', { type: 'close', id: p2GitTabId })
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
+    await tools.action('p1', { type: 'close', id: winTestTab.id })
 
     // 4. Promotion tests!
     currentProject = 'p1'; currentSession = 's1'
@@ -539,8 +594,57 @@ if (!process.versions.electron) {
     assert.equal(tools.groups.get(GLOBAL_TOOLS_KEY)?.browser.pageCount ?? 0, 0, 'zero live global pages remain after failed ready')
     // Retrying selection opens exactly 1 global tab and 1 live global page (no duplicate orphan tab)!
     await tools.action('p1', { type: 'select', id: retained.id })
+    const retried = tools.state().global.tabs.find(t => t.id === retained.id)
     assert.equal(tools.state().global.tabs.length, 1, 'retrying failed promotion does not duplicate global tab')
     assert.equal(tools.groups.get(GLOBAL_TOOLS_KEY)?.browser.pageCount, 1, 'retrying failed promotion opens exactly one live page')
+    await until(() => wc(retried.pageId)?.getURL().includes('/keep-on-ready-fail?x=9#hash') && !wc(retried.pageId).isLoading(), 'retried global tab loaded')
+
+    // A pending promote-global (while globalGroup.browser.ready is resolving) must NOT redirect another workspace's CLI
+    // after switching to workspace p2 and selecting p2's private page!
+    await tools.action('p1', { type: 'close', id: retained.id })
+    assert.equal(tools.groups.has(GLOBAL_TOOLS_KEY), false)
+    currentProject = 'p2'; currentSession = 's2'
+    tools.showProject('p2')
+    await tools.action('p2', { type: 'add', kind: 'browser', url: `${baseUrl}/p2-keep-focus` })
+    const p2FocusTab = tools.state().projects.find(p => p.profileId === 'p2').tabs.find(t => t.url?.includes('/p2-keep-focus'))
+    await until(() => wc(p2FocusTab.pageId)?.getURL().includes('/p2-keep-focus') && !wc(p2FocusTab.pageId).isLoading(), 'p2FocusTab loaded')
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/delayed-global-promo?z=1#hash` })
+    const delayedPromoSrc = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/delayed-global-promo'))
+    await until(() => wc(delayedPromoSrc.pageId)?.getURL().includes('/delayed-global-promo?z=1#hash') && !wc(delayedPromoSrc.pageId).isLoading(), 'delayedPromoSrc loaded')
+    let releaseReady
+    const deferredReady = new Promise(resolve => { releaseReady = resolve })
+    Object.defineProperty(BrowserDebug.prototype, 'ready', {
+      configurable: true,
+      get() {
+        if (this.tabId === `project:${GLOBAL_TOOLS_KEY}`) return deferredReady
+        return readyDesc.get.call(this)
+      },
+    })
+    let pendingPromo
+    try {
+      pendingPromo = tools.action('p1', { type: 'promote-global', id: delayedPromoSrc.id })
+      await until(() => tools.groups.has(GLOBAL_TOOLS_KEY), 'pending promotion created global group')
+      currentProject = 'p2'; currentSession = 's2'
+      tools.showProject('p2')
+      await tools.action('p2', { type: 'select', id: p2FocusTab.id })
+      assert.equal((await httpReq(ep2, '/status')).json.activePageId, p2FocusTab.pageId, 'p2 targets its private page before promotion completes')
+      releaseReady()
+      await pendingPromo
+    } finally {
+      Object.defineProperty(BrowserDebug.prototype, 'ready', readyDesc)
+    }
+    assert.equal((await httpReq(ep2, '/status')).json.activePageId, p2FocusTab.pageId, 'completing pending promotion in p1 must not redirect p2 CLI')
+    const retainedAfterDelayed = tools.state().global.tabs[0]
+    assert.ok(retainedAfterDelayed?.pageId !== undefined)
+
+    // removeProject('p2') leaves global tabs and global group intact!
+    await tools.removeProject('p2')
+    assert.equal(tools.state().global.tabs.length, 1)
+    assert.ok(tools.groups.has(GLOBAL_TOOLS_KEY))
+    currentProject = 'p1'; currentSession = 's1'
+    tools.showProject('p1')
 
     // (c1) Popping out Git while a global browser tab is the sole remaining docked tab selects the global browser tab (not null),
     // and promoting a popped-out session browser tab while a global tab is selected calls syncWindows on p1's group!
@@ -550,12 +654,12 @@ if (!process.versions.electron) {
     await tools.action('p1', { type: 'add', kind: 'git' })
     const gitTabId = tools.state().projects.find(p => p.profileId === 'p1').activeId
     await tools.action('p1', { type: 'pop-out', id: gitTabId })
-    assert.equal(tools.state().projects.find(p => p.profileId === 'p1').activeId, retained.id, 'popping out Git selects docked global browser tab')
+    assert.equal(tools.state().projects.find(p => p.profileId === 'p1').activeId, retainedAfterDelayed.id, 'popping out Git selects docked global browser tab')
     await tools.action('p1', { type: 'close', id: gitTabId })
     await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/sync-win-promote` })
     const syncPromoTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/sync-win-promote'))
     await tools.action('p1', { type: 'pop-out', id: syncPromoTab.id })
-    await tools.action('p1', { type: 'select', id: retained.id })
+    await tools.action('p1', { type: 'select', id: retainedAfterDelayed.id })
     let p1SyncCalls = 0
     const p1Grp = tools.groups.get('p1').browser
     const origSync = p1Grp.syncWindows.bind(p1Grp)

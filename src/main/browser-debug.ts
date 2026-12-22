@@ -1933,10 +1933,13 @@ export class BrowserDebug {
     })
   }
 
+  get hasDockedBounds(): boolean { return this.bounds !== null }
+
   setBounds(bounds: BrowserBounds | null): void {
-    if (!bounds) { this.reader.pageHidden(); this.reader.cancelPick() }
+    const hadBounds = this.bounds !== null
     this.bounds = bounds
     this.layout()
+    if (!bounds && hadBounds) { this.reader.pageHidden(true); this.reader.cancelPick() }
   }
 
   /** Move the same page and DevTools when its terminal is popped out or docked. */
