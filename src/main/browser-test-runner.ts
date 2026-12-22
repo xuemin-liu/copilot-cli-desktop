@@ -48,7 +48,11 @@ export function popupStep(step: BrowserTestStep): boolean {
 }
 /** Steps that only read the page: they never deliver input. */
 export const OBSERVATION_ACTIONS: readonly string[] = ['discover', 'inspect', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics']
-const preexpandedInputs = new WeakSet<readonly string[]>()
+interface RedactionIndex {
+  readonly shortTerms: readonly string[]
+  readonly byHead4: ReadonlyMap<string, readonly string[]>
+}
+const preexpandedIndex = new WeakMap<readonly string[], RedactionIndex>()
 const URL_QUERY_DUMMY = 'https://example.test/?q='
 
 function percentHex(byte: number): string {
@@ -98,25 +102,41 @@ export function inputRedactionVariants(value: string): string[] {
     if (!/^\++$/.test(form)) addPercent(form)
     addPercent(form.replaceAll('+', '%20'))
   }
+  const addPathVariants = (raw: string): void => {
+    addPercent(whatwgPathEncode(raw))
+    if (raw.includes('\\')) {
+      const slashPath = raw.replaceAll('\\', '/')
+      if (!/^\/+$/.test(slashPath)) addPercent(whatwgPathEncode(slashPath))
+    }
+  }
   const addVariantsFor = (raw: string): void => {
     if (!raw) return
     variants.add(raw)
     try {
       const comp = encodeURIComponent(raw)
       addPercent(comp)
+      if (comp.includes("'")) addPercent(comp.replaceAll("'", '%27'))
       const compPlus = comp.replaceAll('%20', '+')
-      if (!/^\++$/.test(compPlus)) addPercent(compPlus)
+      if (!/^\++$/.test(compPlus)) {
+        addPercent(compPlus)
+        if (compPlus.includes("'")) addPercent(compPlus.replaceAll("'", '%27'))
+      }
       addPercent(comp.replace(/[!'()*]/g, ch => percentHex(ch.charCodeAt(0))))
     } catch { /* lone UTF-16 surrogates */ }
     addForm(raw)
     try {
-      addPercent(encodeURI(raw))
+      const uri = encodeURI(raw)
+      addPercent(uri)
+      if (uri.includes("'")) addPercent(uri.replaceAll("'", '%27'))
+      if (/[#?]/.test(uri)) addPercent(whatwgPathEncode(uri))
     } catch { /* lone UTF-16 surrogates */ }
     addPercent(whatwgSpecialQueryEncode(raw))
-    addPercent(whatwgPathEncode(raw))
-    if (raw.includes('\\')) {
-      const slashPath = raw.replaceAll('\\', '/')
-      if (!/^\/+$/.test(slashPath)) addPercent(whatwgPathEncode(slashPath))
+    addPathVariants(raw)
+    // WHATWG URL setters strip ASCII tabs, CR, and LF before path/query encoding.
+    const urlStripped = raw.replace(/[\t\r\n]/g, '')
+    if (urlStripped !== raw && urlStripped.length >= Math.min(4, raw.length) && !/^\s+$/.test(urlStripped)) {
+      addPathVariants(urlStripped)
+      addPercent(whatwgSpecialQueryEncode(urlStripped))
     }
     try {
       const serialized = new URL(`${URL_QUERY_DUMMY}${raw}`).href.slice(URL_QUERY_DUMMY.length)
@@ -132,13 +152,26 @@ export function inputRedactionVariants(value: string): string[] {
         if (!encoded || !encoded.trim() || /^\++$/.test(encoded) || /^\/+$/.test(encoded)) return
         if (encoded.length >= minPrefix) addPercent(`${encoded}#[redacted]`)
       }
+      const addHashPath = (text: string): void => {
+        addHashBoundary(whatwgPathEncode(text))
+        if (text.includes('\\')) {
+          const slashBefore = text.replaceAll('\\', '/')
+          if (!/^\/+$/.test(slashBefore)) addHashBoundary(whatwgPathEncode(slashBefore))
+        }
+      }
       addHashBoundary(beforeHash)
       addHashBoundary(whatwgSpecialQueryEncode(beforeHash))
-      addHashBoundary(whatwgPathEncode(beforeHash))
-      if (beforeHash.includes('\\')) {
-        const slashBefore = beforeHash.replaceAll('\\', '/')
-        if (!/^\/+$/.test(slashBefore)) addHashBoundary(whatwgPathEncode(slashBefore))
+      addHashPath(beforeHash)
+      const strippedBefore = beforeHash.replace(/[\t\r\n]/g, '')
+      if (strippedBefore !== beforeHash && strippedBefore.length >= minPrefix && !/^\s+$/.test(strippedBefore)) {
+        addHashPath(strippedBefore)
+        addHashBoundary(whatwgSpecialQueryEncode(strippedBefore))
       }
+      try {
+        const uriBefore = encodeURI(beforeHash)
+        addHashBoundary(uriBefore)
+        if (uriBefore.includes("'")) addHashBoundary(uriBefore.replaceAll("'", '%27'))
+      } catch { /* lone UTF-16 surrogates */ }
       const formBefore = new URLSearchParams([['', beforeHash]]).toString().slice(1)
       if (formBefore) {
         addHashBoundary(formBefore)
@@ -166,7 +199,19 @@ export function expandRedactionInputs(inputs: readonly string[]): readonly strin
     for (const variant of inputRedactionVariants(input)) unique.add(variant)
   }
   const expanded = Object.freeze([...unique].sort((a, b) => b.length - a.length))
-  preexpandedInputs.add(expanded)
+  const shortTerms: string[] = []
+  const byHead4 = new Map<string, string[]>()
+  for (const term of expanded) {
+    if (term.length < 4) {
+      shortTerms.push(term)
+    } else {
+      const head4 = term.slice(0, 4)
+      let bucket = byHead4.get(head4)
+      if (!bucket) { bucket = []; byHead4.set(head4, bucket) }
+      bucket.push(term)
+    }
+  }
+  preexpandedIndex.set(expanded, { shortTerms, byHead4 })
   return expanded
 }
 
@@ -194,29 +239,54 @@ function mergeOverlapping(ranges: Array<[number, number]>): Array<[number, numbe
  * limit. Run it before any further cutting. */
 export function redactInputs(text: string, inputs: readonly string[]): string {
   if (!text || inputs.length === 0) return text
-  const terms = preexpandedInputs.has(inputs) ? inputs : expandRedactionInputs(inputs)
+  const index = preexpandedIndex.get(inputs) ?? preexpandedIndex.get(expandRedactionInputs(inputs))!
   // Compute full matches and trailing prefixes against the original text before mutating so a shorter
   // overlapping encoded match (e.g. "alice+smith") cannot mask a longer truncated prefix ("alice+smith@private").
   const ranges: Array<[number, number]> = []
   const lastEndByTerm = new Map<string, number>()
-  for (const input of terms) {
+  const prefixCandidates: Array<{ term: string; firstHead: number }> = []
+
+  for (const input of index.shortTerms) {
     let from = 0
     for (;;) {
-      const index = text.indexOf(input, from)
-      if (index < 0) break
-      const end = index + input.length
-      ranges.push([index, end])
+      const idx = text.indexOf(input, from)
+      if (idx < 0) break
+      const end = idx + input.length
+      ranges.push([idx, end])
       from = end
     }
-    if (from > 0) lastEndByTerm.set(input, from)
   }
+
+  for (const [head4, bucket] of index.byHead4) {
+    const firstHead = text.indexOf(head4)
+    if (firstHead < 0) continue
+    for (const input of bucket) {
+      let from = firstHead
+      let matched = false
+      for (;;) {
+        const idx = text.indexOf(input, from)
+        if (idx < 0) break
+        const end = idx + input.length
+        ranges.push([idx, end])
+        from = end
+        matched = true
+      }
+      if (matched) lastEndByTerm.set(input, from)
+      if (input.length >= 5) prefixCandidates.push({ term: input, firstHead })
+    }
+  }
+
   const merged = mergeOverlapping(ranges)
   let longest = 0
-  for (const input of terms) {
-    if (input.length - 1 <= longest) continue
+  for (const { term: input, firstHead } of prefixCandidates) {
+    const needed = Math.max(longest + 1, 4)
     const afterSelf = lastEndByTerm.get(input) ?? 0
-    const length = prefixAtEnd(input, afterSelf > 0 ? text.slice(afterSelf) : text)
-    if (length >= Math.min(4, input.length) && length > longest) longest = length
+    const startBound = Math.max(firstHead, afterSelf, text.length - (input.length - 1))
+    if (text.length - startBound < needed) continue
+    const candPos = text.indexOf(input.slice(0, needed), startBound)
+    if (candPos < 0 || text.length - candPos < needed) continue
+    const length = prefixAtEnd(input, text.slice(candPos))
+    if (length >= needed) longest = length
   }
   if (longest > 0) merged.push([text.length - longest, text.length])
   if (merged.length === 0) return text

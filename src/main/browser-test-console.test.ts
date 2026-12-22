@@ -232,9 +232,11 @@ test('an overlapping encoded input does not leak the remainder of a truncated se
 test('CRLF plan inputs redact textarea-normalized LF JSON logs and URL fragment redaction boundaries', () => {
   const multilineCrlf = 'first line\r\nsecond line'
   const hashInput = 'private example#42'
+  const compQueryInput = "p@ss'word!"
   const plan_ = plan([
     { action: 'fill', label: 'Notes', selector: '#notes', value: multilineCrlf },
     { action: 'fill', label: 'Query', selector: '#query', value: hashInput },
+    { action: 'fill', label: 'Comp', selector: '#comp', value: compQueryInput },
     assertion,
   ], { failOnConsoleError: true })
   const { source, log } = page()
@@ -244,17 +246,41 @@ test('CRLF plan inputs redact textarea-normalized LF JSON logs and URL fragment 
   log(JSON.stringify({ q: 'first line\nsecond line' }))
   // Capture-time sanitizedText rewrites `#42` to `#[redacted]`, leaving `private%20example#[redacted]`.
   log(new URL(`https://example.test/?q=${hashInput}`).href, 'error')
+  // Browser URL query serialization escapes `'` in an encodeURIComponent value while keeping `!` literal.
+  log(new URL(`https://example.test/?q=${encodeURIComponent(compQueryInput)}`).href)
   const stepConsole = watch.slice(mark)
   const latched = watch.takeErrors()
   watch.dispose()
   assert.equal(stepConsole.entries[0]?.message, '{"q":"[redacted]"}')
   assert.equal(stepConsole.entries[1]?.message, 'https://example.test/?q=[redacted]')
+  assert.equal(stepConsole.entries[2]?.message, 'https://example.test/?q=[redacted]')
   assert.equal(latched.errors[0]?.message, 'https://example.test/?q=[redacted]')
   const evidence = redactTestEvidence(plan_, { console: source.slice(1, mark, source.mark(), 100).entries })
   assert.equal(evidence.console[0].message, '{"q":"[redacted]"}')
   assert.equal(evidence.console[1].message, 'https://example.test/?q=[redacted]')
+  assert.equal(evidence.console[2].message, 'https://example.test/?q=[redacted]')
   assert.ok(!JSON.stringify(evidence).includes('private%20example'))
   assert.ok(!JSON.stringify(evidence).includes('first line'))
+  assert.ok(!JSON.stringify(evidence).includes('p%40ss'))
+})
+
+test('redactTestEvidence stays fast with many large mixed-punctuation CRLF inputs and non-matching 8KB logs', () => {
+  const steps = Array.from({ length: 12 }, (_, i) => ({
+    action: 'fill',
+    label: `Fill ${i}`,
+    selector: `#f${i}`,
+    value: `Sample ${i} O'Connor @\\ ~*!\r\n${'normal example text '.repeat(340)}`,
+  }))
+  const plan_ = plan([...steps, assertion])
+  const { source, log } = page()
+  const mark = source.mark()
+  for (let i = 0; i < 100; i++) log(`${String(i).padStart(2, '0')}${'x'.repeat(8190)}`)
+  const entries = source.slice(1, mark, source.mark(), 100).entries
+  const started = performance.now()
+  const evidence = redactTestEvidence(plan_, { console: entries })
+  const elapsed = performance.now() - started
+  assert.equal(evidence.console.length, 100)
+  assert.ok(elapsed < 1000, `redactTestEvidence over 12 large CRLF inputs and 100 non-matching 8KB logs took ${Math.round(elapsed)} ms`)
 })
 
 test('testInputs stays raw and expandRedactionInputs does not double-encode', () => {

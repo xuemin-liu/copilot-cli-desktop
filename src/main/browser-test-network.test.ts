@@ -162,11 +162,15 @@ test('network conditions whose acknowledgement is lost are still reset, or repor
   }
 })
 
-test('network evidence redacts native multiline GET form CRLF/LF values and browser URL path serializations', async () => {
+test('network evidence redacts native multiline GET form CRLF/LF values and browser URL path/query serializations', async () => {
   const multiline = 'first line\nsecond line'
   const multilineCrlf = 'alpha line\r\nbeta line'
   const pathInput = "O'Connor [42]"
   const domainUser = 'ACME\\Alice Smith'
+  const compQuery = "p@ss'word!"
+  const pathNewline = "O'Connor\n[42]"
+  const pathTab = 'private\tuser?42'
+  const pathBackslashTab = 'ACME\\Bob\tSmith'
   const plan = validateBrowserTestPlan({
     description: 'Form and path redaction',
     expected: 'Inputs stay redacted',
@@ -175,21 +179,30 @@ test('network evidence redacts native multiline GET form CRLF/LF values and brow
       { action: 'fill', label: 'CrlfNotes', selector: '#crlf', value: multilineCrlf },
       { action: 'fill', label: 'Lookup', selector: '#lookup', value: pathInput },
       { action: 'fill', label: 'DomainUser', selector: '#domain', value: domainUser },
+      { action: 'fill', label: 'CompQuery', selector: '#comp', value: compQuery },
+      { action: 'fill', label: 'PathNewline', selector: '#pathNl', value: pathNewline },
+      { action: 'fill', label: 'PathTab', selector: '#pathTab', value: pathTab },
+      { action: 'fill', label: 'PathBsTab', selector: '#pathBsTab', value: pathBackslashTab },
       { action: 'assert', label: 'Done', selector: '#done', condition: 'visible' },
     ],
   })
   const network = new BrowserTestNetwork([], 'https://example.test', new Set(['top']), async () => {})
-  const pathUrl = new URL('https://example.test')
-  pathUrl.pathname = `/lookup/${pathInput}`
-  const domainUrl = new URL('https://example.test')
-  domainUrl.pathname = `/lookup/${domainUser}`
+  const pathWith = (segment: string): string => {
+    const url = new URL('https://example.test')
+    url.pathname = `/lookup/${segment}`
+    return url.href
+  }
   const urls = [
     'https://example.test/search?q=first+line%0D%0Asecond+line',
     'https://example.test/search?q=first+line%0Asecond+line',
     'https://example.test/search?q=alpha+line%0Abeta+line',
     'https://example.test/search?q=alpha+line%0D%0Abeta+line',
-    pathUrl.href,
-    domainUrl.href,
+    new URL(`https://example.test/search?q=${encodeURIComponent(compQuery)}`).href,
+    pathWith(pathInput),
+    pathWith(domainUser),
+    pathWith(pathNewline),
+    pathWith(pathTab),
+    pathWith(pathBackslashTab),
   ]
   for (let i = 0; i < urls.length; i++) {
     const requestId = `req-${i}`
@@ -204,6 +217,10 @@ test('network evidence redacts native multiline GET form CRLF/LF values and brow
     'https://example.test/search?q=[redacted]',
     'https://example.test/search?q=[redacted]',
     'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/lookup/[redacted]',
+    'https://example.test/lookup/[redacted]',
+    'https://example.test/lookup/[redacted]',
     'https://example.test/lookup/[redacted]',
     'https://example.test/lookup/[redacted]',
   ])
