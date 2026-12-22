@@ -89,6 +89,10 @@ test('Authorization, Proxy-Authorization, Cookie, and Set-Cookie headers redact 
     ['Cookie: {"u":"alice"}; sid=secret2', 'Cookie: [redacted]'],
     ['Cookie: 123=secret1; sid=secret2', 'Cookie: [redacted]'],
     ['Authorization: true secret-token', 'Authorization: [redacted]'],
+    ['Cookie: sid="]exampleHidden"', 'Cookie: [redacted]'],
+    ['Set-Cookie: sid="}exampleHidden"; Path=/; HttpOnly', 'Set-Cookie: [redacted]'],
+    ['Cookie: prefs="]"; sid=exampleHidden', 'Cookie: [redacted]'],
+    ['Authorization: Digest username="]alice", response="exampleHidden"', 'Authorization: [redacted]'],
   ] as const
   for (const [input, expected] of singleLines) {
     assert.equal(sanitizedText(input), expected, input)
@@ -189,6 +193,26 @@ test('whole-line header scanning preserves structured objects, query strings, an
   assert.equal(
     sanitizedText('{"message":"Authorization: Digest username=\\"alice\\", response=\\"secret\\"","status":401}'),
     '{"message":"Authorization: [redacted]","status":401}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Cookie: name=O\'Brien","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"Cookie: [redacted]","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Authorization: can\'t parse","Authorization":\n  "Basic dXNlcjpwYXNz"}'),
+    '{"message":"Authorization: [redacted]","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Cookie:","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"Cookie:","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"password:","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"password:","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"logs":["ok","Cookie: a=1; sid=secret2"],"Authorization":\n  "Basic exampleHidden"}'),
+    '{"logs":["ok","Cookie: [redacted]"],"Authorization":\n  [redacted]}',
   )
 
   // Empty header lines and newline handoffs (LF and CRLF, including compact headers without space after colon).

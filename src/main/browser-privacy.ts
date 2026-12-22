@@ -10,22 +10,85 @@ const STRUCTURED_AFTER_QUOTE = new RegExp(
   `[ \\t]*(?:[}\\])]|,(?:[ \\t]*(?:${STRUCTURED_KEY}[ \\t]*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$)))`,
   'y',
 )
+const STRUCTURED_AFTER_ARRAY_QUOTE = /[ \t]*(?:\]|,(?:[ \t]*(?:["'{\[]|null|true|false|-?\d|\])|[ \t]*(?:\r|\n|$)))/y
 const STRUCTURED_QUOTE_END = new RegExp(
   `[ \\t]*(?:[}\\])]|,(?:[ \\t]*(?:${STRUCTURED_KEY}[ \\t]*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$))|(?:\\r|\\n|$))`,
   'y',
 )
 
+interface StringSpan {
+  open: number
+  close: number
+}
+
+/**
+ * Find single-line JSON/JS string value literals (`"..."` or `'...'` following `:` or `[`
+ * and terminated by a structured object/array delimiter) in O(N) time so embedded headers
+ * stop at their enclosing string's closing quote without mistaking quotes inside raw headers.
+ */
+function findStructuredStringSpans(text: string): StringSpan[] {
+  const spans: StringSpan[] = []
+  let prevNonWs = ''
+  let noDoubleOnLine = false
+  let noSingleOnLine = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '\r' || ch === '\n') {
+      noDoubleOnLine = false
+      noSingleOnLine = false
+      continue
+    }
+    if ((ch === '"' || ch === "'") && (prevNonWs === ':' || prevNonWs === '[' || prevNonWs === ',')) {
+      if ((ch === '"' && noDoubleOnLine) || (ch === "'" && noSingleOnLine)) {
+        prevNonWs = ch
+        continue
+      }
+      let j = i + 1
+      let found = -1
+      while (j < text.length && text[j] !== '\r' && text[j] !== '\n') {
+        const inner = text[j]!
+        if (inner === '\\') {
+          j++
+          if (j < text.length && text[j] !== '\r' && text[j] !== '\n') j++
+          continue
+        }
+        if (inner === ch) {
+          found = j
+          break
+        }
+        j++
+      }
+      if (found === -1) {
+        if (ch === '"') noDoubleOnLine = true
+        else noSingleOnLine = true
+        prevNonWs = ch
+        continue
+      }
+      const after = prevNonWs === ':' ? STRUCTURED_AFTER_QUOTE : STRUCTURED_AFTER_ARRAY_QUOTE
+      after.lastIndex = found + 1
+      if (after.test(text)) {
+        spans.push({ open: i, close: found })
+        prevNonWs = ch
+        i = found
+        continue
+      }
+    }
+    if (ch !== ' ' && ch !== '\t') prevNonWs = ch
+  }
+  return spans
+}
+
 /** Scan a single-line balanced `{...}` or `[...]` literal; returns the end index if balanced, else -1. */
-function scanInlineComposite(text: string, start: number): number {
+function scanInlineComposite(text: string, start: number, limit: number): number {
   let depth = 0
   let end = start
-  while (end < text.length && text[end] !== '\r' && text[end] !== '\n') {
+  while (end < limit && text[end] !== '\r' && text[end] !== '\n') {
     const ch = text[end++]!
     if (ch === '"' || ch === "'") {
-      while (end < text.length && text[end] !== '\r' && text[end] !== '\n') {
+      while (end < limit && text[end] !== '\r' && text[end] !== '\n') {
         const inner = text[end++]!
         if (inner === '\\') {
-          if (end < text.length && text[end] !== '\r' && text[end] !== '\n') end++
+          if (end < limit && text[end] !== '\r' && text[end] !== '\n') end++
         } else if (inner === ch) break
       }
     } else if (ch === '{' || ch === '[') {
@@ -37,35 +100,6 @@ function scanInlineComposite(text: string, start: number): number {
     }
   }
   return -1
-}
-
-/**
- * Scan the remainder of a whole-line header value through `\r`/`\n`, stopping before an unmatched
- * enclosing string quote that terminates a JSON/JS string property (e.g. `"Cookie: a=1","Authorization":`).
- */
-function scanWholeLineHeaderValue(text: string, start: number): number {
-  let end = start
-  let inQuote: '"' | "'" | null = null
-  while (end < text.length && text[end] !== '\r' && text[end] !== '\n') {
-    const ch = text[end]!
-    if (ch === '\\') {
-      end++
-      if (end < text.length && text[end] !== '\r' && text[end] !== '\n') end++
-      continue
-    }
-    if (inQuote !== null) {
-      end++
-      if (ch === inQuote) inQuote = null
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      STRUCTURED_AFTER_QUOTE.lastIndex = end + 1
-      if (STRUCTURED_AFTER_QUOTE.test(text)) return end
-      inQuote = ch
-    }
-    end++
-  }
-  return end
 }
 
 /** Best-effort filtering of recognizable credentials; arbitrary prose is not safe. */
@@ -80,6 +114,8 @@ export function sanitizedText(value: string): string {
   const fields = /(?<![\w-])(["']?)([\w-]+)(["']?)\s*([:=])(\s*)/g
   const nextColonHeader = /(?:(["'])([\w-]+)\1[ \t]*:|((?:(?:proxy-)?authorization|set-cookie|cookie))[ \t]*:|([\w-]+)[ \t]*:(?:[ \t]|$|\r|\n))/yi
   const structuredScalar = /(?:null|true|false|undefined|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y
+  const stringSpans = findStructuredStringSpans(text)
+  let spanIndex = 0
   const chunks: string[] = []
   let copied = 0
   let match: RegExpExecArray | null
@@ -91,6 +127,12 @@ export function sanitizedText(value: string): string {
     const whitespace = match[5]!
     if (!SENSITIVE_NAME.test(name)) continue
     const start = fields.lastIndex
+    const keyStart = match.index + openQuote.length
+    while (spanIndex < stringSpans.length && stringSpans[spanIndex]!.close <= keyStart) spanIndex++
+    const activeSpan = spanIndex < stringSpans.length && stringSpans[spanIndex]!.open < keyStart && keyStart < stringSpans[spanIndex]!.close
+      ? stringSpans[spanIndex]! : null
+    if (activeSpan && start >= activeSpan.close) continue
+    const limit = activeSpan ? activeSpan.close : text.length
     const isQuotedKey = openQuote !== '' && closeQuote === openQuote
     const isQueryParam = separator === '=' && match.index > 0 && (text[match.index - 1] === '?' || text[match.index - 1] === '&')
     const isWholeLineHeader = WHOLE_LINE_HEADER.test(name) && !isQueryParam
@@ -107,36 +149,40 @@ export function sanitizedText(value: string): string {
     if (quote === '"' || quote === "'") {
       end++
       // Escapes and an unfinished quoted value consume through the bounded end.
-      while (end < text.length) {
+      while (end < limit) {
         const character = text[end++]
-        if (character === '\\') end = Math.min(text.length, end + 1)
+        if (character === '\\') end = Math.min(limit, end + 1)
         else if (character === quote) break
       }
-      if (isWholeLineHeader && !isQuotedKey && separator === ':' && end < text.length && text[end] !== '\r' && text[end] !== '\n') {
+      if (isWholeLineHeader && !isQuotedKey && separator === ':' && end < limit && text[end] !== '\r' && text[end] !== '\n') {
         STRUCTURED_QUOTE_END.lastIndex = end
-        if (!STRUCTURED_QUOTE_END.test(text)) {
-          end = scanWholeLineHeaderValue(text, end)
+        if (activeSpan || !STRUCTURED_QUOTE_END.test(text)) {
+          while (end < limit && text[end] !== '\r' && text[end] !== '\n') end++
         }
       }
     } else if (isWholeLineHeader) {
       let structuredEnd = -1
-      if (separator === ':') {
+      if (!activeSpan && separator === ':') {
         structuredScalar.lastIndex = start
         const scalar = structuredScalar.exec(text)
         if (scalar) {
           STRUCTURED_QUOTE_END.lastIndex = structuredScalar.lastIndex
           if (STRUCTURED_QUOTE_END.test(text)) structuredEnd = structuredScalar.lastIndex
         } else if (quote === '{' || quote === '[') {
-          const compositeEnd = scanInlineComposite(text, start)
+          const compositeEnd = scanInlineComposite(text, start, limit)
           if (compositeEnd !== -1) {
             STRUCTURED_QUOTE_END.lastIndex = compositeEnd
             if (STRUCTURED_QUOTE_END.test(text)) structuredEnd = compositeEnd
           }
         }
       }
-      end = structuredEnd !== -1 ? structuredEnd : scanWholeLineHeaderValue(text, start)
+      if (structuredEnd !== -1) {
+        end = structuredEnd
+      } else {
+        while (end < limit && text[end] !== '\r' && text[end] !== '\n') end++
+      }
     } else {
-      while (end < text.length && !/[\s,;&}]/.test(text[end]!)) end++
+      while (end < limit && !/[\s,;&}]/.test(text[end]!)) end++
     }
     chunks.push(text.slice(copied, start), '[redacted]')
     copied = end
