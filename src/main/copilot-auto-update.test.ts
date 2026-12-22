@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import {
   effectiveCopilotAutoUpdate,
   isCopilotUpdateChannel,
@@ -10,12 +10,39 @@ import {
   writeCopilotAutoUpdate,
 } from './copilot-auto-update.js'
 
-async function withTempSettings(run: (path: string) => Promise<void>): Promise<void> {
+const DIR_LINK_TYPE = process.platform === 'win32' ? 'junction' : 'dir'
+
+async function withTempDir(run: (directory: string) => Promise<void>): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'copilot-auto-update-'))
   try {
-    await run(join(directory, 'nested', 'settings.json'))
+    await run(directory)
   } finally {
     await rm(directory, { recursive: true, force: true })
+  }
+}
+
+async function withTempSettings(run: (path: string) => Promise<void>): Promise<void> {
+  await withTempDir(async (directory) => {
+    await run(join(directory, 'nested', 'settings.json'))
+  })
+}
+
+async function createSymlinkOrSkip(
+  t: TestContext,
+  target: string,
+  linkPath: string,
+  type: 'file' | 'dir' = 'file',
+): Promise<boolean> {
+  try {
+    await symlink(target, linkPath, type)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'ENOTSUP')) {
+      t.skip(`Symbolic links unavailable on this Windows host (${code})`)
+      return false
+    }
+    throw error
   }
 }
 
@@ -54,5 +81,277 @@ test('a malformed settings document is reported and never overwritten', async ()
     assert.match((await readCopilotAutoUpdate(path)).error ?? '', /JSON/)
     await assert.rejects(() => writeCopilotAutoUpdate(path, false, 'stable'), /JSON/)
     assert.equal(await readFile(path, 'utf8'), '{broken')
+  })
+})
+
+test('writeCopilotAutoUpdate preserves a symlink to an existing settings file', async (t) => {
+  await withTempDir(async (root) => {
+    const dotfiles = join(root, 'dotfiles')
+    const copilotDir = join(root, '.copilot')
+    await mkdir(dotfiles, { recursive: true })
+    await mkdir(copilotDir, { recursive: true })
+
+    const target = join(dotfiles, 'settings.json')
+    const link = join(copilotDir, 'settings.json')
+    await writeFile(target, JSON.stringify({ theme: 'dark', nested: { keep: 1 } }, null, 2), 'utf8')
+    if (!await createSymlinkOrSkip(t, target, link)) return
+
+    await writeCopilotAutoUpdate(link, false, 'prerelease')
+
+    assert.equal((await lstat(link)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), {
+      theme: 'dark',
+      nested: { keep: 1 },
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(link), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+  })
+})
+
+test('writeCopilotAutoUpdate follows relative and chained symlinks to an existing file', async (t) => {
+  await withTempDir(async (root) => {
+    const dotfiles = join(root, 'dotfiles')
+    const links = join(root, 'links')
+    const copilotDir = join(root, '.copilot')
+    await mkdir(dotfiles, { recursive: true })
+    await mkdir(links, { recursive: true })
+    await mkdir(copilotDir, { recursive: true })
+
+    const target = join(dotfiles, 'settings.json')
+    const hop = join(links, 'copilot.json')
+    const link = join(copilotDir, 'settings.json')
+    await writeFile(target, JSON.stringify({ existing: true }), 'utf8')
+    if (!await createSymlinkOrSkip(t, join('..', 'dotfiles', 'settings.json'), hop)) return
+    if (!await createSymlinkOrSkip(t, join('..', 'links', 'copilot.json'), link)) return
+
+    await writeCopilotAutoUpdate(link, false, 'stable')
+
+    assert.equal((await lstat(link)).isSymbolicLink(), true)
+    assert.equal((await lstat(hop)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), {
+      existing: true,
+      autoUpdate: false,
+      autoUpdatesChannel: 'stable',
+    })
+  })
+})
+
+test('writeCopilotAutoUpdate creates the target for single and chained dangling symlinks', async (t) => {
+  await withTempDir(async (root) => {
+    const copilotDir = join(root, '.copilot')
+    const hopDir = join(root, 'hops')
+    await mkdir(copilotDir, { recursive: true })
+    await mkdir(hopDir, { recursive: true })
+
+    const singleLink = join(copilotDir, 'single.json')
+    const singleTarget = join(root, 'dotfiles', 'single.json')
+    if (!await createSymlinkOrSkip(t, singleTarget, singleLink)) return
+
+    await writeCopilotAutoUpdate(singleLink, false, 'prerelease')
+    assert.equal((await lstat(singleLink)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(singleTarget, 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(singleLink), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+
+    const chainedLink = join(copilotDir, 'chained.json')
+    const hopLink = join(hopDir, 'next.json')
+    const chainedTarget = join(root, 'dotfiles', 'nested', 'chained.json')
+    if (!await createSymlinkOrSkip(t, join('..', 'dotfiles', 'nested', 'chained.json'), hopLink)) return
+    if (!await createSymlinkOrSkip(t, join('..', 'hops', 'next.json'), chainedLink)) return
+
+    await writeCopilotAutoUpdate(chainedLink, true, 'prerelease')
+    assert.equal((await lstat(chainedLink)).isSymbolicLink(), true)
+    assert.equal((await lstat(hopLink)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(chainedTarget, 'utf8')), {
+      autoUpdate: true,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(chainedLink), {
+      enabled: true,
+      channel: 'prerelease',
+      error: null,
+    })
+  })
+})
+
+test('dangling relative symlink inside a symlinked parent resolves against the physical parent', async (t) => {
+  await withTempDir(async (root) => {
+    const realSub = join(root, 'real', 'sub')
+    await mkdir(realSub, { recursive: true })
+    const alias = join(root, 'alias')
+    if (!await createSymlinkOrSkip(t, realSub, alias, 'dir')) return
+
+    const lexicalSentinel = join(root, 'prefs.json')
+    await writeFile(lexicalSentinel, JSON.stringify({ sentinel: true }), 'utf8')
+
+    const link = join(alias, 'settings.json')
+    if (!await createSymlinkOrSkip(t, join('..', 'prefs.json'), link)) return
+
+    await writeCopilotAutoUpdate(link, false, 'prerelease')
+
+    const physicalTarget = join(root, 'real', 'prefs.json')
+    assert.equal((await lstat(link)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(physicalTarget, 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(link), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+    assert.deepEqual(JSON.parse(await readFile(lexicalSentinel, 'utf8')), { sentinel: true })
+  })
+})
+
+test('dangling symlink with intermediate directory symlink and .. resolves physically on POSIX', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('Windows collapses intermediate .. lexically before resolving symlinks')
+    return
+  }
+  await withTempDir(async (root) => {
+    const copilotDir = join(root, '.copilot')
+    const realSub = join(root, 'dotfiles', 'sub')
+    await mkdir(copilotDir, { recursive: true })
+    await mkdir(realSub, { recursive: true })
+    await symlink(realSub, join(copilotDir, 'via'), 'dir')
+
+    const lexicalSentinel = join(copilotDir, 'prefs.json')
+    await writeFile(lexicalSentinel, JSON.stringify({ sentinel: true }), 'utf8')
+
+    const link = join(copilotDir, 'settings.json')
+    await symlink('via/../prefs.json', link, 'file')
+
+    await writeCopilotAutoUpdate(link, false, 'prerelease')
+
+    const physicalTarget = join(root, 'dotfiles', 'prefs.json')
+    assert.equal((await lstat(link)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(physicalTarget, 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+    assert.deepEqual(await readCopilotAutoUpdate(link), {
+      enabled: false,
+      channel: 'prerelease',
+      error: null,
+    })
+    assert.deepEqual(JSON.parse(await readFile(lexicalSentinel, 'utf8')), { sentinel: true })
+  })
+})
+
+test('dangling symlinks with directory intent or traversal through missing dirs are rejected', async (t) => {
+  await withTempDir(async (root) => {
+    const cases: Array<[string, string, string[]]> = [
+      ['trailing-sep.json', 'missing-dir/', ['EISDIR']],
+      ['final-dot.json', 'missing-dir/.', ['EISDIR']],
+      // On Windows, Win32 collapses missing-dir/.. to the existing parent directory,
+      // causing realpath on the file symlink to reject with EPERM before dangling fallback.
+      ['final-dotdot.json', 'missing-dir/..', process.platform === 'win32' ? ['EISDIR', 'EPERM'] : ['EISDIR']],
+      ['missing-parent-dotdot.json', 'missing-dir/../prefs.json', ['ENOENT']],
+    ]
+
+    for (const [name, target, expectedCodes] of cases) {
+      const link = join(root, name)
+      if (!await createSymlinkOrSkip(t, target, link)) return
+      await assert.rejects(
+        () => writeCopilotAutoUpdate(link, false, 'stable'),
+        (error: NodeJS.ErrnoException) => expectedCodes.includes(error.code ?? ''),
+      )
+      assert.equal((await lstat(link)).isSymbolicLink(), true)
+    }
+
+    await assert.rejects(() => lstat(join(root, 'missing-dir')), { code: 'ENOENT' })
+    await assert.rejects(() => lstat(join(root, 'prefs.json')), { code: 'ENOENT' })
+  })
+})
+
+test('circular symlinks and chains deeper than 40 hops reject with ELOOP', async (t) => {
+  await withTempDir(async (root) => {
+    const linkA = join(root, 'a.json')
+    const linkB = join(root, 'b.json')
+    if (!await createSymlinkOrSkip(t, linkB, linkA)) return
+    if (!await createSymlinkOrSkip(t, linkA, linkB)) return
+
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(linkA, false, 'stable'),
+      (error: NodeJS.ErrnoException) => error.code === 'ELOOP',
+    )
+    assert.equal((await lstat(linkA)).isSymbolicLink(), true)
+    assert.equal((await lstat(linkB)).isSymbolicLink(), true)
+
+    // 40 chained dangling hops succeed.
+    const chain40 = join(root, 'chain40')
+    await mkdir(chain40, { recursive: true })
+    const target40 = join(chain40, 'final.json')
+    for (let i = 40; i >= 1; i -= 1) {
+      const next = i === 40 ? 'final.json' : `hop-${i + 1}.json`
+      if (!await createSymlinkOrSkip(t, next, join(chain40, `hop-${i}.json`))) return
+    }
+    await writeCopilotAutoUpdate(join(chain40, 'hop-1.json'), false, 'prerelease')
+    assert.deepEqual(JSON.parse(await readFile(target40, 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+
+    // 41 chained dangling hops reject with ELOOP without creating final.json.
+    const chain41 = join(root, 'chain41')
+    await mkdir(chain41, { recursive: true })
+    for (let i = 41; i >= 1; i -= 1) {
+      const next = i === 41 ? 'final.json' : `hop-${i + 1}.json`
+      if (!await createSymlinkOrSkip(t, next, join(chain41, `hop-${i}.json`))) return
+    }
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(join(chain41, 'hop-1.json'), false, 'prerelease'),
+      (error: NodeJS.ErrnoException) => error.code === 'ELOOP',
+    )
+    await assert.rejects(() => lstat(join(chain41, 'final.json')), { code: 'ENOENT' })
+  })
+})
+
+test('directory links reject writes to a directory target and preserve linked parent directories', async () => {
+  await withTempDir(async (root) => {
+    const existingDir = join(root, 'some-dir')
+    await mkdir(existingDir, { recursive: true })
+    const dirLink = join(root, 'settings-as-dir.json')
+    await symlink(existingDir, dirLink, DIR_LINK_TYPE)
+
+    await assert.rejects(
+      () => writeCopilotAutoUpdate(dirLink, false, 'stable'),
+      (error: NodeJS.ErrnoException) => error.code === 'EISDIR',
+    )
+    assert.equal((await lstat(dirLink)).isSymbolicLink(), true)
+
+    const dotfilesCopilot = join(root, 'dotfiles-copilot')
+    await mkdir(dotfilesCopilot, { recursive: true })
+    const linkedCopilot = join(root, '.copilot')
+    await symlink(dotfilesCopilot, linkedCopilot, DIR_LINK_TYPE)
+
+    const settingsPath = join(linkedCopilot, 'settings.json')
+    // Missing settings.json inside linked parent directory.
+    await writeCopilotAutoUpdate(settingsPath, false, 'prerelease')
+    assert.equal((await lstat(linkedCopilot)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(join(dotfilesCopilot, 'settings.json'), 'utf8')), {
+      autoUpdate: false,
+      autoUpdatesChannel: 'prerelease',
+    })
+
+    // Existing settings.json inside linked parent directory.
+    await writeCopilotAutoUpdate(settingsPath, true, 'stable')
+    assert.equal((await lstat(linkedCopilot)).isSymbolicLink(), true)
+    assert.deepEqual(JSON.parse(await readFile(join(dotfilesCopilot, 'settings.json'), 'utf8')), {
+      autoUpdate: true,
+      autoUpdatesChannel: 'stable',
+    })
   })
 })
