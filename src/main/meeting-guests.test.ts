@@ -1086,7 +1086,7 @@ test('WSL review on a follow-up survives slow patch consent and expires on a new
   let current: (() => boolean) | undefined
   const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
     approve: async request => {
-      if (request.command === 'start') current = intent.capture(request.prompt.intent, false)?.current
+      if (request.command === 'start') current = intent.capture(request.prompt.intent)?.current
       if (request.command === 'share-changes') t.mock.timers.tick(6 * 60_000)
       return true
     },

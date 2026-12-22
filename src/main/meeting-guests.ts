@@ -93,6 +93,8 @@ export interface GuestSeat {
    * person made for that meeting; asked for when the agent took its seat with only the meeting's id).
    */
   granted: boolean
+  /** Process-local binding only. Never persist automatic access as a manual grant. */
+  configuredHost?: { tag: string; current(seat: GuestSeat): boolean }
   /** The message a host gets once after its meeting closed by agreement, before "The meeting is closed.". */
   farewell: string | null
   name: string
@@ -892,6 +894,7 @@ export interface GuestDeps {
    * The host asked for hidden reviewer sessions with its start: the desktop starts one per configured reviewer CLI.
    * Answers what the host is told. It holds the first round before it waits for anything.
    */
+  prepareReview?(tag: string | null, folder: string | null, local: boolean): Promise<NonNullable<GuestSeat['configuredHost']> | string>
   startReviewers?(seat: GuestSeat, desktopTag: string | null, hasChanges: boolean): Promise<string>
   retryReviewer?(seat: GuestSeat, seatId: string): GuestResponse
   leave(seat: GuestSeat): void
@@ -1240,8 +1243,10 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if (!local && !wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
   const folder = hostChangesFolder(seat)
   if (folder === null) return { kind: 'refused', response: { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' } }
-  // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
-  if (!seat.granted) {
+  if (seat.configuredHost && (call.via !== 'mcp' || !seat.configuredHost.current(seat))) {
+    return { kind: 'refused', response: { ok: false, message: 'The configured review host changed.' } }
+  }
+  if (!seat.granted && !seat.configuredHost) {
     // A cancelled call puts no question: a "no" to it would hold back the next live call's question for minutes.
     if (call.signal?.aborted) return { kind: 'later', waitingFor: `the person's answer about attaching the uncommitted changes of ${folder}` }
     const stage = `the person's answer to the desktop's question about attaching the uncommitted changes of ${folder}`
@@ -1271,6 +1276,10 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if ('error' in read) return { kind: 'refused', response: { ok: false, message: read.error instanceof Error ? read.error.message : String(read.error) } }
   if (local && localSnapshotId(read.value) !== local.snapshot) {
     return { kind: 'refused', response: { ok: false, message: 'The supplied snapshot does not match the captured local changes.' } }
+  }
+  if (seat.configuredHost && !seat.configuredHost.current(seat)) {
+    mailbox.dropRead(seat.id)
+    return { kind: 'refused', response: { ok: false, message: 'The configured review host changed.' } }
   }
   // A retry may reuse a completed read. Validate the live pin outside that cache.
   if (relay && (local || relay.validateUnattended)) {
@@ -1310,6 +1319,7 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
       ok: false, ...(seat.wsl ? { retryStart: true } : {}),
       message: `Nothing was started yet: the desktop is waiting for ${waitingFor}. Run start again now with the same post: it picks up where this one stopped.`,
     })
+    if (seat.configuredHost && !seat.configuredHost.current(seat)) return { ok: false, message: 'The configured review host changed.' }
     if (got.kind === 'later') return later(got.waitingFor)
     // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
     if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
