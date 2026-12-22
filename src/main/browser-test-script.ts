@@ -204,7 +204,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         }
         resolve({ painted })
       }
-      const timer = setTimeout(() => finish(false), 500)
+      // A hidden tab may get a frame only once per second. Fill needs both frames before it can trust focus.
+      const timer = setTimeout(() => finish(false), args.action === 'fill' ? 3000 : 500)
       frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => finish(true)) })
     })
     if (operation === 'viewport') return { width: innerWidth, height: innerHeight, dpr: devicePixelRatio }
@@ -340,6 +341,54 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           ? 'Target was replaced during the action: the pinned canvas was removed or replaced. Inspect the canvas region again.'
           : 'Target document changed during the action. Inspect the canvas region again.' }) }
       }
+    }
+    if (operation === 'verifyFill') {
+      // An input handler can remove the field synchronously. Check the original, even when a selector
+      // would now find a different field or its discovery reference has expired.
+      const target = (globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element }> })
+        .__desktopTestTargets?.get(args.reference)?.element
+      if (!(target instanceof HTMLElement) || target.ownerDocument !== document) return { passed: false }
+      if (args.clearing && (!target.isConnected || (target.getRootNode() as Document | ShadowRoot).activeElement !== target)) {
+        return { error: 'Input focus changed during the action.' }
+      }
+      const expected: string = args.clearing ? '' : target instanceof HTMLInputElement ? args.value : args.value.replace(/\r\n?/g, '\n')
+      let matches: boolean
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        matches = !target.validity.badInput && target.value === expected
+      } else {
+        // innerText applies text-transform and collapses spaces. Read the stored text instead, preserving the
+        // line boundaries Chromium creates with block siblings. A trailing BR holds the caret on an empty line.
+        if (target.querySelector('img,hr,svg,canvas,iframe,object,embed,video,audio,input,select,textarea,button')) return { passed: false }
+        const editorText = (parent: Element): string => {
+          let text = '', indentation = '', previous: 'block' | 'br' | 'inline' | undefined
+          const visit = (container: Element): void => {
+            const collapses = getComputedStyle(container).whiteSpaceCollapse === 'collapse'
+            for (const child of container.childNodes) {
+              if (child instanceof Text) {
+                if (!child.data) continue
+                // Ignore source indentation next to blocks, but keep whitespace between inline runs.
+                if (collapses && /^[\t\n\r\f ]+$/.test(child.data)) { indentation += child.data; continue }
+              } else if (!(child instanceof Element)) continue
+              const block = child instanceof Element && /^(block|list-item|flow-root|flex|grid|table)/.test(getComputedStyle(child).display)
+              // Inline formatting does not end the line. Carry pending breaks across wrapper boundaries.
+              if (!block && child instanceof Element && !(child instanceof HTMLBRElement)) { visit(child); continue }
+              // A BR only separates lines when followed by more inline content. A following block
+              // already provides that boundary, and a final BR is the editor's caret placeholder.
+              if (previous && (block || previous === 'block' || previous === 'br')) text += '\n'
+              if (!block && previous !== 'block') text += indentation
+              indentation = ''
+              if (child instanceof Text) text += child.data
+              else if (!(child instanceof HTMLBRElement)) text += editorText(child)
+              previous = block ? 'block' : child instanceof HTMLBRElement ? 'br' : 'inline'
+            }
+          }
+          visit(parent)
+          return previous === 'block' ? text : text + indentation
+        }
+        matches = editorText(target).replace(/\u00a0/g, ' ') === expected.replace(/\u00a0/g, ' ')
+      }
+      if (matches && !args.clearing) scalarState().filled.add(target)
+      return { passed: matches }
     }
     const found = args.targetRef ? [fromRef(String(args.targetRef))] : find(String(args.selector))
     if (operation === 'inspectElement') {
@@ -1236,16 +1285,36 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       target.dispatchEvent(new Event('input', { bubbles: true })); target.dispatchEvent(new Event('change', { bubbles: true }))
       return { passed: true }
     }
-    if (operation === 'fill') {
+    if (!(target instanceof HTMLElement)) return { error: 'Target is not an HTML control.' }
+    if (operation === 'fill' || operation === 'selectFill' || operation === 'checkSelection') {
       if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement && /^(text|search|email|url|tel|password|number)$/.test(target.type)) {
         if (target.readOnly) return { error: 'Field is read-only.' }
-      } else if (!(target instanceof HTMLElement) || !target.isContentEditable) return { error: 'Target is not an editable text field.' }
+      } else if (!target.isContentEditable) return { error: 'Target is not an editable text field.' }
     }
-    if (!(target instanceof HTMLElement)) return { error: 'Target is not an HTML control.' }
-    // From here on the field holds what this run puts in it, so this run may compare its value.
-    if (operation === 'fill') scalarState().filled.add(target)
+    if (operation === 'selectFill' || operation === 'checkSelection') {
+      const root = target.getRootNode() as Document | ShadowRoot
+      if (root.activeElement !== target) return { error: 'Input focus changed during the action.' }
+      const failed = { error: 'Could not select the entire field for replacement.' }
+      if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+        if (operation === 'selectFill') target.select()
+        // Email and number support select() but do not expose selection offsets.
+        if (target.selectionStart !== null && (target.selectionStart !== 0 || target.selectionEnd !== target.value.length)) return failed
+      } else {
+        const selection = getSelection()
+        if (!selection) return failed
+        if (operation === 'selectFill') {
+          const range = document.createRange()
+          range.selectNodeContents(target)
+          selection.removeAllRanges()
+          selection.addRange(range)
+        }
+        const [selected] = selection.getComposedRanges({ shadowRoots: root instanceof ShadowRoot ? [root] : [] })
+        if (!selected || selected.startContainer !== target || selected.startOffset !== 0 ||
+          selected.endContainer !== target || selected.endOffset !== target.childNodes.length) return failed
+      }
+      return root.activeElement === target ? { passed: true } : failed
+    }
     target.focus()
-    if (operation === 'fill' && target.isContentEditable) { const range = document.createRange(); range.selectNodeContents(target); const selection = getSelection(); selection?.removeAllRanges(); selection?.addRange(range) }
     return { passed: true }
   } catch (error) { return { error: error instanceof Error && /^(Target reference|Too many matches|Page inspection|Scalar (source|values|attribute))/.test(error.message) ? error.message : 'Invalid selector or page content unavailable within the inspection limit.' } }
 }
