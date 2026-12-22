@@ -218,6 +218,26 @@ const summary = (overrides: Partial<GitRepoSummary> = {}): GitRepoSummary => ({
   changeCount: 0, generation: 1, headOid: null, error: null, reviewItems: [], worktreeOf: null, configHash: null, ...overrides,
 })
 
+test('a resolved merge is visible and needs a message even when the index matches HEAD', () => {
+  const repo = summary({ merging: true, statusLoaded: true })
+  assert.equal(pickRepo({ repos: [summary({ id: 'first' }), repo] } as Parameters<typeof pickRepo>[0], null), repo)
+  const row = renderToStaticMarkup(<RepoRow repo={repo} selected={false} onSelect={() => undefined} />)
+  assert.match(row, /Merge in progress/)
+  assert.match(row, /git-repo-dirty/)
+  assert.equal(overviewStatus(repo).label, 'Merge in progress')
+  assert.match(overviewStatus(repo, { stale: true }).detail!, /merge in progress/)
+  assert.match(overviewStatus({ ...repo, changeCount: 1, stagedCount: 1 }).detail!, /merge in progress.*1 staged/)
+  const empty = commitBox({ merging: true, stagedCount: 0, message: '' })
+  assert.match(empty, /disabled[^>]*>Finish merge/)
+  assert.match(empty, /Write a commit message/)
+  assert.match(commitBox({ merging: true, conflictCount: 1 }), /Resolve the conflicts/)
+  const ready = commitBox({ merging: true, stagedCount: 0, amend: amendOn(), selected: {
+    paths: ['a'], confirming: true, onRequest() {}, onConfirm() {}, onCancel() {},
+  } })
+  assert.match(ready, />Finish merge</)
+  assert.doesNotMatch(ready, /disabled[^>]*>Finish merge|Commit 0 files|Amend the last commit|Commit selected/)
+})
+
 test('a repository row is disabled, with the reason, while a write runs elsewhere', () => {
   const idle = renderToStaticMarkup(<RepoRow repo={summary()} selected={false} onSelect={() => undefined} />)
   assert.doesNotMatch(idle, /<button[^>]*disabled/)

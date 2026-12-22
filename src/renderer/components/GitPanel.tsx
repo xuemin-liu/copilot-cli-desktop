@@ -371,13 +371,29 @@ const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string 
 /** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
 /** The commit and branch (null: detached HEAD) Amend was turned on for. */
 export interface AmendTarget { headOid: string; branch: string | null }
-type AmendLost = 'commit' | 'branch'
+type AmendLost = 'commit' | 'branch' | 'merge'
 const branchOf = (repo: GitRepoSummary): string | null => repo.detached ? null : repo.branch
 /** What changed under Amend: its commit first, then its branch (a switch to another branch at the same commit). */
 const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
-  repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
+  repo.merging ? 'merge' : repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
 const amendLostMessage = (what: AmendLost): string =>
+  what === 'merge' ? 'Amend was turned off because a merge started.' :
   `Amend was turned off: ${what === 'branch' ? 'the branch' : 'the last commit'} changed.`
+
+/** A merge can start without moving HEAD. Keep typed drafts, but never repurpose an automatic Amend message. */
+export function withoutMergingAmends(saved: GitHandoff, repos: readonly GitRepoSummary[] | null): GitHandoff {
+  const merging = repos?.filter(repo => repo.merging)
+  if (!merging?.length) return saved
+  const messages = { ...saved.messages }
+  const untouched = { ...saved.untouched }
+  let amend = saved.amend
+  for (const { relativePath: path } of merging) {
+    if (amend?.repo === path) amend = null
+    if (Object.hasOwn(untouched, path) && messages[path] === untouched[path]) delete messages[path]
+    delete untouched[path]
+  }
+  return { ...saved, messages, untouched, amend }
+}
 export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendTarget' | 'comments'>): GitHandoff {
   const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
   const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
@@ -436,13 +452,14 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
     let handoff = own
     if (placing.current) handoff = carry(handoff, placing.current)
     if (unplaced.current) handoff = carry(handoff, unplaced.current)
-    await window.copilotDesktop.gitDrafts(profileId, toolTabId, handoff)
+    await window.copilotDesktop.gitDrafts(profileId, toolTabId, withoutMergingAmends(handoff, latest.current.repos))
   }, [profileId, toolTabId])
   useEffect(() => {
     if (!toolTabId) { loaded.current = null; unplaced.current = null; return }
     let live = true
     const read = (): Promise<void> => window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
       if (!live || !saved) return
+      saved = withoutMergingAmends(saved, latest.current.repos)
       unrendered.current = saved.messages
       latest.current.setMessages(current => ({ ...saved.messages, ...current }))
       unplaced.current = saved
@@ -475,7 +492,7 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
     let amend: GitHandoff['amend'] = null
     if (saved.amend && current.amendRepoId === null) {
       const repo = byPath.get(saved.amend.repo)
-      if (repo) {
+      if (repo && !repo.merging) {
         amend = saved.amend
         current.restoreAmend(repo.id, { headOid: amend.headOid, branch: amend.branch })
       }
@@ -556,16 +573,16 @@ export function sessionWorktreeRepo(repos: readonly GitRepoSummary[], path: stri
 export function pickRepo(view: GitProjectView, stored: string | null, shown: string | null = null): GitRepoSummary | null {
   return view.repos.find(repo => repo.relativePath === stored)
     ?? (shown === null ? undefined : view.repos.find(repo => repo.relativePath === shown))
-    ?? view.repos.find(repo => repo.state === 'ready' && repo.changeCount > 0)
+    ?? view.repos.find(repo => repo.state === 'ready' && (repo.merging || repo.changeCount > 0))
     ?? view.repos[0] ?? null
 }
 
 const stateLabel = (repo: GitRepoSummary): string =>
   repo.state === 'needs-review' ? 'Needs review' : repo.state === 'error' ? 'Error'
-    : repo.changeCount > 0 ? `${repo.changeCount} change${repo.changeCount === 1 ? '' : 's'}` : 'Clean'
+    : repo.merging ? 'Merge in progress' : repo.changeCount > 0 ? `${repo.changeCount} change${repo.changeCount === 1 ? '' : 's'}` : 'Clean'
 
 export function RepoRow({ repo, selected, onSelect, disabled = false }: { repo: GitRepoSummary; selected: boolean; onSelect(): void; disabled?: boolean }): JSX.Element {
-  const tone = repo.state === 'needs-review' ? 'review' : repo.state === 'error' ? 'error' : repo.changeCount > 0 ? 'dirty' : (repo.behind ?? 0) > 0 ? 'behind' : 'clean'
+  const tone = repo.state === 'needs-review' ? 'review' : repo.state === 'error' ? 'error' : repo.merging || repo.changeCount > 0 ? 'dirty' : (repo.behind ?? 0) > 0 ? 'behind' : 'clean'
   return (
     <button type="button" className={`git-repo git-repo-${tone}${selected ? ' git-repo-selected' : ''}`} aria-pressed={selected} onClick={onSelect} disabled={disabled}
       title={disabled ? 'Wait for the running Git operation to finish, or cancel it, before switching repositories' : repo.relativePath === '.' ? repo.name : repo.relativePath}>
@@ -1159,7 +1176,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   const draftMessage = (): void => {
-    if (!repo || !currentStatus || !promptTarget) return
+    if (!repo || !currentStatus?.staged.length || !promptTarget) return
     setInterruptedAction(null)
     // Read a bounded number of diffs, but hand the composer the whole staged inventory so it can name and count the rest.
     const read = currentStatus.staged.slice(0, MAX_DRAFT_FILES)
@@ -1184,7 +1201,19 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }), [profileId])
 
   const messageKey = repo?.relativePath ?? ''
-  const message = draftOf(messages, messageKey)
+  const merging = Boolean(repo?.merging || currentStatus?.summary.merging)
+  const draft = draftOf(messages, messageKey)
+  const message = merging && untouchedAmendDrafts.current.get(messageKey) === draft ? '' : draft
+  useEffect(() => {
+    for (const item of view?.repos ?? []) {
+      if (!item.merging) continue
+      const key = item.relativePath
+      const prefill = untouchedAmendDrafts.current.get(key)
+      if (prefill === undefined) continue
+      untouchedAmendDrafts.current.delete(key)
+      setMessages(current => current[key] === prefill ? { ...current, [key]: '' } : current)
+    }
+  }, [view, messages])
   // While Amend is on, an unverified target must block the entire attempt, including shortcuts and hook retries.
   const loadedTarget = target && amendInfo?.oid === target.headOid ? target : null
   const commitHead = amending ? loadedTarget : repo && { branch: branchOf(repo), headOid: repo.headOid }
@@ -1333,13 +1362,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       runWrite('commit', owner, () => window.copilotDesktop.gitAmend(profileId, repoId, message, generation, hash, { branch, headOid }), { attempt })
       return
     }
-    const expected = approval ? { branch, headOid } : undefined
+    const expected = approval || merging ? { branch, headOid } : undefined
     runWrite('commit', owner, () => window.copilotDesktop.gitCommit(profileId, repoId, message, generation, hash, expected), { attempt })
   }
 
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
-    if (!repo || (on && (!repo.headOid || repo.statusLoaded === false || repo.state !== 'ready'))) return
+    if (!repo || (on && (merging || !repo.headOid || repo.statusLoaded === false || repo.state !== 'ready'))) return
     const next = on && repo.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
     if (on && feedback?.amendLost) {
       const { amendLost: _lost, ...previous } = feedback
@@ -1362,6 +1391,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const amendLost = target && amendInfo && amendInfo.oid !== target.headOid ? 'commit' : lost
   useEffect(() => {
     if (!amend || !amendLost || operation !== null) return
+    amendPrefill.current = null
     setAmend(current => current === amend ? null : current)
     setHooks(null)
     setFeedbackByRepo(current => {
@@ -1373,7 +1403,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       return new Map(current).set(amend.repoId, next)
     })
   }, [amend, amendLost, operation])
-  const amendState: AmendState | null = !wsl && repo && repo.headOid !== null ? {
+  const amendState: AmendState | null = !wsl && !merging && repo && repo.headOid !== null ? {
     on: amending,
     loading: amending && !loadedTarget,
     lastMessage: amendInfo?.message ?? null,
@@ -1420,7 +1450,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const markedNow = marks ? markedEntries(marks, marks.side, sideEntries(marks.side)) : []
   const stagedSelection = marks?.side === 'staged' && markedNow.length > 0 ? markedNow
     : selection?.staged && selection.repoId === repoId ? stagedFiles.filter(entry => entry.path === selection.path) : []
-  const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !amending && stagedSelection.length > 0
+  const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !merging && !amending && stagedSelection.length > 0
     ? { ...commitAttempt, entryIds: stagedSelection.map(entry => entry.id) } : null
   const requestedCommit = hookApproval?.attempt
   const hooks = requestedCommit?.generation === repo?.generation && sameCommitAttempt(requestedCommit, requestedCommit?.entryIds ? selectedCommitAttempt : commitAttempt)
@@ -1450,7 +1480,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // operation half done, so nothing is offered for them.
   const conflicted = (currentStatus?.conflicted.length ?? 0) > 0
   const situation: ResolvePullSituation | null = !repo || repo.detached || repo.branch === null ? null
-    : conflicted ? (repo.merging ? 'conflicts' : null) : failure?.reason ?? null
+    : conflicted ? (repo.merging ? 'conflicts' : null) : merging ? null : failure?.reason ?? null
   // The claim lives in main: closing and reopening the panel does not forget it, and main refuses the writes it covers.
   const resolver = repo?.resolver ?? null
   const publishOffer = publish && publish.repoId === repoId && publish.branch === repo?.branch && publish.headOid === repo.headOid ? publish : null
@@ -1626,7 +1656,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                 <div className={`git-changes${selection ? ' git-changes-split' : ''}`} ref={changesRef}>
                   <div className="git-changes-list" style={selection ? { flexBasis: `${listShare}%` } : undefined}>
                   {feedbackAt('files')}
-                  {currentStatus && currentStatus.totalEntries === 0 && <p className="git-message" role="status">Nothing to commit. The working tree is clean.</p>}
+                  {currentStatus && merging && !conflicted && <p className="git-message" role="status">Merge in progress. Enter a commit message to finish the merge.</p>}
+                  {currentStatus && !merging && currentStatus.totalEntries === 0 && <p className="git-message" role="status">Nothing to commit. The working tree is clean.</p>}
                   {currentStatus && (
                     <div className="git-files" onKeyDown={event => {
                       if (event.key === 'Escape' && pathFilter) {
@@ -1677,13 +1708,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                   {currentStatus && !(currentStatus.staged.length > 0 || message !== '' || visibleOperation?.kind === 'commit' || hooks !== null || amending) && amendState && (
                     <button type="button" className="git-amend-open" disabled={writesLocked} onClick={() => toggleAmend(true)} title="Fix the last commit: add staged files to it or change its message. Only for a commit that has not been pushed.">Amend last commit…</button>
                   )}
-                  {currentStatus && (currentStatus.staged.length > 0 || message !== '' || visibleOperation?.kind === 'commit' || hooks !== null || amending) && (
-                    <GitCommitBox stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
+                  {currentStatus && (merging || currentStatus.staged.length > 0 || message !== '' || visibleOperation?.kind === 'commit' || hooks !== null || amending) && (
+                    <GitCommitBox merging={merging} stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
                       message={message} onMessageChange={setMessage} busy={visibleOperation?.kind ?? null} progress={visibleOperation ? progress : ''}
                       canDraft={canInsert && currentStatus.staged.length > 0 && !working}
-                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
+                      draftTitle={!currentStatus.staged.length ? 'There are no staged changes to describe.' : canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
                       onDraft={draftMessage} onCommit={() => commit(null)} onCancel={cancelWrite}
-                      selected={stagedSelection.length === 0 ? undefined : {
+                      selected={!selectedCommitAttempt ? undefined : {
                         paths: stagedSelection.map(entry => entry.originalPath ? `${entry.originalPath} → ${entry.path}` : entry.path),
                         confirming: selectedCommitConfirmedContext,
                         onRequest: () => setSelectedCommitConfirmation(selectedCommitAttempt),

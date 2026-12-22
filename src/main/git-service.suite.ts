@@ -857,6 +857,95 @@ shardedTest('a commit with nothing staged, an empty message or unresolved confli
   assert.equal(h.fixture.plain(h.project, 'rev-list', '--count', 'HEAD').trim(), '1')
 })
 
+function resolvedOurs(f: GitFixture, project: string): void {
+  committed(f, project, { 'a.txt': 'base\n' })
+  f.plain(project, 'switch', '-c', 'side')
+  writeFileSync(join(project, 'a.txt'), 'side\n')
+  f.plain(project, 'commit', '-qam', 'side')
+  f.plain(project, 'switch', 'main')
+  writeFileSync(join(project, 'a.txt'), 'main\n')
+  f.plain(project, 'commit', '-qam', 'main')
+  assert.throws(() => f.plain(project, 'merge', 'side'))
+  f.plain(project, 'checkout', '--ours', 'a.txt')
+  f.plain(project, 'add', 'a.txt')
+}
+
+shardedTest('a resolved merge can keep our entire tree and still commit both parents after hook approval', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    resolvedOurs(f, project)
+    hookFile(project, 'pre-commit', 'exit 0')
+  })
+  const { repoId, status } = await open(h)
+  const before = await status()
+  assert.equal(before.totalEntries, 0)
+  assert.equal(before.summary.merging, true)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  const ours = git('rev-parse', 'HEAD')
+  const theirs = git('rev-parse', 'side')
+  const expected = { branch: 'main', headOid: ours }
+  const commit = (hash: string | null) => h.service.commit(SUBSCRIBER, PROFILE, repoId, 'merge side', before.generation, hash, null, expected)
+  const ask = await commit(null)
+  assert.equal(ask.reason, 'hooks-need-approval')
+  assert.ok(ask.hooksHash)
+  await assert.rejects(h.service.amend(SUBSCRIBER, PROFILE, repoId, 'amend', before.generation, ask.hooksHash, expected), /Finish the Git operation/)
+  await assert.rejects(h.service.commitSelected(SUBSCRIBER, PROFILE, repoId, ['stale'], 'selected', before.generation, ask.hooksHash, expected), /Finish the Git operation/)
+  assert.equal((await commit(null)).reason, 'hooks-need-approval')
+  const done = await commit(ask.hooksHash)
+  assert.ok(done.ok, done.message)
+  assert.equal(git('log', '-1', '--format=%P'), ours + ' ' + theirs)
+  assert.equal(git('rev-parse', 'HEAD^{tree}'), git('rev-parse', 'HEAD~1^{tree}'))
+  assert.equal(done.status?.summary.merging, false)
+  assert.notEqual(done.status?.generation, before.generation)
+  assert.equal((await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'empty', done.status!.generation, null)).reason, 'nothing-staged')
+})
+
+shardedTest('a resolved merge refuses a hidden gitlink even when Git is configured to ignore submodules', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    resolvedOurs(f, project)
+    f.plain(project, 'config', 'diff.ignoreSubmodules', 'all')
+    f.plain(project, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},sub`)
+  })
+  const { repoId, status } = await open(h)
+  const before = await status()
+  assert.equal(before.totalEntries, 0)
+  assert.equal(before.summary.merging, true)
+  const result = await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'merge', before.generation, null)
+  assert.equal(result.reason, 'hidden-staged')
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), before.summary.headOid)
+  assert.ok(existsSync(join(h.project, '.git', 'MERGE_HEAD')))
+})
+
+for (const change of ['started', 'aborted', 'replaced', 'first parent moved']) {
+  shardedTest('merge state changed during the index lock wait: ' + change, { skip }, async t => {
+    const h = await harness(t, (f, project) => {
+      resolvedOurs(f, project)
+      if (change === 'started') {
+        f.plain(project, 'merge', '--abort')
+        writeFileSync(join(project, 'new.txt'), 'staged')
+        f.plain(project, 'add', '.')
+      }
+    }, { lockWaitMs: 5000, lockPollMs: 100 })
+    const { repoId, status } = await open(h)
+    const seen = await status()
+    const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+    const marker = join(h.project, '.git', 'MERGE_HEAD')
+    const lock = join(h.project, '.git', 'index.lock')
+    let head = git('rev-parse', 'HEAD')
+    writeFileSync(lock, '')
+    h.whenCommitBlocked(() => {
+      if (change === 'first parent moved') {
+        head = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'same tree')
+        git('update-ref', 'HEAD', head)
+      } else if (change === 'aborted') rmSync(marker)
+      else writeFileSync(marker, git('rev-parse', change === 'started' ? 'side' : 'HEAD~1') + '\n')
+      rmSync(lock)
+    })
+    await assert.rejects(h.service.commit(SUBSCRIBER, PROFILE, repoId, 'msg', seen.generation, null), GitStaleError)
+    assert.equal(git('rev-parse', 'HEAD'), head)
+    assert.notEqual((await status()).generation, seen.generation)
+  })
+}
+
 shardedTest('unresolved conflicts block a commit', { skip }, async (t) => {
   const h = await harness(t, (f, project) => {
     committed(f, project, { 'a.txt': 'base\n' })
