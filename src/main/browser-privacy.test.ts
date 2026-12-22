@@ -69,10 +69,102 @@ test('field scanning preserves nested fields and masks escaped or unfinished quo
   assert.equal(sanitizedText('safe="ordinary value"'), 'safe="ordinary value"')
 })
 
+test('Authorization, Proxy-Authorization, Cookie, and Set-Cookie headers redact whole values', () => {
+  const singleLines = [
+    ['Authorization: Basic dXNlcjpwYXNz', 'Authorization: [redacted]'],
+    ['Proxy-Authorization: Basic cHJveHk6c2VjcmV0', 'Proxy-Authorization: [redacted]'],
+    ['Authorization: Digest username="alice", realm="api", nonce="n1", response="deadbeef"', 'Authorization: [redacted]'],
+    ['Authorization: AWS4-HMAC-SHA256 Credential=AKIASECRET/20261222/us-east-1/s3/aws4_request, Signature=abcdef', 'Authorization: [redacted]'],
+    ['Cookie: a=1; sid=secret2; prefs={"u":"alice"}; extra=secret3', 'Cookie: [redacted]'],
+    ['Set-Cookie: sid=secret1; Path=/; HttpOnly; Secure; SameSite=Lax', 'Set-Cookie: [redacted]'],
+    ['document.cookie = a=1; b=secret2', 'document.cookie = [redacted]'],
+    ['Cookie: "a"=1; b=secret2', 'Cookie: [redacted]'],
+    ['Cookie: "a" =1; sid=secret2', 'Cookie: [redacted]'],
+    ['Cookie: "a=1" ; sid=secret2', 'Cookie: [redacted]'],
+    ['Cookie: "a=1", sid=secret2', 'Cookie: [redacted]'],
+  ] as const
+  for (const [input, expected] of singleLines) {
+    assert.equal(sanitizedText(input), expected, input)
+  }
+
+  // Multi-line LF and CRLF HTTP blocks redact sensitive headers and preserve non-sensitive headers.
+  const lfBlock = [
+    'GET /api HTTP/1.1',
+    'Host: example.test',
+    'Authorization: Basic dXNlcjpwYXNz',
+    'Proxy-Authorization: Basic cHJveHk6c2VjcmV0',
+    'Cookie: a=1; sid=secret2',
+    'Set-Cookie: sid=secret3; Path=/; HttpOnly',
+    'Accept: application/json',
+  ].join('\n')
+  assert.equal(sanitizedText(lfBlock), [
+    'GET /api HTTP/1.1',
+    'Host: example.test',
+    'Authorization: [redacted]',
+    'Proxy-Authorization: [redacted]',
+    'Cookie: [redacted]',
+    'Set-Cookie: [redacted]',
+    'Accept: application/json',
+  ].join('\n'))
+
+  const crlfBlock = lfBlock.replaceAll('\n', '\r\n')
+  assert.equal(sanitizedText(crlfBlock), sanitizedText(lfBlock).replaceAll('\n', '\r\n'))
+})
+
+test('whole-line header scanning preserves structured objects, query strings, and handles newline edge cases', () => {
+  // Structured JSON and JS object literals preserve sibling fields.
+  assert.equal(
+    sanitizedText('{"Authorization":"Basic dXNlcjpwYXNz","Accept":"application/json"}'),
+    '{"Authorization":[redacted],"Accept":"application/json"}',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: "a=1; b=secret", Accept: "text/html" }'),
+    '{ Cookie: [redacted], Accept: "text/html" }',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: "a=1; b=secret" }'),
+    '{ Cookie: [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('{\n  Cookie:\n    "a=1; b=secret",\n  Accept: "text/html"\n}'),
+    '{\n  Cookie:\n    [redacted],\n  Accept: "text/html"\n}',
+  )
+  assert.equal(
+    sanitizedText('{\n  "Authorization":\n    "Basic dXNlcjpwYXNz",\n  "Accept": "application/json"\n}'),
+    '{\n  "Authorization":\n    [redacted],\n  "Accept": "application/json"\n}',
+  )
+
+  // Empty header lines and newline handoffs (LF and CRLF).
+  assert.equal(sanitizedText('Authorization:\nAccept: application/json'), 'Authorization:\nAccept: application/json')
+  assert.equal(sanitizedText('Authorization:\r\nAccept: application/json'), 'Authorization:\r\nAccept: application/json')
+  assert.equal(sanitizedText('Authorization:\n"Accept": "application/json"'), 'Authorization:\n"Accept": "application/json"')
+  assert.equal(sanitizedText('Authorization:\n"Cookie": "a=1; b=secret2"'), 'Authorization:\n"Cookie": [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\r\nAuthorization: [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\nAuthorization: [redacted]')
+
+  // Next-line values (folded headers, assignments, and non-sensitive colon values under generic fields).
+  assert.equal(sanitizedText('Authorization:\n  dXNlcjpwYXNz'), 'Authorization:\n  [redacted]')
+  assert.equal(sanitizedText('Authorization=\n  dXNlcjpwYXNz'), 'Authorization=\n  [redacted]')
+  assert.equal(sanitizedText('Authorization:\n  user:secretpass'), 'Authorization:\n  [redacted]')
+  assert.equal(sanitizedText('password:\n  abc:secretdef'), 'password:\n  [redacted]')
+  assert.equal(sanitizedText('Cookie:\n  sid=abc; b=secret2'), 'Cookie:\n  [redacted]')
+  assert.equal(sanitizedText('Cookie:\n  session=abc; sid=secret2'), 'Cookie:\n  [redacted]')
+  assert.equal(sanitizedText('Cookie:\n  "a"=1; sid=secret2'), 'Cookie:\n  [redacted]')
+
+  // URL query parameters keep query boundaries instead of redacting the rest of the line.
+  const authUrl = sanitizedText('Request failed https://example.test/?authorization=secret&q=search at main.js:42')
+  assert.ok(!authUrl.includes('secret'), authUrl)
+  assert.ok(authUrl.includes('&q=search at main.js:42'), authUrl)
+  const cookieUrl = sanitizedText('Request failed https://example.test/?cookie=secret&q=search at main.js:42')
+  assert.ok(!cookieUrl.includes('secret'), cookieUrl)
+  assert.ok(cookieUrl.includes('&q=search at main.js:42'), cookieUrl)
+})
+
 test('input limits preserve redaction when cuts cross credentials and URL userinfo', () => {
   const padding = ' '.repeat(MAX_TELEMETRY_TEXT - 35)
   for (const tail of ['token="boundary-secret with spaces'.repeat(10), "password='boundary-secret with spaces".repeat(10),
-    'Bearer boundary-secret'.repeat(10), 'https://user:boundary-secret'.repeat(10) + '@example.test/',
+    'Bearer boundary-secret'.repeat(10), 'Authorization: Basic boundary-secret'.repeat(10),
+    'Cookie: a=1; sid=boundary-secret'.repeat(10), 'https://user:boundary-secret'.repeat(10) + '@example.test/',
     'https://example.test/?token=boundary-secret'.repeat(10)]) {
     const result = sanitizedText(padding + tail)
     assert.ok(result.length <= MAX_TELEMETRY_TEXT)
