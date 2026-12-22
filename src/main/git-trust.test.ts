@@ -1,6 +1,6 @@
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { createGitFixture, findGitForTests, shellPath } from './fixtures/git-fixture.js'
@@ -250,6 +250,40 @@ test('trust is remembered by repository and exact config hash, and survives a re
   assert.equal(await store.isTrusted('C:\\Work\\Other', hashA), false)
   const reopened = new GitTrustStore(file)
   assert.equal(await reopened.isTrusted(REPO, hashA), true)
+})
+
+test('a failed approval rejects its caller and the next save persists all remembered decisions', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'git-trust-recovery-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const file = join(folder, 'git-trust.json')
+  const backup = join(folder, 'saved.json')
+  const store = new GitTrustStore(file)
+  const config = 'a'.repeat(64), hook = 'b'.repeat(64), include = 'c'.repeat(64)
+  const other = join(folder, 'other')
+  await store.trust(REPO, config)
+  renameSync(file, backup)
+  mkdirSync(file)
+  await assert.rejects(store.approveHooks(other, hook))
+  assert.equal(await store.areHooksApproved(other, hook), true)
+  rmSync(file, { recursive: true })
+  renameSync(backup, file)
+
+  const prior = new GitTrustStore(file)
+  assert.equal(await prior.isTrusted(REPO, config), true)
+  assert.equal(await prior.areHooksApproved(other, hook), false)
+  await store.approveIncludes(REPO, include)
+  const recovered = new GitTrustStore(file)
+  assert.equal(await recovered.isTrusted(REPO, config), true)
+  assert.equal(await recovered.areIncludesApproved(REPO, include), true)
+  assert.equal(await recovered.areHooksApproved(other, hook), true)
+  assert.equal(await recovered.areHooksApproved(REPO, hook), false)
+
+  const newest = 'd'.repeat(64)
+  await Promise.all([store.trust(other, config), store.trust(other, newest)])
+  const reopened = new GitTrustStore(file)
+  assert.equal(await reopened.isTrusted(other, config), false)
+  assert.equal(await reopened.isTrusted(other, newest), true)
+  assert.equal(await reopened.areHooksApproved(other, hook), true)
 })
 
 test('a corrupt trust file is treated as empty, not as trust', async (t) => {

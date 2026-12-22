@@ -209,7 +209,9 @@ export class GitTrustStore {
 
   private save(): Promise<void> {
     const body: TrustFile = { version: 1, repos: Object.fromEntries(this.repos), hooks: Object.fromEntries(this.hooks), includes: Object.fromEntries(this.includes) }
-    this.writes = this.writes.then(() => writeFileAtomic(this.file, JSON.stringify(body, null, 2)))
+    // A failure belongs to its caller. The next full snapshot still gets its turn.
+    const write = () => writeFileAtomic(this.file, JSON.stringify(body, null, 2))
+    this.writes = this.writes.then(write, write)
     return this.writes
   }
 
