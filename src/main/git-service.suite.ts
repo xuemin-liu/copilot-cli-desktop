@@ -899,6 +899,22 @@ shardedTest('a resolved merge can keep our entire tree and still commit both par
   assert.equal((await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'empty', done.status!.generation, null)).reason, 'nothing-staged')
 })
 
+shardedTest('a resolved merge refuses a hidden gitlink even when Git is configured to ignore submodules', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    resolvedOurs(f, project)
+    f.plain(project, 'config', 'diff.ignoreSubmodules', 'all')
+    f.plain(project, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},sub`)
+  })
+  const { repoId, status } = await open(h)
+  const before = await status()
+  assert.equal(before.totalEntries, 0)
+  assert.equal(before.summary.merging, true)
+  const result = await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'merge', before.generation, null)
+  assert.equal(result.reason, 'hidden-staged')
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), before.summary.headOid)
+  assert.ok(existsSync(join(h.project, '.git', 'MERGE_HEAD')))
+})
+
 for (const change of ['started', 'aborted', 'replaced', 'first parent moved']) {
   shardedTest('merge state changed during the index lock wait: ' + change, { skip }, async t => {
     const h = await harness(t, (f, project) => {

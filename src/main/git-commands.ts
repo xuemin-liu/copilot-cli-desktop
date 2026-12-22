@@ -61,7 +61,8 @@ export function publishedRefsArgs(oid?: string): string[] {
  * how a commit checks that nothing was staged or restaged between the moment it looked and the moment it ran.
  */
 export function stagedRawArgs(): string[] {
-  return ['diff', '--cached', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv']
+  // A commit includes gitlinks even when the repository hides them from status and diffs.
+  return ['diff', '--cached', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
 }
 
 export function gitPathArgs(name: string): string[] {

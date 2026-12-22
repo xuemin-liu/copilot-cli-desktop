@@ -1015,12 +1015,15 @@ export class GitService {
 
   /** git takes `index.lock` for the duration of a write; another process (Copilot, a hook) may hold it for a moment. */
   private async runWithLockWait(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions, before?: () => Promise<void>): Promise<GitRunResult> {
-    const deadline = Date.now() + (this.options.lockWaitMs ?? 10_000)
+    let deadline: number | undefined
     for (;;) {
       // Whatever the caller checked must still hold at the moment of each attempt, not only before the first wait.
       if (before) await before()
       const result = await this.runChange(project, repo, runtime, options)
-      if (!isIndexLockFailure(result) || Date.now() >= deadline || options.signal?.aborted) return result
+      if (!isIndexLockFailure(result) || options.signal?.aborted) return result
+      // Start the wait at the first lock failure. Initial validation can itself take several seconds.
+      deadline ??= Date.now() + (this.options.lockWaitMs ?? 10_000)
+      if (Date.now() >= deadline) return result
       await new Promise(resolve => setTimeout(resolve, this.options.lockPollMs ?? 400))
     }
   }
