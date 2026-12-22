@@ -204,7 +204,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         }
         resolve({ painted })
       }
-      const timer = setTimeout(() => finish(false), 500)
+      // A hidden tab may get a frame only once per second. Fill needs both frames before it can trust focus.
+      const timer = setTimeout(() => finish(false), args.action === 'fill' ? 3000 : 500)
       frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => finish(true)) })
     })
     if (operation === 'viewport') return { width: innerWidth, height: innerHeight, dpr: devicePixelRatio }

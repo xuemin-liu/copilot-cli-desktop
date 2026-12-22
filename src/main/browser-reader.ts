@@ -1019,7 +1019,8 @@ export class BrowserReader {
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
         : { code: result.code, error: canvasRegionMessage(String(result.code), String(args.region?.name ?? '')) }
     }
-    const timeoutMs = operation === 'mask' || testing && operation === 'settle' ? 1500
+    const timeoutMs = testing && operation === 'settle' && args.action === 'fill' ? 4000
+      : operation === 'mask' || testing && operation === 'settle' ? 1500
       : testing && (operation === 'invalidate' || operation === 'clearImageTarget') ? 1000 : 10000
     const result = await this.command(page, 'Runtime.evaluate', {
       expression, contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
@@ -2423,7 +2424,7 @@ export class BrowserReader {
           await targetPoint(true)
           await evaluate('selectFill')
           // select() queues events. Let their handlers run before checking the frame, field and selection again.
-          if (!(await evaluate('settle')).painted && !this.testingHidden(page.contents.id)) notPainting()
+          if (!(await evaluate('settle')).painted) notPainting()
         }
         await targetPoint(true)
         await evaluate(step.action === 'fill' ? 'checkSelection' : 'focused')
