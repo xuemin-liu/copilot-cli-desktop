@@ -363,6 +363,7 @@ if (!process.versions.electron) {
           else blocked.dataset.inserted = 'yes'
         }
         document.querySelector('#host').attachShadow({mode:'open'}).innerHTML = '<div id="rich" contenteditable>old <b>text</b></div>'
+        document.body.insertAdjacentHTML('beforeend', '<div id="paragraph" contenteditable><p>old</p></div><div id="list" contenteditable><ul><li>old</li></ul></div><div id="styled" style="text-transform:uppercase" contenteditable>old</div>')
       })()`)
       const fill = (selector, value, extra) => ({ action: 'fill', selector, value, ...extra })
       const visibleField = { action: 'assert', selector: '#replace', condition: 'visible' }
@@ -370,6 +371,11 @@ if (!process.versions.electron) {
         fill('#email', 'new@example.test'), fill('#multi', 'two\nlines'), fill('#rich', 'rich text'), fill('#rich', ''), visibleField])
       assert.equal(replaced.status, 'passed', JSON.stringify(replaced))
       assert.equal(await fillPage.executeJavaScript("document.querySelector('#replace').value"), 'new')
+      const multiline = await execute([fill('#multi', 'two\r\nlines'), fill('#paragraph', 'new'), fill('#paragraph', ''),
+        fill('#list', 'new'), fill('#list', ''), fill('#styled', 'mixed Case'), fill('#rich', 'new\n'),
+        fill('#rich', 'a  b'), fill('#rich', 'a\n\nb'), fill('#rich', 'two\r\nlines'), visibleField])
+      assert.equal(multiline.status, 'passed', JSON.stringify(multiline))
+      assert.equal(await fillPage.executeJavaScript("document.querySelector('#styled').textContent"), 'mixed Case')
       for (const value of ['', 'new']) {
         const stopped = await execute([fill('#blocked', value), visibleField])
         assert.equal(stopped.status, 'failed', JSON.stringify(stopped))

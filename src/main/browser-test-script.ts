@@ -347,14 +347,29 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const target = (globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element }> })
         .__desktopTestTargets?.get(args.reference)?.element
       if (!(target instanceof HTMLElement) || target.ownerDocument !== document) return { passed: false }
-      const expected = args.clearing ? '' : args.value
+      const expected: string = args.clearing ? '' : target instanceof HTMLInputElement ? args.value : args.value.replace(/\r\n?/g, '\n')
       let matches: boolean
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
         matches = !target.validity.badInput && target.value === expected
       } else {
-        // Chromium can leave a placeholder BR in an empty editor and use nonbreaking spaces to preserve runs.
-        const text = target.innerText.replace(/\u00a0/g, ' ')
-        matches = text === expected.replace(/\u00a0/g, ' ') || (expected === '' && text === '\n' && target.innerHTML === '<br>')
+        // innerText applies text-transform and collapses spaces. Read the stored text instead, preserving the
+        // line boundaries Chromium creates with block siblings. A trailing BR holds the caret on an empty line.
+        if (target.querySelector('img,hr,svg,canvas,iframe,object,embed,video,audio,input,select,textarea,button')) return { passed: false }
+        const editorText = (parent: Element): string => {
+          let text = '', hasContent = false, previousBlock = false
+          for (const child of parent.childNodes) {
+            if (!(child instanceof Element || child instanceof Text) || child instanceof Text && !child.data) continue
+            const block = child instanceof Element && /^(DIV|P|LI|UL|OL|H[1-6]|BLOCKQUOTE|PRE|SECTION|ARTICLE)$/.test(child.tagName)
+            if (hasContent && (block || previousBlock)) text += '\n'
+            if (child instanceof Text) text += child.data
+            else if (child instanceof HTMLBRElement) text += child.nextSibling ? '\n' : ''
+            else text += editorText(child)
+            previousBlock = block
+            hasContent = true
+          }
+          return text
+        }
+        matches = editorText(target).replace(/\u00a0/g, ' ') === expected.replace(/\u00a0/g, ' ')
       }
       if (matches && !args.clearing) scalarState().filled.add(target)
       return { passed: matches }
