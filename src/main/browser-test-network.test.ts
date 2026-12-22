@@ -171,6 +171,7 @@ test('network evidence redacts native multiline GET form CRLF/LF values and brow
   const pathNewline = "O'Connor\n[42]"
   const pathTab = 'private\tuser?42'
   const pathBackslashTab = 'ACME\\Bob\tSmith'
+  const plusEmail = 'alice+tag@example.test'
   const plan = validateBrowserTestPlan({
     description: 'Form and path redaction',
     expected: 'Inputs stay redacted',
@@ -183,6 +184,7 @@ test('network evidence redacts native multiline GET form CRLF/LF values and brow
       { action: 'fill', label: 'PathNewline', selector: '#pathNl', value: pathNewline },
       { action: 'fill', label: 'PathTab', selector: '#pathTab', value: pathTab },
       { action: 'fill', label: 'PathBsTab', selector: '#pathBsTab', value: pathBackslashTab },
+      { action: 'fill', label: 'PlusEmail', selector: '#plusEmail', value: plusEmail },
       { action: 'assert', label: 'Done', selector: '#done', condition: 'visible' },
     ],
   })
@@ -198,6 +200,8 @@ test('network evidence redacts native multiline GET form CRLF/LF values and brow
     'https://example.test/search?q=alpha+line%0Abeta+line',
     'https://example.test/search?q=alpha+line%0D%0Abeta+line',
     new URL(`https://example.test/search?q=${encodeURIComponent(compQuery)}`).href,
+    new URL(`https://example.test/search?q=${plusEmail}&token=other`).href,
+    new URL(`https://example.test/search?q=${pathNewline}&token=other`).href,
     pathWith(pathInput),
     pathWith(domainUser),
     pathWith(pathNewline),
@@ -218,6 +222,8 @@ test('network evidence redacts native multiline GET form CRLF/LF values and brow
     'https://example.test/search?q=[redacted]',
     'https://example.test/search?q=[redacted]',
     'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=%5Bredacted%5D&token=[redacted]',
+    'https://example.test/search?q=%5Bredacted%5D&token=[redacted]',
     'https://example.test/lookup/[redacted]',
     'https://example.test/lookup/[redacted]',
     'https://example.test/lookup/[redacted]',

@@ -54,6 +54,7 @@ interface RedactionIndex {
 }
 const preexpandedIndex = new WeakMap<readonly string[], RedactionIndex>()
 const URL_QUERY_DUMMY = 'https://example.test/?q='
+const JSON_ESCAPABLE = /[\\"\u0000-\u001f\uD800-\uDFFF]/
 
 function percentHex(byte: number): string {
   return `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
@@ -90,11 +91,19 @@ export function inputRedactionVariants(value: string): string[] {
   if (!value) return []
   if (!/[^A-Za-z0-9\-_.]/.test(value)) return [value]
   const variants = new Set<string>()
+  const addVariant = (candidate: string): void => {
+    if (!candidate) return
+    variants.add(candidate)
+    if (JSON_ESCAPABLE.test(candidate)) {
+      const escaped = JSON.stringify(candidate).slice(1, -1)
+      if (escaped) variants.add(escaped)
+    }
+  }
   const addPercent = (encoded: string): void => {
     if (!encoded) return
-    variants.add(encoded)
+    addVariant(encoded)
     const lower = encoded.replace(/%[0-9A-F]{2}/g, match => match.toLowerCase())
-    if (lower !== encoded) variants.add(lower)
+    if (lower !== encoded) addVariant(lower)
   }
   const addForm = (raw: string): void => {
     const form = new URLSearchParams([['', raw]]).toString().slice(1)
@@ -111,7 +120,7 @@ export function inputRedactionVariants(value: string): string[] {
   }
   const addVariantsFor = (raw: string): void => {
     if (!raw) return
-    variants.add(raw)
+    addVariant(raw)
     try {
       const comp = encodeURIComponent(raw)
       addPercent(comp)
@@ -137,10 +146,26 @@ export function inputRedactionVariants(value: string): string[] {
     if (urlStripped !== raw && urlStripped.length >= Math.min(4, raw.length) && !/^\s+$/.test(urlStripped)) {
       addPathVariants(urlStripped)
       addPercent(whatwgSpecialQueryEncode(urlStripped))
+      addForm(urlStripped)
     }
     try {
-      const serialized = new URL(`${URL_QUERY_DUMMY}${raw}`).href.slice(URL_QUERY_DUMMY.length)
-      if (serialized.length >= Math.min(4, raw.length)) addPercent(serialized)
+      const parsedUrl = new URL(`${URL_QUERY_DUMMY}${raw}`)
+      const minLen = Math.min(4, raw.length)
+      const serialized = parsedUrl.href.slice(URL_QUERY_DUMMY.length)
+      if (serialized.length >= minLen) addPercent(serialized)
+      // When sanitizedUrl rewrites a sensitive sibling query parameter via searchParams.set(),
+      // the browser reserializes all parsed query parameters as application/x-www-form-urlencoded
+      // (treating raw `+` as space -> `+`, stripping tabs/newlines, etc.).
+      const reserialized = new URLSearchParams(parsedUrl.search).toString().slice(2)
+      if (reserialized.length >= minLen && !/^\++$/.test(reserialized) && reserialized.trim().length > 0) {
+        if (parsedUrl.hash) {
+          addPercent(`${reserialized}#[redacted]`)
+          addPercent(`${reserialized.replaceAll('+', '%20')}#[redacted]`)
+        } else {
+          addPercent(reserialized)
+          addPercent(reserialized.replaceAll('+', '%20'))
+        }
+      }
     } catch { /* ignore invalid URL construction */ }
     // Capture-time URL sanitization rewrites `#...` to `#[redacted]`, which breaks a full match
     // and sits after the prefix so prefixAtEnd cannot see it. Match `<encodedBeforeHash>#[redacted]`.
@@ -182,8 +207,6 @@ export function inputRedactionVariants(value: string): string[] {
         addHashBoundary(serializedBefore)
       } catch { /* ignore invalid URL construction */ }
     }
-    const jsonEscaped = JSON.stringify(raw).slice(1, -1)
-    if (jsonEscaped) variants.add(jsonEscaped)
   }
   addVariantsFor(value)
   const lf = value.replace(/\r\n?/g, '\n')
@@ -282,10 +305,7 @@ export function redactInputs(text: string, inputs: readonly string[]): string {
     const needed = Math.max(longest + 1, 4)
     const afterSelf = lastEndByTerm.get(input) ?? 0
     const startBound = Math.max(firstHead, afterSelf, text.length - (input.length - 1))
-    if (text.length - startBound < needed) continue
-    const candPos = text.indexOf(input.slice(0, needed), startBound)
-    if (candPos < 0 || text.length - candPos < needed) continue
-    const length = prefixAtEnd(input, text.slice(candPos))
+    const length = findTrailingPrefix(input, text, startBound, needed)
     if (length >= needed) longest = length
   }
   if (longest > 0) merged.push([text.length - longest, text.length])
@@ -298,6 +318,49 @@ export function redactInputs(text: string, inputs: readonly string[]): string {
     cursor = end
   }
   return out + text.slice(cursor)
+}
+
+function matchesTail(input: string, text: string, pos: number, alreadyMatched: number): boolean {
+  const len = text.length - pos
+  if (len <= alreadyMatched) return true
+  if (text.charCodeAt(text.length - 1) !== input.charCodeAt(len - 1)) return false
+  if (text.charCodeAt(pos + alreadyMatched) !== input.charCodeAt(alreadyMatched)) return false
+  return input.startsWith(text.slice(pos))
+}
+
+/** Finds the longest trailing proper prefix of `input` at the end of `text.slice(startBound)` with
+ * length >= `needed`, skipping KMP table allocation via doubling prefix probes and unique-hit checks. */
+function findTrailingPrefix(input: string, text: string, startBound: number, needed: number): number {
+  const n = text.length
+  let upper = n - startBound
+  if (upper < needed) return 0
+  let p = needed
+  for (;;) {
+    const prefix = input.slice(0, p)
+    const pos = text.indexOf(prefix, n - upper)
+    if (pos < 0 || n - pos < p) {
+      upper = p - 1
+      break
+    }
+    const nextPos = text.indexOf(prefix, pos + 1)
+    if (nextPos < 0 || n - nextPos < p) {
+      if (matchesTail(input, text, pos, p)) return n - pos
+      upper = p - 1
+      break
+    }
+    upper = n - pos
+    p = Math.min(upper, p * 2)
+  }
+  if (upper < needed) return 0
+  const prefix = input.slice(0, needed)
+  const candPos = text.indexOf(prefix, n - upper)
+  if (candPos < 0 || n - candPos < needed) return 0
+  const nextPos = text.indexOf(prefix, candPos + 1)
+  if (nextPos < 0 || n - nextPos < needed) {
+    return matchesTail(input, text, candPos, needed) ? n - candPos : 0
+  }
+  const len = prefixAtEnd(input, text.slice(candPos))
+  return len >= needed ? len : 0
 }
 /** The longest proper prefix of `input` that `text` ends with, in linear time: the page controls the
  * text, so a quadratic search could stall the main process. One prefix-function (KMP) pass over
