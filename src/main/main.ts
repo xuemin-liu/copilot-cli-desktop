@@ -2632,12 +2632,34 @@ function destroySessionWindow(id: string): void {
   if (!switchingDocuments) recomputeGitPause()
 }
 
+// Background restoration can turn the saved selection into a live tab while a launch
+// is waiting for its process. Match the saved object, even for shared conversation IDs.
+const restoredSelections = new WeakMap<RestoredTab, string>()
+
+function selectionBeforeLaunch(profileId: string) {
+  const profile = desktopConfig.profiles.find(p => p.id === profileId)
+  return {
+    profileId, activeTabId: tabsState.activeTabId, remembered: lastFocusedWorkspaceTab.get(profileId),
+    saved: profile && coldCatalogTabs(profile).find(tab => tab.active),
+  }
+}
+
 // A window may already be visible while the CLI is still starting. Release its
 // panel while the tab is still present so the owner can be identified.
-function discardFailedSessionTab(id: string): void {
+function discardFailedSessionTab(id: string, before: ReturnType<typeof selectionBeforeLaunch>): void {
   switchRecipients.delete(id)
   destroySessionWindow(id)
+  const wasActive = tabsState.activeTabId === id
   tabsState = closeTab(tabsState, id)
+  if (wasActive && (before.activeTabId === null || tabsState.tabs.some(tab => tab.id === before.activeTabId))) {
+    tabsState = { ...tabsState, activeTabId: before.activeTabId }
+  }
+  if (lastFocusedWorkspaceTab.get(before.profileId) === id) {
+    const previous = [before.remembered, before.saved && restoredSelections.get(before.saved)]
+      .find(candidate => candidate && tabsState.tabs.some(tab => tab.id === candidate && tab.workspaceProfileId === before.profileId))
+    if (previous) lastFocusedWorkspaceTab.set(before.profileId, previous)
+    else lastFocusedWorkspaceTab.delete(before.profileId)
+  }
   managedTabs.delete(id)
   forgetSessionName(id)
   terminalSizes.delete(id)
@@ -2868,7 +2890,22 @@ function writeProfileTabsIntoConfig(): void {
             : parent?.browserProfileId ? { sideParentBrowserProfileId: parent.browserProfileId } : {}),
           ...(tab.sideChat && tab.sideForkSourceId ? { sideForkSourceId: tab.sideForkSourceId } : {}),
         }
-      }).concat(unrestoredProfileTabs.get(profile.id) ?? [])
+      })
+    // A newly focused tab supersedes the old selection. Leave the pending objects intact
+    // so restoration can drain them by identity and a failed launch can restore their focus.
+    const pending = unrestoredProfileTabs.get(profile.id)
+    if (pending) {
+      const focused = profile.tabs.some(tab => tab.active)
+      for (const saved of pending) {
+        if (focused && saved.active) {
+          // Sessions may assign a legacy tab its first catalog ID after this write.
+          // Establish it before copying so a summary stays attached across restarts.
+          if (!profile.wsl && !saved.sideChat) desktopCatalogId(saved)
+          const { active, ...remaining } = saved
+          profile.tabs.push(remaining)
+        } else profile.tabs.push(saved)
+      }
+    }
   }
 }
 
@@ -3993,6 +4030,7 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
     if (!current?.wsl || current.wsl.name !== target.name || wslKey(current.wsl) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
+    assertSavedTabCapacity(current.id)
     return current
   }
   const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, '')
@@ -4053,6 +4091,8 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   const id = `tab-${nextTabSequence++}`
   const cli = request.cli
   const previousProfileId = desktopConfig.activeProfileId
+  assertSavedTabCapacity(profile.id)
+  const before = selectionBeforeLaunch(profile.id)
   tabsState = createTab(tabsState, {
     id, title: request.title || (cli === 'copilot' ? profile.name : sessionCliLabel(cli)),
     ...(cli !== 'copilot' ? { cli, ...(request.config ? { otherCliConfig: request.config } : {}) } : {}),
@@ -4065,7 +4105,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   managedTabs.set(id, { session })
   onCreated?.(id, session)
   if (worktree) wslTabWorktrees.set(id, { profileId: profile.id, root: worktree.path })
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
@@ -4086,7 +4126,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()
       const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id)
+      discardFailedSessionTab(id, before)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -4129,6 +4169,7 @@ async function startSessionTab(
   onCreated: ((tabId: string, session: PtySession) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
+  if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     if (sideOptions.sideChat || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer ||
       sideOptions.worktreePath || connectSessionId || attachmentPaths.length || (onCreated && !sideOptions.checkSwitch) || sessionPermissionModeOverride) {
@@ -4239,11 +4280,13 @@ async function startSessionTab(
   }
   let session: PtySession
   let nextTabs: typeof tabsState
+  const before = selectionBeforeLaunch(profile.id)
   try {
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
     const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch)
     if (sideOptions.sideChat) args.push('--mode=interactive')
     if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
@@ -4293,8 +4336,7 @@ async function startSessionTab(
   }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, resumeMode === 'picker')
-  if (sideOptions.scheduledSpawn) retainUnrestoredTabs(profile.id)
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
   tabsState = sideOptions.scheduledSpawn ? { ...nextTabs, activeTabId: tabsState.activeTabId } : nextTabs
@@ -4326,7 +4368,7 @@ async function startSessionTab(
       await desktopControl?.forget(id)
       session.removeAllListeners()
       const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id)
+      discardFailedSessionTab(id, before)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -4918,6 +4960,7 @@ async function startOtherCliTab(
     if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    assertSavedTabCapacity(profile.id)
     if (side) assertSideChatParent(side.parentTabId)
   }
   const id = `tab-${nextTabSequence++}`
@@ -5006,6 +5049,7 @@ async function startOtherCliTab(
 
   // Claude Code takes the id of a new session. The other CLIs pick their own ids. A Codex side chat resumes the fork it
   // was given; a Claude Code one forks at launch into its own new id, or starts empty under it when it has no source.
+  const before = selectionBeforeLaunch(profile.id)
   let session: PtySession
   try {
     session = side
@@ -5015,7 +5059,6 @@ async function startOtherCliTab(
       : createOtherCliSession(cli, resolution, cwd, continuation ?? (cli === 'claude' ? randomUUID() : null), !!continuation, configArgs, {
         inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
       })
-    const previousActive = tabsState.activeTabId
     tabsState = createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
@@ -5041,7 +5084,7 @@ async function startOtherCliTab(
         ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}),
       } : {}),
     }, desktopConfig.maxSessionTabs)
-    if (options.scheduledSpawn) tabsState.activeTabId = previousActive
+    if (options.scheduledSpawn) tabsState.activeTabId = before.activeTabId
   } catch (error) {
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
@@ -5064,8 +5107,7 @@ async function startOtherCliTab(
     cli,
     !side && (cli === 'claude' || cli === 'antigravity') ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
   )
-  if (options.scheduledSpawn) retainUnrestoredTabs(profile.id)
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id, session)
   if (!options.scheduledSpawn) desktopConfig.activeProfileId = profile.id
@@ -5094,7 +5136,7 @@ async function startOtherCliTab(
       session.removeAllListeners()
       retireAndCleanupQuotaSpawn(id, true)
       const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id)
+      discardFailedSessionTab(id, before)
       cliQuotaService?.noteRegularTabExited(cli, id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
@@ -5630,12 +5672,28 @@ let projectScheduleError: string | undefined
 let projectScheduleTimer: NodeJS.Timeout | undefined
 const scheduledTabs = new WeakMap<PtySession, string>()
 
-// Copilot may be unavailable at startup, leaving saved tabs only in the profile. Keep them
-// before the first timer-created tab makes the live list authoritative for persistence.
-function retainUnrestoredTabs(projectId: string): void {
-  if (profilesWithSessionTabs.has(projectId) || unrestoredProfileTabs.has(projectId)) return
-  const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
-  if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+// The config reader caps each project's list separately from the limit on live sessions.
+// Check before preparation and again immediately before creating a persistent tab.
+function assertSavedTabCapacity(profileId: string): void {
+  const profile = desktopConfig.profiles.find(p => p.id === profileId)
+  if (!profile) return
+  const pending = coldCatalogTabs(profile).length
+  if (!pending) return
+  const live = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.remote && !tab.reviewer && !tab.tempReviewer)
+  if (pending + live.length >= MAX_MAX_SESSION_TABS) {
+    throw new Error(`This workspace already has ${MAX_MAX_SESSION_TABS} saved tabs. Close a tab in this workspace before opening another.`)
+  }
+}
+
+// A launch can precede startup restoration. Keep saved tabs before the live list becomes
+// authoritative for persistence, even if the launch fails or is a temporary reviewer.
+function registerNewProfileTab(projectId: string): void {
+  if (profilesWithSessionTabs.has(projectId)) return
+  if (!unrestoredProfileTabs.has(projectId)) {
+    const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
+    if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+  }
+  profilesWithSessionTabs.add(projectId)
 }
 
 function projectTarget(id: string, cli: SessionCli) {
@@ -8288,7 +8346,7 @@ async function launchTempReviewerSeatNow(
       })
       managedTabs.set(id, { session })
       trackSessionName(id, { ...process.env, ...plan.env }, false)
-      profilesWithSessionTabs.add(profile.id)
+      registerNewProfileTab(profile.id)
       if (deterministicSessionId) {
         seat.lastSessionId = deterministicSessionId
         usageService?.associate(deterministicSessionId, false)
@@ -8407,7 +8465,7 @@ async function launchTempReviewerSeatNow(
     })
     if (knownSessionId) seat.lastSessionId = knownSessionId
     managedTabs.set(id, { session })
-    profilesWithSessionTabs.add(profile.id)
+    registerNewProfileTab(profile.id)
     tabsState = createBackgroundTab(tabsState, {
       id,
       title,
@@ -9757,7 +9815,7 @@ async function launchMeetingReviewerSeatNow(
       tempReviewer: { groupId: group.id, seatId: seat.id, hostTabId: group.hostTabId, cli, repository: profile.name, prLabel: `Meeting ${group.meetingId}`, prNumber: null, prUrl: null, meetingId: group.meetingId },
     })
     managedTabs.set(id, { session })
-    profilesWithSessionTabs.add(profile.id)
+    registerNewProfileTab(profile.id)
     seat.tabId = id
     syncTabState()
     broadcastState()
@@ -9906,7 +9964,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, false)
-  profilesWithSessionTabs.add(profile.id)
+  registerNewProfileTab(profile.id)
   if (deterministicSessionId) usageService?.associate(deterministicSessionId, false)
   seat.tabId = id
   syncTabState()
@@ -13517,6 +13575,7 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<De
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) {
     throw new Error(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
   }
+  assertSavedTabCapacity(profile.id)
   const remaining = coldCatalogTabs(profile)
   const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
   if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
@@ -13579,6 +13638,7 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   if (opened) return activateSessionTab(opened.id)
   // Listing the project's saved tabs may have used up the room checked above; this tab is new, so the setting applies.
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
+  assertSavedTabCapacity(target.profile.id)
   const tabId = addDormantSessionTab(target.profile, {
     title: session.name ?? session.firstPrompt ?? target.profile.name,
     ...(protectHistoryRedraws(sessionId) ? { switched: true as const } : {}),
@@ -13683,13 +13743,21 @@ async function restoreTabsForProfile(
         nonAmbiguousLast = last
         if (candidate.active) nonAmbiguousShown = last
       }
-      if (candidate.active) shown = last
+      if (candidate.active) {
+        shown = last
+        restoredSelections.set(candidate, last)
+      }
       const remaining = (unrestoredProfileTabs.get(profile.id) ?? []).filter(saved => saved !== candidate)
       if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
       else unrestoredProfileTabs.delete(profile.id)
     }
     const target = nonAmbiguousShown ?? nonAmbiguousLast ?? shown ?? last
-    if (!activate && shown) lastFocusedWorkspaceTab.set(profile.id, shown)
+    if (!activate && shown) {
+      const remembered = lastFocusedWorkspaceTab.get(profile.id)
+      if (!tabsState.tabs.some(tab => tab.workspaceProfileId === profile.id && tab.id === remembered && !tab.tempReviewer && !tab.reviewer && !tab.remote)) {
+        lastFocusedWorkspaceTab.set(profile.id, shown)
+      }
+    }
     publishRestoredTabs(profile, activate ? target : null)
     // A restore that showed its tab starts it, with its side chat on screen, and is over once they have started. One
     // that only listed its tabs starts nothing. Ambiguous pre-beforePaste tabs stay dormant until the person resumes them.
