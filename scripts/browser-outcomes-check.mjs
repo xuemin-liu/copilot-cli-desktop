@@ -157,7 +157,7 @@ if (!process.versions.electron) {
       response.setHeader('content-type', 'text/html')
       response.end('<!doctype html><button id="outside">Foreign outside</button><dialog><button id="inside">Foreign inside</button></dialog><script>document.querySelector("dialog").showModal()</script>')
     })
-    await Promise.all([new Promise(accept => site.listen(0, accept)), new Promise(accept => foreignModalSite.listen(0, accept))])
+    await Promise.all([new Promise(accept => site.listen(0, '127.0.0.1', accept)), new Promise(accept => foreignModalSite.listen(0, '127.0.0.1', accept))])
     const url = `http://127.0.0.1:${site.address().port}/`
     const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
     await window.loadURL('data:text/html,<title>Browser outcomes fixture</title>')

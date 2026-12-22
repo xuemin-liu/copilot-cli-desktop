@@ -177,7 +177,7 @@ if (!process.versions.electron) {
         <iframe id="same" src="/frame" style="left:20px"></iframe>
         <iframe id="cross" src="http://localhost:${port}/frame" style="left:260px"></iframe>`)
     })
-    await new Promise(resolve => site.listen(0, resolve))
+    await new Promise(resolve => site.listen(0, '127.0.0.1', resolve))
     port = site.address().port
     const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
     await window.loadURL('data:text/html,<title>Recording host</title>')

@@ -221,7 +221,7 @@ if (!process.versions.electron) {
         <section>Scroll to more fields</section><p>Last field: priority high</p>
         <script>localStorage.setItem('token','private-storage');fetch('/ticket.json');setTimeout(()=>document.getElementById('dynamic').textContent='Dynamic linked issue APP-789',80)</script>`)
     }
-    await new Promise(accept => site.listen(0, accept))
+    await new Promise(accept => site.listen(0, '127.0.0.1', accept))
     const window = new BrowserWindow({ show: false, width: 1000, height: 900 })
     await window.loadURL('data:text/html,<title>Browser reader fixture</title>')
     const endpoint = join(artifacts, 'control.json')
