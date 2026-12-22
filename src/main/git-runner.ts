@@ -7,7 +7,7 @@ import { posix, win32 } from 'node:path'
 import { hostPath } from './host-path.js'
 import { runProbe } from './background-exec.js'
 import { POSIX_PROBE_DIRECTORY, findPosixExecutable } from './posix-executables.js'
-import { assertGitArgument, buildGitEnvironment, gitArgsPrefix } from './git-env.js'
+import { assertGitArgument, buildGitEnvironment, DISABLE_HOOK_EVENTS, gitArgsPrefix, gitCommandIndex } from './git-env.js'
 import type { GitCommandKind, GitEnvironmentOptions } from './git-env.js'
 import { isSupportedGitVersion, parseGitVersion } from './git-parse.js'
 import type { GitVersion } from './git-parse.js'
@@ -108,6 +108,7 @@ export const killGitProcessTree: KillProcessTree = (pid) => killProcessTree(pid)
 
 export interface GitRunnerOptions {
   gitPath: string
+  gitVersion: Pick<GitVersion, 'major' | 'minor'>
   /** An empty directory. Reads point `core.hooksPath` here so no repository hook can run. */
   hooksDirectory: string
   baseEnvironment?: NodeJS.ProcessEnv
@@ -188,7 +189,22 @@ export class GitRunner {
     if (kind === 'read' || options.disableHooks) await this.ensureHooksDirectory()
     // An abort during the await above fires before any listener exists, so check again before spawning.
     if (options.signal?.aborted) return emptyResult({ cancelled: true })
-    const args = [...gitArgsPrefix(kind, this.options.hooksDirectory, options.disableHooks === true), ...options.args]
+    const args = gitArgsPrefix(kind, this.options.hooksDirectory, options.disableHooks === true)
+    const index = gitCommandIndex(options.args)
+    const command = options.args[index]
+    args.push(...options.args.slice(0, index))
+    // Config itself never invokes hooks. Keep its output free of synthetic hook settings and
+    // never query the repository ahead of the trust gate's --file --no-includes scan.
+    if ((kind === 'read' || options.disableHooks) && command && command !== 'config' && command !== '--version') {
+      const { major, minor } = this.options.gitVersion
+      if (major > 2 || (major === 2 && minor >= 55)) args.push(...DISABLE_HOOK_EVENTS)
+      else if (major === 2 && minor === 54) {
+        const switches = await this.hookSwitches254(options, index)
+        if (options.signal?.aborted) return emptyResult({ cancelled: true })
+        args.push(...switches)
+      }
+    }
+    args.push(...options.args.slice(index))
     const env = buildGitEnvironment(this.options.baseEnvironment ?? process.env, options.environment)
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS[kind]
     const maxStdout = options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES
@@ -295,6 +311,39 @@ export class GitRunner {
         child.stdin.end(options.stdin)
       }
     })
+  }
+
+  /** Git 2.54 only has per-name switches. Query keys only, using the same repository and
+   * global options. Never forward the caller's stdin, output stream or capture settings. */
+  private async hookSwitches254(options: GitRunOptions, index: number): Promise<string[]> {
+    const result = await this.run({
+      cwd: options.cwd, environment: options.environment, signal: options.signal,
+      args: [...options.args.slice(0, index), 'config', '--includes', '-z', '--name-only', '--get-regexp', '^(hook\\..*\\.event|includeif\\..+)$'],
+      timeoutMs: Math.min(options.timeoutMs ?? 15_000, 15_000), maxStdoutBytes: 64 * 1024,
+    })
+    if (result.cancelled && options.signal?.aborted) return []
+    if (result.timedOut || result.cancelled || result.stdoutTruncated || (result.exitCode !== 0 && result.exitCode !== 1)) {
+      throw new Error('Git could not check configured hooks')
+    }
+    const command = options.args[index]!
+    const changesContext = ['checkout', 'switch', 'init', 'clone'].includes(command)
+      || (command === 'worktree' && options.args[index + 1] === 'add')
+    const keys = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout)
+    const switches: string[] = []
+    let length = 0
+    for (const key of new Set(keys.split('\0'))) {
+      if (!key) continue
+      if (key.startsWith('includeif.')) {
+        if (changesContext) throw new Error('Use Git 2.55 or later for this operation with conditional includes')
+        continue
+      }
+      // -c splits at the first equals sign. Refuse ambiguous keys and oversized command lines.
+      if (!/^hook\.[^=\r\n]+\.event$/.test(key) || (length += key.length + 16) > 12_000) {
+        throw new Error('Use Git 2.55 or later to disable these configured hooks safely')
+      }
+      switches.push('-c', key.slice(0, -5) + 'enabled=false')
+    }
+    return switches
   }
 
   private ensureHooksDirectory(): Promise<void> {

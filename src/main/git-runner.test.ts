@@ -57,8 +57,8 @@ test('on macOS and Linux Git is found on PATH or in the usual folders, and the m
 
 test('the runner refuses a relative git path and a non-local working folder', async () => {
   const absolute = (...parts: string[]): string => resolve('/', ...parts)
-  assert.throws(() => new GitRunner({ gitPath: 'git', hooksDirectory: absolute('h') }), /absolute/)
-  const runner = new GitRunner({ gitPath: absolute('git.exe'), hooksDirectory: absolute('h'), trackProcess: null })
+  assert.throws(() => new GitRunner({ gitPath: 'git', gitVersion: { major: 2, minor: 55 }, hooksDirectory: absolute('h') }), /absolute/)
+  const runner = new GitRunner({ gitPath: absolute('git.exe'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: absolute('h'), trackProcess: null })
   if (process.platform === 'win32') await assert.rejects(runner.run({ cwd: '\\\\server\\share', args: ['status'] }), /local, absolute/)
   await assert.rejects(runner.run({ cwd: 'relative', args: ['status'] }), /local, absolute/)
   await assert.rejects(runner.run({ cwd: absolute('work'), args: ['status\0'] }), /NUL/)
@@ -185,7 +185,7 @@ test('an abort that arrives while the hooks directory is being prepared never st
   t.after(() => fixture.cleanup())
   let spawned = 0
   const runner = new GitRunner({
-    gitPath: fixture.git.path, hooksDirectory: join(fixture.root, 'fresh-hooks'), baseEnvironment: fixture.env, trackProcess: null,
+    gitPath: fixture.git.path, gitVersion: fixture.git.version, hooksDirectory: join(fixture.root, 'fresh-hooks'), baseEnvironment: fixture.env, trackProcess: null,
     spawn: (file, args, options) => { spawned++; return spawn(file, args, options) },
   })
   // First call: the hooks directory does not exist yet, so run() awaits mkdir.
@@ -209,7 +209,7 @@ test('a hooks directory that could not be made is tried again by the next comman
   const hooks = join(fixture.root, 'blocked-hooks')
   // A file where the folder should go: mkdir fails until it is moved away.
   writeFileSync(hooks, 'not a folder')
-  const runner = new GitRunner({ gitPath: fixture.git.path, hooksDirectory: hooks, baseEnvironment: fixture.env, trackProcess: null })
+  const runner = new GitRunner({ gitPath: fixture.git.path, gitVersion: fixture.git.version, hooksDirectory: hooks, baseEnvironment: fixture.env, trackProcess: null })
   await assert.rejects(runner.run({ cwd: fixture.root, args: ['--version'] }))
   rmSync(hooks)
   const result = await runner.run({ cwd: fixture.root, args: ['--version'] })
@@ -222,7 +222,7 @@ test('the process is tracked by the watchdog and released when it ends', { skip 
   t.after(() => fixture.cleanup())
   const events: string[] = []
   const runner = new GitRunner({
-    gitPath: fixture.git.path, hooksDirectory: join(fixture.root, 'no-hooks'), baseEnvironment: fixture.env,
+    gitPath: fixture.git.path, gitVersion: fixture.git.version, hooksDirectory: join(fixture.root, 'no-hooks'), baseEnvironment: fixture.env,
     trackProcess: (pid) => { events.push(`track:${pid > 0}`); return { release: () => { events.push('release') } } },
   })
   await runner.run({ cwd: fixture.root, args: ['--version'] })
@@ -230,8 +230,30 @@ test('the process is tracked by the watchdog and released when it ends', { skip 
 })
 
 test('a missing git executable surfaces as GitUnavailableError', async () => {
-  const runner = new GitRunner({ gitPath: resolve('/', 'definitely', 'not', 'here', 'git.exe'), hooksDirectory: join(tmpdir(), 'git-runner-no-git'), trackProcess: null })
+  const runner = new GitRunner({ gitPath: resolve('/', 'definitely', 'not', 'here', 'git.exe'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: join(tmpdir(), 'git-runner-no-git'), trackProcess: null })
   await assert.rejects(runner.run({ cwd: tmpdir(), args: ['--version'] }), { name: 'GitUnavailableError' })
+})
+
+test('Git 2.54 suppression uses the selected repository and rejects uncertain worktree hooks', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const repo = f.repo('selected')
+  const runner = new GitRunner({
+    gitPath: f.git.path, gitVersion: { major: 2, minor: 54 }, baseEnvironment: f.env,
+    hooksDirectory: join(f.root, 'quiet'), trackProcess: null,
+  })
+  f.plain(repo, 'config', 'hook.Mixed.Case.event', 'post-index-change')
+  f.plain(repo, 'config', 'hook.Mixed.Case.command', 'echo ran > marker')
+  writeFileSync(join(repo, 'a.txt'), 'changed\n')
+  const run = (...args: string[]) => runner.run({
+    cwd: f.root, args: ['-C', repo, '-c', 'submodule.recurse=false', ...args], kind: 'write', disableHooks: true,
+  })
+  assert.ok(gitSucceeded(await run('add', 'a.txt')))
+  assert.equal(existsSync(join(repo, 'marker')), false)
+  f.plain(repo, 'config', 'includeIf.onbranch:next.path', '../other.gitconfig')
+  await assert.rejects(run('worktree', 'add', '-b', 'next', join(f.root, 'next')), /conditional includes/)
+  f.plain(repo, 'config', 'hook.a=b.event', 'post-checkout')
+  await assert.rejects(run('status'), /disable these configured hooks/)
 })
 
 test('disableHooks keeps a repository hook from running, and its absence lets it run', { skip }, async (t) => {
@@ -307,7 +329,7 @@ test('a spawn that throws is read like one that reports its failure through the 
   const file = join(directory, 'worktree-that-is-a-file')
   writeFileSync(file, 'not a folder')
   const throwing = (code: string) => new GitRunner({
-    gitPath: resolve('/', 'git.exe'), hooksDirectory: join(directory, 'hooks'), trackProcess: null,
+    gitPath: resolve('/', 'git.exe'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: join(directory, 'hooks'), trackProcess: null,
     spawn: () => { throw Object.assign(new Error(`spawn ${code}`), { code }) },
   })
   await assert.rejects(throwing('ENOTDIR').run({ cwd: file, args: statusArgs() }), /worktree-that-is-a-file no longer exists/)

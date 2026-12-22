@@ -18,7 +18,7 @@ import type { GitReviewItem } from './git-types.js'
  * POSIX ERE over lower-cased config keys. Only settings that can start a program or redirect git: `http.*` is here
  * because a repository's own proxy, certificate or header settings decide where the user's credentials are sent.
  */
-export const REVIEW_KEY_PATTERN = '^(core\\.(fsmonitor|sshcommand|hookspath|worktree|askpass|gitproxy|excludesfile|attributesfile|alternaterefscommand)|filter\\..+|diff\\.external|diff\\..+\\.(command|textconv)|merge\\..+\\.driver|credential\\..+|gpg\\..+|include\\..+|includeif\\..+|url\\..+|remote\\..+\\.(vcs|proxy|receivepack|uploadpack|uploadarchive)|protocol\\..+|http\\..+)$'
+export const REVIEW_KEY_PATTERN = '^(core\\.(fsmonitor|sshcommand|hookspath|worktree|askpass|gitproxy|excludesfile|attributesfile|alternaterefscommand)|hook\\..+|filter\\..+|diff\\.external|diff\\..+\\.(command|textconv)|merge\\..+\\.driver|credential\\..+|gpg\\..+|include\\..+|includeif\\..+|url\\..+|remote\\..+\\.(vcs|proxy|receivepack|uploadpack|uploadarchive)|protocol\\..+|http\\..+)$'
 
 /** The three values Git LFS writes for `git lfs install`; a repository cannot make them run anything else. */
 const LFS_STANDARD: Readonly<Record<string, string>> = {
@@ -36,7 +36,7 @@ export function isBenignConfigItem(key: string, value: string): boolean {
 export interface RepoConfigScan {
   /** Settings that need the user's review; empty means nothing in this repository's own config runs a program. */
   items: GitReviewItem[]
-  /** Stable over order; changes when any reviewed setting changes. */
+  /** Preserves hook setting order and duplicates; changes when any reviewed setting changes. */
   hash: string
   /**
    * What was done about `include` and `includeIf`: `none` when the config has neither; `held` when it has them and
@@ -62,7 +62,10 @@ export function parseConfigScan(output: string): GitReviewItem[] {
   for (let index = 0; index + 1 < records.length; index += 2) {
     const pair = records[index + 1] ?? ''
     const newline = pair.indexOf('\n')
-    const key = (newline < 0 ? pair : pair.slice(0, newline)).toLowerCase()
+    const raw = newline < 0 ? pair : pair.slice(0, newline)
+    // Git normalizes section and variable names, but hook names are case sensitive.
+    const key = raw.startsWith('hook.') ? raw : raw.toLowerCase()
+    if (newline < 0 && key.startsWith('hook.')) throw new Error('Hook settings need explicit values for review')
     const value = newline < 0 ? '' : pair.slice(newline + 1)
     if (key) items.push({ key, value })
   }
@@ -72,9 +75,10 @@ export function parseConfigScan(output: string): GitReviewItem[] {
 export function configItemsHash(items: readonly GitReviewItem[]): string {
   // JSON keeps every key and value distinct. A value may itself contain newlines or text that looks like `key=value`,
   // so joining plain lines would let two different configurations hash the same.
-  const tuples = items.map(item => [item.key, item.value] as const)
+  const hooks = items.filter(item => item.key.startsWith('hook.')).map(item => [item.key, item.value])
+  const tuples = items.filter(item => !item.key.startsWith('hook.')).map(item => [item.key, item.value] as const)
     .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)
-  return createHash('sha256').update(JSON.stringify(tuples)).digest('hex')
+  return createHash('sha256').update(JSON.stringify(hooks.length ? [tuples, hooks] : tuples)).digest('hex')
 }
 
 /** The first line of what Git said, for an error a person will read. */
@@ -93,7 +97,7 @@ function scanFailure(result: GitRunResult, what: string): Error {
 async function query(runner: GitRunner, options: GitRunOptions, what: string): Promise<string | null> {
   const result = await runner.run(options)
   if (result.cancelled || result.timedOut || result.stdoutTruncated) throw scanFailure(result, what)
-  if (result.exitCode === 0) return result.stdout.toString('utf8')
+  if (result.exitCode === 0) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout)
   if (result.exitCode === 1) return null
   throw scanFailure(result, what)
 }
@@ -101,6 +105,8 @@ async function query(runner: GitRunner, options: GitRunOptions, what: string): P
 function reviewable(found: GitReviewItem[]): GitReviewItem[] {
   const seen = new Set<string>()
   return found.filter(item => {
+    // Later hook commands override earlier ones and empty events reset earlier registrations.
+    if (item.key.startsWith('hook.')) return true
     const id = `${item.key}\0${item.value}`
     if (seen.has(id)) return false
     seen.add(id)

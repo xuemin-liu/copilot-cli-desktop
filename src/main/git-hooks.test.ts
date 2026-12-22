@@ -3,10 +3,27 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createGitFixture, findGitForTests } from './fixtures/git-fixture.js'
-import { COMMIT_HOOKS, hookNameOf, inspectCommitHooks } from './git-hooks.js'
+import { COMMIT_HOOKS, hookNameOf, inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 
 const git = await findGitForTests()
 const skip = git ? false : 'git is not installed'
+
+test('configured hook approval covers settings across scopes and honors event resets', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const repo = f.repo('configured')
+  f.plain(repo, 'config', '--global', 'hook.Check.One.command', 'true')
+  f.plain(repo, 'config', '--global', 'hook.Check.One.event', 'pre-push')
+  f.plain(repo, 'config', 'hook.pre-push.enabled', 'false')
+  assert.deepEqual((await inspectHooks(f.runner, repo, PUSH_HOOKS)).hooks, ['pre-push (configured "Check.One")'])
+  f.plain(repo, 'config', 'hook.Check.One.event', '')
+  f.plain(repo, 'config', '--add', 'hook.Check.One.event', 'pre-commit')
+  assert.deepEqual((await inspectHooks(f.runner, repo, PUSH_HOOKS)).hooks, [])
+  const first = await inspectCommitHooks(f.runner, repo)
+  assert.deepEqual(first.hooks, ['pre-commit (configured "Check.One")'])
+  f.plain(repo, 'config', '--global', 'hook.Check.One.command', 'false')
+  assert.notEqual((await inspectCommitHooks(f.runner, repo)).hash, first.hash)
+})
 
 test('a file counts as a commit hook by its name, and samples never do', () => {
   for (const name of ['pre-commit', 'commit-msg', 'prepare-commit-msg', 'post-commit', 'post-index-change', 'reference-transaction', 'Pre-Commit', 'pre-commit.exe', 'pre-commit.cmd']) {

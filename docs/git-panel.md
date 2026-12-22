@@ -47,11 +47,15 @@ Git shows the latest operation result for each repository beside the controls th
   and asks you to review the staged files.
 - Git has to know who you are. If `user.name` or `user.email` is missing the panel says so and shows the two commands to run;
   it never changes your Git configuration.
-- **Hooks.** A commit runs the repository's own hook files (`pre-commit`, `commit-msg`, and the few others a commit can
+- **Hooks.** A commit can run hooks from Git settings and hook files (`pre-commit`, `commit-msg`, and the few others a commit can
   trigger). A repository can arrive with hooks you have never seen, so the first commit lists them and waits for you to allow
   them. The approval prompt applies to the repository, branch, and staged changes shown when you asked Git to commit.
   If those change or you switch repositories, review the changes and click Commit again. Your approval is remembered for
-  those exact hook files and asked again if any of them changes. Staging never runs hooks.
+  the hook files and configured commands, including global settings. Changes to either require fresh approval.
+  A configured command may call an external program whose contents Desktop cannot check. Staging never runs hooks.
+  Desktop also counts disabled event registrations for approval and pre-push checks. An empty event list clears a registration.
+  On Git 2.54, conditional includes can change the hooks when switching branches or creating worktrees. Desktop refuses
+  these operations when it cannot suppress hooks safely. Use Git 2.55 or later in that case.
 - While a commit runs, expand **Live Git output** under the message box to follow the hooks. **Cancel** stops the whole process tree. If
   Git left a lock file behind after a cancel, the message says which file to delete; the panel never deletes it for you.
 - Writes happen one at a time per repository. If another program (Copilot, an editor) is using the repository, the panel waits up
@@ -339,7 +343,7 @@ repository's config names programs, the worktree asks for the same review before
 ## Repositories that need review
 
 A repository's own settings (`.git/config`) can make Git run programs: clean filters, `core.sshCommand`, credential
-helpers, a custom excludes or attributes file, includes, URL rewrites and similar. Because opening a repository you did not
+helpers, hook settings, a custom excludes or attributes file, includes, URL rewrites and similar. Because opening a repository you did not
 create can then run something, the panel does not read such a repository until you have looked at those settings.
 
 It lists them **in full** and offers **Trust this repository**. Trusting accepts the whole value of every setting, so nothing is

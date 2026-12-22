@@ -1248,7 +1248,7 @@ function gitTrustStore(): GitTrustStore {
 let meetingRunner: Promise<GitRunner | null> | null = null
 function meetingGitRunner(): Promise<GitRunner | null> {
   meetingRunner ??= resolveGitExecutable().then((executable) => executable?.supported
-    ? new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
+    ? new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
     : null)
   // Git installed later is found on the next try.
   void meetingRunner.then((runner) => { if (!runner) meetingRunner = null })
@@ -1265,7 +1265,7 @@ function turnCheckpointRuntime(): Promise<CheckpointRuntime | null> {
   checkpointRuntime ??= (async (): Promise<CheckpointRuntime | null> => {
     const executable = await resolveGitExecutable()
     if (!executable) return null
-    const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
+    const runner = new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
     const store = new CheckpointStore({ root: join(app.getPath('userData'), 'checkpoints'), runner })
     // A turn left open by the last run of the app never got its end snapshot.
     await store.closeOpenTurns()
@@ -1311,7 +1311,7 @@ function gitServiceInstance(): GitService | null {
   gitService ??= new GitService({
     getRuntime: async () => {
       const executable = await resolveGitExecutable()
-      return executable ? { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') }) } : null
+      return executable ? { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') }) } : null
     },
     trustStore: gitTrustStore(),
     worktreeGithubApi: (signal) => githubCliApi(app.getPath('userData'), signal),
@@ -11800,7 +11800,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
     }
     const executable = await resolveGitExecutable()
     if (!executable) return
-    const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
+    const runner = new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
     const runGit = (request: Parameters<GitRunner['run']>[0]): ReturnType<GitRunner['run']> => runner.run(request)
     const state = await inspectDesktopWorktree(folder, runGit)
     if (!state) { log(`Kept the worktree of a closed session; it could not be checked: ${folder}`); return }

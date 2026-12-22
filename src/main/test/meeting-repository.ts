@@ -22,7 +22,7 @@ export async function repository(environment: NodeJS.ProcessEnv = {}) {
   git('commit', '-q', '-m', 'init')
   const executable = await resolveGitExecutable()
   assert.ok(executable, 'git is installed')
-  const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(base, 'no-hooks'), trackProcess: null, baseEnvironment: env })
+  const runner = new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(base, 'no-hooks'), trackProcess: null, baseEnvironment: env })
   const cli = (command: string, selected: string[] = [], input?: unknown) =>
     spawnSync(process.execPath, [resolve('resources/pr-workflows/local-review.mjs'), command, ...selected],
       { cwd: folder, env, encoding: 'utf8', input: JSON.stringify(input), timeout: 30_000 })
