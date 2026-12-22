@@ -7,12 +7,12 @@ const SENSITIVE_NAME = /auth|token|secret|api[-_]?key|cookie|csrf|xsrf|session|c
 const WHOLE_LINE_HEADER = /^(?:(?:proxy-)?authorization|set-cookie|cookie)$/i
 const STRUCTURED_KEY = '(?:"(?:[^"\\r\\n\\\\]|\\\\.)*"|\'(?:[^\'\\r\\n\\\\]|\\\\.)*\'|[\\w-]+)'
 const STRUCTURED_AFTER_QUOTE = new RegExp(
-  `[ \\t]*(?:[}\\])]|,(?:[ \\t]*(?:${STRUCTURED_KEY}[ \\t]*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$)))`,
+  `\\s*(?:[}\\])]|,(?:\\s*(?:${STRUCTURED_KEY}\\s*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$)))`,
   'y',
 )
-const STRUCTURED_AFTER_ARRAY_QUOTE = /[ \t]*(?:\]|,(?:[ \t]*(?:["'{\[]|null|true|false|-?\d|\])|[ \t]*(?:\r|\n|$)))/y
+const STRUCTURED_AFTER_ARRAY_QUOTE = /\s*(?:\]|,(?:\s*(?:["'{\[]|null|true|false|-?\d|\])|[ \t]*(?:\r|\n|$)))/y
 const STRUCTURED_QUOTE_END = new RegExp(
-  `[ \\t]*(?:[}\\])]|,(?:[ \\t]*(?:${STRUCTURED_KEY}[ \\t]*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$))|(?:\\r|\\n|$))`,
+  `(?:\\s*(?:[}\\])]|,(?:\\s*(?:${STRUCTURED_KEY}\\s*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$)))|[ \\t]*(?:\\r|\\n|$))`,
   'y',
 )
 
@@ -78,25 +78,40 @@ function findStructuredStringSpans(text: string): StringSpan[] {
   return spans
 }
 
-/** Scan a single-line balanced `{...}` or `[...]` literal; returns the end index if balanced, else -1. */
-function scanInlineComposite(text: string, start: number, limit: number): number {
-  let depth = 0
+/** Scan a balanced `{...}` or `[...]` structured literal (single- or multi-line); returns its end index or -1. */
+function scanStructuredComposite(
+  text: string,
+  start: number,
+  limit: number,
+  budget: { remaining: number },
+): number {
+  const stack: Array<'}' | ']'> = []
   let end = start
-  while (end < limit && text[end] !== '\r' && text[end] !== '\n') {
+  while (end < limit) {
+    if (budget.remaining <= 0) return -1
+    budget.remaining--
     const ch = text[end++]!
     if (ch === '"' || ch === "'") {
-      while (end < limit && text[end] !== '\r' && text[end] !== '\n') {
+      while (end < limit) {
+        if (budget.remaining <= 0) return -1
+        budget.remaining--
         const inner = text[end++]!
         if (inner === '\\') {
-          if (end < limit && text[end] !== '\r' && text[end] !== '\n') end++
+          if (end < limit) {
+            end++
+            budget.remaining--
+          }
         } else if (inner === ch) break
       }
-    } else if (ch === '{' || ch === '[') {
-      depth++
+    } else if (ch === '{') {
+      stack.push('}')
+    } else if (ch === '[') {
+      stack.push(']')
     } else if (ch === '}' || ch === ']') {
-      depth--
-      if (depth === 0) return end
-      if (depth < 0) return -1
+      if (stack.pop() !== ch) return -1
+      if (stack.length === 0) return end
+    } else if (ch === ';') {
+      return -1
     }
   }
   return -1
@@ -115,6 +130,7 @@ export function sanitizedText(value: string): string {
   const nextColonHeader = /(?:(["'])([\w-]+)\1[ \t]*:|((?:(?:proxy-)?authorization|set-cookie|cookie))[ \t]*:|([\w-]+)[ \t]*:(?:[ \t]|$|\r|\n))/yi
   const structuredScalar = /(?:null|true|false|undefined|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y
   const stringSpans = findStructuredStringSpans(text)
+  const compositeBudget = { remaining: text.length }
   let spanIndex = 0
   const chunks: string[] = []
   let copied = 0
@@ -169,10 +185,14 @@ export function sanitizedText(value: string): string {
           STRUCTURED_QUOTE_END.lastIndex = structuredScalar.lastIndex
           if (STRUCTURED_QUOTE_END.test(text)) structuredEnd = structuredScalar.lastIndex
         } else if (quote === '{' || quote === '[') {
-          const compositeEnd = scanInlineComposite(text, start, limit)
+          const budgetBefore = compositeBudget.remaining
+          const compositeEnd = scanStructuredComposite(text, start, limit, compositeBudget)
           if (compositeEnd !== -1) {
             STRUCTURED_QUOTE_END.lastIndex = compositeEnd
-            if (STRUCTURED_QUOTE_END.test(text)) structuredEnd = compositeEnd
+            if (STRUCTURED_QUOTE_END.test(text)) {
+              structuredEnd = compositeEnd
+              compositeBudget.remaining = budgetBefore
+            }
           }
         }
       }

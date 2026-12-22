@@ -214,6 +214,29 @@ test('whole-line header scanning preserves structured objects, query strings, an
     sanitizedText('{"logs":["ok","Cookie: a=1; sid=secret2"],"Authorization":\n  "Basic exampleHidden"}'),
     '{"logs":["ok","Cookie: [redacted]"],"Authorization":\n  [redacted]}',
   )
+  // Line breaks before sibling colons (LF and CRLF) and multiline composite header values.
+  for (const eol of ['\n', '\r\n']) {
+    assert.equal(
+      sanitizedText(`{"Cookie":null,"Authorization"${eol}  : "Basic exampleHidden"}`),
+      `{"Cookie":[redacted],"Authorization"${eol}  : [redacted]}`,
+    )
+    assert.equal(
+      sanitizedText(`{"message":"Cookie: a=1","password"${eol}  : "exampleHidden"}`),
+      `{"message":"Cookie: [redacted]","password"${eol}  : [redacted]}`,
+    )
+  }
+  assert.equal(
+    sanitizedText('{"Cookie":{"theme":"dark","session":\n  "exampleHidden"},"status":200}'),
+    '{"Cookie":[redacted],"status":200}',
+  )
+  assert.equal(
+    sanitizedText('{\n  "Set-Cookie": [\n    "sid=exampleHidden; HttpOnly",\n    "csrf=exampleHidden2; Path=/"\n  ],\n  "status": 200\n}'),
+    '{\n  "Set-Cookie": [redacted],\n  "status": 200\n}',
+  )
+  assert.equal(
+    sanitizedText('Cookie: {broken; sid=secret2\nHost: example.test\nBody: {"ok":true}'),
+    'Cookie: [redacted]\nHost: example.test\nBody: {"ok":true}',
+  )
 
   // Empty header lines and newline handoffs (LF and CRLF, including compact headers without space after colon).
   assert.equal(sanitizedText('Authorization:\nAccept: application/json'), 'Authorization:\nAccept: application/json')
