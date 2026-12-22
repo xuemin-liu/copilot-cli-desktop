@@ -74,6 +74,8 @@ const MARKDOWN = new Set(['md', 'markdown', 'mdx', 'mdown', 'mkd'])
 const RUNNABLE = new Set(['exe', 'com', 'scr', 'pif', 'msi', 'msix', 'appx', 'msp', 'bat', 'cmd', 'ps1', 'psm1', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh',
   'hta', 'cpl', 'lnk', 'url', 'reg', 'jar', 'sh', 'bash', 'zsh', 'command', 'app', 'dmg', 'pkg', 'deb', 'rpm', 'appimage', 'run', 'py', 'pyw', 'rb', 'pl',
   'php', 'dll', 'sys', 'scf', 'inf', 'gadget', 'application', 'desktop', 'mjs', 'cjs', 'chm', 'html', 'htm', 'svg', 'xht', 'xhtml', 'mht', 'mhtml',
+  // Console, terminal, location and external data launchers can be plain text.
+  'msc', 'terminal', 'tool', 'fileloc', 'inetloc', 'jnlp', 'iqy', 'library-ms',
   // Office files that carry macros.
   'docm', 'dotm', 'xlsm', 'xltm', 'xlam', 'pptm', 'potm', 'ppsm'])
 
@@ -85,9 +87,10 @@ function extensionOf(name: string): string {
 }
 
 export function canOpenWithDefaultApp(name: string): boolean {
-  const lower = name.toLowerCase()
+  // Reject suffixes the shell may normalize and Windows stream names that hide the file extension.
+  if (/[\s.]$/.test(name) || (process.platform === 'win32' && name.includes(':'))) return false
   // No extension at all is how programs are named outside Windows.
-  return lower.lastIndexOf('.') > 0 && !RUNNABLE.has(extensionOf(name))
+  return name.lastIndexOf('.') > 0 && !RUNNABLE.has(extensionOf(name))
 }
 
 /** Text encodings told apart by their byte order mark; without one, bytes are UTF-8 unless they hold a NUL. */
@@ -213,7 +216,7 @@ export async function resolveInRoot(root: string, relative: string): Promise<Res
 }
 
 /** A file opened for reading whose place under its root was checked against the open file itself. */
-export interface OpenedFile { handle: FileHandle; absolute: string; size: number; mtimeMs: number; revision: string }
+export interface OpenedFile { handle: FileHandle; absolute: string; resolvedName: string; size: number; mtimeMs: number; revision: string }
 export type OpenResult = { ok: true; file: OpenedFile } | { ok: false; reason: 'missing' | 'root-missing' | 'outside' | 'directory' }
 
 /**
@@ -245,17 +248,16 @@ export async function openInRoot(root: string, relative: string, hooks?: OpenHoo
     if (opened.isDirectory()) return await refuse('directory')
     if (!opened.isFile()) return await refuse('missing')
     const realRoot = await realpath(root)
+    const real = await realpath(process.platform === 'linux' ? `/proc/self/fd/${handle.fd}` : first.absolute)
     if (process.platform === 'linux') {
-      const real = await realpath(`/proc/self/fd/${handle.fd}`)
       if (!(await isInsideFolder(real, realRoot))) return await refuse('outside')
     } else {
-      const real = await realpath(first.absolute)
       if (!isLocalFilesystemPath(real) || !isSameOrInside(real, realRoot) || !(await isInsideFolder(real, realRoot))) return await refuse('outside')
       const there = await lstat(real, { bigint: true })
       if (!there.isFile() || there.dev !== opened.dev || there.ino !== opened.ino || !samePath(await realpath(real), real)) return await refuse('outside')
     }
     // The time in nanoseconds: two saves inside one millisecond are still two versions.
-    return { ok: true, file: { handle, absolute: first.absolute, size: Number(opened.size), mtimeMs: Number(opened.mtimeMs), revision: `${opened.mtimeNs}-${opened.size}` } }
+    return { ok: true, file: { handle, absolute: first.absolute, resolvedName: hostPath.basename(real), size: Number(opened.size), mtimeMs: Number(opened.mtimeMs), revision: `${opened.mtimeNs}-${opened.size}` } }
   } catch { return refuse('missing') }
 }
 
@@ -278,19 +280,27 @@ export async function readOpened(file: OpenedFile, limit: number): Promise<Uint8
   return buffer.subarray(0, length)
 }
 
+/** A link and its verified target must both be safe to hand to the shell. */
+function openableNames(file: OpenedFile): boolean {
+  return canOpenWithDefaultApp(hostPath.basename(file.absolute)) && canOpenWithDefaultApp(file.resolvedName)
+}
+
 /** Read a file for its tab. `known` is the copy the tab already shows: an unchanged file is not read again. */
 export async function readFileView(root: string, relative: string, known?: string | null, hooks?: OpenHooks, remoteLimit?: number): Promise<FileViewResult> {
   const opened = await openInRoot(root, relative, hooks)
   if (!opened.ok) return { status: opened.reason }
   const file = opened.file
   try {
-    if (known && known === file.revision) return { status: 'unchanged' }
+    // A link may change launch eligibility without changing the target's size or modification time.
+    const allowed = openableNames(file)
+    const revision = `${file.revision}-${Number(allowed)}`
+    if (known && known === revision) return { status: 'unchanged' }
     const name = hostPath.basename(file.absolute)
     const head = await readOpened(file, SNIFF_BYTES - 1)
     const type = classifyFile(name, head)
     // Open with default app is for files this panel can show. Anything else, and anything the system would run, is
     // only ever revealed.
-    const facts: FileFacts = { path: file.absolute, name, size: file.size, mtimeMs: file.mtimeMs, revision: file.revision, openable: type.kind !== 'other' && canOpenWithDefaultApp(name) }
+    const facts: FileFacts = { path: file.absolute, name, size: file.size, mtimeMs: file.mtimeMs, revision, openable: type.kind !== 'other' && allowed }
     if (type.kind === 'other') return { ...facts, status: 'ok', kind: 'other', reason: type.reason ?? 'unsupported' }
     // The WSL helper runs from memory with a bounded pipe and has no email worker on disk.
     if (remoteLimit !== undefined && type.kind === 'eml') return { ...facts, status: 'ok', kind: 'other', reason: 'unsupported' }
@@ -333,7 +343,7 @@ export async function fileOpenable(root: string, relative: string): Promise<stri
   try {
     const name = hostPath.basename(opened.file.absolute)
     const type = classifyFile(name, await readOpened(opened.file, SNIFF_BYTES - 1))
-    return type.kind !== 'other' && canOpenWithDefaultApp(name) ? opened.file.absolute : null
+    return type.kind !== 'other' && openableNames(opened.file) ? opened.file.absolute : null
   } catch { return null } finally { await opened.file.handle.close().catch(() => undefined) }
 }
 

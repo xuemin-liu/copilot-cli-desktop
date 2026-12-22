@@ -329,6 +329,54 @@ test('programs and scripts are never offered Open with default app', () => {
   for (const name of ['report.pdf', 'notes.docx', 'photo.png', 'data.csv', 'readme.md', 'archive.zip']) assert.equal(canOpenWithDefaultApp(name), true, name)
 })
 
+test('launcher formats stay readable but cannot be opened by the default app', async () => {
+  const { base, root } = await fixture()
+  try {
+    for (const ext of ['msc', 'terminal', 'tool', 'fileloc', 'inetloc', 'jnlp', 'iqy', 'library-ms']) {
+      const name = 'notes.txt.' + ext.toUpperCase()
+      assert.equal(canOpenWithDefaultApp('notes.' + ext), false, ext)
+      await writeFile(join(root, name), 'inert text')
+      const file = await readFileView(root, name)
+      assert.ok(file.status === 'ok' && file.kind === 'text' && file.text === 'inert text', name)
+      assert.equal(file.openable, false, name)
+      assert.equal(await fileOpenable(root, name), null, name)
+    }
+    const text = 'notes.msc.txt'
+    await writeFile(join(root, text), 'plain text')
+    assert.equal(await fileOpenable(root, text), join(root, text))
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('the shell gate rejects ambiguous suffixes', () => {
+  for (const name of ['notes.txt.MsC', 'notes.msc.', 'notes.msc ', 'notes.msc\t', 'run.bat.', 'run.bat . ']) {
+    assert.equal(canOpenWithDefaultApp(name), false, name)
+  }
+  if (process.platform === 'win32') assert.equal(canOpenWithDefaultApp('notes.msc::$DATA'), false)
+})
+
+test('a text link cannot hide a blocked target even when a rename preserves the file revision', async t => {
+  const { base, root } = await fixture()
+  try {
+    const alias = join(root, 'alias.txt')
+    const target = join(root, 'notes.txt')
+    const blocked = join(root, 'notes.msc')
+    await writeFile(target, 'inert text')
+    try { await symlink(target, alias, 'file') } catch (error) {
+      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+      t.skip('Creating file symlinks requires Developer Mode or permission on Windows')
+      return
+    }
+    const before = await readFileView(root, 'alias.txt')
+    assert.ok(before.status === 'ok' && before.openable)
+    await rm(alias)
+    await rename(target, blocked)
+    await symlink(blocked, alias, 'file')
+    const after = await readFileView(root, 'alias.txt', before.revision)
+    assert.ok(after.status === 'ok' && after.kind === 'text' && !after.openable)
+    assert.equal(await fileOpenable(root, 'alias.txt'), null)
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
 test('one tab key per file: spellings of one file share it, files that differ only by case do not', async () => {
   assert.equal(fileTabKey(join('C:', 'repo'), 'src/app.ts'), fileTabKey(join('C:', 'repo', '.'), 'src/app.ts'))
   assert.notEqual(fileTabKey(join('C:', 'repo'), 'src/app.ts'), fileTabKey(join('C:', 'repo-worktree'), 'src/app.ts'), 'the same path in two worktrees is two files')
