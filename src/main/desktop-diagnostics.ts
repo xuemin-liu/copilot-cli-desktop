@@ -46,7 +46,6 @@ function fieldMasks(value: string): Mask[] {
     }
   }
   for (const field of [
-    /("(?:apiKey|accessToken|token|secret|password|privateKey)"\s*:\s*")(?:[^"\\]|\\[\s\S])*/gi,
     /\b(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi,
     /\b(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+/gi,
     /\b((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/gi,
@@ -64,19 +63,38 @@ function fieldMasks(value: string): Mask[] {
 
 function maskFields(value: string): string {
   const spans = fieldMasks(value)
+  // Pasted JSON sometimes has literal line breaks in a quoted key. Preserve the
+  // mask through a closing quote, but never treat later instructions as the
+  // continuation of a clipped example that ends at an opening quote.
+  for (const match of value.matchAll(/"(?:apiKey|accessToken|token|secret|password|privateKey)"\s*:\s*"/gi)) {
+    const start = match.index + match[0].length
+    let end = start
+    let firstBreak: number | undefined
+    while (end < value.length && value[end] !== '"') {
+      if (value[end] === '\r' || value[end] === '\n') firstBreak ??= end
+      if (value[end] === '\\' && (value[end + 1] === '"' || value[end + 1] === '\\')) end++
+      end++
+    }
+    if (firstBreak !== undefined) {
+      let after = end + 1
+      while (value[after] === ' ' || value[after] === '\t') after++
+      if (end === value.length || (after < value.length && !/[,}\]\r\n]/.test(value[after]!))) end = firstBreak
+    }
+    if (end > start || value[start] === '"') spans.push({ start, end })
+  }
   // Also recognize shell continuations, mapping the joined value back to the original
   // prompt so line breaks outside a sensitive field stay intact.
-  if (/\\[\r\n]/.test(value)) {
-    const offsets = new Uint32Array(value.length + 1)
-    const joined = value.replace(/\\(?:\r\n?|\n)/g, '')
+  const lineBreak = /[\\^\x60](?:\r\n?|\n)/g
+  const joined = value.replace(lineBreak, '')
+  if (joined.length !== value.length) {
+    const offsets = new Uint32Array(joined.length + 1)
+    let source = 0
     let length = 0
-    for (let i = 0; i < value.length; i++) {
-      if (value[i] === '\\' && (value[i + 1] === '\r' || value[i + 1] === '\n')) {
-        i += value[i + 1] === '\r' && value[i + 2] === '\n' ? 2 : 1
-      } else {
-        offsets[++length] = i + 1
-      }
+    for (const match of value.matchAll(lineBreak)) {
+      while (source < match.index) offsets[++length] = ++source
+      source += match[0].length
     }
+    while (source < value.length) offsets[++length] = ++source
     for (const span of fieldMasks(joined)) {
       spans.push({ start: offsets[span.start]!, end: offsets[span.end]! })
     }

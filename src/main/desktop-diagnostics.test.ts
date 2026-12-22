@@ -33,8 +33,8 @@ test('quoted secrets and already masked values preserve surrounding punctuation 
 })
 
 test('shell continuations are joined for masking only, leaving surrounding lines alone', () => {
-  for (const newline of ['\n', '\r\n']) {
-    const continued = '\\' + newline
+  for (const newline of ['\n', '\r\n']) for (const symbol of ['\\', '^', '\x60']) {
+    const continued = symbol + newline
     const before = 'echo ' + continued + 'hello' + newline
     for (const prefix of ['TOKEN=', 'tool --secret ']) {
       for (const value of [continued + 'private', 'partial' + continued + 'private', continued + '"private text"']) {
@@ -42,6 +42,27 @@ test('shell continuations are joined for masking only, leaving surrounding lines
         assert.equal(redactDiagnosticText(input), before + prefix + '[REDACTED]' + newline + 'done')
       }
     }
+  }
+})
+
+test('an incomplete JSON value masks only its own line and preserves an empty prefix', () => {
+  const prefix = '{"password":"'
+  for (const after of ['', '\nNext instruction', '\r\nNext instruction']) {
+    assert.equal(redactDiagnosticText(prefix + after), prefix + after)
+    for (const partial of ['private', 'private\\', 'private\\"word']) {
+      assert.equal(redactDiagnosticText(prefix + partial + after), prefix + '[REDACTED]' + after)
+    }
+  }
+  assert.equal(redactDiagnosticText(prefix + 'private\\"word"}'), prefix + '[REDACTED]"}')
+})
+
+test('complete multiline JSON examples stay masked without treating a later quoted instruction as their value', () => {
+  for (const newline of ['\n', '\r\n']) {
+    const value = ['-----BEGIN KEY-----', 'private-part', '-----END KEY-----'].join(newline)
+    assert.equal(redactDiagnosticText('{"privateKey":"' + value + '"}'), '{"privateKey":"[REDACTED]"}')
+    assert.equal(redactDiagnosticText('{"token":"abc\\' + newline + 'private-part"}'), '{"token":"[REDACTED]"}')
+    const prefix = 'Example: {"token":"' + newline + 'Reply with "done".'
+    assert.equal(redactDiagnosticText(prefix), prefix)
   }
 })
 

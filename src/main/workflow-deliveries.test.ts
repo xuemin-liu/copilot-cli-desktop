@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity } from './workflow-deliveries.js'
 import { githubBatchInput } from './workflow-feedback-batch.js'
-import { KEEP_GOING_MARKER, nudgeText } from './keep-going.js'
+import { KEEP_GOING_MARKER, KEEP_GOING_MESSAGE_CHARS, nudgeText } from './keep-going.js'
 import { WorkflowStore } from './workflow-store.js'
 import {DatabaseSync} from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
@@ -125,9 +125,9 @@ test('shell continuations and multiline values stay masked in tasks, follow-ups 
   let n = 0
   try {
     for (const newline of ['\n', '\r\n']) {
-      for (const prefix of ['export TOKEN=', 'tool --password ']) {
+      for (const continuation of ['\\', '^', '\x60']) for (const prefix of ['export TOKEN=', 'tool --password ']) {
         const sessionId = '11111111-1111-4111-8111-' + String(++n).padStart(12, '0')
-        const task = store.submitted(sessionId, 'project', prefix + '\\' + newline + 'private-part')
+        const task = store.submitted(sessionId, 'project', prefix + continuation + newline + 'private-part')
         assert.equal(task.title, prefix + '[REDACTED]')
         assert.equal(task.request, task.title)
         const batch = journal.enqueue(githubBatchInput(sessionId, 'scope', task.request, head, events))
@@ -151,10 +151,39 @@ test('shell continuations and multiline values stay masked in tasks, follow-ups 
     store = new WorkflowStore(tasks)
     journal.close()
     journal = new WorkflowDeliveries(deliveries)
-    assert.equal(store.list().length, 4)
-    assert.equal(journal.list().length, 8)
+    assert.equal(store.list().length, 12)
+    assert.equal(journal.list().length, 16)
     assert.doesNotMatch(JSON.stringify([store.list(), journal.list()]), /private-part/)
   } finally { store.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('incomplete JSON in a nudge or original scope leaves the following instructions readable after restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-json-'))
+  const path = join(dir, 'journal.sqlite')
+  let journal = new WorkflowDeliveries(path)
+  const prefix = 'Find lines beginning with {"token":"'
+  const legacy = nudgeText('abc', false, prefix)
+  try {
+    const db = new DatabaseSync(path)
+    try {
+      db.prepare('INSERT INTO deliveries(id,session,source,revision,scope,body,state) VALUES(?,?,?,?,?,?,?)')
+        .run('legacy', 'session', 'keep-going', '1', 'scope', legacy, 'queued')
+    } finally { db.close() }
+    const clipped = prefix.padStart(KEEP_GOING_MESSAGE_CHARS - 4, 'x') + 'private-value"}'
+    const stored = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'keep-going', revision: '2',
+      text: nudgeText('abc', false, clipped) })
+    assert.ok(stored.text.includes(KEEP_GOING_MARKER))
+    assert.ok(stored.text.includes('{"token":"[REDACTED]'))
+    assert.doesNotMatch(stored.text, /priv/)
+    const head = 'a'.repeat(40)
+    const events = [{ source: 'github/comment/7', version: 'b'.repeat(64), actorId: 7, kind: 'review' as const, head, at: 1, body: 'Investigate' }]
+    const batch = journal.enqueue(githubBatchInput('session', 'scope', prefix, head, events))
+    assert.ok(batch.text.includes('Check the current checkout'))
+    assert.ok(batch.text.includes('github/comment/7'))
+    journal.close()
+    journal = new WorkflowDeliveries(path)
+    assert.deepEqual(journal.list().map(item => item.text), [legacy, stored.text, batch.text])
+  } finally { journal.close(); await rm(dir, { recursive: true, force: true }) }
 })
 
 test('legacy receipts for GitHub owner batch survive migration and remain ordinary sources',async()=>{
