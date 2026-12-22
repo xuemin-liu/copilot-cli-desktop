@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
 
@@ -182,6 +182,9 @@ export function GitDiffView({ diff, comments, cursor, onCursor }: {
   diff: GitDiff; comments?: DiffCommentsProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
 }): JSX.Element {
   const [editing, setEditing] = useState<string | null>(null)
+  // Context lines can take comments too. Invalidate the editor on any content change,
+  // leaving the scroll container mounted for the same file, side and view.
+  useLayoutEffect(() => { setEditing(null) }, [diff.kind, diff.text, diff.truncated])
   const root = useRef<HTMLPreElement>(null)
   const dragging = useRef<{ diff: GitDiff; x: number; y: number } | null>(null)
   const captured = useRef(false)

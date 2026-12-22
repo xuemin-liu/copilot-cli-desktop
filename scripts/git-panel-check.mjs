@@ -571,7 +571,38 @@ ${point.missing}`)
       const question = await ui('window.__inserted[0]')
       assert.equal(question.tabId, 'tab-2')
       assert.match(question.text, /^Why replace this line\?[\s\S]*Change: staged[\s\S]*Cursor: new line 1[\s\S]*> \+new diff content/)
-      await click('.git-diff-add')
+      // A single status failure must not strand an otherwise unchanged draft after an explicit rescan.
+      await click('.git-diff-comment-edit')
+      await until('!!document.querySelector(".git-diff-comment-input")', 'editing saved question')
+      const getStatus = service.getStatus.bind(service)
+      service.getStatus = async () => { throw new Error('Temporary status read failure') }
+      try {
+        git(alpha, 'branch', '-m', 'renamed-for-retry')
+        service.requestRefresh(PROFILE)
+        await until('document.body.innerText.includes("Temporary status read failure")', 'status error shown')
+        assert.equal(await ui('document.querySelector(".git-diff-comment-actions button").disabled'), true)
+        await ui('document.querySelector(".git-diff-comment-input").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", ctrlKey:true, bubbles:true}))')
+        assert.equal(await ui('document.querySelector(".git-diff-comment-input").value'), 'Why replace this line?')
+      } finally { service.getStatus = getStatus }
+      await click('[aria-label="Rescan repositories"]')
+      await until('!document.body.innerText.includes("Temporary status read failure") && !!document.querySelector(".git-diff-comment-actions button:first-child:not(:disabled)")', 'unchanged status retried')
+      await clickByText('.git-diff-comment-actions button', 'Save')
+      await until('!!document.querySelector(".git-diff-comment-text") && !document.querySelector(".git-diff-comment-input")', 'draft saved after retry')
+
+      // Changing only lines below the viewport should not remount the scrolling container.
+      const long = Array.from({ length: 300 }, (_, i) => 'line ' + i + '\n').join('')
+      const stageText = async text => {
+        await writeFile(join(alpha, 'b.txt'), text)
+        git(alpha, 'add', 'b.txt')
+        service.requestRefresh(PROFILE)
+      }
+      await stageText(long)
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("+line 299")', 'long diff')
+      const scroll = await ui('window.__lines = document.querySelector(".git-diff-lines"); window.__lines.scrollTop = 1500; window.__lines.scrollTop')
+      assert.ok(scroll > 0)
+      await stageText(long + 'more below\n')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("+more below")', 'long diff refreshed')
+      assert.equal(await ui('window.__lines === document.querySelector(".git-diff-lines") && window.__lines.scrollTop'), scroll)
       await click('button[aria-label="Close Git panel"]')
       await until('!!document.querySelector("#closed")', 'panel closed')
       assert.equal(await ui('window.__cursorContext("tab-2")'), undefined, 'unmount removes context provider')

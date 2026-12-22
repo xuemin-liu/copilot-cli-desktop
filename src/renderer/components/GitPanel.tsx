@@ -794,9 +794,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [filter, setFilter] = useState<{ repoId: string; value: string } | null>(null)
   const [marks, setMarks] = useState<Marks | null>(null)
   const [status, setStatus] = useState<GitRepoStatusView | null>(null)
+  const [statusRetry, setStatusRetry] = useState(0)
   const [statusError, setStatusError] = useState<RepoError | null>(null)
   const previousStatus = useRef<GitRepoStatusView | null>(null)
-  const [diff, setDiff] = useState<{ key: string; scope: string; version: number; value: GitDiff } | null>(null)
+  const [diff, setDiff] = useState<{ key: string; scope: string; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
   const [wholeFile, setWholeFile] = useState(readWholeFile)
   const [listShare, setListShare] = useState(readListShare)
@@ -936,7 +937,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .then(next => { if (!stale && requests.readSucceeded()) { acceptStatus(next); setStatusError(null) } })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setStatusError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, repo?.id, repo?.state, repo?.generation, repo?.headOid, repo?.branch, repo?.ahead, repo?.behind, requests, active, tab]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, repo?.id, repo?.state, repo?.generation, repo?.headOid, repo?.branch, repo?.ahead, repo?.behind, requests, active, tab, statusRetry]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const currentStatus = status && repo && status.repoId === repo.id ? status : null
   const selectedEntry = selection && currentStatus ? entryOnSide(currentStatus, selection.path, selection.staged) ?? null : null
@@ -967,12 +968,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged, wholeFile)
       .then(value => {
         if (stale || !requests.readSucceeded()) return
-        setDiff(previous => {
-          // Context lines can take comments too. Compare all the text, including on a same-ID reload.
-          const unchanged = previous?.scope === diffScope && previous.value.kind === value.kind
-            && previous.value.text === value.text && previous.value.truncated === value.truncated
-          return { key: diffKey, scope: diffScope, value, version: unchanged ? previous.version : (previous?.version ?? 0) + 1 }
-        })
+        setDiff({ key: diffKey, scope: diffScope, value })
         setDiffFailure(null)
       })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
@@ -1523,7 +1519,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           </button>
         )}
         <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting}
-          onClick={() => { setBranchReload(count => count + 1); rescan() }}>↻</button>
+          onClick={() => {
+            // A successful scan may return identical metadata and otherwise never retry the failed read.
+            if (currentStatusError) setStatusRetry(count => count + 1)
+            setBranchReload(count => count + 1)
+            rescan()
+          }}>↻</button>
         {!embedded && <button type="button" className="icon-button" aria-label={takeover ? 'Close Git panel and return to the session' : 'Close Git panel'}
           title={takeover ? 'Back to the session' : 'Close (Ctrl+Shift+G)'} onClick={onClose}>×</button>}
       </header>
@@ -1723,7 +1724,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
-                        <GitDiffView key={diff.version} diff={diff.value} cursor={activeCursor}
+                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ refreshing: !diffReady, items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }} />
