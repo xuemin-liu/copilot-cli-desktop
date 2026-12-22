@@ -44,6 +44,10 @@ interface Harness {
   startTestDesktopControl(): Promise<void>
   flushToolPersistence(): Promise<boolean>
   /** Answer every native message box with this button, and collect what each one asked. */
+  /** Message boxes that stay open until `answer`, or until their signal closes them as the cancel button would. */
+  holdMessageBoxes(): { message: string; closed: boolean; answer(response: number): void }[]
+  /** The WSL workspaces with a Git change running. */
+  setWslBusy(ids: string[]): void
   answerMessageBoxes(response: number, beforeAnswer?: () => void | Promise<void>): {
     title: string; message: string; detail: string; buttons: string[]; defaultId?: number; cancelId?: number; signal?: AbortSignal
   }[]
@@ -1540,6 +1544,16 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           closePromptDismissed: () => closePromptWindow === null,
           promptClose(window, result) { dialog.showMessageBox = () => result; return promptForWindowClose(window); },
           answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (owner, options) => { asked.push(options ?? owner); await beforeAnswer?.(); return { response }; }; return asked; },
+          holdMessageBoxes() {
+            const asked = [];
+            dialog.showMessageBox = (owner, options) => new Promise(resolve => {
+              const box = { message: options.message, closed: false, answer: response => resolve({ response }) };
+              asked.push(box);
+              options.signal?.addEventListener('abort', () => { box.closed = true; resolve({ response: options.cancelId }); });
+            });
+            return asked;
+          },
+          setWslBusy(ids) { wsl.busy = id => ids.includes(id); },
           worktreeCleanups: () => worktreeCleanupQueue,
           gitSessionFolders: () => gitServiceInstance().options.liveSessionFolders(),
           failMeetingSetup() { otherCliMeetingArgs = async () => { throw new Error('Meeting setup failed') } },
@@ -8314,6 +8328,82 @@ test('a shell opened by a WSL worktree session keeps that folder when it is move
   confirmed = []
   await assert.rejects(terminal({ action: 'restart', id: shell.id }), /no longer a worktree of this project/)
   assert.equal(h.spawns.length, count)
+}))
+
+test('a WSL question closes with its request, lets the next one through, and is not remembered as a refusal', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(() => { throw new Error('No Linux here') }, path => path)
+  const intent = new WslReviewIntent()
+  const tabId = await h.createWslCopilot(project.id, intent)
+  const host = h.wslHost(project.id, tabId, undefined, intent)
+  const boxes = h.holdMessageBoxes()
+  const shown = async (count: number) => { for (let i = 0; i < 100 && boxes.length < count; i++) await pause(20); assert.equal(boxes.length, count) }
+  let wanted = true, live = true
+  const share = { command: 'share-changes' as const, meetingId: 'M1', wanted: () => wanted }
+
+  // Between two retries of the helper nobody waits, and the question stays for the next one.
+  const first = host.approve(share, () => live)
+  await shown(1)
+  wanted = false
+  await pause(1_400)
+  assert.equal(boxes[0]!.closed, false)
+  wanted = true
+  boxes[0]!.answer(1)
+  assert.equal(await first, true)
+
+  // The request ends: its question goes, and the one queued behind it is asked.
+  const second = host.approve(share, () => live)
+  await shown(2)
+  const next = host.approve(share, () => true)
+  await pause(50)
+  assert.equal(boxes.length, 2, 'one question at a time')
+  live = false
+  await shown(3)
+  assert.equal(boxes[1]!.closed, true)
+  assert.equal(await second, false)
+  boxes[2]!.answer(1)
+  assert.equal(await next, true)
+
+  // The question that offers to remember the answer: closed by itself it is no refusal, so it can be asked again at once.
+  h.spawns[0]!.emitData('\x1b[?2004h')
+  await h.request('desktop:write-tab', tabId, '/review-meeting check this\r')
+  const opening = host.approve({ command: 'start', reviewers: true, changes: true, requireCode: false, topic: 't', text: 'x',
+    prompt: { intent: 'review-meeting', offset: 0 } } as never, () => false).catch(() => undefined)
+  await opening
+  live = true
+  const count = boxes.length
+  // Settings changed and changed back: the request counts again by the time its question has closed.
+  const third = host.approve(share, () => live || boxes[count]?.closed === true)
+  await shown(count + 1)
+  live = false
+  assert.equal(await third, 'busy')
+  assert.equal(boxes[count]!.closed, true)
+  live = true
+  const fourth = host.approve(share, () => live)
+  await shown(count + 2)
+  boxes[count + 1]!.answer(0)
+  assert.equal(await fourth, false)
+  assert.equal(await host.approve(share, () => live), false, 'a real refusal is remembered')
+  assert.equal(boxes.length, count + 2)
+}))
+
+test('adding a workspace at the limit does not push out one with a Git change running in Linux', async () => fixture(async h => {
+  const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
+  const profiles = Array.from({ length: 20 }, (_, index) => createWorkspaceProfile({ ...distro, root: `/home/u/project-${index}` }, 'default', 'continue'))
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles, activeProfileId: profiles[0]!.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(() => { throw new Error('No Linux here') }, path => path)
+  const oldest = profiles.at(-1)!, beforeIt = profiles.at(-2)!
+  h.setWslBusy([oldest.id])
+  await h.request('desktop:wsl-open', distro, '/home/u/one-more')
+  const ids = (await h.request('desktop:get-state')).profiles.map(profile => profile.id)
+  assert.equal(ids.length, 20)
+  assert.ok(ids.includes(oldest.id), 'its Git change goes on')
+  assert.ok(!ids.includes(beforeIt.id), 'the next least recently used one made room')
 }))
 
 test('a WSL session running in a worktree keeps its files, its Git panel, discard checks and meeting consent in that folder', async () => fixture(async (h, directory) => {

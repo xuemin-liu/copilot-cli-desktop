@@ -1100,6 +1100,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
   Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
   badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
+  If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
+  needs a Linux Copilot CLI that supports `-C`.
 - **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
   control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
   are not read back. Other Linux CLIs keep their own names.
@@ -1137,6 +1139,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   and [send commands to a WSL terminal](docs/workspace-terminals.md#copilot-in-a-native-wsl-workspace). Open the tool in
   the same session and ask Copilot to use it. Select **WSL · distribution** to check availability. Restart the session
   after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
+  After `/cwd`, these helpers and the meeting helper work in subfolders of the same repository. Elsewhere they ask you to
+  return with `/cwd` or restart the tab.
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Worktrees.** In the new-session dialog, set **Start in** to **A new Git worktree**. Desktop creates the worktree

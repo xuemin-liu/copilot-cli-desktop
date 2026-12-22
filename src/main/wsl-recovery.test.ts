@@ -63,6 +63,42 @@ test('WSL rejects overlap, aliases, public recovery folders and cancelled moves'
   }
 })
 
+test('an untracked item that cannot be moved stays, says why, and leaves no recovery folder behind', linux, async t => {
+  if (process.getuid?.() === 0) return t.skip('root may move anything')
+  const { repo, storage } = await fixture(t)
+  const locked = join(repo, 'locked')
+  await mkdir(locked)
+  await writeFile(join(locked, 'mine'), 'kept')
+  await chmod(locked, 0o555)
+  // Made removable again before any assertion can end the test: the fixture is deleted first.
+  const failure = await storage.move(repo, locked, new AbortController().signal).then(() => null, (error: Error) => error)
+  await chmod(locked, 0o755)
+  assert.match(failure?.message ?? '', /owner and permissions/)
+  assert.ok(!failure!.message.includes('EACCES') && failure!.message.length < 200)
+  assert.deepEqual(await readdir(storage.directory), [])
+  assert.equal(await readFile(join(locked, 'mine'), 'utf8'), 'kept')
+  // A tab that closes at the last moment, and a cancelled discard, leave nothing either.
+  const file = join(repo, 'file')
+  await writeFile(file, 'mine')
+  await assert.rejects(storage.move(repo, file, new AbortController().signal, async () => { throw new Error('closed') }), /closed/)
+  assert.deepEqual(await readdir(storage.directory), [])
+  assert.equal(await readFile(file, 'utf8'), 'mine')
+})
+
+test('taking back a recovery folder never deletes what arrived in it, nor the note of where it came from', linux, async t => {
+  const { repo, storage } = await fixture(t)
+  const file = join(repo, 'file')
+  await writeFile(file, 'mine')
+  await assert.rejects(storage.move(repo, file, new AbortController().signal, async () => {
+    const [name] = await readdir(storage.directory)
+    await writeFile(join(storage.directory, name!, 'files', 'arrived'), 'precious')
+    throw new Error('stop')
+  }), /stop/)
+  const [name] = await readdir(storage.directory)
+  assert.equal(await readFile(join(storage.directory, name!, 'files', 'arrived'), 'utf8'), 'precious')
+  assert.equal(JSON.parse(await readFile(join(storage.directory, name!, 'manifest.json'), 'utf8')).path, 'file')
+})
+
 test('WSL preflights cross-device moves without removing anything', linux, async t => {
   const { home, storage } = await fixture(t)
   const other = await lstat('/dev/shm').catch(() => null)
