@@ -11607,7 +11607,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
   }).catch((error: unknown) => {
     log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
     // A rejected queue would skip every later cleanup, so a failing notification must not reject it.
-    try { showNotification('Worktree not removed', `${folder} was kept. ${error instanceof Error ? error.message : ''}`.trim()) }
+    try { showNotification('Worktree cleanup failed', `${error instanceof Error ? error.message : ''}\n${folder}`.trim()) }
     catch (notifyError) { log(`Could not show a notification: ${String(notifyError)}`) }
   })
 }

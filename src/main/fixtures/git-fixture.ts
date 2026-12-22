@@ -26,6 +26,17 @@ export function findGitForTests(): Promise<GitExecutable | null> {
   return cachedGit
 }
 
+/** Older Git installations reject -z for worktree list. Do not hide other fixture failures. */
+export function supportsNulWorktreeList(plain: GitFixture['plain'], cwd: string): boolean {
+  try {
+    plain(cwd, 'worktree', 'list', '--porcelain', '-z')
+    return true
+  } catch (error) {
+    if ((error as { status?: number }).status === 129) return false
+    throw error
+  }
+}
+
 export async function createGitFixture(): Promise<GitFixture | null> {
   const git = await findGitForTests()
   if (!git) return null
