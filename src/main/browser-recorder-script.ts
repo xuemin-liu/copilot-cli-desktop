@@ -1,5 +1,5 @@
 // The action recorder that runs in a page's isolated world. No imports and no references outside each function: the
-// main process sends `browserRecorderScript`'s source together with the sources of the three helpers below, and the
+// main process sends `browserRecorderScript`'s source together with the sources of the four helpers below, and the
 // helpers are unit-tested on their own. Only the CDP binding named in the configuration carries actions out; the page's
 // own scripts can neither see that binding nor this world's listeners.
 
@@ -43,11 +43,25 @@ export function labelRule(facts: LabelFacts): { label: boolean; ownText: boolean
   return { label: false, ownText: false }
 }
 
+export interface ShadowHostFacts { localName: string; namespaceURI: string | null; hasOpenShadowRoot: boolean }
+
+/** Whether an element could be hiding a closed shadow root that this isolated-world script cannot inspect. Per WHATWG
+ * DOM `attachShadow`, only HTML-namespace custom element names (containing `-`) and 18 built-in HTML tags can host a
+ * shadow root; an open `shadowRoot` rules out a closed one because an element can host at most one shadow root. */
+export function canHostClosedShadow(facts: ShadowHostFacts): boolean {
+  if (facts.hasOpenShadowRoot) return false
+  if (facts.namespaceURI !== null && facts.namespaceURI !== 'http://www.w3.org/1999/xhtml') return false
+  const name = facts.localName.toLowerCase()
+  if (name.includes('-')) return true
+  return ['article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span'].includes(name)
+}
+
 type ClassifyKey = typeof classifyKey
 type LabelRule = typeof labelRule
+type CanHostClosedShadow = typeof canHostClosedShadow
 type SelectorValueSafe = (value: string, identifierSource: string, collectionWords: readonly string[]) => boolean
 
-export function browserRecorderScript(config: RecorderScriptConfig, classify: ClassifyKey, labelFor: LabelRule, safeValue: SelectorValueSafe): void {
+export function browserRecorderScript(config: RecorderScriptConfig, classify: ClassifyKey, labelFor: LabelRule, mayHostClosedShadow: CanHostClosedShadow, safeValue: SelectorValueSafe): void {
   const scope = globalThis as unknown as Record<string, unknown>
   if (scope[config.guard]) return
   const binding = scope[config.binding]
@@ -135,6 +149,20 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (sensitiveOwn(element)) return true
     for (let parent = parentOf(element); parent; parent = parentOf(parent)) if (parent.hasAttribute('data-private')) return true
     return false
+  }
+  const couldHideClosedShadow = (element: Element): boolean => mayHostClosedShadow({
+    localName: element.localName ?? element.tagName,
+    namespaceURI: element.namespaceURI ?? null,
+    hasOpenShadowRoot: Boolean(element.shadowRoot),
+  })
+  /** Whether the active composed selection lies inside `element` rather than inside a closed shadow root it hosts. */
+  const selectionInElement = (element: Element): boolean => {
+    const selection = document.getSelection?.() as (Selection & { getComposedRanges?: (options?: { shadowRoots?: ShadowRoot[] }) => readonly StaticRange[] }) | null | undefined
+    if (!selection || typeof selection.getComposedRanges !== 'function') return false
+    const openRoots: ShadowRoot[] = []
+    for (let root: Node | null = element.getRootNode(); typeof ShadowRoot === 'function' && root instanceof ShadowRoot; root = root.host?.getRootNode() ?? null) openRoots.push(root)
+    const ranges = selection.getComposedRanges({ shadowRoots: openRoots })
+    return ranges.length > 0 && ranges.some(range => element.contains(range.startContainer) && element.contains(range.endContainer))
   }
   /** A field whose typing arrives as input events, so its keys are not recorded one by one. */
   const textField = (element: Element): boolean => (element.tagName === 'INPUT' && !NON_TEXT_INPUTS.has((element as HTMLInputElement).type))
@@ -477,10 +505,12 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (!element) return
     const kind = classify({ key: event.key, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, isComposing: event.isComposing, altGraph: event.getModifierState('AltGraph') })
     if (kind === 'modifier') return
+    const opaqueShadow = couldHideClosedShadow(element)
     if (kind === 'text') {
       // A text field's typing arrives as input events and a date field's as its change; anything else (a canvas, a custom
-      // editor) is counted here.
+      // editor) is counted here, unless the target could be hiding a closed shadow root (such as a password input).
       if (textField(element) || (element.tagName === 'INPUT' && DATE_INPUTS.has((element as HTMLInputElement).type))) return
+      if (opaqueShadow) { flushPending(); return }
       const acted = actedElement(element)
       if (keyRun && keyRun.element !== acted) flushKeys()
       if (!keyRun) { flushEdit(); flushWheel(); keyRun = { element: acted, time: Date.now(), chars: 0, keys: '', target: describe(element).target, sensitive: isSensitive(acted), timer: null } }
@@ -490,18 +520,18 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
       return
     }
     // A character typed with Alt or Option (macOS) is still typing in a text field, and any character key is in a protected
-    // element: its input event or nothing records it, never its physical key.
-    const sensitive = isSensitive(actedElement(element))
-    if ([...event.key].length === 1 && !event.ctrlKey && !event.metaKey && (sensitive || textField(element))) return
-    // In a protected element even arrows and deletions tell something about its value: only leaving, submitting or a
-    // shortcut is recorded.
-    if (sensitive && !event.ctrlKey && !event.metaKey && !/^(Enter|Tab|Escape)$/.test(event.key)) return
+    // element or potential closed shadow host: its input event or nothing records it, never its physical key.
+    const protectedElement = isSensitive(actedElement(element)) || opaqueShadow
+    if ([...event.key].length === 1 && !event.ctrlKey && !event.metaKey && (protectedElement || textField(element))) return
+    // In a protected element or potential closed shadow host even arrows and deletions tell something about its value:
+    // only leaving, submitting or a shortcut is recorded.
+    if (protectedElement && !event.ctrlKey && !event.metaKey && !/^(Enter|Tab|Escape)$/.test(event.key)) return
     // Moving and deleting inside a text field are part of the edit.
     if (textField(element) && !event.ctrlKey && !event.altKey && !event.metaKey && /^(Backspace|Delete|Arrow(Left|Right|Up|Down)|Home|End)$/.test(event.key)) return
     const action: Record<string, unknown> = { type: 'key', time: Date.now(), target: describe(element).target, modifiers: modifiers(event) }
     if (event.code) action.code = event.code
     // The physical key names a shortcut; the character it produced is text, kept only with the text option.
-    if (!sensitive && (config.includeText || (!event.code && [...event.key].length > 1))) action.key = event.key
+    if (!protectedElement && (config.includeText || (!event.code && [...event.key].length > 1))) action.key = event.key
     emit(action)
   })
   on<InputEvent>(window, 'input', event => {
@@ -514,6 +544,11 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (paused) { tainted.add(element); return }
     // Undo, redo and formatting come from a key or menu that is recorded itself.
     if (/^(history|format)/.test(kind)) return
+    // A contenteditable element that can host a closed shadow root receives retargeted input events from controls inside
+    // that closed shadow root; record only when the composed selection is actually inside this element.
+    if ((element as HTMLElement).isContentEditable === true && couldHideClosedShadow(element) && !selectionInElement(element)) {
+      flushPending(); return
+    }
     if (edit && edit.element !== element) flushEdit()
     if (!edit) { flushKeys(); flushWheel(); edit = { element, time: Date.now(), chars: 0, target: describe(element).target, sensitive: isSensitive(element), timer: null } }
     edit.chars += typeof event.data === 'string' ? event.data.length : (event.inputType ?? '').startsWith('delete') ? 0 : 1
@@ -593,7 +628,7 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
   }
 }
 
-/** The source evaluated in each isolated world: the recorder with its configuration and its three helpers. */
+/** The source evaluated in each isolated world: the recorder with its configuration and its four helpers. */
 export function browserRecorderSource(config: RecorderScriptConfig, selectorValueSafe: SelectorValueSafe): string {
-  return `(${browserRecorderScript.toString()})(${JSON.stringify(config)}, ${classifyKey.toString()}, ${labelRule.toString()}, ${selectorValueSafe.toString()})`
+  return `(${browserRecorderScript.toString()})(${JSON.stringify(config)}, ${classifyKey.toString()}, ${labelRule.toString()}, ${canHostClosedShadow.toString()}, ${selectorValueSafe.toString()})`
 }
