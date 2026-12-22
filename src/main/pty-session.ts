@@ -711,10 +711,18 @@ export class PtySession extends EventEmitter {
       this.stopBindingWatch()
       this.pty = null
       const expected = this.stopping
-      this.naturalExit = !expected
+      // Stop asks the store before sending a kill. If the CLI exits in that gap, the
+      // pre-exit scan can miss its last write just like any earlier background poll.
+      const duringStopCheck = expected && this.finalDiscovery !== null && this.status !== 'stopping'
+        && !!(this.options.discoverOnExit || this.options.discoverSessionIdFromStore)
+      this.naturalExit = !expected || duringStopCheck
       this.storeDiscovery?.cancel()
       pty.dispose?.()
-      if (!expected && this.lastKnownSessionId === null && this.canClaimDiscovery) this.finalDiscovery = this.finishDiscovery()
+      if (this.naturalExit && this.lastKnownSessionId === null && this.canClaimDiscovery) {
+        this.finalDiscovery = this.finalDiscovery
+          ? this.finalDiscovery.then(() => this.finishDiscovery())
+          : this.finishDiscovery()
+      }
       const drained = this.drainPermissionMonitor()
       const done = this.finalDiscovery ? Promise.all([drained, this.finalDiscovery]) : drained
       this.exitCompletion = done.then(() => {

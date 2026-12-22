@@ -917,7 +917,8 @@ for (const outcome of ['exit', 'stop', 'skip', 'error', 'disabled']) test('final
   assert.deepEqual(pty.killed, [])
 })
 
-for (const hit of [false, true]) test('exit joins a pending worktree listing and rescans only after a miss: ' + hit, async t => {
+for (const stopFirst of [false, true]) for (const hit of [false, true]) test(
+  (stopFirst ? 'stop then exit' : 'exit') + ' joins a pending worktree listing and rescans only after a miss: ' + hit, async t => {
   const root = await mkdtemp(join(tmpdir(), 'pty-exit-poll-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const id = '12345678-1234-4321-8765-123456789abc'
@@ -944,9 +945,15 @@ for (const hit of [false, true]) test('exit joins a pending worktree listing and
     type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: join(root, worktreeName) } },
   }) + '\n')
   const exited = once(session, 'exit')
+  const events: string[] = []
+  session.on('session-id', value => events.push(value))
+  session.on('exit', () => events.push('exit'))
+  const stopping = stopFirst ? session.stop() : null
   pty.emit('exit', { exitCode: 0 })
   release()
-  await exited
+  await Promise.all([exited, stopping])
+  assert.deepEqual(events, [id, 'exit'])
+  assert.deepEqual(pty.killed, [])
   assert.equal(session.lastSessionId, id)
   assert.equal(session.monitorDiagnostic, null)
   assert.equal(scans, hit ? 2 : 3)
