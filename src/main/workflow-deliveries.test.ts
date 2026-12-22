@@ -7,6 +7,34 @@ import { WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity } from './wo
 import {DatabaseSync} from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
 
+test('quoted secrets round-trip and old masked deliveries retain their submission state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-masked-deliveries-'))
+  const path = join(dir, 'deliveries.sqlite')
+  let journal = new WorkflowDeliveries(path)
+  const db = new DatabaseSync(path)
+  try {
+    const input = { sessionId: 'session', scope: 'scope', source: 'keep-going', revision: '1', text: 'Use password="example".' }
+    const first = journal.enqueue(input)
+    assert.equal(first.text, 'Use password=[REDACTED].')
+    assert.deepEqual(journal.get(first.id), first)
+    assert.ok(journal.begin(first.id, () => true))
+    const second = journal.enqueue({ ...input, revision: '2', text: 'Other request' })
+    const update = db.prepare('UPDATE deliveries SET body=? WHERE id=?')
+    const legacy = 'Run with --api-key=[REDACTED]; and (token=[REDACTED]).'
+    update.run(legacy, first.id)
+    journal.close()
+    journal = new WorkflowDeliveries(path)
+    assert.deepEqual(journal.list(), [{ ...first, text: legacy, state: 'uncertain' }, second])
+    assert.equal(journal.begin(second.id, () => true), null)
+    for (const unsafe of ['token=[REDACTED]. token=raw', '--token [REDACTED],raw']) {
+      update.run(unsafe, first.id)
+      assert.throws(() => journal.get(first.id), /Invalid stored delivery/)
+    }
+    db.prepare('UPDATE deliveries SET body=?, state=? WHERE id=?').run(legacy, 'invalid', first.id)
+    assert.throws(() => journal.list(), /Invalid stored delivery/)
+  } finally { db.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('legacy receipts for GitHub owner batch survive migration and remain ordinary sources',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workflow-batch-owner-')),path=join(dir,'deliveries.sqlite')
   const source='github/batch/repo/pull/1/comment/7',legacy=new DatabaseSync(path)

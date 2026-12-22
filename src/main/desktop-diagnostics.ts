@@ -1,9 +1,18 @@
 import type { CopilotResolution, DesktopSessionTab } from './types.js'
 
+const marker = '[REDACTED]'
+
+// The suffix extends to the delimiter for this kind of value. Keep closing punctuation only
+// after a quoted value or an exact marker, never on an arbitrary unquoted credential.
+function maskValue(_match: string, prefix: string, quoted: string | undefined, rest: string): string {
+  const suffix = quoted ? rest : rest.startsWith(marker) ? rest.slice(marker.length) : ''
+  return prefix + marker + (/^[.,;:!?&)\]}>'"\x60]*$/.test(suffix) ? suffix : '')
+}
+
 export function redactDiagnosticText(value: string): string {
   return value
-    .replace(/\b((?:[A-Z][A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)\s*[:=]\s*)('[^']*'|"[^"]*"|[^\s,;&]+)/gi, '$1[REDACTED]')
-    .replace(/((?:^|\s)--?(?:api[-_]?key|access[-_]?token|token|secret|password|passwd|private[-_]?key|access[-_]?key)(?:=|\s+))("[^"]*"|'[^']*'|[^\s]+)/gim, '$1[REDACTED]')
+    .replace(/\b((?:[A-Z][A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)\s*[:=]\s*)(?=[^\s,;&])('(?:[^'\\]|\\[\s\S])*'|"(?:[^"\\]|\\[\s\S])*"|['"][^\r\n]*)?([^\s,;&]*)/gi, maskValue)
+    .replace(/((?:^|\s)--?(?:api[-_]?key|access[-_]?token|token|secret|password|passwd|private[-_]?key|access[-_]?key)(?:=|\s+))(?=\S)('(?:[^'\\]|\\[\s\S])*'|"(?:[^"\\]|\\[\s\S])*"|['"][^\r\n]*)?(\S*)/gim, maskValue)
     .replace(/("(?:apiKey|accessToken|token|secret|password|privateKey)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"')
     .replace(/\b(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, '$1[REDACTED]')
     .replace(/\b(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+/gi, '$1[REDACTED]')
