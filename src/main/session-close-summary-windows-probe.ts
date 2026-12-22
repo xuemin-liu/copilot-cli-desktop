@@ -2,6 +2,12 @@ import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { storedId } from './session-close-summary-owner.js'
 import type { WindowsStoreProbe } from './session-close-summary-windows.js'
+import {
+  classifyWindowsProbeError,
+  runWindowsStoreProbeWithRetry,
+  WindowsProbeError,
+  type WindowsStoreProbeOutcome,
+} from './session-close-summary-windows-retry.js'
 import { enrollDescendants, windowsProcessInventory } from './windows-process-watchdog.js'
 
 const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
@@ -44,17 +50,17 @@ function* handles(process: unknown): Generator<{ value: bigint; access: number; 
     const status = queryProcess(process, 51 /* ProcessHandleInformation */, buffer, buffer.length, written)
     if (status === -1073741820 /* STATUS_INFO_LENGTH_MISMATCH */ || status === -1073741789 /* STATUS_BUFFER_TOO_SMALL */) {
       const size = Math.max(buffer.length * 2, written.readUInt32LE() + 4096)
-      if (size > MAX_SNAPSHOT_BYTES) throw new Error('Handle snapshot exceeds size limit')
+      if (size > MAX_SNAPSHOT_BYTES) throw new WindowsProbeError('too-many-handles', 'Handle snapshot exceeds size limit')
       buffer = Buffer.alloc(size)
       continue
     }
-    if (status < 0) throw new Error('Could not query process handles')
+    if (status < 0) throw new WindowsProbeError('handle-query-failed', 'Could not query process handles')
     break
   }
   const size = written.readUInt32LE()
-  if (size < headerSize || size > buffer.length) throw new Error('Incomplete handle snapshot')
+  if (size < headerSize || size > buffer.length) throw new WindowsProbeError('handle-query-failed', 'Incomplete handle snapshot')
   const count = pointerAt(buffer, 0)
-  if (count > BigInt(Math.floor((size - headerSize) / entrySize))) throw new Error('Incomplete handle snapshot')
+  if (count > BigInt(Math.floor((size - headerSize) / entrySize))) throw new WindowsProbeError('handle-query-failed', 'Incomplete handle snapshot')
   for (let i = 0; i < Number(count); i++) {
     const offset = headerSize + i * entrySize
     yield { value: pointerAt(buffer, offset), access: buffer.readUInt32LE(offset + 3 * pointerSize),
@@ -65,11 +71,13 @@ function* handles(process: unknown): Generator<{ value: bigint; access: number; 
 /** Object type indices vary by boot. Determine File from our own known disk handle. */
 function fileObjectType(): number {
   const file = createFile(process.execPath, 0x80 /* FILE_READ_ATTRIBUTES */, 7, null, 3 /* OPEN_EXISTING */, 0, null)
-  if (!file || BigInt.asIntN(pointerSize * 8, koffi.address(file)) === -1n) throw new Error('Could not identify file handle type')
+  if (!file || BigInt.asIntN(pointerSize * 8, koffi.address(file)) === -1n) {
+    throw new WindowsProbeError('probe-error', 'Could not identify file handle type')
+  }
   try {
     const value = koffi.address(file)
     for (const entry of handles(currentProcess())) if (entry.value === value) return entry.type
-    throw new Error('Could not identify file handle type')
+    throw new WindowsProbeError('probe-error', 'Could not identify file handle type')
   } finally { closeHandle(file) }
 }
 
@@ -77,12 +85,14 @@ function alive(process: unknown): boolean {
   const status = wait(process, 0)
   if (status === 258 /* WAIT_TIMEOUT */) return true
   if (status === 0 /* WAIT_OBJECT_0 */) return false
-  throw new Error('Could not check process state')
+  throw new WindowsProbeError('probe-error', 'Could not check process state')
 }
 
 function created(process: unknown): bigint {
   const time = Buffer.alloc(8)
-  if (!processTimes(process, time, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) throw new Error('Could not identify process')
+  if (!processTimes(process, time, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) {
+    throw new WindowsProbeError('handle-query-failed', 'Could not identify process')
+  }
   return time.readBigUInt64LE()
 }
 
@@ -90,14 +100,16 @@ function writableDiskPath(handle: unknown): string | null {
   // The snapshot is only a filter: the original handle slot could have been
   // reused. Verify actual access on the same duplicate whose path we inspect.
   const basic = Buffer.alloc(56) // PUBLIC_OBJECT_BASIC_INFORMATION
-  if (queryObject(handle, 0 /* ObjectBasicInformation */, basic, basic.length, Buffer.alloc(4)) < 0) throw new Error('Could not verify file access')
+  if (queryObject(handle, 0 /* ObjectBasicInformation */, basic, basic.length, Buffer.alloc(4)) < 0) {
+    throw new WindowsProbeError('handle-query-failed', 'Could not verify file access')
+  }
   if (!(basic.readUInt32LE(4) & WRITE_ACCESS) || fileType(handle) !== 1 /* FILE_TYPE_DISK */) return null
   const info = Buffer.alloc(52) // BY_HANDLE_FILE_INFORMATION
-  if (!fileInfo(handle, info)) throw new Error('Could not verify file attributes')
+  if (!fileInfo(handle, info)) throw new WindowsProbeError('handle-query-failed', 'Could not verify file attributes')
   if (info.readUInt32LE(0) & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) return null
   const path = Buffer.alloc(32768 * 2)
   const length = finalPath(handle, path, path.length / 2, 0 /* FILE_NAME_NORMALIZED | VOLUME_NAME_DOS */)
-  if (!length || length >= path.length / 2) throw new Error('Could not resolve file path')
+  if (!length || length >= path.length / 2) throw new WindowsProbeError('handle-query-failed', 'Could not resolve file path')
   return path.toString('utf16le', 0, length * 2)
 }
 
@@ -107,11 +119,11 @@ function readIds(process: unknown, type: number, identify: (path: string) => str
   try {
     for (const entry of handles(process)) {
       if (entry.type !== type || !(entry.access & WRITE_ACCESS)) continue
-      if (++count > MAX_FILE_CANDIDATES) throw new Error('Session owner has too many file handles to verify')
+      if (++count > MAX_FILE_CANDIDATES) throw new WindowsProbeError('too-many-handles', 'Session owner has too many file handles to verify')
       const out: unknown[] = [null]
       if (!duplicate(process, entry.value, currentProcess(), out, 0, 0, 2 /* DUPLICATE_SAME_ACCESS */)) {
         if (lastError() === 6 /* ERROR_INVALID_HANDLE */) continue // Closed since the snapshot.
-        throw new Error('Could not inspect file handle')
+        throw new WindowsProbeError('handle-query-failed', 'Could not inspect file handle')
       }
       try {
         const path = writableDiskPath(out[0])
@@ -127,56 +139,74 @@ function readIds(process: unknown, type: number, identify: (path: string) => str
   return alive(process) ? ids : new Set()
 }
 
-function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): string[] {
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff) return []
+function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): WindowsStoreProbeOutcome {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff) return { ids: [], reason: 'invalid-pid' }
   const identify = (path: string) => storedId(cli, root, path, 'win32')
-  const opened: unknown[] = []
-  const open = (id: number) => {
+  const open = (id: number, bag: unknown[]) => {
     const process = openProcess(PROCESS_ACCESS, 0, id)
     if (!process) {
       if (lastError() === 87 /* ERROR_INVALID_PARAMETER */) return null
-      throw new Error('Could not open process')
+      throw new WindowsProbeError('process-open-failed', 'Could not open process')
     }
     // Retain every opened process, even if it exits, to prevent PID reuse
     // during the ancestry walk.
-    opened.push(process)
+    bag.push(process)
     return alive(process) ? process : null
   }
+  const ownerHandles: unknown[] = []
   try {
-    const owner = open(pid)
-    if (!owner) return []
+    const owner = open(pid, ownerHandles)
+    if (!owner) return { ids: [], reason: 'owner-exited' }
     const identity = { pid, created: created(owner) }
     const type = fileObjectType()
-    const ids = readIds(owner, type, identify)
-    if (ids.size) return [...ids]
+    return runWindowsStoreProbeWithRetry({
+      isOwnerAlive: () => alive(owner),
+      runAttempt: () => {
+        const descendantHandles: unknown[] = []
+        try {
+          const ids = readIds(owner, type, identify)
+          if (ids.size) return [...ids]
 
-    const inventory = windowsProcessInventory()
-    const seen = new Set([pid])
-    // enrollDescendants rejects children older than their apparent parent.
-    // Use one snapshot and verify each opened handle still has that identity.
-    enrollDescendants(identity, () => true, () => inventory, child => {
-      if (seen.has(child.pid)) return false
-      seen.add(child.pid)
-      if (seen.size > MAX_DESCENDANTS + 1) throw new Error('Session owner has too many descendants')
-      const process = open(child.pid)
-      if (!process || created(process) !== child.created) return false
-      for (const id of readIds(process, type, identify)) ids.add(id)
-      return true
+          const inventory = windowsProcessInventory()
+          const seen = new Set([pid])
+          // enrollDescendants rejects children older than their apparent parent.
+          // Use one snapshot and verify each opened handle still has that identity.
+          enrollDescendants(identity, () => true, () => inventory, child => {
+            if (seen.has(child.pid)) return false
+            seen.add(child.pid)
+            if (seen.size > MAX_DESCENDANTS + 1) {
+              throw new WindowsProbeError('too-many-descendants', 'Session owner has too many descendants')
+            }
+            const process = open(child.pid, descendantHandles)
+            if (!process || created(process) !== child.created) return false
+            for (const id of readIds(process, type, identify)) ids.add(id)
+            return true
+          })
+          return [...ids]
+        } finally {
+          for (const process of descendantHandles) closeHandle(process)
+        }
+      },
     })
-    return alive(owner) ? [...ids] : []
   } finally {
-    for (const process of opened) closeHandle(process)
+    for (const process of ownerHandles) closeHandle(process)
   }
 }
 
-function inspect({ cli, root, pid }: WindowsStoreProbe): { ids: string[] | null } {
+function inspect({ cli, root, pid }: WindowsStoreProbe): WindowsStoreProbeOutcome {
+  let resolvedRoot: string
   try {
     // Root resolution can also block on a network share, so it belongs inside
     // the same bounded process as the handle queries.
-    return { ids: ownsStores(cli, realpathSync.native(root), pid) }
+    resolvedRoot = realpathSync.native(root)
   } catch {
+    return { ids: null, reason: 'root-resolve-failed' }
+  }
+  try {
+    return ownsStores(cli, resolvedRoot, pid)
+  } catch (error) {
     // A partial or inaccessible handle inventory cannot prove ownership.
-    return { ids: null }
+    return { ids: null, reason: classifyWindowsProbeError(error) }
   }
 }
 
