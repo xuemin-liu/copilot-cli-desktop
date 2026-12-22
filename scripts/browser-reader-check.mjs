@@ -81,6 +81,17 @@ async function checkPrivateLayout(contents, screenshot, nativeImage) {
     assert.equal(covered(35), false, 'authorized public canvas')
     assert.equal(covered(105), true, 'canvas inside a private wrapper')
 
+    // Unrendered fallback and unslotted children neither paint nor spend the rendered-node budget.
+    await contents.executeJavaScript(`(() => {
+      const host = document.createElement('aside')
+      document.querySelector('#layout').append(host)
+      host.attachShadow({mode:'open'}).innerHTML = '<span>Public</span>'
+      for (let i = 0; i < 20005; i++) host.append(document.createTextNode('x'))
+    })()`)
+    assert.equal((await screenshot()).state, 'available', 'unassigned light children')
+    await contents.executeJavaScript(`document.querySelector('canvas').innerHTML = '<span class="generated" data-label="FALLBACK"></span>'`)
+    assert.equal((await screenshot()).state, 'available', 'unpainted canvas fallback')
+
     const generate = () => contents.executeJavaScript('document.querySelector("#sized").classList.add("generated")')
     contents.capturePage = async (...args) => { const image = await capture(...args); await generate(); return image }
     const changed = await screenshot()
@@ -101,6 +112,24 @@ async function checkPrivateLayout(contents, screenshot, nativeImage) {
     assert.equal(large.state, 'unavailable')
     assert.equal(large.imageBase64, undefined)
     assert.equal(await divCount(), count)
+
+    // These labels have no text range, and a boxless pseudo can still paint with computed opacity zero.
+    for (const rule of [
+      'span { display:contents } span::before { content:attr(data-label); display:contents; opacity:0 }',
+      'span { display:list-item } span::marker { content:attr(data-label) }',
+      'span { display:list-item; list-style-type:"LABEL" }',
+    ]) {
+      await contents.executeJavaScript(`(() => {
+        const root = document.querySelector('#layout')
+        root.replaceChildren(root.firstElementChild)
+        root.insertAdjacentHTML('beforeend', '<style>' + ${JSON.stringify(rule)} + '</style><span data-private data-label="LABEL" style="margin-left:240px"><b style="color:black">row</b></span>')
+      })()`)
+      await until(async () => redPixels(await capture()) > 30, 'visible generated label ' + rule)
+      const result = await screenshot()
+      assert.equal(result.state, 'unavailable', rule)
+      assert.match(result.reason, /generated content/)
+      assert.equal(result.imageBase64, undefined)
+    }
   } finally {
     contents.capturePage = capture
     await contents.executeJavaScript('document.querySelector("#layout").remove()')

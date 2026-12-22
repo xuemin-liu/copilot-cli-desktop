@@ -150,7 +150,7 @@ export function browserReadScript(operation: string, args: Record<string, unknow
     // Generated text can paint anywhere, without exposing a DOM range or a box of its own.
     const generated = (element: Element, pseudo: string): boolean => {
       const style = getComputedStyle(element, pseudo)
-      return style.display !== 'none' && style.visibility === 'visible' && Number(style.opacity) > 0
+      return style.display !== 'none' && style.visibility === 'visible' && (style.display === 'contents' || Number(style.opacity) > 0)
         && !/^(?:none|normal|""|''|)$/.test(style.content)
     }
 
@@ -170,18 +170,24 @@ export function browserReadScript(operation: string, args: Record<string, unknow
       }
       if (!(node instanceof Element)) continue
       // content-visibility:hidden need not suppress children of a boxless element.
-      if (getComputedStyle(node).display === 'none') continue
-      if (node.childNodes.length > limit) { truncated = true; break }
+      const style = getComputedStyle(node)
+      if (style.display === 'none') continue
       const privateNode = protect || masked(node) || (!args.includeCanvas && node.matches('canvas'))
       if (privateNode) {
         cover(node.getBoundingClientRect())
-        if (generated(node, '::before') || generated(node, '::after')) {
+        // Outside markers have no measurable DOM box either. Allow plain bullets but withhold
+        // custom strings, images and counters that could display private data.
+        const marker = style.display.includes('list-item') && (generated(node, '::marker')
+          || style.listStyleImage !== 'none' || !['none', 'disc', 'circle', 'square'].includes(style.listStyleType))
+        if (marker || generated(node, '::before') || generated(node, '::after')) {
           // Both mask-state rechecks compare truncated, even if the host's box stayed unchanged.
           generatedContent = true
           truncated = true
           break
         }
       }
+      // Chromium paints the canvas bitmap, never the fallback markup inside it.
+      if (node instanceof HTMLCanvasElement) continue
       const assigned = node instanceof HTMLSlotElement ? node.assignedNodes() : null
       const children = assigned?.length ? assigned : (node.shadowRoot ?? node).childNodes
       for (let i = children.length - 1; i >= 0; i--) {
