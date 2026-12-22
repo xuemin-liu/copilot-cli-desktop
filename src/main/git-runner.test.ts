@@ -8,7 +8,9 @@ import { createGitFixture, findGitForTests, shellPath } from './fixtures/git-fix
 import { GitRunner, GitUnavailableError, gitSucceeded, resolveGitExecutable } from './git-runner.js'
 import { statusArgs } from './git-commands.js'
 import { parseStatusV2 } from './git-parse.js'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 
 const git = await findGitForTests()
 const skip = git ? false : 'git is not installed'
@@ -135,6 +137,104 @@ test('a commit message goes through stdin and keeps its text', { skip }, async (
   const result = await fixture.runner.run({ cwd: repo, kind: 'write', args: ['commit', '-F', '-'], stdin: message })
   assert.equal(result.exitCode, 0, result.stderr)
   assert.equal(fixture.plain(repo, 'log', '-1', '--format=%B').trim(), message.trim())
+})
+
+test('a post-commit background job does not hold up the commit', { skip }, async t => {
+  const fixture = (await createGitFixture())!
+  t.after(() => fixture.cleanup())
+  const repo = fixture.repo('background')
+  // Sleep outside the fixture so the job cannot keep it locked on Windows.
+  writeFileSync(join(repo, '.git', 'hooks', 'post-commit'), '#!/bin/sh\ncd ../.. || exit 1\necho started >&2\nsleep 5 &\n', { mode: 0o755 })
+  const result = await fixture.runner.run({ cwd: repo, kind: 'write', args: ['commit', '--allow-empty', '-m', 'background'] })
+  assert.ok(gitSucceeded(result), result.stderr)
+  assert.match(result.stderr, /started/)
+  assert.ok(result.durationMs < 4500, `commit waited ${result.durationMs} ms`)
+  assert.equal(fixture.plain(repo, 'log', '-1', '--format=%s').trim(), 'background')
+})
+
+function controlledGit(args: string[], kill = async (): Promise<void> => {}) {
+  const child = Object.assign(new EventEmitter(), { pid: 123, stdout: new PassThrough(), stderr: new PassThrough() })
+  const signal = new AbortController()
+  const events: string[] = []
+  const runner = new GitRunner({
+    gitPath: resolve('git'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: resolve('hooks'),
+    spawn: () => child as unknown as ChildProcess,
+    killProcessTree: async () => { events.push('kill'); await kill() },
+    trackProcess: () => ({ release: () => events.push('release') }),
+  })
+  const result = runner.run({ cwd: resolve('.'), kind: 'write', args, timeoutMs: 1000, signal: signal.signal,
+    maxStdoutBytes: 16, onOutput: (_stream, text) => events.push(text) })
+  return { child, signal, events, result }
+}
+
+test('a finished commit drains its summary but ignores late cancellation, overflow and output after settlement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, signal, events, result } = controlledGit(['-c', 'core.abbrev=40', 'commit', '-F', '-'])
+  t.mock.timers.tick(990)
+  child.emit('exit', 0)
+  signal.abort()
+  t.mock.timers.tick(20)
+  child.stdout.write('[main abc] title')
+  child.stdout.write('overflow')
+  child.stderr.write('diagnostic')
+  t.mock.timers.tick(500)
+  const done = await result
+  assert.ok(gitSucceeded(done))
+  assert.equal(done.stdout.toString(), '[main abc] title')
+  assert.equal(done.stderr, 'diagnostic')
+  assert.ok(child.stdout.destroyed && child.stderr.destroyed)
+  child.emit('close', 0)
+  child.stdout.emit('data', Buffer.from('late'))
+  child.stderr.emit('data', Buffer.from('late'))
+  assert.deepEqual(events, ['[main abc] title', 'overflow', 'diagnostic', 'release'])
+})
+
+test('a commit keeps its exit failure or signal even with inherited pipes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const code of [1, null]) {
+    const { child, events, result } = controlledGit(['commit', '--amend'])
+    child.emit('exit', code)
+    child.stderr.write('hook failed')
+    t.mock.timers.tick(2000)
+    const done = await result
+    assert.equal(done.exitCode, code)
+    assert.equal(done.timedOut, false)
+    assert.equal(gitSucceeded(done), false)
+    assert.deepEqual(events, ['hook failed', 'release'])
+  }
+})
+
+test('a commit stopped before exit still waits for tree termination', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const reason of ['cancel', 'overflow', 'timeout']) {
+    let release!: () => void
+    const killed = new Promise<void>(resolve => { release = resolve })
+    const { child, signal, events, result } = controlledGit(['commit'], () => killed)
+    if (reason === 'cancel') signal.abort()
+    else if (reason === 'overflow') child.stdout.write('x'.repeat(17))
+    else t.mock.timers.tick(1000)
+    child.emit('exit', 0)
+    t.mock.timers.tick(500)
+    assert.deepEqual(events.slice(-1), ['kill'])
+    release()
+    const done = await result
+    assert.equal(done.cancelled, reason === 'cancel')
+    assert.equal(done.stdoutTruncated, reason === 'overflow')
+    assert.equal(done.timedOut, reason === 'timeout')
+    child.emit('close', 0)
+    assert.deepEqual(events.slice(-2), ['kill', 'release'])
+  }
+})
+
+test('commit as an argument does not shorten the wait for complete output', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, events, result } = controlledGit(['cat-file', 'commit', 'HEAD'])
+  child.emit('exit', 0)
+  t.mock.timers.tick(500)
+  assert.deepEqual(events, [])
+  child.stdout.write('tail')
+  child.emit('close', 0)
+  assert.equal((await result).stdout.toString(), 'tail')
 })
 
 test('stdout past the cap is truncated, not buffered, and the process is stopped', { skip }, async (t) => {

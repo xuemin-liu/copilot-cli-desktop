@@ -154,6 +154,8 @@ const DEFAULT_MAX_STDOUT_BYTES = 4 * 1024 * 1024
 const MAX_STDERR_BYTES = 64 * 1024
 /** Upper bound on waiting for a killed tree: taskkill's own 5 s limit plus a second for the pipes to close. */
 const KILL_GRACE_MS = 6_000
+/** Drain the commit summary and hook diagnostics without waiting for background jobs to close inherited pipes. */
+const COMMIT_DRAIN_MS = 250
 
 function isDirectory(path: string): boolean {
   try { return statSync(path).isDirectory() } catch { return false }
@@ -192,6 +194,7 @@ export class GitRunner {
     const args = gitArgsPrefix(kind, this.options.hooksDirectory, options.disableHooks === true)
     const index = gitCommandIndex(options.args)
     const command = options.args[index]
+    const hookCommit = kind === 'write' && command === 'commit' && !options.disableHooks
     args.push(...options.args.slice(0, index))
     // Config itself never invokes hooks. Keep its output free of synthetic hook settings and
     // never query the repository ahead of the trust gate's --file --no-includes scan.
@@ -252,6 +255,7 @@ export class GitRunner {
           const tailErr = decoders.stderr.end()
           if (tailErr) try { options.onOutput('stderr', tailErr) } catch { /* ignored */ }
         }
+        child.stdin?.destroy()
         child.stdout?.destroy()
         child.stderr?.destroy()
         resolve({
@@ -286,12 +290,15 @@ export class GitRunner {
         if (text) try { options.onOutput(stream, text) } catch { /* ignored */ }
       }
       child.stdout?.on('data', (chunk: Buffer) => {
+        if (settled) return
         emit('stdout', chunk)
         if (options.captureStdout === false || truncated) return
         const room = maxStdout - stdoutBytes
         if (chunk.length > room) {
           if (room > 0) stdout.push(chunk.subarray(0, room))
           stdoutBytes = maxStdout
+          // Late hook output cannot stop a finished commit or change its result.
+          if (hookCommit && exited) return
           truncated = true
           stop()
         } else {
@@ -300,11 +307,22 @@ export class GitRunner {
         }
       })
       child.stderr?.on('data', (chunk: Buffer) => {
+        if (settled) return
         emit('stderr', chunk)
         const room = MAX_STDERR_BYTES - stderrBytes
         if (room > 0) { stderr.push(chunk.subarray(0, room)); stderrBytes += Math.min(room, chunk.length) }
       })
-      child.once('exit', code => { exited = true; exitCode = code; if (timedOut || cancelled || truncated) finishAfterKill() })
+      child.once('exit', code => {
+        if (settled) return
+        exited = true
+        exitCode = code
+        if (timedOut || cancelled || truncated) finishAfterKill()
+        else if (hookCommit) {
+          clearTimeout(timer)
+          options.signal?.removeEventListener('abort', onAbort)
+          graceTimer = setTimeout(finish, COMMIT_DRAIN_MS)
+        }
+      })
       child.once('close', code => { if (!exited) exitCode = code; if (killing) finishAfterKill(); else finish() })
       if (hasInput && child.stdin) {
         child.stdin.on('error', () => undefined)
