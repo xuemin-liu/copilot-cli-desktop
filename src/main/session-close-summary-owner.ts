@@ -75,28 +75,64 @@ async function macOwnedStores(pids: readonly number[], identify: (path: string) 
 }
 
 /** Fresh tab discovery only knows the workspace. Confirm the native store is open for writing by this PTY's tree. */
-export async function ownsDiscoveredCloseSummary(cli: StoreCli, sessionId: string, pid: number | null, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<boolean> {
-  if (pid === null || !Number.isSafeInteger(pid) || pid <= 1 || !['linux', 'darwin', 'win32'].includes(process.platform)) return false
+export async function ownsDiscoveredCloseSummary(
+  cli: StoreCli,
+  sessionId: string,
+  pid: number | null,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  onDiagnostic?: (reason: string) => void,
+): Promise<boolean> {
+  let reported = false
+  const report = (reason: string) => {
+    if (reported || signal?.aborted) return
+    reported = true
+    onDiagnostic?.(reason)
+  }
+  if (!['linux', 'darwin', 'win32'].includes(process.platform)) {
+    report('unsupported-platform')
+    return false
+  }
+  if (pid === null || !Number.isSafeInteger(pid) || pid <= 1) {
+    report('invalid-pid')
+    return false
+  }
   try {
     signal?.throwIfAborted()
     const store = cli === 'codex' ? codexSessionsRoot(env) : join(antigravityDataRoot(env), 'conversations')
     if (process.platform === 'win32') {
-      const ids = await windowsOwnedStoreIds(cli, store, pid, signal)
-      return !signal?.aborted && ids?.length === 1 && ids[0] === sessionId.toLowerCase()
+      const ids = await windowsOwnedStoreIds(cli, store, pid, signal, report)
+      if (signal?.aborted) return false
+      if (ids === null) { report('probe-error'); return false }
+      if (ids.length === 0) { report('no-store-handle'); return false }
+      if (ids.length > 1) { report('multiple-store-handles'); return false }
+      if (ids[0] !== sessionId.toLowerCase()) { report('store-id-mismatch'); return false }
+      return true
     }
-    const root = await realpath(store)
+    let root: string
+    try {
+      root = await realpath(store)
+    } catch {
+      report('root-resolve-failed')
+      return false
+    }
     const identify = (path: string) => storedId(cli, root, path)
     const readOwners = process.platform === 'linux' ? linuxOwnedStores : macOwnedStores
     let ids = await readOwners([pid], identify, signal)
     if (ids.size === 0) {
       // The npm launchers can spawn the CLI binary as a child. Prefer the PTY process's own store when present.
       const pids = await ownedProcessIds(pid)
-      if (!pids.delete(pid) || pids.size === 0 || pids.size > 31) return false
+      if (!pids.delete(pid) || pids.size === 0) { report('no-store-handle'); return false }
+      if (pids.size > 31) { report('too-many-descendants'); return false }
       ids = await readOwners([...pids], identify, signal)
     }
     signal?.throwIfAborted()
-    return ids.size === 1 && ids.has(sessionId.toLowerCase())
+    if (ids.size === 0) { report('no-store-handle'); return false }
+    if (ids.size > 1) { report('multiple-store-handles'); return false }
+    if (!ids.has(sessionId.toLowerCase())) { report('store-id-mismatch'); return false }
+    return true
   } catch {
+    report('probe-error')
     return false
   }
 }

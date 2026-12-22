@@ -214,6 +214,8 @@ interface Harness {
   flushMeetingWrites(meetingId:string):Promise<void>
   setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
   ownedCloseSummarySessions(): Set<string>
+  closeSummaryOwnerReasons(): Map<string, string>
+  setCloseSummaryOwnershipHook(hook: ((id: string, signal?: AbortSignal) => Promise<boolean> | boolean) | null): void
   blockCloseSummaryConfigWrites(): void
   waitForCloseSummaryWrite(): Promise<void>
   holdDesktopConfigWrite(predicate: (config: DesktopConfig) => boolean, work: () => Promise<void>, started?: () => void): void
@@ -579,7 +581,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       `,
       './session-close-summary-owner.js': `
         export const closeSummaryOwners = new Set();
-        export function ownsDiscoveredCloseSummary(_cli, id) { return Promise.resolve(closeSummaryOwners.has(id)); }
+        export const closeSummaryOwnerReasons = new Map();
+        let ownershipHook = null;
+        export function setCloseSummaryOwnershipHook(fn) { ownershipHook = fn; }
+        export async function ownsDiscoveredCloseSummary(_cli, id, _pid, _env, signal, onDiagnostic) {
+          const owned = ownershipHook ? await ownershipHook(id, signal) : closeSummaryOwners.has(id);
+          if (!owned && !signal?.aborted) {
+            const reason = closeSummaryOwnerReasons.get(id);
+            if (reason) onDiagnostic?.(reason);
+          }
+          return owned;
+        }
       `,
       './switch-destination.js': `
         import {randomUUID} from 'node:crypto'
@@ -637,7 +649,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { setTestGithubApi } from './workflow-github.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
-        import { closeSummaryOwners } from './session-close-summary-owner.js';
+        import { closeSummaryOwners, closeSummaryOwnerReasons, setCloseSummaryOwnershipHook } from './session-close-summary-owner.js';
         import { nativeSwitch } from './switch-destination.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
@@ -649,6 +661,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           allowTerminalMcp,
           setCloseSummaryGenerator,
           ownedCloseSummarySessions: () => closeSummaryOwners,
+          closeSummaryOwnerReasons: () => closeSummaryOwnerReasons,
+          setCloseSummaryOwnershipHook,
           blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
           waitForCloseSummaryWrite() {
             return new Promise(resolve => {
@@ -6194,6 +6208,122 @@ test('close summary requires ownership for fresh Codex tabs and remembers it aft
     assert.equal(await harness.request('desktop:prepare-close-summary', second.id, CODEX_FORK), null)
     assert.deepEqual(calls, [['codex', ownedId]], 'neither ambiguous preview read a transcript')
   } finally {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
+  }
+}))
+
+test('prepareCloseSummary logs allowlisted path-free diagnostics when unavailable and stays quiet on cancel', async t => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.mockOtherCliSideChat()
+  harness.createTestWindow()
+  const previousCodexHome = process.env.CODEX_HOME
+  process.env.CODEX_HOME = join(directory, 'codex')
+  try {
+    const date = new Date().toISOString().slice(0, 10)
+    const rollouts = join(process.env.CODEX_HOME, 'sessions', ...date.split('-'))
+    await mkdir(rollouts, { recursive: true })
+    const store = (id: string) => writeFile(join(rollouts, 'rollout-' + date + '-' + id + '.jsonl'),
+      JSON.stringify({ type: 'session_meta', payload: { id, cwd: directory } }) + '\n')
+    const create = async (title: string) => {
+      const state = await harness.request('desktop:create-tab', 'new', profile.id, title, { cli: 'codex' })
+      return state.tabs.find(tab => tab.title === title)!
+    }
+    const readAppLog = async () => {
+      await harness.flushAppLog()
+      return readFile(join(directory, 'logs', 'app.log'), 'utf8').catch(() => '')
+    }
+
+    // Pre-generation ownership failure logs allowlisted detail and sanitizes non-allowlisted strings/paths.
+    const unowned = await create('Diag Unowned')
+    await store(SOURCE)
+    harness.closeSummaryOwnerReasons().set(SOURCE, 'no-store-handle')
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
+    harness.closeSummaryOwnerReasons().set(SOURCE, 'C:\\secret\\user\\path\\leak.db')
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, FORK), null)
+    // Pre-generation exited-unverified after PTY stops without prior proof.
+    harness.spawns.at(-1)!.emitExit()
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, CODEX_FORK), null)
+    await harness.request('desktop:close-tab', unowned.id)
+
+    // Post-generation ownership failure (both live handle failure and exit during post-generation check).
+    const postFail = await create('Diag Post Fail')
+    const postId = '55555555-5555-4555-8555-555555555555'
+    harness.ownedCloseSummarySessions().add(postId)
+    await store(postId)
+    harness.setCloseSummaryGenerator(async () => {
+      harness.ownedCloseSummarySessions().delete(postId)
+      harness.closeSummaryOwnerReasons().set(postId, 'handle-query-failed')
+      return { source: 'local', text: 'Generated before ownership dropped.' }
+    })
+    assert.equal(await harness.request('desktop:prepare-close-summary', postFail.id, SOURCE), null)
+
+    harness.ownedCloseSummarySessions().add(postId)
+    harness.closeSummaryOwnerReasons().delete(postId)
+    let ownershipCalls = 0
+    harness.setCloseSummaryOwnershipHook(async id => {
+      ownershipCalls++
+      if (ownershipCalls === 2) {
+        harness.spawns.at(-1)!.emitExit()
+        return true
+      }
+      return harness.ownedCloseSummarySessions().has(id)
+    })
+    harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated before exit.' }))
+    assert.equal(await harness.request('desktop:prepare-close-summary', postFail.id, FORK), null)
+    harness.setCloseSummaryOwnershipHook(null)
+    await harness.request('desktop:close-tab', postFail.id)
+
+    // Empty result, thrown error with sensitive message, and 30 s timeout each log allowlisted reasons only.
+    const errors = await create('Diag Errors')
+    const errId = '66666666-6666-4666-8666-666666666666'
+    harness.ownedCloseSummarySessions().add(errId)
+    await store(errId)
+    harness.setCloseSummaryGenerator(async () => null)
+    assert.equal(await harness.request('desktop:prepare-close-summary', errors.id, SOURCE), null)
+    harness.setCloseSummaryGenerator(async () => { throw new Error('SECRET_TOKEN C:\\private\\leak.txt') })
+    assert.equal(await harness.request('desktop:prepare-close-summary', errors.id, FORK), null)
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const mockedTimeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => realTimeout(ms === 30_000 ? 50 : ms))
+    try {
+      harness.setCloseSummaryGenerator(signal => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }))
+      assert.equal(await harness.request('desktop:prepare-close-summary', errors.id, CODEX_FORK), null)
+    } finally { mockedTimeout.mock.restore() }
+
+    const beforeCancel = await readAppLog()
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:no-store-handle/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:unverified/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:exited-unverified/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:handle-query-failed/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): empty-or-unsupported/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): error/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): timeout/)
+    assert.doesNotMatch(beforeCancel, /secret|SECRET_TOKEN|leak\.db|leak\.txt/i)
+    const exitedMatches = beforeCancel.match(/Close summary unavailable \(codex\): ownership-unverified:exited-unverified/g) ?? []
+    assert.equal(exitedMatches.length, 2, 'logs exited-unverified on both pre- and post-generation checks')
+
+    // User cancel and late completion after cancel must not log any diagnostic line.
+    let started!: (signal: AbortSignal) => void
+    const waitStarted = new Promise<AbortSignal>(resolve => { started = resolve })
+    let releaseLate!: () => void
+    const lateGate = new Promise<void>(resolve => { releaseLate = resolve })
+    harness.setCloseSummaryGenerator(signal => {
+      started(signal)
+      return lateGate.then(() => ({ source: 'local', text: 'Late after cancel' }))
+    })
+    const canceled = harness.request('desktop:prepare-close-summary', errors.id, SOURCE)
+    const signal = await waitStarted
+    await harness.request('desktop:cancel-close-summary', SOURCE)
+    assert.equal(signal.aborted, true)
+    releaseLate()
+    assert.equal(await canceled, null)
+    assert.equal(await readAppLog(), beforeCancel)
+  } finally {
+    harness.setCloseSummaryOwnershipHook(null)
+    harness.closeSummaryOwnerReasons().clear()
     if (previousCodexHome === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previousCodexHome
   }

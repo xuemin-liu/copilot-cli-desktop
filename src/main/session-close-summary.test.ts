@@ -11,6 +11,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
+import {
+  runWindowsStoreProbeWithRetry,
+  WindowsProbeError,
+  type WindowsProbeErrorReason,
+} from './session-close-summary-windows-retry.js'
 
 const id = '12345678-1234-4234-8234-123456789012'
 const jsonl = (...entries: unknown[]): string => entries.map(entry => JSON.stringify(entry)).join('\n') + '\n'
@@ -561,4 +566,349 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+})
+
+test('Antigravity supports substantive slash tasks, ignores control commands, and separates goal usability from reply freshness', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-slash-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'antigravity-cli')
+  await mkdir(root)
+  const file = join(root, 'conversation_summaries.db')
+  const history = join(root, 'history.jsonl')
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
+  const signal = new AbortController().signal
+  const tokenOnly = '0123456789abcdef'.repeat(4)
+
+  // Substantive slash tasks fall back when the SQLite index is absent.
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/deliver-pr add close button', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/deliver-pr add close button' })
+
+  // One-shot prompt-bearing `/model <model-id> <prompt>` is substantive, including prompts ending in a tier word.
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high fix tests', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high fix tests' })
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high set priority (high)', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high set priority (high)' })
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high run checks (fast)', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high run checks (fast)' })
+
+  // Bare slash, model-selection-only, and non-task control commands produce no fallback summary.
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/compact', timestamp: 10 },
+    { conversationId: id, display: '/model', timestamp: 11 },
+    { conversationId: id, display: '/model gemini-4-neon-high', timestamp: 12 },
+    { conversationId: id, display: '/model Gemini Neon (High)', timestamp: 13 },
+    { conversationId: id, display: '/add-dir /tmp/extra', timestamp: 14 },
+    { conversationId: id, display: '/open notes.md', timestamp: 15 },
+    { conversationId: id, display: '/credentials list', timestamp: 16 },
+    { conversationId: id, display: '/creds status', timestamp: 17 },
+    { conversationId: id, display: '/plugin install demo', timestamp: 18 },
+    { conversationId: id, display: '/plugins list', timestamp: 19 },
+    { conversationId: id, display: '/skills list', timestamp: 20 },
+  ))
+  assert.equal(await generateCloseSummary('antigravity', id, launch, signal), null)
+
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`
+      CREATE TABLE conversation_summaries(conversation_id TEXT, last_user_input_time TEXT, last_user_input_step_index INTEGER);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
+        user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
+    `)
+    const setSummary = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)')
+    const clearFts = db.prepare('DELETE FROM conversations_fts')
+    const put = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)')
+    const chunk = (index: number, user: string, agent: string, userOffsets: number[][], agentOffsets: number[][]) =>
+      put.run(id, index, user, agent, Buffer.from(JSON.stringify(userOffsets)), Buffer.from(JSON.stringify(agentOffsets)))
+
+    // Control commands after an indexed turn do not invalidate a fresh reply.
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.025Z', -1)
+    chunk(0, 'Fix login.\n', 'Login is fixed.\n', [[0, 0]], [[1, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high', timestamp: 40 },
+      { conversationId: id, display: '/model Gemini Neon (High)', timestamp: 41 },
+      { conversationId: id, display: '/add-dir /tmp', timestamp: 42 },
+      { conversationId: id, display: '/open src/main.ts', timestamp: 43 },
+      { conversationId: id, display: '/credentials list', timestamp: 44 },
+      { conversationId: id, display: '/creds status', timestamp: 45 },
+      { conversationId: id, display: '/plugin list', timestamp: 46 },
+      { conversationId: id, display: '/plugins', timestamp: 47 },
+      { conversationId: id, display: '/skills list', timestamp: 48 },
+      { conversationId: id, display: '/compact', timestamp: 49 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login. · Latest reply — Login is fixed.' })
+
+    // Plain-then-slash follow-up vetoes a stale indexed reply while preserving firstGoal.
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/review-pr 42', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high set priority (high)', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high run checks (fast)', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+
+    // Sole slash turn with -1 sentinel keeps the indexed reply, while slash-then-slash follow-up vetoes it.
+    clearFts.run()
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.025Z', -1)
+    chunk(0, 'Expanded skill prompt for PR delivery.\n', 'Opened PR 675.\n', [[0, 0]], [[1, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: '/deliver-pr add close button', timestamp: 20 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Expanded skill prompt for PR delivery. · Latest reply — Opened PR 675.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: '/deliver-pr add close button', timestamp: 20 },
+      { conversationId: id, display: '/deliver-pr implement suggested fixes', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: '/deliver-pr add close button' })
+
+    // Order (a): token-only first prompt followed by a valid prompt skips [REDACTED] and returns the valid goal.
+    clearFts.run()
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.050Z', 1)
+    const firstStep = tokenOnly + '\n'
+    const secondStep = 'Repair the login flow.\n'
+    chunk(0, firstStep + secondStep, 'Login flow repaired.\n',
+      [[0, 0], [1, Buffer.byteLength(firstStep)]], [[2, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: tokenOnly, timestamp: 20 },
+      { conversationId: id, display: 'Repair the login flow.', timestamp: 30 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Repair the login flow. · Latest reply — Login flow repaired.' })
+
+    // Order (b): valid indexed turn followed by a newer token-only prompt vetoes the stale reply while keeping the valid goal.
+    clearFts.run()
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.025Z', -1)
+    chunk(0, 'Repair the login flow.\n', 'Initial fix ready.\n', [[0, 0]], [[1, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Repair the login flow.', timestamp: 20 },
+      { conversationId: id, display: tokenOnly, timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Repair the login flow.' })
+  } finally { db.close() }
+})
+
+test('Antigravity keeps disjoint head and tail reads on a 2.1 MiB history file without double-counting the sole prompt', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-overlap-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'antigravity-cli')
+  await mkdir(root)
+  const file = join(root, 'conversation_summaries.db')
+  const history = join(root, 'history.jsonl')
+  const other = '32345678-1234-4234-8234-123456789012'
+  const prompt = 'Prompt in overlap band.'
+  // Total file size ~2.1 MiB so start (~100 KiB) < prompt offset (~160 KiB) < MAX_HEAD (256 KiB).
+  const prefix = jsonl({ conversationId: other, display: 'x'.repeat(160 * 1024), timestamp: 1 })
+  const target = jsonl({ conversationId: id, display: prompt, timestamp: 20 })
+  const suffix = jsonl({ conversationId: other, display: 'y'.repeat(1980 * 1024), timestamp: 30 })
+  await writeFile(history, prefix + target + suffix)
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`
+      CREATE TABLE conversation_summaries(conversation_id TEXT, last_user_input_time TEXT, last_user_input_step_index INTEGER);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
+        user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
+    `)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(id, '1970-01-01T00:00:00.025Z', -1)
+    db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)').run(
+      id, 0, prompt + '\n', 'Overlap reply.\n', Buffer.from(JSON.stringify([[0, 0]])), Buffer.from(JSON.stringify([[1, 0]])),
+    )
+  } finally { db.close() }
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, new AbortController().signal),
+    { source: 'local', text: 'Prompt in overlap band. · Latest reply — Overlap reply.' })
+
+  // Truncated >2.25 MiB history where the original goal is in the unread middle and the tail has only an unusable follow-up
+  // still preserves the usable indexed goal while suppressing the stale reply.
+  const headFiller = jsonl({ conversationId: other, display: 'h'.repeat(300 * 1024), timestamp: 1 })
+  const middleGoal = jsonl({ conversationId: id, display: prompt, timestamp: 20 })
+  const tailFiller = jsonl({ conversationId: other, display: 't'.repeat(2100 * 1024), timestamp: 30 })
+  for (const unusableFollowUp of ['```ts\nconst x = 1\n```', '0123456789abcdef'.repeat(4)]) {
+    const tailFollowUp = jsonl({ conversationId: id, display: unusableFollowUp, timestamp: 50 })
+    await writeFile(history, headFiller + middleGoal + tailFiller + tailFollowUp)
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, new AbortController().signal),
+      { source: 'local', text: prompt })
+  }
+})
+
+test('Antigravity retries transient SQLite busy locks within budget and aborts promptly during backoff', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-lock-'))
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill()
+      await exited
+    }))
+    await rm(home, { recursive: true, force: true })
+  })
+  const root = join(home, 'antigravity-cli')
+  await mkdir(root)
+  const file = join(root, 'conversation_summaries.db')
+  const history = join(root, 'history.jsonl')
+  await writeFile(history, jsonl({ conversationId: id, display: 'Lock test goal.', timestamp: 20 }))
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE conversation_summaries(conversation_id TEXT, last_user_input_time TEXT, last_user_input_step_index INTEGER);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
+        user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
+    `)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(id, '1970-01-01T00:00:00.025Z', -1)
+    db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)').run(
+      id, 0, 'Lock test goal.\n', 'Lock test reply.\n', Buffer.from(JSON.stringify([[0, 0]])), Buffer.from(JSON.stringify([[1, 0]])),
+    )
+  } finally { db.close() }
+
+  const lockerScript = [
+    'const { DatabaseSync } = require("node:sqlite")',
+    'const db = new DatabaseSync(process.argv[1])',
+    'db.exec("PRAGMA journal_mode = WAL; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")',
+    'process.stdout.write("locked\\n")',
+    'process.stdin.setEncoding("utf8")',
+    'process.stdin.on("data", chunk => {',
+    '  const ms = Number(chunk.trim())',
+    '  if (Number.isFinite(ms)) setTimeout(() => { db.exec("COMMIT"); db.close(); process.exit(0) }, ms)',
+    '})',
+    'setInterval(() => {}, 1000)',
+  ].join('\n')
+  const spawnLocker = async () => {
+    const child = spawn(process.execPath, ['-e', lockerScript, file], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
+    children.push(child)
+    await Promise.race([
+      once(child.stdout!, 'data'),
+      once(child, 'exit').then(() => { throw new Error('SQLite locker exited early') }),
+    ])
+    return child
+  }
+
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
+  const locker = await spawnLocker()
+  // Confirm a single 50 ms read attempt fails with SQLITE_BUSY while locked.
+  let singleAttemptErrcode: number | undefined
+  const probeDb = new DatabaseSync(file, { readOnly: true, timeout: 50 })
+  try {
+    probeDb.prepare('SELECT 1 FROM conversation_summaries LIMIT 1').get()
+  } catch (error) {
+    singleAttemptErrcode = (error as { errcode?: number }).errcode
+  } finally { probeDb.close() }
+  assert.equal((singleAttemptErrcode ?? 0) & 0xff, 5)
+
+  // Release after 140 ms (> 50 ms single timeout, < 500 ms retry budget) and verify full indexed summary succeeds.
+  const lockerExited = once(locker, 'exit')
+  locker.stdin!.write('140\n')
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, AbortSignal.timeout(5_000)),
+    { source: 'local', text: 'Lock test goal. · Latest reply — Lock test reply.' })
+  await lockerExited
+
+  // Hold lock indefinitely and verify aborting cancels promptly instead of waiting out the full retry budget.
+  const longLocker = await spawnLocker()
+  const controller = new AbortController()
+  const started = Date.now()
+  setTimeout(() => controller.abort(), 70)
+  await assert.rejects(generateCloseSummary('antigravity', id, launch, controller.signal), { name: 'AbortError' })
+  assert.ok(Date.now() - started < 400, 'abort during SQLite busy retry should cancel promptly')
+  longLocker.kill()
+})
+
+test('Windows ownership probe retry discards partial IDs on transient churn and never retries deterministic failures', () => {
+  // Transient failure on a descendant after an earlier match discards attempt-1 IDs and succeeds on attempt 2.
+  let attempts = 0
+  const recovered = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => true,
+    runAttempt: attempt => {
+      attempts++
+      const partial = new Set(['stale-partial-id'])
+      if (attempt === 0) throw new WindowsProbeError('handle-query-failed', 'transient handle churn')
+      partial.clear()
+      return ['verified-id']
+    },
+  })
+  assert.equal(attempts, 2)
+  assert.deepEqual(recovered, { ids: ['verified-id'] })
+
+  // Ambiguous second pass returns both IDs (preserving fail-closed ownership rejection).
+  const ambiguous = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => true,
+    runAttempt: attempt => {
+      if (attempt === 0) throw new WindowsProbeError('handle-query-failed', 'transient handle churn')
+      return ['id-a', 'id-b']
+    },
+  })
+  assert.deepEqual(ambiguous, { ids: ['id-a', 'id-b'] })
+
+  // Owner exit before retry returns empty immediately without retrying.
+  let alive = true
+  let exitedAttempts = 0
+  const exited = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => alive,
+    runAttempt: () => {
+      exitedAttempts++
+      alive = false
+      throw new WindowsProbeError('handle-query-failed', 'handle churn as owner exited')
+    },
+  })
+  assert.equal(exitedAttempts, 1)
+  assert.deepEqual(exited, { ids: [], reason: 'owner-exited' })
+
+  // Deterministic limits never retry.
+  const deterministic: WindowsProbeErrorReason[] = [
+    'too-many-handles', 'too-many-descendants', 'process-open-failed', 'root-resolve-failed',
+  ]
+  for (const reason of deterministic) {
+    let tries = 0
+    const result = runWindowsStoreProbeWithRetry({
+      isOwnerAlive: () => true,
+      runAttempt: () => {
+        tries++
+        throw new WindowsProbeError(reason, 'deterministic limit')
+      },
+    })
+    assert.equal(tries, 1, `${reason} should not retry`)
+    assert.deepEqual(result, { ids: null, reason })
+  }
+
+  // Repeated transient failures stop after one retry.
+  let exhaustedTries = 0
+  const exhausted = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => true,
+    runAttempt: () => {
+      exhaustedTries++
+      throw new WindowsProbeError('handle-query-failed', 'persistent churn')
+    },
+  })
+  assert.equal(exhaustedTries, 2)
+  assert.deepEqual(exhausted, { ids: null, reason: 'handle-query-failed' })
 })

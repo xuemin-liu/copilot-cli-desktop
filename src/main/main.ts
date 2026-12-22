@@ -12616,61 +12616,128 @@ function takeCloseSummary(tabId: string, token: string | undefined, sender?: Clo
   return request.ready?.preview.token === token ? request.ready : undefined
 }
 
-async function verifyDiscoveredCloseSummary(session: PtySession, cli: 'codex' | 'antigravity', sessionId: string, signal?: AbortSignal): Promise<boolean> {
+const ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS = new Set([
+  'handle-query-failed', 'too-many-handles', 'too-many-descendants', 'process-open-failed',
+  'root-resolve-failed', 'probe-timeout', 'probe-queue-full', 'helper-exited',
+  'owner-exited', 'no-store-handle', 'multiple-store-handles', 'store-id-mismatch',
+  'invalid-pid', 'unsupported-platform', 'probe-error', 'exited-unverified',
+  'ambiguous', 'session-changed', 'unverified',
+])
+
+function safeCloseSummaryOwnershipDetail(detail: string | undefined): string {
+  return detail && ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS.has(detail) ? detail : 'unverified'
+}
+
+async function verifyDiscoveredCloseSummary(
+  session: PtySession,
+  cli: 'codex' | 'antigravity',
+  sessionId: string,
+  signal?: AbortSignal,
+  onDetail?: (detail: string) => void,
+): Promise<boolean> {
   const launch = session.closeSummaryLaunch
-  if (!launch || signal?.aborted || ambiguousCloseSummarySessions.has(session) || session.lastSessionId !== sessionId) return false
+  if (signal?.aborted) return false
+  if (!launch || session.lastSessionId !== sessionId) { onDetail?.('session-changed'); return false }
+  if (ambiguousCloseSummarySessions.has(session)) { onDetail?.('ambiguous'); return false }
   const pid = session.processId
   // After /exit the process can no longer supply evidence. Use only an ID this very PTY proved while it was running.
-  if (!session.acceptsInput) return pid === null && verifiedCloseSummaryIds.get(session) === sessionId
-  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal)
-  if (signal?.aborted || !session.acceptsInput || session.processId !== pid || session.lastSessionId !== sessionId
-    || ambiguousCloseSummarySessions.has(session)) return false
+  if (!session.acceptsInput) {
+    const verified = pid === null && verifiedCloseSummaryIds.get(session) === sessionId
+    if (!verified) onDetail?.('exited-unverified')
+    return verified
+  }
+  let probeDetail: string | undefined
+  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal, reason => { probeDetail ??= reason })
+  if (signal?.aborted) return false
+  if (!session.acceptsInput) { onDetail?.('exited-unverified'); return false }
+  if (session.processId !== pid || session.lastSessionId !== sessionId) { onDetail?.('session-changed'); return false }
+  if (ambiguousCloseSummarySessions.has(session)) { onDetail?.('ambiguous'); return false }
   if (owns) {
     verifiedCloseSummaryIds.set(session, sessionId)
     for (const [tabId, tab] of managedTabs) {
       if (tab.session === session && unverifiedSwitchSources.delete(tabId)) persistProfileTabs()
     }
+  } else {
+    verifiedCloseSummaryIds.delete(session)
+    onDetail?.(safeCloseSummaryOwnershipDetail(probeDetail))
   }
-  else verifiedCloseSummaryIds.delete(session)
   return owns
 }
 
-async function matchesCloseSummarySession(request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>, signal?: AbortSignal): Promise<boolean> {
+async function matchesCloseSummarySession(
+  request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>,
+  signal?: AbortSignal,
+  onReason?: (reason: string) => void,
+): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
-  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId
-    || ambiguousCloseSummarySessions.has(session)) return false
+  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) {
+    onReason?.('session-changed')
+    return false
+  }
+  if (ambiguousCloseSummarySessions.has(session)) {
+    onReason?.('ownership-unverified:ambiguous')
+    return false
+  }
   if (!tab.cli && session.acceptsInput) {
     await session.refreshSessionRecords()
-    if (!session.sessionBindingReady || session.sessionBindingPending) return false
+    if (!session.sessionBindingReady || session.sessionBindingPending) {
+      onReason?.('session-changed')
+      return false
+    }
   }
   if (discoveredCloseSummarySessions.has(session)) {
-    if ((tab.cli !== 'codex' && tab.cli !== 'antigravity')
-      || !await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal)) return false
+    if (tab.cli !== 'codex' && tab.cli !== 'antigravity') {
+      onReason?.('session-changed')
+      return false
+    }
+    let detail: string | undefined
+    if (!await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal, value => { detail ??= value })) {
+      if (!signal?.aborted) onReason?.(`ownership-unverified:${safeCloseSummaryOwnershipDetail(detail)}`)
+      return false
+    }
   }
-  return session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
+  const matches = session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
     && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
+  if (!matches) onReason?.('session-changed')
+  return matches
 }
 
 async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
   cancelCloseSummaryForSender(sender)
-  if (sender.isDestroyed()) return null
+  if (sender.isDestroyed() || shuttingDown()) return null
   const tab = tabsState.tabs.find(tab => tab.id === tabId)
+  if (!tab) return null
   const session = managedTabs.get(tabId)?.session
   const launch = session?.closeSummaryLaunch
-  if (!tab || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
-    || shuttingDown() || configWritesBlocked) return null
+  const cli = tab.cli ?? 'copilot'
+  if (!session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
+    || configWritesBlocked) {
+    const reason = session && ambiguousCloseSummarySessions.has(session) ? 'ownership-unverified:ambiguous' : 'not-eligible'
+    void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
+    return null
+  }
   const request: CloseSummaryRequest = { sender, tabId, requestId, controller: new AbortController() }
   closeSummaryRequests.set(sender, request)
-  const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
+  const timeout = AbortSignal.timeout(30_000)
+  const signal = AbortSignal.any([request.controller.signal, timeout])
+  const isSuppressed = () =>
+    request.controller.signal.aborted || closeSummaryRequests.get(sender) !== request || sender.isDestroyed() || shuttingDown()
+  const reportUnavailable = (reason: string) => {
+    if (isSuppressed()) return
+    void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
+  }
   try {
     if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
       await session.refreshDiscoveredSessionId(signal)
     }
+    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
+    if (isSuppressed()) return null
     const sessionId = session.lastSessionId
-    if (signal.aborted || managedTabs.get(tabId)?.session !== session || !isForkSessionId(sessionId)) return null
+    if (managedTabs.get(tabId)?.session !== session) { reportUnavailable('session-changed'); return null }
+    if (!isForkSessionId(sessionId)) { reportUnavailable('no-session-id'); return null }
     const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
-    if (!nativeKey) return null
+    if (!nativeKey) { reportUnavailable('not-eligible'); return null }
     const catalogId = desktopCatalogId(tab)
     const target: CloseSummaryTarget = {
       tabId, catalogId, nativeKey, sessionId, session,
@@ -12679,15 +12746,28 @@ async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, re
     const archive = desktopSessionArchive()
     const inherited = archive.closed.find(row => catalogNativeKey(row.tab) === nativeKey)
     const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
-    if (!await matchesCloseSummarySession(target, signal)) return null
+    let matchReason: string | undefined
+    if (!await matchesCloseSummarySession(target, signal, reason => { matchReason ??= reason })) {
+      reportUnavailable(timeout.aborted ? 'timeout' : (matchReason ?? 'session-changed'))
+      return null
+    }
     signal.throwIfAborted()
-    const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
-    if (!summary || !await matchesCloseSummarySession(target, signal)) return null
-    if (closeSummaryRequests.get(sender) !== request || sender.isDestroyed() || signal.aborted) return null
+    const summary = await generateCloseSummary(cli, sessionId, launch, signal)
+    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
+    if (isSuppressed()) return null
+    if (!summary) { reportUnavailable('empty-or-unsupported'); return null }
+    matchReason = undefined
+    if (!await matchesCloseSummarySession(target, signal, reason => { matchReason ??= reason })) {
+      reportUnavailable(timeout.aborted ? 'timeout' : (matchReason ?? 'session-changed'))
+      return null
+    }
+    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
+    if (isSuppressed() || signal.aborted) return null
     const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
     request.ready = { ...target, preview }
     return preview
   } catch {
+    reportUnavailable(timeout.aborted ? 'timeout' : 'error')
     return null
   } finally {
     if (!request.ready) cancelCloseSummary(request)
