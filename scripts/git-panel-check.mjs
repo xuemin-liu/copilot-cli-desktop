@@ -174,7 +174,7 @@ if (!process.versions.electron) {
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
       snapshotDirectory: copies,
       trash: async absolute => { await rename(absolute, join(bin, `${Date.now()}-${absolute.split(/[\\\\/]/).pop()}`)) },
-      getRuntime: async () => ({ executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: join(directory, 'no-hooks') }) }),
+      getRuntime: async () => ({ executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(directory, 'no-hooks') }) }),
       trustStore: new GitTrustStore(join(directory, 'git-trust.json')),
       resolveProject: id => id === PROFILE ? workspace : null,
       onChanged: (_subscriber, profileId, view) => { if (window && !window.isDestroyed()) window.webContents.send('desktop:git-changed', { profileId, view }) },

@@ -928,6 +928,32 @@ const hookFile = (project: string, name: string, body: string): void => {
   writeFileSync(join(project, '.git', 'hooks', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
 }
 
+shardedTest('configured hooks need trust and commit approval and stay off during staging', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'one\n' })
+    writeFileSync(join(project, 'a.txt'), 'edited\n')
+    f.plain(project, 'config', 'hook.Check.event', 'post-index-change')
+    f.plain(project, 'config', '--add', 'hook.Check.event', 'pre-commit')
+    f.plain(project, 'config', 'hook.Check.command', 'echo ran >> marker')
+  })
+  const marker = join(h.project, 'marker')
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  assert.equal(repo.state, 'needs-review')
+  assert.equal(repoAt(await h.service.trust(SUBSCRIBER, PROFILE, repo.id, repo.configHash!), '.')?.state, 'ready')
+  const status = () => h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const before = await status()
+  const staged = await h.service.stage(SUBSCRIBER, PROFILE, repo.id, [idOf(before, 'a.txt')], before.generation)
+  assert.ok(staged.ok)
+  const current = await status()
+  const asked = await h.service.commit(SUBSCRIBER, PROFILE, repo.id, 'first', current.generation, null)
+  assert.equal(asked.reason, 'hooks-need-approval')
+  assert.deepEqual(asked.hooks, ['post-index-change (configured "Check")', 'pre-commit (configured "Check")'])
+  assert.equal(existsSync(marker), false)
+  const approved = await h.service.commit(SUBSCRIBER, PROFILE, repo.id, 'first', current.generation, asked.hooksHash)
+  assert.ok(approved.ok, approved.message)
+  if (git && (git.version.major > 2 || git.version.minor >= 54)) assert.ok(existsSync(marker))
+})
+
 shardedTest('hooks a commit would run need approval of their exact contents, once per change', { skip }, async (t) => {
   const marker = join(tmpdir(), `git-hook-${process.pid}.marker`)
   rmSync(marker, { force: true })

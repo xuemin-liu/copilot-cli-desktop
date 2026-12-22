@@ -88,7 +88,7 @@ export function GitCommitBox(props: GitCommitBoxProps): JSX.Element {
       {hooks && (
         <div className="git-hooks" role="alertdialog" aria-label="Approve repository hooks">
           <p><strong>This repository has hooks that {amending ? 'an amend' : 'a commit'} would run:</strong> {hooks.map(name => formatReviewText(name)).join(', ')}.</p>
-          <p>Hooks are programs in the repository&rsquo;s hooks folder, and a commit runs them with your permissions. Allow them only if you recognise them. You will be asked again if any of them changes.</p>
+          <p>Hooks run with your permissions. Allow only hooks you recognise. Changes to hook files or Git hook settings require approval again. For configured hooks, approval covers the command text. Git can run an updated external program without asking again.</p>
           <div className="git-hooks-actions">
             <button type="button" className="primary-button" onClick={props.onApproveHooks}>{amending ? 'Allow these hooks and amend' : 'Allow these hooks and commit'}</button>
             <button type="button" onClick={props.onDismissHooks}>{amending ? 'Don\u2019t amend' : 'Don\u2019t commit'}</button>

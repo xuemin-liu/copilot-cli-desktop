@@ -961,7 +961,7 @@ test('prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, and inspectR
     execFileSync(gitExe.path, ['commit', '-q', '-m', 'round-1'], { cwd: repo, env: gitEnv })
     const head1Sha = execFileSync(gitExe.path, ['rev-parse', 'HEAD'], { cwd: repo, env: gitEnv, encoding: 'utf8' }).trim()
 
-    const runner = new GitRunner({ gitPath: gitExe.path, hooksDirectory: hooks, baseEnvironment: gitEnv })
+    const runner = new GitRunner({ gitPath: gitExe.path, gitVersion: gitExe.version, hooksDirectory: hooks, baseEnvironment: gitEnv })
 
     // Unpushed local-only commits are rejected before launching reviewers:
     const unpushedArea = await makeReviewerArea(planReviewerArea(join(dir, 'areas')))

@@ -90,7 +90,7 @@ async function gitRuntime() {
   const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
-  return { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: hooks }) }
+  return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
 }
 // Preserve the originating request across GitService's per-repository write queue.
 const discardId = new AsyncLocalStorage<number>()
