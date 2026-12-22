@@ -829,12 +829,12 @@ export function App(): JSX.Element {
   }, [closeConfirm, state.tabs])
 
   useEffect(() => {
-    if (closeConfirm !== null || !pendingCloseFocusRef.current) return
+    if (closeConfirm !== null || switchSourceId !== null || !pendingCloseFocusRef.current) return
     const target = pendingCloseFocusRef.current
     pendingCloseFocusRef.current = null
     if (anyModalOpenRef.current) return
     restoreCloseDialogFocus(target)
-  }, [closeConfirm])
+  }, [closeConfirm, switchSourceId])
 
   const sessionShortcut = useCallback((key: 'w' | 't'): void => {
     if (shortcutsBlocked()) return
@@ -1156,11 +1156,9 @@ export function App(): JSX.Element {
       {packDialog}
       {switchSourceId && <SwitchAgentDialog key={switchSourceId} tabId={switchSourceId}
         atLimit={openRegularTabCount >= state.maxSessionTabs} onClose={result => {
+          if (!result) pendingCloseFocusRef.current = { tabId: switchSourceId, source: 'sidebar' }
           setSwitchSourceId(null)
-          if (!result) {
-            restoreCloseDialogFocus({ tabId: switchSourceId, source: 'sidebar' })
-            return
-          }
+          if (!result) return
           setFocusedPeekTabId(null)
           setAgentSwitch({ ...result, sourceId: switchSourceId })
           requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())
