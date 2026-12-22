@@ -52,10 +52,10 @@ interface Relay {
 
 const refuse = (message: string): GuestResponse => ({ ok: false, message })
 
-/** What `next` waits: below the helper's own request timeout, so an idle poll answers instead of failing. */
 /** The start's answers that wait for the identical command: nothing failed yet. */
-const NATIVE_START_PENDING = /^(?:Nothing was started yet|The call was cancelled|The meeting of this invitation is still starting)/
+const NATIVE_START_PENDING = /^(?:Nothing was started yet|The call was cancelled)/
 
+/** What `next` waits: below the helper's own request timeout, so an idle poll answers instead of failing. */
 export const NATIVE_NEXT_WAIT_SECONDS = 25
 
 export const NATIVE_HOST_ENDED = 'This local review ended with its conversation. Start a new one from a new /review-and-fix-local request.'
@@ -89,7 +89,7 @@ export class NativeLocalHosts {
   }
 
   /** The guest deps as this relay's seat gets them. `nativeLocalHost` exists nowhere else. */
-  private hostDeps(tabId: string, signal: AbortSignal | undefined): GuestDeps {
+  private hostDeps(tabId: string): GuestDeps {
     const deps = this.deps
     return {
       ...deps,
@@ -102,7 +102,7 @@ export class NativeLocalHosts {
         // The question is shared by every identical call waiting on it, so its answer stands while the seat's start is
         // pending and the conversation live, whatever became of the call that first asked (wanted() counts the waiters).
         const current = (): boolean => this.live(tabId, seat) && this.relays.get(tabId)?.starting?.seat === seat
-        if (!local || signal?.aborted || !current() || !wanted()) return 'denied'
+        if (!local || !current() || !wanted()) return 'denied'
         const answer = await this.options.askSharing(tabId, seat, local, wanted, current)
         // A "no" ends this start however the call that asked fared (answered, timed out, disconnected): the tab must
         // not stay taken by a start nobody will finish. Only this seat's start, and only while it is still the pending one.
@@ -152,13 +152,15 @@ export class NativeLocalHosts {
       delete relay.seat
     }
     const { seat } = relay.starting
-    const result = await handleGuestRequest(this.mailbox, this.hostDeps(tabId, signal), seat, 'start',
+    // Capture this before waiting. By the time a waiter wakes, the owner may have timed out
+    // with a sharing question still open. Only the owner decides what happens to the seat.
+    const waiting = this.mailbox.startRunning(seat.id)
+    const result = await handleGuestRequest(this.mailbox, this.hostDeps(tabId), seat, 'start',
       { topic: request.topic, text: request.text, localReview: local }, signal, 'helper')
-    // An identical call that waited on this one already opened the meeting and started its reviewers.
-    if (this.relays.get(tabId) === relay && relay.seat === seat) return result
+    if (waiting) return result
     const mine = this.relays.get(tabId) === relay && relay.starting?.seat === seat
     if (!result.ok || !seat.meetingId) {
-      // An answer still to come (a question on the person's screen, a read, another call's start) waits for the
+      // An answer still to come (a question on the person's screen or a read) waits for the
       // identical command, as its message says. Anything else, the person's "Don't allow" above all, ends this start,
       // so the tab is free again.
       const pending = seat.closed === null && (!!signal?.aborted || this.mailbox.startRunning(seat.id) || NATIVE_START_PENDING.test(result.message))
@@ -208,7 +210,7 @@ export class NativeLocalHosts {
       }
       fields = { name: show.name, round: show.round, offset: show.offset, ...(show.verifySnapshot !== undefined ? { verifySnapshot: show.verifySnapshot } : {}) }
     } else if (command === 'round') {
-      if (!open) return handleGuestRequest(this.mailbox, this.hostDeps(tabId, signal), seat, 'status', {}, signal, 'helper')
+      if (!open) return handleGuestRequest(this.mailbox, this.hostDeps(tabId), seat, 'status', {}, signal, 'helper')
       if (!validWslLocalReview(request.localReview)) return refuse('Each local review round needs a fresh descriptor: round -File <answer.md> -LocalReview <descriptor.json>.')
       if (selectionKey(request.localReview) !== relay.selection) return refuse('The selected new files changed. Keep the approved selection, or end this review and start a new one.')
       fields = { text: request.text ?? '', localReview: request.localReview }
@@ -217,7 +219,7 @@ export class NativeLocalHosts {
     } else if (command === 'propose-close') fields = { text: request.text ?? '' }
     else if (command === 'retry-reviewer') fields = { seatId: request.seatId ?? '' }
     else if (command === 'next') fields = { wait: NATIVE_NEXT_WAIT_SECONDS }
-    const result = await handleGuestRequest(this.mailbox, this.hostDeps(tabId, signal), seat, command, fields, signal, 'helper')
+    const result = await handleGuestRequest(this.mailbox, this.hostDeps(tabId), seat, command, fields, signal, 'helper')
     if (seat.closed !== null) this.options.changed()
     return result
   }
