@@ -173,14 +173,35 @@ test('whole-line header scanning preserves structured objects, query strings, an
     sanitizedText('{"Cookie":{"a":"secret1"},"Accept":"application/json"}'),
     '{"Cookie":[redacted],"Accept":"application/json"}',
   )
+  // Punctuated/spaced JSON sibling keys and headers embedded inside JSON string values preserve sibling boundaries.
+  assert.equal(
+    sanitizedText('{"Cookie":null,"http.status":401,"Authorization":\n  "Basic exampleHidden"}'),
+    '{"Cookie":[redacted],"http.status":401,"Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"Cookie":null,"request id":1,"password":\n  "mysecret"}'),
+    '{"Cookie":[redacted],"request id":1,"password":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Cookie: a=one; sid=secret2","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"Cookie: [redacted]","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Authorization: Digest username=\\"alice\\", response=\\"secret\\"","status":401}'),
+    '{"message":"Authorization: [redacted]","status":401}',
+  )
 
-  // Empty header lines and newline handoffs (LF and CRLF).
+  // Empty header lines and newline handoffs (LF and CRLF, including compact headers without space after colon).
   assert.equal(sanitizedText('Authorization:\nAccept: application/json'), 'Authorization:\nAccept: application/json')
   assert.equal(sanitizedText('Authorization:\r\nAccept: application/json'), 'Authorization:\r\nAccept: application/json')
   assert.equal(sanitizedText('Authorization:\n"Accept": "application/json"'), 'Authorization:\n"Accept": "application/json"')
   assert.equal(sanitizedText('Authorization:\n"Cookie": "a=1; b=secret2"'), 'Authorization:\n"Cookie": [redacted]')
   assert.equal(sanitizedText('X-Api-Key:\r\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\r\nAuthorization: [redacted]')
   assert.equal(sanitizedText('X-Api-Key:\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\nAuthorization: [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nAuthorization:Basic exampleHidden'), 'X-Api-Key:\r\nAuthorization:[redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nCookie:a=one; sid=exampleHidden'), 'X-Api-Key:\r\nCookie:[redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nSet-Cookie:sid=exampleHidden; Path=/'), 'X-Api-Key:\r\nSet-Cookie:[redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nProxy-Authorization:Basic exampleHidden'), 'X-Api-Key:\r\nProxy-Authorization:[redacted]')
 
   // Next-line values (including base64 = padding, folded headers, assignments, and colon values under generic fields).
   assert.equal(sanitizedText('password:\n  MySecret123='), 'password:\n  [redacted]')
