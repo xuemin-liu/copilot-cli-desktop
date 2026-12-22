@@ -653,3 +653,137 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('combined conflict diffs withhold content instead of exposing multiline private keys', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-combined-diff-'))
+  try {
+    const fx = makeFixture(dir)
+    const combinedDiffText = [
+      'diff --cc src/app.ts',
+      'index 1111111,2222222..3333333',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@@ -1,4 -1,4 +1,9 @@@',
+      '  -----BEGIN PRIVATE KEY-----',
+      '++<<<<<<< HEAD',
+      ' +SYNTHETIC_CONFLICT_PAYLOAD_A',
+      '++=======',
+      '+ SYNTHETIC_CONFLICT_PAYLOAD_B',
+      '++>>>>>>> feature',
+      '  -----END PRIVATE KEY-----',
+    ].join('\n')
+    const conflictDeps: GitDiffNotesDeps = {
+      ...fx.deps,
+      readRepoStatus: async (_p, _s, repoId) => ({
+        repoId,
+        generation: 1,
+        summary: {
+          id: repoId, name: 'demo', relativePath: '.', folder: '/repo/demo', kind: 'project', state: 'ready',
+          branch: 'main', detached: false, merging: true, worktreeOf: null, upstream: null, ahead: 0, behind: 0,
+          changeCount: 1, generation: 1, headOid: 'a'.repeat(40), error: null, reviewItems: [], configHash: null, resolver: null,
+        },
+        truncated: false,
+        totalEntries: 1,
+        staged: [],
+        unstaged: [],
+        untracked: [],
+        conflicted: [{ id: 'e1-u', path: 'src/app.ts', originalPath: null, kind: 'unmerged', index: 'U', worktree: 'U', isDirectory: false, submodule: false }],
+      }),
+      readRepoDiff: async () => ({
+        entryId: 'e1-u',
+        path: 'src/app.ts',
+        kind: 'text',
+        text: combinedDiffText,
+        truncated: false,
+        added: 4,
+        deleted: 0,
+      }),
+    }
+    const svc = new GitDiffNotesService(conflictDeps)
+    svc.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    const cur = await svc.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
+      sensitive: boolean; diff: string | null
+    }
+    assert.equal(cur.sensitive, true)
+    assert.equal(cur.diff, null)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('restoring previously removed lines does not re-anchor an unanchored note over an existing anchored note', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-restore-overlap-'))
+  try {
+    const fx = makeFixture(dir)
+    const twoLineDiff = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,2 +1,2 @@',
+      '+const first = 1',
+      '+const second = 2',
+    ].join('\n')
+    const oneLineDiff = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,2 +1,1 @@',
+      '+const first = 1',
+    ].join('\n')
+
+    fx.setDiff(twoLineDiff)
+    fx.service.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    const cur1 = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string }
+    const addA = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur1.contextId,
+      notes: [{ side: 'new', startLine: 1, endLine: 2, body: 'Note A on lines 1-2' }],
+    }) as { added: Array<{ id: string }> }
+    const noteAId = addA.added[0]!.id
+
+    // Remove line 2 -> Note A becomes unanchored.
+    fx.setDiff(oneLineDiff)
+    const cur2 = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
+      contextId: string; notes: Array<{ id: string; unanchored?: boolean }>
+    }
+    assert.equal(cur2.notes.find(n => n.id === noteAId)?.unanchored, true)
+
+    // Add Note B on line 1 while Note A is unanchored.
+    const addB = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur2.contextId,
+      notes: [{ side: 'new', startLine: 1, endLine: 1, body: 'Note B on line 1' }],
+    }) as { added: Array<{ id: string }> }
+    const noteBId = addB.added[0]!.id
+
+    // Restore line 2 -> Note B must keep its anchor and Note A must stay unanchored rather than overlapping Note B.
+    fx.setDiff(twoLineDiff)
+    const afterRestore = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+    const noteA = afterRestore.notes.find(n => n.id === noteAId)!
+    const noteB = afterRestore.notes.find(n => n.id === noteBId)!
+    assert.equal(noteB.unanchored, false)
+    assert.equal(noteB.stale, false)
+    assert.equal(noteA.unanchored, true)
+    assert.equal(noteA.stale, true)
+
+    // Even if line 2's text changes (stale-in-place branch), Note A still must not re-anchor over Note B.
+    const modifiedLine2Diff = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,2 +1,2 @@',
+      '+const first = 1',
+      '+const second = 200',
+    ].join('\n')
+    fx.setDiff(modifiedLine2Diff)
+    const afterModified = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+    assert.equal(afterModified.notes.find(n => n.id === noteBId)?.unanchored, false)
+    assert.equal(afterModified.notes.find(n => n.id === noteAId)?.unanchored, true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

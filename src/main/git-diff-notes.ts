@@ -187,6 +187,10 @@ function findEntryOnSide(status: GitRepoStatusView, path: string, staged: boolea
   return undefined
 }
 
+function isCombinedDiff(text: string): boolean {
+  return /^(?:diff --(?:cc|combined) |@{3,} )/m.test(text)
+}
+
 function isStaleGitError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const e = error as { name?: unknown; code?: unknown; message?: unknown }
@@ -618,7 +622,7 @@ export class GitDiffNotesService {
   ): Promise<AuthoritativeDiffSnapshot> {
     const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
     if (!repo) throw new Error('The Git repository is no longer available.')
-    const readOnce = async (): Promise<{ entryId: string; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }> => {
+    const readOnce = async (): Promise<{ entryId: string; entryKind: GitEntryView['kind']; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }> => {
       const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
       const entry = findEntryOnSide(status, path, staged)
       if (!entry) throw new Error('The selected file is no longer in this Git view.')
@@ -626,22 +630,25 @@ export class GitDiffNotesService {
         this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, false),
         this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, true),
       ])
-      return { entryId: entry.id, originalPath: entry.originalPath, hunkDiff, wholeDiff }
+      return { entryId: entry.id, entryKind: entry.kind, originalPath: entry.originalPath, hunkDiff, wholeDiff }
     }
-    let result: { entryId: string; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }
+    let result: { entryId: string; entryKind: GitEntryView['kind']; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }
     try {
       result = await readOnce()
     } catch (error) {
       if (!isStaleGitError(error)) throw error
       result = await readOnce()
     }
-    const { entryId, originalPath, hunkDiff, wholeDiff } = result
+    const { entryId, entryKind, originalPath, hunkDiff, wholeDiff } = result
     const viewDiff = wholeFile ? wholeDiff : hunkDiff
     const diffHash = hashText(`${viewDiff.kind}\0${viewDiff.truncated ? '1' : '0'}\0${viewDiff.text}`)
     const sensitivePath = looksSensitivePath(path) || (originalPath !== null && looksSensitivePath(originalPath))
-    let withholdContent = sensitivePath
+    const combinedDiff = entryKind === 'unmerged'
+      || (hunkDiff.kind === 'text' && isCombinedDiff(hunkDiff.text))
+      || (wholeDiff.kind === 'text' && isCombinedDiff(wholeDiff.text))
+    let withholdContent = sensitivePath || combinedDiff
     let redactedKeys = new Set<string>()
-    if (!sensitivePath && viewDiff.kind === 'text') {
+    if (!withholdContent && viewDiff.kind === 'text') {
       const signaturesMatch = wholeDiff.kind === 'text' && !wholeDiff.truncated && hunkDiff.kind === 'text'
         && diffChangeSignature(wholeDiff.text) === diffChangeSignature(hunkDiff.text)
       if (signaturesMatch) {
@@ -686,12 +693,22 @@ export class GitDiffNotesService {
     // 1. Reconcile existing notes on the target side.
     const targetBucket = data.buckets[key]
     if (targetBucket && snapshot.viewDiff.kind === 'text' && !snapshot.viewDiff.truncated) {
-      for (const note of targetBucket.notes) {
+      const overlapsAnchored = (noteId: string, side: DiffNoteSide, startLine: number, endLine: number): boolean =>
+        targetBucket.notes.some(
+          other => other.id !== noteId && !other.unanchored && other.side === side && rangesOverlap(other.startLine, other.endLine, startLine, endLine),
+        )
+      // Reconcile currently anchored notes before attempting to re-anchor previously unanchored notes.
+      const orderedNotes = [
+        ...targetBucket.notes.filter(n => !n.unanchored),
+        ...targetBucket.notes.filter(n => n.unanchored),
+      ]
+      for (const note of orderedNotes) {
         const current = extractRangeQuote(
           snapshot.numberedLines, bySideLine, note.side, note.startLine, note.endLine,
           snapshot.redactedKeys, snapshot.withholdContent,
         )
-        if (current.valid && (note.redacted || snapshot.withholdContent || current.quote === note.quote)) {
+        const canAnchorAtCurrent = current.valid && (!note.unanchored || !overlapsAnchored(note.id, note.side, note.startLine, note.endLine))
+        if (canAnchorAtCurrent && (note.redacted || snapshot.withholdContent || current.quote === note.quote)) {
           if (note.stale || note.unanchored) {
             note.stale = false
             note.unanchored = false
@@ -701,7 +718,7 @@ export class GitDiffNotesService {
         }
         if (!note.redacted && !snapshot.withholdContent && note.quote) {
           const moved = findUniqueRangeQuote(snapshot.numberedLines, MAX_RENDERED_LINES, note.side, note.quote, snapshot.redactedKeys)
-          if (moved && !targetBucket.notes.some(other => other.id !== note.id && !other.unanchored && other.side === note.side && rangesOverlap(other.startLine, other.endLine, moved.startLine, moved.endLine))) {
+          if (moved && !overlapsAnchored(note.id, note.side, moved.startLine, moved.endLine)) {
             note.startLine = moved.startLine
             note.endLine = moved.endLine
             note.stale = false
@@ -710,7 +727,7 @@ export class GitDiffNotesService {
             continue
           }
         }
-        if (current.valid) {
+        if (canAnchorAtCurrent) {
           if (!note.stale || note.unanchored) {
             note.stale = true
             note.unanchored = false
