@@ -237,6 +237,19 @@ test('whole-line header scanning preserves structured objects, query strings, an
     sanitizedText('Cookie: {broken; sid=secret2\nHost: example.test\nBody: {"ok":true}'),
     'Cookie: [redacted]\nHost: example.test\nBody: {"ok":true}',
   )
+  // JavaScript identifier sibling keys ($id, Unicode café, numeric keys) preserve siblings and mask following secrets.
+  assert.equal(
+    sanitizedText('log: { Cookie: null, $id: 1, password:\n  "exampleHidden" }'),
+    'log: { Cookie: [redacted], $id: 1, password:\n  [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('log: { Cookie: null, café: 1, password:\n  "exampleHidden" }'),
+    'log: { Cookie: [redacted], café: 1, password:\n  [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('log: { Cookie: null, 0: "ok", password:\n  "exampleHidden" }'),
+    'log: { Cookie: [redacted], 0: "ok", password:\n  [redacted] }',
+  )
 
   // Empty header lines and newline handoffs (LF and CRLF, including compact headers without space after colon).
   assert.equal(sanitizedText('Authorization:\nAccept: application/json'), 'Authorization:\nAccept: application/json')
@@ -280,6 +293,23 @@ test('input limits preserve redaction when cuts cross credentials and URL userin
     const result = sanitizedText(padding + tail)
     assert.ok(result.length <= MAX_TELEMETRY_TEXT)
     assert.ok(!result.includes('boundary-secret'), result.slice(-100))
+  }
+  // Truncated multiline Cookie object (cutting either the closing brace or the following sibling key) and Set-Cookie array.
+  const objStart = '{"Cookie":{"theme":"dark","session":\n  "exampleHidden","prefs":"'
+  const objEnd = '"},"status":200}'
+  for (const totalLength of [MAX_TELEMETRY_TEXT, MAX_TELEMETRY_TEXT + 8, MAX_TELEMETRY_TEXT + 18]) {
+    const input = objStart + 'x'.repeat(totalLength - objStart.length - objEnd.length) + objEnd
+    const result = sanitizedText(input)
+    assert.ok(result.length <= MAX_TELEMETRY_TEXT)
+    assert.ok(!result.includes('exampleHidden'), `len=${totalLength}: ${result.slice(0, 120)}`)
+  }
+  const arrStart = '{\n  "Set-Cookie": [\n    "sid=exampleHidden; HttpOnly",\n    "'
+  const arrEnd = '"\n  ],\n  "status": 200\n}'
+  for (const totalLength of [MAX_TELEMETRY_TEXT, MAX_TELEMETRY_TEXT + 10, MAX_TELEMETRY_TEXT + 30]) {
+    const input = arrStart + 'x'.repeat(totalLength - arrStart.length - arrEnd.length) + arrEnd
+    const result = sanitizedText(input)
+    assert.ok(result.length <= MAX_TELEMETRY_TEXT)
+    assert.ok(!result.includes('exampleHidden'), `array len=${totalLength}: ${result.slice(0, 120)}`)
   }
   assert.equal(sanitizedUrl(`https://user:${'password-secret'.repeat(1000)}@example.test/`), '[redacted oversized URL]')
   for (const name of ['Location', 'Content-Location', 'Referer', 'Refresh', 'Link', 'X-Diagnostic']) {

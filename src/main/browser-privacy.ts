@@ -5,16 +5,23 @@ export { MAX_TELEMETRY_TEXT, sanitizedUrl }
 
 const SENSITIVE_NAME = /auth|token|secret|api[-_]?key|cookie|csrf|xsrf|session|credential|password/i
 const WHOLE_LINE_HEADER = /^(?:(?:proxy-)?authorization|set-cookie|cookie)$/i
-const STRUCTURED_KEY = '(?:"(?:[^"\\r\\n\\\\]|\\\\.)*"|\'(?:[^\'\\r\\n\\\\]|\\\\.)*\'|[\\w-]+)'
+const STRUCTURED_IDENT = '[\\p{ID_Start}$_][\\p{ID_Continue}$_-]*'
+const STRUCTURED_KEY = `(?:"(?:[^"\\r\\n\\\\]|\\\\.)*"|'(?:[^'\\r\\n\\\\]|\\\\.)*'|${STRUCTURED_IDENT}|0|[1-9]\\d*)`
 const STRUCTURED_AFTER_QUOTE = new RegExp(
-  `\\s*(?:[}\\])]|,(?:\\s*(?:${STRUCTURED_KEY}\\s*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$)))`,
-  'y',
+  `\\s*(?:[}\\])]|,(?:\\s*(?:${STRUCTURED_KEY}\\s*:|[}\\])])|[ \\t]*(?:\\r|\\n|$)))`,
+  'yu',
 )
-const STRUCTURED_AFTER_ARRAY_QUOTE = /\s*(?:\]|,(?:\s*(?:["'{\[]|null|true|false|-?\d|\])|[ \t]*(?:\r|\n|$)))/y
+const STRUCTURED_AFTER_ARRAY_QUOTE = /\s*(?:\]|,(?:\s*(?:["'{\[]|null|true|false|-?\d|\])|[ \t]*(?:\r|\n|$)))/yu
 const STRUCTURED_QUOTE_END = new RegExp(
-  `(?:\\s*(?:[}\\])]|,(?:\\s*(?:${STRUCTURED_KEY}\\s*:|[}\\]\\)])|[ \\t]*(?:\\r|\\n|$)))|[ \\t]*(?:\\r|\\n|$))`,
-  'y',
+  `(?:\\s*(?:[}\\])]|,(?:\\s*(?:${STRUCTURED_KEY}\\s*:|[}\\])])|[ \\t]*(?:\\r|\\n|$)))|[ \\t]*(?:\\r|\\n|$))`,
+  'yu',
 )
+const STRUCTURED_TRUNCATED_TAIL = new RegExp(
+  `\\s*,\\s*(?:"(?:[^"\\r\\n\\\\]|\\\\.)*"?|'(?:[^'\\r\\n\\\\]|\\\\.)*'?|${STRUCTURED_IDENT}|0|[1-9]\\d*)?\\s*$`,
+  'yu',
+)
+const STRUCTURED_OBJECT_START = new RegExp(`\\{\\s*(?:\\}|["']|${STRUCTURED_KEY}\\s*:)`, 'yu')
+const STRUCTURED_ARRAY_START = /\[\s*(?:\]|["'{\[]|null\b|true\b|false\b|undefined\b|-?\d)/yu
 
 interface StringSpan {
   open: number
@@ -78,11 +85,13 @@ function findStructuredStringSpans(text: string): StringSpan[] {
   return spans
 }
 
-/** Scan a balanced `{...}` or `[...]` structured literal (single- or multi-line); returns its end index or -1. */
+/** Scan a balanced `{...}` or `[...]` structured literal (single- or multi-line); returns its end index or -1.
+ * When `truncated` is true and a recognizable structured object/array reaches `limit` cleanly, returns `limit`. */
 function scanStructuredComposite(
   text: string,
   start: number,
   limit: number,
+  truncated: boolean,
   budget: { remaining: number },
 ): number {
   const stack: Array<'}' | ']'> = []
@@ -114,7 +123,22 @@ function scanStructuredComposite(
       return -1
     }
   }
+  if (truncated && end === limit && stack.length > 0) {
+    const startPattern = text[start] === '{' ? STRUCTURED_OBJECT_START : STRUCTURED_ARRAY_START
+    startPattern.lastIndex = start
+    if (startPattern.test(text)) return limit
+  }
   return -1
+}
+
+function matchesStructuredBoundary(text: string, index: number, truncated: boolean): boolean {
+  STRUCTURED_QUOTE_END.lastIndex = index
+  if (STRUCTURED_QUOTE_END.test(text)) return true
+  if (truncated) {
+    STRUCTURED_TRUNCATED_TAIL.lastIndex = index
+    if (STRUCTURED_TRUNCATED_TAIL.test(text)) return true
+  }
+  return false
 }
 
 /** Best-effort filtering of recognizable credentials; arbitrary prose is not safe. */
@@ -130,7 +154,7 @@ export function sanitizedText(value: string): string {
   const nextColonHeader = /(?:(["'])([\w-]+)\1[ \t]*:|((?:(?:proxy-)?authorization|set-cookie|cookie))[ \t]*:|([\w-]+)[ \t]*:(?:[ \t]|$|\r|\n))/yi
   const structuredScalar = /(?:null|true|false|undefined|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y
   const stringSpans = findStructuredStringSpans(text)
-  const compositeBudget = { remaining: text.length }
+  const compositeBudget = { remaining: text.length + 1 }
   let spanIndex = 0
   const chunks: string[] = []
   let copied = 0
@@ -182,17 +206,15 @@ export function sanitizedText(value: string): string {
         structuredScalar.lastIndex = start
         const scalar = structuredScalar.exec(text)
         if (scalar) {
-          STRUCTURED_QUOTE_END.lastIndex = structuredScalar.lastIndex
-          if (STRUCTURED_QUOTE_END.test(text)) structuredEnd = structuredScalar.lastIndex
+          if (matchesStructuredBoundary(text, structuredScalar.lastIndex, truncated)) {
+            structuredEnd = structuredScalar.lastIndex
+          }
         } else if (quote === '{' || quote === '[') {
           const budgetBefore = compositeBudget.remaining
-          const compositeEnd = scanStructuredComposite(text, start, limit, compositeBudget)
-          if (compositeEnd !== -1) {
-            STRUCTURED_QUOTE_END.lastIndex = compositeEnd
-            if (STRUCTURED_QUOTE_END.test(text)) {
-              structuredEnd = compositeEnd
-              compositeBudget.remaining = budgetBefore
-            }
+          const compositeEnd = scanStructuredComposite(text, start, limit, truncated, compositeBudget)
+          if (compositeEnd !== -1 && (compositeEnd === limit || matchesStructuredBoundary(text, compositeEnd, truncated))) {
+            structuredEnd = compositeEnd
+            compositeBudget.remaining = budgetBefore
           }
         }
       }
