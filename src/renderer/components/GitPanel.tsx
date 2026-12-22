@@ -796,7 +796,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [status, setStatus] = useState<GitRepoStatusView | null>(null)
   const [statusError, setStatusError] = useState<RepoError | null>(null)
   const previousStatus = useRef<GitRepoStatusView | null>(null)
-  const [diff, setDiff] = useState<{ key: string; value: GitDiff } | null>(null)
+  const [diff, setDiff] = useState<{ key: string; scope: string; version: number; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
   const [wholeFile, setWholeFile] = useState(readWholeFile)
   const [listShare, setListShare] = useState(readListShare)
@@ -955,18 +955,32 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [currentStatus])
 
   // The diff of the selected file: reload on selection, on a changed list, and when the window regains focus.
-  const diffKey = repo && selectedEntry && selection ? `${repo.id}:${selectedEntry.id}:${selection.staged}:${wholeFile ? 'whole' : 'hunks'}` : null
+  // Entry IDs change for the entire list. Keep the same editor while we revalidate this file.
+  const diffScope = repo && selectedEntry && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged, wholeFile]) : null
+  const waitingForStatus = !!repo && !!currentStatus && currentStatus.generation < repo.generation
+  const diffKey = diffScope && selectedEntry ? JSON.stringify([diffScope, selectedEntry.id, repo?.contentStamp]) : null
   const diffError = diffFailure && diffFailure.key === diffKey ? diffFailure.message : null
   useEffect(() => {
-    if (!repo || !selectedEntry || !selection || !diffKey) { setDiff(null); setDiffFailure(null); return }
+    if (waitingForStatus) return
+    if (!repo || !selectedEntry || !selection || !diffKey || !diffScope) { setDiff(null); setDiffFailure(null); return }
     let stale = false
     window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged, wholeFile)
-      .then(value => { if (!stale && requests.readSucceeded()) { setDiff({ key: diffKey, value }); setDiffFailure(null) } })
+      .then(value => {
+        if (stale || !requests.readSucceeded()) return
+        setDiff(previous => {
+          // Context lines can take comments too. Compare all the text, including on a same-ID reload.
+          const unchanged = previous?.scope === diffScope && previous.value.kind === value.kind
+            && previous.value.text === value.text && previous.value.truncated === value.truncated
+          return { key: diffKey, scope: diffScope, value, version: unchanged ? previous.version : (previous?.version ?? 0) + 1 }
+        })
+        setDiffFailure(null)
+      })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, diffKey, reload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, diffKey, waitingForStatus, reload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
-  const activeCursor = !showOverview && cursor?.scope === cursorScope && diff?.key === diffKey && !diffError && tab === 'changes'
+  const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
   useLayoutEffect(() => {
@@ -996,14 +1010,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const pendingComments = activeComments?.pending.length ?? 0
   const commentCount = activeComments ? activeComments.items.size + activeComments.unanchored.length + pendingComments : 0
   useLayoutEffect(() => {
-    if (!pendingComments || !commentKey || !diff || diff.key !== diffKey || diffError) return
+    if (!pendingComments || !commentKey || !diffReady) return
     setComments(current => anchorMovedComments(current, commentKey, diff.value))
-  }, [pendingComments, commentKey, diff, diffKey, diffError])
+  }, [pendingComments, commentKey, diff, diffReady])
   // Compared by the changed lines alone, so comments written in the other view (more or less context) are not stale.
   const diffSignature = useMemo(() => diff ? diffChangeSignature(diff.value.text) : null, [diff])
   const baseline = activeComments?.diffText ?? null
   const baselineSignature = useMemo(() => baseline === null ? null : diffChangeSignature(baseline), [baseline])
-  const commentsStale = baselineSignature !== null && diff?.key === diffKey && diffSignature !== baselineSignature
+  const commentsStale = baselineSignature !== null && diffReady && diffSignature !== baselineSignature
   const openSelectedFile = (): void => {
     if (!repo || !selection) return
     const repoId = repo.id
@@ -1021,12 +1035,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setListShare(next)
     try { localStorage.setItem(LIST_SHARE_KEY, String(Math.round(next))) } catch { /* Keep the in-memory choice. */ }
   }
-  const changeComment = (key: string, anchor: DiffCommentAnchor, text: string | null): void => {
-    if (!commentKey || !diff || diff.key !== diffKey) return
+  const changeComment = (key: string, anchor: DiffCommentAnchor, text: string | null): boolean => {
+    if (!commentKey || !diffReady) return false
     const diffText = diff.value.text
     setComments(current => updateCommentBucket(current, commentTarget!, diffText, key, anchor, text))
+    return true
   }
-  const clearComments = (): void => { if (commentKey) setComments(current => removeCommentBucket(current, commentKey)) }
+  const clearComments = (): void => { if (diffReady && commentKey) setComments(current => removeCommentBucket(current, commentKey)) }
 
   useEffect(() => {
     const onFocus = (): void => setReload(count => count + 1)
@@ -1103,7 +1118,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   const addToPrompt = (): void => {
-    if (!repo || !selection || !selectedEntry || !diff || diff.key !== diffKey || !promptTarget) return
+    if (!repo || !selection || !selectedEntry || !diffReady || !promptTarget) return
     setInterruptedAction(null)
     const send = async (value: GitDiff): Promise<void> => {
       if (!isCurrent()) { interruptAction(repo.relativePath); return }
@@ -1134,14 +1149,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   const addLineToPrompt = async (anchor: DiffCursor, text = ''): Promise<boolean> => {
-    if (!repo || !selection || !diff || diff.key !== diffKey) return false
+    if (!repo || !selection || !diffReady) return false
     const context = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
       diffText: diff.value.text, ...anchor })
     return text ? insertLineContext(`${text}\n\n${context}`, '1 comment') : insertLineContext(context, anchor.block ? 'the selected block' : 'the selected line')
   }
 
   const addCommentsToPrompt = (): void => {
-    if (!repo || !selection || !activeComments || activeComments.pending.length || !promptTarget) return
+    if (!repo || !selection || !diffReady || !activeComments || activeComments.pending.length || !promptTarget) return
     const ordered = orderedComments(activeComments)
     const result = composeReviewCommentsPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, comments: ordered })
     const left = ordered.length - result.included
@@ -1699,7 +1714,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                           Whole file
                         </button>
                         <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
-                        <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diff || diff.key !== diffKey} onClick={addToPrompt}
+                        <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
                           title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                           Add to prompt
                         </button>
@@ -1707,10 +1722,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {feedbackAt('diff')}
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
-                      {!diffError && selectedEntry !== null && diff?.key === diffKey && (
-                        <GitDiffView diff={diff.value} cursor={activeCursor}
-                          {...(detached ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
-                          comments={{ items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
+                      {diff && diff.scope === diffScope && (
+                        <GitDiffView key={diff.version} diff={diff.value} cursor={activeCursor}
+                          {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
+                          comments={{ refreshing: !diffReady, items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }} />
                       )}
                       {!detached && activeCursor && <p className="git-cursor-status" role="status">
@@ -1731,14 +1746,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             <span className="git-diff-comments-stale" role="status">Review comments without a matching line.</span>
                             <ul>{activeComments.unanchored.map((comment, index) => <li key={index}>{comment.text}</li>)}</ul>
                           </div>}
-                          <button type="button" disabled={!canInsert || pendingComments > 0} onClick={addCommentsToPrompt}
+                          <button type="button" disabled={!canInsert || !diffReady || pendingComments > 0} onClick={addCommentsToPrompt}
                             title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                             Add comments to prompt
                           </button>
-                          <button type="button" onClick={clearComments} title="Remove every comment on this file">Clear</button>
+                          <button type="button" disabled={!diffReady} onClick={clearComments} title="Remove every comment on this file">Clear</button>
                         </div>
                       )}
-                      {!diffError && selectedEntry !== null && diff?.key !== diffKey && <p className="git-message" role="status">Loading diff…</p>}
+                      {!diffError && !currentStatusError && selectedEntry !== null && !diffReady && (
+                        <p className="git-message" role="status">{diff?.scope === diffScope ? 'Refreshing diff…' : 'Loading diff…'}</p>
+                      )}
                     </div>
                   )}
                 </div>
