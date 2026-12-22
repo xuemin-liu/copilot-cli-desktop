@@ -120,17 +120,28 @@ async function checkPrivateLayout(contents, screenshot, nativeImage) {
       root.replaceChildren(root.firstElementChild)
       root.insertAdjacentHTML('beforeend', '<style>#layout { color:black } .label::before { content:"LABEL"; position:fixed; top:90px; left:80px; color:red; font:bold 32px monospace }</style>'
         + '<details data-private><summary>Closed</summary>Body</details><details open><summary data-private>Open</summary>Body</details>'
-        + '<input class="label" type="text"><textarea class="label"></textarea><canvas class="label"></canvas>')
+        + '<textarea class="label"></textarea><canvas class="label"></canvas>')
+      for (const type of ['text', 'email', 'password', 'search', 'tel', 'url', 'number', 'submit', 'reset', 'button']) {
+        for (const appearance of ['auto', 'none']) {
+          const input = document.createElement('input')
+          input.className = 'label'
+          input.type = type
+          input.style.appearance = appearance
+          root.append(input)
+        }
+      }
     })()`)
     await until(async () => redPixels(await capture()) === 0, 'unpainted labels on replaced elements')
     const controls = await screenshot()
     assert.equal(controls.state, 'available', controls.reason)
     assert.equal(controls.redacted, true)
-    await contents.executeJavaScript('document.querySelector("#layout input").type = "checkbox"')
-    await until(async () => redPixels(await capture()) > 30, 'checkbox label is painted')
-    const checkbox = await screenshot()
-    assert.equal(checkbox.state, 'unavailable')
-    assert.equal(checkbox.imageBase64, undefined)
+    for (const type of ['checkbox', 'radio', 'date']) {
+      await contents.executeJavaScript(`document.querySelector("#layout input").type = "${type}"`)
+      await until(async () => redPixels(await capture()) > 30, type + ' label is painted')
+      const blocked = await screenshot()
+      assert.equal(blocked.state, 'unavailable', type)
+      assert.equal(blocked.imageBase64, undefined)
+    }
 
     // These labels have no text range, and a boxless pseudo can still paint with computed opacity zero.
     for (const rule of [

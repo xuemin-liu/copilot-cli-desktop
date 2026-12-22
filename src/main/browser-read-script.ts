@@ -157,8 +157,9 @@ export function browserReadScript(operation: string, args: Record<string, unknow
     const plainMarkers = new Set(['none', 'disc', 'circle', 'square', 'disclosure-open', 'disclosure-closed'])
     // In Chromium these replaced elements can have computed ::before/::after styles without
     // generating the boxes. Other controls, notably checkboxes, can paint the labels.
+    const unpaintedInputs = new Set(['text', 'email', 'password', 'search', 'tel', 'url', 'number', 'submit', 'reset', 'button'])
     const paintsLabels = (element: Element): boolean => !(element instanceof HTMLCanvasElement
-      || element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement && element.type === 'text'))
+      || element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement && unpaintedInputs.has(element.type)))
 
     // Follow the rendered tree. In particular, a public host's light children may be projected
     // into a private slot. Visit them there, with the slot's protection, including assigned text.
