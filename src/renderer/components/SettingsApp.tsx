@@ -888,7 +888,30 @@ Its project folder and files are not changed. Saved SSH connections, terminal pr
   )
 }
 
-function ProviderSettings({
+export function sameProviderConfig(a: CopilotProviderConfig, b: CopilotProviderConfig): boolean {
+  return a.type === b.type && a.baseUrl === b.baseUrl && a.model === b.model && a.offline === b.offline
+}
+
+export function editProviderDraft(
+  saved: CopilotProviderConfig,
+  draft: CopilotProviderConfig | null,
+  patch: Partial<CopilotProviderConfig>,
+  saving = false,
+): CopilotProviderConfig | null {
+  const next = { ...(draft ?? saved), ...patch }
+  return !saving && sameProviderConfig(next, saved) ? null : next
+}
+
+export function reconcileProviderAfterSave(
+  submitted: CopilotProviderConfig,
+  currentDraft: CopilotProviderConfig | null,
+  saved: CopilotProviderConfig,
+): CopilotProviderConfig | null {
+  if (currentDraft === null) return null
+  return sameProviderConfig(currentDraft, submitted) || sameProviderConfig(currentDraft, saved) ? null : currentDraft
+}
+
+export function ProviderSettings({
   provider,
   onSave,
 }: {
@@ -896,8 +919,15 @@ function ProviderSettings({
   onSave: Save
 }): JSX.Element {
   const [saving, setSaving] = useState(false)
-  const [draft, setDraft] = useState(provider)
-  const custom = draft.type !== 'github'
+  const [draft, setDraft] = useState<CopilotProviderConfig | null>(null)
+  const activeDraft = !saving && draft !== null && sameProviderConfig(draft, provider) ? null : draft
+  const value = activeDraft ?? provider
+  const custom = value.type !== 'github'
+  useEffect(() => {
+    if (!saving && draft !== null && sameProviderConfig(draft, provider)) setDraft(null)
+  }, [saving, draft, provider])
+  const update = (patch: Partial<CopilotProviderConfig>): void =>
+    setDraft((current) => editProviderDraft(provider, current, patch, saving))
   return (
     <section>
       <h2>Model provider</h2>
@@ -906,8 +936,8 @@ function ProviderSettings({
         <label>
           Provider
           <select
-            value={draft.type}
-            onChange={(event) => setDraft((current) => ({ ...current, type: event.target.value as CopilotProviderConfig['type'] }))}
+            value={value.type}
+            onChange={(event) => update({ type: event.target.value as CopilotProviderConfig['type'] })}
           >
             <option value="github">GitHub Copilot</option>
             <option value="openai">OpenAI-compatible</option>
@@ -920,9 +950,9 @@ function ProviderSettings({
           <input
             type="text"
             disabled={!custom}
-            value={draft.model}
+            value={value.model}
             placeholder="Model or deployment identifier"
-            onChange={(event) => setDraft((current) => ({ ...current, model: event.target.value }))}
+            onChange={(event) => update({ model: event.target.value })}
           />
         </label>
         <label className="settings-grid-wide">
@@ -930,9 +960,9 @@ function ProviderSettings({
           <input
             type="url"
             disabled={!custom}
-            value={draft.baseUrl}
+            value={value.baseUrl}
             placeholder="https://api.example.com/v1"
-            onChange={(event) => setDraft((current) => ({ ...current, baseUrl: event.target.value }))}
+            onChange={(event) => update({ baseUrl: event.target.value })}
           />
         </label>
       </div>
@@ -940,25 +970,36 @@ function ProviderSettings({
         <input
           type="checkbox"
           disabled={!custom}
-          checked={draft.offline}
-          onChange={(event) => setDraft((current) => ({ ...current, offline: event.target.checked }))}
+          checked={value.offline}
+          onChange={(event) => update({ offline: event.target.checked })}
         />
         Offline mode (prevent GitHub network access; the configured provider may still be remote)
       </label>
-      <button
-        type="button"
-        disabled={saving}
-        onClick={() => {
-          setSaving(true)
-          void onSave(
-            window.copilotDesktopSettings.updateProvider(draft),
-            'Saved model provider. New sessions will use it.',
-            'Could not save the model provider',
-          ).finally(() => setSaving(false))
-        }}
-      >
-        {saving ? 'Saving…' : 'Save provider'}
-      </button>
+      <div className="settings-actions">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => {
+            const submitted = activeDraft ?? provider
+            setSaving(true)
+            void onSave(
+              window.copilotDesktopSettings.updateProvider(submitted).then((next) => {
+                setDraft((current) => reconcileProviderAfterSave(submitted, current, next.provider))
+                return next
+              }),
+              'Saved model provider. New sessions will use it.',
+              'Could not save the model provider',
+            ).finally(() => setSaving(false))
+          }}
+        >
+          {saving ? 'Saving…' : 'Save provider'}
+        </button>
+        {activeDraft !== null && (
+          <button type="button" disabled={saving} onClick={() => setDraft(null)}>
+            Discard changes
+          </button>
+        )}
+      </div>
       <p className="settings-disclaimer">Provider changes apply to new Copilot sessions.</p>
     </section>
   )
