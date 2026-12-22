@@ -334,6 +334,7 @@ test('ordinary local chats discover packaged skills and preserve existing skill 
     assert.equal(env.COPILOT_DESKTOP_PR_STATE, state)
     const instructions = await readFile(join(directory, '.github', 'instructions', 'meeting.instructions.md'), 'utf8')
     assert.match(instructions, /invokes \/report-desktop-issue .*--guide report-desktop-issue/)
+    assert.match(instructions, /invokes \/work-issue .*--guide work-issue/)
     for (const name of PR_WORKFLOW_SKILL_NAMES) {
       const guide = await readFile(join(tools, 'skills', name, 'SKILL.md'), 'utf8')
       assert.match(guide, new RegExp('name: ' + name))
