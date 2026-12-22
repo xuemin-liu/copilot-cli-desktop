@@ -55,6 +55,42 @@ const GONE = {
 
 interface Props { quoteTarget?: FileQuote['target'] | null; profileId: string; tab: ToolTab; active: boolean; onClose(): void; onBackToFolder?(): void }
 
+export interface FileTabReadDeps {
+  fileLocation: string
+  force: boolean
+  request: { current: number }
+  retryRead: { current: ReturnType<typeof setTimeout> | undefined }
+  lastReadLocation: { current: string | null }
+  shown: { current: string | null }
+  fileRead(known: string | null): Promise<FileViewResult>
+  onResult(result: Exclude<FileViewResult, { status: 'busy' | 'unchanged' }>): void
+  setFailure(message: string | null): void
+}
+
+export async function runFileTabRead(deps: FileTabReadDeps): Promise<void> {
+  clearTimeout(deps.retryRead.current)
+  const current = ++deps.request.current
+  try {
+    const result = await deps.fileRead(deps.force || deps.lastReadLocation.current !== deps.fileLocation ? null : deps.shown.current)
+    // A read that finishes after a newer one started would put old content back or clear a newer error.
+    if (current !== deps.request.current) return
+    if (result.status === 'unchanged') {
+      deps.setFailure(null)
+      return
+    }
+    if (result.status === 'busy') {
+      deps.retryRead.current = setTimeout(() => { if (current === deps.request.current) void runFileTabRead(deps) }, 250)
+      return
+    }
+    deps.lastReadLocation.current = deps.fileLocation
+    deps.shown.current = result.status === 'ok' ? result.revision : null
+    deps.onResult(result)
+    deps.setFailure(null)
+  } catch (error) {
+    if (current === deps.request.current) deps.setFailure(errorMessage(error))
+  }
+}
+
 /** Shows one file in the right panel: rendered Markdown, colored code, a picture, or a card for anything else. */
 export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBackToFolder }: Props): JSX.Element {
   const [view, setView] = useState<Exclude<FileViewResult, { status: 'busy' | 'unchanged' }> | null>(null)
@@ -90,24 +126,20 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
   const fileLocation = JSON.stringify([tab.file?.root, tab.file?.path])
   const lastReadLocation = useRef<string | null>(null)
 
-  const load = useCallback(async (force: boolean): Promise<void> => {
-    clearTimeout(retryRead.current)
-    const current = ++request.current
-    try {
-      const result = await window.copilotDesktop.fileRead(profileId, tab.id, force || lastReadLocation.current !== fileLocation ? null : shown.current)
-      // A read that finishes after a newer one started would put old content back.
-      if (current !== request.current || result.status === 'unchanged') return
-      if (result.status === 'busy') {
-        retryRead.current = setTimeout(() => { if (current === request.current) void load(force) }, 250)
-        return
-      }
-      lastReadLocation.current = fileLocation
-      shown.current = result.status === 'ok' ? result.revision : null
+  const load = useCallback((force: boolean): Promise<void> => runFileTabRead({
+    fileLocation,
+    force,
+    request,
+    retryRead,
+    lastReadLocation,
+    shown,
+    fileRead: known => window.copilotDesktop.fileRead(profileId, tab.id, known),
+    onResult: result => {
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
-      setFailure(null)
-    } catch (error) { if (current === request.current) setFailure(errorMessage(error)) }
-  }, [profileId, tab.id, fileLocation])
+    },
+    setFailure,
+  }), [profileId, tab.id, fileLocation])
 
   // Read when shown, and again every time the tab is shown: nothing watches the file while it is hidden.
   useEffect(() => {
