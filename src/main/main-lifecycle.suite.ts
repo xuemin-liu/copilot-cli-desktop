@@ -8356,6 +8356,77 @@ for (const quit of [false, true]) test((quit ? 'quit' : 'close') + ' during rest
   assert.equal(h.transitionsPending(), false)
 }))
 
+for (const decision of ['during stop', 'during checkout', 'veto']) test('a page decision follows a replacement checkout: ' + decision, async () => fixture(async (h, directory) => {
+  const start = await slowWorktree(h, directory)
+  const page = checkoutGate(), stop = checkoutGate(), replacement = checkoutGate()
+  let stopping = false, calls = 0, finishes = 0
+  let signal: AbortSignal | undefined
+  h.blockSessionStop(start.tab, stop.wait, () => { stopping = true })
+  h.onToolRelease(async () => {
+    calls++
+    await page.wait
+    return decision === 'veto' ? null : () => { finishes++ }
+  })
+  h.setNextSpawn(async options => {
+    signal = options.signal
+    signal.addEventListener('abort', replacement.release, { once: true })
+    await replacement.wait
+  })
+  const restart = h.request('desktop:restart-tab', start.tab)
+  void restart.catch(() => {})
+  const closed = h.request('desktop:close-tab', start.tab)
+  try {
+    await waitFor(() => calls, Boolean, 'original page asked')
+    start.complete()
+    await start.launched
+    await waitFor(() => stopping, Boolean, 'old session stopping')
+    if (decision === 'during stop') {
+      page.release()
+      await new Promise<void>(resolve => setImmediate(resolve))
+    }
+    stop.release()
+    if (decision !== 'during stop') {
+      await waitFor(() => signal, Boolean, 'replacement checkout began')
+      page.release()
+    }
+    if (decision === 'veto') {
+      await closed
+      assert.equal(signal?.aborted, false)
+      replacement.release()
+      await restart
+      assert.equal(h.spawns.length, 3)
+      assert.equal(h.spawns[2]!.stopped, false)
+    } else {
+      if (decision === 'during checkout') await waitFor(() => signal?.aborted, Boolean, 'replacement checkout aborted')
+      else await waitFor(() => finishes, Boolean, 'closed before replacement checkout')
+      await assert.rejects(restart, /cancelled/)
+      await closed
+      assert.equal(h.spawns.length, 2)
+      assert.equal(finishes, 1)
+    }
+    assert.equal(calls, 1)
+  } finally { start.complete(); page.release(); stop.release(); replacement.release() }
+}))
+
+test('quit waits for ordinary close teardown already running behind a restart', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = (await h.createMain()).activeTabId!
+  const stop = checkoutGate(), entered = checkoutGate()
+  h.setNextSpawn(async () => { h.blockSessionStop(tab, stop.wait, entered.release) })
+  const restart = h.request('desktop:restart-tab', tab)
+  let settled = false
+  const closed = h.request('desktop:close-tab', tab).then(state => { settled = true; return state })
+  try {
+    await restart
+    await entered.wait
+    h.beginQuit()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(settled, false)
+  } finally { stop.release() }
+  assert.equal((await closed).tabs.some(item => item.id === tab), false)
+  await h.waitForQuit()
+}))
+
 test('a session keeps its own worktree choice when it restarts before Copilot stored it', async () => {
   await fixture(async (harness, directory) => {
     const { profile } = configure(harness, directory)

@@ -11356,20 +11356,23 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
   const close: WorktreeClose = {
     result: Promise.race([queued, skipped.then(() => snapshot())]),
     prepare(starting) {
-      if (early || !starting.preparingWorktree) return
+      if (!starting.preparingWorktree) return
+      // Restart can replace the checkout before or after the page answers.
+      if (close.accepted) { starting.cancelWorktreeStart(); return }
+      if (early) return
       const release = projectTools().releaseSession(tabId, false).then(finish => {
         if (abandoned) { finish?.(); return null }
         if (!finish) { skip(); return null }
-        close.accepted = starting
-        if (managedTabs.get(tabId)?.session === starting) starting.cancelWorktreeStart()
+        const current = managedTabs.get(tabId)?.session
+        close.accepted = current ?? starting
+        current?.cancelWorktreeStart()
         return finish
       }, error => { fail(error); return null })
       early = Promise.race([release, skipped.catch(() => null)])
     },
     quit() {
-      if (close.accepted) return
-      // A queued restart may still be preparing the replacement, before prepare() runs.
-      early ??= Promise.resolve(null)
+      // Only abandon a pending early page decision. Ordinary queued closes own their result.
+      if (!early || close.accepted) return
       abandoned = true
       skip()
     },
