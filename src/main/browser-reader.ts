@@ -2809,6 +2809,7 @@ export class BrowserReader {
         let mask: Params
         try { mask = await this.evaluate(page, top, 'mask', { includeCanvas: testScreenshot }) as Params }
         catch { return { ...metadata, state: 'unavailable', reason: 'Could not confirm the page is painting safely. Restore and show the window and retry.' } }
+        if (mask.generatedContent) return { ...metadata, state: 'unavailable', reason: 'Private CSS generated content cannot be masked reliably for a screenshot.' }
         if (mask.truncated) return { ...metadata, state: 'unavailable', reason: 'Page is too large to mask completely for a screenshot.', truncated: true }
         if (!mask.painted) return { ...metadata, state: 'unavailable', reason: 'The page is not painting. Restore and show the window and retry.' }
         const unchanged = async (): Promise<boolean> => sameScreenshotLayout(mask as ScreenshotLayout,
