@@ -10,7 +10,7 @@ import type { Snapshot } from './git-discard.js'
 import type { ProjectActivity } from './git-branch.js'
 import { inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 import type { HooksInventory } from './git-hooks.js'
-import { discoverRepos, inspectGitEntry, inspectRegisteredWorktree, inspectSessionWorktree, sameFolder } from './git-discovery.js'
+import { discoverRepos, inspectGitEntry, inspectRegisteredWorktree, inspectSessionWorktree, readMergeHead, sameFolder } from './git-discovery.js'
 import type { DiscoveredRepo, SessionWorktree } from './git-discovery.js'
 import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees, splitNul } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
@@ -151,8 +151,8 @@ interface RepoRuntime {
   writeAbort: AbortController | null
   /** For a worktree: the id of the repository it belongs to. */
   worktreeOfId: string | null
-  /** A merge is in progress (`MERGE_HEAD` exists). Read only while there are conflicts, the one time the panel needs it. */
-  merging: boolean
+  /** Ordered merge parents, including after the last conflict has been resolved. */
+  mergeHead: string | null
   /** See `worktreeContentStamp`. */
   contentStamp: string
 }
@@ -518,7 +518,7 @@ export class GitService {
       project.repos.set(key, {
         id: `repo-${this.nextRepoNumber++}`, discovered: found, state: 'ready', error: null, scan: null, worktreeOfId: null,
         generation: 0, signature: '', status: null, entries: new Map(), statusView: null,
-        writeQueue: Promise.resolve(), pendingWrites: 0, writeAbort: null, merging: false, contentStamp: '',
+        writeQueue: Promise.resolve(), pendingWrites: 0, writeAbort: null, mergeHead: null, contentStamp: '',
       })
     }
     for (const key of [...project.repos.keys()]) if (!seen.has(key)) project.repos.delete(key)
@@ -552,6 +552,7 @@ export class GitService {
 
   private markError(repo: RepoRuntime, message: string): void {
     repo.state = 'error'
+    repo.mergeHead = null
     repo.error = message
     repo.status = null
     repo.statusView = null
@@ -594,6 +595,7 @@ export class GitService {
       repo.scan = scan
       if (scan.items.length > 0 && !(await this.options.trustStore.isTrusted(root, scan.hash))) {
         repo.state = 'needs-review'
+        repo.mergeHead = null
         repo.error = null
         repo.status = null
         repo.statusView = null
@@ -622,16 +624,11 @@ export class GitService {
       if (result.stdoutTruncated) return fail(STATUS_TOO_LARGE_MESSAGE)
       if (!gitSucceeded(result)) return fail(describeFailure(result, 'git status', root))
       const status = parseStatusV2(result.stdout.toString('utf8'))
-      // Conflicts also come from a cherry-pick, a revert or a rebase; only a merge may be finished with "commit the merge".
-      let merging = false
-      if (status.entries.some(entry => entry.kind === 'unmerged')) {
-        const head = await runtime.runner.run({ cwd: root, args: verifyRefArgs('MERGE_HEAD'), signal, timeoutMs: STATUS_TIMEOUT_MS })
-        if (head.cancelled || signal.aborted) return
-        merging = gitSucceeded(head) && head.stdout.toString('utf8').trim() !== ''
-      }
-      repo.merging = merging
+      const mergeHead = await readMergeHead(root)
+      if (mergeHead && !status.branch.oid) return fail('Cannot finish a merge without a current commit.')
       const contentStamp = await worktreeContentStamp(root, status.entries)
       if (signal.aborted) return
+      repo.mergeHead = mergeHead
       repo.contentStamp = contentStamp
       this.applyStatus(repo, status)
     } catch (error) {
@@ -644,7 +641,8 @@ export class GitService {
     repo.state = 'ready'
     repo.error = null
     repo.status = status
-    const signature = JSON.stringify([status.entries, status.totalEntries, status.truncated])
+    const merge = repo.mergeHead && [status.branch.head, status.branch.oid, repo.mergeHead]
+    const signature = JSON.stringify([status.entries, status.totalEntries, status.truncated, merge])
     if (signature !== repo.signature || !repo.statusView) {
       if (signature !== repo.signature) repo.generation++
       repo.signature = signature
@@ -687,7 +685,7 @@ export class GitService {
       name: repo.discovered.root.split(/[\\/]/).filter(Boolean).at(-1) ?? repo.discovered.root,
       relativePath: relative,
       folder: repo.discovered.root,
-      merging: repo.merging,
+      merging: repo.mergeHead !== null,
       resolver: this.options.resolverFor?.(repo.discovered.root) ?? null,
       kind: repo.discovered.kind,
       worktreeOf: repo.worktreeOfId,
@@ -1925,6 +1923,7 @@ export class GitService {
       await this.freshenBeforeWrite(project, repo)
       if (repo.generation !== generation) throw new GitStaleError('The staged files changed since you last looked. Review them and commit again.')
       const root = repo.discovered.root
+      const mergeHead = repo.mergeHead
       const stagedNow = async (): Promise<string> => {
         const raw = await runtime.runner.run({ cwd: root, args: stagedRawArgs(), signal })
         if (!gitSucceeded(raw)) throw new Error('Could not read what is staged')
@@ -1935,6 +1934,8 @@ export class GitService {
         this.outcome({ ok: false, reason, message: text, status: repo.statusView, ...extra })
       const status = repo.status
       if (!status || status.entries.some(entry => entry.kind === 'unmerged')) return refused('conflicts', 'Resolve the conflicts and stage the result before committing.')
+      if (mergeHead && (amend || selectedIds)) throw new Error('Finish the Git operation in progress before amending or committing selected files.')
+      const mergeTarget = mergeHead ? { branch: status.branch.head, headOid: status.branch.oid } : null
       const approvalStale = (): GitStaleError => new GitStaleError('The branch or commit changed after Git asked for hook approval. Review the staged files and commit again.')
       const branchStale = (): GitStaleError => selectedIds
         ? new GitStaleError('The branch or commit changed. Review the selected staged files and try again.')
@@ -1985,7 +1986,7 @@ export class GitService {
         return refused('hidden-staged', `${kind} that this panel does not list would be included in the commit: ${named}. Unstage them, or commit from a terminal.`)
       }
 
-      if (!amend && !status.entries.some(entry => (entry.kind === 'changed' || entry.kind === 'renamed') && entry.index !== '.')) return refused('nothing-staged', 'There is nothing staged to commit.')
+      if (!amend && !mergeHead && !status.entries.some(entry => (entry.kind === 'changed' || entry.kind === 'renamed') && entry.index !== '.')) return refused('nothing-staged', 'There is nothing staged to commit.')
 
       for (const key of ['user.name', 'user.email']) {
         const configured = await runtime.runner.run({ cwd: root, args: configGetArgs(key), signal })
@@ -2014,7 +2015,7 @@ export class GitService {
       const validate = async (): Promise<void> => {
         // Before every attempt, recheck the staged contents, trusted settings and pointers, and approved hooks.
         await this.requireGate(project, repo, runtime, signal)
-        const expected = amend ?? approvalHead
+        const expected = amend ?? mergeTarget ?? approvalHead
         if (expected) {
           const headRef = await run(headRefArgs())
           const sameBranch = expected.branch === null ? headRef.exitCode === 1 && !headRef.cancelled && !headRef.timedOut
@@ -2024,7 +2025,7 @@ export class GitService {
             : gitSucceeded(oid) && oid.stdout.toString('utf8').trim() === expected.headOid
           if (!sameBranch || !sameCommit) throw amend
             ? new GitStaleError('The last commit changed while the amend was waiting. Nothing was amended. Check it, then try again.')
-            : branchStale()
+            : mergeTarget ? new GitStaleError('The first parent or branch of the merge changed. Review the merge again.') : branchStale()
         }
         if (amend) {
           const names = await publishedRefs()
@@ -2035,6 +2036,7 @@ export class GitService {
         if (refusal) throw new WriteRefused(refusal)
         // The slower checks above can leave time for another client to stage different contents.
         if (await stagedNow() !== staged) throw new GitStaleError('The staged files changed while the commit was waiting. Review them and commit again.')
+        if (await readMergeHead(root) !== mergeHead) throw new GitStaleError('The merge changed while the commit was waiting. Review the repository again.')
       }
       const onOutput = this.emitter(subscriberId, profileId, repoId, 'commit')
       let result: GitRunResult

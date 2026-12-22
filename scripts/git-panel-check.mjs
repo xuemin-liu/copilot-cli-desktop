@@ -1665,7 +1665,22 @@ ${point.missing}`)
       await click('.git-resolve button')
       await until('document.querySelector(".git-feedback[data-area=sync]")?.textContent.includes("Asked")', 'retrying hands the task to the session')
       assert.equal(resolveRequests, 1)
-      git(beta, 'merge', '--abort')
+      // Resolving every conflict with our side leaves an unchanged index, but the merge still needs a commit.
+      const ours = git(beta, 'rev-parse', 'HEAD').trim()
+      const theirs = git(beta, 'rev-parse', 'MERGE_HEAD').trim()
+      git(beta, 'checkout', '--ours', 'a.txt')
+      git(beta, 'add', 'a.txt')
+      service.requestRefresh(PROFILE)
+      await until('document.querySelector(".git-commit-button")?.textContent === "Finish merge" && !document.querySelector(".git-resolve")', 'resolved merge is ready')
+      assert.equal(await ui('document.querySelector(".git-commit-button").disabled'), true, 'a message is required')
+      assert.doesNotMatch(await text('.git-changes'), /Nothing to commit|Amend the last commit/)
+      await ui('document.querySelector(".git-commit textarea").focus()')
+      window.webContents.insertText('Keep our version')
+      await until('!!document.querySelector(".git-commit-button:enabled")', 'merge message entered')
+      await click('.git-commit-button')
+      await until('document.querySelector(".git-changes")?.innerText.includes("Nothing to commit")', 'merge finished')
+      assert.equal(git(beta, 'log', '-1', '--format=%P').trim(), ours + ' ' + theirs)
+      results.resolvedMerge = true
       results.subscriptionRecovery = true
 
       // A reload releases the old runtime. Interrupt the next discovery, as minimizing does, so the panel has to reopen.

@@ -16,7 +16,7 @@ test('tool window placement accepts normal bounds and keeps them reachable after
   assert.equal(readToolWindowBounds({ ...saved, height: 0 }), null)
 })
 import { GIT_HANDOFF_LIMITS, validGitHandoff, type GitHandoff } from './tool-tabs.js'
-import { gitHandoffOf } from '../renderer/components/GitPanel.js'
+import { gitHandoffOf, withoutMergingAmends } from '../renderer/components/GitPanel.js'
 import type { DiffCommentBucket } from '../renderer/diff-comments.js'
 import type { GitRepoSummary } from './git-types.js'
 
@@ -178,6 +178,15 @@ test('a Git handoff is kept whole, by repository path, or refused whole', () => 
   const odd = validGitHandoff({ ...handoff(), messages: JSON.parse('{"__proto__":"draft"}') })
   assert.equal(odd?.messages['__proto__'], 'draft', 'a key is only a key')
   assert.equal(Object.getPrototypeOf(odd?.messages), null)
+})
+
+test('a merge drops restored Amend targets and automatic messages but preserves edited drafts', () => {
+  const repos = [{ relativePath: 'app', merging: true }] as GitRepoSummary[]
+  const saved = handoff({ messages: { app: 'original', lib: 'other' }, untouched: { app: 'original' },
+    amend: { repo: 'app', headOid: HEAD, branch: 'main' } })
+  assert.deepEqual(withoutMergingAmends(saved, repos), handoff({ messages: { lib: 'other' } }))
+  saved.messages.app = 'edited'
+  assert.deepEqual(withoutMergingAmends(saved, repos).messages, saved.messages)
 })
 
 test('a Git panel hands off its amend target and comments by repository path, not by its own repo ids', () => {
