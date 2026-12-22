@@ -129,6 +129,31 @@ export interface RemoveWorktreeResult {
   branchDeleted: boolean
 }
 
+/** A failed remove can still unregister the worktree and delete some of its files. Check each independently. */
+async function removalFailureSummary(state: DesktopWorktreeState, runGit: RunGit, signal?: AbortSignal): Promise<string> {
+  const path = await lstat(state.path).then(
+    entry => entry.isDirectory() ? 'The folder remains.' : 'Another entry occupies the path.',
+    (error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? 'The path is missing.' : 'The path could not be checked.',
+  )
+  let registration = 'Git registration is unknown.'
+  try {
+    const list = await runGit({ cwd: state.mainPath, args: ['worktree', 'list', '--porcelain', '-z'],
+      kind: 'read', disableHooks: true, timeoutMs: 5000, signal })
+    const output = list.stdout.toString('utf8')
+    if (gitSucceeded(list) && output.endsWith('\0\0')) {
+      // Include prunable entries and scan beyond the display limit in parseWorktrees.
+      const paths = output.slice(0, -2).split('\0\0').map(record =>
+        record.startsWith('worktree ') ? record.slice(9).split('\0', 1)[0] : undefined)
+      if (paths.every(p => p && hostPath.isAbsolute(p)) && paths[0] && sameFolder(paths[0], state.mainPath)) {
+        registration = paths.some(p => p && sameFolder(p, state.path))
+          ? 'Git still lists the worktree.' : 'Git no longer lists the worktree.'
+      }
+    }
+  } catch { /* Preserve the removal error even if Git cannot start again. */ }
+  const warning = state.changes > 0 ? `Check the ${TRASH_NAME} for the folder.` : 'Some files may have been deleted.'
+  return `${registration} ${path} ${warning} Branch cleanup was skipped.`
+}
+
 /**
  * Remove a session worktree that `inspectDesktopWorktree` described. A clean one is removed by git, which refuses if it has
  * changed since; one with changes goes to the Recycle Bin and git forgets it. Its branch is deleted only when
@@ -137,14 +162,6 @@ export interface RemoveWorktreeResult {
 export async function removeDesktopWorktree(state: DesktopWorktreeState, runGit: RunGit, options: RemoveWorktreeOptions): Promise<RemoveWorktreeResult> {
   // Trashing a folder bypasses git's own refusal to remove a locked worktree, so a lock is refused here for both paths.
   if (state.locked) throw new Error(`Worktree ${state.name} is locked`)
-  const run = async (args: string[]): Promise<GitRunResult> => {
-    const result = await runGit({ cwd: state.mainPath, args, kind: 'write', disableHooks: true, signal: options.signal, timeoutMs: 120_000 })
-    if (!gitSucceeded(result)) {
-      const reason = result.cancelled ? 'cancelled' : result.timedOut ? 'timed out' : result.stderr.trim().slice(-2000) || 'Git failed'
-      throw new Error(`Could not remove worktree ${state.name}: ${reason}`)
-    }
-    return result
-  }
   if (state.changes > 0) {
     if (!hostPath.isAbsolute(state.path) || state.path.endsWith('/') || state.path.endsWith(hostPath.sep)) {
       throw new Error(`Invalid worktree path: ${state.path}`)
@@ -158,7 +175,16 @@ export async function removeDesktopWorktree(state: DesktopWorktreeState, runGit:
     if (replacement) throw new Error(`Worktree path still exists after moving to the ${TRASH_NAME}: ${state.path}`)
   }
   // Git can unregister a missing worktree by path. Pruning here would also forget unrelated offline checkouts.
-  await run(['worktree', 'remove', '--', state.path])
+  try {
+    const result = await runGit({ cwd: state.mainPath, args: ['worktree', 'remove', '--', state.path],
+      kind: 'write', disableHooks: true, signal: options.signal, timeoutMs: 120_000 })
+    if (!gitSucceeded(result)) {
+      throw new Error(result.cancelled ? 'cancelled' : result.timedOut ? 'timed out' : result.stderr.trim().slice(-2000) || 'Git failed')
+    }
+  } catch (error) {
+    const summary = await removalFailureSummary(state, runGit, options.signal)
+    throw new Error(`${summary} Could not remove worktree ${state.name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  }
   const branch = ownBranch(state)
   if (!branch || !removalDeletesBranch(state)) return { branchDeleted: false }
   // Compare-and-delete: a branch moved since it was checked is left alone.

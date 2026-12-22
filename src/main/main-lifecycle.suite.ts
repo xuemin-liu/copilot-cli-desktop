@@ -38,6 +38,7 @@ const SOURCE = '11111111-1111-4111-8111-111111111111'
 const FORK = '22222222-2222-4222-8222-222222222222'
 interface Harness {
   shellCalls: { action: string; target: string }[]
+  beforeTrash(callback: () => void): void
   createTestWindow(): void
   startupWindow(hidden: boolean, platform: NodeJS.Platform): void
   secondInstance(args: string[]): void
@@ -421,7 +422,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           calls: [],
           showItemInFolder(target) { this.calls.push({ action: 'reveal', target }); },
           async openExternal(target) { this.calls.push({ action: 'open', target }); },
-          async trashItem(target) { this.calls.push({ action: 'trash', target }); (await import('node:fs')).rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); },
+          async trashItem(target) { this.beforeTrash?.(); this.calls.push({ action: 'trash', target }); (await import('node:fs')).rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); },
         };
       `,
       'electron-updater': 'export default { autoUpdater: null };',
@@ -670,6 +671,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             });
           },
           shellCalls: shell.calls,
+          beforeTrash(callback) { shell.beforeTrash = callback; },
           watchedFile: (id) => projectTools().watchedFile(id),
           folderRevision: (profileId, id, owner) => projectTools().workspaceFolderSelection(profileId, id, 'folder', owner).openRevision,
           mockDocumentRepo(tabId) {
@@ -9972,6 +9974,40 @@ test('a worktree a dormant tab resumes in is kept even while its saved folder is
     const dormant = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Saved there')!
     assert.equal(dormant.status, 'dormant')
     assert.equal(dormant.worktree?.name, shared.name)
+  })
+})
+
+test('closing a worktree session reports failed cleanup without promising the folder was kept', async (t) => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (harness, directory) => {
+    const { profile, capabilities } = configure(harness, directory)
+    profile.defaultResumeMode = 'new'
+    harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+    harness.createTestWindow()
+    await harness.createMain()
+    const notices = harness.captureWorkflowNotifications()
+    const first = await startWorktreeSession(harness, directory, git.path)
+    writeFileSync(join(first.worktree, 'notes.txt'), 'unsaved')
+    harness.answerMessageBoxes(0, () => { throw new Error('prompt failed') })
+    await harness.request('desktop:close-tab', first.tabId)
+    await harness.worktreeCleanups()
+    const warning = notices.find(n => n.title === 'Worktree cleanup failed')
+    assert.match(warning?.body ?? '', /prompt failed/)
+    assert.doesNotMatch(warning!.body, /was kept/)
+    assert.ok(existsSync(first.worktree))
+
+    const second = await startWorktreeSession(harness, directory, git.path)
+    writeFileSync(join(second.worktree, 'notes.txt'), 'unsaved')
+    harness.answerMessageBoxes(0)
+    // Lock after the final inspection so Git refuses to unregister the now-missing worktree.
+    harness.beforeTrash(() => { execFileSync(git.path, ['worktree', 'lock', second.worktree], { cwd: second.repo }) })
+    await harness.request('desktop:close-tab', second.tabId)
+    await harness.worktreeCleanups()
+    const latest = notices.filter(n => n.title === 'Worktree cleanup failed').at(-1)
+    assert.match(latest?.body ?? '', /^Git still lists the worktree\. The path is missing\./)
+    assert.doesNotMatch(latest!.body, /was kept/)
+    assert.equal(existsSync(second.worktree), false)
   })
 })
 
