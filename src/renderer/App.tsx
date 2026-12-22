@@ -141,9 +141,10 @@ export function App(): JSX.Element {
   const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
   closeConfirmRef.current = closeConfirm
   const nextCloseRequestId = useRef(1)
-  const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
+  const [tools, setTools] = useState<ToolsState>({ global: { browserProfileId: '', overrides: 'shared', tabs: [] }, projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
-  const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
+  const globalToolTabs = state.windowSessionId || toolsProject?.documentPanel ? [] : tools.global.tabs
+  const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject, globalToolTabs) }
   const toolSelection = toolsProject?.selectionRevision ?? 0
   // Each main session keeps its own Chat tab while another session is in front.
   const [chatTabs, setChatTabs] = useState<ChatTabs>({})

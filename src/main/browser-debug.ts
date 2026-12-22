@@ -13,6 +13,7 @@ import { parseSafeHttpUrl } from './external-targets.js'
 import { parseBrowserAddress } from './browser-url.js'
 import type { BrowserBounds, BrowserDebugState, BrowserNetworkEntry, BrowserViewMode } from './browser-debug-types.js'
 import { restorableUrl, sanitizedHeaders, sanitizedText, sanitizedUrl } from './browser-privacy.js'
+import { readableUrl } from './browser-read-privacy.js'
 import { BrowserReader, type BrowserCursor } from './browser-reader.js'
 import { BROWSER_READ_COMMANDS, browserReadMethod, validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES, MAX_TEST_IMAGES, MAX_TEST_REQUEST_BYTES } from './browser-test-plan.js'
@@ -404,6 +405,31 @@ export class BrowserDebug {
     return [...this.pages].filter(([, page]) => !page.contents.isDestroyed()).map(([id, page]) => ({ id,
       title: page.contents.getTitle().slice(0, 160) || 'New browser', url: shownUrl(page),
       ...(page.window ? { window: true } : {}), ...(page.error ? { error: page.error } : {}) }))
+  }
+  /** Live navigable URL of a page (retaining query parameters and fragments) for same-session moves. */
+  liveUrl(id: number): string {
+    const page = this.pages.get(id)
+    return page ? shownUrl(page) : ''
+  }
+  /** CLI status page entries for merging across project and global browser groups. */
+  statusPages(allowsPage?: (id: number) => boolean): Array<{ id: number; url: string; window?: true }> {
+    return this.pageList()
+      .filter(page => allowsPage?.(page.id) !== false)
+      .map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) }))
+  }
+  /** CLI `tabs` entries for merging across project and global browser groups. */
+  readableTabs(cursor: BrowserCursor): Array<{ id: number; url: string; active: boolean; loading: boolean; openerId?: number }> {
+    cursor.validate()
+    if (this.disposed) throw new Error('Browser session has closed.')
+    const activeId = cursor.active()
+    const pages = [...this.pages.values()]
+      .map(page => page.contents)
+      .filter(contents => !contents.isDestroyed() && cursor.allowsPage?.(contents.id) !== false)
+    return pages.map(contents => {
+      const opener = this.openerOf(contents.id)
+      return { id: contents.id, url: readableUrl(contents.getURL()), active: contents.id === activeId, loading: contents.isLoading(),
+        ...(opener && pages.some(page => page.id === opener) ? { openerId: opener } : {}) }
+    })
   }
   openerOf(id: number): number | null { return this.pages.get(id)?.opener ?? null }
   hasPage(id: number): boolean { return this.pages.has(id) && !this.pages.get(id)!.contents.isDestroyed() }
@@ -2022,7 +2048,7 @@ export class BrowserDebug {
   }
 
   /** The session bridge owns its transport and token; it supplies a private page cursor. */
-  serveControl(request: IncomingMessage, response: ServerResponse, context: { port: number; token: string; cursor?: BrowserCursor }): void {
+  serveControl(request: IncomingMessage, response: ServerResponse, context: { port: number; token: string; cursor?: BrowserCursor; extraPages?: () => Array<{ id: number; url: string; window?: true }> }): void {
     const dispatch = (): void => {
       const send = (status: number, body: unknown): void => {
         response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -2101,14 +2127,15 @@ export class BrowserDebug {
       const pageId = cursor ? cursor.active() : this.activePageId
       if (cursor && (!this.pages.has(pageId) || cursor.allowsPage?.(pageId) === false)) { send(409, { message: 'Page closed; run tabs, then select a page ID.' }); return }
       if (request.method !== 'GET') { send(405, { message: 'Read-only browser API' }); return }
-      this.sendActivity(request.url, pageId, cursor, send)
+      this.sendActivity(request.url, pageId, cursor, send, context.extraPages)
     }
     if (context.cursor) this.reader.withCursor(context.cursor, dispatch)
     else dispatch()
   }
 
   /** The guest can supply a parsed test or a validated command, never a host file or HTTP route. */
-  async wslCommand(cursor: BrowserCursor, command: string, args: string[], plan: unknown, signal: AbortSignal): Promise<unknown> {
+  async wslCommand(cursor: BrowserCursor, command: string, args: string[], plan: unknown, signal: AbortSignal,
+    extraPages?: () => Array<{ id: number; url: string; window?: true }>): Promise<unknown> {
     return this.reader.withCursor(cursor, async () => {
       if (command === 'test') {
         try {
@@ -2130,21 +2157,24 @@ export class BrowserDebug {
       this.sendActivity('/' + [command, ...args].join('/'), pageId, cursor, (status, body) => {
         if (status !== 200) throw new Error('Browser activity unavailable. Check the command and request ID.')
         result = body
-      })
+      }, extraPages)
       return result
     })
   }
 
   private sendActivity(url: string | undefined, pageId: number, cursor: BrowserCursor | undefined,
-    send: (status: number, value: unknown) => void): void {
+    send: (status: number, value: unknown) => void, extraPages?: () => Array<{ id: number; url: string; window?: true }>): void {
     if (url === '/status') {
       this.refreshState()
       const scoped = cursor ? this.controlState(pageId) : this.snapshot
       const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
+      const ownPages = pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) }))
+      const mergedPages = [...ownPages]
+      for (const entry of extraPages?.() ?? []) if (!mergedPages.some(page => page.id === entry.id)) mergedPages.push(entry)
       send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
         // Chromium can synthesize titles from URLs without a scheme. Omit titles
         // from CLI metadata rather than exposing credentials in those strings.
-        pages: pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) })),
+        pages: mergedPages,
         consoleCount: console.filter(entry => entry.pageId === pageId).length,
         networkCount: network.filter(entry => entry.pageId === pageId).length })
     } else if (url === '/console') send(200, this.state.console.filter(entry => entry.pageId === pageId))
