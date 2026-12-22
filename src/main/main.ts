@@ -4348,8 +4348,8 @@ async function startSessionTab(
   refreshMenus()
   wireSessionEvents(id, session, resumeMode === 'picker' || resumeMode === 'continue')
 
-  try {
-    await queueTabTransition(id, async () => {
+  await queueTabTransition(id, async () => {
+    try {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
@@ -4359,27 +4359,29 @@ async function startSessionTab(
         await session.stop()
         throw new Error('The app is shutting down or updating')
       }
-    })
-    scheduleCopilotResolutionRefresh()
-  } catch (error) {
-    await sessionTools?.bridge.dispose()
-    if (managedTabs.get(id)?.session === session) {
-      await desktopControl?.forget(id)
-      session.removeAllListeners()
-      const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id, before)
-      if (wasActive) {
-        desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
-          ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
-        syncWorkspaceState()
+    } catch (error) {
+      await sessionTools?.bridge.dispose()
+      // An accepted close needs the tab and its browser profile for its own cleanup.
+      if (worktreeCloses.get(id)?.accepted === session) throw error
+      if (managedTabs.get(id)?.session === session) {
+        await desktopControl?.forget(id)
+        session.removeAllListeners()
+        const wasActive = tabsState.activeTabId === id
+        discardFailedSessionTab(id, before)
+        if (wasActive) {
+          desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
+            ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
+          syncWorkspaceState()
+        }
       }
+      syncTabState()
+      broadcastState()
+      refreshMenus()
+      persistProfileTabs()
+      throw error
     }
-    syncTabState()
-    broadcastState()
-    refreshMenus()
-    persistProfileTabs()
-    throw error
-  }
+  })
+  scheduleCopilotResolutionRefresh()
   persistProfileTabs()
   return snapshot()
 }
@@ -11326,7 +11328,65 @@ async function unloadSessionTab(tabId: string, update?: {
   return transition
 }
 
+// The checkout owns the transition in front of Close. Ask guarded pages first, then signal
+// that checkout out of band. The queued close still owns all destructive tab cleanup.
+type ToolRelease = Awaited<ReturnType<ProjectToolService['releaseSession']>>
+interface WorktreeClose {
+  result: Promise<DesktopState>
+  prepare(session: PtySession): void
+  quit(): void
+  accepted?: PtySession
+}
+const worktreeCloses = new Map<string, WorktreeClose>()
+
 async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string } = {}): Promise<DesktopState> {
+  const previous = worktreeCloses.get(tabId)
+  if (previous) return previous.result
+  const session = managedTabs.get(tabId)?.session
+  if (!session?.preparingWorktree && !pendingRestarts.has(tabId)) return queueSessionClose(tabId, options)
+
+  // A veto must return to the caller without waiting for the checkout. Likewise, Quit must
+  // be able to pass the reserved queue slot without waiting for an open beforeunload dialog.
+  let skip!: () => void
+  let fail!: (error: unknown) => void
+  const skipped = new Promise<null>((resolve, reject) => { skip = () => resolve(null); fail = reject })
+  let early: Promise<ToolRelease> | undefined
+  let abandoned = false
+  const queued = queueSessionClose(tabId, options, () => early)
+  const close: WorktreeClose = {
+    result: Promise.race([queued, skipped.then(() => snapshot())]),
+    prepare(starting) {
+      if (!starting.preparingWorktree) return
+      // Restart can replace the checkout before or after the page answers.
+      if (close.accepted) { starting.cancelWorktreeStart(); return }
+      if (early) return
+      const release = projectTools().releaseSession(tabId, false).then(finish => {
+        if (abandoned) { finish?.(); return null }
+        if (!finish) { skip(); return null }
+        const current = managedTabs.get(tabId)?.session
+        close.accepted = current ?? starting
+        current?.cancelWorktreeStart()
+        return finish
+      }, error => { fail(error); return null })
+      early = Promise.race([release, skipped.catch(() => null)])
+    },
+    quit() {
+      // Only abandon a pending early page decision. Ordinary queued closes own their result.
+      if (!early || close.accepted) return
+      abandoned = true
+      skip()
+    },
+  }
+  worktreeCloses.set(tabId, close)
+  try {
+    if (session) close.prepare(session)
+    return await close.result
+  } finally {
+    worktreeCloses.delete(tabId)
+  }
+}
+
+async function queueSessionClose(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string }, early?: () => Promise<ToolRelease> | undefined): Promise<DesktopState> {
   const preview = takeCloseSummary(tabId, options.summaryToken)
   cancelHeldInput(tabId)
   // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
@@ -11339,7 +11399,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
   // takes effect once the restart's turn finishes, instead of silently
   // dropping the user's click.
   return queueTabTransition(tabId, async () => {
-    const finishTools = await projectTools().releaseSession(tabId, false)
+    const finishTools = await (early?.() ?? projectTools().releaseSession(tabId, false))
     if (!finishTools) return snapshot()
     try {
       const closingBeforeStop = tabsState.tabs.find((tab) => tab.id === tabId)
@@ -11639,6 +11699,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
   let stopRequested=false
   let sessionTools: SessionToolLaunch | null = null
   const restartPromise = queueTabTransition(tabId, async () => {
+    if (worktreeCloses.get(tabId)?.accepted) throw new Error('Session startup cancelled')
     if (shuttingDown()) throw new Error('An update is installing; sessions cannot be restarted right now')
     // Re-read tab/profile fresh: this callback may run well after the
     // caller returned (queued behind another transition on the same tab),
@@ -12092,6 +12153,10 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     try {
       sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(tabId, dirname(desktopEnvironment.COPILOT_DESKTOP_CONTROL_STATE!))
+      if (session.preparingWorktree) {
+        if (shuttingDown()) session.cancelWorktreeStart()
+        else worktreeCloses.get(tabId)?.prepare(session)
+      }
       await session.start()
       // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
       if (!resumeSessionId) {
@@ -12116,6 +12181,9 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       tabsState = setTabProcessId(tabsState, tabId, null)
       syncTabState()
       broadcastState()
+      const tools = sessionTools
+      sessionTools = null
+      await tools?.bridge.dispose()
       throw error
     }
     if (tabsState.tabs.some((candidate) => candidate.id === tabId && candidate.withholdAutoStart)) {
@@ -14665,7 +14733,11 @@ async function stopAllSessions(): Promise<void> {
   // transition already queued (but not yet in managedTabs, e.g. a restart
   // that hasn't reached managedTabs.set() yet) are included too.
   const tabIds = new Set([...managedTabs.keys(), ...tabTransitionQueue.keys()])
-  for(const tabId of tabIds)cancelHeldInput(tabId)
+  for (const tabId of tabIds) {
+    cancelHeldInput(tabId)
+    worktreeCloses.get(tabId)?.quit()
+    managedTabs.get(tabId)?.session.cancelWorktreeStart()
+  }
   const tabStops = [...tabIds].map((tabId) => queueTabTransition(tabId, async () => {
     cancelHeldInput(tabId)
     const managed = managedTabs.get(tabId)

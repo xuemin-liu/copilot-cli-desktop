@@ -394,6 +394,43 @@ test('closing a session aborts a pending worktree preparation before a PTY start
   assert.equal(session.status, 'completed')
 })
 
+for (const stage of ['discovery', 'hook', 'spawn', 'ready', 'running']) test('worktree startup cancellation during ' + stage, async () => {
+  const pty = new FakePty()
+  let entered!: () => void, release!: () => void
+  const waiting = new Promise<void>(resolve => { entered = resolve })
+  const hold = new Promise<void>(resolve => { release = resolve })
+  const gate = async (point: string) => { if (stage === point) { entered(); await hold } }
+  let spawned = false
+  const session = new PtySession({
+    file: 'copilot', args: ['--worktree=test'], cwd: '.',
+    discoverSessionIdFromStore: { root: '.', since: 0, launchCwd: '.', worktreeName: 'test' },
+    sessionIdDiscovery: { ready: () => gate('discovery'), find: async () => null, cancel() {} },
+    spawnPty: async () => {
+      spawned = true
+      await gate('spawn')
+      return Object.assign(pty, { ready: gate('ready') })
+    },
+  })
+  const starting = session.start(() => gate('hook'))
+  if (stage === 'running') {
+    await starting
+    session.cancelWorktreeStart()
+    assert.equal(session.status, 'running')
+    assert.deepEqual(pty.killed, [])
+    pty.emit('exit', { exitCode: 0 })
+    await session.stop()
+    return
+  }
+  await waiting
+  session.cancelWorktreeStart()
+  release()
+  await assert.rejects(starting, /startup cancelled/)
+  assert.equal(session.processId, null)
+  assert.equal(spawned, stage === 'spawn' || stage === 'ready')
+  assert.equal(pty.killed.length, spawned ? 1 : 0)
+  assert.equal(pty.disposed, spawned ? 1 : 0)
+})
+
 test('stop waits for permission drain after the PTY has already exited', async (context) => {
   let release!: () => void
   const drained = new Promise<void>((resolve) => { release = resolve })
