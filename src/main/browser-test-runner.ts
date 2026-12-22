@@ -1,3 +1,4 @@
+import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { redactBrowserValue } from './browser-read-privacy.js'
 import { randomUUID } from 'node:crypto'
 import { testStopMessage, type BrowserTestPlan, type BrowserTestReport, type BrowserTestStep, type TestDelivery, type TestStepConsole, type TestStop } from './browser-test-plan.js'
@@ -148,25 +149,40 @@ export function inputRedactionVariants(value: string): string[] {
       addPercent(whatwgSpecialQueryEncode(urlStripped))
       addForm(urlStripped)
     }
-    try {
-      const parsedUrl = new URL(`${URL_QUERY_DUMMY}${raw}`)
-      const minLen = Math.min(4, raw.length)
-      const serialized = parsedUrl.href.slice(URL_QUERY_DUMMY.length)
-      if (serialized.length >= minLen) addPercent(serialized)
-      // When sanitizedUrl rewrites a sensitive sibling query parameter via searchParams.set(),
-      // the browser reserializes all parsed query parameters as application/x-www-form-urlencoded
-      // (treating raw `+` as space -> `+`, stripping tabs/newlines, etc.).
-      const reserialized = new URLSearchParams(parsedUrl.search).toString().slice(2)
-      if (reserialized.length >= minLen && !/^\++$/.test(reserialized) && reserialized.trim().length > 0) {
-        if (parsedUrl.hash) {
-          addPercent(`${reserialized}#[redacted]`)
-          addPercent(`${reserialized.replaceAll('+', '%20')}#[redacted]`)
-        } else {
-          addPercent(reserialized)
-          addPercent(reserialized.replaceAll('+', '%20'))
+    const minLen = Math.min(4, raw.length)
+    const addParsedQueryVariants = (queryText: string): string | null => {
+      try {
+        const parsedUrl = new URL(`${URL_QUERY_DUMMY}${queryText}`)
+        const serialized = parsedUrl.href.slice(URL_QUERY_DUMMY.length)
+        if (serialized.length >= minLen) addPercent(serialized)
+        // When sanitizedUrl rewrites a sensitive sibling query parameter via searchParams.set(),
+        // the browser reserializes all parsed query parameters as application/x-www-form-urlencoded
+        // (treating raw `+` as space -> `+`, stripping tabs/newlines, etc.).
+        const reserialized = new URLSearchParams(parsedUrl.search).toString().slice(2)
+        if (reserialized.length >= minLen && !/^\++$/.test(reserialized) && reserialized.trim().length > 0) {
+          if (parsedUrl.hash) {
+            addPercent(`${reserialized}#[redacted]`)
+            addPercent(`${reserialized.replaceAll('+', '%20')}#[redacted]`)
+          } else {
+            addPercent(reserialized)
+            addPercent(reserialized.replaceAll('+', '%20'))
+          }
         }
-      }
-    } catch { /* ignore invalid URL construction */ }
+        return serialized
+      } catch { return null }
+    }
+    const serialized = addParsedQueryVariants(raw)
+    // Capture-time sanitizedText runs sanitizedUrl AFTER JSON.stringify has escaped backslashes
+    // in a JSON-logged URL (e.g. `ACME\Alice%20Smith` -> `ACME\\Alice%20Smith`), so a sensitive
+    // sibling query param reserializes both backslashes as `%5C%5C`.
+    if (serialized && JSON_ESCAPABLE.test(serialized)) {
+      const jsonSerialized = JSON.stringify(serialized).slice(1, -1)
+      if (jsonSerialized && jsonSerialized !== serialized) addParsedQueryVariants(jsonSerialized)
+    }
+    if (JSON_ESCAPABLE.test(raw)) {
+      const jsonRaw = JSON.stringify(raw).slice(1, -1)
+      if (jsonRaw && jsonRaw !== raw && jsonRaw !== serialized) addParsedQueryVariants(jsonRaw)
+    }
     // Capture-time URL sanitization rewrites `#...` to `#[redacted]`, which breaks a full match
     // and sits after the prefix so prefixAtEnd cannot see it. Match `<encodedBeforeHash>#[redacted]`.
     const hashIndex = raw.indexOf('#')
@@ -310,7 +326,20 @@ export function redactInputs(text: string, inputs: readonly string[]): string {
   }
   if (longest > 0) merged.push([text.length - longest, text.length])
   if (merged.length === 0) return text
-  const finalRanges = mergeOverlapping(merged)
+  // Merge any recognized credential span on the original text that overlaps an input match so
+  // replacing an input (e.g. `o+Z` inside a Basic token) never splits a credential and leaves its tail visible.
+  const inputRanges = mergeOverlapping(merged)
+  const credentialRegex = new RegExp(CREDENTIAL_PATTERN_SOURCE, 'gi')
+  let match: RegExpExecArray | null
+  while ((match = credentialRegex.exec(text))) {
+    const cStart = match.index
+    const cEnd = cStart + match[0].length
+    if (cEnd === cStart) { credentialRegex.lastIndex++; continue }
+    if (inputRanges.some(([start, end]) => cStart < end && start < cEnd)) {
+      inputRanges.push([cStart, cEnd])
+    }
+  }
+  const finalRanges = mergeOverlapping(inputRanges)
   let out = ''
   let cursor = 0
   for (const [start, end] of finalRanges) {

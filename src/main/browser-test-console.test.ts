@@ -259,6 +259,8 @@ test('CRLF plan inputs redact textarea-normalized LF JSON logs and URL fragment 
   log(new URL(`https://example.test/?q=${pathNewline}&token=other`).href)
   // Serialized URL inside JSON console log doubles the literal backslash in query.
   log(JSON.stringify({ url: new URL(`https://example.test/?q=${domainUser}`).href }))
+  // Serialized URL inside JSON console log with a sensitive sibling reserializes both backslashes as `%5C%5C`.
+  log(JSON.stringify({ url: new URL(`https://example.test/?q=${domainUser}&token=other`).href }), 'error')
   const stepConsole = watch.slice(mark)
   const latched = watch.takeErrors()
   watch.dispose()
@@ -268,7 +270,9 @@ test('CRLF plan inputs redact textarea-normalized LF JSON logs and URL fragment 
   assert.equal(stepConsole.entries[3]?.message, 'https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   assert.equal(stepConsole.entries[4]?.message, 'https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   assert.equal(stepConsole.entries[5]?.message, '{"url":"https://example.test/?q=[redacted]"}')
+  assert.equal(stepConsole.entries[6]?.message, '{"url":"https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   assert.equal(latched.errors[0]?.message, 'https://example.test/?q=[redacted]')
+  assert.equal(latched.errors[1]?.message, '{"url":"https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   const evidence = redactTestEvidence(plan_, { console: source.slice(1, mark, source.mark(), 100).entries })
   assert.equal(evidence.console[0].message, '{"q":"[redacted]"}')
   assert.equal(evidence.console[1].message, 'https://example.test/?q=[redacted]')
@@ -276,12 +280,41 @@ test('CRLF plan inputs redact textarea-normalized LF JSON logs and URL fragment 
   assert.equal(evidence.console[3].message, 'https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   assert.equal(evidence.console[4].message, 'https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   assert.equal(evidence.console[5].message, '{"url":"https://example.test/?q=[redacted]"}')
+  assert.equal(evidence.console[6].message, '{"url":"https://example.test/?q=%5Bredacted%5D&token=[redacted]')
   assert.ok(!JSON.stringify(evidence).includes('private%20example'))
   assert.ok(!JSON.stringify(evidence).includes('first line'))
   assert.ok(!JSON.stringify(evidence).includes('p%40ss'))
   assert.ok(!JSON.stringify(evidence).includes('alice+tag'))
   assert.ok(!JSON.stringify(evidence).includes('O%27Connor'))
   assert.ok(!JSON.stringify(evidence).includes('ACME'))
+})
+
+test('input matches overlapping a recognized credential do not split and expose the credential tail', async () => {
+  const credential = `Basic ${Buffer.from('user:>dummy-example').toString('base64')}`
+  assert.ok(credential.includes('o+Z'), 'fixture overlaps the form-encoded fill value')
+  const plan_ = plan([
+    { action: 'fill', label: 'Short', selector: '#short', value: 'o Z' },
+    assertion,
+  ], { failOnConsoleError: true })
+  const { source, log } = page()
+  const watch = new TestConsoleWatch(plan_, 1, source)
+  const mark = watch.mark()
+  const report = await runBrowserTest(plan_, 1, {
+    active: () => true,
+    progress: () => {},
+    console: watch,
+    async execute(step) {
+      if (step.action === 'fill') log(credential, 'error')
+      return { passed: true, delivery: 'delivered' }
+    },
+  }, new AbortController().signal)
+  watch.dispose()
+  const evidence = redactTestEvidence(plan_, { console: source.slice(1, mark, source.mark(), 100).entries })
+  assert.equal(report.status, 'failed')
+  assert.equal(report.steps[0]?.reason, 'Console error during this step: [redacted]')
+  assert.equal(report.steps[0]?.console?.entries[0]?.message, '[redacted]')
+  assert.equal(evidence.console[0].message, '[redacted]')
+  assert.ok(!JSON.stringify({ report, evidence }).includes('HVtbXktZXhhbXBsZQ=='))
 })
 
 test('redactTestEvidence stays fast with many large mixed-punctuation CRLF inputs and non-matching or shared-prefix 8KB logs', () => {
