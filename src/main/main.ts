@@ -8424,6 +8424,9 @@ async function startTempReviewersFlow(options: {
   if (ghRepo && prNumber !== null && prUrl && githubPullUrlKey(prUrl) !== `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()) {
     return { ok: false, message: 'The reviewer URL does not match the GitHub pull request.' }
   }
+  if (!ghRepo && !options.nestedCheckout && prNumber !== null && prUrl && !reviewOriginMatchesPull(origin, prUrl, prNumber, 'allow-custom-path')) {
+    return { ok: false, message: 'The pull request URL does not match this checkout’s Git remote "origin".' }
+  }
   const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
   const deliveryTarget = options.delivery?.grant.target
 
@@ -10602,12 +10605,21 @@ async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, r
   if (request.reviewers && !request.coWork) {
     const host = resolveMeetingHostTab(tabId)
     if (!host.ok) return host
+    const original = session.bindingDiagnostic
+    const conversation = session.lastSessionId
+    const profileId = host.profile.id
     const problem = await meetingPreflight(host.profile, false)
     if (problem) return { ok: false, message: problem }
     if (request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, (await meetingReviewCommit(host.checkoutFolder)).project))) {
       return { ok: false, message: 'Run -Changes from the host checkout.' }
     }
-    if (managedTabs.get(tabId)?.session !== session || session.status !== 'running' || shuttingDown()) {
+    // The same PTY can resume a different conversation while Git is reading the checkout.
+    const live = resolveMeetingHostTab(tabId)
+    const current = session.bindingDiagnostic
+    if (managedTabs.get(tabId)?.session !== session || session.status !== 'running' || shuttingDown()
+      || !live.ok || live.profile.id !== profileId || live.checkoutFolder !== host.checkoutFolder
+      || session.sessionBindingPending || session.lastSessionId !== conversation || current.kind !== original.kind
+      || (original.kind === 'bound' && (current.kind !== 'bound' || current.sessionId !== original.sessionId))) {
       return { ok: false, message: 'The meeting host changed.' }
     }
   }

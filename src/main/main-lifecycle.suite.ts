@@ -265,6 +265,7 @@ interface Harness {
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
+  meetingGitRunner(): Promise<import('./git-runner.js').GitRunner | null>
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
@@ -1417,6 +1418,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               });
             },
           }),
+          meetingGitRunner,
           captureMeetingStart,
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
@@ -12135,8 +12137,10 @@ test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace
   assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false, 'Git workspace does not opt in to nested checkouts')
 }))
 
-for (const nested of [true, false]) {
-  test(nested ? 'native reviewer accepts a checkout root from its subfolder but rejects a sibling worktree'
+for (const scenario of ['subfolder', 'switch', 'close']) {
+  const nested = scenario !== 'close'
+  test(scenario === 'switch' ? 'native reviewer preflight cannot carry changes into another conversation on the same PTY'
+    : nested ? 'native reviewer accepts a checkout root from its subfolder but rejects a sibling worktree'
     : 'native reviewer cancels a PR launch when its host closes during metadata lookup', async t => {
     const git = await findGitForTests()
     if (!git) return t.skip('Git unavailable')
@@ -12166,6 +12170,32 @@ for (const nested of [true, false]) {
         plain(repo, 'worktree', 'add', '-q', '--detach', other, 'HEAD')
         const start = (changesRoot: string) => h.meetingCommand(tab, 'start', sessionId, 'Review changes',
           { reviewers: true, changes: 'patch', changesRoot })
+        if (scenario === 'switch') {
+          await h.refreshRecords(tab)
+          const runner = (await h.meetingGitRunner())!
+          const run = runner.run.bind(runner)
+          runner.run = async options => {
+            if (options.args.includes('--show-toplevel')) {
+              runner.run = run
+              const next = join(directory, 'session-state', FORK, 'events.jsonl')
+              await mkdir(dirname(next), { recursive: true })
+              await writeFile(next, line('session.start', { sessionId: FORK, startTime: new Date().toISOString() }))
+              await rename(join(dirname(path), 'inuse.11.lock'), join(dirname(next), 'inuse.11.lock'))
+              await appendFile(next, line('session.resume', { resumeTime: new Date().toISOString(), context: { cwd: other } })
+                + line('user.message', { content: 'New conversation', interactionId: 'next' }))
+              await h.refreshRecords(tab)
+            }
+            return run(options)
+          }
+          const result = await start(repo)
+          const state = await h.request('desktop:get-state')
+          assert.equal(state.tabs.find(t => t.id === tab)?.lastSessionId, FORK, result.message)
+          assert.equal(result.ok, false, result.message)
+          assert.match(result.message, /meeting host changed/)
+          assert.equal(state.meetings?.length ?? 0, 0)
+          assert.equal(prompts.length, 0)
+          return
+        }
         assert.match((await start(other)).message, /host checkout/)
         const opened = await start(repo)
         assert.ok(opened.ok, opened.message)
@@ -12242,6 +12272,10 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   assert.match(await refused('https://github.com/other/repo/pull/42'), /does not match/)
   assert.match(await refused('https://github.com/other/repo/pull/99'), /does not match/)
   assert.deepEqual(feedback, [], 'URL mismatch is rejected before the unavailable metadata call')
+  git('remote', 'set-url', 'origin', 'https://bitbucket.org/owner/repo.git')
+  assert.match(await refused('https://bitbucket.org/other/repo/pull-requests/42'), /does not match/)
+  assert.deepEqual(await start('https://bitbucket.org/owner/repo/pull-requests/42'), [])
+  git('remote', 'set-url', 'origin', 'https://github.com/owner/repo.git')
   await writeFile(join(repo, '.mcp.json'), '{}')
   git('add', '.mcp.json')
   git('commit', '-qm', 'add config')
