@@ -42,6 +42,26 @@ test('masked task text survives nested reports, old records and restart without 
   } finally { db.close(); store.close(); await rm(dir, { recursive: true, force: true }) }
 })
 
+test('a quoted task assignment cannot swallow the key of a second multiline secret', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-multiline-'))
+  const path = join(dir, 'tasks.sqlite')
+  let store = new WorkflowStore(path)
+  try {
+    const task = store.submitted(session, 'project', "TOKEN='a'\nPASSWORD='my,example,value'")
+    const expected = 'TOKEN=[REDACTED] PASSWORD=[REDACTED]'
+    assert.equal(task.request, expected)
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT value FROM tasks WHERE id=?').get(task.id)
+      assert.doesNotMatch(String(row?.value), /my,|example|value'/)
+    } finally { db.close() }
+    store.close()
+    store = new WorkflowStore(path)
+    assert.equal(store.active(session)?.request, expected)
+    assert.equal(store.list()[0]?.title, expected)
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('task titles and requests are masked again if truncation creates a token boundary', () => {
   for (const limit of [120, 4000]) {
     const store = new WorkflowStore(':memory:')

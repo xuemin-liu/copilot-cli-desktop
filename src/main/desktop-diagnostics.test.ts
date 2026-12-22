@@ -22,6 +22,9 @@ test('quoted secrets and already masked values preserve surrounding punctuation 
     ['"Run token=\'abc\'" \x60token="abc"\x60', '"Run token=[REDACTED]" \x60token=[REDACTED]\x60'],
     ['password="a\\"b c".', 'password=[REDACTED].'],
     ["--password 'a\\'b c']),", '--password [REDACTED]]),'],
+    ["TOKEN='a'|PASSWORD='my example value'", 'TOKEN=[REDACTED]'],
+    ["TOKEN='a'PASSWORD='my,example,value'", 'TOKEN=[REDACTED]'],
+    ["tool --password 'test\\' --secret 'my example value'", 'tool --password [REDACTED] --secret [REDACTED]'],
     ['https://example.com/?token="abc"#frag', 'https://example.com/?token=[REDACTED]'],
   ] as const) {
     assert.equal(redactDiagnosticText(input), expected)

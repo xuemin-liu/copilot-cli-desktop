@@ -35,6 +35,25 @@ test('quoted secrets round-trip and old masked deliveries retain their submissio
   } finally { db.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
 })
 
+test('a literal trailing backslash on a shell argument does not expose the next quoted secret', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-backslash-'))
+  const path = join(dir, 'deliveries.sqlite')
+  let journal = new WorkflowDeliveries(path)
+  try {
+    const delivery = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'follow-up', revision: '1',
+      text: "tool --password 'test\\' --secret 'my example value'" })
+    const expected = 'tool --password [REDACTED] --secret [REDACTED]'
+    assert.equal(delivery.text, expected)
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      assert.equal(db.prepare('SELECT body FROM deliveries WHERE id=?').get(delivery.id)?.body, expected)
+    } finally { db.close() }
+    journal.close()
+    journal = new WorkflowDeliveries(path)
+    assert.equal(journal.get(delivery.id)?.text, expected)
+  } finally { journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
 test('legacy receipts for GitHub owner batch survive migration and remain ordinary sources',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workflow-batch-owner-')),path=join(dir,'deliveries.sqlite')
   const source='github/batch/repo/pull/1/comment/7',legacy=new DatabaseSync(path)

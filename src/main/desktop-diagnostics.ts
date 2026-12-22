@@ -1,18 +1,52 @@
 import type { CopilotResolution, DesktopSessionTab } from './types.js'
 
 const marker = '[REDACTED]'
+const assignment = /\b(?:[A-Z][A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)\s*[:=]\s*/
+const flag = /(?:^|\s)--?(?:api[-_]?key|access[-_]?token|token|secret|password|passwd|private[-_]?key|access[-_]?key)(?:=|\s+)/
+const quotedStart = new RegExp('(?:' + assignment.source + '|' + flag.source + ')([\'"])', 'gim')
+const assignmentValue = new RegExp('(' + assignment.source + ')([^\\s,;&]+)', 'gi')
+const flagValue = new RegExp('(' + flag.source + ')(\\S+)', 'gim')
 
-// The suffix extends to the delimiter for this kind of value. Keep closing punctuation only
-// after a quoted value or an exact marker, never on an arbitrary unquoted credential.
-function maskValue(_match: string, prefix: string, quoted: string | undefined, rest: string): string {
-  const suffix = quoted ? rest : rest.startsWith(marker) ? rest.slice(marker.length) : ''
+// Mask quoted spans before consuming unquoted suffixes. Match each key independently so
+// an adjacent assignment or an ambiguous backslash cannot hide the next key from the scan.
+function maskQuotedValues(value: string): string {
+  let result = ''
+  let end = 0
+  for (const match of value.matchAll(quotedStart)) {
+    const quote = match[1]!
+    const start = match.index + match[0].length - 1
+    let close = start + 1
+    while (close < value.length && value[close] !== quote) {
+      close += value[close] === '\\' ? 2 : 1
+    }
+    // Every opening quote is unescaped, so each scan stops by the next opener of its kind.
+    // A shell single quote can close after a literal backslash. Keep the following flag
+    // separate even if its opening quote looked like the end of the previous secret.
+    if (start === end - 1 && value[match.index - 1] === quote && value[match.index - 2] === '\\') {
+      result += match[0].slice(0, -1) + marker
+    } else if (start >= end) {
+      result += value.slice(end, start) + marker
+    }
+    if (close >= value.length) {
+      const lineEnd = value.indexOf('\n', start)
+      end = Math.max(end, lineEnd < 0 ? value.length : lineEnd)
+    } else {
+      end = Math.max(end, close + 1)
+    }
+  }
+  return result + value.slice(end)
+}
+
+// Only preserve punctuation after a complete marker through this rule's delimiter.
+function maskValue(_match: string, prefix: string, value: string): string {
+  const suffix = value.startsWith(marker) ? value.slice(marker.length) : ''
   return prefix + marker + (/^[.,;:!?&)\]}>'"\x60]*$/.test(suffix) ? suffix : '')
 }
 
 export function redactDiagnosticText(value: string): string {
-  return value
-    .replace(/\b((?:[A-Z][A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)\s*[:=]\s*)(?=[^\s,;&])('(?:[^'\\]|\\[\s\S])*'|"(?:[^"\\]|\\[\s\S])*"|['"][^\r\n]*)?([^\s,;&]*)/gi, maskValue)
-    .replace(/((?:^|\s)--?(?:api[-_]?key|access[-_]?token|token|secret|password|passwd|private[-_]?key|access[-_]?key)(?:=|\s+))(?=\S)('(?:[^'\\]|\\[\s\S])*'|"(?:[^"\\]|\\[\s\S])*"|['"][^\r\n]*)?(\S*)/gim, maskValue)
+  return maskQuotedValues(value)
+    .replace(assignmentValue, maskValue)
+    .replace(flagValue, maskValue)
     .replace(/("(?:apiKey|accessToken|token|secret|password|privateKey)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"')
     .replace(/\b(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, '$1[REDACTED]')
     .replace(/\b(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+/gi, '$1[REDACTED]')
