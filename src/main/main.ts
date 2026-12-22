@@ -2632,12 +2632,34 @@ function destroySessionWindow(id: string): void {
   if (!switchingDocuments) recomputeGitPause()
 }
 
+// Background restoration can turn the saved selection into a live tab while a launch
+// is waiting for its process. Match the saved object, even for shared conversation IDs.
+const restoredSelections = new WeakMap<RestoredTab, string>()
+
+function selectionBeforeLaunch(profileId: string) {
+  const profile = desktopConfig.profiles.find(p => p.id === profileId)
+  return {
+    profileId, activeTabId: tabsState.activeTabId, remembered: lastFocusedWorkspaceTab.get(profileId),
+    saved: profile && coldCatalogTabs(profile).find(tab => tab.active),
+  }
+}
+
 // A window may already be visible while the CLI is still starting. Release its
 // panel while the tab is still present so the owner can be identified.
-function discardFailedSessionTab(id: string): void {
+function discardFailedSessionTab(id: string, before: ReturnType<typeof selectionBeforeLaunch>): void {
   switchRecipients.delete(id)
   destroySessionWindow(id)
+  const wasActive = tabsState.activeTabId === id
   tabsState = closeTab(tabsState, id)
+  if (wasActive && (before.activeTabId === null || tabsState.tabs.some(tab => tab.id === before.activeTabId))) {
+    tabsState = { ...tabsState, activeTabId: before.activeTabId }
+  }
+  if (lastFocusedWorkspaceTab.get(before.profileId) === id) {
+    const previous = [before.remembered, before.saved && restoredSelections.get(before.saved)]
+      .find(candidate => candidate && tabsState.tabs.some(tab => tab.id === candidate && tab.workspaceProfileId === before.profileId))
+    if (previous) lastFocusedWorkspaceTab.set(before.profileId, previous)
+    else lastFocusedWorkspaceTab.delete(before.profileId)
+  }
   managedTabs.delete(id)
   forgetSessionName(id)
   terminalSizes.delete(id)
@@ -4005,6 +4027,7 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
     if (!current?.wsl || current.wsl.name !== target.name || wslKey(current.wsl) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
+    assertSavedTabCapacity(current.id)
     return current
   }
   const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, '')
@@ -4065,6 +4088,8 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   const id = `tab-${nextTabSequence++}`
   const cli = request.cli
   const previousProfileId = desktopConfig.activeProfileId
+  assertSavedTabCapacity(profile.id)
+  const before = selectionBeforeLaunch(profile.id)
   tabsState = createTab(tabsState, {
     id, title: request.title || (cli === 'copilot' ? profile.name : sessionCliLabel(cli)),
     ...(cli !== 'copilot' ? { cli, ...(request.config ? { otherCliConfig: request.config } : {}) } : {}),
@@ -4098,7 +4123,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()
       const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id)
+      discardFailedSessionTab(id, before)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -4141,6 +4166,7 @@ async function startSessionTab(
   onCreated: ((tabId: string, session: PtySession) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
+  if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     if (sideOptions.sideChat || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer ||
       sideOptions.worktreePath || connectSessionId || attachmentPaths.length || (onCreated && !sideOptions.checkSwitch) || sessionPermissionModeOverride) {
@@ -4251,11 +4277,13 @@ async function startSessionTab(
   }
   let session: PtySession
   let nextTabs: typeof tabsState
+  const before = selectionBeforeLaunch(profile.id)
   try {
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
     const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch)
     if (sideOptions.sideChat) args.push('--mode=interactive')
     if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
@@ -4337,7 +4365,7 @@ async function startSessionTab(
       await desktopControl?.forget(id)
       session.removeAllListeners()
       const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id)
+      discardFailedSessionTab(id, before)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -4929,6 +4957,7 @@ async function startOtherCliTab(
     if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    assertSavedTabCapacity(profile.id)
     if (side) assertSideChatParent(side.parentTabId)
   }
   const id = `tab-${nextTabSequence++}`
@@ -5017,6 +5046,7 @@ async function startOtherCliTab(
 
   // Claude Code takes the id of a new session. The other CLIs pick their own ids. A Codex side chat resumes the fork it
   // was given; a Claude Code one forks at launch into its own new id, or starts empty under it when it has no source.
+  const before = selectionBeforeLaunch(profile.id)
   let session: PtySession
   try {
     session = side
@@ -5026,7 +5056,6 @@ async function startOtherCliTab(
       : createOtherCliSession(cli, resolution, cwd, continuation ?? (cli === 'claude' ? randomUUID() : null), !!continuation, configArgs, {
         inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
       })
-    const previousActive = tabsState.activeTabId
     tabsState = createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
@@ -5052,7 +5081,7 @@ async function startOtherCliTab(
         ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}),
       } : {}),
     }, desktopConfig.maxSessionTabs)
-    if (options.scheduledSpawn) tabsState.activeTabId = previousActive
+    if (options.scheduledSpawn) tabsState.activeTabId = before.activeTabId
   } catch (error) {
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
@@ -5104,7 +5133,7 @@ async function startOtherCliTab(
       session.removeAllListeners()
       retireAndCleanupQuotaSpawn(id, true)
       const wasActive = tabsState.activeTabId === id
-      discardFailedSessionTab(id)
+      discardFailedSessionTab(id, before)
       cliQuotaService?.noteRegularTabExited(cli, id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
@@ -5639,6 +5668,19 @@ let projectSchedules: ProjectSchedules | undefined
 let projectScheduleError: string | undefined
 let projectScheduleTimer: NodeJS.Timeout | undefined
 const scheduledTabs = new WeakMap<PtySession, string>()
+
+// The config reader caps each project's list separately from the limit on live sessions.
+// Check before preparation and again immediately before creating a persistent tab.
+function assertSavedTabCapacity(profileId: string): void {
+  const profile = desktopConfig.profiles.find(p => p.id === profileId)
+  if (!profile) return
+  const pending = coldCatalogTabs(profile).length
+  if (!pending) return
+  const live = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.remote && !tab.reviewer && !tab.tempReviewer)
+  if (pending + live.length >= MAX_MAX_SESSION_TABS) {
+    throw new Error(`This workspace already has ${MAX_MAX_SESSION_TABS} saved tabs. Close a tab in this workspace before opening another.`)
+  }
+}
 
 // A launch can precede startup restoration. Keep saved tabs before the live list becomes
 // authoritative for persistence, even if the launch fails or is a temporary reviewer.
@@ -13696,7 +13738,10 @@ async function restoreTabsForProfile(
         nonAmbiguousLast = last
         if (candidate.active) nonAmbiguousShown = last
       }
-      if (candidate.active) shown = last
+      if (candidate.active) {
+        shown = last
+        restoredSelections.set(candidate, last)
+      }
       const remaining = (unrestoredProfileTabs.get(profile.id) ?? []).filter(saved => saved !== candidate)
       if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
       else unrestoredProfileTabs.delete(profile.id)
