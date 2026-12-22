@@ -195,22 +195,44 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await invoke(win, 'unloadTab', secondId)
   assert.equal(toolWindows().length, 1)
   await action(again, { type: 'close', id: terminal.id })
-  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab.
-  for (const message of ['first moved draft', 'second moved draft']) {
+  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab,
+  // including when tools-changed renders before the promote IPC reply resolves.
+  for (const [index, message] of ['first moved draft', 'second moved draft'].entries()) {
     const id = (await project(again)).activeId
-    await run(again.webContents, `(() => {
-      ${typeDraft(message)}
-      document.querySelector('[title="Move this tab to the shared workspace"]').click()
-    })()`)
-    await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
-    assert.equal((await project(win)).activeId, id)
-    assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
-    assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
-    await action(again, { type: 'add', kind: 'git' })
-    await until(box, 'new session Git tab', again.webContents)
-    assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
-    await action(win, { type: 'close', id })
-    await until(`!${box}`, 'workspace Git tab closed')
+    const delayReply = index === 1
+    if (delayReply) {
+      await run(again.webContents, `(() => {
+        const orig = window.copilotDesktop.toolsAction.bind(window.copilotDesktop)
+        window.__origToolsAction = orig
+        window.copilotDesktop.toolsAction = (profileId, req) => {
+          const p = orig(profileId, req)
+          if (req?.type === 'promote') return p.then(res => new Promise(resolve => setTimeout(() => resolve(res), 250)))
+          return p
+        }
+      })()`)
+    }
+    try {
+      await run(again.webContents, `(() => {
+        ${typeDraft(message)}
+        document.querySelector('[title="Move this tab to the shared workspace"]').click()
+      })()`)
+      await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
+      assert.equal((await project(win)).activeId, id)
+      assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
+      assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
+      if (delayReply) {
+        await waitFor(async () => (await run(again.webContents, 'document.querySelectorAll(".tool-git-host").length')) === 0, 'moved Git view removed after delayed reply')
+      }
+      await action(again, { type: 'add', kind: 'git' })
+      await until(box, 'new session Git tab', again.webContents)
+      assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
+      await action(win, { type: 'close', id })
+      await until(`!${box}`, 'workspace Git tab closed')
+    } finally {
+      if (delayReply) {
+        await run(again.webContents, `if (window.__origToolsAction) { window.copilotDesktop.toolsAction = window.__origToolsAction; delete window.__origToolsAction }`)
+      }
+    }
   }
   await shortcut(again, 'W')
   await waitFor(() => again.isDestroyed(), 'close shortcut closes the window')

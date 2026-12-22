@@ -200,6 +200,47 @@ if (!process.versions.electron) {
     win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'W', modifiers: [mod] })
     await untilMain(async () => (await toolsState()).global.tabs.length === 1, 'Ctrl+W from global address bar closed promoted tab')
 
+    // Moving a shared browser tab to all workspaces must NOT override Chat in another session OR in the same session during slow close!
+    const { webContents: appWebContents } = await import('electron')
+    // (a) Same-session slow beforeunload: select Chat while promote-global is pending -> Chat stays visible after completion!
+    await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'add', kind: 'browser', url: ${JSON.stringify(`${baseUrl}/chat-slow-promo`)} })`)
+    let slowChatTab
+    await untilMain(async () => {
+      slowChatTab = (await toolsState()).projects.find(p => p.profileId === p1.id)?.tabs.find(t => t.url?.includes('/chat-slow-promo'))
+      return Boolean(slowChatTab?.pageId && !appWebContents.fromId(slowChatTab.pageId)?.isLoading())
+    }, 'chat-slow-promo loaded')
+    await appWebContents.fromId(slowChatTab.pageId).executeJavaScript(`window.onbeforeunload=()=>{const end=Date.now()+600;while(Date.now()<end){}};void 0`)
+    const slowChatPromo = ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'promote-global', id: ${JSON.stringify(slowChatTab.id)} })`)
+    await delay(150)
+    await ui(`document.querySelector('[data-tab-id="session-chat"]').click()`)
+    await until('document.querySelector(".session-chat-panel:not([hidden])")', 'Chat active during slow promote-global')
+    await slowChatPromo
+    await delay(120)
+    assert.equal(await ui('Boolean(document.querySelector(".session-chat-panel:not([hidden])"))'), true, 'Chat stays visible after same-session slow promote-global completes')
+    const slowChatPromoted = (await toolsState()).global.tabs.find(t => t.url?.includes('/chat-slow-promo'))
+    assert.ok(slowChatPromoted)
+    await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'close', id: ${JSON.stringify(slowChatPromoted.id)} })`)
+
+    // (b) Cross-session shared browser promotion: session A selects shared browser then opens Chat; session B promotes it to all workspaces -> returning to A keeps Chat visible!
+    const firstTabId = (await ui('window.copilotDesktop.getState()')).activeTabId
+    await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'add', kind: 'browser', url: ${JSON.stringify(`${baseUrl}/shared-chat-keep`)} })`)
+    let sharedChatTab
+    await untilMain(async () => {
+      sharedChatTab = (await toolsState()).projects.find(p => p.profileId === p1.id)?.tabs.find(t => t.url?.includes('/shared-chat-keep'))
+      return Boolean(sharedChatTab?.pageId && !appWebContents.fromId(sharedChatTab.pageId)?.isLoading())
+    }, 'shared-chat-keep loaded')
+    await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'promote', id: ${JSON.stringify(sharedChatTab.id)} })`)
+    await ui(`document.querySelector('[data-tab-id="session-chat"]').click()`)
+    await until('document.querySelector(".session-chat-panel:not([hidden])")', 'Chat active in session A over shared browser')
+    await ui(`window.copilotDesktop.createTab(null, ${JSON.stringify(p1.id)}, 'Session B')`)
+    await untilMain(async () => (await ui('window.copilotDesktop.getState()')).activeTabId !== firstTabId, 'switched to session B')
+    await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'select', id: ${JSON.stringify(sharedChatTab.id)} })`)
+    await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, { type: 'promote-global', id: ${JSON.stringify(sharedChatTab.id)} })`)
+    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(firstTabId)})`)
+    await untilMain(async () => (await ui('window.copilotDesktop.getState()')).activeTabId === firstTabId, 'returned to session A')
+    await delay(120)
+    assert.equal(await ui('Boolean(document.querySelector(".session-chat-panel:not([hidden])"))'), true, 'Chat stays visible in session A after session B promotes shared browser to all workspaces')
+
     console.log('[global-browser-tabs-check --app] OK')
     server.close()
     app.quit()
@@ -690,6 +731,19 @@ if (!process.versions.electron) {
     await until(() => wc(slowPromoted.pageId)?.getURL().includes('/slow-close-src') && !wc(slowPromoted.pageId).isLoading(), 'slowPromoted loaded')
     await tools.action('p1', { type: 'close', id: slowPromoted.id })
     await tools.action('p1', { type: 'close', id: slowKeepTab.id })
+
+    // Verify replacing an active shared browser tab ID during promote-global preserves selectionRevision in both active and saved layouts!
+    const revBeforeSlow = tools.state().projects.find(p => p.profileId === 'p1').selectionRevision
+    await tools.action('p1', { type: 'add', kind: 'browser', url: `${baseUrl}/preserve-rev-promo` })
+    const preserveRevTab = tools.state().projects.find(p => p.profileId === 'p1').tabs.find(t => t.url?.includes('/preserve-rev-promo'))
+    await until(() => wc(preserveRevTab.pageId)?.getURL().includes('/preserve-rev-promo') && !wc(preserveRevTab.pageId).isLoading(), 'preserve-rev-promo loaded')
+    const revAfterAdd = tools.state().projects.find(p => p.profileId === 'p1').selectionRevision
+    assert.ok(revAfterAdd > revBeforeSlow)
+    await tools.action('p1', { type: 'promote-global', id: preserveRevTab.id })
+    assert.equal(tools.state().projects.find(p => p.profileId === 'p1').selectionRevision, revAfterAdd, 'promote-global preserves selectionRevision when replacing activeId')
+    const revPromoted = tools.state().global.tabs.find(t => t.url?.includes('/preserve-rev-promo'))
+    await until(() => wc(revPromoted.pageId)?.getURL().includes('/preserve-rev-promo') && !wc(revPromoted.pageId).isLoading(), 'revPromoted loaded')
+    await tools.action('p1', { type: 'close', id: revPromoted.id })
 
     // removeProject('p2') leaves global tabs and global group intact!
     await tools.removeProject('p2')

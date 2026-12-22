@@ -90,7 +90,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
   const root = useRef<HTMLElement>(null)
   const [tabMenuOpen, setTabMenuOpen] = useState(false)
   const [promoteConfirm, setPromoteConfirm] = useState<{ profileId: string; tabId: string; label: string } | null>(null)
-  const forgetGitViews = useRef(new Map<string, (tabId: string) => void>())
+  const forgetGitViews = useRef(new Map<string, (tabId: string) => (() => void) | undefined>())
   const allowGlobal = Boolean(activeProject && !desktop.windowSessionId && !activeProject.documentPanel)
   const globalTabs = allowGlobal ? tools.global.tabs : []
   const strip = activeProject ? panelTabs(activeProject, globalTabs) : []
@@ -138,7 +138,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
   const moveTab = (tab: ToolTab, move: ToolsAction): void => {
     if (!activeProject) return
     if (move.type === 'promote' && !activeProject.documentPanel) { action(move); return }
-    const forget = move.type === 'promote' && tab.kind === 'git' ? () => forgetGitViews.current.get(activeProject.profileId)?.(tab.id) : undefined
+    const forget = move.type === 'promote' && tab.kind === 'git' ? forgetGitViews.current.get(activeProject.profileId)?.(tab.id) : undefined
     void (tab.kind === 'git' ? flushGitDrafts(tab.id) : isTerminalKind(tab.kind) ? flushTerminalHandoff(tab.id) : Promise.resolve())
       .then(() => act(activeProject.profileId, move, forget), error => reportError?.(errorMessage(error)))
   }
@@ -245,7 +245,10 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
     {tools.projects.map(entry => <ProjectToolsContent key={entry.profileId} project={entry} desktop={desktop} tools={tools}
       chatActive={entry.profileId === desktop.activeProfileId && Boolean(chatTab?.active)}
       visibleMain={visibleMain} shown={entry.profileId === desktop.activeProfileId && open} obscured={browserObscured}
-      rootRef={root} registerForgetGitView={forget => { forgetGitViews.current.set(entry.profileId, forget) }} act={act} />)}
+      rootRef={root} registerForgetGitView={forget => {
+        if (forget) forgetGitViews.current.set(entry.profileId, forget)
+        else forgetGitViews.current.delete(entry.profileId)
+      }} act={act} />)}
     {chatTab?.content}
   </aside>
 }
@@ -253,7 +256,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
 function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain, shown, obscured, rootRef, registerForgetGitView, act }: {
   project: ProjectTools; desktop: DesktopState; tools: ToolsState; chatActive: boolean
   visibleMain: DesktopState['tabs'][number] | null; shown: boolean; obscured: boolean
-  rootRef: React.RefObject<HTMLElement | null>; registerForgetGitView(forget: (tabId: string) => void): void
+  rootRef: React.RefObject<HTMLElement | null>; registerForgetGitView(forget: ((tabId: string) => (() => void) | undefined) | null): void
   act(profileId: string, action: ToolsAction, applied?: () => void): void
 }): JSX.Element {
   const action = (value: ToolsAction): void => act(project.profileId, value)
@@ -267,8 +270,9 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
   if (nextViews !== gitViews) setGitViews(nextViews)
   registerForgetGitView((tabId: string) => {
     const leaving = nextViews.find(view => view.tabId === tabId)
-    if (leaving) setGitViews(views => views.filter(view => view.key !== leaving.key))
+    return leaving ? () => setGitViews(views => views.filter(view => view.key !== leaving.key)) : undefined
   })
+  useEffect(() => () => registerForgetGitView(null), [])
   const returnFolder = useRef<{ id: string; ownerId: string | undefined; selectionRevision: number | undefined } | null>(null)
   useEffect(() => {
     const request = returnFolder.current

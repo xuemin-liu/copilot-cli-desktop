@@ -1569,17 +1569,11 @@ export class ProjectToolService {
           }
           currentRoot.tabs.splice(sourceIndex, 1)
           this.global.tabs.push(promoted)
-          for (const [key, layout] of Object.entries(currentRoot.layouts)) {
-            if (layout.activeId === tab.id) {
-              layout.activeId = promoted.id
-              currentRoot.revisions[key] = ++this.selectionStamp
-            }
+          for (const [, layout] of Object.entries(currentRoot.layouts)) {
+            if (layout.activeId === tab.id) layout.activeId = promoted.id
           }
           replacedActive = currentRoot.activeId === tab.id
-          if (replacedActive) {
-            currentRoot.activeId = promoted.id
-            currentRoot.selectionRevision = ++this.selectionStamp
-          }
+          if (replacedActive) currentRoot.activeId = promoted.id
         } finally {
           this.promotingTabs.delete(tab.id)
         }
