@@ -12416,7 +12416,10 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
     await h.request('desktop:temp-reviewer-action', group.id, 'stop')
     return asked
   }
-  assert.deepEqual(await start(), [])
+  for (const suffix of ['.git', '/', '.git/']) {
+    git('remote', 'set-url', 'origin', 'https://github.com/owner/repo' + suffix)
+    assert.deepEqual(await start(), [])
+  }
   assert.deepEqual(feedback, [])
   account = null
   author = null

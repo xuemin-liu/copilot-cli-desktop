@@ -15,7 +15,9 @@ test('PR and remote identities cannot escape github.com or inject another API ro
   assert.deepEqual(parseGithubPullUrl('https://github.com/owner/repo/pull/1#discussion'),{repository:'owner/repo',number:1})
   for(const value of ['https://evil.test/owner/repo/pull/1','https://github.com/owner/repo/pull/0','https://github.com/owner/repo/pull/1?token=secret','https://user:secret@github.com/owner/repo/pull/1']) assert.throws(()=>parseGithubPullUrl(value))
   assert.equal(githubRemoteRepository('git@github.com:Owner/Repo.git'),'owner/repo')
-  assert.equal(githubRemoteRepository('https://github.com/owner/repo.git'),'owner/repo')
+  for (const suffix of ['', '/', '.git', '.git/', '.git//']) {
+    assert.equal(githubRemoteRepository('https://github.com/owner/repo' + suffix),'owner/repo')
+  }
   assert.equal(githubRemoteRepository('https://evil.test/owner/repo.git'),null)
 })
 test('latest reruns supersede older failure and absent CI stays distinct from completed checks', async () => {
