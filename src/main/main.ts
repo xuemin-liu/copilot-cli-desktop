@@ -7138,6 +7138,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
             ? showWslQuestion(asked, dialog.message, 'Topic: ' + request.topic + '\n\n' + detail, active,
               ['Don’t allow', ...dialog.choices.map(choice => choice.label)])
             : Promise.resolve(WSL_QUESTION_CLOSED))
+          if (!active()) return null
           return response === WSL_QUESTION_CLOSED ? 'busy' : dialog.choices[response - 1] ?? null
         }
         const configured = !desktopConfig.reviewerStartPrompt && (external || turn)
@@ -7176,6 +7177,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
             if (answer === 'busy') busy = true
             return active() && !!answer && answer !== 'busy' && answer.checkout === candidate
           })
+          if (!active()) return false
           if (typeof result === 'string') return busy ? 'busy' : unavailable
           checkout = result
         } else if (quiet) {
@@ -7190,8 +7192,9 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
           const candidates = options && typeof revision !== 'string' ? await meetingCheckoutChoices(options, revision) : []
           if (!active()) return false
           const answer = await ask(candidates)
+          if (!active()) return false
           if (answer === 'busy') return 'busy'
-          if (!answer || !active()) return unavailable
+          if (!answer) return unavailable
           checkout = answer.checkout
           remember = answer.remember === true
           if (checkout && (!options || typeof revision === 'string'
@@ -9938,6 +9941,7 @@ async function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingR
     const once = prompt === 'once'
     if (!owner.isVisible()) owner.show()
     owner.focus()
+    const watch = watchQuestion(current)
     const { response } = await dialog.showMessageBox(owner, {
       type: 'question', title: 'Copilot folder trust',
       message: seat.label + ' is waiting for folder trust in ' + (group.chat ? 'chat ' : 'meeting ') + group.meetingId + '.',
@@ -9945,8 +9949,8 @@ async function askMeetingFolderTrust(group: MeetingReviewerGroup, seat: MeetingR
         + '\n\nCopilot may load folder configuration and run commands with the reviewer’s permissions. '
         + (once ? 'Trust this folder for this session only? Desktop will select Yes without saving trust.'
           : 'Desktop cannot verify the one-time choice. Check the folder in Peek and answer Copilot there. Retry if the session cannot join.'),
-      buttons: ['Cancel reviewer', once ? 'Trust once' : 'Open Peek'], defaultId: 0, cancelId: 0, noLink: true,
-    })
+      buttons: ['Cancel reviewer', once ? 'Trust once' : 'Open Peek'], defaultId: 0, cancelId: 0, noLink: true, signal: watch.signal,
+    }).finally(() => watch.stop())
     if (!current()) return
     if (response !== 1) throw new MeetingTrustDeclined('Folder trust was declined for this reviewer. Retry or Dismiss.')
     if (once && session.acceptMeetingFolderOnce()) return
@@ -9963,8 +9967,18 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
   const minutes = Math.max(1, Math.round(joinMs / 60_000))
   // The conversation the first prompt went to, and how many desktop prompts its reader had recorded before it.
   let primed: { sessionId: string; promptsBefore: number } | null = null
+  // A removed seat already has a cleanup owner. Revocation alone leaves the gate waiting
+  // for this join, so the launch failure handler must release its tab and settle the seat.
+  const stopped = () => {
+    if (!cancelled()) return false
+    if (group.stage !== 'ended' && group.seats.get(seat.id) === seat && seat.generation === generation
+      && seat.lifecycle === 'starting' && group.wslReviewCurrent?.() === false) {
+      throw new MeetingTrustDeclined('WSL review permission was revoked while Copilot was joining.')
+    }
+    return true
+  }
   for (;;) {
-    if (cancelled()) return
+    if (stopped()) return
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab || managedTabs.get(tabId)?.session !== session || tab.status === 'crashed' || tab.status === 'completed') return
     const reader = meetingReader(tabId)
@@ -9991,7 +10005,7 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
         // reached them. So the recipient is read afresh, as the meeting's own deliveries do, and that reading stops
         // holding with any input, output or binding change before the paste.
         const verified = await session.prepareMeetingDelivery(sessionId)
-        if (cancelled()) return
+        if (stopped()) return
         const sameRecipient = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId === sessionId
         // The desktop's own turn: a prompt the person did not type authorizes nothing (starting a meeting, for one).
         reader.expectDesktopPrompt(text)
@@ -10105,6 +10119,7 @@ function retryHostedReviewer(partyId: string, seatId: string, expected?: Pick<Me
 /** Validate and claim synchronously so callers see rejections before any background work begins. */
 function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, caller: 'ui' | 'host'): Promise<void> {
   if (shuttingDown() || !meetingHub.isOpen(group.meetingId)) throw new Error('The meeting is closed.')
+  if (group.wslReviewCurrent?.() === false) throw new Error('WSL review permission was revoked.')
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
   if (!profile) throw new Error('Workspace profile is no longer available')
   // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
