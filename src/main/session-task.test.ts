@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   BracketedPasteTracker,
   isTerminalReply,
@@ -12,6 +13,7 @@ import {
   runWslNoteAskSubmit,
 } from './session-task.js'
 import type { SessionTaskState, WslNoteAskAutoSendState, WslNoteAskEnterState } from './session-task.js'
+import { TerminalActivity } from './terminal-activity.js'
 
 const ready: SessionTaskState = {
   status: 'running', activity: 'idle', promptVisible: true, preset: 'default', sideChat: false, remote: false,
@@ -415,4 +417,157 @@ test('runWslNoteAskSubmit sends Ctrl+C only on abort-clear (draft + !canEnter) a
     assert.equal(hUnsafe.abortedCount, 1, JSON.stringify(patch))
     assert.equal(hUnsafe.submittedCount, 0, JSON.stringify(patch))
   }
+})
+
+test('runWslNoteAskSubmit with real TerminalActivity auto-submits two consecutive Ask actions on 1.0.104 and 1.0.129 draft footers', async t => {
+  const redraw = '\x1b[2J\x1b[H'
+  const divider = '─'.repeat(64)
+  const frame = (promptRow: string, footer: string) => `${redraw}${divider}\r\n${promptRow}\r\n${divider}\r\n${footer}`
+
+  for (const scenario of [
+    {
+      name: '1.0.104/1.0.128 @ files · # issues',
+      empty: 'Interactive · Allow All · / commands         claude-sonnet-4.5',
+      draft1: 'Interactive · Allow All · @ files · # issues claude-sonnet-4.5',
+      draft2: 'Interactive · Allow All · @ files ·  claude-sonnet-4.5',
+    },
+    {
+      name: '1.0.129 @ files/sessions · # issues and plan hint',
+      empty: 'Interactive · Allow All · / commands         claude-sonnet-4.5',
+      draft1: 'Interactive · Allow All · @ files/sessions · # issues',
+      draft2: 'Interactive · Allow All · @ files/sessions · # issues · ctrl+y view/edit plan',
+    },
+    {
+      name: '1.0.129 ellipsis-clipped docked footer',
+      empty: 'Interactive · Allow All · / com… claude-sonnet-4.5',
+      draft1: 'Interactive · Allow All · @ files/sessions … claude-sonnet-4.5',
+      draft2: 'Interactive · Allow All · @ fil… claude-sonnet-4.5',
+    },
+  ]) {
+    const screen = new TerminalActivity('copilot', { cols: 88, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    const waitForPrompt = async (expected: 'empty' | 'draft' | null) => {
+      for (let i = 0; i < 100 && screen.idleCopilotPrompt !== expected; i++) await delay(15)
+      assert.equal(screen.idleCopilotPrompt, expected, `${scenario.name}: expected prompt ${expected}`)
+    }
+    const waitForActivity = async (expected: 'idle' | 'working' | 'approval-needed' | null) => {
+      for (let i = 0; i < 100 && screen.activity !== expected; i++) await delay(15)
+      assert.equal(screen.activity, expected, `${scenario.name}: expected activity ${expected}`)
+    }
+
+    screen.output(frame('❯', scenario.empty))
+    await waitForPrompt('empty')
+
+    const runAsk = async (question: string, draftFooter: string) => {
+      const writes: string[] = []
+      let held = false
+      let submitted = 0
+      let aborted = 0
+      const timers: NodeJS.Timeout[] = []
+      const outcome = await runWslNoteAskSubmit(question, {
+        readReady: () => ({ ...wslAskReady, idleCopilotPrompt: screen.idleCopilotPrompt }),
+        canPaste: () => true,
+        invalidateIntent: () => {},
+        beginHold: () => { held = true },
+        holding: () => held,
+        scheduleStage: (action, delayMs) => {
+          const timer = setTimeout(action, delayMs)
+          timers.push(timer)
+        },
+        writePaste: (sequence) => {
+          writes.push(sequence)
+          screen.input(sequence)
+          screen.output(frame('❯ [Paste #1 - 20 lines]', draftFooter))
+        },
+        readEnterState: () => ({
+          ...wslEnterReady,
+          holding: held,
+          screenActivity: screen.activity,
+          idleCopilotPrompt: screen.idleCopilotPrompt,
+        }),
+        onSubmitted: () => { submitted++ },
+        writeEnter: () => {
+          writes.push('\r')
+          screen.input('\r')
+        },
+        releaseHeld: () => { held = false },
+        writeCtrlC: () => { writes.push('\x03') },
+        discardHeld: () => { held = false },
+        onAborted: () => { aborted++ },
+        initialDelayMs: 120,
+        settleStepMs: 30,
+        maxSettleMs: 300,
+      })
+      for (const timer of timers) clearTimeout(timer)
+      return { outcome, writes, submitted, aborted }
+    }
+
+    // Ask #1
+    const first = await runAsk('Why did this line change?', scenario.draft1)
+    assert.deepEqual(first.outcome, { result: 'sent' }, `${scenario.name}: Ask #1`)
+    assert.equal(first.submitted, 1)
+    assert.equal(first.aborted, 0)
+    assert.deepEqual(first.writes, ['\u001b[200~Why did this line change?\u001b[201~', '\r'])
+    assert.equal(screen.idleCopilotPrompt, null, 'Enter suppresses idle until working frame arrives')
+
+    // Simulated working turn clears TerminalActivity.submitted, then returns to idle empty prompt
+    screen.output(frame('❯', '○ Working esc esc edit prompt'))
+    await waitForActivity('working')
+    screen.output(frame('❯', scenario.empty))
+    await waitForPrompt('empty')
+
+    // Ask #2
+    const second = await runAsk('What about the fallback?', scenario.draft2)
+    assert.deepEqual(second.outcome, { result: 'sent' }, `${scenario.name}: Ask #2`)
+    assert.equal(second.submitted, 1)
+    assert.equal(second.aborted, 0)
+    assert.deepEqual(second.writes, ['\u001b[200~What about the fallback?\u001b[201~', '\r'])
+  }
+})
+
+test('runWslNoteAskSubmit with real TerminalActivity leaves unknown draft screens for manual Enter without double-pasting', async t => {
+  const redraw = '\x1b[2J\x1b[H'
+  const divider = '─'.repeat(64)
+  const frame = (promptRow: string, footer: string) => `${redraw}${divider}\r\n${promptRow}\r\n${divider}\r\n${footer}`
+  const screen = new TerminalActivity('copilot', { cols: 88, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+
+  screen.output(frame('❯', 'Interactive · Allow All · / commands         claude-sonnet-4.5'))
+  for (let i = 0; i < 100 && screen.idleCopilotPrompt !== 'empty'; i++) await delay(15)
+  assert.equal(screen.idleCopilotPrompt, 'empty')
+
+  const writes: string[] = []
+  let held = false
+  let submitted = 0
+  const outcome = await runWslNoteAskSubmit('Check unknown footer', {
+    readReady: () => ({ ...wslAskReady, idleCopilotPrompt: screen.idleCopilotPrompt }),
+    canPaste: () => true,
+    invalidateIntent: () => {},
+    beginHold: () => { held = true },
+    holding: () => held,
+    scheduleStage: (action, delayMs) => { setTimeout(action, delayMs) },
+    writePaste: (sequence) => {
+      writes.push(sequence)
+      screen.input(sequence)
+      screen.output(frame('❯ [Paste #1 - 20 lines]', 'Interactive · Allow All · random unknown status'))
+    },
+    readEnterState: () => ({
+      ...wslEnterReady,
+      holding: held,
+      screenActivity: screen.activity,
+      idleCopilotPrompt: screen.idleCopilotPrompt,
+    }),
+    onSubmitted: () => { submitted++ },
+    writeEnter: () => { writes.push('\r') },
+    releaseHeld: () => { held = false },
+    writeCtrlC: () => { writes.push('\x03') },
+    discardHeld: () => { held = false },
+    onAborted: () => {},
+    initialDelayMs: 120,
+    settleStepMs: 30,
+    maxSettleMs: 120,
+  })
+  assert.deepEqual(outcome, { result: 'pasted' })
+  assert.equal(submitted, 0)
+  assert.deepEqual(writes, ['\u001b[200~Check unknown footer\u001b[201~'])
 })
