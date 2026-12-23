@@ -20,11 +20,14 @@ test('delivery history identifies each original repository and action after a ru
   const previews = ['alpha','beta'].map(name=>({
     id:name, ruleId:'rule', revision:'old', key:'github/org/'+name+'/issue/1', version:'version',
     title:'Investigate issue #1', summary:'Same text', createdAt:1, state:'started' as const,
-    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high'},
+    deliveryBranch:'desktop-'+name,
+    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high',...(name==='beta'?{requireMergeApproval:false}:{})},
   }))
   const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
   assert.match(html,/Fix org\/alpha#1 with deliver-pr/)
   assert.match(html,/Fix org\/beta#1 with deliver-pr/)
+  assert.match(html,/Separate merge approval required · desktop-alpha/)
+  assert.match(html,/May merge after reviews and checks · desktop-beta/)
   assert.doesNotMatch(html,/Investigate issue #1/)
 })
 

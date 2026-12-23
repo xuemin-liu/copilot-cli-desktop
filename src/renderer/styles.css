@@ -2441,7 +2441,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workflow-automations ul { list-style: none; margin: 4px 0; padding: 0; }
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
-.workflow-automations input, .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+.workflow-automations input:not([type=checkbox]), .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
 .workflow-automations button, .workflow-followups button { white-space: normal; overflow-wrap: anywhere; }
 .workflow-review-start label { display: block; margin: 6px 0; }
 .workflow-review-start input:not([type=checkbox]), .workflow-review-start select {
@@ -2450,7 +2450,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   min-width: 0;
   box-sizing: border-box;
 }
-.workflow-review-start label.workflow-review-consent {
+.workflow-automations label.workflow-review-consent, .workflow-review-start label.workflow-review-consent {
   display: flex;
   align-items: flex-start;
   gap: 6px;
