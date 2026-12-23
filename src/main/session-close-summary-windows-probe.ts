@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { codexOwnerIds } from './codex-rollout.js'
 import { storedId } from './session-close-summary-owner.js'
 import type { WindowsStoreProbe } from './session-close-summary-windows.js'
 import {
@@ -113,8 +114,8 @@ function writableDiskPath(handle: unknown): string | null {
   return path.toString('utf16le', 0, length * 2)
 }
 
-function readIds(process: unknown, type: number, identify: (path: string) => string | null): Set<string> {
-  const ids = new Set<string>()
+function readStores(process: unknown, type: number, identify: (path: string) => string | null): Map<string, string> {
+  const stores = new Map<string, string>()
   let count = 0
   try {
     for (const entry of handles(process)) {
@@ -128,18 +129,18 @@ function readIds(process: unknown, type: number, identify: (path: string) => str
       try {
         const path = writableDiskPath(out[0])
         const id = path && identify(path)
-        if (id) ids.add(id)
+        if (id && path) stores.set(path, id)
       } finally { closeHandle(out[0]) }
     }
   } catch (error) {
     // A process that exited during the probe can no longer hold a store.
     if (alive(process)) throw error
-    return new Set()
+    return new Map()
   }
-  return alive(process) ? ids : new Set()
+  return alive(process) ? stores : new Map()
 }
 
-function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): WindowsStoreProbeOutcome {
+async function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): Promise<WindowsStoreProbeOutcome> {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff) return { ids: [], reason: 'invalid-pid' }
   const identify = (path: string) => storedId(cli, root, path, 'win32')
   const open = (id: number, bag: unknown[]) => {
@@ -159,13 +160,14 @@ function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): Wi
     if (!owner) return { ids: [], reason: 'owner-exited' }
     const identity = { pid, created: created(owner) }
     const type = fileObjectType()
-    return runWindowsStoreProbeWithRetry({
+    let stores = new Map<string, string>()
+    const result = runWindowsStoreProbeWithRetry({
       isOwnerAlive: () => alive(owner),
       runAttempt: () => {
         const descendantHandles: unknown[] = []
         try {
-          const ids = readIds(owner, type, identify)
-          if (ids.size) return [...ids]
+          stores = readStores(owner, type, identify)
+          if (stores.size) return [...new Set(stores.values())]
 
           const inventory = windowsProcessInventory()
           const seen = new Set([pid])
@@ -179,21 +181,25 @@ function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): Wi
             }
             const process = open(child.pid, descendantHandles)
             if (!process || created(process) !== child.created) return false
-            for (const id of readIds(process, type, identify)) ids.add(id)
+            for (const [path, id] of readStores(process, type, identify)) stores.set(path, id)
             return true
           })
-          return [...ids]
+          return [...new Set(stores.values())]
         } finally {
           for (const process of descendantHandles) closeHandle(process)
         }
       },
     })
+    // Keep paths and potentially blocking metadata reads inside this killable helper.
+    if (cli !== 'codex' || !result.ids?.length || stores.size < 2) return result
+    const ids = await codexOwnerIds(stores)
+    return alive(owner) ? { ids } : { ids: [], reason: 'owner-exited' }
   } finally {
     for (const process of ownerHandles) closeHandle(process)
   }
 }
 
-function inspect({ cli, root, pid }: WindowsStoreProbe): WindowsStoreProbeOutcome {
+async function inspect({ cli, root, pid }: WindowsStoreProbe): Promise<WindowsStoreProbeOutcome> {
   let resolvedRoot: string
   try {
     // Root resolution can also block on a network share, so it belongs inside
@@ -203,7 +209,7 @@ function inspect({ cli, root, pid }: WindowsStoreProbe): WindowsStoreProbeOutcom
     return { ids: null, reason: 'root-resolve-failed' }
   }
   try {
-    return ownsStores(cli, resolvedRoot, pid)
+    return await ownsStores(cli, resolvedRoot, pid)
   } catch (error) {
     // A partial or inaccessible handle inventory cannot prove ownership.
     return { ids: null, reason: classifyWindowsProbeError(error) }
@@ -212,8 +218,8 @@ function inspect({ cli, root, pid }: WindowsStoreProbe): WindowsStoreProbeOutcom
 
 if (process.parentPort) {
   const port = process.parentPort
-  port.on('message', event => port.postMessage(inspect(event.data)))
+  port.on('message', async event => port.postMessage(await inspect(event.data)))
 } else {
-  process.on('message', request => process.send?.(inspect(request as WindowsStoreProbe)))
+  process.on('message', async request => process.send?.(await inspect(request as WindowsStoreProbe)))
   process.once('disconnect', () => process.exit())
 }
