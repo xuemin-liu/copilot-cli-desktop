@@ -162,6 +162,7 @@ interface Harness {
   seedWorkflowHistory(count:number):void
   workflowBroadcastReads(active:boolean):number
   automaticPaste(tabId:string,authorized:()=>boolean): {result:string}
+  checkDeliverySlots(projectId:string):{active:number;canStart:boolean;sameTab:boolean;otherTab:boolean;stopped:number;restored:number}
   issueController():Promise<import('./workflow-automations.js').WorkflowAutomations>
   trustIssueRepo(root:string):Promise<void>
   launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
@@ -947,6 +948,31 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           automaticPaste: (tabId,authorized) => sendSessionTask(tabId,'bounded automatic continuation',true,{
             beforePaste:authorized,beforeEnter:authorized,aborted:()=>meetingReader(tabId).cancelExpectedDesktopPrompt(),
           }),
+          checkDeliverySlots(projectId) {
+            const tab=tabsState.tabs.find(t=>t.workspaceProfileId===projectId&&t.issueDelivery);
+            if(!tab)throw new Error('Delivery tab not marked');
+            const before=tabsState,previous=automations;
+            try{
+              automations={paused:()=>false,projectLimits:()=>({limit:1})};
+              const other={...tab,id:'ordinary',issueDelivery:undefined,ownsLaunchWorktree:true};
+              tabsState={...before,tabs:[{...tab,status:'running'},other]};
+              writeProfileTabsIntoConfig();
+              const profile=desktopConfig.profiles.find(p=>p.id===projectId);
+              const saved=profile.tabs.find(t=>t.issueDelivery);
+              const pending={projectId,tabId:tab.id};
+              pendingAutomaticLaunches.add(pending);
+              automaticTurns.set(tab.id,{grant:{projectId}});
+              const active=automaticSlots(projectId).size;
+              automaticTurns.delete(tab.id);pendingAutomaticLaunches.delete(pending);
+              const canStart=automaticProjectReady(projectId),sameTab=automaticProjectReady(projectId,tab.id),otherTab=automaticProjectReady(projectId,other.id);
+              tabsState={...before,tabs:[{...tab,status:'completed'},other]};
+              const stopped=automaticSlots(projectId).size;
+              tabsState={...before,tabs:[]};
+              addDormantSessionTab(profile,saved);
+              tabsState.tabs[0].status='approval-needed';
+              return {active,canStart,sameTab,otherTab,stopped,restored:automaticSlots(projectId).size};
+            }finally{tabsState=before;automations=previous}
+          },
           issueController: async () => new WorkflowAutomations(join(app.getPath('userData'),'fixture-issue.sqlite'),{
             api:await githubCliApi(app.getPath('userData')), changed:()=>{}, interrupt:()=>{},
             scopeKey:automationScope, ready:automaticProjectReady, launch:launchAutomationTask,
@@ -10612,11 +10638,13 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
       assert.equal(controller.previews()[0]?.state,'started')
       assert.equal(controller.rules()[0]?.launches,1)
       result={deliveryBranch:controller.previews()[0]!.deliveryBranch!}
+      await controller.remove(rule.id)
     }finally{controller.close()}
   }else result=await h.launchIssue(profile.id,cli,head)
   assert.equal(h.spawns.length,1)
   const spawned=h.spawns[0]!
   assert.notEqual(spawned.cwd,repo)
+  assert.deepEqual(h.checkDeliverySlots(profile.id),{active:1,canStart:false,sameTab:true,otherTab:false,stopped:0,restored:1})
   assert.equal(plain(spawned.cwd,'branch','--show-current').trim(),result.deliveryBranch)
   assert.equal(plain(spawned.cwd,'rev-parse','HEAD').trim(),head)
   assert.match(spawned.args.at(-1)!,/^(--(?:prompt-)?interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)

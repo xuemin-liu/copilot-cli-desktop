@@ -1,4 +1,5 @@
 import {useEffect,useState,type JSX} from 'react'
+import {DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, MAX_CONCURRENCY, increasedLimit, startsToday, validConcurrency, validDailyLimit} from '../../main/automation-limits.js'
 import {deliveryEfforts, deliverySettings, type IssueDelivery} from '../../main/automation-delivery.js'
 import {SESSION_CLIS, sessionCliLabel, type SessionCliChoice} from '../../main/session-cli.js'
 import {schedulePermissions} from '../../main/project-schedule-policy.js'
@@ -49,6 +50,47 @@ export function resolveAutomationProject(profiles:readonly Pick<WorkspaceProfile
   if (profiles.some(profile=>profile.id===selected)) return selected
   return editing?'':(profiles[0]?.id??'')
 }
+function RuleLimits({rule,pending,run,projectName}:{
+  rule:AutomationRule;pending:boolean;run:(action:()=>Promise<unknown>)=>void;projectName:string
+}):JSX.Element {
+  const capacity=rule.capacity
+  const initial=capacity?.limit??DEFAULT_CONCURRENCY
+  const [daily,setDaily]=useState(String(rule.dailyLimit??DEFAULT_DAILY_LIMIT))
+  const [unlimited,setUnlimited]=useState(rule.dailyLimit===null)
+  const [slots,setSlots]=useState(String(initial))
+  const next=unlimited?null:Number(daily)
+  const count=Number(slots)
+  const changed=next!==rule.dailyLimit||count!==initial
+  return <>
+    <p>{startsToday(rule)} of {rule.dailyLimit??'unlimited'} starts today (UTC) · {rule.launches} total</p>
+    {capacity&&<p>{capacity.active} of {initial} project slots in use</p>}
+    <details className="automation-limits">
+      <summary>Limits</summary>
+      <form onSubmit={event=>{
+        event.preventDefault()
+        if(!validDailyLimit(next)||!validConcurrency(count)||!changed)return
+        const increase=increasedLimit(rule.dailyLimit,next)||count>initial
+        if(increase&&!window.confirm(`Allow ${next??'unlimited'} starts per UTC day for this rule and ${count} simultaneous workers across ${projectName}? Queued work may start automatically and incur model costs.`))return
+        run(()=>window.copilotDesktop.setAutomationLimits(rule.id,rule.revision,capacity?.version??'',next,count,increase))
+      }}>
+        <label>Daily starts for this rule<input type="number" min={1} max={Number.MAX_SAFE_INTEGER} required disabled={unlimited} value={daily} onChange={e=>setDaily(e.target.value)}/></label>
+        <label><input type="checkbox" checked={unlimited} onChange={e=>setUnlimited(e.target.checked)}/> Unlimited daily starts</label>
+        <label>Concurrent workers in {projectName}<input type="number" min={1} max={MAX_CONCURRENCY} required value={slots} onChange={e=>setSlots(e.target.value)}/></label>
+        <p>Shared by all rules and follow-ups in this project. Live issue delivery tabs count until stopped or closed.</p>
+        {capacity&&count>capacity.tabLimit&&<p>The app also limits open sessions to {capacity.tabLimit} tabs.</p>}
+        <button type="submit" disabled={pending||!changed||!validDailyLimit(next)||!validConcurrency(count)}>Save limits</button>
+      </form>
+    </details>
+  </>
+}
+
+function enableAutomatic(rule:AutomationRule):Promise<void> {
+  const limit=rule.capacity?.limit??DEFAULT_CONCURRENCY
+  const confirm=increasedLimit(DEFAULT_DAILY_LIMIT,rule.dailyLimit)||limit>DEFAULT_CONCURRENCY
+  if(confirm&&!window.confirm(`Enable Automatic with ${rule.dailyLimit??'unlimited'} starts per UTC day and ${limit} shared project slots? Model costs are not capped.`))return Promise.resolve()
+  return window.copilotDesktop.automationAction(rule.id,'automatic',rule.revision,rule.capacity?.version??'',confirm)
+}
+
 export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjects,error}:{profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
   const [project,setProject]=useState(profiles[0]?.id??''),[repository,setRepository]=useState(''),[template,setTemplate]=useState<'assigned-issue'|'default-ci'>('assigned-issue'),[actors,setActors]=useState('')
   const [failure,setFailure]=useState<string|null>(null),[pending,setPending]=useState(false),[limit,setLimit]=useState(30)
@@ -90,20 +132,21 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       {delivery&&<DeliveryFields choice={delivery} profile={profile} models={models} available={available} onChange={setDelivery}/>}
       <p>Preview starts nothing. {delivery?
         'Automatic and Start open an interactive session in a separate worktree. It can edit, test, push and open a PR. Review permission prompts in the tab. Pause prevents new starts and leaves delivery tabs open. Merging requires separate approval.':
-        'Automatic and Start run a read-only Copilot investigation in a dedicated worktree. Two workers per project, ten minutes per turn.'}</p>
-      <p>Three starts per day and ten per rule. Model costs are not capped.</p>
+        'Automatic and Start run a read-only Copilot investigation in a dedicated worktree. Each turn has a ten-minute limit.'}</p>
+      <p>New rules default to three starts per UTC day. Set limits on the saved rule. Model costs are not capped.</p>
       <button disabled={pending||!selectedProject||!!(delivery&&(profile?.general||available.find(c=>c.cli===cli)?.error))} type="submit">{editing?'Save changes in Preview':'Create Preview rule'}</button>
       {editing&&<button type="button" onClick={()=>setEditing(undefined)}>Cancel editing</button>}
     </form>
     <ul>{rules.map(rule=><li key={rule.id}><strong>{rule.repository} · {rule.template}</strong><p>{rule.delivery?deliveryDescription(rule.delivery):'Read-only investigation'}</p>
       {rule.delivery&&<p>Writable session · may push and open a PR. Pause leaves opened tabs running.</p>}
-      <p>{rule.mode}{rule.health!==rule.mode?' · '+rule.health:''} · {rule.launches}/10 starts · actors: {rule.actors.map(a=>a.login).join(', ')}</p>
+      <p>{rule.mode}{rule.health!==rule.mode?' · '+rule.health:''} · actors: {rule.actors.map(a=>a.login).join(', ')}</p>
+      <RuleLimits key={rule.revision+'-'+rule.capacity?.version} rule={rule} pending={pending} run={run} projectName={profiles.find(p=>p.id===rule.projectId)?.name??'this project'}/>
+      {rule.mode==='automatic'&&rule.capacity&&rule.capacity.active>=rule.capacity.limit&&<p role="status">All project slots are in use. New work waits for a free slot.</p>}
       <button disabled={pending} type="button" onClick={()=>{setEditing(rule.id);setDelivery(rule.delivery);setProject(resolveAutomationProject(profiles,rule.projectId,true));setRepository(rule.repository);setTemplate(rule.template);setActors(rule.actors.map(a=>a.login).join(', '))}}>Edit rule</button>
       <button disabled={pending||rule.mode==='off'} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(rule.id,'off',rule.revision))}>Off</button>
       <button disabled={pending||rule.mode==='preview'} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(rule.id,'preview',rule.revision))}>Preview</button>
-      <button disabled={pending||rule.mode==='automatic'} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(rule.id,'automatic',rule.revision))}>Enable Automatic for new events</button>
+      <button disabled={pending||rule.mode==='automatic'} type="button" onClick={()=>run(()=>enableAutomatic(rule))}>Enable Automatic for new events</button>
       <button disabled={pending} type="button" onClick={()=>{if(window.confirm(`Delete the rule for ${rule.repository}? Its previews go with it. Sessions it started are kept.`))run(async()=>{await window.copilotDesktop.automationAction(rule.id,'delete');if(editing===rule.id)setEditing(undefined)})}}>Delete rule</button>
-      {rule.launches>=10&&<p role="status">This rule has used all 10 of its starts and starts nothing more. Delete it and create a new rule to continue.</p>}
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>
     <ul>{previews.slice(0,limit).map(p=><li key={p.id}><strong>{previewHeading(p)}</strong><p>{p.summary}</p><span>{p.state}</span>
@@ -111,8 +154,8 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       {p.refusal&&p.state==='preview'&&<p role="status">{p.refusal}. No session or checkout was created; this refusal did not consume launch budget.</p>}
       {p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':'Start selected preview'}</button>}
       {!p.delivery&&p.sessionId&&<button type="button" onClick={()=>run(()=>window.copilotDesktop.openSessionHistory(p.sessionId!))}>Open task session</button>}
-      {p.state==='preview'&&p.waitUntil!==undefined&&<p role="status">The rule reached its three starts for the day. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
-      {p.state==='limit'&&<p role="status">Not started: the rule had used all 10 of its starts.</p>}
+      {p.state==='preview'&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
+      {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
       {p.state==='uncertain'&&<p>Launch may have created a session or checkout. Inspect Tasks and sessions; this event will not be launched again automatically.</p>}
     </li>)}</ul>
     {previews.length>limit&&<button type="button" onClick={()=>setLimit(n=>n+30)}>Show more previews</button>}

@@ -432,7 +432,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
       ...(typeof tab.launchWorktreePath === 'string' && tab.launchWorktreePath.length > 0 && tab.launchWorktreePath.length <= 4_096
         ? {
           launchWorktreePath: tab.launchWorktreePath,
-          ...((cliFields.cli || (tab.cli === undefined && tab.launchWorktree === false)) && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const } : {}),
+          ...((cliFields.cli || (tab.cli === undefined && tab.launchWorktree === false)) && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const, ...(tab.issueDelivery===true ? { issueDelivery: true as const } : {}) } : {}),
         } : {}),
       ...(wslWorktree ? { wslWorktree } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),

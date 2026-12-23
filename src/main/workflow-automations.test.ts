@@ -4,6 +4,7 @@ import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from './workflow-automations.js'
+import {DatabaseSync} from 'node:sqlite'
 import {readAutomationEvents} from './workflow-automation-source.js'
 const head='a'.repeat(40)
 async function fixture(action:(h:Awaited<ReturnType<typeof setup>>)=>Promise<void>):Promise<void>{const h=await setup();try{await action(h)}finally{h.close();await rm(h.dir,{recursive:true,force:true})}}
@@ -127,7 +128,7 @@ test('three daily starts bound automatic work and an ambiguous launch never retr
   assert.ok(waiting.every(p=>p.waitUntil===Date.parse('2026-11-03T00:00:00Z')))
   assert.equal(h.store.previews().some(p=>p.state==='limit'),false)
 }))
-test('an event over the daily limit waits for the next day, is read again, and starts; only the rule total is final',async()=>fixture(async h=>{
+test('an event over the daily limit waits for the next day, is read again, and starts; pending history survives restart',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);const rule=h.store.rules()[0]!.id;await h.store.setMode(rule,'automatic')
   for(let i=1;i<=5;i++){h.advance();h.fail(i);await h.store.tick()}
   assert.equal(h.launches(),3)
@@ -177,6 +178,135 @@ test('a rule can be deleted: its previews go, the sessions it started and its ha
   h.reopen();h.advance();await h.store.tick()
   assert.equal(h.launches(),1)
 }))
+test('permanent rules count unlimited starts across restarts, including before lowering a limit',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const rule=h.store.rules()[0]!
+  const apply=(daily:number|null,slots=2)=>h.store.setLimits(rule.id,h.store.rules()[0]!.revision,h.store.projectLimits('project').version,daily,slots,true)
+  assert.throws(()=>h.store.setLimits(rule.id,rule.revision,'',null,2,false),/Confirm/)
+  for(const n of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,NaN])assert.throws(()=>apply(n),/Invalid/)
+  for(const n of [0,21,1.5])assert.throws(()=>apply(4,n),/Invalid/)
+  apply(null,4)
+  const {version}=h.store.projectLimits('project')
+  assert.throws(()=>h.store.setLimits(rule.id,rule.revision,'',5,2,true),/changed/)
+  await assert.rejects(h.store.setMode(rule.id,'automatic',rule.revision,version),/confirm/)
+  await h.store.setMode(rule.id,'automatic',rule.revision,version,true)
+  for(let i=1;i<=12;i++){h.fail(i);h.advance();await h.store.tick()}
+  h.reopen()
+  assert.equal(h.store.rules()[0]?.dailyLimit,null)
+  assert.equal(h.store.projectLimits('project').limit,4)
+  assert.equal(h.store.projectLimits('another').limit,2)
+  assert.equal(h.store.rules()[0]?.dayLaunches,12)
+  apply(1)
+  h.fail(13);h.advance();await h.store.tick()
+  const queued=h.store.previews()[0]!
+  assert.ok(queued.waitUntil)
+  assert.equal(h.launches(),12)
+  apply(14)
+  assert.equal(h.store.previews()[0]?.waitUntil,undefined)
+  await h.store.tick()
+  assert.equal(h.store.previews()[0]?.id,queued.id)
+  assert.equal(h.launches(),13)
+  await h.store.configure('project','owner/repo','default-ci',['actions'],rule.id)
+  assert.equal(h.store.rules()[0]?.dailyLimit,14)
+  assert.equal(h.store.rules()[0]?.launches,13)
+}))
+
+test('promotion cannot race a limit increase and refusal backoff survives a daily edit',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const r=h.store.rules()[0]!
+  let resume!:()=>void
+  h.block(()=>new Promise<void>(resolve=>{resume=resolve}))
+  const enable=h.store.setMode(r.id,'automatic',r.revision)
+  h.store.setLimits(r.id,r.revision,'',null,2,true)
+  resume()
+  await assert.rejects(enable,/Limits changed/)
+  await h.store.setMode(r.id,'automatic',r.revision,h.store.projectLimits('project').version,true)
+  let attempts=0
+  h.host.launch=async()=>{attempts++;throw new AutomationLaunchRefused('busy')}
+  h.fail(1);h.advance();await h.store.tick()
+  const active=h.store.rules()[0]!
+  h.store.setLimits(r.id,active.revision,h.store.projectLimits('project').version,5,2,true)
+  await h.store.tick()
+  assert.equal(attempts,1)
+  h.advance();await h.store.tick()
+  assert.equal(attempts,2)
+}))
+
+test('a delayed revalidation charges the day of reservation and a refusal refunds that day',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  h.fail(1);h.advance();await h.store.tick()
+  const preview=h.store.previews()[0]!
+  const old=h.store.rules()[0]!
+  h.block(async()=>{h.advance(86400000)})
+  h.host.launch=async()=>{throw new AutomationLaunchRefused('busy')}
+  await h.store.startPreview(preview.id)
+  assert.equal(h.store.rules()[0]?.day,old.day+1)
+  assert.equal(h.store.rules()[0]?.dayLaunches,0)
+  h.host.launch=async()=>({taskId:'t',sessionId:'s'})
+  h.block(async()=>{h.advance(86400000)})
+  await h.store.startPreview(preview.id)
+  assert.equal(h.store.rules()[0]?.day,old.day+2)
+  assert.equal(h.store.rules()[0]?.dayLaunches,1)
+}))
+
+test('v1 upgrade preserves evidence, blocks backlog and keeps exhausted rules in Preview',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const r=h.store.rules()[0]!
+  await h.store.setMode(r.id,'automatic')
+  await h.store.configure('other','owner/repo','default-ci',['actions'])
+  const db=new DatabaseSync(h.path)
+  const seen=Object.fromEntries(Array.from({length:1000},(_,i)=>['github/owner/repo/issue/'+i,'a'.repeat(64)]))
+  try{
+    db.exec('PRAGMA user_version=1; DROP TABLE observations; DROP TABLE project_limits;BEGIN IMMEDIATE')
+    for(const rule of h.store.rules()){
+      db.prepare('UPDATE rules SET value=? WHERE id=?').run(JSON.stringify({...rule,mode:'automatic',
+        dailyLimit:undefined,launches:rule.id===r.id?2:10,seen:rule.id===r.id?seen:{}}),rule.id)
+    }
+    const own=db.prepare('INSERT INTO owners VALUES(?,?)')
+    for(const key of Object.keys(seen))own.run(key,'test')
+    db.exec('COMMIT')
+  }finally{db.close()}
+  h.fail(1);h.advance();h.reopen()
+  await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.rules().find(x=>x.id!==r.id)?.mode,'preview')
+  assert.equal(h.store.rules().find(x=>x.id===r.id)?.dailyLimit,3)
+  h.fail(2);h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+  h.reopen();await h.store.tick()
+  assert.equal(h.launches(),1)
+  const verify=new DatabaseSync(h.path,{readOnly:true})
+  try{
+    assert.equal(verify.prepare('PRAGMA user_version').get()?.user_version,2)
+    assert.equal(verify.prepare('SELECT COUNT(*) n FROM owners').get()?.n,1001)
+    assert.equal(verify.prepare('SELECT COUNT(*) n FROM observations WHERE rule=?').get(r.id)?.n,1002)
+  }finally{verify.close()}
+}))
+
+test('full pending history survives age pruning, obsolete revisions no longer block intake',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const rule=h.store.rules()[0]!
+  h.fail(1);h.advance();await h.store.tick()
+  const first=h.store.previews()[0]!
+  const db=new DatabaseSync(h.path)
+  try{
+    db.exec('BEGIN IMMEDIATE')
+    const add=db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?)')
+    for(let i=1;i<1000;i++){
+      const id=String(i).padStart(36,'0'),key='github/owner/repo/issue/'+i
+      add.run(id,rule.id,rule.revision,key,first.version,JSON.stringify({...first,id,key}))
+    }
+    db.exec('COMMIT')
+  }finally{db.close()}
+  h.advance(31*86400000);h.fail(2);await h.store.tick()
+  assert.equal(h.store.previews().length,1000)
+  assert.equal(h.store.rules()[0]?.health,'history limit')
+  await h.store.setMode(rule.id,'preview')
+  h.fail(3);h.advance();await h.store.tick()
+  assert.equal(h.store.previews().length,1)
+  assert.equal(h.store.previews()[0]?.revision,h.store.rules()[0]?.revision)
+}))
+
 test('assignment source requires current open assignment and default-branch reads are consistent',async()=>fixture(async h=>{
   h.assign();assert.equal((await readAutomationEvents(h.host.api,'owner/repo','assigned-issue')).length,1)
   const api=h.host.api

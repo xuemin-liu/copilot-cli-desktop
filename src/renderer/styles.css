@@ -2442,6 +2442,9 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
 .workflow-automations input, .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+.workflow-automations .automation-limits { margin: 6px 0; padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
+.workflow-automations .automation-limits summary { cursor: pointer; }
+.workflow-automations .automation-limits input[type=checkbox] { display: inline-block; width: auto; vertical-align: middle; }
 .workflow-automations button, .workflow-followups button { white-space: normal; overflow-wrap: anywhere; }
 .workflow-review-start label { display: block; margin: 6px 0; }
 .workflow-review-start input:not([type=checkbox]), .workflow-review-start select {

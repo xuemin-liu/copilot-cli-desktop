@@ -52,6 +52,7 @@ import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
 import { deliveryProfile, deliveryPrompt, validDelivery, validateDeliveryModel, type IssueDelivery } from './automation-delivery.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
+import { DEFAULT_CONCURRENCY } from './automation-limits.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import { readAutomationEvents, type AutomationEvent } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
@@ -1605,7 +1606,8 @@ const automaticTurns = new Map<string, { deliveryId:string; grant:FollowupGrant;
 let automations:WorkflowAutomations|null=null
 let automationError:string|null=null
 let automaticPauseRequest=0
-const pendingAutomaticLaunches=new Map<string,number>()
+interface PendingAutomation {projectId:string;tabId?:string;path?:string}
+const pendingAutomaticLaunches=new Set<PendingAutomation>()
 function automationScope(projectId:string, delivery?:IssueDelivery):string|null {
   if (delivery) {
     try {
@@ -1632,13 +1634,43 @@ function interruptAutomaticProject(projectId?:string):void {
   }
 }
 function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]} {
-  try {if(automations?.failed)automationError='Automatic work stopped after a storage failure. Restart Desktop to recover.';return {rules:automations?.rules()??[],previews:automations?.previews()??[]}}
+  try {if(automations?.failed)automationError='Automatic work stopped after a storage failure. Restart Desktop to recover.';return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
   catch {automationError='Automation history is unavailable; automatic work is disabled.';automations?.stop();return {rules:[],previews:[]}}
 }
-function automaticProjectReady(projectId:string):boolean {
-  return !workflowsPaused(projectId)&&!workflowError&&!deliveryError&&!shuttingDown()
-    &&[...automaticTurns.values()].filter(r=>r.grant.projectId===projectId).length+(pendingAutomaticLaunches.get(projectId)??0)<2
+function automaticSlots(projectId:string):Set<string|PendingAutomation> {
+  const slots=new Set<string|PendingAutomation>()
+  for (const [id,run] of automaticTurns) if (run.grant.projectId===projectId) slots.add(id)
+  for (const tab of tabsState.tabs) {
+    if (tab.workspaceProfileId===projectId && tab.issueDelivery && !tab.sideChat &&
+        !['dormant','completed','crashed'].includes(tab.status)) slots.add(tab.id)
+  }
+  for (const pending of pendingAutomaticLaunches) {
+    if (pending.projectId!==projectId) continue
+    const id=pending.tabId ?? (pending.path && tabsState.tabs.find(tab=>tab.issueDelivery &&
+      tab.workspaceProfileId===projectId && tab.launchWorktreePath===pending.path)?.id)
+    slots.add(id || pending)
+  }
+  return slots
 }
+
+function automaticProjectReady(projectId:string,existingTab?:string):boolean {
+  if(workflowsPaused(projectId)||workflowError||deliveryError||shuttingDown())return false
+  const slots=automaticSlots(projectId)
+  const limit=automations?.projectLimits(projectId).limit ?? DEFAULT_CONCURRENCY
+  return (existingTab!==undefined && slots.has(existingTab)) || slots.size<limit
+}
+
+function beginAutomaticLaunch(projectId:string):PendingAutomation {
+  if (!automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  try { assertSavedTabCapacity(projectId) }
+  catch { throw new AutomationLaunchRefused('Close a saved tab in this project and retry') }
+  if (regularTabCount(tabsState)>=desktopConfig.maxSessionTabs) throw new AutomationLaunchRefused('Close a session tab and retry')
+  const pending={projectId}
+  pendingAutomaticLaunches.add(pending)
+  broadcastState()
+  return pending
+}
+
 function openAutomations():WorkflowAutomations {
   if(automations)return automations
   if(!deliveryJournal||deliveryError||!workflows())throw new Error('Workflow storage is unavailable')
@@ -1646,9 +1678,23 @@ function openAutomations():WorkflowAutomations {
   const controller=new WorkflowAutomations(join(app.getPath('userData'),'workflow-automations.sqlite'),{
     api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
+    capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
     launch:launchAutomationTask,
   })
-  automations=controller;automationError=null;controller.start();return controller
+  automations=controller
+  automationError=null
+  if (!startupConfigPending) controller.start()
+  return controller
+}
+
+// On upgrade, recover identity from the original worktree folder even if Git has switched branches.
+function restoreDeliveryMarkers(controller:WorkflowAutomations):void {
+  const projects=new Map(controller.rules().map(r=>[r.id,r.projectId]))
+  const receipts=new Map(controller.previews().flatMap(p=>p.deliveryBranch?[[p.deliveryBranch,projects.get(p.ruleId)] as const]:[]))
+  for(const profile of desktopConfig.profiles)for(const tab of profile.tabs){
+    if(tab.ownsLaunchWorktree && tab.launchWorktreePath && !tab.sideChat &&
+       receipts.get(basename(tab.launchWorktreePath))===profile.id) tab.issueDelivery=true
+  }
 }
 async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
   const {cli} = delivery
@@ -1739,8 +1785,8 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
   if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  const pending=beginAutomaticLaunch(projectId)
   if (cli === 'copilot') pendingSessionCreations++
-  pendingAutomaticLaunches.set(projectId,(pendingAutomaticLaunches.get(projectId)??0)+1)
   // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
   try {
     const title = 'Fix issue #' + event.key.split('/').at(-1)
@@ -1748,6 +1794,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     const path = await createOtherCliWorktree(branch, {
       cwd:profile.path, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
     }, gitTrustStore())
+    pending.path=path
     let consumed = false
     const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
       if (consumed || !current() || !sameRealPath(path, options.cwd)) throw new LaunchBlocked('Issue delivery cancelled')
@@ -1765,7 +1812,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
       throw new Error('Issue assignment or base changed')
     await createSessionTab(profile, 'new', null, [], null, title, {
       ...(cli==='copilot'?{}:{cli}), scheduledSpawn, issueDelivery:true, worktreePath:path, authorizeAutomatic:current, checkSwitch,
-    })
+    },null,null,id=>{pending.tabId=id})
     if (!consumed) throw new Error('Issue session did not start')
     return {deliveryBranch:branch}
   } catch (error) {
@@ -1773,9 +1820,8 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     throw error
   } finally {
     if (cli === 'copilot') pendingSessionCreations--
-    const count=(pendingAutomaticLaunches.get(projectId)??1)-1
-    if(count>0)pendingAutomaticLaunches.set(projectId,count)
-    else pendingAutomaticLaunches.delete(projectId)
+    pendingAutomaticLaunches.delete(pending)
+    broadcastState()
   }
 }
 
@@ -1789,11 +1835,12 @@ async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,au
   try{await verifyWorkflowCheckout(profile.path,snapshot,runner,gitTrustStore())}
   catch{throw new AutomationLaunchRefused('Reconcile the project checkout with the clean, current default branch and review its Git settings before retrying')}
   if(!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Automatic work was paused before creation; resume before retrying')
-  pendingAutomaticLaunches.set(rule.projectId,(pendingAutomaticLaunches.get(rule.projectId)??0)+1)
+  if(copilotBeingReplaced)throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  const pending=beginAutomaticLaunch(rule.projectId)
   let createdTab:string|null=null
   try {
     await createSessionTab({...profile,launch:{...profile.launch,worktree:true}},'new',null,[],null,event.title,
-      {authorizeAutomatic:authorized},'read-only',null,id=>{createdTab=id})
+      {authorizeAutomatic:authorized},'read-only',null,id=>{createdTab=id;pending.tabId=id})
     const tabId=createdTab as string|null
     if(!tabId)throw new Error('No session was created')
     const session=managedTabs.get(tabId)?.session
@@ -1843,7 +1890,7 @@ async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,au
       await new Promise(resolve=>setTimeout(resolve,250))
     }
     throw new Error('The new task did not establish a safe prompt; inspect its session')
-  }finally{const count=(pendingAutomaticLaunches.get(rule.projectId)??1)-1;if(count>0)pendingAutomaticLaunches.set(rule.projectId,count);else pendingAutomaticLaunches.delete(rule.projectId)}
+  }finally{pendingAutomaticLaunches.delete(pending);broadcastState()}
 }
 function followupTab(task: import('./workflow-types.js').WorkflowTask): DesktopSessionTab | null {
   const matches=tabsState.tabs.filter(tab=>tab.lastSessionId===task.sessionId)
@@ -1888,7 +1935,7 @@ function workflowDestinationBlocked(sessionId:string|null):boolean {
 function followupReady(grant:FollowupGrant):boolean {
   const task=workflowViews().find(task=>task.id===grant.taskId),tab=task?followupTab(task):null
   return Boolean(tab&&!automaticTurns.has(tab.id)&&!desktopSendTurns.has(tab.id)&&!desktopSendsStarting.has(tab.id)&&!meetingOutbox.inTurn(tab.id)&&!meetingOutbox.readyTabs().includes(tab.id)
-    &&automaticProjectReady(grant.projectId)
+    &&automaticProjectReady(grant.projectId,tab.id)
     &&meetingPromptSettled(tab.id)&&sessionTaskAvailability(tab.id).result==='sent'&&!workflowDestinationBlocked(grant.sessionId))
 }
 function followupViews(): FollowupGrant[] {
@@ -2477,7 +2524,7 @@ async function openFollowups():Promise<WorkflowFollowups> {
         if((grant.role==='reviewer'||isReviewerTask(grant.taskId))&&!validReviewerTask(grant.taskId,tab))return 'busy'
         const ready=await session.prepareMeetingDelivery(grant.sessionId)
         if(!ready()||!controller.authorized(grant)||automaticTurns.has(tab.id)||meetingOutbox.inTurn(tab.id)||meetingOutbox.readyTabs().includes(tab.id)
-          ||!automaticProjectReady(grant.projectId))return 'busy'
+          ||!automaticProjectReady(grant.projectId,tab.id))return 'busy'
         const result=sendSessionTask(tab.id,delivery.text,true,{
           beforePaste:()=>{
             const store=workflows()
@@ -3031,6 +3078,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.cli && tab.otherCliConfig && Object.keys(tab.otherCliConfig).length > 0 ? { otherCliConfig: tab.otherCliConfig } : {}),
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
           ...(tab.launchWorktreePath ? { launchWorktreePath: tab.launchWorktreePath } : {}),
+          ...(tab.issueDelivery ? { issueDelivery: true as const } : {}),
           ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
           ...(profile.wsl && tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
@@ -4490,7 +4538,7 @@ async function startSessionTab(
       canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
       ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
       ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
-      ...(sideOptions.issueDelivery ? { ownsLaunchWorktree: true as const } : {}),
+      ...(sideOptions.issueDelivery ? { ownsLaunchWorktree: true as const, issueDelivery: true as const } : {}),
       autoTitle,
     }, desktopConfig.maxSessionTabs)
     onCreated?.(id, session)
@@ -5251,6 +5299,7 @@ async function startOtherCliTab(
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
       canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
+      ...(options.issueDelivery ? { issueDelivery: true as const } : {}),
       ...(createdName || options.issueDelivery ? { ownsLaunchWorktree: true as const } : {}),
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
@@ -12427,6 +12476,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
       canFork: sideCli || profile.wsl ? false : otherCliCanFork(candidate.cli),
       privateOverrides: candidate.privateOverrides === true,
       launchWorktree: false,
+      ...(candidate.issueDelivery && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { issueDelivery: true as const } : {}),
       ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !sideCli ? { ownsLaunchWorktree: true as const } : {}),
       ...(candidate.launchWorktreePath ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
       autoTitle: false,
@@ -12462,6 +12512,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     privateOverrides: candidate.privateOverrides === true,
     launchWorktree: !profile.wsl && !candidate.sideChat && (candidate.launchWorktree ?? profile.launch.worktree === true),
     ...(candidate.launchWorktreePath && !candidate.sideChat ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
+    ...(candidate.issueDelivery && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { issueDelivery: true as const } : {}),
     ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { ownsLaunchWorktree: true as const } : {}),
     // A saved tab from an older release has no flag; one still titled with the project's name was never renamed.
     autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
@@ -12587,7 +12638,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
     if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
     // What the repair changes, put back if the change cannot be saved; everything else about the tabs is left as it is then.
     // Taken when the write runs, and put back only once the repair was applied, so nothing saved meanwhile is undone.
-    type RepairedFields = { [K in 'moveOnResume' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'folderMissing']: DesktopSessionTab[K] | undefined }
+    type RepairedFields = { [K in 'moveOnResume' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'issueDelivery' | 'folderMissing']: DesktopSessionTab[K] | undefined }
     let fieldsBefore = new Map<string, RepairedFields>()
     let unrestoredBefore: ReturnType<typeof unrestoredProfileTabs.get>
     let profileBefore = { path: currentProfile.path, name: currentProfile.name }
@@ -12600,7 +12651,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         const before = fieldsBefore.get(candidate.id)
         if (!before) return candidate
-        const { moveOnResume: _move, launchWorktree: _made, launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, folderMissing: _missing, ...rest } = candidate
+        const { moveOnResume: _move, launchWorktree: _made, launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, issueDelivery: _delivery, folderMissing: _missing, ...rest } = candidate
         return { ...rest, ...Object.fromEntries(Object.entries(before).filter(([, value]) => value !== undefined)) } as DesktopSessionTab
       }) }
       if (unrestoredBefore) unrestoredProfileTabs.set(currentProfile.id, unrestoredBefore)
@@ -12618,7 +12669,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
         throw new Error(`${again.path} is already the folder of another workspace.`)
       }
       fieldsBefore = new Map(tabsState.tabs.filter((candidate) => candidate.workspaceProfileId === currentProfile.id)
-        .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, ownsLaunchWorktree: candidate.ownsLaunchWorktree, folderMissing: candidate.folderMissing }]))
+        .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, ownsLaunchWorktree: candidate.ownsLaunchWorktree, issueDelivery: candidate.issueDelivery, folderMissing: candidate.folderMissing }]))
       unrestoredBefore = unrestoredProfileTabs.get(currentProfile.id)
       profileBefore = { path: currentProfile.path, name: currentProfile.name }
       applied = true
@@ -12641,7 +12692,7 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
       } else if (again.kind === 'worktree') {
         tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.id !== tabId) return candidate
-          const { launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, folderMissing: _missing, ...rest } = candidate
+          const { launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, issueDelivery: _delivery, folderMissing: _missing, ...rest } = candidate
           // It runs in the folder chosen from now on, never in a new worktree of the desktop's, even on a fresh restart.
           return { ...rest, launchWorktree: false, ...(again.worktree ? { launchWorktreePath: again.worktree } : {}),
             ...(copilotTab(candidate) ? { moveOnResume: true as const } : {}) }
@@ -16650,7 +16701,13 @@ ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repo
   }
   await openAutomations().configure(projectId,repository,template as 'assigned-issue'|'default-ci',names,id as string|undefined,delivery);broadcastState()
 })
-ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown):Promise<void>=>{
+ipcMain.handle('desktop:automation-limits',(event,id:unknown,revision:unknown,version:unknown,daily:unknown,concurrency:unknown,confirmed:unknown)=>{
+  assertTrustedIpcSender(event)
+  if(typeof id!=='string'||!isValidSessionId(id)||typeof revision!=='string'||typeof version!=='string')
+    throw new Error('Invalid automation limits')
+  openAutomations().setLimits(id,revision,version,daily,concurrency,confirmed)
+})
+ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown,version:unknown,confirmed:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
   if(typeof id!=='string'||!isValidSessionId(id)||!['off','preview','automatic','start','delete'].includes(String(action)))throw new Error('Invalid automation action')
   const controller=openAutomations()
@@ -16658,7 +16715,8 @@ ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown
   else if(action==='delete')await controller.remove(id)
   else {
     if (typeof revision !== 'string') throw new Error('Review the current rule before changing its mode')
-    await controller.setMode(id,action as 'off'|'preview'|'automatic',revision)
+    if(version!==undefined&&typeof version!=='string')throw new Error('Invalid limit version')
+    await controller.setMode(id,action as 'off'|'preview'|'automatic',revision,version,confirmed===true)
   }
   broadcastState()
 })
@@ -18975,6 +19033,7 @@ if (!app.requestSingleInstanceLock()) {
     const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
     // Publish the gate before startup opens the launcher, quota service, or restored sessions.
     if (!packageSmokeTest) startCodexStartupUpdate()
+    if (automations) restoreDeliveryMarkers(automations)
     startupConfigPending = false
     // Week-old folders no record owns (from an older version); recorded ones are the sweep's, which checks their worktree.
     // Runs only after desktop.json has recorded withholdAutoStart / removed confirmed reviewer tabs (or held the reservation if saving failed or recovery is pending).
@@ -19079,6 +19138,7 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform === 'linux') startLinuxDesktopControl()
 
     await retryResolution(true)
+    automations?.start()
     if (!guestsReady) {
       await restoreMeetings().catch((error) => writeAppLog(`Could not restore meetings: ${String(error)}`))
     }
