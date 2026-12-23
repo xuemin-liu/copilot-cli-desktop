@@ -16,7 +16,7 @@ test('tool window placement accepts normal bounds and keeps them reachable after
   assert.equal(readToolWindowBounds({ ...saved, height: 0 }), null)
 })
 import { GIT_HANDOFF_LIMITS, validGitHandoff, type GitHandoff } from './tool-tabs.js'
-import { gitHandoffOf, withoutMergingAmends } from '../renderer/components/GitPanel.js'
+import { gitHandoffOf, gitPanelStateKeys, withoutMergingAmends } from '../renderer/components/GitPanel.js'
 import type { DiffCommentBucket } from '../renderer/diff-comments.js'
 import type { GitRepoSummary } from './git-types.js'
 
@@ -187,6 +187,24 @@ test('a merge drops restored Amend targets and automatic messages but preserves 
   assert.deepEqual(withoutMergingAmends(saved, repos), handoff({ messages: { lib: 'other' } }))
   saved.messages.app = 'edited'
   assert.deepEqual(withoutMergingAmends(saved, repos).messages, saved.messages)
+})
+
+test('a WSL Git panel keeps comments and late write failures when hiding releases the last subscription', () => {
+  const repo = (id: string, relativePath: string) => ({ id, relativePath } as GitRepoSummary)
+  const before = gitPanelStateKeys('workspace', [repo('repo-1', 'app')])
+  const id = before.key('repo-1')
+  const bucket: DiffCommentBucket = { repoId: id, path: 'a.ts', staged: false, diffText: '+x', items: new Map([['k', comment]]), pending: [], unanchored: [] }
+  const comments = new Map([['draft', bucket]])
+  const handoff = (repos: GitRepoSummary[]) => gitHandoffOf({ repos, messages: {}, untouched: new Map(), amendRepoId: null,
+    amendTarget: { current: null }, comments })
+  const feedback = new Map([[before.key('repo-1'), 'index locked']])
+  const after = gitPanelStateKeys('workspace', [repo('repo-1', 'lib'), repo('repo-2', 'app')])
+  assert.equal(after.key('repo-2'), id)
+  assert.equal(feedback.get(after.key('repo-2')), 'index locked')
+  assert.equal(feedback.get(after.key('repo-1')), undefined, 'a reused id cannot inherit another repository’s error')
+  assert.notEqual(gitPanelStateKeys('other', [repo('repo-2', 'app')]).key('repo-2'), id)
+  assert.equal(handoff(before.drafts).comments[0]?.repo, 'app')
+  assert.deepEqual(handoff(after.drafts).comments, handoff(before.drafts).comments)
 })
 
 test('a Git panel hands off its amend target and comments by repository path, not by its own repo ids', () => {

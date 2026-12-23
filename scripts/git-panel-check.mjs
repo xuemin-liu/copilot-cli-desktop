@@ -11,9 +11,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const cursorOnly = process.argv.includes('--cursor-context')
 const activeSession = process.argv.includes('--active-session')
+const wslResubscribe = process.argv.includes('--wsl-resubscribe')
 const subscriptionOnly = process.argv.includes('--subscription-recovery')
 const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
-  : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
+  : wslResubscribe ? 'test-results/git-wsl-resubscribe' : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
 
@@ -63,7 +64,7 @@ if (!process.versions.electron) {
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session' }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
+        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe} ? "git" : undefined} profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session' }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
             {terminal && <div style={{ width: 480, flexShrink: 0, position: 'relative' }}><TerminalPane tabId={target} active sessionProcessId={1} /></div>}</>
         : <p id="closed">closed</p>;
     }
@@ -73,7 +74,7 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery'].includes(flag))
+  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
@@ -81,6 +82,7 @@ if (!process.versions.electron) {
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
     console.log(activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+      : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
   } finally {
@@ -218,6 +220,13 @@ if (!process.versions.electron) {
     }
     window = new BrowserWindow({ width: activeSession ? 1200 : cursorOnly ? 1_000 : 460, height: 900, show: false, webPreferences: {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
+    let drafts
+    if (wslResubscribe) {
+      ipcMain.handle('desktop:git-diff-context', () => null)
+      ipcMain.handle('desktop:git-notes-get', () => null)
+      ipcMain.handle('desktop:git-drafts-read', () => null)
+      ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
+    }
     registerGitIpc({ ipcMain, service: () => service, assertTrustedSender: () => undefined, isMainWindowSender: event => event.sender.id === window.webContents.id })
     await window.loadFile(join(out, 'index.html'))
 
@@ -280,8 +289,9 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
-    if (subscriptionOnly) {
-      await checkSubscriptionRecovery()
+    if (subscriptionOnly || wslResubscribe) {
+      if (wslResubscribe) await checkWslResubscribe()
+      else await checkSubscriptionRecovery()
       await service.dispose()
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
       app.quit()
@@ -1556,6 +1566,49 @@ ${point.missing}`)
     await service.dispose()
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
+
+    // Exercise WSL visibility against one live GitService and throwaway local repositories.
+    // Closing the last subscriber releases the repository IDs without stopping the worker.
+    async function checkWslResubscribe() {
+      const waitFor = async (condition, label) => {
+        for (let i = 0; i < 250; i++) { if (condition()) return; await delay(20) }
+        assert.fail(label)
+      }
+      const choose = async () => {
+        await until('!!document.querySelector(".git-group")', 'file list')
+        await clickByText('.git-group[aria-label="Changes"] .git-entry', 'a.txt')
+        await until('!!document.querySelector(".git-diff-add .git-diff-gutter")', 'working file')
+      }
+      await choose()
+      await click('.git-diff-add .git-diff-gutter')
+      await until('!!document.querySelector(".git-diff-comment-input")', 'comment editor')
+      window.webContents.insertText('Keep this addition')
+      await clickByText('.git-diff-comment-actions button', 'Save')
+      const saved = 'document.querySelector(".git-diff-comment-text")?.textContent === "Keep this addition"'
+      await until(saved, 'saved comment')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'hidden panel should unsubscribe')
+      drafts = undefined
+      await ui('window.__setTool("git")')
+      await choose()
+      await until(saved, 'saved comment after resubscription')
+      await waitFor(() => drafts, 'draft handoff after resubscription')
+      assert.equal(drafts.comments.length, 1)
+
+      const hold = Promise.withResolvers()
+      let stages = 0
+      service.stage = async () => { stages++; return hold.promise }
+      await click('button[aria-label="Stage a.txt"]')
+      await waitFor(() => stages, 'stage request')
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      assert.equal(service.hasSubscribers(), true, 'keep the pending write subscribed')
+      hold.resolve({ ok: false, reason: 'index-lock', message: 'Simulated write failure', output: '' })
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe after the write finishes')
+      await ui('window.__setTool("git")')
+      await until('document.body.innerText.includes("Simulated write failure")', 'write feedback on return')
+      assert.equal(stages, 1, 'never replay the write')
+    }
 
     async function checkSubscriptionRecovery() {
       // A sandboxed email-style preview and a vetoed main navigation leave this document in place.

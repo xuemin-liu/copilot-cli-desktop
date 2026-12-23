@@ -432,6 +432,18 @@ export function acquireGitProjectSubscription(
   }
 }
 
+/** GitService can assign new ids after the last WSL panel hides. Keep UI state by workspace and
+ * relative path. Only the draft handoff uses these substituted ids, never Git requests. */
+export function gitPanelStateKeys(profileId: string, repos: readonly GitRepoSummary[]) {
+  const keys = new Map<string, string>()
+  const drafts = repos.map(repo => {
+    const id = JSON.stringify([profileId, repo.relativePath])
+    keys.set(repo.id, id)
+    return { ...repo, id }
+  })
+  return { drafts, key: (id: string) => keys.get(id) ?? id }
+}
+
 interface GitHandoffState {
   repos: readonly GitRepoSummary[] | null
   messages: Record<string, string>
@@ -906,10 +918,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // part of the key), each remembering the diff it was written against so the panel can warn when that has changed.
   const [comments, setComments] = useState<DiffCommentBuckets>(() => new Map())
   const [focusReload, setFocusReload] = useState(0)
+  const wslRepos = wsl ? view?.repos : undefined
+  const stateKeys = useMemo(() => wslRepos && gitPanelStateKeys(profileId, wslRepos), [profileId, wslRepos])
   const [feedbackByRepo, setFeedbackByRepo] = useState<ReadonlyMap<string, RepoFeedback>>(() => new Map())
   const updateFeedback = useCallback((repoId: string, feedback: RepoFeedback): void => {
-    setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
-  }, [])
+    // Capture the mapping of the initiating render, including for writes that settle while hidden.
+    const key = stateKeys?.key(repoId) ?? repoId
+    setFeedbackByRepo(current => new Map(current).set(key, feedback))
+  }, [stateKeys])
   const [working, setWorking] = useState(false)
   const [uncertainWrite, setUncertainWrite] = useState<string | null>(null)
   const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
@@ -939,9 +955,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const untouchedAmendDrafts = useRef(new Map<string, string>())
   // A hidden or disconnected WSL view still needs the last repository paths to hand off diff comments.
   const draftRepos = useRef<{ profileId: string; repos: GitRepoSummary[] } | null>(null)
-  if (wsl && view) draftRepos.current = { profileId, repos: view.repos }
+  if (stateKeys) draftRepos.current = { profileId, repos: stateKeys.drafts }
   useGitDraftHandoff(profileId, toolTabId, {
-    repos: view?.repos ?? (wsl && draftRepos.current?.profileId === profileId ? draftRepos.current.repos : null), messages, setMessages, untouched: untouchedAmendDrafts.current, comments, setComments,
+    repos: wsl && draftRepos.current?.profileId === profileId ? draftRepos.current.repos : view?.repos ?? null,
+    messages, setMessages, untouched: untouchedAmendDrafts.current, comments, setComments,
     amendRepoId: amend?.repoId ?? null, amendTarget: { current: amend?.target ?? null },
     restoreAmend: (repoId, target) => setAmend(current => current ?? { repoId, target }),
   })
@@ -970,7 +987,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const target = amending && amendReady && !lost ? amend.target : null
   const amendInfo = target && headCommit?.target === target ? headCommit.info : null
   const visibleOperation = operation?.repoId === repoId ? operation : null
-  const feedback = repoId ? feedbackByRepo.get(repoId) : undefined
+  const stateKey = repoId && (stateKeys?.key(repoId) ?? repoId)
+  const feedback = stateKey ? feedbackByRepo.get(stateKey) : undefined
   const canShowOverview = Boolean(view && view.repos.length > 1)
   const showOverview = canShowOverview && overviewOpen && operation === null
 
@@ -1053,8 +1071,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (currentStatus.truncated) return
     const staged = new Set(currentStatus.staged.map(entry => entry.path))
     const working = new Set(groupsOnSide(currentStatus, false).flat().map(entry => entry.path))
-    setComments(current => pruneCommentBuckets(current, currentStatus.repoId, (path, isStaged) => (isStaged ? staged : working).has(path)))
-  }, [currentStatus])
+    setComments(current => pruneCommentBuckets(current, stateKey ?? currentStatus.repoId, (path, isStaged) => (isStaged ? staged : working).has(path)))
+  }, [currentStatus, stateKey])
 
   // The diff of the selected file: reload on selection, on a changed list, and when the window regains focus.
   // Entry IDs change for the entire list. Keep the same editor while we revalidate this file.
@@ -1143,7 +1161,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     window.addEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
     return () => window.removeEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
   }, [detached, active, activeCursor, cursor?.id, repo, selection, diff, promptTarget?.id, promptTarget?.manualOnly, ready, currentStatusError])
-  const commentTarget = selection
+  const commentTarget = selection && stateKey ? { ...selection, repoId: stateKey } : null
   const commentKey = commentTarget ? bucketKey(commentTarget) : null
   const activeComments = commentKey ? comments.get(commentKey) ?? null : null
   const pendingComments = activeComments?.pending.length ?? 0
@@ -1452,7 +1470,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           setComments(current => {
             let updated = current
             for (const path of moved) {
-              const source = updated.get(bucketKey({ repoId: owner.id, path, staged: !staged }))
+              const source = updated.get(bucketKey({ repoId: stateKeys?.key(owner.id) ?? owner.id, path, staged: !staged }))
               if (source) updated = moveCommentBucket(updated, source)
             }
             return updated
@@ -1478,7 +1496,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       } else if (result.reason === 'cancelled' && (kind === 'discard' || kind === 'branch' || kind === 'worktree')) {
         updateFeedback(owner.id, { area, notice: result.message, output })
       } else if (result.reason === 'hooks-need-approval' && result.hooksHash && options.attempt) {
-        updateFeedback(owner.id, { area, output })
+        // A new subscription invalidates the approval attempt. Keep the reason for the refusal visible.
+        updateFeedback(owner.id, wsl ? { area, output, notice: result.message } : { area, output })
         setHooks({ attempt: options.attempt, names: result.hooks, hash: result.hooksHash })
       } else if (result.reason === 'needs-upstream' && result.remotes.length > 0 && seenBranch) {
         updateFeedback(owner.id, { area, output })
