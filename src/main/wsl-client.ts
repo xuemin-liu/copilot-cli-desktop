@@ -437,9 +437,10 @@ export class WslClient {
     if (this.stopped) throw this.stopped
     const subscription = request.op === 'git' && request.channel === 'discard' && request.args[0] === this.profileId
       ? this.subscriptions.get(request.sender) : undefined
-    clearTimeout(this.idle)
     try {
       await (this.connecting ??= this.start())
+      // A concurrent open() can arm idle cleanup as shared startup resolves.
+      clearTimeout(this.idle)
       if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
       // Reads that timed out may still be running in Linux, so they count against the limit until answered. The list of
       // session worktrees is not held back by it: it takes folders away from requests that are already waiting there.

@@ -34,7 +34,7 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
+function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
@@ -46,17 +46,41 @@ async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: W
     }
   }
   const client = new Fixture(profile, target, { ...(discard ? { discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
-  const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
-    : meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
-    : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
-  await Promise.resolve() // prepareWorker resolves before any child events.
   function exit(code: number) {
     child.exitCode = code
     child.emit('exit', code)
     child.emit('close', code)
   }
-  return { client, child, result, exit, disconnects: () => disconnects }
+  return { client, child, exit, disconnects: () => disconnects }
 }
+
+async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
+  const fixture = createFixture(profile, meeting, discard)
+  const { client } = fixture
+  const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
+    : meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
+    : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
+  await Promise.resolve() // prepareWorker resolves before any child events.
+  return { ...fixture, result }
+}
+
+test('a request joining workspace startup keeps the channel alive until it settles, then idle cleanup resumes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child } = createFixture('0123456789abcdef')
+  t.after(() => client.close())
+  const opening = client.open()
+  const listing = client.call({ op: 'list', path: '/project' })
+  await Promise.resolve() // Let prepareWorker attach the pipes.
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await opening
+  t.mock.timers.tick(31_000)
+  child.stdout.write(encodeFrame({ id: 1, result: { entries: [] } }))
+  assert.deepEqual(await listing, { entries: [] })
+  t.mock.timers.tick(29_999)
+  assert.equal(client.closed, false)
+  t.mock.timers.tick(1)
+  assert.equal(client.closed, true)
+})
 
 test('WSL discard binds activity and one escaped confirmation to the current request and window', async t => {
   const profile = 'ab'.repeat(8)
