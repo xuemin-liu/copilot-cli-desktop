@@ -7,6 +7,73 @@ import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { DatabaseSync } from 'node:sqlite'
 const session = '11111111-1111-4111-8111-111111111111'
 
+test('masked task text survives nested reports, old records and restart without admitting raw credentials', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-masked-'))
+  const path = join(dir, 'tasks.sqlite')
+  let store = new WorkflowStore(path)
+  const db = new DatabaseSync(path)
+  try {
+    const input = "Fix login({password:'example'}) please"
+    const masked = 'Fix login({password:[REDACTED]}) please'
+    const task = store.submitted(session, 'project', input, { branch: input })
+    const neighbor = store.submitted('22222222-2222-4222-8222-222222222222', 'project', 'Other task')
+    assert.equal(task.title, masked)
+    const next = store.report(session, {
+      taskId: task.id, assignmentId: task.assignmentId, scopeRevision: 1, outcome: 'needs-input',
+      question: input, summary: input, validation: [{ name: input, status: 'passed', revision: input }],
+      artifacts: [{ label: input, kind: 'url', value: 'https://test.invalid/?token="example"#fragment' }],
+    })
+    assert.doesNotMatch(JSON.stringify(next), /example|fragment/)
+    assert.equal(next.reports?.[0]?.validation[0]?.revision, masked)
+    assert.equal(next.artifacts?.[0]?.label, masked)
+    assert.equal(next.branch, masked)
+    assert.equal(store.active(session)?.question, masked)
+    const write = db.prepare('UPDATE tasks SET value=? WHERE id=?')
+    const legacy = { ...next, request: 'Use --token [REDACTED], then password=[REDACTED].', title: 'x'.repeat(110) + ' token=[RE' }
+    write.run(JSON.stringify(legacy), task.id)
+    store.close()
+    store = new WorkflowStore(path)
+    assert.deepEqual(store.active(session), legacy)
+    assert.deepEqual(store.list().map(t => t.id).sort(), [task.id, neighbor.id].sort())
+    for (const request of ['token=[REDACTED]. password=raw', 'token=[REDACTED].raw', 'token=[RE']) {
+      write.run(JSON.stringify({ ...legacy, request }), task.id)
+      assert.throws(() => store.active(session), /Invalid stored workflow text/)
+    }
+  } finally { db.close(); store.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a quoted task assignment cannot swallow the key of a second multiline secret', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-multiline-'))
+  const path = join(dir, 'tasks.sqlite')
+  let store = new WorkflowStore(path)
+  try {
+    const task = store.submitted(session, 'project', "TOKEN='a'\nPASSWORD='my,example,value'")
+    const expected = 'TOKEN=[REDACTED] PASSWORD=[REDACTED]'
+    assert.equal(task.request, expected)
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT value FROM tasks WHERE id=?').get(task.id)
+      assert.doesNotMatch(String(row?.value), /my,|example|value'/)
+    } finally { db.close() }
+    store.close()
+    store = new WorkflowStore(path)
+    assert.equal(store.active(session)?.request, expected)
+    assert.equal(store.list()[0]?.title, expected)
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('task titles and requests are masked again if truncation creates a token boundary', () => {
+  for (const limit of [120, 4000]) {
+    const store = new WorkflowStore(':memory:')
+    try {
+      const prefix = 'a'.repeat(limit - 21) + ' '
+      const task = store.submitted(session, 'project', prefix + 'AKIA1234567890ABCDEFx')
+      assert.equal(limit === 120 ? task.title : task.request, prefix + '[REDACTED]')
+      assert.equal(store.active(session)?.id, task.id)
+    } finally { store.close() }
+  }
+})
+
 test('structured reports retain a question, artifacts, revision evidence and earlier reports', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-details-'))
   const store = new WorkflowStore(join(dir, 'tasks.sqlite'))

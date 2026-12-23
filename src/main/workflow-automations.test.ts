@@ -5,6 +5,7 @@ import {DatabaseSync} from 'node:sqlite'
 import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from './workflow-automations.js'
 import {readAutomationEvents} from './workflow-automation-source.js'
 import {deliveryScope} from './automation-delivery.js'
@@ -616,6 +617,30 @@ test('resuming invalidates earlier queued previews and a newer pause supersedes 
   await h.store.configure('project','owner/repo','default-ci',['actions'],id)
   assert.equal(h.store.rules()[0]?.mode,'preview')
 }))
+test('preview reopen accepts legacy masked punctuation and retains uncertain launches', async () => fixture(async h => {
+  await h.store.configure('project', 'owner/repo', 'default-ci', ['actions'])
+  const api = h.host.api
+  h.host.api = async (path, paged) => path.endsWith('/check-runs?per_page=100')
+    ? [{ check_runs: [{ id: 99, name: 'test password="example".', app: { id: 9 }, status: 'completed', conclusion: 'failure', completed_at: '2026-11-02T12:10:00Z' }] }]
+    : api(path, paged)
+  h.advance()
+  await h.store.tick()
+  h.reopen()
+  const preview = h.store.previews()[0]!
+  assert.ok(preview.summary.includes('test password=[REDACTED].'))
+  const legacy = { ...preview, state: 'launching', title: '(token=[REDACTED])', summary: 'password=[REDACTED].', refusal: '--token [REDACTED],' }
+  const db = new DatabaseSync(h.path)
+  try {
+    const write = db.prepare('UPDATE previews SET value=? WHERE id=?')
+    write.run(JSON.stringify(legacy), preview.id)
+    h.reopen()
+    assert.deepEqual(h.store.previews(), [{ ...legacy, state: 'uncertain' }])
+    assert.equal(h.launches(), 0)
+    write.run(JSON.stringify({ ...legacy, summary: 'password=[REDACTED].raw' }), preview.id)
+    assert.throws(() => h.store.previews(), /Invalid preview record/)
+  } finally { db.close() }
+}))
+
 test('long redacted preview summaries remain decodable after restart',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions'])
   const api=h.host.api
