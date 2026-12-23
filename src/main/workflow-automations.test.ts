@@ -33,7 +33,8 @@ async function setup(){
   return {dir,path,host,get store(){return store},close:()=>store.close(),reopen:()=>{store.close();store=new WorkflowAutomations(path,host)},
     advance:(milliseconds=120001)=>{now+=milliseconds},launches:()=>launches,interrupts:()=>interrupts,reads:()=>reads,revoke:()=>{scope='b'.repeat(64)},
     block:(fn:()=>Promise<void>)=>{wait=fn},
-    fail:(id:number,actor=9)=>{checks.push({id,name:`unit-${id} token=fixture-secret`,app:{id:actor},status:'completed',conclusion:'failure',completed_at:new Date(now+1).toISOString()})},
+    clearChecks:()=>{checks.length=0},
+    fail:(id:number,{actor=9,completedAt=now+1,runId=id}={})=>{checks.push({id:runId,name:`unit-${id} token=fixture-secret`,app:{id:actor},status:'completed',conclusion:'failure',completed_at:new Date(completedAt).toISOString()})},
     pass:(id:number)=>{const index=checks.findIndex(check=>(check as {id:number}).id===id);if(index>=0)checks.splice(index,1)},
     assign:()=>{assignments.push({id:1,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
@@ -82,6 +83,47 @@ test('Preview has no launch effects, redacts persistence, and activation never e
   assert.equal(h.store.previews().filter(p=>p.state==='started').length,1)
   assert.equal((await readFile(h.path)).includes(Buffer.from('fixture-secret')),false)
 }))
+test('an older check at the source limit leaves the rule readable and other rules polling',async()=>fixture(async h=>{
+  for(let id=1;id<=1000;id++)h.fail(id)
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  const [ci,assignment]=h.store.rules()
+  assert.ok(ci&&assignment)
+  assert.equal(Object.keys(ci.seen).length,1000)
+
+  h.clearChecks()
+  h.fail(1001,{completedAt:ci.activatedAt-1})
+  h.advance();h.assign();await h.store.tick()
+  h.reopen()
+  const saved=h.store.rules().find(rule=>rule.id===ci.id)!
+  assert.equal(saved.health,'source limit')
+  assert.deepEqual(saved.seen,ci.seen)
+  assert.deepEqual(h.store.previews().map(p=>p.ruleId),[assignment.id])
+  assert.equal(h.launches(),0)
+}))
+test('older checks fill only the last source slot and tracked checks can still update at capacity',async()=>fixture(async h=>{
+  for(let id=1;id<=999;id++)h.fail(id)
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const ci=h.store.rules()[0]!
+  h.clearChecks()
+  h.fail(1000,{completedAt:ci.activatedAt-2})
+  h.fail(1001,{completedAt:ci.activatedAt-1})
+  const first=(await readAutomationEvents(h.host.api,'owner/repo','default-ci'))[0]!
+  h.advance();await h.store.tick()
+  const full=h.store.rules()[0]!
+  assert.equal(full.health,'source limit')
+  assert.deepEqual(full.seen,{...ci.seen,[first.key]:first.version})
+  assert.equal(h.store.previews().length,0)
+
+  h.clearChecks()
+  h.fail(1000,{runId:1002})
+  h.advance();await h.store.tick()
+  const updated=h.store.rules()[0]!
+  assert.equal(updated.health,'preview')
+  assert.equal(Object.keys(updated.seen).length,1000)
+  assert.notEqual(updated.seen[first.key],first.version)
+  assert.deepEqual(h.store.previews().map(p=>[p.key,p.version]),[[first.key,updated.seen[first.key]]])
+}))
 test('Off collects nothing, assignment actors are allowlisted, and explicit preview start revalidates',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   const id=h.store.rules()[0]!.id
@@ -105,7 +147,7 @@ test('global/project pause persists and resume baselines accumulated events',asy
 }))
 test('pause during refreshed evidence prevents a launch; scope changes and unknown actors cannot dispatch',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
-  h.fail(1,999);h.advance();await h.store.tick();assert.equal(h.store.previews().length,0)
+  h.fail(1,{actor:999});h.advance();await h.store.tick();assert.equal(h.store.previews().length,0)
   h.fail(2);h.advance()
   let entered!:()=>void,release!:()=>void
   const enter=new Promise<void>(r=>entered=r),wait=new Promise<void>(r=>release=r)

@@ -151,8 +151,10 @@ export class WorkflowAutomations {
         const updated={...current,seen:{...current.seen},health:changed?'Project settings changed. Edit and save the rule.':current.mode as string}
         for(const event of events){
           if(updated.seen[event.key]===event.version)continue
-          if(!Object.hasOwn(updated.seen,event.key)&&event.at<updated.activatedAt){updated.seen[event.key]=event.version;continue}
-          if(!Object.hasOwn(updated.seen,event.key)&&Object.keys(updated.seen).length>=1000){updated.health='source limit';break}
+          if(!Object.hasOwn(updated.seen,event.key)){
+            if(Object.keys(updated.seen).length>=1000){updated.health='source limit';break}
+            if(event.at<updated.activatedAt){updated.seen[event.key]=event.version;continue}
+          }
           if(!rule.actors.some(a=>a.id===event.actorId)){updated.seen[event.key]=event.version;continue}
           if(!this.retain(rule.projectId)){updated.health='history limit';break}
           const preview:AutomationPreview={...(rule.delivery?{delivery:rule.delivery}:{}),id:randomUUID(),ruleId:rule.id,revision:rule.revision,key:event.key,version:event.version,
