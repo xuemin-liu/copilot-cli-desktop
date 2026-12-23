@@ -224,7 +224,7 @@ if (!process.versions.electron) {
     }
     window = new BrowserWindow({ width: activeSession ? 1200 : cursorOnly ? 1_000 : 460, height: 900, show: false, webPreferences: {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
-    let drafts, holdStatus, prepared
+    let drafts, holdStatus, prepared, removeNote
     let sends = 0, preparing = false
     if (wslResubscribe || activeSession) {
       window.webContents.setBackgroundThrottling(false)
@@ -260,6 +260,7 @@ if (!process.versions.electron) {
         }
         return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
       })
+      removeNote = notes.deleteNoteFromUi.bind(notes)
       ipcMain.handle('desktop:git-notes-ask', async (event, profileId, repoId, path, staged, wholeFile, noteId, targetSessionId, question) => {
         sends++
         prepared = await notes.createQuestionFromUi({ profileId, senderId: event.sender.id, repoId, path, staged, wholeFile, noteId, question, targetSessionId })
@@ -1725,6 +1726,24 @@ ${point.missing}`)
       assert.equal(sends, 1, 'never repeat the question')
       assert.equal(stages, 1, 'never replay the write')
 
+      // Deletion can wait behind other work in the note service before resolving the repository.
+      let removed = false
+      ipcMain.handle('desktop:git-notes-delete', async (event, profile, ...args) => {
+        await waitContext()
+        removed = await removeNote(profile, event.sender.id, ...args)
+        return removed
+      })
+      holdContext()
+      await clickByText('.git-diff-note-actions button', 'Remove')
+      await waitFor(() => contextWaiting, 'note deletion started')
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      assert.equal(service.hasSubscribers(), true, 'retain subscription for queued note deletion')
+      releaseContext()
+      await waitFor(() => !service.hasSubscribers(), 'release after deletion')
+      assert.equal(removed, true)
+      await ui('window.__setTool("git")')
+      await until(saved, 'return after removing an AI note')
       await click('.git-diff-comment-edit')
       await until(unfinished, 'edit saved comment')
       window.webContents.insertText(' more')
@@ -1786,6 +1805,35 @@ ${point.missing}`)
       await ui('window.__setTool("git")')
       await until('document.querySelector(".git-log-subject")?.textContent === "New tip" && document.querySelectorAll(".git-log li").length === 50', 'new tip resets history')
       assert.equal(await ui('!!document.querySelector(".git-commit-details")'), false)
+
+      // Simulate worker-side root validation before the trust handler checks the subscriber.
+      await chooseRepo('gamma')
+      await until('!!document.querySelector(".git-review")', 'untrusted repository')
+      const trust = service.trust.bind(service)
+      let approval
+      let attempts = 0
+      service.trust = async (...args) => {
+        attempts++
+        if (!await approval.promise) throw new Error('Simulated trust store failure')
+        return trust(...args)
+      }
+      for (const success of [false, true]) {
+        approval = Promise.withResolvers()
+        await click('.git-review button')
+        await waitFor(() => attempts === (success ? 2 : 1), 'explicit trust request')
+        await ui('window.__setTool("browser")')
+        await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        assert.equal(service.hasSubscribers(), true, 'retain subscription while trusting')
+        approval.resolve(success)
+        await waitFor(() => !service.hasSubscribers(), 'release after trust')
+        await ui('window.__setTool("git")')
+        if (success) {
+          await until('document.querySelector(".git-repo-selected")?.innerText.includes("gamma") && !!document.querySelector(".git-tabs")', 'trusted repository opens on return')
+        } else {
+          await until('document.body.innerText.includes("Simulated trust store failure") && !!document.querySelector(".git-review")', 'trust failure still visible on return')
+        }
+        assert.equal(attempts, success ? 2 : 1, 'one request per explicit click')
+      }
     }
 
     async function checkSubscriptionRecovery() {

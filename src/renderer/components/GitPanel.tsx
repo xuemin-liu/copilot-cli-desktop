@@ -885,15 +885,15 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
-  // Prompt preparation can still be reading diffs when the last WSL panel hides.
-  // Hold the existing subscription through delivery, including overlapping actions.
-  const [pendingPrompts, setPendingPrompts] = useState(0)
+  // Trust, note edits and prompt preparation can still need the current repo ID
+  // when the last WSL panel hides. Release it after all requested actions settle.
+  const [pendingActions, setPendingActions] = useState(0)
   const keepSubscribed = <T,>(action: Promise<T>): Promise<T> => {
     if (!wsl) return action
-    setPendingPrompts(count => count + 1)
-    return action.finally(() => setPendingPrompts(count => count - 1))
+    setPendingActions(count => count + 1)
+    return action.finally(() => setPendingActions(count => count - 1))
   }
-  const enabled = !wsl || active || !!operation || pendingPrompts > 0
+  const enabled = !wsl || active || !!operation || pendingActions > 0
   const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, enabled, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
@@ -1287,8 +1287,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setInterruptedAction(null)
     setWorking(true)
     updateFeedback(repo.id, { area: 'trust' })
-    window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
-      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
+    void keepSubscribed(window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust'))).finally(() => setWorking(false))
   }
 
   const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit'): Promise<boolean> => {
@@ -1318,7 +1318,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     // The whole file would crowd the change out of the prompt: send the change with its usual context instead.
     updateFeedback(repo.id, { area: 'diff' })
     const compact = window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
-    void keepSubscribed(compact.then(send)).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    void keepSubscribed(compact.then(send)
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const canUseGitNotes = Boolean(promptTarget && promptTarget.gitNotesReady && !(detached && wsl))
@@ -1370,20 +1371,20 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   const deleteAiNote = (noteId: string): void => {
     if (!repo || !selection || !window.copilotDesktop.gitNotesDelete) return
-    void window.copilotDesktop.gitNotesDelete(profileId, repo.id, selection.path, selection.staged, noteId)
-      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    void keepSubscribed(window.copilotDesktop.gitNotesDelete(profileId, repo.id, selection.path, selection.staged, noteId)
+      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const deleteAiNoteQuestion = (noteId: string, questionId: string): void => {
     if (!repo || !selection || !window.copilotDesktop.gitNotesDeleteQuestion) return
-    void window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo.id, selection.path, selection.staged, noteId, questionId)
-      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    void keepSubscribed(window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo.id, selection.path, selection.staged, noteId, questionId)
+      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const clearAiNotes = (): void => {
     if (!repo || !selection || !window.copilotDesktop.gitNotesClear) return
-    void window.copilotDesktop.gitNotesClear(profileId, repo.id, selection.path, selection.staged)
-      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    void keepSubscribed(window.copilotDesktop.gitNotesClear(profileId, repo.id, selection.path, selection.staged)
+      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const insertLineContext = async (text: string, label: string, note = ''): Promise<boolean> => {
@@ -1432,8 +1433,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         if (!await pasteContext(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }), 'commit')) return
         updateFeedback(repo.id, { area: 'commit', notice: `Asked “${target.title}” to draft a commit message. Review the prompt and press Enter to send.` })
       })
-    void keepSubscribed(prepare)
-      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit')).finally(() => setWorking(false))
+    void keepSubscribed(prepare
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit'))).finally(() => setWorking(false))
   }
 
   // What a running write prints (a commit hook's messages, say) appears as it arrives.
