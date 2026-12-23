@@ -1726,6 +1726,9 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     }
   }
   if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
+  if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  if (cli === 'copilot') pendingSessionCreations++
   pendingAutomaticLaunches.set(projectId,(pendingAutomaticLaunches.get(projectId)??0)+1)
   // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
   try {
@@ -1758,6 +1761,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
     throw error
   } finally {
+    if (cli === 'copilot') pendingSessionCreations--
     const count=(pendingAutomaticLaunches.get(projectId)??1)-1
     if(count>0)pendingAutomaticLaunches.set(projectId,count)
     else pendingAutomaticLaunches.delete(projectId)

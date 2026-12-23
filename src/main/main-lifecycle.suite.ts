@@ -162,6 +162,7 @@ interface Harness {
   seedWorkflowHistory(count:number):void
   workflowBroadcastReads(active:boolean):number
   automaticPaste(tabId:string,authorized:()=>boolean): {result:string}
+  issueController():Promise<import('./workflow-automations.js').WorkflowAutomations>
   trustIssueRepo(root:string):Promise<void>
   launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
@@ -946,6 +947,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           automaticPaste: (tabId,authorized) => sendSessionTask(tabId,'bounded automatic continuation',true,{
             beforePaste:authorized,beforeEnter:authorized,aborted:()=>meetingReader(tabId).cancelExpectedDesktopPrompt(),
           }),
+          issueController: async () => new WorkflowAutomations(join(app.getPath('userData'),'fixture-issue.sqlite'),{
+            api:await githubCliApi(app.getPath('userData')), changed:()=>{}, interrupt:()=>{},
+            scopeKey:automationScope, ready:automaticProjectReady, launch:launchAutomationTask,
+          }),
           trustIssueRepo: async root => {
             const scan = await scanRepoConfig(await meetingGitRunner(), root);
             if(!scan.items.length) throw new Error('Expected reviewable settings');
@@ -1630,7 +1635,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           updateError: recoverUpdateAttempt,
           updateBusy: () => installInProgress,
           configureMaintenance() {
-            usageService = { flush: async () => { throw new Error('usage unavailable'); }, collect: async () => { throw new Error('backup disk full'); } };
+            usageService = { associate() {}, flush: async () => { throw new Error('usage unavailable'); }, collect: async () => { throw new Error('backup disk full'); } };
             state.resolution = { kind: 'direct', command: 'inert', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null };
             retryResolution = async () => { maintenanceCalls.push('retry-resolution'); return snapshot(); };
           },
@@ -10521,12 +10526,13 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
   const {capabilities}=configure(h,directory),profile=createWorkspaceProfile(repo,'default')
   h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[profile],activeProfileId:profile.id},capabilities)
   h.mockSwitchClis();h.mockOtherCliSideChat();h.mockMeetingArgs(['--mcp-config','fixture'])
-  let body='original'
+  let body='original',assigned=true
   h.setGithubApi(async path=>{
     if(path==='user')return {id:8,login:'viewer'}
+    if(path==='users/assigner')return {id:7,login:'assigner'}
     if(path==='repos/owner/repo')return {default_branch:'main'}
     if(path.endsWith('/commits/main'))return {sha:head}
-    if(path.includes('issues?'))return [[{number:1}]]
+    if(path.includes('issues?'))return [assigned?[{number:1}]:[]]
     if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
     if(path.endsWith('/issues/1')){
       const previous=body;body='edited-untrusted-text'
@@ -10562,7 +10568,34 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     plain(repo,'config','--unset','core.hooksPath')
   }
   body='original'
-  const result=await h.launchIssue(profile.id,cli,head)
+  let result:{deliveryBranch:string}
+  if(cli==='copilot'){
+    h.configureMaintenance()
+    const controller=await h.issueController()
+    try{
+      assigned=false
+      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high'})
+      const rule=controller.rules()[0]!
+      await controller.setMode(rule.id,'automatic',rule.revision)
+      assigned=true
+      let finish!:()=>void
+      h.holdMaintenance(new Promise<void>(resolve=>{finish=resolve}))
+      const updating=h.maintain('update')
+      try{
+        await controller.tick()
+        assert.equal(controller.previews()[0]?.state,'preview')
+        assert.match(controller.previews()[0]?.refusal??'',/being installed or updated/)
+        assert.equal(controller.rules()[0]?.launches,0)
+        assert.equal(controller.rules()[0]?.dayLaunches,0)
+        assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
+        assert.equal(h.spawns.length,0)
+      }finally{finish();await updating}
+      await controller.startPreview(controller.previews()[0]!.id)
+      assert.equal(controller.previews()[0]?.state,'started')
+      assert.equal(controller.rules()[0]?.launches,1)
+      result={deliveryBranch:controller.previews()[0]!.deliveryBranch!}
+    }finally{controller.close()}
+  }else result=await h.launchIssue(profile.id,cli,head)
   assert.equal(h.spawns.length,1)
   const spawned=h.spawns[0]!
   assert.notEqual(spawned.cwd,repo)
