@@ -3,12 +3,15 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { validGithubRepository, type GithubApi } from './workflow-github.js'
-import { readAutomationEvents,resolveAutomationActors,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
+import { investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
 export class AutomationLaunchRefused extends Error {}
 
 export interface AutomationRule {delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
+  issueDigest?:string
+  /** A replacement always requires an explicit start, including after refusal or restart. */
+  reviewRequired?:'changed'|'legacy'
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string):void;ready(projectId:string):boolean;
@@ -155,15 +158,16 @@ export class WorkflowAutomations {
           if(!Object.hasOwn(updated.seen,event.key)&&Object.keys(updated.seen).length>=1000){updated.health='source limit';break}
           if(!rule.actors.some(a=>a.id===event.actorId)){updated.seen[event.key]=event.version;continue}
           if(!this.retain(rule.projectId)){updated.health='history limit';break}
-          const preview:AutomationPreview={...(rule.delivery?{delivery:rule.delivery}:{}),id:randomUUID(),ruleId:rule.id,revision:rule.revision,key:event.key,version:event.version,
-            title:clean(event.title,120),summary:clean(`Matched ${rule.template}; allowed actor ${event.actorId}. ${event.body}`,2000),createdAt:this.now(),state:'preview'}
-          this.savePreview(preview);updated.seen[event.key]=event.version
+          this.savePreview(this.makePreview(rule,event));updated.seen[event.key]=event.version
         }
         this.saveRule(updated)
       }
-      for(const preview of this.previews().filter(p=>p.state==='preview').reverse()){
+      for(const preview of this.previews().filter(p=>p.state==='preview'&&!p.reviewRequired).reverse()){
         const rule=this.rules().find(r=>r.id===preview.ruleId)
-        if(rule&&rule.revision===preview.revision&&rule.mode==='automatic'&&this.permitted(rule))await this.dispatch(rule,preview)
+        if(!rule||rule.revision!==preview.revision||rule.mode!=='automatic')continue
+        // Replacing an earlier preview may have pruned another row from this snapshot.
+        if(!this.db.prepare('SELECT 1 FROM previews WHERE id=?').get(preview.id))continue
+        await this.dispatch(rule,preview)
       }
     }finally{this.busy=false}
   }
@@ -173,7 +177,19 @@ export class WorkflowAutomations {
   };void run()}
   stop():void{this.stopped=true;if(this.timer)clearTimeout(this.timer)}
   close():void{this.stop();this.db.close()}
+  private makePreview(rule:AutomationRule,event:AutomationEvent,reviewRequired?:AutomationPreview['reviewRequired']):AutomationPreview {
+    const id=randomUUID()
+    return {
+      id,ruleId:rule.id,revision:rule.revision,key:event.key,
+      ...(rule.delivery?{delivery:rule.delivery}:{}),
+      ...(rule.template==='assigned-issue'&&!rule.delivery?{issueDigest:investigationDigest(event)}:{}),
+      ...(reviewRequired?{reviewRequired,version:replacementVersion(event,id)}:{version:event.version}),
+      title:clean(event.title,120),summary:clean(`Matched ${rule.template}; allowed actor ${event.actorId}. ${event.body}`,2000),
+      createdAt:this.now(),state:'preview',
+    }
+  }
   private async dispatch(rule:AutomationRule,preview:AutomationPreview,manual=false):Promise<void>{
+    if(!manual&&preview.reviewRequired)return
     if(!this.permitted(rule,manual)||!this.host.ready(rule.projectId))return
     if((this.sourceRetryAt.get(rule.id)??0)>this.now())return
     if(!manual&&(this.nextLaunch.get(preview.id)??0)>this.now())return
@@ -193,19 +209,34 @@ export class WorkflowAutomations {
     let events:AutomationEvent[]
     try{events=await this.read(rule)}catch{return}
     if(!this.permitted(rule,manual))return
-    const event=events.find(e=>e.key===preview.key&&e.version===preview.version&&rule.actors.some(a=>a.id===e.actorId))
+    const event=events.find(e=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
+      &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version)
     if(!event){this.savePreview({...preview,state:'stale'});return}
+    const needsReview=rule.template==='assigned-issue'&&!rule.delivery&&preview.issueDigest!==investigationDigest(event)
     // One durable owner per source across all rules, revisions and restarts. Ambiguous launches never retry themselves.
     this.db.exec('BEGIN IMMEDIATE')
     try{
       if(this.db.prepare('SELECT source FROM owners WHERE source=?').get(event.key)){
         this.savePreview({...preview,state:'overlap'});this.db.exec('COMMIT');return
       }
-      this.db.prepare('INSERT INTO owners VALUES(?,?)').run(event.key,preview.id)
-      this.savePreview({...preview,state:'launching'})
-      this.saveRule({...rule,launches:rule.launches+1,day,dayLaunches:count+1})
+      if(needsReview){
+        // Keep the assignment in seen. Publish the stale row and manual replacement together after commit.
+        this.savePreview({...preview,state:'stale'},false)
+        if(this.retain(rule.projectId,preview.id)){
+          this.savePreview(this.makePreview(rule,event,preview.issueDigest?'changed':'legacy'),false)
+        }else this.saveRule({...rule,health:'history limit'},false)
+      }else{
+        this.db.prepare('INSERT INTO owners VALUES(?,?)').run(event.key,preview.id)
+        this.savePreview({...preview,state:'launching'})
+        this.saveRule({...rule,launches:rule.launches+1,day,dayLaunches:count+1})
+      }
       this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
+    if(needsReview){
+      this.nextLaunch.delete(preview.id)
+      this.host.changed()
+      return
+    }
     try{
       const receipt=await this.host.launch(rule,event,()=>this.permitted(rule,manual))
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
@@ -246,21 +277,33 @@ export class WorkflowAutomations {
       throw error
     }
   }
-  private retain(projectId:string):boolean{
-    const ids=new Set(this.rules().filter(r=>r.projectId===projectId).map(r=>r.id))
-    const rows=this.previews().filter(p=>ids.has(p.ruleId))
-    for(const preview of rows.filter(p=>p.createdAt<this.now()-30*86400000&&terminalPreview(p.state)))this.db.prepare('DELETE FROM previews WHERE id=?').run(preview.id)
-    const remaining=this.previews().filter(p=>ids.has(p.ruleId))
-    if(remaining.length>=1000){const oldest=remaining.filter(p=>terminalPreview(p.state)).at(-1);if(!oldest)return false;this.db.prepare('DELETE FROM previews WHERE id=?').run(oldest.id)}
+  private retain(projectId:string,keepId?:string):boolean{
+    const revisions=new Map(this.rules().filter(r=>r.projectId===projectId).map(r=>[r.id,r.revision]))
+    // A replacement can fill the last slot. Neither it nor later intake may evict queued work already in seen.
+    const prunable=(p:AutomationPreview)=>p.id!==keepId&&terminalPreview(p.state)
+      &&!(p.state==='preview'&&revisions.get(p.ruleId)===p.revision)
+    const rows=this.previews().filter(p=>revisions.has(p.ruleId))
+    for(const preview of rows.filter(p=>p.createdAt<this.now()-30*86400000&&prunable(p)))this.db.prepare('DELETE FROM previews WHERE id=?').run(preview.id)
+    const remaining=this.previews().filter(p=>revisions.has(p.ruleId))
+    if(remaining.length>=1000){
+      const candidates=remaining.filter(prunable)
+      const oldest=candidates.findLast(p=>p.state==='stale')??candidates.at(-1)
+      if(!oldest)return false
+      this.db.prepare('DELETE FROM previews WHERE id=?').run(oldest.id)
+    }
     // Owner tombstones outlive preview retention. Refuse new launches once the bounded ownership ledger fills.
     return (this.db.prepare('SELECT COUNT(*) AS n FROM owners').get() as {n:number}).n<1000
   }
-  private saveRule(rule:AutomationRule):void {
+  private saveRule(rule:AutomationRule,notify=true):void {
     const old=this.db.prepare('SELECT value FROM rules WHERE id=?').get(rule.id) as {value:string}|undefined
     if(old&&this.ruleValue(old.value).revision!==rule.revision){this.next.delete(rule.id);this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)}
-    this.db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?)').run(rule.id,JSON.stringify(rule));this.host.changed()
+    this.db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?)').run(rule.id,JSON.stringify(rule))
+    if(notify)this.host.changed()
   }
-  private savePreview(p:AutomationPreview):void {this.db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(p.id,p.ruleId,p.revision,p.key,p.version,JSON.stringify(p));this.host.changed()}
+  private savePreview(p:AutomationPreview,notify=true):void {
+    this.db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(p.id,p.ruleId,p.revision,p.key,p.version,JSON.stringify(p))
+    if(notify)this.host.changed()
+  }
   private ruleValue(value:string):AutomationRule {
     const r=JSON.parse(value) as AutomationRule
     if(!r||(r.delivery!==undefined&&(r.template!=='assigned-issue'||!validDelivery(r.delivery)))||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
@@ -273,6 +316,8 @@ export class WorkflowAutomations {
   private previewValue(value:string):AutomationPreview {
     const p=JSON.parse(value) as AutomationPreview
     if(!p||(p.delivery!==undefined&&!validDelivery(p.delivery))
+      ||(p.issueDigest!==undefined&&(typeof p.issueDigest!=='string'||!/^[a-f0-9]{64}$/.test(p.issueDigest)))
+      ||(p.reviewRequired!==undefined&&(!p.issueDigest||p.delivery||!['changed','legacy'].includes(p.reviewRequired)))
       ||(p.deliveryBranch!==undefined&&(!p.delivery||typeof p.deliveryBranch!=='string'||!/^desktop-[a-z0-9-]{1,60}$/.test(p.deliveryBranch)))
       ||!/^[-a-f0-9]{36}$/.test(p.id)||!/^[-a-f0-9]{36}$/.test(p.ruleId)||!/^[-a-f0-9]{36}$/.test(p.revision)||typeof p.key!=='string'||!p.key.startsWith('github/')||p.key.length>300||!/^[a-f0-9]{64}$/.test(p.version)
       ||typeof p.title!=='string'||p.title!==clean(p.title,120)||typeof p.summary!=='string'||p.summary!==clean(p.summary,2000)||!Number.isFinite(p.createdAt)

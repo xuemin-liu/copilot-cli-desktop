@@ -4,7 +4,7 @@ Open **Automation** in the sidebar. Choose a local project, `owner/repository`, 
 and allowed actor identities. New and edited rules always start in Preview. There is no executable rule language.
 
 - **New issue assigned to my GitHub account** accepts assignment events from explicitly named GitHub users/bots.
-  The issue must currently be open and assigned to the authenticated account. Editing an issue body alone is not a new assignment.
+  The issue must currently be open and assigned to the authenticated account. Editing its title or body does not count as a new assignment.
   Polls read only currently open assigned issues (up to thirty) and each candidate's own events, avoiding repository-wide history.
 - **Failed default-branch CI check** accepts current failed/timed-out check runs from explicitly named GitHub app slugs.
   App IDs and user IDs are distinct. The newest run for an app/check name supersedes older runs. Legacy commit statuses
@@ -12,6 +12,10 @@ and allowed actor identities. New and edited rules always start in Preview. Ther
 
 Preview stores a bounded, cleaned/redacted reason and source version. It starts no model or session, creates no worktree
 or PR, and posts no external message. **Start selected preview** revalidates that evidence before launching an investigation.
+If the issue text included in the investigation has changed, or an older preview lacks a record of that text's digest,
+Desktop marks the preview stale and shows a new preview. Review the issue on GitHub because the summary can omit or
+redact changes. The replacement requires **Start selected preview** even under Automatic. This check covers the issue
+title and up to 5,000 characters of the body within the investigation's 6,000-character source limit.
 **Enable Automatic for new events** records a fresh baseline and new rule revision. It never executes existing previews.
 Editing, changing mode or resuming a project/global pause invalidates older pending preview authorization.
 
@@ -44,7 +48,8 @@ are released, and the budget refunded, when the host proves it refused before cr
 preview stays retryable with a redacted reason; automatic retries back off for two minutes. Other failures remain uncertain.
 Source owner tombstones
 outlive preview retention. Maximums: five configured rules, 1,000 source versions per rule, 1,000 previews per project,
-30 days of ordinary preview history, 1,000 ownership records. Unresolved launch evidence is preserved, and intake stops
+30 days of ordinary preview history, 1,000 ownership records. Pending previews for current rule revisions and
+unresolved launch evidence are preserved. Desktop prunes stale history first at capacity, and intake stops
 at a limit when it cannot be pruned safely. GitHub reads are paginated and bounded; polling is every two minutes with
 backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
 
