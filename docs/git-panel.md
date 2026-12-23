@@ -262,7 +262,8 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Automatic tasks remain unavailable in WSL.
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL; user-confirmed
+AI Note follow-up questions auto-submit when the docked WSL Copilot prompt is idle and empty.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
@@ -301,13 +302,15 @@ your repository under Desktop's app data.
 
 - **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
   *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
-  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), skips code ranges that already have an anchored note (Desktop also
-  enforces overlap deduplication server-side and returns `already-noted`), and attaches notes without touching any source
-  files.
+  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), adds focused notes for each distinct changed hunk or logical block
+  (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
+  anchored note (Desktop also enforces overlap deduplication server-side and returns `already-noted`), and never touches
+  any source files.
 - **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
-  For an idle docked Host Copilot session, Desktop submits the question directly (falling back to pasting when busy); for
-  WSL Copilot sessions, other CLIs, and detached Host Git windows, Desktop pastes the prompt for you to press Enter. The
-  CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the diff panel.
+  For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
+  when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for
+  you to press Enter. The CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the
+  diff panel.
 - **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
   native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
   sessions.

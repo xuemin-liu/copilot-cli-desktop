@@ -283,7 +283,18 @@ import { createOtherCliWorktree } from './session-worktree-launch.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { linuxFoldersOverlap, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder, wslWorktreeHolding, wslWorktreeList } from './wsl-worktree-workspace.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
-import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
+import {
+  sessionTaskBlocker,
+  sessionTaskDecision,
+  taskPasteSequence,
+  runWslNoteAskSubmit,
+  type SessionTaskSend,
+  type WslNoteAskAutoSendState,
+  type WslNoteAskEnterState,
+  type WslNoteAskSubmitOutcome,
+  dialogOnScreen,
+  isPassiveTerminalInput,
+} from './session-task.js'
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
 import { readSkillPack, skillPacks } from './skill-packs.js'
 import type { SkillPackPreview } from './skill-pack-format.js'
@@ -5414,6 +5425,7 @@ function suspendHeldInput(tabId:string):(()=>void)|undefined {
     if(heldInput.get(tabId)!==held||heldInputStages.get(held)!==stage)return
     const tab=tabsState.tabs.find(t=>t.id===tabId)
     if(shuttingDown()||tab?.status!=='running'||!sameSessionRecipient(tabId,session,recipient)
+      ||tab.wslDistro
       ||!(session.activity==='idle'||(session.activity===null&&session.recentOutputText.includes('open sidebar')))){
       cancelHeldInput(tabId,true);return
     }
@@ -16828,6 +16840,130 @@ function hasActiveReservedTurn(tabId: string): boolean {
   return automaticTurns.has(tabId) || meetingJournalTurns.has(tabId) || desktopSendTurns.has(tabId) || desktopSendsStarting.has(tabId)
 }
 
+async function sendWslGitNoteQuestion(
+  tabId: string,
+  profileId: string,
+  initialSession: PtySession,
+  initialRecipientId: string | null,
+  prompt: string,
+  hooks: {
+    isActiveOwner(): boolean
+    canPaste(): boolean
+    canEnter(): boolean
+    onSubmitted(): void
+    onAborted(): Promise<void>
+  },
+): Promise<WslNoteAskSubmitOutcome> {
+  const readTab = () => tabsState.tabs.find(t => t.id === tabId && t.workspaceProfileId === profileId)
+  const readDraft = () => promptDrafts.get(tabId)
+  let held: string[] | null = null
+  const holding = (): boolean => held !== null && heldInput.get(tabId) === held
+  const releaseHeld = (): void => {
+    if (!holding() || !held) return
+    const queued = held
+    held = null
+    heldInput.delete(tabId)
+    if (!sameSessionRecipient(tabId, initialSession, initialRecipientId)) return
+    const current = managedTabs.get(tabId)?.session
+    const intent = current && wslReviewIntents.get(current)
+    for (const data of queued) {
+      if (current) quoteTrust.get(current)?.noteInput(data)
+      const submission = promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
+      if (submission !== undefined) intent?.invalidate()
+      current?.write(data)
+    }
+  }
+  const discardHeld = (): void => {
+    if (!holding()) return
+    held = null
+    cancelHeldInput(tabId, true)
+  }
+  const readReady = (): WslNoteAskAutoSendState => {
+    const tab = readTab()
+    const draft = readDraft()
+    return {
+      wsl: Boolean(tab?.wslDistro),
+      cli: tab?.cli,
+      sideChat: tab?.sideChat === true,
+      remote: tab?.remote === true,
+      detached: false,
+      reviewer: Boolean(tab?.reviewer),
+      tempReviewer: Boolean(tab?.tempReviewer),
+      activeOwner: hooks.isActiveOwner(),
+      tabStatus: tab?.status ?? null,
+      sessionStatus: initialSession.status,
+      acceptsInput: initialSession.acceptsInput,
+      bracketedPaste: initialSession.bracketedPaste,
+      hasRecipient: Boolean(initialRecipientId),
+      sameRecipient: sameSessionRecipient(tabId, initialSession, initialRecipientId),
+      idleCopilotPrompt: initialSession.idleCopilotPrompt,
+      trustBlocked: quoteTrust.get(initialSession)?.blocked() !== false,
+      draftEmpty: Boolean(draft?.empty),
+      draftQuiet: Boolean(draft?.quiet()),
+      beforeFirstEnter: Boolean(draft?.beforeFirstEnter),
+      panelMayBeOpen: Boolean(draft?.panelMayBeOpen),
+      approvalPending: Boolean(draft?.approvalPending),
+      awaitingConversation: Boolean(draft?.awaitingConversation),
+      dialogOpen: sessionDialogMayBeOpen(tabId),
+      inputTransitionPending: inputTransitionPending(tabId),
+      heldInput: heldInput.has(tabId),
+      reservedTurn: hasActiveReservedTurn(tabId),
+      bridgeReady: projectTools().hasGitNotesBridge(tabId),
+    }
+  }
+  const readEnterState = (): WslNoteAskEnterState => {
+    const tab = readTab()
+    return {
+      holding: holding(),
+      hasRecipient: Boolean(initialRecipientId),
+      sameRecipient: sameSessionRecipient(tabId, initialSession, initialRecipientId),
+      activeOwner: hooks.isActiveOwner(),
+      tabStatus: tab?.status ?? null,
+      sessionStatus: initialSession.status,
+      acceptsInput: initialSession.acceptsInput,
+      bracketedPaste: initialSession.bracketedPaste,
+      inputTransitionPending: inputTransitionPending(tabId),
+      trustBlocked: quoteTrust.get(initialSession)?.blocked() !== false,
+      dialogOpen: sessionDialogMayBeOpen(tabId),
+      screenActivity: initialSession.screenActivity,
+      idleCopilotPrompt: initialSession.idleCopilotPrompt,
+      canEnter: hooks.canEnter(),
+    }
+  }
+  return runWslNoteAskSubmit(prompt, {
+    readReady,
+    canPaste: hooks.canPaste,
+    invalidateIntent: () => wslReviewIntents.get(initialSession)?.invalidate(),
+    beginHold: () => {
+      held = []
+      heldInput.set(tabId, held)
+    },
+    holding,
+    scheduleStage: (action, delayMs) => {
+      if (held) scheduleHeldInput(held, action, delayMs)
+    },
+    writePaste: (sequence) => {
+      promptDrafts.get(tabId)?.note(sequence)
+      initialSession.write(sequence)
+    },
+    readEnterState,
+    onSubmitted: hooks.onSubmitted,
+    writeEnter: () => {
+      initialSession.write('\r')
+      quoteTrust.get(initialSession)?.noteInput('\r')
+      promptDrafts.get(tabId)?.note('\r')
+      promptDrafts.get(tabId)?.commandOpensNoDialog()
+    },
+    releaseHeld,
+    writeCtrlC: () => {
+      initialSession.write('\x03')
+      promptDrafts.get(tabId)?.note('\x03')
+    },
+    discardHeld,
+    onAborted: hooks.onAborted,
+  })
+}
+
 ipcMain.handle('desktop:git-diff-context', (event, report: unknown, clearTarget?: unknown): void => {
   if (report === null) {
     if (!clearTarget || typeof clearTarget !== 'object' || Array.isArray(clearTarget)) return
@@ -16883,14 +17019,18 @@ ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId
   if (typeof staged !== 'boolean' || typeof wholeFile !== 'boolean' || typeof noteId !== 'string' || !isSessionTabId(tabId) || typeof question !== 'string' || !question.trim()) {
     throw new Error('Invalid note question request')
   }
-  const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
-  if (!tab) return { result: 'refused' as const, message: 'The target session is no longer open in this workspace.' }
+  const initialTab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
+  const initialSession = managedTabs.get(tabId)?.session
+  if (!initialTab || !initialSession || !initialSession.acceptsInput || (initialTab.status !== 'running' && initialTab.status !== 'approval-needed')) {
+    return { result: 'refused' as const, message: 'The target session is no longer running in this workspace.' }
+  }
+  const initialRecipientId = initialTab.lastSessionId
   projectTools().refreshConnections()
   if (!projectTools().hasGitNotesBridge(tabId)) {
     return { result: 'refused' as const, message: 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.' }
   }
   const isDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
-  if (isDetachedGitWindow && tab.wslDistro) {
+  if (isDetachedGitWindow && initialTab.wslDistro) {
     return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
   }
   const created = await gitDiffNotes().createQuestionFromUi({
@@ -16904,6 +17044,27 @@ ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId
     question,
     targetSessionId: tabId,
   })
+  const rollback = async (): Promise<void> => {
+    await gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId).catch(() => undefined)
+  }
+  // Re-validate identity, liveness, and bridge after async persistence so a switched/stopped session never receives a paste.
+  const liveTab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
+  const liveSession = managedTabs.get(tabId)?.session
+  projectTools().refreshConnections()
+  const sameInitialSession = liveSession === initialSession && sameSessionRecipient(tabId, initialSession, initialRecipientId)
+  if (!liveTab || !sameInitialSession || !initialSession.acceptsInput || (liveTab.status !== 'running' && liveTab.status !== 'approval-needed')) {
+    await rollback()
+    return { result: 'refused' as const, message: 'The target session changed or stopped before the question could be sent.' }
+  }
+  if (!projectTools().hasGitNotesBridge(tabId)) {
+    await rollback()
+    return { result: 'refused' as const, message: 'This session lost its Git notes bridge before the question could be sent.' }
+  }
+  const stillDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
+  if (stillDetachedGitWindow && liveTab.wslDistro) {
+    await rollback()
+    return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
+  }
   const history = created.note.thread
     .filter(m => m.id !== created.questionId)
     .map(m => ({ role: m.role, text: m.text }))
@@ -16923,14 +17084,41 @@ ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId
     sensitive: created.sensitive,
     history,
     question,
-    wsl: Boolean(tab.wslDistro),
+    wsl: Boolean(liveTab.wslDistro),
   })
+  const isActiveOwner = (): boolean => {
+    if (event.sender.isDestroyed()) return false
+    if (Boolean(toolWindows.forSender(event.sender)?.kind === 'git')) return false
+    if (!ownsSessionTerminal(event, tabId)) return false
+    const actor = documentActor(event.sender)
+    return multipleDocuments
+      ? actor?.sessionId === tabId && actor.profileId === pid
+      : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === pid
+  }
+  if (liveTab.wslDistro) {
+    const wslOutcome = await sendWslGitNoteQuestion(
+      tabId,
+      pid,
+      initialSession,
+      initialRecipientId,
+      prompt,
+      {
+        isActiveOwner,
+        canPaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
+        canEnter: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
+        onSubmitted: () => {
+          void gitDiffNotes().markQuestionSubmitted(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+        },
+        onAborted: rollback,
+      },
+    )
+    if (wslOutcome.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
+    if (wslOutcome.result === 'pasted') return { result: 'pasted' as const, questionId: created.questionId }
+    if (wslOutcome.result === 'refused') return { result: 'refused' as const, message: wslOutcome.message }
+    return { result: 'paste' as const, questionId: created.questionId, prompt }
+  }
   // Auto-send only from a terminal-owning renderer to an idle Host Copilot CLI with no active reserved turn.
-  const actor = documentActor(event.sender)
-  const isCurrentActive = multipleDocuments
-    ? actor?.sessionId === tabId && actor.profileId === pid
-    : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === pid
-  const canAutoSend = !isDetachedGitWindow && !tab.wslDistro && !tab.cli && ownsSessionTerminal(event, tabId) && isCurrentActive
+  const canAutoSend = !liveTab.cli && isActiveOwner()
   if (canAutoSend && !hasActiveReservedTurn(tabId)) {
     const decision = sendSessionTask(tabId, prompt, false, {
       beforePaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
@@ -16940,12 +17128,12 @@ ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId
         return true
       },
       aborted: () => {
-        void gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+        void rollback()
       },
     })
     if (decision.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
     if (decision.result === 'refused') {
-      await gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+      await rollback()
       return { result: 'refused' as const, message: decision.message }
     }
   }

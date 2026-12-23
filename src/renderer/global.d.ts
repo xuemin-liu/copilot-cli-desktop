@@ -117,6 +117,7 @@ export interface CopilotDesktopBridge {
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
   gitNotesAsk(profileId: string, repoId: string, path: string, staged: boolean, wholeFile: boolean, noteId: string, tabId: string, question: string): Promise<
     | { result: 'sent'; questionId: string }
+    | { result: 'pasted'; questionId: string }
     | { result: 'paste'; questionId: string; prompt: string }
     | { result: 'refused'; message: string }
   >

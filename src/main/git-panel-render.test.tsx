@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GitDiffView, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
 import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
@@ -1089,4 +1089,37 @@ test('GitDiffView renders AI Notes as plain text with threads, pending states, u
   assert.match(html, /Moved note stays readable\./)
   assert.match(html, /title="Bridge unavailable"/)
   assert.match(html, /class="git-diff-note git-diff-note-stale"/)
+})
+
+test('applyGitNoteAskOutcome skips second paste and clears cursor on pasted, and rolls back on paste failure', async () => {
+  const calls: string[] = []
+  const notices: string[] = []
+  const errors: string[] = []
+  const actions = {
+    paste: async (prompt: string) => { calls.push(`paste:${prompt}`); return true },
+    deleteQuestion: async (qid: string) => { calls.push(`delete:${qid}`) },
+    clearCursor: () => { calls.push('clear-cursor') },
+    reloadNotes: () => { calls.push('reload') },
+    setNotice: (m: string) => { notices.push(m) },
+    setError: (m: string) => { errors.push(m) },
+    reportError: (e: unknown) => { errors.push(String(e)) },
+  }
+
+  // 'pasted' must NEVER paste a second time, and must clear active cursor selection.
+  assert.equal(await applyGitNoteAskOutcome({ result: 'pasted', questionId: 'q-11111111' }, 'WSL Copilot', actions), true)
+  assert.deepEqual(calls, ['clear-cursor', 'reload'])
+  assert.match(notices[0]!, /Inspect the terminal and press Enter/)
+
+  // 'sent' also clears cursor without pasting.
+  calls.length = 0
+  assert.equal(await applyGitNoteAskOutcome({ result: 'sent', questionId: 'q-22222222' }, 'WSL Copilot', actions), true)
+  assert.deepEqual(calls, ['clear-cursor', 'reload'])
+
+  // 'paste' returning false rolls back the pending question.
+  calls.length = 0
+  assert.equal(await applyGitNoteAskOutcome({ result: 'paste', questionId: 'q-33333333', prompt: 'hi' }, 'WSL Copilot', {
+    ...actions,
+    paste: async () => { calls.push('paste:false'); return false },
+  }), false)
+  assert.deepEqual(calls, ['paste:false', 'delete:q-33333333'])
 })
