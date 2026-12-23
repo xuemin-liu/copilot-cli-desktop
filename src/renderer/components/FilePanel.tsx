@@ -63,6 +63,7 @@ export interface FileTabReadDeps {
   lastReadLocation: { current: string | null }
   shown: { current: string | null }
   fileRead(known: string | null): Promise<FileViewResult>
+  onCopyableChange?(copyable: boolean): void
   onResult(result: Exclude<FileViewResult, { status: 'busy' | 'unchanged' }>): void
   setFailure(message: string | null): void
 }
@@ -75,6 +76,7 @@ export async function runFileTabRead(deps: FileTabReadDeps): Promise<void> {
     // A read that finishes after a newer one started would put old content back or clear a newer error.
     if (current !== deps.request.current) return
     if (result.status === 'unchanged') {
+      if (result.copyable !== undefined) deps.onCopyableChange?.(result.copyable)
       deps.setFailure(null)
       return
     }
@@ -134,6 +136,8 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     lastReadLocation,
     shown,
     fileRead: known => window.copilotDesktop.fileRead(profileId, tab.id, known),
+    onCopyableChange: copyable => setView(current => current?.status === 'ok' && current.copyable !== copyable
+      ? { ...current, copyable } : current),
     onResult: result => {
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }

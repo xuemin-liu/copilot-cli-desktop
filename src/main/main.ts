@@ -17955,8 +17955,11 @@ ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId:
   // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
   if (guest && typeof profileId === 'string') return wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: revision })
   if (!trusted) return { status: 'root-missing' }
-  const result = await readFileView(file.root, file.path, workspace ? revision : null)
-  if (result.status === 'ok') result.copyable = Boolean(workspace && (await workspaceFolderEntry(file.root, file.path, 'file')).ok)
+  const result = await readFileView(file.root, file.path, revision)
+  // Workspace membership can change independently of the file. Keep the viewer's cached bytes and zoom.
+  if (result.status === 'ok' || result.status === 'unchanged') {
+    result.copyable = Boolean(workspace && (await workspaceFolderEntry(file.root, file.path, 'file')).ok)
+  }
   return result
 })
 let openingEmailAttachment = false

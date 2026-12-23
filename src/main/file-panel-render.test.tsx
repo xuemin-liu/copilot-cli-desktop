@@ -87,6 +87,19 @@ test('an unchanged read clears a prior transient read failure without replacing 
   assert.equal(h.applied.length, 1)
 })
 
+test('a cached file can lose copy eligibility without replacing the document', async () => {
+  const h = createHarness()
+  await runFileTabRead(h.deps(async () => ({ ...textResult('rev-1'), copyable: true })))
+  const changes: boolean[] = []
+  await runFileTabRead({
+    ...h.deps(async () => ({ status: 'unchanged', copyable: false })),
+    onCopyableChange: value => changes.push(value),
+  })
+  assert.deepEqual(changes, [false])
+  assert.equal(h.applied.length, 1)
+  assert.equal(h.shown.current, 'rev-1')
+})
+
 test('a stale unchanged response after a newer failed read does not clear the newer error', async () => {
   const h = createHarness()
   await runFileTabRead(h.deps(async () => textResult('rev-1')))

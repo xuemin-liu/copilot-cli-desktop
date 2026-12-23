@@ -34,7 +34,7 @@ export type FileViewResult =
   | (FileFacts & { status: 'ok'; kind: 'image'; dataUrl: string })
   | (FileFacts & { status: 'ok'; kind: 'other'; reason: FileCardReason })
   /** The file is the same as the copy the tab already shows. */
-  | { status: 'unchanged' }
+  | { status: 'unchanged'; copyable?: boolean }
   /** A bounded email parser queue is full. Retry without caching this result. */
   | { status: 'busy' }
   | { status: 'missing' | 'root-missing' | 'outside' | 'directory' }

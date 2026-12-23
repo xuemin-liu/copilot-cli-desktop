@@ -99,6 +99,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       const profile = createWorkspaceProfile(workspace)
       const alternateProfile = { ...createWorkspaceProfile(outside), manualSessionStart: true }
       await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, alternateProfile], activeProfileId: profile.id,
+        openFilesOutsideWorkspace: pass === 'clipboard',
         closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     }
     await import(built('main.js'))
@@ -246,7 +247,10 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
 
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const session = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
-    const open = (path, location, source = { tabId: session }) => ui(`window.copilotDesktop.openFile(${JSON.stringify(source)}, ${JSON.stringify(path)}, ${JSON.stringify(location ?? null)})`)
+    // An unloaded terminal can leave activeTabId null on a host without a CLI. Use the workspace
+    // folder as the clipboard fixture's source so it does not depend on a running session.
+    const source = pass === 'clipboard' ? { profileId, folder: workspace } : { tabId: session }
+    const open = (path, location, from = source) => ui(`window.copilotDesktop.openFile(${JSON.stringify(from)}, ${JSON.stringify(path)}, ${JSON.stringify(location ?? null)})`)
 
     if (pass === 'clipboard') {
       const button = `[...document.querySelectorAll('${panel} button')].find(b => b.textContent === 'Copy file')`
@@ -304,8 +308,8 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       await writeFile(pendingPath, 'initial')
       assert.deepEqual(await open('pending.txt'), { ok: true })
       await until(`document.querySelector('${panel} .file-lc')?.textContent.includes('initial')`, 'pending copy fixture')
-      const tab = JSON.stringify((await tools()).activeId)
-      const args = `${JSON.stringify(profileId)}, ${tab}`
+      const tab = (await tools()).activeId
+      const args = `${JSON.stringify(profileId)}, ${JSON.stringify(tab)}`
       const revision = await ui(`window.copilotDesktop.fileRead(${args}, null).then(file => file.revision)`)
       const copy = command => ui(`window.copilotDesktop.fileCommand(${args}, '${command}', '${revision}')`)
       const realWorkspace = await fileSystem.realpath(workspace)
@@ -343,6 +347,27 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       await clipboard.writeText('before edit')
       await whileChecking('copy-file', () => writeFile(pendingPath, 'changed in place'), /changed/)
       assert.equal(await clipboard.readText(), 'before edit')
+      // Rechecking permission when a tab returns must not reset a cached PDF to fit width.
+      const outsidePdf = join(outside, 'outside.pdf')
+      await writeFile(outsidePdf, makePdf([['Outside report']]))
+      assert.deepEqual(await open(outsidePdf), { ok: true })
+      const pdfId = (await tools()).activeId
+      const page = `document.querySelector('${panel} .file-pdf .page')`
+      await until(`${page}?.querySelector('.textLayer')?.textContent.includes('Outside report')`, 'outside PDF')
+      assert.equal(await ui(button + '.disabled'), true)
+      const width = `${page}?.getBoundingClientRect().width`
+      const fitted = await ui(width)
+      await click('+')
+      await until(`${width} > ${fitted + 20}`, 'outside PDF zoom')
+      const zoomed = await ui(width)
+      await action({ type: 'select', id: tab })
+      await until(`document.querySelector('${panel} .file-lc')`, 'return to text')
+      await action({ type: 'select', id: pdfId })
+      await until(page, 'return to outside PDF')
+      const readPdf = known => ui(`window.copilotDesktop.fileRead(${JSON.stringify(profileId)}, ${JSON.stringify(pdfId)}, ${JSON.stringify(known)})`)
+      assert.deepEqual(await readPdf((await readPdf(null)).revision), { status: 'unchanged', copyable: false })
+      assert.equal(await ui(width), zoomed)
+      assert.equal(await ui(button + '.disabled'), true)
       console.log('PASS: File tab native paste, read-only PNG and text bytes, selection, Copy path and stale revision')
       app.exit(0)
       return
