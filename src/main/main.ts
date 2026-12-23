@@ -1157,6 +1157,7 @@ const wsl = new WslWorkspaces({
   notify: (sender, profileId, event, value) => {
     const contents = shellWindowByContentsId(sender)?.webContents
     if (event === 'changed') contents?.send('desktop:git-changed', { profileId, view: value })
+    else if (event === 'disconnected') contents?.send('desktop:git-changed', { profileId, connection: 'disconnected', error: value })
     else contents?.send('desktop:git-progress', { profileId, event: value })
   },
 })
@@ -3788,7 +3789,9 @@ async function refreshWslWorktreeBranches(): Promise<void> {
     for (const { profileId, root } of asked.values()) {
       const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
       if (!profile?.wsl || shuttingDown()) continue
-      const found = await confirmWslWorktree(profile, root).catch(() => null)
+      const client = wsl.existing(profileId)
+      if (!client) continue
+      const found = await confirmWslWorktree(profile, root, undefined, client).catch(() => null)
       if (!found) continue
       tabsState = { ...tabsState, tabs: tabsState.tabs.map(candidate => {
         const shown = candidate.wslWorktree
@@ -4207,10 +4210,10 @@ function noteWslWorktrees(): void {
  * about to read from the folder stops, and a tab that was confirmed stays so. `tabId` names an open tab that runs
  * there, which a positive answer confirms.
  */
-async function confirmWslWorktree(profile: WorkspaceProfile, root: string, tabId?: string): Promise<SessionWorktreeInfo | null> {
+async function confirmWslWorktree(profile: WorkspaceProfile, root: string, tabId?: string, client?: WslClient): Promise<SessionWorktreeInfo | null> {
   const target = profile.wsl
   if (!target || !wslWorktreeChoice(root, target.root)) return null
-  const answer = await wsl.forProfile(profile.id).call({ op: 'worktrees', path: root })
+  const answer = await (client ?? wsl.forProfile(profile.id)).call({ op: 'worktrees', path: root })
   const current = desktopConfig.profiles.find(candidate => candidate.id === profile.id)?.wsl
   if (!current || current.name !== target.name || wslKey(current) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
   const found = wslChosenWorktree(answer, root, target.root)
@@ -13789,7 +13792,7 @@ async function restoreTabsForProfile(
     // A fresh tab for an empty workspace is not a saved session to retain.
     if (!restored.length) {
       if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-      if (!activate || !allowFreshSession || profile.manualSessionStart) return
+      if (!activate || !allowFreshSession || profile.manualSessionStart || profile.wsl) return
       try {
         await createSessionTab(profile, 'new', null, [], null, profile.name, {
           carryStandalonePeek: true,
@@ -13835,7 +13838,8 @@ async function restoreTabsForProfile(
     publishRestoredTabs(profile, activate ? target : null)
     // A restore that showed its tab starts it, with its side chat on screen, and is over once they have started. One
     // that only listed its tabs starts nothing. Ambiguous pre-beforePaste tabs stay dormant until the person resumes them.
-    if (!activate || !target) return
+    // Restoring a WSL tab must never launch a distro, even one that was running at the last host probe.
+    if (!activate || !target || profile.wsl) return
     const visible = visibleSessionTabs(tabsState)
     await Promise.all([visible.main?.id, visible.side?.id].flatMap(id => id && !ambiguousUnboundTabIds.has(id) ? [startDormantTab(id)] : []))
   })()
@@ -15606,8 +15610,31 @@ ipcMain.handle('desktop:wsl-open', async (event, distro: unknown, path: unknown)
   assertMainWindowSender(event)
   if (shuttingDown() || configWritesBlocked) throw new Error('Desktop cannot add a workspace right now.')
   const profile = activateWorkspace(target, { manualSessionStart: true })
-  return activateProfile(profile.id, { allowFreshSession: false })
+  return openSelectedProfile(profile.id)
 })
+
+// Only Add and explicit sidebar selection may start a worker. Browser events also call activateProfile.
+async function openSelectedProfile(id: string): Promise<DesktopState> {
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === id)
+  if (!profile?.wsl) return activateProfile(id)
+  const client = wsl.forProfile(id)
+  const [state] = await Promise.all([activateProfile(id, { allowFreshSession: false }), client.open()])
+  // A selected or detached Git panel may already be showing the disconnected state.
+  if (wsl.existing(id) === client) {
+    const payload = { profileId: id, connection: 'opened' }
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:git-changed', payload)
+    for (const [tabId, window] of sessionWindows) {
+      if (!window.isDestroyed() && tabsState.tabs.some(tab => tab.id === tabId && tab.workspaceProfileId === id)) {
+        window.webContents.send('desktop:git-changed', payload)
+      }
+    }
+    for (const entry of toolWindows.list()) {
+      if (entry.kind === 'git' && entry.profileId === id && !entry.window.isDestroyed()) entry.window.webContents.send('desktop:git-changed', payload)
+    }
+  }
+  return state
+}
+
 ipcMain.handle('desktop:create-general-workspace', (event, name: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof name !== 'string') throw new Error('Invalid workspace name')
@@ -15619,7 +15646,7 @@ ipcMain.handle('desktop:activate-profile', (event, profileId: unknown) => {
   if (multipleDocuments && tabsState.activeTabId && tabsState.tabs.some(tab => tab.id === tabsState.activeTabId && tab.workspaceProfileId === profileId)) {
     openDocument(tabsState.activeTabId)
   }
-  return activateProfile(profileId)
+  return openSelectedProfile(profileId)
 })
 ipcMain.handle('desktop:remove-profile', async (event, profileId: unknown) => {
   assertTrustedIpcSender(event)
@@ -17563,12 +17590,14 @@ async function fileRoots(profile: WorkspaceProfile, hints: readonly (string | nu
   // A worktree inside the project folder is its own root, so it is tried before the project.
   return [...roots, profile.path]
 }
-async function trustedFile(profileId: unknown, toolTabId: unknown): Promise<{ file: ToolFile; trusted: boolean; workspace?: boolean; guest?: WslLocation }> {
+async function trustedFile(profileId: unknown, toolTabId: unknown, access: 'host' | 'passive' | 'explicit' = 'host'): Promise<{ file: ToolFile; trusted: boolean; workspace?: boolean; guest?: WslLocation }> {
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
   const profile = desktopConfig.profiles.find(item => item.id === profileId)
   if (!profile) throw new Error('The workspace is unavailable')
   const saved = projectTools().fileTab(profileId, toolTabId)
   if (profile.wsl) {
+    // Host watches, assets and attachments cannot use guest files. Do not even check a linked worktree.
+    if (access === 'host') return { file: saved, trusted: false }
     // A guest root is never a trusted Windows path, including when outside file links are enabled.
     if (normalizeRelativePath(saved.path) !== saved.path) throw new Error('This WSL file is unavailable.')
     if (saved.root === wslKey(profile.wsl)) return { file: saved, trusted: false, guest: profile.wsl }
@@ -17577,7 +17606,8 @@ async function trustedFile(profileId: unknown, toolTabId: unknown): Promise<{ fi
     // that is no longer one of the repository's worktrees has no guest, and reads as unavailable.
     const folder = wslKeyRoot(profile.wsl, saved.root)
     if (folder === null || !wslWorktreeChoice(folder, profile.wsl.root)) throw new Error('This WSL file is unavailable.')
-    if (!await confirmWslWorktree(profile, folder)) return { file: saved, trusted: false }
+    const client = access === 'passive' ? await wsl.passive(profileId) : wsl.forProfile(profileId)
+    if (!await confirmWslWorktree(profile, folder, undefined, client)) return { file: saved, trusted: false }
     return { file: saved, trusted: false, guest: { ...profile.wsl, root: folder } }
   }
   // The saved root is only a claim. It is accepted when it is, on disk, the project folder or one of its worktrees, and
@@ -17693,11 +17723,11 @@ function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: Retur
   } catch { return false }
 }
 
-ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown) => {
+ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown, refresh: unknown) => {
   const context = workspaceFolderContext(event, profileId, tabId)
   try {
     const listing = context.guest
-      ? await wsl.forProfile(context.profileId).call({ op: 'list', path: relative })
+      ? await (refresh === true ? wsl.forProfile(context.profileId) : await wsl.passive(context.profileId)).call({ op: 'list', path: relative })
       : await listWorkspaceFolder(context.root, relative)
     return workspaceFolderContextCurrent(event, context) ? listing : null
   } catch (error) {
@@ -17828,7 +17858,7 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     profile = desktopConfig.profiles.find(item => item.id === from.profileId)
     if (!profile) throw new Error('The workspace is unavailable')
     if (typeof from.fileTabId === 'string') {
-      const opener = await trustedFile(profile.id, from.fileTabId)
+      const opener = await trustedFile(profile.id, from.fileTabId, 'explicit')
       if (opener.guest) return openWslFile(event, profile, posix.dirname(posix.join(opener.guest.root, opener.file.path)), candidate, location, [opener.guest.root])
       if (profile.wsl) return { ok: false, reason: 'outside-workspace' }
       if (!opener.trusted) return { ok: false, reason: 'outside-workspace' }
@@ -17948,12 +17978,15 @@ ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: st
   } finally { requestingToolPrompts.delete(key) }
 })
 
-ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown): Promise<FileViewResult> => {
+ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown, reload: unknown): Promise<FileViewResult> => {
   assertFileTabSender(event, profileId, toolTabId)
-  const { file, trusted, guest, workspace } = await trustedFile(profileId, toolTabId)
+  const { file, trusted, guest, workspace } = await trustedFile(profileId, toolTabId, reload === true ? 'explicit' : 'passive')
   const revision = typeof known === 'string' && known.length <= 64 ? known : null
   // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
-  if (guest && typeof profileId === 'string') return wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: revision })
+  if (guest && typeof profileId === 'string') {
+    const client = reload === true ? wsl.forSession(profileId, guest.root) : await wsl.passive(profileId, guest.root)
+    return client.call({ op: 'read', path: file.path, known: revision })
+  }
   if (!trusted) return { status: 'root-missing' }
   const result = await readFileView(file.root, file.path, revision)
   // Workspace membership can change independently of the file. Keep the viewer's cached bytes and zoom.
@@ -18044,7 +18077,7 @@ ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTab
       if (!current.workspace || current.file.root !== file.root || current.file.path !== file.path) throw new Error('Select the file again.')
     }, assertCurrent)
   }
-  const { file, trusted, guest } = await trustedFile(profileId, toolTabId)
+  const { file, trusted, guest } = await trustedFile(profileId, toolTabId, 'explicit')
   if (guest) {
     if (command !== 'copy-path') throw new Error('Open this file from the Linux terminal.')
     assertLatest()

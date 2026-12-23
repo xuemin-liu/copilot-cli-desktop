@@ -122,7 +122,12 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
   // PtySession's last check before stopping. It may use a connection the workspace already has open (a restart opens
   // one before it stops the old process), but never starts one, so a PTY exit after `wsl --shutdown` boots nothing.
   const check = () => run(() => source.existing())
-  const poll = () => run(() => source.current())
+  // A live PTY does not guarantee the distro is still running. Only an independent launch can replace a lost worker.
+  const poll = () => run(() => {
+    const client = source.existing()
+    if (!client) throw new DiscoveryLost('Linux session discovery disconnected.')
+    return client
+  })
 
   return {
     async ready() {
@@ -155,7 +160,7 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
           } catch (error) {
             // A read that timed out alone leaves the scan and the connection in place: ask again there.
             if (error instanceof WslReadTimeout) { failures = 0; continue }
-            // A dropped or failed connection: the next poll uses a new one. Anything else ends the search, as before.
+            // A dropped or failed connection: the next poll may reuse an independently opened one. Anything else ends the search, as before.
             if (!(error instanceof ConnectionLost) || ++failures >= MAX_CONNECTION_FAILURES) throw error
           }
         }

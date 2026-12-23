@@ -171,7 +171,8 @@ test('force reload hitting busy preserves known=null on retry and clears failure
 
   const calls: Array<string | null> = []
   let attempt = 0
-  await runFileTabRead(h.deps(async known => {
+  await runFileTabRead(h.deps(async (known, reload) => {
+    assert.equal(reload, attempt === 0, 'only the first read may wake WSL')
     calls.push(known)
     attempt++
     return attempt === 1 ? { status: 'busy' } : textResult('rev-1', 'reloaded\n')

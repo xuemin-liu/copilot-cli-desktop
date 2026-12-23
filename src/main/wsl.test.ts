@@ -16,7 +16,7 @@ import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed }
 import { bundledSkillsPickerShown } from './bundled-skills.js'
 import { permitsWslApproval, WslClient } from './wsl-client.js'
 import { isWslShare, localFolder, readWslLocation, trimLinuxPath, validLinuxRoot, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
-import { registeredDistributions, wslEnvironment, wslLaunch } from './wsl-process.js'
+import { disconnectedWorkspace, registeredDistributions, wslEnvironment, wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, MAX_FRAME_BYTES, wslGitCommands, type WslRequest, type WslResponse, type WslSession } from './wsl-protocol.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import { prepareWslSession, wslSessionDiscovery, type WslDiscoverySource } from './wsl-session.js'
@@ -30,6 +30,20 @@ const guest = { ...distro, root: "/home/Someone/Project & 'two' $HOME 世界" }
 const replacement = { ...guest, guid: 'aaaaaaaa-2222-3333-4444-555555555555' }
 const otherCase = { ...guest, root: guest.root.toLowerCase() }
 const profileId = workspaceProfileId(guest)
+
+test('a running list is diagnostic only, including when the distro stops immediately after the probe', async () => {
+  const check = async () => {}
+  for (const encoding of ['utf8', 'utf16le'] as const) {
+    const list = async () => Buffer.from('\uFEFFUbuntu\r\n' + distro.name + '\r\n', encoding)
+    await assert.rejects(disconnectedWorkspace(distro, check, list), /WSL disconnected/)
+    await assert.rejects(disconnectedWorkspace(otherCase, check, async () => Buffer.from('Ubuntu\r\n', encoding)), /asleep/)
+  }
+  await assert.rejects(disconnectedWorkspace(distro, check, async () => Buffer.alloc(0)), /asleep/)
+  await assert.rejects(disconnectedWorkspace(distro, check, async () => { throw new Error('failed') }), /WSL disconnected/)
+  await assert.rejects(disconnectedWorkspace(distro, check, async () => Buffer.from('Invalid output')), /WSL disconnected/)
+  await assert.rejects(disconnectedWorkspace(replacement, async () => { throw new Error('missing or replaced') },
+    async () => assert.fail('identity first')), /missing or replaced/)
+})
 
 test('a WSL workspace is distinct by registration and case. Local profiles and portable exports remain local', async t => {
   // The migration reader checks every parent directory. macOS normally aliases /var to /private/var.

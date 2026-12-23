@@ -62,17 +62,17 @@ export interface FileTabReadDeps {
   retryRead: { current: ReturnType<typeof setTimeout> | undefined }
   lastReadLocation: { current: string | null }
   shown: { current: string | null }
-  fileRead(known: string | null): Promise<FileViewResult>
+  fileRead(known: string | null, reload: boolean): Promise<FileViewResult>
   onCopyableChange?(copyable: boolean): void
   onResult(result: Exclude<FileViewResult, { status: 'busy' | 'unchanged' }>): void
   setFailure(message: string | null): void
 }
 
-export async function runFileTabRead(deps: FileTabReadDeps): Promise<void> {
+export async function runFileTabRead(deps: FileTabReadDeps, reload = deps.force): Promise<void> {
   clearTimeout(deps.retryRead.current)
   const current = ++deps.request.current
   try {
-    const result = await deps.fileRead(deps.force || deps.lastReadLocation.current !== deps.fileLocation ? null : deps.shown.current)
+    const result = await deps.fileRead(deps.force || deps.lastReadLocation.current !== deps.fileLocation ? null : deps.shown.current, reload)
     // A read that finishes after a newer one started would put old content back or clear a newer error.
     if (current !== deps.request.current) return
     if (result.status === 'unchanged') {
@@ -81,7 +81,7 @@ export async function runFileTabRead(deps: FileTabReadDeps): Promise<void> {
       return
     }
     if (result.status === 'busy') {
-      deps.retryRead.current = setTimeout(() => { if (current === deps.request.current) void runFileTabRead(deps) }, 250)
+      deps.retryRead.current = setTimeout(() => { if (current === deps.request.current) void runFileTabRead(deps, false) }, 250)
       return
     }
     deps.lastReadLocation.current = deps.fileLocation
@@ -135,7 +135,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     retryRead,
     lastReadLocation,
     shown,
-    fileRead: known => window.copilotDesktop.fileRead(profileId, tab.id, known),
+    fileRead: (known, reload) => window.copilotDesktop.fileRead(profileId, tab.id, known, reload),
     onCopyableChange: copyable => setView(current => current?.status === 'ok' && current.copyable !== copyable
       ? { ...current, copyable } : current),
     onResult: result => {

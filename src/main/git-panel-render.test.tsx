@@ -615,6 +615,67 @@ test('Commit waits, and says why, while Copilot works on the repository', () => 
   assert.match(locked, /Copilot is working on this repository/)
 })
 
+test('opening the workspace during a disconnected Git probe follows up once without launch intent', async () => {
+  const view = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  let reject!: (reason: Error) => void
+  let push!: Parameters<GitPanelIpcClient['onGitChanged']>[0]
+  const opens: boolean[] = []
+  let shown = false
+  const sub = acquireGitProjectSubscription('wsl', {
+    gitOpen: (_id, rescan) => {
+      opens.push(rescan === true)
+      return opens.length === 1 ? new Promise((_resolve, fail) => { reject = fail }) : Promise.resolve(view)
+    },
+    gitRescan: async () => assert.fail('no subscription'),
+    gitClose: async () => {},
+    onGitChanged: listener => { push = listener; return () => {} },
+  }, state => { shown = state.view === view }, new Map())
+  push({ profileId: 'wsl', connection: 'opened' })
+  reject(new Error('WSL disconnected'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(shown, true)
+  assert.deepEqual(opens, [false, false])
+  sub.dispose()
+})
+
+test('Git invalidates a late open on WSL loss and only an explicit rescan requests a launch', async () => {
+  const view = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  const opens: boolean[] = []
+  let settle!: (next: typeof view) => void
+  let push!: Parameters<GitPanelIpcClient['onGitChanged']>[0]
+  let current: Parameters<typeof pickRepo>[0] | null = null
+  let error: string | null = null
+  const sub = acquireGitProjectSubscription('wsl', {
+    gitOpen: (_id, rescan) => {
+      opens.push(rescan === true)
+      return new Promise(resolve => { settle = resolve })
+    },
+    gitRescan: async () => assert.fail('no subscription'),
+    gitClose: async () => {},
+    onGitChanged: listener => { push = listener; return () => {} },
+  }, state => { current = state.view; error = state.error }, new Map())
+  const loss = { profileId: 'wsl', connection: 'disconnected' as const, error: 'WSL disconnected.' }
+  push(loss)
+  settle(view)
+  await Promise.resolve()
+  assert.equal(current, null)
+  assert.match(error ?? '', /Rescan/)
+  const retry = sub.rescan()
+  settle(view)
+  await retry
+  assert.equal(current, view)
+  push(loss)
+  push({ profileId: 'wsl', view })
+  assert.equal(current, null)
+  assert.deepEqual(opens, [false, true])
+  push({ profileId: 'wsl', connection: 'opened' })
+  settle(view)
+  await Promise.resolve()
+  assert.equal(current, view)
+  assert.deepEqual(opens, [false, true, false], 'workspace selection only reuses the new channel')
+  sub.dispose()
+})
+
 test('acquireGitProjectSubscription retries failed gitOpen via single-flight rescan, switches to gitRescan once subscribed, and clears stale errors on push/replace', async () => {
   let openCalls = 0
   let rescanCalls = 0

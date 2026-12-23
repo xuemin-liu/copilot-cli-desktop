@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
-import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
+import { GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from './git-types.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
@@ -45,7 +45,6 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
-const WRITE_UNKNOWN = 'Its result is unknown. Rescan before trying again.'
 
 /** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
 function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
@@ -54,7 +53,7 @@ function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'
   if (request.op === 'worktree') {
     return new Error(`WSL ${ending} while creating the worktree ${request.name}. ${WSL_WORKTREE_PARTIAL}`)
   }
-  return new Error(`WSL ${ending} during this change. ${WRITE_UNKNOWN}`)
+  return new Error(`WSL ${ending} during this change. ${WSL_WRITE_UNKNOWN}`)
 }
 
 /** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
@@ -122,7 +121,7 @@ interface ClientOptions {
   discard?: WslDiscardHost
   trust?: GitTrustStore
   relay?: WslRelayEndpoint
-  notify?(sender: number, event: 'changed' | 'progress', value: unknown): void
+  notify?(sender: number, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
   disconnected?(): void
   /**
    * A workspace's channel only: the worktrees its sessions run in now, each confirmed by the host. The worker is told
@@ -160,6 +159,16 @@ export class WslClient {
   /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */
   get closed(): boolean {
     return this.stopped !== undefined
+  }
+
+  /** A cached client alone is not a connection. A closed client can never start again. */
+  get started(): boolean { return !!this.connecting && !this.closed }
+
+  /** Deliberate workspace open. Share startup with reads arriving as the workspace is shown. */
+  async open(): Promise<void> {
+    if (this.stopped) throw this.stopped
+    try { await (this.connecting ??= this.start()) }
+    finally { this.armIdle() }
   }
 
   private disconnected(status = ''): Error {
@@ -485,7 +494,8 @@ export class WslClient {
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
     // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
     // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
-    if (channel !== 'open' && channel !== 'close' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
+    if ((channel === 'close' || channel === 'cancel') && !this.subscriptions.has(sender)) return
+    if (channel !== 'open' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
     if (channel === 'close' || channel === 'open' || channel === 'cancel') {
       for (const { request, discard } of this.pending.values()) {
         if (discard && request.op === 'git' && (channel === 'cancel' ? request.args[1] === args[1] : request.sender === sender)) {
@@ -552,6 +562,10 @@ export class WslClient {
       const timer = setTimeout(() => child.kill(), 8000).unref()
       child.once('exit', () => clearTimeout(timer))
     }
+    for (const sender of this.subscriptions.keys()) {
+      this.options.notify?.(sender, 'disconnected', reason.message)
+    }
+    this.subscriptions.clear()
     this.options.disconnected?.()
   }
 }

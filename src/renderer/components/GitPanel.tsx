@@ -3,8 +3,8 @@ import { GitTurns } from './GitTurns.js'
 import { GitOutput } from './GitOutput.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent } from 'react'
-import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
-import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from '../../main/git-types.js'
+import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectChange, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
+import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from '../../main/git-types.js'
 import { composeAddDiffNotesPrompt, composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
 import type { GitDiffNote } from '../../main/git-diff-notes.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
@@ -176,10 +176,10 @@ function readListShare(): number {
 }
 
 export interface GitPanelIpcClient {
-  gitOpen(profileId: string): Promise<GitProjectView>
+  gitOpen(profileId: string, rescan?: boolean): Promise<GitProjectView>
   gitRescan(profileId: string): Promise<GitProjectView>
   gitClose(profileId: string): Promise<void>
-  onGitChanged(listener: (payload: { profileId: string; view: GitProjectView }) => void): () => void
+  onGitChanged(listener: (payload: GitProjectChange) => void): () => void
 }
 
 interface GitProjectState {
@@ -295,23 +295,25 @@ export function acquireGitProjectSubscription(
   }
   const isCurrent = (generation: number): boolean => !disposed && entry.state.generation === generation
 
-  function recover(): Promise<void> {
+  function recover(rescan = false): Promise<void> {
     const retry = entry.canRecover
     entry.canRecover = false
     entry.recovering = true
     entry.subscribed = false
     entry.seq++
     publish({ generation: ++nextGitProjectGeneration, view: null, error: retry ? null : retryGitMessage, reconnecting: retry })
-    return retry ? open() : Promise.resolve()
+    return retry ? open(rescan) : Promise.resolve()
   }
 
-  function open(): Promise<void> {
+  function open(rescan = false): Promise<void> {
     if (entry.inFlight) return entry.inFlight
     // An open started for a folder the workspace has since moved away from is followed by one for the new folder.
     const folderAtOpen = entry.folder
     const movedSince = (): boolean => entry.count > 0 && entry.folder !== folderAtOpen
-    entry.inFlight = ipc.gitOpen(profileId).then(
+    const seq = entry.seq
+    entry.inFlight = ipc.gitOpen(profileId, rescan).then(
       next => {
+        if (seq !== entry.seq) return
         entry.inFlight = null
         if (entry.count === 0) return
         if (movedSince()) return open()
@@ -320,6 +322,7 @@ export function acquireGitProjectSubscription(
         publish({ view: next, error: null, reconnecting: false })
       },
       (cause: unknown) => {
+        if (seq !== entry.seq) return
         entry.inFlight = null
         if (entry.count === 0) return
         if (movedSince()) return open()
@@ -334,7 +337,28 @@ export function acquireGitProjectSubscription(
   const listener = (next: GitProjectState): void => { if (!disposed) onUpdate(next) }
   entry.listeners.add(listener)
   entry.off ??= ipc.onGitChanged(payload => {
-    if (entry.count === 0 || payload.profileId !== profileId || !entry.subscribed) return
+    if (entry.count === 0 || payload.profileId !== profileId) return
+    if ('connection' in payload && payload.connection === 'opened') {
+      // Explicit workspace selection has connected the worker. Retry only a disconnected view, without launch intent.
+      const seq = entry.seq
+      const refresh = (): void => {
+        if (entry.count && seq === entry.seq && !entry.subscribed && !entry.inFlight) void open()
+      }
+      // A host listing started before selection may still be about to report the old disconnected state.
+      if (entry.inFlight) void entry.inFlight.then(refresh)
+      else refresh()
+      return
+    }
+    // Worker loss can arrive before the open reply. Invalidate that reply and every read on the old channel.
+    if ('connection' in payload) {
+      entry.seq++
+      entry.inFlight = null
+      entry.subscribed = false
+      entry.recovering = false
+      publish({ generation: ++nextGitProjectGeneration, view: null, error: payload.error + ' Use Rescan repositories to reconnect.', reconnecting: false })
+      return
+    }
+    if (!entry.subscribed) return
     entry.seq++
     publish({ view: payload.view, error: null })
   })
@@ -359,7 +383,7 @@ export function acquireGitProjectSubscription(
       if (disposed) return
       if (!entry.subscribed) {
         publish({ error: null, reconnecting: entry.recovering })
-        await open()
+        await open(true)
         return
       }
       publish({ error: null })
@@ -374,7 +398,7 @@ export function acquireGitProjectSubscription(
         }
       } catch (cause) {
         if (entry.count === 0 || generation !== entry.state.generation) return
-        if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) await recover()
+        if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) await recover(true)
         else if (entry.seq === seq) publish({ error: errorMessage(cause) })
       }
     },
@@ -576,26 +600,27 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
 }
 
 /** Opens the project in the main process, follows its pushed changes, and closes it again on unmount. */
-function useGitProject(profileId: string, folder?: string) {
+function useGitProject(profileId: string, enabled: boolean, folder?: string) {
   const [project, setProject] = useState({ profileId, state: initialGitProject })
   const [busy, setBusy] = useState(false)
   const handleRef = useRef<ReturnType<typeof acquireGitProjectSubscription> | null>(null)
   useEffect(() => {
     setBusy(false)
+    if (!enabled) { setProject({ profileId, state: initialGitProject }); return }
     const handle = acquireGitProjectSubscription(profileId, window.copilotDesktop, state => setProject({ profileId, state }), undefined, folder)
     handleRef.current = handle
     return () => {
       if (handleRef.current === handle) handleRef.current = null
       handle.dispose()
     }
-  }, [profileId, folder])
+  }, [profileId, folder, enabled])
   const rescan = useCallback(() => {
     const handle = handleRef.current
     if (!handle) return
     setBusy(true)
     void handle.rescan().finally(() => { if (handleRef.current === handle) setBusy(false) })
   }, [])
-  const state = project.profileId === profileId ? project.state : initialGitProject
+  const state = enabled && project.profileId === profileId ? project.state : initialGitProject
   const { generation } = state
   const replace = useCallback((next: GitProjectView) => {
     handleRef.current?.replace(next, generation)
@@ -847,7 +872,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     currentPromptTarget.current = promptTarget
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
-  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, folder)
+  const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
+  // Keep a pending write subscribed through its result, even when the user switches projects.
+  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, !wsl || active || !!operation, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
   useLayoutEffect(() => {
@@ -884,10 +911,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
   }, [])
   const [working, setWorking] = useState(false)
+  const [uncertainWrite, setUncertainWrite] = useState<string | null>(null)
   const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
-  const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
   // Set the moment a write starts, so output and Cancel belong to the repository that owns the write even if the view changes.
   const operationRepo = useRef<string | null>(null)
   const [progress, setProgress] = useState('')
@@ -910,8 +937,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [headCommit, setHeadCommit] = useState<{ target: AmendTarget; info: GitHeadCommitView } | null>(null)
   const amendPrefill = useRef<AmendTarget | null>(null)
   const untouchedAmendDrafts = useRef(new Map<string, string>())
+  // A hidden or disconnected WSL view still needs the last repository paths to hand off diff comments.
+  const draftRepos = useRef<{ profileId: string; repos: GitRepoSummary[] } | null>(null)
+  if (wsl && view) draftRepos.current = { profileId, repos: view.repos }
   useGitDraftHandoff(profileId, toolTabId, {
-    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, comments, setComments,
+    repos: view?.repos ?? (wsl && draftRepos.current?.profileId === profileId ? draftRepos.current.repos : null), messages, setMessages, untouched: untouchedAmendDrafts.current, comments, setComments,
     amendRepoId: amend?.repoId ?? null, amendTarget: { current: amend?.target ?? null },
     restoreAmend: (repoId, target) => setAmend(current => current ?? { repoId, target }),
   })
@@ -1399,6 +1429,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   } = {}): void => {
     if (operationRepo.current !== null || visibleRepo.current !== owner.id) return
     setInterruptedAction(null)
+    setUncertainWrite(null)
     operationRepo.current = owner.id
     setOperation({ kind, repoId: owner.id })
     setProgress('')
@@ -1455,7 +1486,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       } else {
         updateFeedback(owner.id, { area, error: result.message, output })
       }
-    }).catch((cause: unknown) => reportActionError(cause, owner, area)).finally(() => {
+    }).catch((cause: unknown) => {
+      if (wsl && errorMessage(cause).endsWith(WSL_WRITE_UNKNOWN)) setUncertainWrite(errorMessage(cause))
+      else reportActionError(cause, owner, area)
+    }).finally(() => {
       operationRepo.current = null
       setOperation(null)
       if (kind === 'branch') setBranchReload(count => count + 1)
@@ -1707,7 +1741,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
             Overview
           </button>
         )}
-        <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting}
+        <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting || (wsl && !view && !error)}
           onClick={() => {
             // A successful scan may return identical metadata and otherwise never retry the failed read.
             if (currentStatusError) setStatusRetry(count => count + 1)
@@ -1719,6 +1753,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       </header>
 
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
+      {uncertainWrite && <p className="git-message git-message-error" role="alert">{uncertainWrite}</p>}
       {!view && !error && <p className="git-message" role="status">{reconnecting ? 'Reconnecting to Git repositories…' : 'Looking for repositories…'}</p>}
       {repo && interruptedAction?.profileId === profileId && interruptedAction.relativePath === repo.relativePath &&
         <p className="git-message git-message-error" role="alert">The Git action was cancelled before it started. Try the action again.</p>}
