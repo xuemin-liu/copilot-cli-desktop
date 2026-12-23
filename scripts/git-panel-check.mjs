@@ -11,9 +11,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const cursorOnly = process.argv.includes('--cursor-context')
 const activeSession = process.argv.includes('--active-session')
+const wslResubscribe = process.argv.includes('--wsl-resubscribe')
 const subscriptionOnly = process.argv.includes('--subscription-recovery')
 const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
-  : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
+  : wslResubscribe ? 'test-results/git-wsl-resubscribe' : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
 
@@ -59,11 +60,11 @@ if (!process.versions.electron) {
           tabs:['tab-1','tab-2','other-project'].map(id=>({id,title:id,...linux,status:id===target && availability!=='popped'?availability:'running',workspaceProfileId:id==='other-project'?'other':'${PROFILE}'})),
           multipleDocuments:host!=='single', windowSessionId:host==='document'?target:undefined,
           poppedOutTabIds:availability==='popped'?[target]:[]}}
-        tools={{projects:[{profileId:'${PROFILE}',browserProfileId:'profile',overrides:'shared',visible:true,width:600,activeId:tool,
+        tools={{global:{tabs:[]},projects:[{profileId:'${PROFILE}',browserProfileId:'profile',overrides:'shared',visible:true,width:600,activeId:tool,
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session' }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
+        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe} ? "git" : undefined} profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', gitNotesReady: ${wslResubscribe} }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
             {terminal && <div style={{ width: 480, flexShrink: 0, position: 'relative' }}><TerminalPane tabId={target} active sessionProcessId={1} /></div>}</>
         : <p id="closed">closed</p>;
     }
@@ -73,7 +74,7 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery'].includes(flag))
+  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
@@ -81,6 +82,7 @@ if (!process.versions.electron) {
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
     console.log(activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+      : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
   } finally {
@@ -122,6 +124,10 @@ if (!process.versions.electron) {
     git(alpha, 'config', 'core.filemode', 'false')
     await writeFile(join(alpha, 'a.txt'), 'one\ntwo\npreview A\npreview B\n') // multiple changed lines for the short-window check
     await writeFile(join(alpha, 'b.txt'), `${await readFile(join(alpha, 'b.txt'), 'utf8')}buzz\n`); git(alpha, 'add', 'b.txt') // staged change
+    if (wslResubscribe) {
+      await writeFile(join(alpha, 'new2.txt'), 'another match')
+      await writeFile(join(alpha, 'other.txt'), 'not a match')
+    }
     await writeFile(join(alpha, 'new.txt'), 'hello\n')               // untracked
     git(join(workspace, 'gamma'), 'config', 'core.sshCommand', 'ssh -i check') // needs review
     // A second setting hides a command behind 220 spaces: the review card must show all of it.
@@ -218,12 +224,55 @@ if (!process.versions.electron) {
     }
     window = new BrowserWindow({ width: activeSession ? 1200 : cursorOnly ? 1_000 : 460, height: 900, show: false, webPreferences: {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
+    let drafts, holdStatus, prepared, removeNote
+    let sends = 0, preparing = false
+    if (wslResubscribe || activeSession) {
+      window.webContents.setBackgroundThrottling(false)
+      ipcMain.handle('desktop:git-diff-context', () => null)
+      ipcMain.handle('desktop:git-drafts-read', () => null)
+      ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
+    }
+    if (activeSession) ipcMain.handle('desktop:git-notes-get', () => ({ notes: [] }))
+    if (wslResubscribe) {
+      const { GitDiffNotesService } = await import('../dist/src/main/git-diff-notes.js')
+      const notes = new GitDiffNotesService({
+        userData: directory,
+        resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
+        canAccessSharedTab: () => true,
+        resolveRepoFolder: async (profile, sender, repo) => ({ folder: service.repoFolder(sender, profile, repo), name: 'alpha' }),
+        readRepoStatus: async (profile, sender, repo) => {
+          const status = await service.getStatus(sender, profile, repo)
+          if (holdStatus) { preparing = true; await holdStatus.promise }
+          return status
+        },
+        readRepoDiff: (profile, sender, repo, ...args) => service.getDiff(sender, profile, repo, ...args),
+      })
+      let seeded = false
+      ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile) => {
+        if (path !== 'a.txt' || staged) return { notes: [] }
+        if (!seeded) {
+          notes.reportDiffContext(event.sender.id, { profileId, toolTabId: 'git', repoId, path, staged, wholeFile })
+          const { contextId } = await notes.handleCliRequest('session', profileId, 'tab-1', { action: 'current' })
+          const result = await notes.handleCliRequest('session', profileId, 'tab-1', { action: 'add', contextId,
+            notes: [{ side: 'new', startLine: 2, endLine: 2, body: 'A note about the change' }] })
+          assert.equal(result.added.length, 1)
+          seeded = true
+        }
+        return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
+      })
+      removeNote = notes.deleteNoteFromUi.bind(notes)
+      ipcMain.handle('desktop:git-notes-ask', async (event, profileId, repoId, path, staged, wholeFile, noteId, targetSessionId, question) => {
+        sends++
+        prepared = await notes.createQuestionFromUi({ profileId, senderId: event.sender.id, repoId, path, staged, wholeFile, noteId, question, targetSessionId })
+        return { result: 'sent' } // Simulate only the final delivery to a CLI.
+      })
+    }
     registerGitIpc({ ipcMain, service: () => service, assertTrustedSender: () => undefined, isMainWindowSender: event => event.sender.id === window.webContents.id })
     await window.loadFile(join(out, 'index.html'))
 
     const ui = code => window.webContents.executeJavaScript(code)
     const until = async (code, label) => {
-      const end = Date.now() + 12_000
+      const end = Date.now() + (wslResubscribe ? 30_000 : 12_000)
       while (Date.now() < end) { if (await ui(code)) return; await delay(40) }
       const text = await ui('document.body.innerText.slice(0, 1500)')
       throw new Error(`Timed out: ${label}\n--- panel text ---\n${text}`)
@@ -280,8 +329,9 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
-    if (subscriptionOnly) {
-      await checkSubscriptionRecovery()
+    if (subscriptionOnly || wslResubscribe) {
+      if (wslResubscribe) await checkWslResubscribe()
+      else await checkSubscriptionRecovery()
       await service.dispose()
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
       app.quit()
@@ -1556,6 +1606,235 @@ ${point.missing}`)
     await service.dispose()
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
+
+    // Exercise WSL visibility against one live GitService and throwaway local repositories.
+    // Closing the last subscriber releases the repository IDs without stopping the worker.
+    async function checkWslResubscribe() {
+      const waitFor = async (condition, label) => {
+        for (let i = 0; i < 250; i++) { if (condition()) return; await delay(20) }
+        assert.fail(label)
+      }
+      const choose = async () => {
+        await until('!!document.querySelector(".git-group")', 'file list')
+        await clickByText('.git-group[aria-label="Changes"] .git-entry', 'a.txt')
+        await until('!!document.querySelector(".git-diff-add .git-diff-gutter")', 'working file')
+      }
+      // Hold each requested diff after Git finishes but before IPC returns to the panel.
+      const switchDuringPrompt = async clickAction => {
+        const before = await ui('window.__inserted.length')
+        holdContext()
+        try {
+          await clickAction()
+          await waitFor(() => contextWaiting, 'prompt diff reached the IPC barrier')
+          await ui('window.__setTool("browser")')
+          await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+          assert.equal(service.hasSubscribers(), true, 'keep the prompt action subscribed while hidden')
+        } finally {
+          releaseContext()
+        }
+        await waitFor(() => !service.hasSubscribers(), 'release the hidden subscription after prompt insertion')
+        await ui('window.__setTool("git")')
+        await until('!!document.querySelector(".git-group")', 'return after preparing a prompt')
+        const prompts = await ui('window.__inserted')
+        assert.equal(prompts.length, before + 1, 'insert exactly once')
+        assert.equal(prompts[before].tabId, 'tab-1')
+        return prompts[before].text
+      }
+      await until('!!document.querySelector(".git-commit-row")', 'staged file ready')
+      const message = await switchDuringPrompt(() => clickByText('.git-commit-row button', 'Draft with Copilot'))
+      assert.match(message, /conventional-commit message/)
+      assert.match(message, /### b\.txt/)
+      await clickByText('.git-entry', 'b.txt')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'staged diff')
+      await click('.git-diff-whole-file')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file loaded')
+      const compact = await switchDuringPrompt(() => click('.git-diff-head .git-diff-add-prompt'))
+      assert.match(compact, /staged change to .*b\.txt[\s\S]*\+buzz/)
+      assert.doesNotMatch(compact, /^ bee$/m)
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file restored')
+      await click('.git-diff-whole-file')
+      await until('document.querySelector(".git-diff-whole-file")?.ariaPressed === "false"', 'reset whole file')
+
+      await choose()
+      await until('!!document.querySelector(".git-diff-note")', 'note seeded')
+      await click('.git-diff-add .git-diff-gutter')
+      await until('!!document.querySelector(".git-diff-comment-input")', 'comment editor')
+      window.webContents.insertText('Keep this addition')
+      const unfinished = 'document.querySelector(".git-diff-comment-input")?.value === "Keep this addition"'
+      await until(unfinished, 'unfinished comment')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe with an unfinished comment')
+      await ui('window.__setTool("git")')
+      await until(unfinished, 'restore the selected file and unfinished comment')
+      assert.equal(drafts?.comments.length ?? 0, 0, 'editing alone must not save the comment')
+      await clickByText('.git-diff-comment-actions button', 'Save')
+      const saved = 'document.querySelector(".git-diff-comment-text")?.textContent === "Keep this addition"'
+      await until(saved, 'saved comment')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'hidden panel should unsubscribe')
+      drafts = undefined
+      await ui('window.__setTool("git")')
+      await until(saved, 'saved comment after resubscription')
+      await waitFor(() => drafts, 'draft handoff after resubscription')
+      assert.equal(drafts.comments.length, 1)
+
+      const hold = Promise.withResolvers()
+      let stages = 0
+      const originalStage = service.stage.bind(service)
+      service.stage = async () => { stages++; return hold.promise }
+      await click('button[aria-label="Stage a.txt"]')
+      await waitFor(() => stages, 'stage request')
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      assert.equal(service.hasSubscribers(), true, 'keep the pending write subscribed')
+      hold.resolve({ ok: false, reason: 'index-lock', message: 'Simulated write failure', output: '' })
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe after the write finishes')
+      await ui('window.__setTool("git")')
+      await until('document.body.innerText.includes("Simulated write failure")', 'write feedback on return')
+      await until(saved, 'saved comment after the failed write')
+      await until('!!document.querySelector(".git-diff-note")', 'note loaded')
+      await clickByText('.git-diff-note-actions button', 'Ask')
+      await until('!!document.querySelector(".git-diff-note-ask-form textarea")', 'question editor')
+      window.webContents.insertText('Why this change?')
+      const question = 'document.querySelector(".git-diff-note-ask-form textarea")?.value === "Why this change?"'
+      await until(question, 'unfinished note question')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe while editing a question')
+      await ui('window.__setTool("git")')
+      await until(question, 'restore the question on the same note')
+      holdStatus = Promise.withResolvers()
+      await clickByText('.git-diff-note-ask-form button', 'Confirm & Send')
+      await waitFor(() => preparing, 'question preparation reached status')
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      assert.equal(service.hasSubscribers(), true, 'keep the subscription for the remaining diff reads')
+      await ui('window.__setTool("git")')
+      await until(question, 'restore pending question')
+      assert.equal(await ui('document.querySelector(".git-diff-note-ask-form button").disabled'), true)
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      holdStatus.resolve()
+      await waitFor(() => !service.hasSubscribers(), 'release the hidden subscription after question preparation')
+      assert.equal(prepared?.note.thread.length, 1)
+      assert.equal(prepared.note.thread[0].text, 'Why this change?')
+      await ui('window.__setTool("git")')
+      await until('!!document.querySelector(".git-diff-note")', 'return to the note after sending')
+      assert.equal(await ui('!!document.querySelector(".git-diff-note-ask-form")'), false)
+      await clickByText('.git-diff-note-actions button', 'Ask')
+      await until('document.querySelector(".git-diff-note-ask-form textarea")?.value === ""', 'sent text cleared')
+      await clickByText('.git-diff-note-ask-form button', 'Cancel')
+      assert.equal(sends, 1, 'never repeat the question')
+      assert.equal(stages, 1, 'never replay the write')
+
+      // Deletion can wait behind other work in the note service before resolving the repository.
+      let removed = false
+      ipcMain.handle('desktop:git-notes-delete', async (event, profile, ...args) => {
+        await waitContext()
+        removed = await removeNote(profile, event.sender.id, ...args)
+        return removed
+      })
+      holdContext()
+      await clickByText('.git-diff-note-actions button', 'Remove')
+      await waitFor(() => contextWaiting, 'note deletion started')
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      assert.equal(service.hasSubscribers(), true, 'retain subscription for queued note deletion')
+      releaseContext()
+      await waitFor(() => !service.hasSubscribers(), 'release after deletion')
+      assert.equal(removed, true)
+      await ui('window.__setTool("git")')
+      await until(saved, 'return after removing an AI note')
+      await click('.git-diff-comment-edit')
+      await until(unfinished, 'edit saved comment')
+      window.webContents.insertText(' more')
+      await until('document.querySelector(".git-diff-comment-input")?.value.includes("more")', 'unsaved changes')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe before file change')
+      await writeFile(join(alpha, 'a.txt'), 'one\nreplacement line\n')
+      await ui('window.__setTool("git")')
+      await until('document.querySelector(".git-diff")?.innerText.includes("replacement line")', 'changed diff')
+      assert.equal(await ui('!!document.querySelector(".git-diff-comment-input")'), false, 'never attach an edit to changed content')
+
+      service.stage = originalStage
+      await click('.git-path-filter')
+      window.webContents.insertText('new')
+      await until('document.querySelectorAll(".git-entry").length === 2', 'filtered file list')
+      await click('.git-entry')
+      await ui('document.querySelectorAll(".git-entry")[1].setAttribute("data-second", "")')
+      await click('[data-second]', [process.platform === 'darwin' ? 'meta' : 'control'])
+      const marked = 'document.querySelectorAll(".git-entry-marked").length === 2'
+      await until(marked, 'two files marked')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe with marks')
+      await ui('window.__setTool("git")')
+      await until(marked, 'both marked files restored')
+      assert.equal(await ui('document.querySelector(".git-path-filter").value'), 'new')
+      await clickByText('.git-group[aria-label="Untracked"] button', 'Stage shown')
+      await until('document.querySelectorAll(".git-group[aria-label=Staged] .git-entry").length === 2', 'stage fresh matching entries')
+      assert.deepEqual(git(alpha, 'diff', '--cached', '--name-only').trim().split(/\r?\n/).sort(), ['b.txt', 'new.txt', 'new2.txt'])
+
+      const hide = async () => {
+        await ui('window.__setTool("browser")')
+        await waitFor(() => !service.hasSubscribers(), 'unsubscribe while reading')
+      }
+      await click('.git-overview-toggle')
+      const overview = 'document.querySelectorAll(".git-overview-row").length === 4 && !document.querySelector(".git-repo-view")'
+      await until(overview, 'read-only overview')
+      await hide()
+      await ui('window.__setTool("git")')
+      await until(overview, 'restore read-only overview')
+      await click('.git-overview-toggle')
+      await chooseRepo('delta')
+      await until('!!document.querySelector(".git-tabs")', 'delta ready')
+      await clickByText('.git-tabs button', 'History')
+      for (const count of [50, 100]) {
+        await until('document.querySelectorAll(".git-log li").length === ' + count, 'history page')
+        await click('.git-history > button')
+      }
+      await until('document.querySelectorAll(".git-log li").length === 120', 'third page')
+      await click('.git-log li:last-child .git-log-subject')
+      await until('!!document.querySelector(".git-commit-file")', 'root commit files')
+      await clickByText('.git-commit-file', 'base.txt')
+      const patch = 'document.querySelectorAll(".git-log li").length === 120 && document.querySelector(".git-commit-details .git-diff")?.innerText.includes("base")'
+      await until(patch, 'open third-page patch')
+      await hide()
+      await ui('window.__setTool("git")')
+      await until(patch, 'restore third-page patch')
+      await hide()
+      git(delta, 'commit', '-qm', 'New tip')
+      await ui('window.__setTool("git")')
+      await until('document.querySelector(".git-log-subject")?.textContent === "New tip" && document.querySelectorAll(".git-log li").length === 50', 'new tip resets history')
+      assert.equal(await ui('!!document.querySelector(".git-commit-details")'), false)
+
+      // Simulate worker-side root validation before the trust handler checks the subscriber.
+      await chooseRepo('gamma')
+      await until('!!document.querySelector(".git-review")', 'untrusted repository')
+      const trust = service.trust.bind(service)
+      let approval
+      let attempts = 0
+      service.trust = async (...args) => {
+        attempts++
+        if (!await approval.promise) throw new Error('Simulated trust store failure')
+        return trust(...args)
+      }
+      for (const success of [false, true]) {
+        approval = Promise.withResolvers()
+        await click('.git-review button')
+        await waitFor(() => attempts === (success ? 2 : 1), 'explicit trust request')
+        await ui('window.__setTool("browser")')
+        await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        assert.equal(service.hasSubscribers(), true, 'retain subscription while trusting')
+        approval.resolve(success)
+        await waitFor(() => !service.hasSubscribers(), 'release after trust')
+        await ui('window.__setTool("git")')
+        if (success) {
+          await until('document.querySelector(".git-repo-selected")?.innerText.includes("gamma") && !!document.querySelector(".git-tabs")', 'trusted repository opens on return')
+        } else {
+          await until('document.body.innerText.includes("Simulated trust store failure") && !!document.querySelector(".git-review")', 'trust failure still visible on return')
+        }
+        assert.equal(attempts, success ? 2 : 1, 'one request per explicit click')
+      }
+    }
 
     async function checkSubscriptionRecovery() {
       // A sandboxed email-style preview and a vetoed main navigation leave this document in place.

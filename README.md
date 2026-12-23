@@ -1118,8 +1118,10 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
   The Windows credential vault, provider overrides and Windows helpers stay on Windows.
-- **Starting and resuming.** Open a saved WSL tab or start a new session. The **Choose a saved session** and
-  **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
+- **Starting and resuming.** After Desktop restarts, saved WSL tabs stay dormant until you choose **Resume session**
+  or **Start session**, even if the distribution is running. Background checks only reuse an existing connection.
+  Open the workspace, use **Rescan repositories** in Git, **Refresh** in Workspace Folder or **Reload** in File to reconnect.
+  The **Choose a saved session** and **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
   Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
   badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
   If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This

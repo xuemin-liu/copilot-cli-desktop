@@ -1,4 +1,6 @@
 import { join } from 'node:path'
+import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
+import { disconnectedWorkspace } from './wsl-process.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslDiscardHost } from './wsl-client.js'
@@ -27,10 +29,11 @@ export class WslWorkspaces {
     discard: WslDiscardHost
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
-    notify(sender: number, profileId: string, event: 'changed' | 'progress', value: unknown): void
+    notify(sender: number, profileId: string, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
     /** The worktrees a workspace's sessions run in now, each confirmed as one of its repository's. Its Git panel lists them. */
     sessionWorktrees?(id: string): readonly string[]
-    /** Tests replace the worker connection. */
+    /** Tests replace host listing and worker startup. */
+    disconnected?: typeof disconnectedWorkspace
     createClient?: ClientFactory
   }) {
     this.createClient = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
@@ -116,7 +119,7 @@ export class WslWorkspaces {
   existing(id: string): WslClient | undefined {
     const target = this.options.profile(id)?.wsl
     const client = this.projects.get(id)
-    return !this.stopped && target && client && !client.closed && client.target.name === target.name
+    return !this.stopped && target && client?.started && client.target.name === target.name
       && wslKey(client.target) === wslKey(target) ? client : undefined
   }
 
@@ -153,7 +156,16 @@ export class WslWorkspaces {
     if (!target || this.stopped) return undefined
     if (root === undefined || root === null || root === target.root) return this.existing(id)
     const entry = this.sessions.get(this.sessionKey(id, root))
-    return entry && !entry.client.closed && entry.workspace === target.name + '\0' + wslKey(target) ? entry.client : undefined
+    return entry?.client.started && entry.workspace === target.name + '\0' + wslKey(target) ? entry.client : undefined
+  }
+
+  /** Neither lookup nor diagnostics can create a connection. Keep the checked client across awaits. */
+  async passive(id: string, root?: string): Promise<WslClient> {
+    const client = this.existingSession(id, root)
+    if (client) return client
+    const target = this.options.profile(id)?.wsl
+    if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
+    return (this.options.disconnected ?? disconnectedWorkspace)(target)
   }
 
   /**
@@ -167,9 +179,18 @@ export class WslWorkspaces {
   }
 
   git(id: string, sender: number, channel: string, args: unknown[]): Promise<unknown> | undefined {
-    if (!this.options.profile(id)?.wsl) return undefined
-    if (channel === 'close' && !this.projects.has(id)) return Promise.resolve()
-    return this.forProfile(id).git(sender, channel, args)
+    const target = this.options.profile(id)?.wsl
+    if (!target) return undefined
+    if (channel === 'open') {
+      // Only the explicit Rescan button passes true. Keep host intent out of the Linux protocol.
+      const client = args[1] === true ? this.forProfile(id) : this.existing(id)
+      return client ? client.git(sender, channel, [id]) : (this.options.disconnected ?? disconnectedWorkspace)(target)
+    }
+    const client = this.existing(id)
+    if (client) return client.git(sender, channel, args)
+    if (channel === 'close' || channel === 'cancel') return Promise.resolve()
+    if (channel === 'turns') return Promise.resolve({ available: false, turns: [] })
+    return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
   }
 
   /** The worktrees a workspace's sessions run in changed. Told to a connection that is open; none is started for it. */
@@ -181,7 +202,7 @@ export class WslWorkspaces {
   repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }
   pause(paused: boolean): void {
-    for (const client of this.projects.values()) void client.call({ op: 'pause', paused }).catch(() => {})
+    for (const client of this.projects.values()) if (client.started) void client.call({ op: 'pause', paused }).catch(() => {})
   }
   remove(id: string): void {
     this.projects.get(id)?.close()

@@ -16,8 +16,12 @@ export function wslEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.
   return env
 }
 
+function distributionNames(list: Buffer): string[] {
+  return list.toString(list.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').replaceAll('\0', '').split(/\r?\n/)
+}
+
 export function registeredDistributions(list: Buffer, registry: string): WslDistribution[] {
-  const names = list.toString(list.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').replaceAll('\0', '').split(/\r?\n/)
+  const names = distributionNames(list)
   const ids = new Map<string, string>()
   for (const match of registry.matchAll(/\\Lxss\\\{([a-f0-9-]+)\}\r?\n[ \t]+DistributionName[ \t]+REG_SZ[ \t]+([^\r\n]+)/gi)) {
     const guid = match[1]!.toLowerCase(), name = match[2]!
@@ -45,6 +49,24 @@ export async function checkDistribution(target: WslDistribution): Promise<void> 
   if (!installed.some(d => d.name === target.name && d.guid === target.guid)) {
     throw new Error('The saved WSL distribution is missing or was replaced. Use Add workspace > WSL to choose it again.')
   }
+}
+
+async function runningDistributions(): Promise<Buffer> {
+  const { stdout } = await run(windowsSystemExecutable('wsl.exe'), ['--list', '--running', '--quiet'], {
+    cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true, encoding: 'buffer',
+  })
+  return stdout
+}
+
+/** Diagnostics only. Even a positive listing cannot authorize a launch: the distro may stop immediately afterwards. */
+export async function disconnectedWorkspace(target: WslDistribution, check = checkDistribution, running = runningDistributions): Promise<never> {
+  await check(target)
+  const list = await running().catch(() => null)
+  const names = list && distributionNames(list).filter(Boolean)
+  if (names && names.every(validDistroName) && !names.includes(target.name)) {
+    throw new Error(target.name + ' is asleep. Open the WSL workspace or refresh to reconnect. Cached data may be stale.')
+  }
+  throw new Error('WSL disconnected. Open the workspace or refresh to reconnect. Cached data may be stale.')
 }
 
 // The shell needs to report lookup failures even if Node cannot run. POSIX printf can emit the

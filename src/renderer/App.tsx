@@ -1077,7 +1077,7 @@ export function App(): JSX.Element {
         onSelectWorkspace={openAddWorkspace}
         onActivateProfile={(profileId) => {
           setFocusedPeekTabId(null)
-          void window.copilotDesktop.activateProfile(profileId)
+          void window.copilotDesktop.activateProfile(profileId).catch(error => setOperationError(errorMessage(error)))
         }}
         onRemoveProfile={(profile) => {
           if (!window.confirm(`Remove the workspace "${profile.name}" from Copilot CLI Desktop?\n\nIts project folder and files are not changed. Saved SSH connections, terminal preferences and default terminal logs for this workspace will be deleted. Logs in a custom folder are kept. Add the workspace again any time.`)) return

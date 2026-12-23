@@ -143,7 +143,7 @@ interface Harness {
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
-  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string): void
+  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
   /** A WSL shell of a WSL workspace starts without asking Windows for the distribution, which no test machine is asked to have. */
   skipWslDistributionCheck(): void
   /** What main holds for a WSL workspace: the worktrees its tabs are confirmed to run in, and whether a discard there must wait. */
@@ -884,10 +884,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
-          stubWsl(call, browse) {
+          stubWsl(call, browse, connected = () => true) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
-            wsl.forProfile = id => ({ call: async request => call(id, request) });
+            wsl.forProfile = id => ({ open: async () => {}, call: async request => call(id, request) });
             wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            wsl.passive = async (id, root) => {
+              if (!connected()) throw new Error('WSL disconnected');
+              return wsl.forSession(id, root);
+            };
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
           },
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
@@ -9121,6 +9125,27 @@ test('a WSL new session in a worktree starts as a tab of the same workspace, in 
   await unchanged('a new worktree')
 }))
 
+test('a WSL folder can refresh deliberately but repeated passive listings never request a launch', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const asked: string[] = []
+  h.stubWsl((_id, request) => {
+    asked.push(request.op)
+    return { entries: [], truncated: false }
+  }, path => path, () => false)
+  await h.restore()
+  assert.deepEqual(asked, [], 'even a legacy empty workspace cannot auto-start a session')
+  const panel = await h.request<{ projects: { activeId: string }[] }>('desktop:tools-action', project.id, { type: 'add', kind: 'folder' })
+  const list = async (refresh?: unknown) => h.request('desktop:workspace-folder-list', project.id, panel.projects[0]!.activeId, '', refresh)
+  for (const flag of [undefined, false, 'true']) await assert.rejects(list(flag), /WSL disconnected/)
+  assert.deepEqual(asked, [])
+  assert.deepEqual(await list(true), { entries: [], truncated: false })
+  await assert.rejects(list(), /WSL disconnected/)
+  assert.deepEqual(asked, ['list'])
+}))
+
 test('a WSL tab saved in a worktree starts there only after Linux confirms the folder again', async () => fixture(async (harness) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
   const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'default', 'continue')
@@ -9147,6 +9172,8 @@ test('a WSL tab saved in a worktree starts there only after Linux confirms the f
   const listed = await tabs()
   assert.deepEqual(listed.map(tab => [tab.title, tab.wslWorktree?.path]), [
     ['In the worktree', feature.path], ['Workspace itself', undefined], ['Root', undefined], ['Windows', undefined], ['Unshown', undefined]])
+  assert.deepEqual(asked, [], 'restoring WSL tabs never starts a worker')
+  assert.ok(listed.every(tab => tab.status === 'dormant'))
   const saved = listed[0]!
   assert.equal(saved.worktree ?? null, null, 'never a worktree on this computer')
   assert.equal(saved.launchWorktreePath, undefined)
@@ -9456,6 +9483,7 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
   const sibling = '/home/u/repo.worktrees/other'
   const key = (root: string) => `wsl:${distro.guid}:${root}`
   const asked: { op: string; path?: string; root: string | undefined }[] = []
+  let connected = true
   let confirmed: unknown = [feature]
   h.stubWsl((profileId, request, root) => {
     assert.equal(profileId, project.id)
@@ -9465,7 +9493,7 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
     if (request.op === 'read') return { status: 'ok', kind: 'text', text: `read in ${root ?? 'the workspace'}`, revision: 'r1' }
     if (request.op === 'meeting-changes') return `patch of ${root ?? 'the workspace'}`
     throw new Error('No Linux here')
-  }, path => path)
+  }, path => path, () => connected)
   const facts = (id = project.id) => h.wslFacts(id)
 
   // Discard checks. Nothing runs yet: no workspace is busy.
@@ -9498,6 +9526,18 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
   let files = await fileTabs()
   assert.deepEqual(files.map(entry => entry.file), [{ root: key(feature.path), path: 'src/a.ts' }, { root: key('/home/u/repo'), path: 'src/a.ts' }])
   const [inWorktree, inWorkspace] = files as [typeof files[number], typeof files[number]]
+
+  connected = false
+  asked.length = 0
+  await h.request('desktop:file-watch', project.id, inWorktree.id, true)
+  assert.equal(await h.request('desktop:file-asset', project.id, inWorktree.id, 'image.png'), null)
+  for (const file of [inWorktree, inWorkspace]) {
+    await assert.rejects(async () => h.request('desktop:file-read', project.id, file.id, null), /WSL disconnected/)
+  }
+  assert.equal(asked.length, 0, 'a passive read cannot even start the worktree check')
+  await h.request('desktop:file-read', project.id, inWorktree.id, null, true)
+  assert.deepEqual(asked.map(item => item.op), ['worktrees', 'read'], 'Reload checks the worktree and reads once')
+  connected = true
 
   // Reading: each tab in its own folder, and the worktree's only after Linux confirmed it for this read.
   asked.length = 0

@@ -490,6 +490,13 @@ if (!process.versions.electron) {
     assert.deepEqual(profile.wsl, { ...distro, root })
     assert.equal(profile.path, null)
     const live = async () => (await ipc('getState')).tabs.find(tab => tab.workspaceProfileId === id && tab.status === 'running')
+    if (phase === 'restore' || phase === 'unavailable') {
+      const saved = await until(async () => (await ipc('getState')).tabs.find(tab => tab.workspaceProfileId === id), 'saved WSL tab')
+      assert.equal(saved.status, 'dormant')
+      assert.ok(!processes().some(p => p.worker || p.session))
+      if (phase === 'unavailable') await assert.rejects(ipc('restartTab', saved.id), /folder is missing or changed/)
+      else await ipc('restartTab', saved.id)
+    }
     if (toolsOnly) {
       if (restricted) {
         await click('.workspace-new-session:enabled')

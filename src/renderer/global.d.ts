@@ -27,7 +27,7 @@ import type { CopilotAutoUpdateState, CopilotUpdateChannel } from '../main/copil
 import type { CodexUpdateState } from '../main/codex-npm-update.js'
 import type { SessionTaskSend } from '../main/session-task.js'
 import type { SessionNavigationDirection } from '../main/session-navigation.js'
-import type { GitBranchView, GitCommitDetails, GitCommitHead, GitDiffView, GitHeadCommitView, GitLogEntry, GitLogPage, GitOperationResult, GitProgressEvent, GitProjectView, GitRepoStatusView, GitWorktreeView } from '../main/git-types.js'
+import type { GitBranchView, GitCommitDetails, GitCommitHead, GitDiffView, GitHeadCommitView, GitLogEntry, GitLogPage, GitOperationResult, GitProjectChange, GitProgressEvent, GitProjectView, GitRepoStatusView, GitWorktreeView } from '../main/git-types.js'
 import type { MigrationChoices, MigrationInventory, MigrationPreview, MigrationProgress, MigrationProject, MigrationResult, MigrationSelection, MigrationStatus } from '../main/migration-types.js'
 
 export interface TabOutputPayload {
@@ -90,7 +90,7 @@ export interface CopilotDesktopBridge {
   browserRecordSave(tabId: string, id: string, labels: boolean): Promise<boolean>
   browserRecordClose(tabId: string, id: string, discard: boolean): Promise<void>
   browserBounds(tabId: string, bounds: BrowserBounds | null): Promise<void>
-  gitOpen(profileId: string): Promise<GitProjectView>
+  gitOpen(profileId: string, rescan?: boolean): Promise<GitProjectView>
   gitClose(profileId: string): Promise<void>
   gitRescan(profileId: string): Promise<GitProjectView>
   gitTrust(profileId: string, repoId: string, configHash: string): Promise<GitProjectView>
@@ -130,7 +130,7 @@ export interface CopilotDesktopBridge {
   gitTurnFiles(profileId: string, repoId: string, sessionId: string, turn: number): Promise<import('../main/checkpoint-store.js').TurnFiles>
   gitTurnDiff(profileId: string, repoId: string, sessionId: string, turn: number, path: string): Promise<{ text: string; truncated: boolean; leftOut: boolean }>
   onGitToggle(listener: () => void): () => void
-  onGitChanged(listener: (payload: { profileId: string; view: GitProjectView }) => void): () => void
+  onGitChanged(listener: (payload: GitProjectChange) => void): () => void
   getState(): Promise<DesktopState>
   wslDistributions(): Promise<WslDistribution[]>
   browseWsl(distro: WslDistribution, path: string | null): Promise<WslDirectory>
@@ -282,8 +282,8 @@ export interface CopilotDesktopBridge {
   openFile(source: { tabId: string } | { profileId: string; fileTabId: string } | { profileId: string; folder: string }, path: string,
     location?: { line?: number; column?: number; reveal?: boolean } | null): Promise<import('../main/file-view.js').OpenFileResult>
   fileQuote(profileId: string, tabId: string, quote: import('../main/source-selection.js').FileQuote): Promise<string>
-  fileRead(profileId: string, tabId: string, known?: string | null): Promise<import('../main/file-view.js').FileViewResult>
-  listWorkspaceFolder(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
+  fileRead(profileId: string, tabId: string, known?: string | null, reload?: boolean): Promise<import('../main/file-view.js').FileViewResult>
+  listWorkspaceFolder(profileId: string, tabId: string, path: string, refresh?: boolean): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
   openWorkspaceFolderFile(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderOpenResult>
   fileOpenEmailAttachment(profileId: string, tabId: string, digest: string, index: number): Promise<void>
   /** A picture a Markdown file refers to, as a data URL; null when it is not a local picture under the same root. */

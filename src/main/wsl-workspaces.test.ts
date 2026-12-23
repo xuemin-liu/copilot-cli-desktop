@@ -27,6 +27,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve))
 /** Workspaces whose workers are in-memory streams that answer each request with `answer`. */
 function workspaces(answer: (request: WslRequest) => unknown) {
   const workers: Array<{ exit(): void; requests: WslRequest[] }> = []
+  const events: [number, string][] = []
   const clients: WslClient[] = []
   const spawn = () => {
     const child = Object.assign(new EventEmitter(), {
@@ -55,7 +56,8 @@ function workspaces(answer: (request: WslRequest) => unknown) {
     discard: { idle: () => false, confirm: async () => false },
     userData: () => tmpdir(),
     profile: id => id === profileId ? { id, wsl: project } as unknown as WorkspaceProfile : undefined,
-    notify() {},
+    notify(sender, _profile, event) { events.push([sender, event]) },
+    disconnected: async () => { throw new Error('WSL disconnected') },
     createClient: (id, target: WslLocation, options) => {
       const client = new (class extends WslClient {
         protected override async prepareWorker() { return { bundle, spawnWorker: spawn } }
@@ -64,14 +66,49 @@ function workspaces(answer: (request: WslRequest) => unknown) {
       return client
     },
   })
-  return { wsl, workers, clients }
+  return { wsl, workers, clients, events }
 }
+
+test('passive Git cannot boot a cached client, shares a deliberate launch and signals loss to every sender', async () => {
+  const { wsl, workers, events, clients } = workspaces(() => ({ repos: [] }))
+  const client = wsl.forProfile(profileId)
+  wsl.pause(true)
+  await wsl.git(profileId, 7, 'close', [profileId])
+  wsl.sessionWorktreesChanged(profileId)
+  await assert.rejects(wsl.git(profileId, 7, 'open', [profileId])!, /WSL disconnected/)
+  assert.equal(workers.length, 0)
+  assert.equal(wsl.existing(profileId), undefined)
+  const opening = client.open()
+  await Promise.all([opening, wsl.git(profileId, 7, 'open', [profileId]), wsl.git(profileId, 8, 'open', [profileId])])
+  workers[0]!.exit()
+  await flush()
+  assert.deepEqual(events, [[7, 'disconnected'], [8, 'disconnected']])
+  await assert.rejects(wsl.git(profileId, 7, 'open', [profileId, 'true'])!, /WSL disconnected/)
+  assert.equal(clients.length, 1)
+  assert.equal(workers.length, 1)
+  await wsl.git(profileId, 7, 'open', [profileId, true])
+  assert.equal(workers.length, 2)
+  assert.deepEqual(workers[1]!.requests, [{ op: 'git', sender: 7, channel: 'open', args: [profileId] }])
+  wsl.dispose()
+})
 
 const listing = (fields: Record<string, unknown> = {}) => ({ path: '/home/user', folders: ['project'], truncated: false, ...fields })
 
+test('a passive read keeps the checked client if the distro stops before dispatch', async () => {
+  const { wsl, workers } = workspaces(() => null)
+  await wsl.forProfile(profileId).open()
+  const pending = wsl.passive(profileId)
+  workers[0]!.exit()
+  await flush()
+  await assert.rejects((await pending).call({ op: 'list', path: '' }), /disconnected/)
+  assert.equal(workers.length, 1)
+  assert.deepEqual(workers[0]!.requests, [])
+  wsl.dispose()
+})
+
 test('after the connection drops, Git requests ask the panel to reopen and never start a worker', async () => {
   const { wsl, workers } = workspaces(request => request.op === 'git' && request.channel === 'open' ? { repos: [] } : null)
-  await wsl.git(profileId, 7, 'open', [profileId])
+  await wsl.git(profileId, 7, 'open', [profileId, true])
   assert.equal(workers.length, 1)
   workers[0]!.exit()
   await flush()
@@ -79,7 +116,12 @@ test('after the connection drops, Git requests ask the panel to reopen and never
     await assert.rejects(wsl.git(profileId, 7, channel, [profileId, 'repo-1', ['file']])!,
       (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   }
-  // The new client exists but never spawned a worker or wrote a frame.
+  await wsl.git(profileId, 7, 'close', [profileId])
+  await wsl.git(profileId, 7, 'cancel', [profileId])
+  wsl.pause(true)
+  wsl.sessionWorktreesChanged(profileId)
+  await flush()
+  assert.equal(wsl.existing(profileId), undefined)
   assert.equal(workers.length, 1)
   wsl.dispose()
 })
@@ -230,7 +272,7 @@ test('a session in a worktree gets a connection of its own, rooted there, with n
     assert.notEqual(session, workspace)
     assert.deepEqual(session.target, { ...distro, root: worktree })
     assert.equal(wsl.forSession(profileId, worktree), session, 'one connection per folder')
-    assert.equal(wsl.existingSession(profileId, worktree), session)
+    assert.equal(wsl.existingSession(profileId, worktree), undefined, 'an allocated client cannot service passive reads')
     const other = wsl.forSession(profileId, sibling)
     assert.notEqual(other, session)
     assert.equal(made.length, 3)
@@ -246,10 +288,11 @@ test('a session in a worktree gets a connection of its own, rooted there, with n
 
     // It carries its session's requests in its own worker, and the workspace's worker sees none of them.
     await session.call({ op: 'review-revision' })
+    assert.equal(await wsl.passive(profileId, worktree), session)
     assert.deepEqual(ops(of(session).workers[0]), ['review-revision'])
     assert.equal(of(workspace).workers.length, 0)
     // Git panel requests never go to it.
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     assert.deepEqual(ops(of(workspace).workers[0]), ['git:open'])
     assert.deepEqual(ops(of(session).workers[0]), ['review-revision'])
 
@@ -308,7 +351,7 @@ test('a conversation lookup follows its session\'s folder, and conversation IDs 
     assert.equal(inWorktree.existing(), undefined)
     assert.equal(atRoot.current(), wsl.forProfile(profileId))
     assert.equal(inWorktree.current(), wsl.forSession(profileId, worktree))
-    assert.equal(inWorktree.existing(), wsl.forSession(profileId, worktree))
+    assert.equal(inWorktree.existing(), undefined, 'no launch yet')
     assert.notEqual(inWorktree.current(), atRoot.current())
     assert.equal(inWorktree.claims, atRoot.claims, 'one set of claims, whichever folder a session runs in')
   } finally { cleanup() }
@@ -323,7 +366,7 @@ test('the worker is told which worktrees the sessions run in before the Git requ
   try {
     // Nothing to tell while no session runs in a worktree, and telling never starts a worker.
     wsl.sessionWorktreesChanged(profileId)
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     const workspace = wsl.forProfile(profileId)
     const worker = () => of(workspace).workers[0]!
     assert.deepEqual(ops(worker()), ['git:open'])
@@ -361,7 +404,7 @@ test('the worker is told which worktrees the sessions run in before the Git requ
     state.listed = [worktree]
     worker().exit()
     await flush()
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     const next = of(wsl.forProfile(profileId)).workers[0]!
     assert.deepEqual(ops(next), ['session-worktrees', 'git:open'])
 
@@ -383,7 +426,7 @@ test('a closed tab\'s worktree is withdrawn from a worker that has as many reque
   })
   try {
     state.listed = [worktree]
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     const worker = of(wsl.forProfile(profileId)).workers[0]!
     const status = () => Promise.resolve(wsl.git(profileId, 7, 'status', [profileId, 'r']))
     for (let index = 0; index < 128; index++) void status().catch(() => {})
@@ -411,7 +454,7 @@ test('a discard is told no session is working only while the worker holds the cu
   try {
     state.idle = true
     state.listed = [worktree]
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     const client = wsl.forProfile(profileId)
     const worker = of(client).workers[0]!
     void Promise.resolve(wsl.git(profileId, 7, 'discard', [profileId, 'r', ['e1'], 1])).catch(() => {})
@@ -465,7 +508,7 @@ test('a worktree list that failed, timed out or was overtaken is sent again, als
     return HOLD
   })
   try {
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     const client = wsl.forProfile(profileId)
     const sent = () => ops(of(client).workers[0]!).filter(op => op === 'session-worktrees').length
     const status = () => wsl.git(profileId, 7, 'status', [profileId, 'r'])
@@ -529,7 +572,7 @@ test('Git approvals outside the workspace are answered for exactly a listed sess
     return frame.approvalResult
   }
   try {
-    await wsl.git(profileId, 7, 'open', [profileId])
+    await wsl.git(profileId, 7, 'open', [profileId, true])
     const workspace = of(wsl.forProfile(profileId)).workers[0]!
     // No session runs in a worktree: only the workspace's own folders are answered.
     assert.equal(await ask(workspace, 'isTrusted', project.root), false)
