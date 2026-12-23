@@ -107,6 +107,10 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>
     <ul>{previews.slice(0,limit).map(p=><li key={p.id}><strong>{previewHeading(p)}</strong><p>{p.summary}</p><span>{p.state}</span>
+      {p.state==='preview'&&p.reviewRequired&&<p role="status">
+        {p.reviewRequired==='changed'?'The issue text changed.':'The earlier preview could not verify the issue text.'}
+        {' '}This summary may omit or redact changes. Review {p.key.replace(/^github\//,'').replace('/issue/','#')} on GitHub before starting manually.
+      </p>}
       {p.delivery&&<p>{deliveryDescription(p.delivery)} · {p.deliveryBranch||'May edit, push and open a PR'}</p>}
       {p.refusal&&p.state==='preview'&&<p role="status">{p.refusal}. No session or checkout was created; this refusal did not consume launch budget.</p>}
       {p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':'Start selected preview'}</button>}

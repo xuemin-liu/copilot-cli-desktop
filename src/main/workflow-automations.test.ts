@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {DatabaseSync} from 'node:sqlite'
 import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
@@ -11,6 +13,7 @@ async function setup(){
   const dir=await mkdtemp(join(tmpdir(),'workflow-rules-')),path=join(dir,'rules.sqlite')
   let now=Date.parse('2026-11-02T12:00:00Z'),launches=0,interrupts=0,scope='a'.repeat(64),reads=0
   const checks:object[]=[],assignments:object[]=[]
+  const issue={state:'open',title:'Bug token=fixture-secret',body:'Please investigate',assignees:[{id:8}]}
   let wait:(()=>Promise<void>)|null=null
   const host:AutomationHost={changed:()=>{},interrupt:()=>{interrupts++},ready:()=>true,scopeKey:()=>scope,now:()=>now,
     api:async(path)=>{
@@ -25,19 +28,170 @@ async function setup(){
       if(path.endsWith('/issues/events?per_page=100'))return [assignments]
       if(path==='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100')return [[{number:1}]]
       if(path==='repos/owner/repo/issues/1/events?per_page=100')return [assignments]
-      if(path==='repos/owner/repo/issues/1')return {state:'open',title:'Bug token=fixture-secret',body:'Please investigate',assignees:[{id:8}]}
+      if(path==='repos/owner/repo/issues/1')return issue
       throw new Error('Unexpected fixture path')
     },launch:async(_rule,_event,authorized)=>{assert.equal(authorized(),true);launches++;return {sessionId:'session',taskId:'task'}},
   }
   let store=new WorkflowAutomations(path,host)
-  return {dir,path,host,get store(){return store},close:()=>store.close(),reopen:()=>{store.close();store=new WorkflowAutomations(path,host)},
+  return {dir,path,host,issue,get store(){return store},close:()=>store.close(),reopen:()=>{store.close();store=new WorkflowAutomations(path,host)},
     advance:(milliseconds=120001)=>{now+=milliseconds},launches:()=>launches,interrupts:()=>interrupts,reads:()=>reads,revoke:()=>{scope='b'.repeat(64)},
     block:(fn:()=>Promise<void>)=>{wait=fn},
     fail:(id:number,actor=9)=>{checks.push({id,name:`unit-${id} token=fixture-secret`,app:{id:actor},status:'completed',conclusion:'failure',completed_at:new Date(now+1).toISOString()})},
     pass:(id:number)=>{const index=checks.findIndex(check=>(check as {id:number}).id===id);if(index>=0)checks.splice(index,1)},
-    assign:()=>{assignments.push({id:1,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
+    assign:()=>{assignments.push({id:assignments.length+1,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
+test('edited issue text replaces the selected preview atomically and only the latest ID can start',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const original=h.store.previews()[0]!
+  const changes:string[][]=[]
+  h.host.changed=()=>changes.push(h.store.previews().map(p=>p.state))
+  h.issue.body='Inspect the entire project'
+  await h.store.startPreview(original.id)
+  assert.deepEqual(changes,[['preview','stale']])
+  const edited=h.store.previews()[0]!
+  assert.equal(edited.reviewRequired,'changed')
+  assert.match(edited.summary,/Inspect the entire project/)
+  assert.notEqual(edited.version,original.version,'older clients must not match this replacement')
+  assert.equal(h.store.rules()[0]!.seen[original.key],original.version)
+  await assert.rejects(h.store.startPreview(original.id),/stale/)
+  h.issue.body='Please investigate'
+  await h.store.startPreview(edited.id)
+  const reverted=h.store.previews()[0]!
+  assert.equal(reverted.summary,original.summary)
+  assert.notEqual(reverted.id,original.id)
+  h.issue.title='Different title'
+  await h.store.startPreview(reverted.id)
+  const latest=h.store.previews()[0]!
+  assert.match(latest.summary,/Different title/)
+  assert.deepEqual(h.store.previews().map(p=>p.state),['preview','stale','stale','stale'])
+  assert.equal(h.store.rules()[0]!.launches,0)
+  assert.equal(h.launches(),0)
+  h.reopen()
+  await h.store.startPreview(latest.id)
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.previews()[0]!.state,'started')
+}))
+test('text checks cover redacted and truncated changes but ignore text outside the prompt',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.issue.body='x'.repeat(5000)
+  h.assign();await h.store.tick()
+  const original=h.store.previews()[0]!
+  h.issue.title='Bug token=other-secret'
+  await h.store.startPreview(original.id)
+  const redacted=h.store.previews()[0]!
+  assert.equal(redacted.reviewRequired,'changed')
+  assert.equal(redacted.summary,original.summary)
+  h.issue.body='x'.repeat(4999)+'y'
+  await h.store.startPreview(redacted.id)
+  const tail=h.store.previews()[0]!
+  assert.notEqual(tail.id,redacted.id)
+  assert.equal(tail.summary,original.summary)
+  assert.doesNotMatch(JSON.stringify(h.store.previews()),/fixture-secret|other-secret/)
+  assert.equal(h.launches(),0)
+  h.issue.body+='outside the prompt'
+  await h.store.startPreview(tail.id)
+  assert.equal(h.launches(),1)
+}))
+test('Automatic never starts a replacement, even after a refused manual start and restart',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  h.host.ready=()=>false
+  h.assign();await h.store.tick()
+  h.issue.body='Revised'
+  h.host.ready=()=>true
+  await h.store.tick()
+  const next=h.store.previews()[0]!
+  assert.equal(next.reviewRequired,'changed')
+  const launch=h.host.launch
+  h.host.launch=async()=>{throw new AutomationLaunchRefused('Not ready')}
+  await h.store.startPreview(next.id)
+  assert.equal(h.store.previews()[0]!.refusal,'Not ready')
+  h.host.launch=launch
+  h.reopen();h.advance();await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.rules()[0]!.launches,0)
+  assert.equal(h.store.previews().length,2)
+  await h.store.startPreview(next.id)
+  assert.equal(h.launches(),1)
+  h.issue.body='Edited after launch'
+  h.advance();await h.store.tick()
+  assert.equal(h.store.previews().length,2)
+}))
+test('a daily wait never turns an explicit review into an automatic start',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  h.host.ready=()=>false
+  h.assign();await h.store.tick()
+  h.issue.body='Revised'
+  h.host.ready=()=>true
+  await h.store.tick()
+  const next=h.store.previews()[0]!
+  const db=new DatabaseSync(h.path)
+  try{db.exec("UPDATE rules SET value=json_set(value,'$.dayLaunches',3,'$.launches',3)")}finally{db.close()}
+  await assert.rejects(h.store.startPreview(next.id),/limit for a day/)
+  h.reopen();h.advance(86400000);await h.store.tick()
+  assert.equal(h.launches(),0)
+  await h.store.startPreview(next.id)
+  assert.equal(h.launches(),1)
+}))
+test('an edit to a baseline assignment is ignored and a later assignment is a new event',async()=>fixture(async h=>{
+  h.assign()
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  h.issue.title='New title'
+  h.advance();await h.store.tick()
+  assert.equal(h.store.previews().length,0)
+  h.assign();h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+}))
+test('already owned issues do not offer a replacement after an edit',async()=>fixture(async h=>{
+  for(let i=0;i<2;i++)await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const previews=h.store.previews()
+  await h.store.startPreview(previews[0]!.id)
+  h.issue.body='Changed after launch'
+  await h.store.startPreview(previews[1]!.id)
+  assert.deepEqual(h.store.previews().map(p=>p.state),['started','overlap'])
+  assert.equal(h.launches(),1)
+}))
+test('legacy investigation previews require review even when the summary matches',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const {issueDigest,...legacy}=h.store.previews()[0]!
+  assert.ok(issueDigest)
+  const db=new DatabaseSync(h.path)
+  try{db.prepare('UPDATE previews SET value=? WHERE id=?').run(JSON.stringify(legacy),legacy.id)}finally{db.close()}
+  h.reopen()
+  await h.store.startPreview(legacy.id)
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.previews()[0]!.reviewRequired,'legacy')
+  assert.equal(h.store.previews()[1]!.state,'stale')
+}))
+test('replacing a preview respects the history cap and never evicts uncertain evidence',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const preview=h.store.previews()[0]!
+  const db=new DatabaseSync(h.path)
+  try{
+    db.exec('BEGIN')
+    const insert=db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?)')
+    for(let i=0;i<999;i++){
+      const row={...preview,key:'github/owner/repo/issue/'+(i+2),id:randomUUID(),state:'uncertain'}
+      insert.run(row.id,row.ruleId,row.revision,row.key,row.version,JSON.stringify(row))
+    }
+    db.exec('COMMIT')
+  }finally{db.close()}
+  h.issue.body='Edited'
+  await h.store.startPreview(preview.id)
+  const rows=h.store.previews()
+  assert.equal(rows.length,1000)
+  assert.equal(rows.filter(p=>p.state==='uncertain').length,999)
+  assert.equal(rows.find(p=>p.id===preview.id)?.state,'stale')
+  assert.equal(h.store.rules()[0]!.health,'history limit')
+  assert.equal(h.launches(),0)
+}))
 test('issue delivery is opt-in, revision-bound and survives restart without double launching',async()=>fixture(async h=>{
   const delivery={cli:'codex',model:'example',reasoningEffort:'high'} as const
   await assert.rejects(h.store.configure('project','owner/repo','default-ci',['actions'],undefined,delivery))
