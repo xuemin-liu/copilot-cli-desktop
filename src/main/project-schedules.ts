@@ -49,10 +49,12 @@ function localDay(at: number): number {
 }
 
 // Capture the intended day before Date rolls a nonexistent local time past midnight.
-function nextDailyDeadline(time: string, after: number) {
+function nextDailyDeadline(time: string, after: number, consumedDate?: number) {
   let dailyDate = localDay(after)
+  // An existing schedule may still have yesterday's shifted occurrence ahead of it.
+  if (consumedDate !== undefined && consumedDate < dailyDate - dayMs) dailyDate -= dayMs
   let next = localDeadline(dailyDate, time)
-  if (next <= after) {
+  while (next <= after) {
     dailyDate += dayMs
     next = localDeadline(dailyDate, time)
   }
@@ -95,26 +97,19 @@ function resolveDaily(row: ProjectSchedule): ProjectSchedule | null {
   return next === row.next && dailyDate === date ? row : { ...row, dailySlot: { date: dailyDate, at: next }, next }
 }
 
-// Coalesce missed days without skipping a later occurrence still in its grace period.
-// Yesterday can qualify just after midnight, including when a DST gap pushed the run forward.
-function dueSchedule(row: ProjectSchedule, now: number): ProjectSchedule {
+// Keep the first unexpired occurrence, including the exact two-minute grace boundary.
+function skipExpiredDays(row: ProjectSchedule, now: number): ProjectSchedule {
   if (row.timing.kind !== 'daily' || row.next === null || now - row.next <= SCHEDULE_LATE_MS) return row
-  const today = localDay(now)
-  for (const date of [today - dayMs, today]) {
-    const next = localDeadline(date, row.timing.time)
-    if (next >= now - SCHEDULE_LATE_MS && next <= now) {
-      const missed = { id: randomUUID(), at: now, result: 'Missed time' }
-      return { ...row, next, dailySlot: { date, at: next }, history: [missed, ...row.history] }
-    }
-  }
-  return row
+  const pending = nextDailyDeadline(row.timing.time, now - SCHEDULE_LATE_MS - 1, row.dailySlot?.date)
+  const missed = { id: randomUUID(), at: now, result: 'Missed time' }
+  return { ...row, ...pending, history: [missed, ...row.history].slice(0, SCHEDULE_KEPT_OCCURRENCES) }
 }
 
 function advance(row: ProjectSchedule, now: number) {
   const timing = row.timing
   if (timing.kind === 'once') return { next: null }
   const due = row.next!
-  if (timing.kind === 'daily') return nextDailyDeadline(timing.time, Math.max(due, now))
+  if (timing.kind === 'daily') return nextDailyDeadline(timing.time, Math.max(due, now), row.dailySlot?.date)
   const interval = timing.minutes * 60000
   return { next: due + (1 + Math.max(0, Math.floor((now - due) / interval))) * interval }
 }
@@ -216,7 +211,7 @@ export class ProjectSchedules {
         if (this.closed || this.rows.get(stored.id) !== stored || stored.status !== 'active') continue
         const resolved = resolveDaily(stored)
         if (!resolved) continue
-        const row = dueSchedule(resolved, now)
+        const row = skipExpiredDays(resolved, now)
         if (row.next === null) continue
         if (now < row.next) {
           if (row !== stored) {

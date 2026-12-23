@@ -357,6 +357,27 @@ test('daily creation and advancement preserve a spring gap that rolls through mi
   }
 })
 
+test('a launch just before the midnight DST jump leaves the next schedule’s rolled run pending', async t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'America/Nuuk'
+  const launches: string[] = []
+  const store = new ProjectSchedules(':memory:', { ...host, launch: async row => { launches.push(row.text); return null } })
+  t.after(() => store.close())
+  for (const time of ['22:59', '23:30']) {
+    store.create({ ...daily, text: time, timing: { kind: 'daily', time } }, '', '', Date.parse('2026-03-27T12:00-02:00'))
+  }
+  const rolled = Date.parse('2026-03-29T00:30-01:00')
+  await store.tick(Date.parse('2026-03-28T22:59:59-02:00'))
+  await store.tick(Date.parse('2026-03-29T00:00-01:00'))
+  assert.deepEqual(launches, ['22:59'])
+  assert.equal(store.list()[1]!.next, rolled)
+  assert.equal(store.list()[1]!.history[0]?.result, 'Missed time')
+  await store.tick(rolled)
+  await store.tick(rolled + 1000)
+  assert.deepEqual(launches, ['22:59', '23:30'])
+  assert.equal(store.list()[1]!.next, Date.parse('2026-03-29T23:30-01:00'))
+})
+
 test('local daily time advances through the DST gap and only once in the repeated hour', () => {
   const tz = process.env.TZ
   try {
