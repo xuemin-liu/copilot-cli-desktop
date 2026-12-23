@@ -124,6 +124,10 @@ if (!process.versions.electron) {
     git(alpha, 'config', 'core.filemode', 'false')
     await writeFile(join(alpha, 'a.txt'), 'one\ntwo\npreview A\npreview B\n') // multiple changed lines for the short-window check
     await writeFile(join(alpha, 'b.txt'), `${await readFile(join(alpha, 'b.txt'), 'utf8')}buzz\n`); git(alpha, 'add', 'b.txt') // staged change
+    if (wslResubscribe) {
+      await writeFile(join(alpha, 'new2.txt'), 'another match')
+      await writeFile(join(alpha, 'other.txt'), 'not a match')
+    }
     await writeFile(join(alpha, 'new.txt'), 'hello\n')               // untracked
     git(join(workspace, 'gamma'), 'config', 'core.sshCommand', 'ssh -i check') // needs review
     // A second setting hides a command behind 220 spaces: the review card must show all of it.
@@ -1605,6 +1609,7 @@ ${point.missing}`)
 
       const hold = Promise.withResolvers()
       let stages = 0
+      const originalStage = service.stage.bind(service)
       service.stage = async () => { stages++; return hold.promise }
       await click('button[aria-label="Stage a.txt"]')
       await waitFor(() => stages, 'stage request')
@@ -1626,7 +1631,22 @@ ${point.missing}`)
       await waitFor(() => !service.hasSubscribers(), 'unsubscribe while editing a question')
       await ui('window.__setTool("git")')
       await until(question, 'restore the question on the same note')
+      const reply = Promise.withResolvers()
+      let sends = 0
+      ipcMain.handle('desktop:git-notes-ask', () => { sends++; return reply.promise })
+      await clickByText('.git-diff-note-ask-form button', 'Confirm & Send')
+      await waitFor(() => sends, 'question sent')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe while sending a question')
+      await ui('window.__setTool("git")')
+      await until(question, 'restore pending question')
+      assert.equal(await ui('document.querySelector(".git-diff-note-ask-form button").disabled'), true)
+      reply.resolve({ result: 'sent' })
+      await until('!document.querySelector(".git-diff-note-ask-form")', 'close the remounted form on success')
+      await clickByText('.git-diff-note-actions button', 'Ask')
+      await until('document.querySelector(".git-diff-note-ask-form textarea")?.value === ""', 'sent text cleared')
       await clickByText('.git-diff-note-ask-form button', 'Cancel')
+      assert.equal(sends, 1, 'never repeat the question')
       assert.equal(stages, 1, 'never replay the write')
 
       await click('.git-diff-comment-edit')
@@ -1639,6 +1659,24 @@ ${point.missing}`)
       await ui('window.__setTool("git")')
       await until('document.querySelector(".git-diff")?.innerText.includes("replacement line")', 'changed diff')
       assert.equal(await ui('!!document.querySelector(".git-diff-comment-input")'), false, 'never attach an edit to changed content')
+
+      service.stage = originalStage
+      await click('.git-path-filter')
+      window.webContents.insertText('new')
+      await until('document.querySelectorAll(".git-entry").length === 2', 'filtered file list')
+      await click('.git-entry')
+      await ui('document.querySelectorAll(".git-entry")[1].setAttribute("data-second", "")')
+      await click('[data-second]', [process.platform === 'darwin' ? 'meta' : 'control'])
+      const marked = 'document.querySelectorAll(".git-entry-marked").length === 2'
+      await until(marked, 'two files marked')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe with marks')
+      await ui('window.__setTool("git")')
+      await until(marked, 'both marked files restored')
+      assert.equal(await ui('document.querySelector(".git-path-filter").value'), 'new')
+      await clickByText('.git-group[aria-label="Untracked"] button', 'Stage shown')
+      await until('document.querySelectorAll(".git-group[aria-label=Staged] .git-entry").length === 2', 'stage fresh matching entries')
+      assert.deepEqual(git(alpha, 'diff', '--cached', '--name-only').trim().split(/\r?\n/).sort(), ['b.txt', 'new.txt', 'new2.txt'])
     }
 
     async function checkSubscriptionRecovery() {

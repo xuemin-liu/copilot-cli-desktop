@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { JSX } from 'react'
 import type { GitDiffNote } from '../../main/git-diff-notes.js'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
@@ -40,8 +40,53 @@ export interface DiffCommentsProps {
   promptUnavailable?: string | undefined
 }
 
+/** A WSL note card can unmount and remount before its original IPC call settles.
+ * Keep a single submission per note and notify whichever editor is mounted now. */
+export function createNoteDrafts() {
+  const listeners = new Set<() => void>()
+  const notify = (): void => { for (const listener of listeners) listener() }
+  let asking: string | null = null
+  const questions = new Map<string, { text: string; sending: boolean }>()
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    asking: () => asking,
+    question: (id: string) => questions.get(id),
+    toggle(id: string) {
+      asking = asking === id ? null : id
+      notify()
+    },
+    edit(id: string, text: string) {
+      questions.set(id, { text, sending: questions.get(id)?.sending ?? false })
+      notify()
+    },
+    async submit(id: string, send: DiffNotesProps['onAsk']) {
+      const draft = questions.get(id)
+      if (!draft?.text.trim() || draft.sending) return
+      const pending = { text: draft.text, sending: true }
+      questions.set(id, pending)
+      notify()
+      let sent = false
+      try {
+        sent = await send(id, pending.text.trim())
+      } finally {
+        const current = questions.get(id)
+        if (sent && current === pending) {
+          questions.delete(id)
+          if (asking === id) asking = null
+        } else if (current) {
+          questions.set(id, { text: current.text, sending: false })
+        }
+        notify()
+      }
+    },
+  }
+}
+
 export interface DiffNotesProps {
-  drafts?: { asking: string | null; questions: Map<string, string> }
+  drafts?: ReturnType<typeof createNoteDrafts>
   items: readonly GitDiffNote[]
   refreshing?: boolean
   canAsk: boolean
@@ -66,28 +111,19 @@ function noteRangeLabel(note: GitDiffNote): string {
   return note.startLine === note.endLine ? `${prefix} ${note.startLine}` : `${prefix}s ${note.startLine}–${note.endLine}`
 }
 
-function NoteCard({ note, notes, asking, onToggleAsk }: {
+function NoteCard({ note, notes, drafts }: {
   note: GitDiffNote
   notes: DiffNotesProps
-  asking: boolean
-  onToggleAsk(): void
+  drafts: ReturnType<typeof createNoteDrafts>
 }): JSX.Element {
-  const [question, setQuestion] = useState(() => notes.drafts?.questions.get(note.id) ?? '')
-  const [sending, setSending] = useState(false)
-  const submit = async (): Promise<void> => {
-    const trimmed = question.trim()
-    if (!trimmed || sending || notes.refreshing || !notes.canAsk) return
-    setSending(true)
-    try {
-      const ok = await notes.onAsk(note.id, trimmed)
-      if (ok) {
-        notes.drafts?.questions.delete(note.id)
-        setQuestion('')
-        onToggleAsk()
-      }
-    } finally {
-      setSending(false)
-    }
+  const read = () => drafts.question(note.id)
+  const draft = useSyncExternalStore(drafts.subscribe, read, read)
+  const asking = useSyncExternalStore(drafts.subscribe, drafts.asking, drafts.asking) === note.id
+  const question = draft?.text ?? ''
+  const sending = draft?.sending ?? false
+  const onToggleAsk = (): void => drafts.toggle(note.id)
+  const submit = (): void => {
+    if (!notes.refreshing && notes.canAsk) void drafts.submit(note.id, notes.onAsk)
   }
   return (
     <span className={`git-diff-note${note.stale ? ' git-diff-note-stale' : ''}`} role="note" aria-label={`AI Note on ${noteRangeLabel(note)}`}
@@ -133,10 +169,7 @@ function NoteCard({ note, notes, asking, onToggleAsk }: {
           <textarea className="git-diff-comment-input" value={question} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
             aria-label={`Ask a question about ${noteRangeLabel(note)}`}
             placeholder="Ask why this is coded this way…"
-            onChange={event => {
-              notes.drafts?.questions.set(note.id, event.target.value)
-              setQuestion(event.target.value)
-            }}
+            onChange={event => drafts.edit(note.id, event.target.value)}
             onKeyDown={event => {
               if (event.key === 'Escape') { event.preventDefault(); onToggleAsk() }
               if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit() }
@@ -238,12 +271,8 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
     if (draft) draft.current = null
     setEditing(key)
   }
-  const [askingNoteId, setAskingNoteId] = useState<string | null>(() => notes?.drafts?.asking ?? null)
-  const toggleAsk = (id: string): void => {
-    const next = askingNoteId === id ? null : id
-    if (notes?.drafts) notes.drafts.asking = next
-    setAskingNoteId(next)
-  }
+  const [localDrafts] = useState(createNoteDrafts)
+  const noteDrafts = notes?.drafts ?? localDrafts
   // Context lines can take comments too. Invalidate the editor on any content change,
   // leaving the scroll container mounted for the same file, side and view.
   useLayoutEffect(() => {
@@ -356,8 +385,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
                 </span>
               )}
               {notes && lineNotes?.map(note => (
-                <NoteCard key={note.id} note={note} notes={notes} asking={askingNoteId === note.id}
-                  onToggleAsk={() => toggleAsk(note.id)} />
+                <NoteCard key={note.id} note={note} notes={notes} drafts={noteDrafts} />
               ))}
             </span>
           )
@@ -367,8 +395,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
         <div className="git-diff-notes-unanchored" role="region" aria-label="Unanchored AI notes">
           <p className="git-diff-comments-stale" role="status">AI notes whose code lines moved or are outside the current diff view:</p>
           {unanchoredNotes.map(note => (
-            <NoteCard key={note.id} note={note} notes={notes} asking={askingNoteId === note.id}
-              onToggleAsk={() => toggleAsk(note.id)} />
+            <NoteCard key={note.id} note={note} notes={notes} drafts={noteDrafts} />
           ))}
         </div>
       )}

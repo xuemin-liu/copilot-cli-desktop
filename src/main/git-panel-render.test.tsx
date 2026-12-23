@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { GitDiffView, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
+import { GitDiffView, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
@@ -1092,6 +1092,26 @@ test('Git selection maps rendered rows to both file sides and ignores metadata-o
     block: { end: 3, label: 'old lines 5–6, new lines 7–8' } })
   assert.equal(selectedDiffRows(rows, 2, 6)?.block?.label, 'old lines 6–19, new lines 7–35')
   assert.equal(selectedDiffRows(rows, 5, 5)?.block?.label, 'old line 19')
+})
+
+test('note submissions survive card replacement and only clear the version sent', async () => {
+  const drafts = createNoteDrafts()
+  drafts.toggle('one')
+  drafts.edit('one', 'first')
+  let finish!: (ok: boolean) => void
+  const sent = drafts.submit('one', () => new Promise(resolve => { finish = resolve }))
+  assert.equal(drafts.question('one')?.sending, true)
+  await drafts.submit('one', async () => assert.fail('duplicate send'))
+  drafts.edit('one', 'new text')
+  finish(true)
+  await sent
+  assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
+  assert.equal(drafts.asking(), 'one')
+  await drafts.submit('one', async () => false)
+  assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
+  await drafts.submit('one', async () => true)
+  assert.equal(drafts.question('one'), undefined)
+  assert.equal(drafts.asking(), null)
 })
 
 test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {

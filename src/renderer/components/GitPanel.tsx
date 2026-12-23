@@ -20,7 +20,7 @@ import type { AmendState } from './GitCommitBox.js'
 import { GitSyncBar } from './GitSyncBar.js'
 import { GitBranchList } from './GitBranchList.js'
 import type { GitSyncKind } from './GitSyncBar.js'
-import { GitDiffView, diffChangeSignature } from './GitDiffView.js'
+import { GitDiffView, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
 import { GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
 import type { DiffCommentAnchor, DiffCommentDraft, DiffCursor } from './GitDiffView.js'
@@ -902,7 +902,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [overviewOpen, setOverviewOpen] = useState(false)
   const [picked, setSelection] = useState<Selection | null>(null)
   const [filter, setFilter] = useState<{ repoId: string; value: string } | null>(null)
-  const [marks, setMarks] = useState<Marks | null>(null)
+  const [marked, setMarks] = useState<(Marks & { repoId: string }) | null>(null)
   const [status, setStatus] = useState<GitRepoStatusView | null>(null)
   const [statusRetry, setStatusRetry] = useState(0)
   const [statusError, setStatusError] = useState<RepoError | null>(null)
@@ -976,16 +976,17 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const repo = view ? pickRepo(view, storedRepo, shownRepo.current?.scope === shownScope ? shownRepo.current.relativePath : null) : null
   shownRepo.current = repo ? { scope: shownScope, relativePath: repo.relativePath } : shownRepo.current?.scope === shownScope ? shownRepo.current : null
   const repoId = repo?.id ?? null
-  const pathFilter = filter && filter.repoId === repoId ? filter.value : ''
   const visibleRepo = useRef(repoId)
   useLayoutEffect(() => { visibleRepo.current = repoId }, [repoId])
   const stateKey = repoId && (stateKeys?.key(repoId) ?? repoId)
+  const pathFilter = filter?.repoId === stateKey ? filter.value : ''
+  const marks = marked?.repoId === stateKey ? marked : null
   const selection = picked?.repoId === stateKey ? picked : null
   // Retain unfinished edits for this selection across WSL subscription changes.
   // A different workspace, repository, file, side or diff mode gets fresh editors.
   const drafts = useMemo(() => ({
     comment: { current: null as DiffCommentDraft | null },
-    notes: { asking: null as string | null, questions: new Map<string, string>() },
+    notes: createNoteDrafts(),
   }),
     [profileId, selectionKey, picked?.repoId, picked?.path, picked?.staged, wholeFile])
   const amending = !wsl && amend !== null && amend.repoId === repoId
@@ -1045,9 +1046,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setHeadCommit(null)
     setHooks(null)
     setPublish(null)
-    setMarks(null)
+    // WSL releases its subscription on hide. Only paths survive, never entry IDs.
+    if (!wsl) setMarks(null)
     setCursor(null)
-  }, [generation])
+  }, [generation, wsl])
   const currentBranches = branches && branches.repoId === repo?.id && branches.headOid === repo.headOid
     && branches.branch === repo.branch && branches.reload === branchReload ? branches : null
 
@@ -1078,8 +1080,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (currentStatus.truncated) return
     const staged = new Set(currentStatus.staged.map(entry => entry.path))
     const working = new Set(groupsOnSide(currentStatus, false).flat().map(entry => entry.path))
+    if (wsl) setMarks(current => {
+      if (!current || current.repoId !== stateKey) return current
+      const files = current.side === 'staged' ? staged : working
+      const paths = current.paths.filter(path => files.has(path))
+      return paths.length === current.paths.length ? current : paths.length ? { ...current, paths } : null
+    })
     setComments(current => pruneCommentBuckets(current, stateKey, (path, isStaged) => (isStaged ? staged : working).has(path)))
-  }, [currentStatus, stateKey])
+  }, [currentStatus, stateKey, wsl])
 
   // The diff of the selected file: reload on selection, on a changed list, and when the window regains focus.
   // Entry IDs change for the entire list. Keep the same editor while we revalidate this file.
@@ -1653,7 +1661,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const pickEntry = (entry: GitEntryView, staged: boolean, mode: MarkMode, list: readonly string[]): void => {
     if (!repoId || !stateKey) return
     setSelection({ repoId: stateKey, path: entry.path, staged })
-    setMarks(current => nextMarks(current, staged ? 'staged' : 'working', entry.path, list, mode))
+    setMarks(current => ({ repoId: stateKey, ...nextMarks(current?.repoId === stateKey ? current : null,
+      staged ? 'staged' : 'working', entry.path, list, mode) }))
     if (feedback?.area === 'diff') updateFeedback(repoId, { area: 'diff' })
   }
   // Two or more selected files on one side: the bar acts on them, and so does a row's own button when that row is one of them.
@@ -1666,7 +1675,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const conflictFiles = matching(currentStatus?.conflicted ?? [])
   const sideEntries = (side: MarkSide): GitEntryView[] => side === 'staged' ? stagedFiles : [...changedFiles, ...newFiles]
   const filterFiles = (value: string): void => {
-    setFilter(repoId && value ? { repoId, value } : null)
+    setFilter(stateKey && value ? { repoId: stateKey, value } : null)
     setMarks(null)
   }
   const markedNow = marks ? markedEntries(marks, marks.side, sideEntries(marks.side)) : []
@@ -1907,7 +1916,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {several.length > 0 && marks && (
                         <GitMarkedBar trashLabel={trashLabel} count={several.length} side={marks.side} discardable={marks.side === 'working' ? discardableOf(several).length : 0} disabled={writesLocked}
                           onChangeIndex={() => changeIndex(marks.side === 'staged' ? 'unstage' : 'stage', several)} onDiscard={() => discard(discardableOf(several))}
-                          onClear={() => setMarks(selection ? { side: selection.staged ? 'staged' : 'working', paths: [selection.path], anchor: selection.path } : null)} />
+                          onClear={() => setMarks(selection ? { repoId: selection.repoId, side: selection.staged ? 'staged' : 'working', paths: [selection.path], anchor: selection.path } : null)} />
                       )}
                       <EntryGroup title="Conflicts" entries={conflictFiles} codeOf={() => 'U'} staged={false} selection={selection} marked={null} multiple={false} onSelect={pickEntry}
                         rowAction={{ symbol: '✓', verb: 'Mark resolved:', disabled: writesLocked, run: entry => changeIndex('stage', [entry]) }} />
