@@ -234,8 +234,9 @@ export interface CopilotDesktopBridge {
     action: 'stop' | 'retry' | 'dismiss' | 'dismiss-ended',
     payload?: string,
   ): Promise<DesktopState>
-  configureAutomation(projectId:string,repository:string,template:'assigned-issue'|'default-ci',actors:string[],id?:string):Promise<void>
-  automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete'):Promise<void>
+  automationModels(cli: SessionCli): Promise<CliModelOption[]>
+  configureAutomation(projectId:string,repository:string,template:'assigned-issue'|'default-ci',actors:string[],id?:string,delivery?:import('../main/automation-delivery.js').IssueDelivery):Promise<void>
+  automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete',revision?:string):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
   deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
   /** Keep going for one Copilot tab (docs/keep-going.md). */

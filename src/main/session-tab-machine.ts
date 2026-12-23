@@ -13,10 +13,11 @@ export { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
 type WorktreeTab = Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>
 
 /** Shared by close confirmation and cleanup. Copilot can inherit launchWorktree even with an existing path.
- * Other CLIs have no session log to supply a dormant tab's folder, so keep their explicit path and ownership. */
+ * A pre-created delivery checkout, like a new other-CLI checkout, records its path and explicit ownership. */
 export function ownedSessionWorktree(tab: WorktreeTab): string | undefined {
   if (tab.sideChat || tab.remote) return
-  if (tab.cli) return tab.ownsLaunchWorktree ? tab.launchWorktreePath : undefined
+  if (tab.ownsLaunchWorktree) return tab.launchWorktreePath
+  if (tab.cli) return
   return tab.launchWorktree && !tab.launchWorktreePath ? tab.worktree?.path : undefined
 }
 

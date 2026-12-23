@@ -1,3 +1,4 @@
+import { validDelivery, type IssueDelivery } from './automation-delivery.js'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
@@ -6,13 +7,13 @@ import { readAutomationEvents,resolveAutomationActors,type AutomationActor,type 
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
 export class AutomationLaunchRefused extends Error {}
 
-export interface AutomationRule {id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
-export interface AutomationPreview {id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
+export interface AutomationRule {delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
+export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string):void;ready(projectId:string):boolean;
-  scopeKey(projectId:string):string|null;
-  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>;now?:()=>number}
+  scopeKey(projectId:string,delivery?:IssueDelivery):string|null;
+  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}>;now?:()=>number}
 const clean=(value:string,max:number):string=>{
   let result=redactDiagnosticText(value.replace(/[\p{Cf}\p{Cc}]/gu,' '))
   // Cutting a redaction placeholder in half can expand again on decode. Keep stored values bounded and idempotent.
@@ -68,31 +69,36 @@ export class WorkflowAutomations {
     if(paused)this.host.interrupt(projectId)
     this.host.changed()
   }
-  async configure(projectId:string,repository:string,template:AutomationTemplate,names:string[],id?:string):Promise<void>{
+  async configure(projectId:string,repository:string,template:AutomationTemplate,names:string[],id?:string,delivery?:IssueDelivery):Promise<void>{
+    if(delivery!==undefined&&(template!=='assigned-issue'||!validDelivery(delivery)))throw new Error('Invalid issue delivery settings')
     if(typeof projectId!=='string'||!projectId||projectId.length>200||!validGithubRepository(repository)||!['assigned-issue','default-ci'].includes(template))throw new Error('Invalid automation settings')
     const previous=id?this.rules().find(r=>r.id===id):undefined
-    const scopeKey=this.host.scopeKey(projectId)
+    const scopeKey=this.host.scopeKey(projectId,delivery)
     if(!scopeKey)throw new Error('Select a supported local project first')
     if(id&&!previous)throw new Error('Unknown automation rule')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     const actors=await resolveAutomationActors(this.host.api,template,names)
     const events=await readAutomationEvents(this.host.api,repository,template)
     if(this.stopped)return
-    if(this.host.scopeKey(projectId)!==scopeKey)throw new Error('Project settings changed; try again')
+    if(this.host.scopeKey(projectId,delivery)!==scopeKey)throw new Error('Project settings changed; try again')
     const current=previous?this.rules().find(r=>r.id===id):undefined
     if(previous&&current?.revision!==previous.revision)throw new Error('Rule changed; try again')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     if(previous)this.host.interrupt(previous.projectId)
-    this.saveRule({id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
+    this.saveRule({...(delivery?{delivery}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
       seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
   }
-  async setMode(id:string,mode:AutomationRule['mode']):Promise<void>{
+  async setMode(id:string,mode:AutomationRule['mode'],expectedRevision?:string):Promise<void>{
     if(!['off','preview','automatic'].includes(mode))throw new Error('Invalid rule mode')
     const rule=this.rules().find(r=>r.id===id);if(!rule)throw new Error('Unknown rule')
+    if((expectedRevision!==undefined||rule.delivery&&mode==='automatic')&&expectedRevision!==rule.revision)
+      throw new Error('Rule changed. Review it again before enabling automatic work.')
     const events=mode==='off'?[]:await this.read(rule)
     if(this.stopped)return
     const current=this.rules().find(r=>r.id===id)
     if(current?.revision!==rule.revision)throw new Error('Rule changed; try again')
+    if(mode==='automatic'&&rule.delivery&&this.host.scopeKey(rule.projectId,rule.delivery)!==rule.scopeKey)
+      throw new Error('Project settings changed. Edit and save this rule before enabling it.')
     this.saveRule({...current,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
     if(mode!=='automatic')this.host.interrupt(rule.projectId)
   }
@@ -127,7 +133,7 @@ export class WorkflowAutomations {
   private permitted(rule:AutomationRule,manual=false):boolean {
     if(this.stopped||this.failed)return false
     const current=this.rules().find(r=>r.id===rule.id)
-    return !this.stopped&&!this.failed&&!this.paused(rule.projectId)&&this.host.scopeKey(rule.projectId)===rule.scopeKey&&current?.revision===rule.revision&&(manual?current.mode!=='off':current.mode==='automatic')
+    return !this.stopped&&!this.failed&&!this.paused(rule.projectId)&&this.host.scopeKey(rule.projectId,rule.delivery)===rule.scopeKey&&current?.revision===rule.revision&&(manual?current.mode!=='off':current.mode==='automatic')
   }
   async tick():Promise<void>{
     if(this.stopped||this.busy||this.failed)return
@@ -141,14 +147,15 @@ export class WorkflowAutomations {
         if(this.stopped)return
         const current=this.rules().find(r=>r.id===rule.id)
         if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))continue
-        const updated={...current,seen:{...current.seen},health:current.mode as string}
+        const changed=current.delivery&&this.host.scopeKey(current.projectId,current.delivery)!==current.scopeKey
+        const updated={...current,seen:{...current.seen},health:changed?'Project settings changed. Edit and save the rule.':current.mode as string}
         for(const event of events){
           if(updated.seen[event.key]===event.version)continue
           if(!Object.hasOwn(updated.seen,event.key)&&event.at<updated.activatedAt){updated.seen[event.key]=event.version;continue}
           if(!Object.hasOwn(updated.seen,event.key)&&Object.keys(updated.seen).length>=1000){updated.health='source limit';break}
           if(!rule.actors.some(a=>a.id===event.actorId)){updated.seen[event.key]=event.version;continue}
           if(!this.retain(rule.projectId)){updated.health='history limit';break}
-          const preview:AutomationPreview={id:randomUUID(),ruleId:rule.id,revision:rule.revision,key:event.key,version:event.version,
+          const preview:AutomationPreview={...(rule.delivery?{delivery:rule.delivery}:{}),id:randomUUID(),ruleId:rule.id,revision:rule.revision,key:event.key,version:event.version,
             title:clean(event.title,120),summary:clean(`Matched ${rule.template}; allowed actor ${event.actorId}. ${event.body}`,2000),createdAt:this.now(),state:'preview'}
           this.savePreview(preview);updated.seen[event.key]=event.version
         }
@@ -256,7 +263,7 @@ export class WorkflowAutomations {
   private savePreview(p:AutomationPreview):void {this.db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(p.id,p.ruleId,p.revision,p.key,p.version,JSON.stringify(p));this.host.changed()}
   private ruleValue(value:string):AutomationRule {
     const r=JSON.parse(value) as AutomationRule
-    if(!r||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
+    if(!r||(r.delivery!==undefined&&(r.template!=='assigned-issue'||!validDelivery(r.delivery)))||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
       ||!['assigned-issue','default-ci'].includes(r.template)||!['off','preview','automatic'].includes(r.mode)||!Array.isArray(r.actors)||r.actors.length>10
       ||!r.actors.every(a=>Number.isSafeInteger(a.id)&&a.id>0&&typeof a.login==='string'&&/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(a.login)&&a.kind===(r.template==='assigned-issue'?'user':'app'))
       ||typeof r.scopeKey!=='string'||!/^[a-f0-9]{64}$/.test(r.scopeKey)||!r.seen||Object.keys(r.seen).length>1000||!Object.entries(r.seen).every(([k,v])=>k.startsWith('github/')&&k.length<=300&&/^[a-f0-9]{64}$/.test(v))
@@ -265,7 +272,9 @@ export class WorkflowAutomations {
   }
   private previewValue(value:string):AutomationPreview {
     const p=JSON.parse(value) as AutomationPreview
-    if(!p||!/^[-a-f0-9]{36}$/.test(p.id)||!/^[-a-f0-9]{36}$/.test(p.ruleId)||!/^[-a-f0-9]{36}$/.test(p.revision)||typeof p.key!=='string'||!p.key.startsWith('github/')||p.key.length>300||!/^[a-f0-9]{64}$/.test(p.version)
+    if(!p||(p.delivery!==undefined&&!validDelivery(p.delivery))
+      ||(p.deliveryBranch!==undefined&&(!p.delivery||typeof p.deliveryBranch!=='string'||!/^desktop-[a-z0-9-]{1,60}$/.test(p.deliveryBranch)))
+      ||!/^[-a-f0-9]{36}$/.test(p.id)||!/^[-a-f0-9]{36}$/.test(p.ruleId)||!/^[-a-f0-9]{36}$/.test(p.revision)||typeof p.key!=='string'||!p.key.startsWith('github/')||p.key.length>300||!/^[a-f0-9]{64}$/.test(p.version)
       ||typeof p.title!=='string'||p.title!==clean(p.title,120)||typeof p.summary!=='string'||p.summary!==clean(p.summary,2000)||!Number.isFinite(p.createdAt)
       ||(p.refusal!==undefined&&(typeof p.refusal!=='string'||p.refusal!==clean(p.refusal,300)))
       ||(p.waitUntil!==undefined&&!Number.isSafeInteger(p.waitUntil))

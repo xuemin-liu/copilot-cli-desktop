@@ -207,12 +207,22 @@ export async function codexAcceptsMcpOverride(
   overrides: string[],
   server: string,
   cwd: string,
-  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn } = {},
+  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn; requiredMeetingUrl?: string } = {},
 ): Promise<boolean> {
   const env = withCopilotPathAdditions(deps.env ?? process.env, resolution.pathAdditions)
   try {
-    await (deps.execFile ?? defaultExecFile)(resolution.command, [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server], { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
-    return true
+    const args = [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server]
+    if (deps.requiredMeetingUrl) args.push('--json')
+    const { stdout } = await (deps.execFile ?? defaultExecFile)(resolution.command, args, { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
+    if (!deps.requiredMeetingUrl) return true
+    // A disabled MCP server also exits successfully. Delivery needs the effective HTTP endpoint and host tools.
+    const config = JSON.parse(stdout)
+    const tools = ['meeting_start', 'meeting_next', 'meeting_round', 'meeting_propose_close', 'meeting_end',
+      'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish']
+    return config.name === server && config.enabled === true && !config.disabled_reason &&
+      config.transport?.type === 'streamable_http' && config.transport.url === deps.requiredMeetingUrl &&
+      tools.every(name => (config.enabled_tools == null || config.enabled_tools.includes(name)) &&
+        !config.disabled_tools?.includes(name))
   } catch {
     return false
   }

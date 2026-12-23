@@ -25,10 +25,13 @@ export interface ProjectSchedule extends ProjectScheduleInput {
 export class LaunchBlocked extends Error {}
 
 export function scheduledArgs(cli: SessionCli, occurrence: string, text: string, file: string): string[] {
+  return interactivePromptArgs(cli, '[Copilot CLI Desktop · scheduled · ' + occurrence + ']\n' + text, file)
+}
+
+export function interactivePromptArgs(cli: SessionCli, prompt: string, file: string): string[] {
   if (/\.(cmd|bat|ps1)$|(?:^|[\\/])(?:cmd|powershell|pwsh)(?:\.exe)?$/i.test(file)) {
     throw new LaunchBlocked('Install the CLI as a direct executable, without a shell shim.')
   }
-  const prompt = '[Copilot CLI Desktop · scheduled · ' + occurrence + ']\n' + text
   if (cli === 'copilot') return ['--interactive=' + prompt]
   if (cli === 'antigravity') return ['--prompt-interactive=' + prompt]
   return ['--', prompt]

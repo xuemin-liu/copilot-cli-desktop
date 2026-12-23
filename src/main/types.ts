@@ -58,7 +58,7 @@ export interface RestoredTab {
   launchWorktree?: boolean
   /** The linked worktree the session was started in, when it was. Checked again before every launch. */
   launchWorktreePath?: string
-  /** This other-CLI tab created the linked checkout. An existing checkout is never owned. */
+  /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
@@ -189,7 +189,7 @@ export interface DesktopSessionTab {
   /** The linked worktree of the project's repository the session was started in, selected or created from the new-session
    * dialog. Restarts and restores launch there again while it is still one of the project's worktrees. Saved. */
   launchWorktreePath?: string
-  /** This other-CLI tab created the linked checkout. An existing checkout is never owned. */
+  /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the

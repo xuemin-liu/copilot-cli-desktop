@@ -49,10 +49,11 @@ import { stopWindowsCloseSummaryProbes } from './session-close-summary-windows.j
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
-import { LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
+import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
+import { deliveryProfile, deliveryPrompt, validDelivery, validateDeliveryModel, type IssueDelivery } from './automation-delivery.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
-import type { AutomationEvent } from './workflow-automation-source.js'
+import { readAutomationEvents, type AutomationEvent } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
@@ -181,7 +182,7 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { CheckpointStore, clearCheckpointFolder } from './checkpoint-store.js'
 import { TurnCheckpoints } from './turn-checkpoints.js'
 import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-target.js'
-import { GitTrustStore } from './git-trust.js'
+import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
 import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
@@ -326,7 +327,7 @@ import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
-import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
+import { inspectSessionWorktree, listLinkedWorktrees, projectRepository, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
 import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
@@ -1605,7 +1606,15 @@ let automations:WorkflowAutomations|null=null
 let automationError:string|null=null
 let automaticPauseRequest=0
 const pendingAutomaticLaunches=new Map<string,number>()
-function automationScope(projectId:string):string|null {
+function automationScope(projectId:string, delivery?:IssueDelivery):string|null {
+  if (delivery) {
+    try {
+      if (shuttingDown()) return null
+      const { profile, snapshot } = projectTarget(projectId, delivery.cli)
+      deliveryProfile(profile, delivery)
+      return createHash('sha256').update(JSON.stringify(['deliver-pr', snapshot, delivery.cli, delivery.model, delivery.reasoningEffort])).digest('hex')
+    } catch { return null }
+  }
   const profile=desktopConfig.profiles.find(p=>p.id===projectId)
   if(!profile||profile.wsl||!isWorkflowCliVersion(state.resolution?.version)||!copilotCapabilities.toolAllowlist||shuttingDown())return null
   return createHash('sha256').update(JSON.stringify([profile.id,profile.path,profile.launch,desktopConfig.provider])).digest('hex')
@@ -1641,7 +1650,137 @@ function openAutomations():WorkflowAutomations {
   })
   automations=controller;automationError=null;controller.start();return controller
 }
-async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}> {
+async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
+  const {cli} = delivery
+  const original = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!original || original.wsl || original.general) throw new Error('Select a local repository')
+  const profile = deliveryProfile(original, delivery)
+  if (profile.wsl) throw new Error('Select a local repository')
+  if (cli === 'copilot') {
+    if (!isCopilotResolved() || copilotCapabilities.probeFailed || !copilotCapabilities.supportedOptions.includes('--interactive'))
+      throw new Error('Install Copilot CLI with interactive prompt support')
+    validatedLaunchArgs(profile.launch, null, true)
+    interactivePromptArgs(cli, '', resolvedCopilot().command)
+  } else {
+    const resolution = await otherCliResolution(cli, true)
+    if (!resolution.version || !guestMcp.url()) throw new Error('Check the selected CLI and Desktop meeting tools')
+    interactivePromptArgs(cli, '', resolution.command)
+    const help = await otherCliHelp(resolution)
+    checkedOtherCliArgs(cli, profile.otherCli?.[cli], help)
+    if (cli === 'antigravity' && !helpListsFlag(help ?? '', '--prompt-interactive'))
+      throw new Error('Antigravity needs interactive prompt support')
+    if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new Error('Review project trust in Claude Code first')
+  }
+  validateDeliveryModel(profile, delivery, await getModelCatalog(cli))
+  return profile
+}
+
+async function prepareIssueSkills(cli: SessionCli) {
+  if (!shouldProvisionCliSkills(cli)) throw new Error('Delivery skills unavailable')
+  await provisionPrWorkflowSkillsForCli(cli, bundledPrWorkflows().tools)
+}
+
+async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean) {
+  const {projectId, repository} = rule
+  const {cli} = delivery
+  const runner = await meetingGitRunner()
+  const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
+  if (!runner || rule.template !== 'assigned-issue' || !current()) throw new AutomationLaunchRefused('Issue delivery is unavailable')
+  const prompt = deliveryPrompt(cli, repository, event.key, event.head)
+  const snapshot = {repository, headRepository:repository, branch:event.branch, head:event.head, base:event.head,
+    open:true, checks:'absent' as const, feedback:[]}
+  let profile: Awaited<ReturnType<typeof checkIssueDelivery>>
+  try {
+    profile = await checkIssueDelivery(projectId, delivery)
+    assertSavedTabCapacity(projectId)
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Session tab limit reached')
+    await prepareIssueSkills(cli)
+  } catch {
+    throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, workspace permissions and tab capacity')
+  }
+  const verify = async (cwd:string, branch:string) => {
+    await verifyWorkflowCheckout(cwd, {...snapshot, branch}, runner, gitTrustStore())
+    // Match native delivery's single fetch and push requirement, even with an explicit pushurl.
+    for (const flags of [[], ['--push']]) {
+      const result = await runner.run({cwd, kind:'read', args:['remote','get-url',...flags,'--all','origin'], timeoutMs:15_000, maxStdoutBytes:4096})
+      const urls = result.stdout.toString('utf8').trim().split(/\r?\n/)
+      if (result.exitCode !== 0 || result.stdoutTruncated || result.cancelled || result.timedOut ||
+          urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected origin destination')
+    }
+  }
+  // Trust is granted per checkout. A new worktree has no approval for shared Git settings,
+  // even if the person already reviewed those settings in the main checkout.
+  const shared = await projectRepository(profile.path).then(repo => repo
+    ? scanRepoConfig(runner, repo.root, undefined, undefined, 'shared') : null).catch(() => null)
+  if (!shared) throw new AutomationLaunchRefused('Cannot check the shared Git settings for this project')
+  if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
+  try { await verify(profile.path, event.branch) }
+  catch { throw new AutomationLaunchRefused('Check Git trust, one fetch and one push URL on origin, and the clean, current default branch') }
+  if (cli === 'codex') {
+    const args = await otherCliResolution(cli, true)
+      .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
+      .catch(() => [])
+    if (!args.length) throw new AutomationLaunchRefused('Check Codex MCP settings. Enable copilot-meeting and allow Desktop’s HTTP address and review tools.')
+  }
+  if (cli === 'antigravity') {
+    const url = guestMcp.url()
+    if (!url || !await configureAntigravityMeetingMcp(url).catch(() => false)) {
+      throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.')
+    }
+  }
+  // Meetings use the workspace's full reviewer configuration, including an explicitly empty override.
+  const workspace = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!workspace) throw new AutomationLaunchRefused('Select an existing local workspace')
+  const settings = reviewSettings(workspace)
+  const problem = await meetingPreflight(workspace, false)
+  if (problem) throw new AutomationLaunchRefused(problem)
+  const latest = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!latest || reviewSettings(latest) !== settings) throw new AutomationLaunchRefused('Reviewer settings changed. Try again.')
+  if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
+  if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  if (cli === 'copilot') pendingSessionCreations++
+  pendingAutomaticLaunches.set(projectId,(pendingAutomaticLaunches.get(projectId)??0)+1)
+  // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
+  try {
+    const title = 'Fix issue #' + event.key.split('/').at(-1)
+    const branch = worktreeNameFor(title)
+    const path = await createOtherCliWorktree(branch, {
+      cwd:profile.path, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
+    }, gitTrustStore())
+    let consumed = false
+    const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
+      if (consumed || !current() || !sameRealPath(path, options.cwd)) throw new LaunchBlocked('Issue delivery cancelled')
+      consumed = true
+      return interactivePromptArgs(cli, prompt, file)
+    })
+    const checkSwitch = async (cwd:string) => {
+      if (!current() || !sameRealPath(path, cwd) || sameRealPath(profile.path,cwd)) throw new Error('Issue checkout changed')
+      const linked = await resolveLinkedWorktree(profile.path, cwd)
+      if (linked?.branch !== branch) throw new Error('Issue branch changed')
+      await verify(cwd, branch)
+    }
+    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template)
+    if (!events.some(e => e.key===event.key && e.version===event.version && e.actorId===event.actorId && e.head===event.head && e.branch===event.branch))
+      throw new Error('Issue assignment or base changed')
+    await createSessionTab(profile, 'new', null, [], null, title, {
+      ...(cli==='copilot'?{}:{cli}), scheduledSpawn, issueDelivery:true, worktreePath:path, authorizeAutomatic:current, checkSwitch,
+    })
+    if (!consumed) throw new Error('Issue session did not start')
+    return {deliveryBranch:branch}
+  } catch (error) {
+    if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
+    throw error
+  } finally {
+    if (cli === 'copilot') pendingSessionCreations--
+    const count=(pendingAutomaticLaunches.get(projectId)??1)-1
+    if(count>0)pendingAutomaticLaunches.set(projectId,count)
+    else pendingAutomaticLaunches.delete(projectId)
+  }
+}
+
+async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean) {
+  if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized)
   const profile=desktopConfig.profiles.find(p=>p.id===rule.projectId),runner=await meetingGitRunner()
   const versionRefusal=automaticWorkVersionRefusal(state.resolution?.version)
   if(versionRefusal)throw new AutomationLaunchRefused(versionRefusal)
@@ -4174,7 +4313,7 @@ async function startSessionTab(
   titleOverride: string | null = null,
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
-  sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+  sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; issueDelivery?: true; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
     newWorktree?: true
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
@@ -4285,6 +4424,8 @@ async function startSessionTab(
       }, plan.env)
       if (desktopEnvironment) plan.env = desktopEnvironment
     }
+    if (sideOptions.issueDelivery && (!plan.env.COPILOT_DESKTOP_MEETING_HELPER || skillProvisioningFailed.has('copilot')))
+      throw new Error('Desktop meeting tools or delivery skills unavailable')
     if (sideOptions.checkSwitch) await sideOptions.checkSwitch(plan.cwd)
   } catch (error) {
     await sessionTools?.bridge.dispose()
@@ -4349,6 +4490,7 @@ async function startSessionTab(
       canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
       ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
       ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
+      ...(sideOptions.issueDelivery ? { ownsLaunchWorktree: true as const } : {}),
       autoTitle,
     }, desktopConfig.maxSessionTabs)
     onCreated?.(id, session)
@@ -4610,7 +4752,7 @@ async function antigravityMeetingTabTag(clientPort: number, serverPort: number):
  * Flags that point a Claude Code or Codex tab at the meeting tools by its tagged address. They name the server the setup
  * guide names, so they take the place of the person's own entry for this process only. Antigravity reads one shared file.
  */
-async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: AgentCliResolution, cwd: string): Promise<string[]> {
+async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: AgentCliResolution, cwd: string, issueDelivery = false): Promise<string[]> {
   const url = guestMcp.url()
   if (url === null) return []
   const tagged = `${url}?tab=${tag}`
@@ -4619,7 +4761,7 @@ async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: Agent
     // override merges into the person's own entry, which may be one Codex cannot take a `url` with (a stdio server):
     // then the tab keeps that entry and starts as before, only without the meeting shown on it.
     const override = ['-c', `mcp_servers.${GUEST_MCP_SERVER_NAME}.url=${tagged}`]
-    if (await codexAcceptsMcpOverride(resolution, override, GUEST_MCP_SERVER_NAME, cwd)) return override
+    if (await codexAcceptsMcpOverride(resolution, override, GUEST_MCP_SERVER_NAME, cwd, issueDelivery ? { requiredMeetingUrl: tagged } : {})) return override
     await writeAppLog(`Codex's own ${GUEST_MCP_SERVER_NAME} entry cannot take the desktop's address; the tab keeps it.`).catch(() => {})
     return []
   }
@@ -4968,7 +5110,7 @@ async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { scheduledSpawn?: typeof spawnNodePty; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
   continuation: string | null = null,
 ): Promise<DesktopState> {
@@ -5025,8 +5167,14 @@ async function startOtherCliTab(
         cwd = linked.root
         worktreeRoot = cwd
       }
-      configArgs = [...configArgs, ...conversationProcessArgs(cli, cli === 'claude' ? null : await otherCliHelp(resolution)),
-        ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
+      const meetingArgs = await otherCliMeetingArgs(cli, meetingTag, resolution, cwd, options.issueDelivery)
+      if (options.issueDelivery) {
+        const url = guestMcp.url()
+        if (!url || skillProvisioningFailed.has(cli) ||
+          !(cli === 'antigravity' ? await configureAntigravityMeetingMcp(url) : meetingArgs.length))
+          throw new Error('Desktop meeting tools or delivery skills unavailable')
+      }
+      configArgs = [...configArgs, ...conversationProcessArgs(cli, cli === 'claude' ? null : await otherCliHelp(resolution)), ...meetingArgs]
     }
     inlineCodex = await supportsCodexInline(resolution)
     if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
@@ -5103,7 +5251,7 @@ async function startOtherCliTab(
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
       canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
-      ...(createdName ? { ownsLaunchWorktree: true as const } : {}),
+      ...(createdName || options.issueDelivery ? { ownsLaunchWorktree: true as const } : {}),
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
       ...(side ? {
@@ -11604,7 +11752,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
   const log = (message: string): void => { void writeAppLog(message).catch(() => {}) }
   worktreeCleanupQueue = worktreeCleanupQueue.then(async () => {
     if (shuttingDown() || await openTabUsesFolder(folder)) return
-    if (tab.cli) {
+    if (tab.ownsLaunchWorktree) {
       // Dormant tabs may only have a saved path. Verify it still names a linked checkout of this project.
       const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
       const linked = profile && !profile.wsl && await resolveLinkedWorktree(profile.path, folder)
@@ -12314,6 +12462,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     privateOverrides: candidate.privateOverrides === true,
     launchWorktree: !profile.wsl && !candidate.sideChat && (candidate.launchWorktree ?? profile.launch.worktree === true),
     ...(candidate.launchWorktreePath && !candidate.sideChat ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
+    ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { ownsLaunchWorktree: true as const } : {}),
     // A saved tab from an older release has no flag; one still titled with the project's name was never renamed.
     autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
     renamePending: candidate.renamePending === true,
@@ -16487,18 +16636,30 @@ ipcMain.handle('desktop:followup-pause', (event,id:unknown):void=>{
   if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
   followups.pause(id);broadcastState()
 })
-ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repository:unknown,template:unknown,names:unknown,id:unknown):Promise<void>=>{
+ipcMain.handle('desktop:automation-models', (event, cli:unknown) => {
+  assertTrustedIpcSender(event)
+  if (!SESSION_CLIS.includes(cli as SessionCli)) throw new Error('Unknown CLI')
+  return getModelCatalog(cli as SessionCli)
+})
+ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repository:unknown,template:unknown,names:unknown,id:unknown,delivery:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
   if(typeof projectId!=='string'||typeof repository!=='string'||!['assigned-issue','default-ci'].includes(String(template))||!Array.isArray(names)||!names.every(n=>typeof n==='string')||(id!==undefined&&typeof id!=='string'))throw new Error('Invalid automation settings')
-  await openAutomations().configure(projectId,repository,template as 'assigned-issue'|'default-ci',names,id as string|undefined);broadcastState()
+  if (delivery !== undefined) {
+    if (!validDelivery(delivery) || template !== 'assigned-issue') throw new Error('Invalid issue delivery settings')
+    await checkIssueDelivery(projectId, delivery)
+  }
+  await openAutomations().configure(projectId,repository,template as 'assigned-issue'|'default-ci',names,id as string|undefined,delivery);broadcastState()
 })
-ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown):Promise<void>=>{
+ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
   if(typeof id!=='string'||!isValidSessionId(id)||!['off','preview','automatic','start','delete'].includes(String(action)))throw new Error('Invalid automation action')
   const controller=openAutomations()
   if(action==='start')await controller.startPreview(id)
   else if(action==='delete')await controller.remove(id)
-  else await controller.setMode(id,action as 'off'|'preview'|'automatic')
+  else {
+    if (typeof revision !== 'string') throw new Error('Review the current rule before changing its mode')
+    await controller.setMode(id,action as 'off'|'preview'|'automatic',revision)
+  }
   broadcastState()
 })
 ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
