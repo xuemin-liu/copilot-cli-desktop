@@ -1,5 +1,5 @@
-import {useEffect,useState,type JSX} from 'react'
-import {deliveryEfforts, deliverySettings, type IssueDelivery} from '../../main/automation-delivery.js'
+import {useEffect,useReducer,useState,type JSX} from 'react'
+import {deliveryEfforts, deliverySettings, requiresMergeApproval, type IssueDelivery} from '../../main/automation-delivery.js'
 import {SESSION_CLIS, sessionCliLabel, type SessionCliChoice} from '../../main/session-cli.js'
 import {schedulePermissions} from '../../main/project-schedule-policy.js'
 import type {CliModelOption} from '../../main/cli-model-catalog.js'
@@ -17,7 +17,18 @@ function previewHeading(preview:AutomationPreview):string {
 }
 
 function deliveryDescription(choice:IssueDelivery) {
-  return ['deliver-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort'].join(' · ')
+  return ['deliver-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort',
+    requiresMergeApproval(choice)?'Separate merge approval required':'May merge after reviews and checks'].join(' · ')
+}
+
+type DeliveryDraft = {enabled:boolean;choice:IssueDelivery}
+const newDelivery:DeliveryDraft={enabled:false,choice:{cli:SESSION_CLIS[0],model:'',reasoningEffort:'',requireMergeApproval:false}}
+
+// Keep the draft while the trigger or action hides the fields. Only submit it when enabled.
+export function deliveryDraft(state:DeliveryDraft,action:'reset'|'investigate'|'deliver-pr'|IssueDelivery):DeliveryDraft {
+  if(action==='reset')return newDelivery
+  if(typeof action==='string')return {...state,enabled:action==='deliver-pr'}
+  return {enabled:true,choice:{...action,requireMergeApproval:requiresMergeApproval(action)}}
 }
 
 export function DeliveryFields({choice,profile,models,available,onChange}:{
@@ -29,7 +40,7 @@ export function DeliveryFields({choice,profile,models,available,onChange}:{
   return <>
     <label>CLI<select value={choice.cli} onChange={e=>{
       const cli=SESSION_CLIS.find(c=>c===e.target.value)
-      if(cli)onChange({cli,model:'',reasoningEffort:''})
+      if(cli)onChange({...choice,cli,model:'',reasoningEffort:''})
     }}>
       {SESSION_CLIS.map(cli=>{
         const unavailable=available.find(c=>c.cli===cli)?.error
@@ -47,6 +58,13 @@ export function DeliveryFields({choice,profile,models,available,onChange}:{
       {efforts.map(e=><option key={e} value={e}>{e}</option>)}
     </select></label>}
     {profile&&<p>{current.model||'CLI default'} · {current.reasoningEffort||'default'} effort · {schedulePermissions(profile,choice.cli)}</p>}
+    <label className="workflow-review-consent">
+      <input type="checkbox" checked={requiresMergeApproval(choice)} onChange={e=>onChange({...choice,requireMergeApproval:e.target.checked})}/>
+      <span>Require separate merge approval</span>
+    </label>
+    <p>{requiresMergeApproval(choice)
+      ? 'The session stops before merging until you ask it to merge.'
+      : 'The session may merge the issue’s PR after reviews and checks pass, without asking you again.'}</p>
   </>
 }
 
@@ -58,7 +76,9 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   const [project,setProject]=useState(profiles[0]?.id??''),[repository,setRepository]=useState(''),[template,setTemplate]=useState<'assigned-issue'|'default-ci'>('assigned-issue'),[actors,setActors]=useState('')
   const [failure,setFailure]=useState<string|null>(null),[pending,setPending]=useState(false),[limit,setLimit]=useState(30)
   const [editing,setEditing]=useState<string|undefined>(undefined)
-  const [delivery,setDelivery]=useState<IssueDelivery>()
+  const [draft,setDelivery]=useReducer(deliveryDraft,newDelivery)
+  const delivery=draft.enabled?draft.choice:undefined
+  const resetEditor=()=>{setEditing(undefined);setDelivery('reset')}
   const [models,setModels]=useState<CliModelOption[]>([])
   const [available,setAvailable]=useState<SessionCliChoice[]>([])
   const selectedProject=resolveAutomationProject(profiles,project,editing!==undefined)
@@ -82,32 +102,32 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
     <p>Pause applies to schedules, task follow-ups and rule-created work, including tray sessions. Resume establishes a fresh baseline.</p>
     <label>Project<select value={selectedProject} onChange={event=>setProject(event.target.value)}>{editing!==undefined&&!selectedProject&&<option value="" disabled>Choose a project</option>}{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
     <button type="button" disabled={pending||!selectedProject} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!pausedProjects.includes(selectedProject),selectedProject))}>{pausedProjects.includes(selectedProject)?'Resume project':'Pause project'}</button>
-    <form onSubmit={event=>{event.preventDefault();if(!selectedProject)return;run(async()=>{await window.copilotDesktop.configureAutomation(selectedProject,repository,template,actors.split(/[\s,]+/).filter(Boolean),editing,delivery);setEditing(undefined)})}}>
+    <form onSubmit={event=>{event.preventDefault();if(!selectedProject)return;run(async()=>{await window.copilotDesktop.configureAutomation(selectedProject,repository,template,actors.split(/[\s,]+/).filter(Boolean),editing,delivery);resetEditor()})}}>
       <label>GitHub repository<input required value={repository} placeholder="owner/repository" onChange={event=>setRepository(event.target.value)} /></label>
-      <label>Trigger<select value={template} onChange={event=>{setTemplate(event.target.value as typeof template);setDelivery(undefined)}}><option value="assigned-issue">New issue assigned to my GitHub account</option><option value="default-ci">Failed default-branch CI check</option></select></label>
+      <label>Trigger<select value={template} onChange={event=>{setTemplate(event.target.value as typeof template);setDelivery('investigate')}}><option value="assigned-issue">New issue assigned to my GitHub account</option><option value="default-ci">Failed default-branch CI check</option></select></label>
       <label>{template==='assigned-issue'?'Allowed assigner logins':'Allowed GitHub app slugs'}<input required value={actors} onChange={event=>setActors(event.target.value)} placeholder={template==='assigned-issue'?'teammate, trusted-bot[bot]':'github-actions'} /></label>
       {template==='assigned-issue'&&<label>Action<select value={delivery?'deliver-pr':'investigate'} onChange={event=>{
-        setDelivery(event.target.value==='deliver-pr'?{cli:SESSION_CLIS[0],model:'',reasoningEffort:''}:undefined)
+        setDelivery(event.target.value==='deliver-pr'?'deliver-pr':'investigate')
       }}>
         <option value="investigate">Investigate (read-only)</option>
         <option value="deliver-pr">Fix issue with deliver-pr</option>
       </select></label>}
       {delivery&&<DeliveryFields choice={delivery} profile={profile} models={models} available={available} onChange={setDelivery}/>}
       <p>Preview starts nothing. {delivery?
-        'Automatic and Start open an interactive session in a separate worktree. It can edit, test, push and open a PR. Review permission prompts in the tab. Pause prevents new starts and leaves delivery tabs open. Merging requires separate approval.':
+        'Automatic and Start open an interactive session in a separate worktree. It can edit, test, push and open a PR. Review permission prompts in the tab. Pause prevents new starts and leaves delivery tabs open.':
         'Automatic and Start run a read-only Copilot investigation in a dedicated worktree. Two workers per project, ten minutes per turn.'}</p>
       <p>Three starts per day and ten per rule. Model costs are not capped.</p>
       <button disabled={pending||!selectedProject||!!(delivery&&(profile?.general||available.find(c=>c.cli===cli)?.error))} type="submit">{editing?'Save changes in Preview':'Create Preview rule'}</button>
-      {editing&&<button type="button" onClick={()=>setEditing(undefined)}>Cancel editing</button>}
+      {editing&&<button type="button" onClick={resetEditor}>Cancel editing</button>}
     </form>
     <ul>{rules.map(rule=><li key={rule.id}><strong>{rule.repository} · {rule.template}</strong><p>{rule.delivery?deliveryDescription(rule.delivery):'Read-only investigation'}</p>
       {rule.delivery&&<p>Writable session · may push and open a PR. Pause leaves opened tabs running.</p>}
       <p>{rule.mode}{rule.health!==rule.mode?' · '+rule.health:''} · {rule.launches}/10 starts · actors: {rule.actors.map(a=>a.login).join(', ')}</p>
-      <button disabled={pending} type="button" onClick={()=>{setEditing(rule.id);setDelivery(rule.delivery);setProject(resolveAutomationProject(profiles,rule.projectId,true));setRepository(rule.repository);setTemplate(rule.template);setActors(rule.actors.map(a=>a.login).join(', '))}}>Edit rule</button>
+      <button disabled={pending} type="button" onClick={()=>{setEditing(rule.id);setDelivery(rule.delivery??'reset');setProject(resolveAutomationProject(profiles,rule.projectId,true));setRepository(rule.repository);setTemplate(rule.template);setActors(rule.actors.map(a=>a.login).join(', '))}}>Edit rule</button>
       <button disabled={pending||rule.mode==='off'} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(rule.id,'off',rule.revision))}>Off</button>
       <button disabled={pending||rule.mode==='preview'} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(rule.id,'preview',rule.revision))}>Preview</button>
       <button disabled={pending||rule.mode==='automatic'} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(rule.id,'automatic',rule.revision))}>Enable Automatic for new events</button>
-      <button disabled={pending} type="button" onClick={()=>{if(window.confirm(`Delete the rule for ${rule.repository}? Its previews go with it. Sessions it started are kept.`))run(async()=>{await window.copilotDesktop.automationAction(rule.id,'delete');if(editing===rule.id)setEditing(undefined)})}}>Delete rule</button>
+      <button disabled={pending} type="button" onClick={()=>{if(window.confirm(`Delete the rule for ${rule.repository}? Its previews go with it. Sessions it started are kept.`))run(async()=>{await window.copilotDesktop.automationAction(rule.id,'delete');if(editing===rule.id)resetEditor()})}}>Delete rule</button>
       {rule.launches>=10&&<p role="status">This rule has used all 10 of its starts and starts nothing more. Delete it and create a new rule to continue.</p>}
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>

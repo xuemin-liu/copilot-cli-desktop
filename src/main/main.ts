@@ -50,7 +50,7 @@ import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
-import { deliveryProfile, deliveryPrompt, validDelivery, validateDeliveryModel, type IssueDelivery } from './automation-delivery.js'
+import { deliveryProfile, deliveryPrompt, deliveryScope, validDelivery, validateDeliveryModel, type IssueDelivery } from './automation-delivery.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import { investigationText, readAutomationEvents, type AutomationEvent } from './workflow-automation-source.js'
@@ -1612,7 +1612,7 @@ function automationScope(projectId:string, delivery?:IssueDelivery):string|null 
       if (shuttingDown()) return null
       const { profile, snapshot } = projectTarget(projectId, delivery.cli)
       deliveryProfile(profile, delivery)
-      return createHash('sha256').update(JSON.stringify(['deliver-pr', snapshot, delivery.cli, delivery.model, delivery.reasoningEffort])).digest('hex')
+      return createHash('sha256').update(JSON.stringify(deliveryScope(snapshot, delivery))).digest('hex')
     } catch { return null }
   }
   const profile=desktopConfig.profiles.find(p=>p.id===projectId)
@@ -1686,7 +1686,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   const runner = await meetingGitRunner()
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
   if (!runner || rule.template !== 'assigned-issue' || !current()) throw new AutomationLaunchRefused('Issue delivery is unavailable')
-  const prompt = deliveryPrompt(cli, repository, event.key, event.head)
+  const prompt = deliveryPrompt(delivery, repository, event.key, event.head)
   const snapshot = {repository, headRepository:repository, branch:event.branch, head:event.head, base:event.head,
     open:true, checks:'absent' as const, feedback:[]}
   let profile: Awaited<ReturnType<typeof checkIssueDelivery>>

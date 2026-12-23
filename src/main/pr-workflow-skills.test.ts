@@ -299,6 +299,7 @@ test('round-limit delivery requires completed minor-only coverage and a fresh me
   assert.match(delivery, /ordinary path requires approvals.*no outstanding valid findings/)
   assert.match(delivery, /verify the PR note and the `round-limit` outcome.*Proceed through steps 6 and 7/)
   assert.match(delivery, /Honor any stop-before-merge instruction/)
+  assert.match(delivery, /only an explicit request to deliver through merge in the fixed launch prompt authorizes merging the PR for that issue/)
   assert.match(delivery, /repository-required approvals are current.*required checks have passed/)
   assert.match(delivery, /after CI, immediately before merge.*Changed revisions, new feedback.*invalidate the handoff/)
 })
