@@ -403,7 +403,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
 
   const commandId = useRef(0)
   useEffect(() => () => { commandId.current++ }, [active, fileLocation, file?.revision])
-  const copyDisabled = wsl ? 'Copy file is available on the host only. WSL files are not supported.'
+  const copyDisabled = wsl && !file?.copyable ? 'Copy file requires a Windows-compatible WSL path and a file up to 50 MiB.'
     : !file?.copyable ? 'Copy file requires a local workspace file without links.'
     : failure || lastReadLocation.current !== fileLocation ? 'Reload the file before copying.' : null
   const command = (name: 'reveal' | 'open' | 'copy-path' | 'copy-file'): void => {
@@ -466,7 +466,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
         {findable && <button type="button" title="Find in this file (Ctrl+F)" onClick={openFind}>Find</button>}
         <button type="button" title="Read the file again" onClick={() => { setNotice(null); void load(true) }}>Reload</button>
         {file && <button type="button" title={file.path} onClick={() => command('copy-path')}>Copy path</button>}
-        {file && <button type="button" disabled={!!copyDisabled} title={copyDisabled ?? 'Copy this file for pasting into another app'}
+        {file && <button type="button" disabled={!!copyDisabled} title={copyDisabled ?? (wsl ? 'Copy a reference to this WSL file. Pasting may start the distribution.' : 'Copy this file for pasting into another app')}
           aria-description={copyDisabled ?? undefined}
           onMouseDown={event => event.preventDefault()} onClick={() => command('copy-file')}>Copy file</button>}
         {!wsl && file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
