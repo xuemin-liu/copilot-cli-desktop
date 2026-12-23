@@ -158,6 +158,7 @@ interface Harness {
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean | string): void
+  workflowNotice(message: string): void
   failNextTaskSave(): void
   setTemporaryReviewer(tabId: string): void
   canFollowUp(sessionId: string): boolean
@@ -963,6 +964,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             tabsState.tabs.find(t => t.id === tabId).cliVersion = typeof supported === 'string' ? supported : supported ? '1.0.105' : null;
             workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
           },
+          workflowNotice: operationNotice,
           failNextTaskSave() {
             const store = workflows(), original = store.submitted;
             store.submitted = function() { store.submitted = original; throw new Error('private-write-error') }
@@ -11193,7 +11195,11 @@ test('manual task controls adopt without input and replace only at an idle empty
   h.configureBinding(tab,7700,[7700]);await h.refreshRecords(tab)
   await writeFile(join(dirname(log),'inuse.7700.lock'),'');await h.refreshRecords(tab)
   h.enableTasks(tab,false)
+  h.workflowNotice('Review loop started for PR #42.')
   await h.request('desktop:task-create',tab,'Existing work',false)
+  const created = await h.request('desktop:get-state')
+  assert.equal(created.workflowError, null)
+  assert.equal(created.workflowNotice, 'Review loop started for PR #42.')
   let tasks=(await h.request('desktop:get-state')).workflowTasks!;const old=tasks[0]!
   assert.equal(old.outcome,'unknown');assert.equal(spawn.written.length,0)
   await assert.rejects(async()=>h.request('desktop:task-create',tab,'Duplicate',false),/state changed/)

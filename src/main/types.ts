@@ -408,6 +408,7 @@ export interface DesktopState {
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null
   workflowError?: string | null
+  workflowNotice?: string | null
   /** Runtime window placement, never persisted as session configuration. */
   poppedOutTabIds?: string[]
   windowSessionId?: string

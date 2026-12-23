@@ -9,9 +9,9 @@ import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followup
 import { ReviewPrForm, TaskFollowups } from './WorkflowFollowups.js'
 import { TieredReviewResults } from './TieredReviewResults.js'
 
-export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[],tabs=[],warnings=[],
+export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],defaults=[],tabs=[],warnings=[],
   profiles=[],activeProfileId, tieredReviewDefault, tieredReviews=[] }: {
-  tasks: readonly WorkflowTask[]; error?: string | null; followups?: readonly FollowupGrant[]
+  tasks: readonly WorkflowTask[]; error?: string | null; notice?: string | null; followups?: readonly FollowupGrant[]
   prPosts?: readonly import('../../main/types.js').PrPostView[]; defaults?: readonly FollowupDefault[]
   tabs?: readonly DesktopSessionTab[]; warnings?: readonly { tabId: string; message: string }[]
   profiles?: readonly WorkspaceProfile[]; activeProfileId?: string | null | undefined
@@ -25,7 +25,7 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
   const notices = warnings.filter(warning => known.some(tab => tab.id === warning.tabId))
   const selected=known.find(tab=>tab.id===sessionChoice)??known[0]
   const hasTieredWorkspace = profiles.some(profile => !profile.general && (profile.tieredReview?.tier ?? tieredReviewDefault?.tier ?? 'existing') !== 'existing')
-  if (!tasks.length && !error && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
+  if (!tasks.length && !error && !notice && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
   const finish = (id: string, action: TaskAction): void => {
     setFailure(null)
     void window.copilotDesktop.taskAction(id, action).catch(() => setFailure('The task could not be updated. Try again.'))
@@ -80,7 +80,9 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
       {['completed','cancelled'].includes(task.outcome)&&<button type="button" title="Deletes only this local task record; sessions, files, worktrees and handoff evidence are kept" onClick={()=>{if(window.confirm(`Delete local task history for "${task.title}"? Its request copy and report history will be removed. Sessions, files, worktrees and handoff evidence are kept.`))finish(task.id,'delete')}}>Delete task history</button>}
     </li>)}</ul>
   return <details className="needs-you workflow-tasks"><summary>Tasks · {tasks.length}{notices.length > 0 ? ' · Check tracking' : ''}</summary>
-    {(error || failure) && <p role="status">{error || failure}</p>}
+    {failure && <p role="status">{failure}</p>}
+    {error && <p role="status">{error}</p>}
+    {notice && <p role="status">Last notice · {notice}</p>}
     {notices.map(({tabId, message}) => <p role="status" key={tabId}>
       <strong>{known.find(tab => tab.id === tabId)?.title}</strong> · {message}
     </p>)}

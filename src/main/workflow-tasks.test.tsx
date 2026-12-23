@@ -36,6 +36,14 @@ test('task details expose questions, validation revisions, host links and report
   } finally {store.close();await rm(dir,{recursive:true,force:true})}
 })
 
+test('workflow notices remain separate from later errors', () => {
+  const notice = 'Review loop started for PR #42.'
+  const markup = renderToStaticMarkup(<WorkflowTasks tasks={[]} notice={notice} error="Follow-up failed." />)
+  assert.match(markup, /role="status">Follow-up failed\.<\/p>/)
+  assert.match(markup, /role="status">Last notice · Review loop started for PR #42\.<\/p>/)
+  assert.match(renderToStaticMarkup(<WorkflowTasks tasks={[]} notice={notice} />), /Last notice/)
+})
+
 test('Tasks distinguish manual controls, excluded sessions and observed reporting failures across versions',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workflow-manual-ui-')),store=new WorkflowStore(join(dir,'tasks.sqlite'))
   try {

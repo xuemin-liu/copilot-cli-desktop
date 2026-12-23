@@ -104,6 +104,7 @@ export interface SidebarProps {
   tieredReviewDefault?: import('../../main/types.js').DesktopState['tieredReviewDefault']
   tieredReviews?: import('../../main/types.js').DesktopState['tieredReviews']
   workflowError?: string | null
+  workflowNotice?: string | null
   profiles: WorkspaceProfile[]
   tabs: DesktopSessionTab[]
   /** Open meetings show a chip on each session taking part. */
@@ -147,7 +148,7 @@ export function Sidebar({
   workflowAutomation={rules:[],previews:[]},workflowAutomaticPaused=false,workflowPausedProjects=[],workflowAutomationError,
   workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,keepGoing=[],schedules=[],
   workflowDeliveries = [], workflowDeliveryError,
-  taskWarnings = [], workflowTasks = [], workflowError,
+  taskWarnings = [], workflowTasks = [], workflowError, workflowNotice,
   tieredReviewDefault, tieredReviews = [],
   profiles,
   tabs,
@@ -675,7 +676,7 @@ export function Sidebar({
       </div>, document.body)}
 
       <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
-      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} warnings={taskWarnings} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
+      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} warnings={taskWarnings} notice={workflowNotice ?? null} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
         profiles={profiles.filter(p => !p.wsl)} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
       {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
         paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
