@@ -193,6 +193,34 @@ test('an expired date does not consume an eligible daily run after crossing the 
   }
 })
 
+test('a missed day cannot evict the previous session before the daily busy check', async t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'Pacific/Honolulu'
+  let paused = false, launches = 0
+  const store = new ProjectSchedules(':memory:', {
+    ...host, paused: () => paused,
+    busy: row => row.history.some(run => run.sessionId === 'restored'),
+    launch: async () => { launches++; return 'restored' },
+  })
+  t.after(() => store.close())
+  const first = Date.parse('2026-12-01T09:00-10:00')
+  store.create(daily, '', '', first - 60000)
+  await store.tick(first)
+  paused = true
+  for (let day = 1; day <= 19; day++) await store.tick(first + day * 86400000)
+  assert.equal(store.list()[0]!.history.at(-1)?.sessionId, 'restored')
+
+  paused = false
+  process.env.TZ = 'Pacific/Kiritimati'
+  await store.tick(Date.parse('2026-12-22T09:00+14:00'))
+  const row = store.list()[0]!
+  assert.equal(launches, 1)
+  assert.equal(row.history.length, 20)
+  assert.equal(row.history[0]?.result, 'Previous session still busy or idle state unknown')
+  assert.equal(row.history[1]?.result, 'Missed time')
+  assert.equal(row.next, Date.parse('2026-12-23T09:00+14:00'))
+})
+
 test('resuming a daily schedule compares the current local deadline before skipping', t => {
   restoreZoneAfter(t)
   process.env.TZ = 'America/New_York'

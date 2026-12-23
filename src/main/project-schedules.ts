@@ -221,9 +221,10 @@ export class ProjectSchedules {
           continue
         }
         const upcoming = advance(row, now)
+        // Recording a missed day can evict the only ID identifying a restored session.
         const skip = now - row.next > SCHEDULE_LATE_MS ? 'Missed time'
           : this.host.paused(row.projectId) ? 'Automatic work paused'
-          : this.host.busy(row) ? 'Previous session still busy or idle state unknown' : null
+          : this.host.busy(resolved) ? 'Previous session still busy or idle state unknown' : null
         const run: LaunchRecord = { id: randomUUID(), at: now, result: skip ?? 'Launching' }
         const history = [run, ...row.history].slice(0, SCHEDULE_KEPT_OCCURRENCES)
         if (skip) {
