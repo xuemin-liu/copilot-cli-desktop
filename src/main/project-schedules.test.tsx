@@ -221,7 +221,7 @@ test('a missed day cannot evict the previous session before the daily busy check
   assert.equal(row.next, Date.parse('2026-12-23T09:00+14:00'))
 })
 
-test('a restored daily session stays identifiable after a missed day trims history and SQLite reopens', async t => {
+for (const runs of [1, 2, 20]) test(`daily busy check survives a missed day and SQLite reopen with ${runs} prior launches`, async t => {
   restoreZoneAfter(t)
   const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
   const file = join(dir, 'history.sqlite')
@@ -229,7 +229,7 @@ test('a restored daily session stays identifiable after a missed day trims histo
   const nine = Date.parse('2026-12-22T09:00+14:00')
   const history = Array.from({ length: 20 }, (_, i) => ({
     id: String(i), at: first + (19 - i) * 86400000,
-    ...(i === 19 ? { result: 'Session opened', sessionId: 'restored' } : { result: 'Automatic work paused' }),
+    ...(i >= 20 - runs ? { result: 'Session opened', sessionId: 'session-' + (20 - i) } : { result: 'Automatic work paused' }),
   }))
   const db = new DatabaseSync(file)
   db.exec('CREATE TABLE schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
@@ -242,12 +242,12 @@ test('a restored daily session stays identifiable after a missed day trims histo
   process.env.TZ = 'Pacific/Kiritimati'
   await initial.tick(nine - 1000)
   assert.equal(initial.list()[0]!.history[0]?.result, 'Missed time')
-  assert.ok(initial.list()[0]!.history.every(run => !run.sessionId))
+  assert.ok(initial.list()[0]!.history.every(run => run.sessionId !== 'session-1'))
   initial.close()
 
   let busy = true, launches = 0
   const reopened = new ProjectSchedules(file, {
-    ...host, busy: row => busy && scheduleSessionIds(row).includes('restored'),
+    ...host, busy: row => busy && scheduleSessionIds(row).includes('session-1'),
     launch: async () => { launches++; return 'new-session' },
   })
   t.after(() => { reopened.close(); rmSync(dir, { recursive: true, force: true }) })
@@ -257,7 +257,8 @@ test('a restored daily session stays identifiable after a missed day trims histo
   busy = false
   await reopened.tick(nine + 86400000)
   assert.equal(launches, 1)
-  assert.deepEqual(scheduleSessionIds(reopened.list()[0]!), ['new-session'])
+  const previous = Array.from({ length: runs }, (_, i) => 'session-' + (runs - i))
+  assert.deepEqual(reopened.list()[0]!.recentSessionIds, ['new-session', ...previous].slice(0, 20))
   assert.equal(reopened.list()[0]!.history.length, 20)
 })
 

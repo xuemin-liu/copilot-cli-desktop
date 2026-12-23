@@ -20,8 +20,8 @@ export interface ProjectSchedule extends ProjectScheduleInput {
   next: number | null
   // Local calendar date encoded as UTC midnight, paired with the instant it resolved to.
   dailySlot?: { date: number; at: number }
-  // The last known daily session can outlive all 20 displayed history entries.
-  lastSessionId?: string
+  // Skips displace history entries but should not displace IDs used to recognize restored tabs.
+  recentSessionIds?: string[]
   status: 'active' | 'paused' | 'held' | 'finished' | 'launching'
   history: LaunchRecord[]
 }
@@ -29,9 +29,13 @@ export interface ProjectSchedule extends ProjectScheduleInput {
 export class LaunchBlocked extends Error {}
 
 export function scheduleSessionIds(row: ProjectSchedule): string[] {
-  const ids = row.history.flatMap(run => run.sessionId ?? [])
-  if (row.lastSessionId && !ids.includes(row.lastSessionId)) ids.push(row.lastSessionId)
-  return ids
+  const ids = new Set<string>()
+  // History is newest first and may include launches written by an older version.
+  for (const run of row.history) if (run?.sessionId) ids.add(run.sessionId)
+  if (Array.isArray(row.recentSessionIds)) {
+    for (const id of row.recentSessionIds) if (typeof id === 'string' && id) ids.add(id)
+  }
+  return [...ids].slice(0, SCHEDULE_KEPT_OCCURRENCES)
 }
 
 export function scheduledArgs(cli: SessionCli, occurrence: string, text: string, file: string): string[] {
@@ -154,10 +158,8 @@ export class ProjectSchedules {
         // Leave unreadable records on disk, outside the timer and the schedule dialog.
         if (typeof stored?.id !== 'string' || !stored.id || stored.id !== record.id) continue
         if (!stored.timing || typeof stored.timing !== 'object') continue
-        // An older writer may have recorded a newer session only in history.
         if (stored.timing.kind === 'daily' && Array.isArray(stored.history)) {
-          const latest = stored.history.find(run => run?.sessionId)?.sessionId
-          if (latest) stored.lastSessionId = latest
+          stored.recentSessionIds = scheduleSessionIds(stored)
         }
         const row = resolveDaily(stored) ?? stored
         if (row.status === 'launching') {
@@ -261,7 +263,7 @@ export class ProjectSchedules {
         if (this.closed) return
         if (this.rows.get(row.id) === claim) {
           const completed = { ...claim, status, history: [result, ...history.slice(1)] }
-          if (row.timing.kind === 'daily' && result.sessionId) completed.lastSessionId = result.sessionId
+          if (row.timing.kind === 'daily' && result.sessionId) completed.recentSessionIds = scheduleSessionIds(completed)
           this.save(completed)
           this.host.changed()
         }

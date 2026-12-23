@@ -27,6 +27,8 @@ If the folder or effective launch settings changed, delete and recreate the sche
 its schedules. Deleting a schedule leaves open sessions running.
 
 **History** keeps the last 20 launch attempts or skips per schedule. “Session opened” records a launch.
+Daily schedules also keep up to 20 recent session IDs so Desktop can recognize a busy tab after a restart,
+even when skipped runs have pushed the launch out of History.
 Check the tab for sign-in, approvals and results. An interrupted launch can leave an uncertain entry.
 Check your sessions before retrying. Desktop keeps up to 10 schedules per project and 50 total, including finished ones.
 
