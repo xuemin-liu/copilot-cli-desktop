@@ -129,7 +129,7 @@ function reviewable(found: GitReviewItem[]): GitReviewItem[] {
  * exact lines, is Git run in the repository. Until then the scan is `held`, and its hash matches nothing that was
  * trusted before.
  */
-export async function scanRepoConfig(runner: GitRunner, repoRoot: string, signal?: AbortSignal, approvals?: IncludeApprovals): Promise<RepoConfigScan> {
+export async function scanRepoConfig(runner: GitRunner, repoRoot: string, signal?: AbortSignal, approvals?: IncludeApprovals, scope: 'checkout' | 'shared' = 'checkout'): Promise<RepoConfigScan> {
   const files = await repoConfigFiles(repoRoot)
   if (!files) throw new Error('Could not find the repository config')
   const outside = tmpdir()
@@ -142,7 +142,7 @@ export async function scanRepoConfig(runner: GitRunner, repoRoot: string, signal
 
   const found = parseConfigScan(await fromFile(files.local, review, 'the repository config') ?? '')
   // Git reads `config.worktree` only with this extension on; it is set in the shared config.
-  const worktreeConfig = (await fromFile(files.local, ['--type=bool', '--get', 'extensions.worktreeConfig'], 'the repository config'))?.trim() === 'true'
+  const worktreeConfig = scope === 'checkout' && (await fromFile(files.local, ['--type=bool', '--get', 'extensions.worktreeConfig'], 'the repository config'))?.trim() === 'true'
     && await stat(files.worktree).then(info => info.isFile(), () => false)
   if (worktreeConfig) found.push(...parseConfigScan(await fromFile(files.worktree, review, 'the worktree config') ?? ''))
   const own = reviewable(found)

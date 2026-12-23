@@ -182,7 +182,7 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { CheckpointStore, clearCheckpointFolder } from './checkpoint-store.js'
 import { TurnCheckpoints } from './turn-checkpoints.js'
 import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-target.js'
-import { GitTrustStore } from './git-trust.js'
+import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
 import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
@@ -327,7 +327,7 @@ import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
-import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
+import { inspectSessionWorktree, listLinkedWorktrees, projectRepository, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
 import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
@@ -1705,6 +1705,12 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     if (push.exitCode !== 0 || push.stdoutTruncated || push.cancelled || push.timedOut ||
         urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected push destination')
   }
+  // Trust is granted per checkout. A new worktree has no approval for shared Git settings,
+  // even if the person already reviewed those settings in the main checkout.
+  const shared = await projectRepository(profile.path).then(repo => repo
+    ? scanRepoConfig(runner, repo.root, undefined, undefined, 'shared') : null).catch(() => null)
+  if (!shared) throw new AutomationLaunchRefused('Cannot check the shared Git settings for this project')
+  if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
   try { await verify(profile.path, event.branch) }
   catch { throw new AutomationLaunchRefused('Check Git trust, fetch and push URLs, and the clean, current default branch') }
   if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
@@ -11719,7 +11725,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
   const log = (message: string): void => { void writeAppLog(message).catch(() => {}) }
   worktreeCleanupQueue = worktreeCleanupQueue.then(async () => {
     if (shuttingDown() || await openTabUsesFolder(folder)) return
-    if (tab.cli) {
+    if (tab.ownsLaunchWorktree) {
       // Dormant tabs may only have a saved path. Verify it still names a linked checkout of this project.
       const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
       const linked = profile && !profile.wsl && await resolveLinkedWorktree(profile.path, folder)
@@ -12429,6 +12435,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     privateOverrides: candidate.privateOverrides === true,
     launchWorktree: !profile.wsl && !candidate.sideChat && (candidate.launchWorktree ?? profile.launch.worktree === true),
     ...(candidate.launchWorktreePath && !candidate.sideChat ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
+    ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { ownsLaunchWorktree: true as const } : {}),
     // A saved tab from an older release has no flag; one still titled with the project's name was never renamed.
     autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
     renamePending: candidate.renamePending === true,

@@ -5,6 +5,18 @@ import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 import { WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
+test('delivery history identifies each original repository and action after a rule edit', () => {
+  const previews = ['alpha','beta'].map(name=>({
+    id:name, ruleId:'rule', revision:'old', key:'github/org/'+name+'/issue/1', version:'version',
+    title:'Investigate issue #1', summary:'Same text', createdAt:1, state:'started' as const,
+    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high'},
+  }))
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
+  assert.match(html,/Fix org\/alpha#1 with deliver-pr/)
+  assert.match(html,/Fix org\/beta#1 with deliver-pr/)
+  assert.doesNotMatch(html,/Investigate issue #1/)
+})
+
 const profile = (id: string, name = id): WorkspaceProfile => ({
   id,
   name,

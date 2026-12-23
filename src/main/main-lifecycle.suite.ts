@@ -162,6 +162,7 @@ interface Harness {
   seedWorkflowHistory(count:number):void
   workflowBroadcastReads(active:boolean):number
   automaticPaste(tabId:string,authorized:()=>boolean): {result:string}
+  trustIssueRepo(root:string):Promise<void>
   launchIssue(projectId:string,cli:'copilot'|'codex',head:string):Promise<{deliveryBranch:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   launchRuleEvent(rule:{id:string;revision:string;projectId:string;repository:string;scopeKey?:string},eventKey:string,version:string,title:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
@@ -939,6 +940,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           automaticPaste: (tabId,authorized) => sendSessionTask(tabId,'bounded automatic continuation',true,{
             beforePaste:authorized,beforeEnter:authorized,aborted:()=>meetingReader(tabId).cancelExpectedDesktopPrompt(),
           }),
+          trustIssueRepo: async root => {
+            const scan = await scanRepoConfig(await meetingGitRunner(), root);
+            if(!scan.items.length) throw new Error('Expected reviewable settings');
+            await gitTrustStore().trust(root, scan.hash);
+          },
           launchIssue: async (projectId, cli, head) => {
             app.isReady=()=>true; refreshCopilotResolutionIfChanged=async()=>{};
             workflows(); deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
@@ -8576,7 +8582,7 @@ test('other CLI worktree launch errors never fall back and identify a preserved 
   })
 })
 
-test('a dormant other CLI protects its owned worktree, resumes there and drops ownership on repair', async t => {
+for (const agent of ['copilot','claude'] as const) test('a dormant '+agent+' tab protects its owned worktree, resumes there and drops ownership on repair', async t => {
   const git = await findGitForTests()
   if (!git) return t.skip('Git unavailable')
   await fixture(async (h, directory) => {
@@ -8586,7 +8592,7 @@ test('a dormant other CLI protects its owned worktree, resumes there and drops o
     plain(repo, 'worktree', 'add', '-q', '-b', name, path)
     const { profile } = configure(h, repo)
     profile.tabs = [
-      { title: 'Owned', cli: 'claude', lastSessionId: null, launchWorktreePath: path, ownsLaunchWorktree: true },
+      { title: 'Owned', ...(agent==='copilot'?{launchWorktree:false}:{cli:agent}), lastSessionId: null, launchWorktreePath: path, ownsLaunchWorktree: true },
       { title: 'Shown', lastSessionId: null, active: true },
     ]
     h.createTestWindow()
@@ -10523,6 +10529,14 @@ for(const cli of ['copilot','codex'] as const)test('issue delivery launches an i
   })
   await assert.rejects(h.launchIssue(profile.id,cli,'0'.repeat(40)),{name:'Error',message:/clean, current/})
   assert.equal(h.spawns.length,0)
+  if(cli==='copilot'){
+    plain(repo,'config','core.hooksPath','.husky/_')
+    await h.trustIssueRepo(repo)
+    await assert.rejects(h.launchIssue(profile.id,cli,head),err=>err instanceof Error&&err.constructor.name==='AutomationLaunchRefused'&&/separate approval/.test(err.message))
+    assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
+    assert.equal(h.spawns.length,0)
+    plain(repo,'config','--unset','core.hooksPath')
+  }
   body='original'
   const result=await h.launchIssue(profile.id,cli,head)
   assert.equal(h.spawns.length,1)

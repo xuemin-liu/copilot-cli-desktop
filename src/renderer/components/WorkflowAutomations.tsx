@@ -5,6 +5,12 @@ import {schedulePermissions} from '../../main/project-schedule-policy.js'
 import type {CliModelOption} from '../../main/cli-model-catalog.js'
 import type {WorkspaceProfile} from '../../main/types.js'
 import type {AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
+function previewHeading(preview:AutomationPreview):string {
+  if(!preview.delivery)return preview.title
+  const issue=/^github\/([\w.-]+\/[\w.-]+)\/issue\/([1-9]\d*)$/.exec(preview.key)
+  return issue ? 'Fix '+issue[1]+'#'+issue[2]+' with deliver-pr' : 'Issue delivery · '+preview.key
+}
+
 function deliveryDescription(choice:IssueDelivery) {
   return ['deliver-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort'].join(' · ')
 }
@@ -100,10 +106,10 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       {rule.launches>=10&&<p role="status">This rule has used all 10 of its starts and starts nothing more. Delete it and create a new rule to continue.</p>}
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>
-    <ul>{previews.slice(0,limit).map(p=><li key={p.id}><strong>{p.title}</strong><p>{p.summary}</p><span>{p.state}</span>
+    <ul>{previews.slice(0,limit).map(p=><li key={p.id}><strong>{previewHeading(p)}</strong><p>{p.summary}</p><span>{p.state}</span>
       {p.delivery&&<p>{deliveryDescription(p.delivery)} · {p.deliveryBranch||'May edit, push and open a PR'}</p>}
       {p.refusal&&p.state==='preview'&&<p role="status">{p.refusal}. No session or checkout was created; this refusal did not consume launch budget.</p>}
-      {p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>Start selected preview</button>}
+      {p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':'Start selected preview'}</button>}
       {!p.delivery&&p.sessionId&&<button type="button" onClick={()=>run(()=>window.copilotDesktop.openSessionHistory(p.sessionId!))}>Open task session</button>}
       {p.state==='preview'&&p.waitUntil!==undefined&&<p role="status">The rule reached its three starts for the day. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
       {p.state==='limit'&&<p role="status">Not started: the rule had used all 10 of its starts.</p>}
