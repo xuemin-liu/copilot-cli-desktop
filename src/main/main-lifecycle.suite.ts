@@ -7961,7 +7961,7 @@ test('desktop:open-file opens a workspace file whose filename contains spaces', 
   })
 })
 
-test('Copy file verifies the native write and refuses stale tabs, links and guest requests', async () => fixture(async (h, directory) => {
+test('Copy file verifies the native write and refuses stale tabs, links and changed profiles', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   h.createTestWindow()
   const clipboard = h.mockFileClipboard()
@@ -8002,6 +8002,49 @@ test('Copy file verifies the native write and refuses stale tabs, links and gues
   Object.assign(profile, { path: null, wsl: { name: 'Test', guid: 'test', root: '/home/test' } })
   await assert.rejects(note.copy(), /local workspace/)
   assert.equal(clipboard.writes, 2)
+}))
+
+test('WSL file copy stays bound to the active tab, distribution and latest request', async () => fixture(async h => {
+  const target = { name: 'Test', guid: '11111111-2222-3333-4444-555555555555', root: '/home/test' }
+  const profile = createWorkspaceProfile(target)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const clipboard = h.mockFileClipboard()
+  const revision = 'a'.repeat(64)
+  let duringProof: () => unknown = () => { throw Error('Unexpected proof') }
+  h.stubWsl(async (_id, request) => {
+    if (request.op === 'open') return { ok: true, path: request.path }
+    if (request.op === 'read') return { status: 'ok', kind: 'text', text: 'abc', revision, size: 3 }
+    if (request.op !== 'file-proof') throw Error('Unexpected request')
+    await duringProof()
+    return { size: 3, sha256: '0'.repeat(64) }
+  }, path => path)
+  const open = async (path: string) => {
+    assert.deepEqual(await h.request('desktop:open-file', { profileId: profile.id, folder: target.root }, path, null), { ok: true })
+    const tools = await h.request<{ projects: { activeId: string }[] }>('desktop:tools-state', 800)
+    return tools.projects[0]!.activeId
+  }
+  const other = await open('other.txt')
+  const id = await open('test.txt')
+  const read = await h.request<{ copyable: boolean }>('desktop:file-read', profile.id, id, null)
+  const copy = () => h.request('desktop:file-command', profile.id, id, 'copy-file', revision)
+  assert.equal(read.copyable, process.platform === 'win32')
+  if (process.platform !== 'win32') {
+    await assert.rejects(copy(), /unavailable/)
+    return
+  }
+  const select = (id: string) => h.request('desktop:tools-action', profile.id, { type: 'select', id })
+  duringProof = () => select(other)
+  await assert.rejects(copy(), /Select the file/)
+  await assert.rejects(copy(), /Select the file/)
+  await select(id)
+  const text = h.mockSwitchClis()
+  duringProof = () => h.request('desktop:file-command', profile.id, id, 'copy-path')
+  await assert.rejects(copy(), /newer copy/)
+  assert.deepEqual(text.writes, ['/home/test/test.txt'])
+  duringProof = () => { profile.wsl!.guid = '22222222-2222-3333-4444-555555555555' }
+  await assert.rejects(copy(), /unavailable|Select the file/)
+  assert.equal(clipboard.writes, 0)
 }))
 
 test('profile permission edits affect new sessions but restart preserves an existing session permission', async () => {
@@ -9440,6 +9483,10 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
   confirmed = []
   asked.length = 0
   assert.deepEqual(await h.request('desktop:file-read', project.id, inWorktree.id, null), { status: 'root-missing' })
+  if (process.platform === 'win32') {
+    await h.request('desktop:tools-action', project.id, { type: 'select', id: inWorktree.id })
+    await assert.rejects(h.request('desktop:file-command', project.id, inWorktree.id, 'copy-file', 'a'.repeat(64)), /worktree/)
+  }
   assert.deepEqual(await open({ tabId }, 'src/a.ts'), { ok: false, reason: 'outside-workspace' })
   assert.deepEqual(await open({ profileId: project.id, fileTabId: inWorktree.id }, './b.md'), { ok: false, reason: 'outside-workspace' })
   assert.equal(asked.some(request => request.op !== 'worktrees'), false, 'only the question whether it is still a worktree was sent')

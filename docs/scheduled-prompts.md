@@ -10,7 +10,12 @@ such as `/every` are managed separately.
 
 - **Once** uses a future local date and time.
 - **Interval** starts after the first interval, from 15 minutes to a week.
-- **Daily** uses local time. A time in the spring daylight-saving gap moves forward by the gap that day.
+- **Daily** follows local time. If you change time zones, the pending run keeps its calendar date and
+  uses the selected time in the new zone. Desktop remembers which date is due next after a run or skip.
+  When upgrading older schedules, Desktop infers the date from the saved deadline and selected time.
+  If two dates are possible, it picks the closer local deadline, preferring the earlier date on a tie.
+  Crossing the International Date Line before that first upgrade can therefore repeat or skip a day.
+  A time in the spring daylight-saving gap moves forward by the gap that day.
   A repeated time in autumn runs only on the first occurrence.
 
 Use **Pause** and **Resume** for a schedule, or **Automation** to pause all automatic work or a project.
@@ -22,6 +27,8 @@ If the folder or effective launch settings changed, delete and recreate the sche
 its schedules. Deleting a schedule leaves open sessions running.
 
 **History** keeps the last 20 launch attempts or skips per schedule. “Session opened” records a launch.
+Daily schedules also keep up to 20 recent session IDs so Desktop can recognize a busy tab after a restart,
+even when skipped runs have pushed the launch out of History.
 Check the tab for sign-in, approvals and results. An interrupted launch can leave an uncertain entry.
 Check your sessions before retrying. Desktop keeps up to 10 schedules per project and 50 total, including finished ones.
 

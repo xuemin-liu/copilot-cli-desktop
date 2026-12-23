@@ -100,8 +100,11 @@ handle, only input/output/resize events.
   Choose **Copy file** to paste a local workspace or worktree file into a compatible app on Windows, macOS or Linux.
   The clipboard points to the original file. Leave it in place and unchanged until you paste. Read-only files work.
   Links below the workspace root and files outside the workspace are excluded. **Copy path** copies the path as text.
-  WSL files support **Copy path** only. Copying guest files would require a separate transfer with size limits,
-  private storage and cleanup.
+  On Windows, **Copy file** also works for WSL workspace and worktree files up to 50 MiB. Desktop checks that
+  Windows can read the same file and puts a direct `\\wsl.localhost` reference on the clipboard. No temporary copy
+  is made. The full Windows path must use Windows-compatible names and fit in 259 characters. The receiving app
+  must accept network paths. Keep the distribution installed until you paste. Pasting may start a stopped
+  distribution. **Copy path** still copies the Linux path as text.
   In a docked text or code tab, including Markdown **Source**, select text and choose **Quote in prompt**.
   Confirm that the current local CLI prompt is idle. Desktop adds the relative path, line range and selection to
   the end of your draft for review. It requires the same workspace or worktree, a known cursor position and
@@ -1129,7 +1132,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
   WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
 - **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
-  limited to 2 MiB. Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
+  limited to 2 MiB. **Copy file** works independently of preview for Windows-compatible files up to 50 MiB.
+  Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
   email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
   files. [Click a diff line](docs/git-panel.md#giving-context-to-copilot) to include it with your next Copilot CLI
@@ -1211,6 +1215,10 @@ a distribution, add it again, even if it has the same name. Desktop checks the W
 WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
 read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
 in a supporting version. Portable exports omit WSL profiles.
+
+To test file copying after `pnpm build`, run `node scripts/wsl-file-clipboard-check.mjs <distribution>` on
+Windows with a test distribution that has Linux Node.js 24 or later. The check creates a private folder under
+`/tmp`, opens an isolated Desktop window and replaces the Windows clipboard with synthetic test data.
 
 ### WSL session toolbar
 

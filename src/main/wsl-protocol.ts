@@ -97,6 +97,7 @@ export type WslRequest =
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[]; launchId?: string }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }
+  | { op: 'file-proof'; path: string; revision: string }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
   | { op: 'pause'; paused: boolean }
   /**
@@ -124,6 +125,7 @@ interface Responses {
   list: WorkspaceFolderListing
   open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
   read: FileViewResult
+  'file-proof': import('./wsl-file-copy.js').WslFileProof
   git: unknown
   pause: void
   'session-worktrees': null
