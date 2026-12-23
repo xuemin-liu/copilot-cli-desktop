@@ -12,6 +12,7 @@ type ClientFactory = (profileId: string, target: WslLocation, options: Construct
 
 export class WslWorkspaces {
   private readonly projects = new Map<string, WslClient>()
+  private readonly reviewers = new Set<WslClient>()
   /**
    * One connection per worktree a workspace's sessions run in, beside the workspace's own. Each is rooted at its worktree,
    * so the worker keeps everything it does inside that one folder, exactly as it does for a workspace's folder.
@@ -81,6 +82,17 @@ export class WslWorkspaces {
   /** A workspace that moved to another distribution or folder leaves its sessions' worktrees behind too. */
   private closeSessions(id: string, keep?: string): void {
     for (const entry of [...this.sessions.values()]) if (entry.profileId === id && entry.workspace !== keep) entry.client.close()
+  }
+
+  /** One private channel per local reviewer. A slow turn must never disconnect the workspace. */
+  reviewer(target: WslLocation, disconnected: () => void): WslClient {
+    if (this.stopped) throw new Error('Desktop is closing.')
+    const client = this.createClient('reviewer', target, {
+      trust: this.trust(target),
+      disconnected: () => { this.reviewers.delete(client); disconnected() },
+    })
+    this.reviewers.add(client)
+    return client
   }
 
   forProfile(id: string): WslClient {
@@ -198,6 +210,7 @@ export class WslWorkspaces {
   }
   dispose(): void {
     this.stopped = true
+    for (const client of this.reviewers) client.close()
     for (const client of [...this.pickers.values(), ...this.projects.values(), ...[...this.sessions.values()].map(entry => entry.client)]) client.close()
   }
 }

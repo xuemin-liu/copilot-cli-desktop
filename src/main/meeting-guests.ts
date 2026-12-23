@@ -904,7 +904,7 @@ export interface GuestDeps {
   /** A host seat opens its meeting; the meeting id, or why it could not. */
   start(seat: GuestSeat, topic: string, post: string, changes: string | null, coWork?: boolean): { meetingId: string } | { error: string }
   /** The host's next round or its proposal to close; the answer for the host, or an error. */
-  post(seat: GuestSeat, kind: 'round' | 'propose-close', text: string, changes: string | null): GuestResponse
+  post(seat: GuestSeat, kind: 'round' | 'propose-close', text: string, changes: string | null, verifiedVote?: boolean): GuestResponse
   end(seat: GuestSeat): GuestResponse
   status(seat: GuestSeat): string
   /** Whom its meeting waits for, in a sentence; null when that is not known. */
@@ -1157,7 +1157,8 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
       if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
-      const answer = deps.post(seat, command, text, changes)
+      const verifiedVote = command === 'propose-close' && seat.wsl && mailbox.localReview.active(seat)
+      const answer = deps.post(seat, command, text, changes, verifiedVote)
       if (!answer.ok) return { ok: false, message: outsideHostWords(answer.message, via) }
       if (validLocalReview(fields.localReview)) mailbox.localReview.attach(seat, fields.localReview.snapshot)
       // Posted: any round still under way from before is superseded now.

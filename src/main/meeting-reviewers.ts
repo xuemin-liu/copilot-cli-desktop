@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ReviewerArea } from './pr-review-launch.js'
 import type { WslCheckout } from './wsl-review-checkout.js'
+import type { LinuxReview } from './wsl-local-review.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import type { TempReviewerGroupView, TempReviewerSeatVerdict, TempReviewerSeatView } from './types.js'
@@ -26,6 +27,7 @@ export type MeetingReviewerSeat = ResolvedReviewer & {
   tabId: string | null
   /** The meeting seat (`guest:…`) the desktop made for this launch; revoked with it. */
   guestSeatId: string | null
+  stopLinux?: () => Promise<void>
   lifecycle: MeetingReviewerSeatLifecycle
   error: string | null
   area: ReviewerArea | null
@@ -45,6 +47,7 @@ export interface MeetingReviewerGroup {
   /** Private to the host. Every replacement seat must reuse the approved checkout mode. */
   wslCheckout?: WslCheckout
   wslReviewCurrent?: () => boolean
+  linuxReview?: LinuxReview
   /** The commit the reviewers' checkouts are pinned to; null for a plan-only meeting (no repository, or no commit yet). */
   commit: string | null
   /** Retry uses the original launch permissions. */
@@ -78,8 +81,9 @@ export class MeetingReviewerRegistry {
   }
 
   /** Seats that hold, or are about to hold, a hidden tab. */
-  activeSeatCount(): number {
-    return this.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.seats.values()].filter((seat) => seat.lifecycle === 'starting' || seat.lifecycle === 'joined').length), 0)
+  activeSeatCount(tablessOnly = false): number {
+    return this.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.seats.values()].filter((seat) =>
+      (!tablessOnly || seat.tabId === null) && (seat.lifecycle === 'starting' || seat.lifecycle === 'joined')).length), 0)
   }
 
   seatByTabId(tabId: string): { group: MeetingReviewerGroup; seat: MeetingReviewerSeat } | null {

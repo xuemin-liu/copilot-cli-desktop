@@ -27,6 +27,7 @@ export class LocalReviewDelivery {
 
   attach(host: GuestSeat, snapshot: string): void { this.hosts.set(host, snapshot) }
   active(host: GuestSeat): boolean { return this.hosts.has(host) }
+  snapshot(host: GuestSeat): string | undefined { return this.hosts.get(host) }
 
   page(seat: object, round: number, text: string, offset: number, end: number): void {
     const snapshot = localSnapshotId(text)
@@ -61,7 +62,7 @@ export class LocalReviewDelivery {
     const reviewers = group.configuredSeatIds.map(id => {
       const seat = group.seats.get(id)
       if (!seat) return { id, label: 'dismissed', delivered: false }
-      if (seat.cli === 'copilot') {
+      if (seat.cli === 'copilot' && !group.linuxReview) {
         const reader = seat.lifecycle === 'joined' && seat.tabId ? native?.(seat) ?? null : null
         const delivered = !!(reader && view.participants.some(p => p.tabId === seat.tabId && p.replied) && covered(reader))
         return { id: seat.id, label: seat.label, delivered }
