@@ -294,6 +294,26 @@ test('unusable daily rows cannot launch or resume and do not block a recoverable
   assert.deepEqual(launched, ['valid'])
 })
 
+test('daily backfill never writes to another SQLite key or replaces a healthy schedule', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
+  const file = join(dir, 'history.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('CREATE TABLE schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+  const insert = db.prepare('INSERT INTO schedules VALUES (?, ?)')
+  const paused = { ...daily, status: 'paused', next: 1000, history: [] }
+  insert.run('damaged', JSON.stringify({ ...paused, id: 'healthy' }))
+  insert.run('missing', JSON.stringify(paused))
+  insert.run('healthy', JSON.stringify({ ...input, id: 'healthy', status: 'active', next: 1000, history: [] }))
+  db.close()
+  new ProjectSchedules(file, host).close()
+  const store = new ProjectSchedules(file, host)
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+  assert.deepEqual(store.list().map(row => row.id), ['healthy'])
+  await store.tick(1000)
+  assert.equal(store.list()[0]!.status, 'finished')
+  assert.equal(store.list()[0]!.history[0]?.result, 'Session opened')
+})
+
 test('daily creation and advancement preserve a spring gap that rolls through midnight', async t => {
   restoreZoneAfter(t)
   process.env.TZ = 'America/Nuuk'

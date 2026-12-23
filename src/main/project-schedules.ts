@@ -126,11 +126,12 @@ export class ProjectSchedules {
     this.db = new DatabaseSync(path)
     try {
       this.db.exec('CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
-      for (const record of this.db.prepare('SELECT data FROM schedules').all()) {
+      for (const record of this.db.prepare('SELECT id, data FROM schedules').all()) {
         const stored = JSON.parse(String(record.data)) as ProjectSchedule
         if (stored?.status === 'launching' && !stored.history?.[0]) throw new Error('Missing scheduled launch record.')
         // Leave unreadable records on disk, outside the timer and the schedule dialog.
-        if (!stored?.timing || typeof stored.timing !== 'object') continue
+        if (typeof stored?.id !== 'string' || !stored.id || stored.id !== record.id) continue
+        if (!stored.timing || typeof stored.timing !== 'object') continue
         const row = resolveDaily(stored) ?? stored
         if (row.status === 'launching') {
           row.history[0]!.result = 'Launch uncertain after interruption. Check sessions before retrying.'
