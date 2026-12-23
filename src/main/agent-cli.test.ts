@@ -680,6 +680,44 @@ async function writeRollout(root: string, time: number, id: string, text: string
   await writeFile(join(folder, `rollout-test-${id}.jsonl`), text)
 }
 
+test('a saved Codex session keeps its folder even when the full header is too large for discovery', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'sessions')
+  const now = Date.now()
+  const discovery = new CodexSessionDiscovery({ root, cwd: home, now: () => now, claim: () => true })
+  await discovery.ready()
+  const payload = { id: ID, cwd: home, base_instructions: { text: 'x'.repeat(270_000) } }
+  await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload }) + '\n')
+  assert.equal(await codexSessionCwd(ID, { CODEX_HOME: home }), home)
+  assert.equal(await discovery.check(), null)
+})
+
+test('Codex discovery waits for a complete header and never claims the guardian before its user', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const now = Date.now()
+  const candidates: string[] = []
+  const discovery = new CodexSessionDiscovery({
+    root, cwd: root, now: () => now,
+    mayClaim: async id => { candidates.push(id); return true },
+    claim: id => { assert.equal(id, ID); return true },
+  })
+  await discovery.ready()
+  const guardian = JSON.stringify({ type: 'session_meta', payload: {
+    cwd: root, id: OTHER_ID, base_instructions: 'x'.repeat(20_000),
+    session_id: ID, parent_thread_id: ID, source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review',
+  } })
+  await writeRollout(root, now, OTHER_ID, guardian.slice(0, 12_000))
+  assert.equal(await discovery.check(), null)
+  await writeRollout(root, now, OTHER_ID, guardian + '\n' + rollout(OTHER_ID, root))
+  assert.equal(await discovery.check(), null)
+  assert.deepEqual(candidates, [])
+  await writeRollout(root, now, ID, rollout(ID, root))
+  assert.equal(await discovery.check(), ID)
+  assert.deepEqual(candidates, [ID])
+})
+
 test('Codex discovery ignores an exec rollout even before a switch returns its ID', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   t.after(() => rm(root, { recursive: true, force: true }))

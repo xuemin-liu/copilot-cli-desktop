@@ -9,6 +9,7 @@ import {
   claudeFamilyOverride, claudeProviderInUse, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
   type ClaudeSessionSelection, type PerCliConfig,
 } from './agent-cli-settings.js'
+import { codexRolloutMeta, isCodexUserThread } from './codex-rollout.js'
 import { samePath } from './host-path.js'
 import { findPosixExecutable } from './posix-executables.js'
 import {
@@ -376,14 +377,6 @@ async function readTail(path: string, bytes: number): Promise<string | undefined
 }
 
 /** The first `bytes` of a file as text; undefined when it cannot be opened. */
-async function readHead(path: string, bytes: number): Promise<string | undefined> {
-  try {
-    return await readHeadOrThrow(path, bytes)
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * How much of the end of a transcript is read for the session's last effort: more than most turns write, then, when
  * that does not settle it, as much as a very long session has.
@@ -582,8 +575,17 @@ export async function storedOtherCliConfig(
  */
 export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
   for await (const path of codexSessionRollouts(sessionId, env)) {
-    const meta = await rolloutMeta(path)
-    return meta ? meta.cwd : null
+    // A saved ID only needs its folder. Codex can append very large instructions
+    // after cwd, beyond the complete-record limit used for fresh ownership.
+    try {
+      const first = (await readHeadOrThrow(path, 8_192)).split('\n', 1)[0]!
+      if (!first.includes('"session_meta"')) return null
+      const match = /"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(first)
+      const cwd: unknown = match && JSON.parse(match[1]!)
+      return typeof cwd === 'string' ? cwd : null
+    } catch {
+      return null
+    }
   }
   return undefined
 }
@@ -752,7 +754,6 @@ export interface CodexDiscoveryOptions {
   slowPollMs?: number
 }
 
-const HEAD_BYTES = 8_192
 const ROLLOUT = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
 
 /** The folders Codex files sessions under for the days around `time`: `<root>/YYYY/MM/DD`, by local date. */
@@ -775,34 +776,11 @@ async function rolloutFiles(folders: readonly string[]): Promise<string[]> {
 }
 
 /**
- * The cwd in the `session_meta` record that heads a rollout file, and whether that record names a session it was forked
- * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
- * so a later record copied from another session cannot count.
- */
-async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null; executable: boolean } | null | undefined> {
-  const head = await readHead(path, HEAD_BYTES)
-  if (head === undefined) return undefined
-  const newline = head.indexOf('\n')
-  const first = newline === -1 ? head : head.slice(0, newline)
-  if (!first.includes('"session_meta"')) return newline === -1 ? undefined : null
-  const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(first)
-  if (!match) return newline === -1 ? undefined : null
-  try {
-    const cwd: unknown = JSON.parse(match[1]!)
-    const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
-    return typeof cwd === 'string' ? { cwd, forkedFrom, executable: /"source"\s*:\s*"exec"/.test(first) } : null
-  } catch {
-    return null
-  }
-}
-
-/**
  * Finds the id of a Codex session the desktop started. Codex names its own sessions and stores one, as
  * `rollout-<time>-<id>.jsonl`, once it has something to store, which can be long after the tab opened. This watches
  * for a file that was not there before the spawn and whose first record says it runs in the tab's folder.
  *
- * Everything read is data Codex wrote: only the file name's id and the cwd in its first record are looked at. Two new
- * Codex tabs in one folder cannot be told apart this way; each session goes to the first tab that asks for it.
+ * Only interactive records are eligible. Ownership checks still guard overlapping tabs in the same folder.
  */
 export class CodexSessionDiscovery implements SessionIdDiscovery {
   private readonly before = new Set<string>()
@@ -847,15 +825,17 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
     const folders = [...this.launchFolders, ...dayFolders(this.options.root, this.now())]
     for (const file of await rolloutFiles(folders)) {
       if (this.before.has(file) || this.rejected.has(file)) continue
-      const meta = await rolloutMeta(file)
+      const meta = await codexRolloutMeta(file)
       if (meta === undefined) continue
       const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
+      if (!meta || !id || !isCodexUserThread(meta, id) || !samePath(meta.cwd, this.options.cwd)) {
+        this.rejected.add(file)
+        continue
+      }
       // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
-      if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
-      // Noninteractive exec rollouts never belong to this PTY, even before a switch returns its ID.
-      if (meta?.executable) { this.rejected.add(file); continue }
-      if (id && meta && samePath(meta.cwd, this.options.cwd) && this.options.mayClaim && !await this.options.mayClaim(id)) continue
-      if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+      if (typeof meta.forked_from_id === 'string' && this.options.skipFork?.(meta.forked_from_id.toLowerCase())) continue
+      if (this.options.mayClaim && !await this.options.mayClaim(id)) continue
+      if (!this.options.claim(id)) { this.rejected.add(file); continue }
       this.foundId = id
       this.foundFile = file
       return id
