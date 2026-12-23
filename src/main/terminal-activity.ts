@@ -10,7 +10,7 @@ const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|c
 const shortcuts = /\? for shortcuts/i
 const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
 const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
-const copilotModelSlug = /(?:^| )[a-z0-9]+(?:[-.][a-z0-9._-]*[a-z0-9]|\d[a-z0-9._-]*)$/i
+const copilotModelSlug = /(?:^| )(?:auto|[a-z0-9]+(?:[-./:][a-z0-9._:/-]*[a-z0-9]|\d(?:[a-z0-9._:/-]*[a-z0-9])?))(?: \(\d+(?:\.\d+)?x\))?$/i
 
 function isCopilotClippedHint(value: string): boolean {
   return value === '' || '/ commands'.startsWith(value) || '@ files · # issues'.startsWith(value)
