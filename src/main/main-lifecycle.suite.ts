@@ -955,13 +955,18 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const before=tabsState,previous=automations;
             try{
               automations={paused:()=>false,projectLimits:()=>({limit:1})};
-              const other={...tab,id:'ordinary',issueDelivery:undefined,ownsLaunchWorktree:true,launchWorktreePath:tab.launchWorktreePath+'-other'};
+              const other={...tab,id:'ordinary',cli:'codex',issueDelivery:undefined,ownsLaunchWorktree:true,launchWorktreePath:tab.launchWorktreePath+'-other'};
               tabsState={...before,tabs:[{...tab,status:'running'},other]};
               writeProfileTabsIntoConfig();
               const profile=desktopConfig.profiles.find(p=>p.id===projectId);
               const saved=profile.tabs.find(t=>t.issueDelivery);
               if(legacy){
                 delete saved.issueDelivery;
+                const ordinary=profile.tabs.find(t=>t!==saved);
+                if(!ordinary)throw new Error('Missing ordinary tab');
+                delete ordinary.issueDelivery;
+                // A new ordinary tab may share the old naming convention but has an explicit marker.
+                profile.tabs.push({...ordinary,launchWorktreePath:saved.launchWorktreePath,issueDelivery:false});
                 restoreDeliveryMarkers(legacy);
                 if(profile.tabs.some(t=>t!==saved&&t.issueDelivery))throw new Error('Marked unrelated worktree');
                 tabsState={...before,tabs:[]};
@@ -10662,9 +10667,22 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     try{
       assert.equal(migrated.rules()[0]?.projectId,'moved')
       assert.deepEqual(h.checkDeliverySlots(profile.id,migrated),{active:1,canStart:false,stopped:0,canRestart:true})
+      const history=new DatabaseSync(join(directory,'fixture-issue.sqlite'))
+      try{
+        history.exec('CREATE TEMP TABLE old AS SELECT * FROM previews; DELETE FROM previews')
+        assert.deepEqual(h.checkDeliverySlots(profile.id,migrated),{active:1,canStart:false,stopped:0,canRestart:true},'pruned receipt')
+        history.exec('INSERT INTO previews SELECT * FROM old')
+      }finally{history.close()}
       await migrated.remove(migrated.rules()[0]!.id)
+      assert.deepEqual(h.checkDeliverySlots(profile.id,migrated),{active:1,canStart:false,stopped:0,canRestart:true},'deleted rule')
     }finally{migrated.close()}
-  }else result=await h.launchIssue(profile.id,cli,head)
+  }else{
+    result=await h.launchIssue(profile.id,cli,head)
+    const empty=await h.issueController()
+    try{
+      assert.deepEqual(h.checkDeliverySlots(profile.id,empty),{active:1,canStart:false,stopped:0,canRestart:true},'legacy delivery without history')
+    }finally{empty.close()}
+  }
   assert.equal(h.spawns.length,1)
   const spawned=h.spawns[0]!
   assert.notEqual(spawned.cwd,repo)

@@ -41,7 +41,9 @@ or choose **Unlimited daily starts**. There is no lifetime start limit.
 **Concurrent workers** applies to the whole project, including other rules and automatic task follow-ups.
 Choose 1–20 slots (default two). In-flight launches, active investigation turns, follow-ups and live issue
 delivery tabs use slots. A follow-up in a counted tab uses the same slot. Stop or close an interactive
-delivery tab to release its slot. Dormant tabs use no slots. The app's session tab limit still applies.
+delivery tab to release its slot. Dormant tabs use no slots. On upgrade, older owned worktrees with
+a matching delivery folder name can count even if their original preview was deleted. This can include
+a manually created CLI tab with the same naming pattern. The app's session tab limit still applies.
 
 **Save limits** keeps the rule's mode, queued previews and starts already used today. Raising a limit can
 let queued work start automatically after revalidation. Lowering one leaves running work alone. Once a

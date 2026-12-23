@@ -1690,15 +1690,15 @@ function openAutomations():WorkflowAutomations {
 // On upgrade, recover identity from the original worktree folder even if Git has switched branches.
 function restoreDeliveryMarkers(controller:WorkflowAutomations):void {
   // A rule can move projects after launch. The saved worktree belongs to the original profile.
-  const owned=desktopConfig.profiles.flatMap(profile=>profile.tabs).filter(tab=>
-    tab.ownsLaunchWorktree && tab.launchWorktreePath && !tab.sideChat)
   const receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[]))
-  for (const branch of receipts) {
-    const matches=owned.filter(tab=>basename(tab.launchWorktreePath!)===branch)
-    if (matches.some(tab=>tab.issueDelivery)) continue
-    // Ambiguous legacy names cannot safely identify just one worker. Count all matching
-    // owned tabs conservatively until they stop, without guessing from the current rule.
-    for (const tab of matches) tab.issueDelivery=true
+  for (const profile of desktopConfig.profiles) for (const tab of profile.tabs) {
+    if (!tab.ownsLaunchWorktree || !tab.launchWorktreePath || tab.sideChat || tab.issueDelivery!==undefined) continue
+    const folder=basename(tab.launchWorktreePath)
+    // V1 retained owned checkouts after rule deletion and history pruning. Only deliveries
+    // pre-created owned Copilot tabs. For other CLIs conservatively count matching delivery
+    // names (worktreeNameFor truncates the slug to 24 characters before adding six hex digits).
+    if (!tab.cli || receipts.has(folder) || /^desktop-fix-issue-[1-9][0-9]{0,13}-[a-f0-9]{6}$/.test(folder))
+      tab.issueDelivery=true
   }
 }
 async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
@@ -3083,8 +3083,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.cli && tab.otherCliConfig && Object.keys(tab.otherCliConfig).length > 0 ? { otherCliConfig: tab.otherCliConfig } : {}),
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
           ...(tab.launchWorktreePath ? { launchWorktreePath: tab.launchWorktreePath } : {}),
-          ...(tab.issueDelivery ? { issueDelivery: true as const } : {}),
-          ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
+          ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const, issueDelivery: tab.issueDelivery===true } : {}),
           ...(profile.wsl && tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),

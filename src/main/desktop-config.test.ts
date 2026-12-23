@@ -523,9 +523,10 @@ test('only explicitly owned other-CLI and pre-created Copilot checkouts keep cle
     tab, { ...tab, cli: undefined, launchWorktree: true }, { ...tab, sideChat: true },
     { ...tab, ownsLaunchWorktree: 'yes' }, { ...tab, launchWorktreePath: '' },
     { ...tab, cli: undefined, launchWorktree: false }, { ...tab, cli: undefined, launchWorktree: false, sideChat: true },
+    { ...tab, issueDelivery: false },
   ] }] })
-  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.issueDelivery), [true, undefined, undefined, undefined, undefined, true, undefined])
-  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.ownsLaunchWorktree), [true, undefined, undefined, undefined, undefined, true, undefined])
+  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.issueDelivery), [true, undefined, undefined, undefined, undefined, true, undefined, false])
+  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.ownsLaunchWorktree), [true, undefined, undefined, undefined, undefined, true, undefined, true])
 })
 
 test('the Local Overrides default for new sessions is shared unless set, and a saved tab keeps its own choice', () => {
