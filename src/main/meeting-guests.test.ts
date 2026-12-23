@@ -3,7 +3,7 @@ import { repository } from './test/meeting-repository.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import { createHash } from 'node:crypto'
-import { askLocalSharing, checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey, wslLocalRosterProblem } from './wsl-local-review.js'
+import { driveLinuxReviewer, LinuxReview, askLocalSharing, checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { execFile } from 'node:child_process'
 import { realpath, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
@@ -1927,19 +1927,81 @@ test('GuestMailbox skips superseded host notices and stale reviewer prompts, pre
   assert.equal(box.take(lateSeat.id)?.text, 'late round 1 post', 'single stale reviewer post with nothing newer is still delivered for late reply')
 })
 
-test('a verified WSL review takes a roster Desktop can count: meeting tools, or Copilot reviewers on their own helper', () => {
-  const copilot = { cli: 'copilot' }, codex = { cli: 'codex' }, claude = { cli: 'claude' }
-  assert.equal(localReviewNeedsTools([copilot, copilot]), false)
-  assert.equal(localReviewNeedsTools([copilot, codex]), true)
-  assert.equal(localReviewNeedsTools([]), false)
-  // Copilot reviewers alone need no meeting tools; any other reviewer does.
-  assert.equal(wslLocalRosterProblem([copilot], false), null)
-  assert.equal(wslLocalRosterProblem([copilot], true), null)
-  assert.equal(wslLocalRosterProblem([copilot, codex], true), null)
-  assert.equal(wslLocalRosterProblem([claude], true), null)
-  assert.match(wslLocalRosterProblem([copilot, codex], false)!, /Desktop meeting tools for Claude Code, Codex or Antigravity reviewers/)
-  assert.match(wslLocalRosterProblem([claude], false)!, /Verified WSL review needs configured reviewers/)
-  // Nobody to review is never a verified review, whatever is served.
-  assert.match(wslLocalRosterProblem([], true)!, /needs configured reviewers/)
-  assert.match(wslLocalRosterProblem([], false)!, /needs configured reviewers/)
+test('native non-Copilot reviewers still need the Desktop meeting tools', () => {
+  assert.equal(localReviewNeedsTools([{ cli: 'copilot' }]), false)
+  assert.equal(localReviewNeedsTools([{ cli: 'copilot' }, { cli: 'codex' }]), true)
+})
+
+test('managed Linux Copilot and Codex deliveries require the full live roster across fixes and voting', async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const root = await realpath(repo.folder)
+  const file = join(root, 'login.cfg')
+  await writeFile(file, 'staged\n')
+  repo.git('add', 'login.cfg')
+  await writeFile(file, 'working\n')
+  await writeFile(join(root, 'extra.txt'), 'included\n')
+  const untracked = ['extra.txt']
+  const first = repo.snapshot(untracked)
+  const localReview = { snapshot: first.snapshot, untracked }
+  const pin = { head: first.manifest.head, index: first.manifest.index, identity: 'd'.repeat(64) }
+  const review = new LinuxReview(pin, localReview, () => true, async () => pin)
+  const { mailbox, deps, hub } = meeting()
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: 'wsl', projectPath: root, profileId: 'linux', allowAll: false, reviewers: [
+    { cli: 'codex', id: 'one', label: 'Codex', name: 'Codex', config: {} },
+    { cli: 'copilot', id: 'two', label: 'Copilot', name: 'Copilot', launch: {} as never, permissionPreset: 'read-only' },
+  ] })
+  group.commit = pin.head
+  group.linuxReview = review
+  deps.reviewRound = () => ({ view: hub.views()[0]!, group })
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'WSL', tag: 'tab' }), {
+    external: true, approve: async () => true, reviewConsent: () => ({ share: true, current: () => true }),
+    changes: (_, local) => folderChanges(root, repo, local),
+    validateLocal: (local, patch) => review.validate(local, patch),
+    reviewers: async host => { review.host = host; hub.hold(host.meetingId); return 'Starting.' },
+  })
+  const controller = new AbortController()
+  const send = (request: unknown) => endpoint.request(request, controller.signal)
+  t.after(() => { controller.abort(); endpoint.close() })
+  const start = await send({ command: 'start', prompt: { intent: 'confirm', offset: 0 }, topic: 'Review', text: 'Check',
+    changes: false, coWork: false, reviewers: true, requireCode: true, localReview })
+  assert.ok(start.ok, start.message)
+  const received: string[] = []
+  group.stage = 'starting'
+  const runs = [...group.seats.values()].map(seat => {
+    const { seat: guest } = mailbox.invite('K7QF', seat.name, null, { managed: true, granted: true, wsl: true })
+    seat.guestSeatId = guest.id
+    assert.equal(deps.join(guest), null)
+    mailbox.joined(guest)
+    assert.ok(registry.seatJoined(guest.id))
+    return driveLinuxReviewer(mailbox, deps, guest, review, controller.signal, () => true, async turn => {
+      if (turn.kind === 'vote') return 'AGREE'
+      received.push(turn.changes)
+      return 'Checked the four layers.'
+    })
+  })
+  assert.equal(registry.activeSeatCount(true), 2)
+  group.stage = 'active'
+  hub.release('K7QF')
+  const proposal = { command: 'propose-close', text: 'Reviewed', changes: false }
+  for (const round of [1, 2]) {
+    const snapshot = repo.snapshot(untracked).snapshot
+    if (round === 2) assert.ok((await send({ command: 'round', changes: false, text: 'Fixed', localReview: { snapshot, untracked } })).ok)
+    await send({ command: 'next' })
+    const show = { command: 'show', name: 'changes', round, offset: 0 }
+    const verify = () => send({ ...show, verifySnapshot: snapshot })
+    assert.equal(JSON.parse((await verify()).message).complete, false)
+    assert.equal((await send(proposal)).ok, false)
+    assert.ok((await send(show)).ok)
+    assert.equal(JSON.parse((await verify()).message).complete, true)
+    assert.equal(received.length, round * 2)
+    assert.equal(received.at(-2), received.at(-1))
+    if (round === 1) await writeFile(file, 'fixed\n')
+  }
+  assert.notEqual(received[0], received[2])
+  assert.ok((await send(proposal)).ok)
+  await Promise.all(runs)
+  assert.equal(hub.isOpen('K7QF'), false)
+  assert.equal(repo.git('show', ':login.cfg'), 'staged\n')
 })

@@ -21,6 +21,7 @@ import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
+import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
 import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
@@ -29,7 +30,8 @@ const profileId = process.argv[2]!
 const root = process.argv[3]!
 const picker = profileId === 'picker'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
-if (process.platform !== 'linux' || (!picker && !isRelay && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+const reviewer = profileId === 'reviewer'
+if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -188,9 +190,26 @@ async function linuxSwitch(request: Extract<WslRequest, { op: 'switch-read' | 's
   }
 }
 let relay: LinuxSessionRelay | undefined
+let seat: LinuxReviewSeat | undefined
+let closingSeat = false
 let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest): Promise<unknown> {
+  if (reviewer) {
+    if (request.op === 'reviewer-close') {
+      closingSeat = true
+      await seat?.close()
+      return null
+    }
+    if (request.op === 'reviewer-open' && !seat) {
+      await verifyRoot()
+      const runtime = await gitRuntime()
+      if (!runtime || closingSeat || stopping || seat) throw new Error('Cannot start Linux Git for the review.')
+      seat = new LinuxReviewSeat(root, { runner: runtime.runner, trust: trustStore })
+    }
+    if (!seat || (request.op !== 'reviewer-open' && request.op !== 'reviewer-turn')) throw new Error('Invalid reviewer request.')
+    return seat.request(request)
+  }
   if (isRelay) {
     if ((request.op !== 'meeting' && request.op !== 'tools') || request.op !== profileId || relay) {
       throw new Error('Only one matching helper can run on this connection.')
@@ -230,6 +249,11 @@ async function handle(request: WslRequest): Promise<unknown> {
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
+    case 'local-pin': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution and Retry.')
+      return linuxReviewPin(root, { runner: runtime.runner, trust: trustStore }, request.local)
+    }
     case 'import-skills': return importPersonalSkills(request.skills, request.explicitOnly)
     case 'review-revision': {
       const runtime = await gitRuntime()
@@ -292,6 +316,7 @@ async function stop(): Promise<void> {
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)
   for (const done of checks.values()) done(false)
+  await seat?.close().catch(() => {})
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()

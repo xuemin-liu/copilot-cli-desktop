@@ -9196,6 +9196,33 @@ test('clearing manual grants leaves configured WSL reviewers running before and 
   })
 })
 
+test('private WSL startup Retry rechecks the Linux snapshot, intent and roster without a Windows project', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  let reads = 0
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'local-pin')
+    if (++reads !== 2) throw new Error('Linux Git unavailable')
+    return { head: 'a'.repeat(40), index: 'b'.repeat(64), identity: 'c'.repeat(64) }
+  }, path => path)
+  const intent = new WslReviewIntent()
+  const host = h.wslHost(project.id, await h.createWslCopilot(project.id, intent), undefined, intent)
+  const start = { command: 'start', text: 'Check', topic: 'Review', coWork: false, reviewers: true, changes: false,
+    prompt: { intent: 'review-and-fix-local', offset: 42 }, requireCode: true, localReview: { snapshot: 'd'.repeat(64), untracked: [] } } as const
+  const request = { ...start, localReview: { ...start.localReview, untracked: [] } }
+  const boxes = h.answerMessageBoxes(1, () => { if (reads > 1) intent.invalidate() })
+  assert.equal(await host.approve(request, () => true), true)
+  assert.equal(reads, 2)
+  assert.deepEqual(boxes[0]?.buttons, ['Cancel', 'Retry'])
+  assert.match(boxes[0]!.detail, /Linux Git unavailable/)
+  assert.notEqual(await host.approve(request, () => true), true)
+  assert.equal(reads, 3, 'no read after the submission changed')
+  assert.equal(host.reviewConsent!(request), undefined)
+}))
+
 test('configured WSL reviews share source, later changes and selected files without setup at root and worktree', async t => {
   const git = await findGitForTests()
   if (!git) return t.skip('Git unavailable')
@@ -9216,6 +9243,7 @@ test('configured WSL reviews share source, later changes and selected files with
     let revision = { repository, head }
     let worktrees = [feature]
     h.stubWsl((_id, request) => {
+      if (request.op === 'local-pin') return { head, identity: 'f'.repeat(64), index: 'b'.repeat(64) }
       if (request.op === 'review-revision') return revision
       if (request.op === 'worktrees') return worktrees
       throw new Error('Unexpected Linux operation')
@@ -9245,9 +9273,9 @@ test('configured WSL reviews share source, later changes and selected files with
     assert.equal(await tree.approve(local, live), true)
     assert.equal(tree.reviewConsent!(local)?.share, true)
     worktrees = []
-    await assert.rejects(tree.validateUnattended!(), /revision changed/)
+    await assert.rejects(tree.changes(undefined, local.localReview), /worktree/)
     revision = { repository: repository + 'Other', head }
-    assert.notEqual(await host.approve(local, live), true)
+    assert.equal(await host.approve(local, live), true, 'local approval is independent of Windows and the origin')
     assert.notEqual(await host.approve({ ...start, requireCode: true }, live), true)
     assert.equal(await host.approve(start, live), true)
     assert.equal(host.reviewConsent!(start)?.share, true)

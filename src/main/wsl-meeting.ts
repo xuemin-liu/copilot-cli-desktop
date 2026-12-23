@@ -298,6 +298,21 @@ export class WslMeeting implements WslRelayEndpoint {
       && (review.seat !== this.seat || review.id !== this.seat.meetingId || !review.consent.current())) {
       return refuse('This review permission changed. End this meeting and start again.')
     }
+    if (openHost && value.command === 'propose-close' && this.mailbox.localReview.active(this.seat)) {
+      const seat = this.seat
+      const round = this.deps.reviewRound?.(seat.meetingId)
+      const local = round?.group.linuxReview
+      if (!round || !local || local.host !== seat) return refuse('Missing Linux reviewer coverage. End without sign-off.')
+      try {
+        const descriptor = local.attached(this.mailbox)
+        const changes = await this.deps.material(seat.meetingId, 'changes', round.view.round)
+        if (!changes) return refuse('Missing local review material. Request a fresh round.')
+        await local.validate(descriptor, changes)
+        const receipt = this.mailbox.localReview.verify(this.mailbox, seat, this.deps.reviewRound?.(seat.meetingId) ?? null,
+          round.view.round, changes, descriptor.snapshot)
+        if (!receipt.ok || !JSON.parse(receipt.message).complete) return refuse('Incomplete reviewer coverage. Request a fresh full round.')
+      } catch { return refuse('Linux review changed. Check the snapshot and review again.') }
+    }
     if (openHost && !review && this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
       const seat = this.seat
       const denied = await this.permission(value, signal, () => this.seat === seat && seat.closed === null && this.deps.isOpen(seat.meetingId))

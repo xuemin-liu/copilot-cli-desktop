@@ -17,6 +17,22 @@ import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
 import type { SwitchDestination } from './switch-destination.js'
 import type { SessionTransfer } from './session-transfer-format.js'
+import type { ReviewerEntry } from './reviewer-settings.js'
+
+export interface LinuxReviewPin {
+  identity: string
+  head: string
+  index: string
+}
+
+export interface LinuxReviewTurn {
+  kind: 'post' | 'discussion' | 'vote'
+  round: number
+  post: string
+  replies: string
+  changes: string
+  snapshot: string
+}
 
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
@@ -83,6 +99,10 @@ export type WslRequest =
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
+  | { op: 'local-pin'; local: LocalReview }
+  | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
+  | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
+  | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
   | { op: 'switch-read'; source: LinuxSwitchSource }
@@ -111,6 +131,10 @@ interface Responses {
   tools: string
   meeting: string
   'meeting-changes': string
+  'local-pin': LinuxReviewPin
+  'reviewer-open': string
+  'reviewer-turn': string
+  'reviewer-close': null
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
   'switch-read': { revision: string; transfer: SessionTransfer }
