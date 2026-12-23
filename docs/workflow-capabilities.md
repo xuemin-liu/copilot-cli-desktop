@@ -25,18 +25,17 @@ No crash-safe consumption receipt was established. Automatic resubmission remain
 
 The result records the exact CLI version and platform. Passing it on one version/platform does not establish support
 on another. Future workflow dispatch must require positive runtime binding and provenance evidence in addition to a
-tested CLI version; version parsing alone cannot grant permissions. Unknown event formats retain ordinary terminal use
-and show an unknown task outcome. These checks do not establish task-report helper support, a structured question API,
+tested CLI version. Version parsing alone cannot grant permissions. These checks do not establish task-report helper support, a structured question API,
 or safe automatic resubmission after a crash. Each requires its own implementation evidence before enabling it.
 
-The verified version is `WORKFLOW_CLI_VERSION` in `src/main/workflow-capabilities.ts`. The Tasks panel and automatic
-investigation preflight use the installed version. Keep going and scheduled prompts use the launch probe for each
+Automatic investigations use the installed version. Copilot PR follow-ups require the session to run
+`WORKFLOW_CLI_VERSION` from `src/main/workflow-capabilities.ts`. Keep going and scheduled prompts use the launch probe for each
 selected session and also check a live `session.start` version when the CLI supplies one. A `session.resume` event lacks
 that version, and the old `session.start` of a resumed conversation describes its original launch.
 
 On December 4, 2026, the Windows desktop-send check verified recipient binding, the input gate, and prompt correlation.
 The launch probe returned 1.0.120, while the fresh session recorded 1.0.119. The evidence file records both versions and
-whether they match. The product still requires 1.0.105. Enabling an unverified CLI through a runtime capability check would
+whether they match. These automatic sends still require 1.0.105. Enabling an unverified CLI through a runtime capability check would
 require evidence tied to the running executable, including resumed sessions, in addition to the live recipient, input, and
 turn checks.
 
@@ -46,4 +45,19 @@ The result is a verification artifact, not a configuration file that enables aut
 The lifecycle fixtures cover successful restart, failed setup for Git context/task/command/rename input, close requested
 during failed setup, a native switch during failed setup, and deliberately delayed unload/close stops. Restoration is
 allowed only before any stop request, while the same process and native recipient remain live and idle. Once stopping
-starts, pending input is discarded; no consumption or crash-time receipt is inferred from these checks.
+starts, pending input is discarded. These checks cannot establish consumption or a crash-time receipt.
+
+## Task diagnostics
+
+Tasks attempts tracking and structured reporting for every detected Copilot CLI version, including prereleases.
+Manual tracking remains available for a known Copilot conversation without a version. Reporting requires a local,
+shell-capable session, a verified binding and the current assignment. It never grants permission to send prompts.
+
+If **Tasks** shows **Check tracking**, expand it to find the session. Check the conversation before recording an
+outcome manually. Desktop flags unreadable live root `user.message` content, storage or capacity problems, and
+failed helper binding, status or report requests. The bounded `logs/app.log` in Desktop's user data folder records
+a reason code and the numeric CLI version when available. Task diagnostics omit prompts, reports and raw errors.
+A successful new submission resets that conversation's warnings. A status lookup alone cannot clear a report failure.
+
+Reports are optional. A CLI that stops emitting recognizable events or never invokes the helper may leave no
+detectable error. An unchanged **working** outcome does not prove that the session is still running.
