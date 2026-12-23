@@ -18015,11 +18015,19 @@ function fileCopySelection(event: IpcMainInvokeEvent, profileId: string, id: str
   return { root, path, project: profile.path, selection: projectTools().workspaceFolderSelection(profileId, id, 'file', actor?.ownerId) }
 }
 
+// The clipboard is shared by all File windows. A later copy supersedes an older one still checking the disk.
+let fileCopyRequest = 0
 ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown, revision: unknown): Promise<void> => {
+  assertFileTabSender(event, profileId, toolTabId)
+  const request = command === 'copy-file' || command === 'copy-path' ? ++fileCopyRequest : null
+  const assertLatest = () => {
+    if (request !== fileCopyRequest) throw new Error('A newer copy replaced this request.')
+  }
   if (command === 'copy-file') {
     if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof revision !== 'string' || revision.length !== 64) throw new Error('Reload the file and try again.')
     const before = fileCopySelection(event, profileId, toolTabId)
     const assertCurrent = () => {
+      assertLatest()
       const now = fileCopySelection(event, profileId, toolTabId)
       if (now.root !== before.root || now.path !== before.path || now.project !== before.project
         || now.selection?.owner !== before.selection?.owner || now.selection?.selectionRevision !== before.selection?.selectionRevision
@@ -18033,18 +18041,20 @@ ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTab
       if (!current.workspace || current.file.root !== file.root || current.file.path !== file.path) throw new Error('Select the file again.')
     }, assertCurrent)
   }
-  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted, guest } = await trustedFile(profileId, toolTabId)
   if (guest) {
     if (command !== 'copy-path') throw new Error('Open this file from the Linux terminal.')
-    clipboard.writeText(posix.join(guest.root, file.path))
+    assertLatest()
+    await clipboard.writeText(posix.join(guest.root, file.path))
     return
   }
   const resolved = trusted ? await resolveInRoot(file.root, file.path) : null
   if (!resolved?.ok) throw new Error('The file is no longer available')
   if (command === 'reveal') shell.showItemInFolder(resolved.absolute)
-  else if (command === 'copy-path') clipboard.writeText(resolved.absolute)
-  else if (command === 'open') {
+  else if (command === 'copy-path') {
+    assertLatest()
+    await clipboard.writeText(resolved.absolute)
+  } else if (command === 'open') {
     // Only files the panel can show are opened, and never programs or scripts; the panel offers Reveal in folder for the rest.
     const openable = await fileOpenable(file.root, file.path)
     if (!openable) throw new Error('This kind of file is not opened from here. Use Reveal in folder.')

@@ -300,6 +300,49 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
         } finally { await fileSystem.chmod(path, 0o644) }
       }
       receiver.destroy()
+      const pendingPath = join(workspace, 'pending.txt')
+      await writeFile(pendingPath, 'initial')
+      assert.deepEqual(await open('pending.txt'), { ok: true })
+      await until(`document.querySelector('${panel} .file-lc')?.textContent.includes('initial')`, 'pending copy fixture')
+      const tab = JSON.stringify((await tools()).activeId)
+      const args = `${JSON.stringify(profileId)}, ${tab}`
+      const revision = await ui(`window.copilotDesktop.fileRead(${args}, null).then(file => file.revision)`)
+      const copy = command => ui(`window.copilotDesktop.fileCommand(${args}, '${command}', '${revision}')`)
+      const realWorkspace = await fileSystem.realpath(workspace)
+      // Hold only the first request. The second command must finish before the first resumes.
+      const whileChecking = async (command, during, expected) => {
+        const operation = command === 'copy-file' ? 'lstat' : 'realpath'
+        const original = fileSystem[operation]
+        const paused = Promise.withResolvers()
+        const resume = Promise.withResolvers()
+        fileSystem[operation] = async (path, ...rest) => {
+          if (path === (operation === 'lstat' ? realWorkspace : pendingPath)) {
+            fileSystem[operation] = original
+            syncBuiltinESMExports()
+            paused.resolve()
+            await resume.promise
+          }
+          return original(path, ...rest)
+        }
+        syncBuiltinESMExports()
+        const first = copy(command).then(() => 'unexpected success', error => error.message)
+        try {
+          await Promise.race([paused.promise, first.then(result => assert.fail(result))])
+          await during()
+        } finally {
+          fileSystem[operation] = original
+          syncBuiltinESMExports()
+          resume.resolve()
+        }
+        assert.match(await first, expected)
+      }
+      await whileChecking('copy-file', () => copy('copy-path'), /newer copy/)
+      assert.equal(await clipboard.readText(), pendingPath)
+      await whileChecking('copy-path', () => copy('copy-file'), /newer copy/)
+      assert.equal(await clipboard.has('text/uri-list'), true)
+      await clipboard.writeText('before edit')
+      await whileChecking('copy-file', () => writeFile(pendingPath, 'changed in place'), /changed/)
+      assert.equal(await clipboard.readText(), 'before edit')
       console.log('PASS: File tab native paste, read-only PNG and text bytes, selection, Copy path and stale revision')
       app.exit(0)
       return

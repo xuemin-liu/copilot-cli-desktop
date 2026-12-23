@@ -30,8 +30,9 @@ export async function copyWorkspaceFile(root: string, relative: string, revision
   try {
     if (file.revision !== revision) throw new Error(changed)
     await recheckTrust()
-    const info = await file.handle.stat({ bigint: true })
     const entry = await workspaceFolderEntry(root, relative, 'file')
+    // The entry walk can take time. An in-place edit keeps the same inode throughout it.
+    const info = await file.handle.stat({ bigint: true })
     if (!entry.ok || entry.dev !== info.dev || entry.ino !== info.ino || fileRevision(entry.absolute, info) !== revision) {
       throw new Error(changed)
     }
