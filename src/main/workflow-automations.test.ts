@@ -38,6 +38,37 @@ async function setup(){
     assign:()=>{assignments.push({id:1,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
+test('issue delivery is opt-in, revision-bound and survives restart without double launching',async()=>fixture(async h=>{
+  const delivery={cli:'codex',model:'example',reasoningEffort:'high'} as const
+  await assert.rejects(h.store.configure('project','owner/repo','default-ci',['actions'],undefined,delivery))
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  const old=h.store.rules()[0]!
+  assert.equal(old.delivery,undefined)
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],old.id,delivery)
+  await assert.rejects(h.store.setMode(old.id,'automatic',old.revision),/changed/)
+  await assert.rejects(h.store.setMode(old.id,'automatic'),/changed/)
+  h.reopen()
+  const rule=h.store.rules()[0]!
+  assert.deepEqual(rule.delivery,delivery)
+  assert.equal(rule.mode,'preview')
+  await h.store.setMode(rule.id,'automatic',rule.revision)
+  let runs=0
+  h.host.launch=async (r,e,authorized)=>{
+    assert.deepEqual(r.delivery,delivery)
+    assert.equal(authorized(),true)
+    runs++
+    return {deliveryBranch:'desktop-fix-issue-1-abcdef'}
+  }
+  h.advance();h.assign();await h.store.tick()
+  h.reopen();await h.store.tick()
+  assert.equal(runs,1)
+  assert.equal(h.store.previews()[0]?.deliveryBranch,'desktop-fix-issue-1-abcdef')
+  assert.equal(h.store.previews()[0]?.sessionId,undefined)
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],old.id)
+  assert.equal(h.store.rules()[0]?.mode,'preview')
+  assert.equal(h.store.rules()[0]?.delivery,undefined)
+}))
+
 test('Preview has no launch effects, redacts persistence, and activation never executes its backlog',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions'])
   const id=h.store.rules()[0]!.id

@@ -162,6 +162,7 @@ interface Harness {
   seedWorkflowHistory(count:number):void
   workflowBroadcastReads(active:boolean):number
   automaticPaste(tabId:string,authorized:()=>boolean): {result:string}
+  launchIssue(projectId:string,cli:'copilot'|'codex',head:string):Promise<{deliveryBranch:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   launchRuleEvent(rule:{id:string;revision:string;projectId:string;repository:string;scopeKey?:string},eventKey:string,version:string,title:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   interruptAutomaticTurn(tabId:string):void
@@ -938,6 +939,19 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           automaticPaste: (tabId,authorized) => sendSessionTask(tabId,'bounded automatic continuation',true,{
             beforePaste:authorized,beforeEnter:authorized,aborted:()=>meetingReader(tabId).cancelExpectedDesktopPrompt(),
           }),
+          launchIssue: async (projectId, cli, head) => {
+            app.isReady=()=>true; refreshCopilotResolutionIfChanged=async()=>{};
+            workflows(); deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+            getModelCatalog=async()=>[{id:'model',label:'Model',efforts:['high']}];
+            prepareIssueSkills=async()=>{};
+            guestMcp.url=()=>'http://127.0.0.1:10000/mcp';
+            copilotCapabilities.supportedOptions.push('--interactive');
+            const delivery={cli,model:'model',reasoningEffort:'high'};
+            const rule={id:randomUUID(),revision:randomUUID(),projectId,repository:'owner/repo',template:'assigned-issue',delivery};
+            const api=await githubCliApi(app.getPath('userData'));
+            const [event]=await readAutomationEvents(api,rule.repository,rule.template);
+            return launchAutomationTask(rule,{...event,head},()=>true);
+          },
           launchInvestigation: (projectId,head,authorized) => {
             app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             const rule={id:randomUUID(),revision:randomUUID(),projectId,repository:'owner/repo',scopeKey:automationScope(projectId)};
@@ -10484,6 +10498,46 @@ test('automatic paste uses production draft gates and rechecks authorization bef
   await pause(350)
   assert.deepEqual(spawn.written.slice(-3),['\x1b[200~bounded automatic continuation\x1b[201~','\x03','next person draft'])
   assert.ok(!spawn.written.includes('\r'),'revocation prevents submission')
+}))
+
+for(const cli of ['copilot','codex'] as const)test('issue delivery launches an isolated '+cli+' tab with a fixed skill prompt',async t=>fixture(async(h,directory)=>{
+  const git=await findGitForTests();if(!git){t.skip('Git unavailable');return}
+  const {repo,plain}=await worktreeRepository(directory,git.path)
+  plain(repo,'remote','add','origin','https://github.com/owner/repo.git')
+  const head=plain(repo,'rev-parse','HEAD').trim()
+  const {capabilities}=configure(h,directory),profile=createWorkspaceProfile(repo,'default')
+  h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[profile],activeProfileId:profile.id},capabilities)
+  h.mockSwitchClis();h.mockOtherCliSideChat();h.mockMeetingArgs(['--mcp-config','fixture'])
+  let body='original'
+  h.setGithubApi(async path=>{
+    if(path==='user')return {id:8,login:'viewer'}
+    if(path==='repos/owner/repo')return {default_branch:'main'}
+    if(path.endsWith('/commits/main'))return {sha:head}
+    if(path.includes('issues?'))return [[{number:1}]]
+    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
+    if(path.endsWith('/issues/1')){
+      const previous=body;body='edited-untrusted-text'
+      return {state:'open',title:'untrusted-title',body:previous,assignees:[{id:8}]}
+    }
+    throw new Error('Unexpected GitHub read')
+  })
+  await assert.rejects(h.launchIssue(profile.id,cli,'0'.repeat(40)),{name:'Error',message:/clean, current/})
+  assert.equal(h.spawns.length,0)
+  body='original'
+  const result=await h.launchIssue(profile.id,cli,head)
+  assert.equal(h.spawns.length,1)
+  const spawned=h.spawns[0]!
+  assert.notEqual(spawned.cwd,repo)
+  assert.equal(plain(spawned.cwd,'branch','--show-current').trim(),result.deliveryBranch)
+  assert.equal(plain(spawned.cwd,'rev-parse','HEAD').trim(),head)
+  assert.match(spawned.args.at(-1)!,/^(--interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)
+  assert.doesNotMatch(spawned.args.join(' '),/untrusted-title|edited-untrusted-text|--dangerously|--allow-all/)
+  assert.match(spawned.args.join(' '),/high/)
+  if(cli==='codex'){
+    h.mockMeetingArgs([])
+    await assert.rejects(h.launchIssue(profile.id,cli,head),error=>error instanceof Error&&error.constructor.name!=='AutomationLaunchRefused'&&/meeting tools/.test(error.message))
+    assert.equal(h.spawns.length,1)
+  }
 }))
 
 for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation through a filesystem alias ${unverifiedBeforeEnter?'refuses Enter for an unverifiable recipient':'submits its verified recipient'}`,async t=>fixture(async(h,directory)=>{
