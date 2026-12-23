@@ -957,6 +957,26 @@ test('codexAcceptsMcpOverride asks Codex itself, in the tab folder, whether the 
   assert.equal(await codexAcceptsMcpOverride(launch, override, 'copilot-meeting', 'D:/repo', { env: {}, execFile: async () => { throw Object.assign(new Error('exit 1'), { stderr: 'url is not supported for stdio' }) } }), false)
 })
 
+test('issue delivery requires an enabled Codex meeting endpoint and host tools in the launch folder', async () => {
+  const launch = { command: 'codex', prefixArgs: [], pathAdditions: [] }
+  const name = 'copilot-meeting'
+  const url = 'http://127.0.0.1:1/mcp?tab=x'
+  const overrides = ['-c', 'mcp_servers.' + name + '.url=' + url]
+  const config = { name, enabled: true, transport: { type: 'streamable_http', url } }
+  const probe = (output: unknown) => codexAcceptsMcpOverride(launch, overrides, name, 'D:/repo', {
+    env: {}, requiredMeetingUrl: url, execFile: async (_, args, options) => {
+      assert.deepEqual(args, [...overrides, 'mcp', 'get', name, '--json'])
+      assert.equal(options.cwd, 'D:/repo')
+      if (output instanceof Error) throw output
+      return { stdout: JSON.stringify(output), stderr: '' }
+    },
+  })
+  assert.equal(await probe(config), true)
+  for (const incompatible of [{ ...config, enabled: false }, new Error('url is not supported for stdio'),
+    { ...config, transport: { ...config.transport, url: url + 'y' } }, { ...config, disabled_tools: ['meeting_start'] },
+    { ...config, enabled_tools: ['meeting_start'] }, null]) assert.equal(await probe(incompatible), false)
+})
+
 function writeAntigravitySummary(
   root: string,
   row: { id: string; workspaces: string[]; parentId?: string; nestingDepth?: number },

@@ -1713,6 +1713,12 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
   try { await verify(profile.path, event.branch) }
   catch { throw new AutomationLaunchRefused('Check Git trust, fetch and push URLs, and the clean, current default branch') }
+  if (cli === 'codex') {
+    const args = await otherCliResolution(cli, true)
+      .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
+      .catch(() => [])
+    if (!args.length) throw new AutomationLaunchRefused('Check Codex MCP settings. Enable copilot-meeting and allow Desktop’s HTTP address and review tools.')
+  }
   if (cli === 'antigravity') {
     const url = guestMcp.url()
     if (!url || !await configureAntigravityMeetingMcp(url).catch(() => false)) {
@@ -4731,7 +4737,7 @@ async function antigravityMeetingTabTag(clientPort: number, serverPort: number):
  * Flags that point a Claude Code or Codex tab at the meeting tools by its tagged address. They name the server the setup
  * guide names, so they take the place of the person's own entry for this process only. Antigravity reads one shared file.
  */
-async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: AgentCliResolution, cwd: string): Promise<string[]> {
+async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: AgentCliResolution, cwd: string, issueDelivery = false): Promise<string[]> {
   const url = guestMcp.url()
   if (url === null) return []
   const tagged = `${url}?tab=${tag}`
@@ -4740,7 +4746,7 @@ async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: Agent
     // override merges into the person's own entry, which may be one Codex cannot take a `url` with (a stdio server):
     // then the tab keeps that entry and starts as before, only without the meeting shown on it.
     const override = ['-c', `mcp_servers.${GUEST_MCP_SERVER_NAME}.url=${tagged}`]
-    if (await codexAcceptsMcpOverride(resolution, override, GUEST_MCP_SERVER_NAME, cwd)) return override
+    if (await codexAcceptsMcpOverride(resolution, override, GUEST_MCP_SERVER_NAME, cwd, issueDelivery ? { requiredMeetingUrl: tagged } : {})) return override
     await writeAppLog(`Codex's own ${GUEST_MCP_SERVER_NAME} entry cannot take the desktop's address; the tab keeps it.`).catch(() => {})
     return []
   }
@@ -5146,7 +5152,7 @@ async function startOtherCliTab(
         cwd = linked.root
         worktreeRoot = cwd
       }
-      const meetingArgs = await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)
+      const meetingArgs = await otherCliMeetingArgs(cli, meetingTag, resolution, cwd, options.issueDelivery)
       if (options.issueDelivery) {
         const url = guestMcp.url()
         if (!url || skillProvisioningFailed.has(cli) ||

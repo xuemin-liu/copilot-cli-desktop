@@ -218,6 +218,24 @@ test('assigned-issue rules never download unrelated repository event history',as
   const events=await readAutomationEvents(h.host.api,'owner/repo','assigned-issue')
   assert.equal(events.length,1);assert.equal(historyReads,0)
 }))
+test('disabled or incompatible meeting settings leave issue delivery retryable with no charged starts',async()=>fixture(async h=>{
+  const delivery={cli:'codex' as const,model:'model',reasoningEffort:'high'}
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,delivery)
+  h.assign();h.advance();await h.store.tick()
+  const preview=h.store.previews()[0]!
+  for(const failure of ['disabled','stdio conflict']){
+    h.host.launch=async()=>{throw new AutomationLaunchRefused(failure)}
+    await h.store.startPreview(preview.id)
+    assert.equal(h.store.previews()[0]?.state,'preview')
+    assert.equal(h.store.rules()[0]?.launches,0)
+    assert.equal(h.store.rules()[0]?.dayLaunches,0)
+  }
+  h.host.launch=async()=>({deliveryBranch:'desktop-retry'})
+  await h.store.startPreview(preview.id)
+  assert.equal(h.store.previews()[0]?.state,'started')
+  assert.equal(h.store.rules()[0]?.launches,1)
+}))
+
 test('a proven pre-creation refusal releases source ownership and budgets for an explicit retry',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions'])
   h.fail(1);h.advance();await h.store.tick();const preview=h.store.previews()[0]!

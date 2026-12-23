@@ -117,7 +117,7 @@ interface Harness {
   }
   mockDormantCliQuotaResolution(): string[]
   /** Give tabs of other CLIs a fixed meeting tools address, and count how often one is prepared. */
-  mockMeetingArgs(args: string[]): { count: number }
+  mockMeetingArgs(args: string[], finalArgs?: string[]): { count: number }
   allowTerminalMcp(enabled: boolean): void
   /** The `--help` text of every other CLI from now on; null when it cannot be read. */
   mockOtherCliHelp(help: string | null): void
@@ -815,7 +815,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             cliQuotaService = null;
             return { folders: sessionFolders, codex: codexSideChatFixture };
           },
-          mockMeetingArgs(args) { const calls = { count: 0 }; otherCliMeetingArgs = async () => { calls.count++; return [...args]; }; return calls; },
+          mockMeetingArgs(args, finalArgs = args) { const calls = { count: 0 }; otherCliMeetingArgs = async () => [...(calls.count++ ? finalArgs : args)]; return calls; },
           mockOtherCliHelp(help) { otherCliHelp = async () => help; },
           mockDormantCliQuotaResolution() {
             const lookedUp = [];
@@ -10534,6 +10534,12 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     }
     throw new Error('Unexpected GitHub read')
   })
+  if(cli==='codex'){
+    h.mockMeetingArgs([])
+    await assert.rejects(h.launchIssue(profile.id,cli,head),err=>err instanceof Error&&err.constructor.name==='AutomationLaunchRefused'&&/Codex MCP/.test(err.message))
+    assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
+    h.mockMeetingArgs(['-c','fixture'])
+  }
   if(cli==='antigravity'){
     const config=join(directory,'config','mcp_config.json')
     await mkdir(join(directory,'config'),{recursive:true})
@@ -10566,7 +10572,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
   assert.doesNotMatch(spawned.args.join(' '),/untrusted-title|edited-untrusted-text|--dangerously|--allow-all/)
   if(cli!=='antigravity')assert.match(spawned.args.join(' '),/high/)
   if(cli==='codex'){
-    h.mockMeetingArgs([])
+    h.mockMeetingArgs(['-c','fixture'],[])
     await assert.rejects(h.launchIssue(profile.id,cli,head),error=>error instanceof Error&&error.constructor.name!=='AutomationLaunchRefused'&&/meeting tools/.test(error.message))
     assert.equal(h.spawns.length,1)
   }
