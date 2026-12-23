@@ -395,6 +395,7 @@ export interface DesktopState {
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
+  taskWarnings?: { tabId: string; message: string }[]
   workflowTasks?: import('./workflow-types.js').WorkflowTask[]
   workflowFollowupDefaults?: import('./workflow-followups.js').FollowupDefault[]
   workflowFollowups?: import('./workflow-followups.js').FollowupGrant[]
@@ -407,6 +408,7 @@ export interface DesktopState {
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null
   workflowError?: string | null
+  workflowNotice?: string | null
   /** Runtime window placement, never persisted as session configuration. */
   poppedOutTabIds?: string[]
   windowSessionId?: string

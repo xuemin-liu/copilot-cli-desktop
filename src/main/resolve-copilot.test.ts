@@ -23,6 +23,13 @@ const WHERE = 'C:\\Windows\\System32\\where.exe'
 /** A PATH lookup that finds only the named programs, in /usr/local/bin. */
 const onPath = (...names: string[]) => async (name: string): Promise<string | null> => names.includes(name) ? `/usr/local/bin/${name}` : null
 
+test('resolveCopilotBinary preserves prerelease versions for session capabilities', async () => {
+  const resolution = await resolveCopilotBinary({}, fakeExecFile({
+    '/usr/local/bin/copilot --version': { stdout: 'GitHub Copilot CLI 1.0.130-6\n' },
+  }), 'linux', undefined, undefined, onPath('copilot'))
+  assert.equal(resolution.version, '1.0.130-6')
+})
+
 test('resolveCopilotBinary prefers copilot directly on PATH', async () => {
   const resolution = await resolveCopilotBinary({}, fakeExecFile({
     '/usr/local/bin/copilot --version': { stdout: 'GitHub Copilot CLI 0.9.1\n' },

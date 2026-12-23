@@ -36,7 +36,15 @@ test('task details expose questions, validation revisions, host links and report
   } finally {store.close();await rm(dir,{recursive:true,force:true})}
 })
 
-test('unsupported existing conversations offer manual tracking and supported resumption, with history-only deletion',async()=>{
+test('workflow notices remain separate from later errors', () => {
+  const notice = 'Review loop started for PR #42.'
+  const markup = renderToStaticMarkup(<WorkflowTasks tasks={[]} notice={notice} error="Follow-up failed." />)
+  assert.match(markup, /role="status">Follow-up failed\.<\/p>/)
+  assert.match(markup, /role="status">Last notice · Review loop started for PR #42\.<\/p>/)
+  assert.match(renderToStaticMarkup(<WorkflowTasks tasks={[]} notice={notice} />), /Last notice/)
+})
+
+test('Tasks distinguish manual controls, excluded sessions and observed reporting failures across versions',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workflow-manual-ui-')),store=new WorkflowStore(join(dir,'tasks.sqlite'))
   try {
     const tab={id:'open-tab',title:'Existing conversation',lastSessionId:'existing-session',cliVersion:'1.0.82',sessionPermissionPreset:'default',workspaceProfileId:'project'} as import('./types.js').DesktopSessionTab
@@ -49,26 +57,25 @@ test('unsupported existing conversations offer manual tracking and supported res
     assert.match(mixed,/Existing conversation/)
     assert.doesNotMatch(mixed,/Claude conversation/)
     const task=store.manual('existing-session','project','Existing work',false)
-    const active=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} installedCliVersion="1.0.105" onRestart={()=>{}} />)
-    assert.match(active,/Resume with task support/)
-    assert.match(active,/Structured reports need Copilot CLI 1\.0\.105; this session runs 1\.0\.82\./)
-    assert.doesNotMatch(active,/role="note"/,'the verified version is installed: nothing to explain')
-    // A newer installed CLI turns the features off. The panel says which version is installed and what is off.
-    const newer=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab,cliVersion:'1.0.114'}]} installedCliVersion="1.0.114" onRestart={()=>{}} />)
-    assert.match(newer,/<p role="note">Task reports and automatic work are verified with Copilot CLI 1\.0\.105 only\. Version 1\.0\.114 is installed, so automatic work is off and new sessions cannot report\. Task outcomes can still be set by hand\./)
-    // Mixed: the CLI was updated while a session started on the verified version is still running. That session reports,
-    // so the panel must not say reports are off; it says what the new version changes.
-    const mixed105=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab,cliVersion:'1.0.105'}]} installedCliVersion="1.0.114" onRestart={()=>{}} />)
-    assert.match(mixed105,/<summary>Tasks · 1 · new sessions cannot report<\/summary>/)
-    assert.match(mixed105,/new sessions cannot report\. Sessions still running 1\.0\.105 keep reporting\./)
-    assert.doesNotMatch(mixed105,/reports off|set by hand|Structured reports/,'the running session reports: nothing says otherwise')
-    // A side chat on the verified version cannot report, so it does not count as a reporting session.
-    const sideOnly=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab,cliVersion:'1.0.105',sideChat:{} as never}]} installedCliVersion="1.0.114" />)
-    assert.match(sideOnly,/<summary>Tasks · 1 · reports off<\/summary>/)
-    assert.match(newer,/this session runs 1\.0\.114\./)
-    assert.match(newer,/<summary>Tasks · 1 · reports off<\/summary>/,'said on the closed panel too')
-    assert.doesNotMatch(newer,/Resume with task support/,'restarting would not help')
-    assert.doesNotMatch(renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />),/role="note"/,'no installed version known yet')
+    const active = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />)
+    assert.match(active, /<summary>Tasks · 1<\/summary>/)
+    for (const cliVersion of ['1.0.82', '1.0.129', '2.0.1-beta']) {
+      const markup = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab, cliVersion}]} />)
+      assert.doesNotMatch(markup, /Resume with task support|reports off|Structured reports|Check tracking/)
+    }
+    for (const excluded of [{tempReviewer:{} as never}, {wslDistro:'Ubuntu'}]) {
+      assert.equal(renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[{...tab,...excluded}]} />), '')
+    }
+    for (const restricted of [{sideChat:true as const}, {remote:true}, {sessionPermissionPreset:'read-only' as const}, {cliVersion:null}]) {
+      const markup = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab,...restricted}]} />)
+      assert.match(markup, /Structured reports are unavailable. Set the outcome manually/)
+    }
+    const warning = renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[tab]} warnings={[
+      {tabId:tab.id, message:'Could not track the prompt.'}, {tabId:'closed', message:'Stale warning'},
+    ]} />)
+    assert.match(warning, /Tasks · 0 · Check tracking/)
+    assert.match(warning, /Existing conversation<\/strong> · Could not track the prompt/)
+    assert.doesNotMatch(warning, /Stale warning/)
     assert.match(active,/Recorded outcome/)
     assert.match(active,/End current task and track another/)
     assert.doesNotMatch(active,/Delete task history/)

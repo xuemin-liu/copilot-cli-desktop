@@ -19,12 +19,14 @@ handle, only input/output/resize events.
 
 - **[WSL workspaces](#wsl-workspaces)** on Windows open a Linux folder in a local distribution and run sessions,
   terminals, file previews and Git there.
-- **Task outcomes** (Copilot CLI 1.0.105) track submitted work locally and accept structured ready/blocked/question reports
-  through the session helper. The Tasks section shows recorded outcomes; Mark complete is a person action. End tracking
-  leaves the CLI running. Existing conversation history is not adopted automatically. Reporting is optional, is requested
-  once at the final handoff, and uses current shell permissions, so an approval may be needed. Report files stay in the
-  helper folder and are removed by the helper. Side chats, read-only/remote sessions, and unsupported CLI versions do
-  not receive reporting instructions or create tracked tasks.
+- **Task outcomes** work with every detected Copilot CLI version. They track submitted work locally and accept structured
+  reports through the session helper. The Tasks section shows recorded outcomes such as Ready, Blocked or Needs input.
+  Only you can select **Mark complete**. **End tracking** leaves the CLI running. You can track an existing conversation manually.
+  Reports are optional. Desktop requests one at the final handoff using current shell permissions, so approval may be
+  needed. Report files stay in the
+  helper folder and are removed by the helper. Automatic tracking excludes side chats, read-only and remote sessions,
+  WSL, temporary reviewers and other CLIs. If **Tasks** shows **Check tracking**, expand it for the affected session
+  and update the outcome manually. See [task diagnostics](docs/workflow-capabilities.md#task-diagnostics).
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
 - **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Existing assignments are skipped. Editing returns the rule to Preview.
   - Desktop must be running with GitHub CLI signed in. Keep the checkout clean on the current default branch with matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.

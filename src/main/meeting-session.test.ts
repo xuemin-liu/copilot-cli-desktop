@@ -28,6 +28,7 @@ test('only supported local shell-capable sessions receive task reporting instruc
   try {
     const control = await server.register('task-tab')
     const cases = [
+      {version:'1.0.129',sideChat:false,preset:'full-auto' as const,tempReviewer:true},
       {version:'1.0.82',sideChat:false,preset:'default' as const},
       {version:'1.0.105',sideChat:true,preset:'read-only' as const},
       {version:'1.0.105',sideChat:false,preset:'read-only' as const},
@@ -52,6 +53,30 @@ test('only supported local shell-capable sessions receive task reporting instruc
       await assert.rejects(stat(file),{code:'ENOENT'})
     }
   } finally { await server.close(); await rm(root,{recursive:true,force:true}) }
+})
+
+test('PowerShell can pipe task-status into ConvertFrom-Json and detects a failed lookup', { skip: process.platform !== 'win32' }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'task-pipeline-'))
+  const assignment = { taskId: 'task', assignmentId: 'assignment', scopeRevision: 3 }
+  let calls = 0
+  const server = new MeetingControlServer(() => ++calls === 1
+    ? { ok: true, message: JSON.stringify(assignment) }
+    : { ok: false, message: 'No active task is tracked.' })
+  try {
+    const env = await prepareMeetingSessionEnvironment(directory, await server.register('task-tab'), process.env)
+    const script = `
+      $ErrorActionPreference = 'Stop'
+      $s = & "$env:COPILOT_DESKTOP_MEETING_HELPER" task-status | ConvertFrom-Json
+      if ($s.taskId -ne 'task' -or $s.assignmentId -ne 'assignment' -or $s.scopeRevision -ne 3) { exit 2 }
+      $failure = & "$env:COPILOT_DESKTOP_MEETING_HELPER" task-status | ConvertFrom-Json
+      if ($LASTEXITCODE -ne 1 -or $null -ne $failure) { exit 3 }
+      exit 0
+    `
+    await new Promise<void>((resolve, reject) => execFile('powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      { env, windowsHide: true }, error => error ? reject(error) : resolve()))
+    assert.equal(calls, 2)
+  } finally { await server.close(); await rm(directory, {recursive: true, force: true}) }
 })
 
 test('the meeting endpoint knows each session by its own token and turns away everything else', async () => {
