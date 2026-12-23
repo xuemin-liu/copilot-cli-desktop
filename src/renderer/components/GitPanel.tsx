@@ -885,8 +885,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
-  // Keep a pending write subscribed through its result, even when the user switches projects.
-  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, !wsl || active || !!operation, folder)
+  // Confirmed questions still need status and diff reads before delivery. Keep their
+  // subscription, like a pending write, until every in-flight request has settled.
+  const [pendingQuestions, setPendingQuestions] = useState(0)
+  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, !wsl || active || !!operation || pendingQuestions > 0, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
   useLayoutEffect(() => {
@@ -1336,6 +1338,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     const pathNow = selection.path
     const stagedNow = selection.staged
     const cursorIdNow = cursor?.id
+    setPendingQuestions(count => count + 1)
     try {
       const outcome = await window.copilotDesktop.gitNotesAsk(
         profileId, repoIdNow, pathNow, stagedNow, wholeFile, noteId, promptTarget.id, question,
@@ -1354,6 +1357,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     } catch (cause) {
       reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff')
       return false
+    } finally {
+      setPendingQuestions(count => count - 1)
     }
   }
 

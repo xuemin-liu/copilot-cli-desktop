@@ -224,12 +224,42 @@ if (!process.versions.electron) {
     }
     window = new BrowserWindow({ width: activeSession ? 1200 : cursorOnly ? 1_000 : 460, height: 900, show: false, webPreferences: {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
-    let drafts
+    let drafts, holdStatus, prepared
+    let sends = 0, preparing = false
     if (wslResubscribe) {
+      window.webContents.setBackgroundThrottling(false)
+      const { GitDiffNotesService } = await import('../dist/src/main/git-diff-notes.js')
+      const notes = new GitDiffNotesService({
+        userData: directory,
+        resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
+        canAccessSharedTab: () => true,
+        resolveRepoFolder: async (profile, sender, repo) => ({ folder: service.repoFolder(sender, profile, repo), name: 'alpha' }),
+        readRepoStatus: async (profile, sender, repo) => {
+          const status = await service.getStatus(sender, profile, repo)
+          if (holdStatus) { preparing = true; await holdStatus.promise }
+          return status
+        },
+        readRepoDiff: (profile, sender, repo, ...args) => service.getDiff(sender, profile, repo, ...args),
+      })
+      let seeded = false
       ipcMain.handle('desktop:git-diff-context', () => null)
-      ipcMain.handle('desktop:git-notes-get', () => ({ notes: [
-        { id: 'note-1', side: 'new', startLine: 2, endLine: 2, body: 'A note about the change', thread: [] },
-      ] }))
+      ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile) => {
+        if (path !== 'a.txt' || staged) return { notes: [] }
+        if (!seeded) {
+          notes.reportDiffContext(event.sender.id, { profileId, toolTabId: 'git', repoId, path, staged, wholeFile })
+          const { contextId } = await notes.handleCliRequest('session', profileId, 'tab-1', { action: 'current' })
+          const result = await notes.handleCliRequest('session', profileId, 'tab-1', { action: 'add', contextId,
+            notes: [{ side: 'new', startLine: 2, endLine: 2, body: 'A note about the change' }] })
+          assert.equal(result.added.length, 1)
+          seeded = true
+        }
+        return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
+      })
+      ipcMain.handle('desktop:git-notes-ask', async (event, profileId, repoId, path, staged, wholeFile, noteId, targetSessionId, question) => {
+        sends++
+        prepared = await notes.createQuestionFromUi({ profileId, senderId: event.sender.id, repoId, path, staged, wholeFile, noteId, question, targetSessionId })
+        return { result: 'sent' } // Simulate only the final delivery to a CLI.
+      })
       ipcMain.handle('desktop:git-drafts-read', () => null)
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
@@ -238,7 +268,7 @@ if (!process.versions.electron) {
 
     const ui = code => window.webContents.executeJavaScript(code)
     const until = async (code, label) => {
-      const end = Date.now() + 12_000
+      const end = Date.now() + (wslResubscribe ? 30_000 : 12_000)
       while (Date.now() < end) { if (await ui(code)) return; await delay(40) }
       const text = await ui('document.body.innerText.slice(0, 1500)')
       throw new Error(`Timed out: ${label}\n--- panel text ---\n${text}`)
@@ -1586,6 +1616,7 @@ ${point.missing}`)
         await until('!!document.querySelector(".git-diff-add .git-diff-gutter")', 'working file')
       }
       await choose()
+      await until('!!document.querySelector(".git-diff-note")', 'note seeded')
       await click('.git-diff-add .git-diff-gutter')
       await until('!!document.querySelector(".git-diff-comment-input")', 'comment editor')
       window.webContents.insertText('Keep this addition')
@@ -1631,18 +1662,24 @@ ${point.missing}`)
       await waitFor(() => !service.hasSubscribers(), 'unsubscribe while editing a question')
       await ui('window.__setTool("git")')
       await until(question, 'restore the question on the same note')
-      const reply = Promise.withResolvers()
-      let sends = 0
-      ipcMain.handle('desktop:git-notes-ask', () => { sends++; return reply.promise })
+      holdStatus = Promise.withResolvers()
       await clickByText('.git-diff-note-ask-form button', 'Confirm & Send')
-      await waitFor(() => sends, 'question sent')
+      await waitFor(() => preparing, 'question preparation reached status')
       await ui('window.__setTool("browser")')
-      await waitFor(() => !service.hasSubscribers(), 'unsubscribe while sending a question')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      assert.equal(service.hasSubscribers(), true, 'keep the subscription for the remaining diff reads')
       await ui('window.__setTool("git")')
       await until(question, 'restore pending question')
       assert.equal(await ui('document.querySelector(".git-diff-note-ask-form button").disabled'), true)
-      reply.resolve({ result: 'sent' })
-      await until('!document.querySelector(".git-diff-note-ask-form")', 'close the remounted form on success')
+      await ui('window.__setTool("browser")')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      holdStatus.resolve()
+      await waitFor(() => !service.hasSubscribers(), 'release the hidden subscription after question preparation')
+      assert.equal(prepared?.note.thread.length, 1)
+      assert.equal(prepared.note.thread[0].text, 'Why this change?')
+      await ui('window.__setTool("git")')
+      await until('!!document.querySelector(".git-diff-note")', 'return to the note after sending')
+      assert.equal(await ui('!!document.querySelector(".git-diff-note-ask-form")'), false)
       await clickByText('.git-diff-note-actions button', 'Ask')
       await until('document.querySelector(".git-diff-note-ask-form textarea")?.value === ""', 'sent text cleared')
       await clickByText('.git-diff-note-ask-form button', 'Cancel')
