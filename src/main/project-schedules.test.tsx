@@ -247,6 +247,8 @@ test('unusable daily rows cannot launch or resume and do not block a recoverable
   const next = Date.parse('2026-06-02T09:00Z')
   const row = { ...daily, next, status: 'active', history: [] }
   for (const item of [
+    { ...row, id: 'missing', status: 'paused', timing: undefined },
+    { ...row, id: 'null', status: 'paused', timing: null },
     { ...row, id: 'bad', next: 'invalid' },
     { ...row, id: 'paused', status: 'paused', next: null },
     { ...row, id: 'clock', timing: { kind: 'daily', time: '25:00' } },
@@ -256,10 +258,32 @@ test('unusable daily rows cannot launch or resume and do not block a recoverable
   const launched: string[] = []
   const store = new ProjectSchedules(file, { ...host, launch: async row => { launched.push(row.id); return null } })
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+  for (const id of ['missing', 'null']) {
+    assert.ok(!store.list().some(item => item.id === id))
+    assert.throws(() => store.action(id, 'resume', next), /no longer exists/)
+  }
   assert.throws(() => store.action('paused', 'resume', next), /Invalid daily schedule/)
   await store.tick(next)
   await store.tick(next)
   assert.deepEqual(launched, ['valid'])
+})
+
+test('daily creation and advancement preserve a spring gap that rolls through midnight', async t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'America/Nuuk'
+  const rolled = Date.parse('2026-03-29T00:30-01:00')
+  for (const day of [27, 28]) {
+    const store = new ProjectSchedules(':memory:', host)
+    t.after(() => store.close())
+    store.create({ ...daily, timing: { kind: 'daily', time: '23:30' } }, '', '', new Date(2026, 2, day, 12).getTime())
+    if (day === 27) await store.tick(Date.parse('2026-03-27T23:30-02:00'))
+    await store.tick(Date.parse('2026-03-28T20:00-02:00'))
+    assert.equal(store.list()[0]!.next, rolled)
+    await store.tick(rolled)
+    assert.equal(store.list()[0]!.history[0]?.at, rolled)
+    assert.equal(store.list()[0]!.history[0]?.result, 'Session opened')
+    assert.equal(store.list()[0]!.next, Date.parse('2026-03-29T23:30-01:00'))
+  }
 })
 
 test('local daily time advances through the DST gap and only once in the repeated hour', () => {

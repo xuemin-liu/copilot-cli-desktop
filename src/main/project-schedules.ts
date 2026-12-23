@@ -38,28 +38,27 @@ export function interactivePromptArgs(cli: SessionCli, prompt: string, file: str
   return ['--', prompt]
 }
 
-// Date selects the earlier repeated hour and rolls a nonexistent time through the spring gap.
-export function nextDaily(time: string, after: number): number {
-  const date = new Date(after)
-  const hour = Number(time.slice(0, 2)), minute = Number(time.slice(3))
-  date.setHours(hour, minute, 0, 0)
-  if (date.getTime() <= after) {
-    date.setDate(date.getDate() + 1)
-    date.setHours(hour, minute, 0, 0)
-  }
-  return date.getTime()
-}
-
 const hourMs = 3600000
 const dayMs = 24 * hourMs
 const dailyTime = /^([01]\d|2[0-3]):[0-5]\d$/
 
-function deadline(timing: ProjectScheduleInput['timing'], next: number) {
-  if (timing.kind !== 'daily') return { next }
-  const date = new Date(next)
-  return { next, dailyDate: Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) }
+// Capture the intended day before Date rolls a nonexistent local time past midnight.
+function nextDailyDeadline(time: string, after: number) {
+  const date = new Date(after)
+  let dailyDate = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+  let next = localDeadline(dailyDate, time)
+  if (next <= after) {
+    dailyDate += dayMs
+    next = localDeadline(dailyDate, time)
+  }
+  return { next, dailyDate }
 }
 
+export function nextDaily(time: string, after: number): number {
+  return nextDailyDeadline(time, after).next
+}
+
+// Date selects the earlier repeated hour and rolls a nonexistent time through the spring gap.
 function localDeadline(day: number, time: string): number {
   const date = new Date(day)
   return new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(),
@@ -94,15 +93,15 @@ function advance(row: ProjectSchedule, now: number) {
   const timing = row.timing
   if (timing.kind === 'once') return { next: null }
   const due = row.next!
-  if (timing.kind === 'daily') return deadline(timing, nextDaily(timing.time, Math.max(due, now)))
+  if (timing.kind === 'daily') return nextDailyDeadline(timing.time, Math.max(due, now))
   const interval = timing.minutes * 60000
   return { next: due + (1 + Math.max(0, Math.floor((now - due) / interval))) * interval }
 }
 
-function first(timing: ProjectScheduleInput['timing'], now: number): number {
-  if (timing?.kind === 'once' && Number.isSafeInteger(timing.at) && timing.at > now && timing.at <= 8640000000000000) return timing.at
-  if (timing?.kind === 'every' && Number.isInteger(timing.minutes) && timing.minutes >= 15 && timing.minutes <= SCHEDULE_MAX_EVERY_MINUTES) return now + timing.minutes * 60000
-  if (timing?.kind === 'daily' && typeof timing.time === 'string' && dailyTime.test(timing.time)) return nextDaily(timing.time, now)
+function first(timing: ProjectScheduleInput['timing'], now: number) {
+  if (timing?.kind === 'once' && Number.isSafeInteger(timing.at) && timing.at > now && timing.at <= 8640000000000000) return { next: timing.at }
+  if (timing?.kind === 'every' && Number.isInteger(timing.minutes) && timing.minutes >= 15 && timing.minutes <= SCHEDULE_MAX_EVERY_MINUTES) return { next: now + timing.minutes * 60000 }
+  if (timing?.kind === 'daily' && typeof timing.time === 'string' && dailyTime.test(timing.time)) return nextDailyDeadline(timing.time, now)
   throw new Error('Choose a future time, a daily time or an interval from 15 to 10,080 minutes.')
 }
 
@@ -127,16 +126,15 @@ export class ProjectSchedules {
       this.db.exec('CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
       for (const record of this.db.prepare('SELECT data FROM schedules').all()) {
         const stored = JSON.parse(String(record.data)) as ProjectSchedule
-        if (stored.status === 'launching') {
-          const pending = stored.history?.[0]
-          if (!pending) throw new Error('Missing scheduled launch record.')
-          pending.result = 'Launch uncertain after interruption. Check sessions before retrying.'
-          this.save({ ...(resolveDaily(stored) ?? stored), status: 'held' })
-        } else {
-          const row = resolveDaily(stored)
-          if (row && row !== stored) this.save(row)
-          else this.rows.set(stored.id, stored)
-        }
+        if (stored?.status === 'launching' && !stored.history?.[0]) throw new Error('Missing scheduled launch record.')
+        // Leave unreadable records on disk, outside the timer and the schedule dialog.
+        if (!stored?.timing || typeof stored.timing !== 'object') continue
+        const row = resolveDaily(stored) ?? stored
+        if (row.status === 'launching') {
+          row.history[0]!.result = 'Launch uncertain after interruption. Check sessions before retrying.'
+          this.save({ ...row, status: 'held' })
+        } else if (row !== stored) this.save(row)
+        else this.rows.set(row.id, row)
       }
     } catch (error) {
       this.db.close()
@@ -161,10 +159,10 @@ export class ProjectSchedules {
     if (typeof input.text !== 'string' || input.text.length > SCHEDULE_TEXT_CHARS) throw new Error('Use at most 4,000 characters.')
     const text = redactDiagnosticText(cleanSendText(input.text, SCHEDULE_TEXT_CHARS))
     if (!text) throw new Error('Enter a prompt.')
-    const next = first(timing, now)
-    const cadence = timing.kind === 'once' ? { kind: timing.kind, at: next }
+    const deadline = first(timing, now)
+    const cadence = timing.kind === 'once' ? { kind: timing.kind, at: deadline.next }
       : timing.kind === 'daily' ? { kind: timing.kind, time: timing.time } : { kind: timing.kind, minutes: timing.minutes }
-    this.save({ projectId, cli, timing: cadence, text, permissions, snapshot, id: randomUUID(), ...deadline(timing, next), status: 'active', history: [] })
+    this.save({ projectId, cli, timing: cadence, text, permissions, snapshot, id: randomUUID(), ...deadline, status: 'active', history: [] })
     this.host.changed()
   }
 
