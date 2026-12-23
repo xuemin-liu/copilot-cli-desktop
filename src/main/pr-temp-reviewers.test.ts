@@ -250,6 +250,8 @@ test('buildReviewerBrief instructs every reviewer CLI to run review-pr directly 
     })
     assert.match(brief, /review-pr\/SKILL\.md/)
     assert.match(brief, /Post all reviews, inline findings, thread replies, and approvals directly onto the PR on its remote host/)
+    assert.ok(brief.includes(`Review complete with findings\`, then \`${tag}\`, \`Reviewed head: ${HEAD}\` and \`Reviewed base: ${BASE}\``))
+    assert.match(brief, /Use the summary ID for the findings receipt/)
     assert.ok(brief.includes(tag), `brief includes reviewer tag ${tag}`)
     assert.ok(
       brief.includes(`pr-approve.mjs" "https://github.com/xuemin-liu/copilot-cli-desktop/pull/322" 322 ${HEAD} ${BASE}`),

@@ -283,6 +283,26 @@ test('deliver-pr distinguishes optional and mandatory stops and reports limitati
   assert.match(guide, /In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known/)
 })
 
+test('round-limit delivery requires completed minor-only coverage and a fresh merge check', async () => {
+  const guide = (name: string) => readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
+  const delivery = await guide('deliver-pr')
+  const author = await guide('review-and-fix-pr')
+  const reviewer = await guide('review-pr')
+  for (const text of [reviewer, author]) {
+    assert.match(text, /Review complete with findings.*Reviewed head: <full-head-sha>.*Reviewed base: <full-base-sha>/)
+  }
+  assert.match(author, /roundLimit.atLimit === true.*allSeatsSettledForRound === true.*empty `skippedSeatsForHead`.*at least one active seat/)
+  assert.match(author, /needsAttention === false.*checkedOut.*group.head/)
+  assert.match(author, /lone inline comment.*cannot establish completion/)
+  assert.match(author, /every.*explicitly labeled `Non-blocking` or `Nit`.*uncertain severity/)
+  assert.match(author, /Blocking.*CHANGES_REQUESTED.*material `Suspected` verification gaps.*block merge/)
+  assert.match(delivery, /ordinary path requires approvals.*no outstanding valid findings/)
+  assert.match(delivery, /verify the PR note and the `round-limit` outcome.*Proceed through steps 6 and 7/)
+  assert.match(delivery, /Honor any stop-before-merge instruction/)
+  assert.match(delivery, /repository-required approvals are current.*required checks have passed/)
+  assert.match(delivery, /after CI, immediately before merge.*Changed revisions, new feedback.*invalidate the handoff/)
+})
+
 test('delivery and PR review skills default to targeted testing while preserving required checks', async () => {
   for (const name of ['deliver-pr', 'fix-pr', 'review-pr', 'review-and-fix-pr']) {
     const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
