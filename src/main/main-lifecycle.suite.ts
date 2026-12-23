@@ -157,7 +157,10 @@ interface Harness {
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
-  enableTasks(tabId: string,supported?:boolean): void
+  enableTasks(tabId: string,supported?:boolean | string): void
+  failNextTaskSave(): void
+  setTemporaryReviewer(tabId: string): void
+  canFollowUp(sessionId: string): boolean
   captureWorkflowNotifications():{title:string;body:string}[]
   flushWorkflowNotifications():void
   seedWorkflowHistory(count:number):void
@@ -955,7 +958,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return id;
           },
           setUnresolvedCopilot() { state.resolution = { ...state.resolution, version: null }; },
-          enableTasks: (tabId,supported=true) => { app.isReady = () => true; tabsState.tabs.find(t => t.id === tabId).cliVersion = supported?'1.0.105':null; workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')); },
+          enableTasks: (tabId,supported=true) => {
+            app.isReady = () => true;
+            tabsState.tabs.find(t => t.id === tabId).cliVersion = typeof supported === 'string' ? supported : supported ? '1.0.105' : null;
+            workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+          },
+          failNextTaskSave() {
+            const store = workflows(), original = store.submitted;
+            store.submitted = function() { store.submitted = original; throw new Error('private-write-error') }
+          },
+          setTemporaryReviewer(tabId) { tabsState.tabs.find(t=>t.id===tabId).tempReviewer = {groupId:'test',seatId:'hidden'} },
+          canFollowUp(sessionId) { return !!followupPermission(workflows().active(sessionId)) },
           captureWorkflowNotifications:()=>{Notification.enabled=true;desktopConfig.notifications=true;workflowNotifications.prime(attentionItems());workflowAttentionReady=true;return Notification.shown},
           flushWorkflowNotifications:()=>workflowNotifications.flush(),
           seedWorkflowHistory:count=>{const store=workflows();for(let n=0;n<count;n++){const task=store.submitted('history-'+n,'project','R'.repeat(3800));store.report(task.sessionId,{taskId:task.id,assignmentId:task.assignmentId,scopeRevision:1,outcome:'ready',summary:'S'.repeat(1000)});if(n<Math.floor(count*0.9))store.finish(task.id,'completed')}},
@@ -11051,18 +11064,42 @@ test('task reports require the owned current assignment and cannot complete task
   harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
   await harness.restoreSaved()
   const tabId = (await harness.request('desktop:get-state')).activeTabId!
-  harness.enableTasks(tabId)
+  harness.enableTasks(tabId, '2.0.0-beta.3')
   harness.configureBinding(tabId, 7700, [7700])
   await writeFile(join(dirname(path), 'inuse.7700.lock'), '')
   await harness.meetingCommand(tabId, 'task-status', SOURCE)
+  const warnings = async () => (await harness.request('desktop:get-state')).taskWarnings!
+  assert.deepEqual(await warnings(), [], 'no active task is a normal status result')
   assert.equal((await harness.request('desktop:get-state')).workflowTasks?.length, 0, 'history is not a new task')
+  assert.equal((await harness.meetingCommand(tabId, 'task-status', FORK)).ok, false)
+  assert.deepEqual(await warnings(), [], 'a stale hint never warns the current session')
+  assert.equal((await harness.meetingCommand(tabId, 'task-status')).ok, false)
+  assert.match((await warnings())[0]!.message, /verify/)
+  await appendFile(path, line('user.message', { content: ['private-malformed'] }))
+  await harness.refreshRecords(tabId)
+  assert.match((await warnings())[0]!.message, /read a submitted prompt/)
   await appendFile(path, line('user.message', { content: 'Fix token=fixture-secret', interactionId: 'work' }) + line('assistant.turn_start', { turnId: 'work' }))
   const status = await harness.meetingCommand(tabId, 'task-status', SOURCE)
   assert.equal(status.ok, true, status.message)
   const binding = JSON.parse(status.message)
   const report = { ...binding, outcome: 'ready', summary: 'Ready', question:'Review the rounding policy',artifacts:[{kind:'url',label:'PR',value:'https://github.com/owner/repo/pull/1'}],validation: [{name:'unit checks',status:'passed',revision:'abc123'}] }
-  assert.equal((await harness.meetingCommand(tabId, 'task-report', SOURCE, JSON.stringify({...report,assignmentId:'foreign'}))).ok, false)
-  assert.equal((await harness.meetingCommand(tabId, 'task-report', SOURCE, JSON.stringify(report))).ok, true)
+  assert.deepEqual(await warnings(), [])
+  assert.equal(harness.canFollowUp(SOURCE), false, 'reporting does not authorize automatic follow-ups')
+  harness.enableTasks(tabId, '1.0.105')
+  assert.equal(harness.canFollowUp(SOURCE), true)
+  harness.enableTasks(tabId, '2.0.0-beta.3')
+  for (let n = 0; n < 2; n++) {
+    const rejected = JSON.stringify({...report, assignmentId:'foreign', summary:'private-rejected'})
+    assert.equal((await harness.meetingCommand(tabId, 'task-report', SOURCE, rejected)).ok, false)
+    assert.equal((await harness.meetingCommand(tabId, 'task-status', SOURCE)).ok, true)
+    assert.match((await warnings())[0]!.message, /accept the task report/)
+  }
+  await harness.flushAppLog()
+  const log = await readFile(join(directory, 'logs', 'app.log'), 'utf8')
+  assert.equal(log.split('Task tracking: report (Copilot CLI 2.0.0)').length - 1, 1)
+  assert.doesNotMatch(log, /private-rejected|fixture-secret|private-malformed/)
+  assert.equal((await harness.meetingCommand(tabId, 'task-report', SOURCE, '\uFEFF' + JSON.stringify(report))).ok, true)
+  assert.deepEqual(await warnings(), [])
   const tasks = (await harness.request('desktop:get-state')).workflowTasks!
   assert.equal(tasks.length, 1)
   assert.equal(tasks[0]!.outcome, 'ready')
@@ -11076,6 +11113,78 @@ test('task reports require the owned current assignment and cannot complete task
   assert.equal((await harness.request('desktop:get-state')).workflowTasks?.[0]?.outcome, 'completed')
 }))
 
+
+test('task tracking isolates failures by conversation and recovers on a new submission', async () => fixture(async (h, directory) => {
+  const {profile} = configure(h, directory)
+  const path = (id:string) => join(directory, 'session-state', id, 'events.jsonl')
+  const line = (type:string, data:object) => JSON.stringify({type, data}) + '\n'
+  profile.tabs = [{ title: 'First', lastSessionId: SOURCE }, { title: 'Second', lastSessionId: FORK }]
+  for (const sessionId of [SOURCE, FORK]) {
+    await mkdir(dirname(path(sessionId)), {recursive:true})
+    await writeFile(path(sessionId), line('session.start', {sessionId, startTime:new Date().toISOString()}) + line('user.message', {}))
+  }
+  await h.restoreSaved()
+  const state = () => h.request('desktop:get-state')
+  const tabs = (await state()).tabs
+  const a = tabs.find(t => t.lastSessionId === SOURCE)!.id, b = tabs.find(t => t.lastSessionId === FORK)!.id
+  const dormant = tabs.find(t => t.status === 'dormant')
+  assert.ok(dormant)
+  await h.request('desktop:activate-tab', dormant.id)
+  await h.request('desktop:restart-tab', dormant.id)
+  for (const [tab, id, pid] of [[a, SOURCE, 7700], [b, FORK, 7800]] as const) {
+    h.enableTasks(tab, 'private-banner/secret')
+    h.configureBinding(tab, pid, [pid])
+    await writeFile(join(dirname(path(id)), 'inuse.' + pid + '.lock'), '')
+    await h.refreshRecords(tab)
+  }
+  assert.deepEqual((await state()).taskWarnings, [], 'malformed history is ignored')
+  await appendFile(path(SOURCE), line('user.message', {parentToolCallId:'child'}) + line('future.event', {}))
+  await h.refreshRecords(a)
+  assert.deepEqual((await state()).taskWarnings, [])
+  const submit = async (tab:string, id:string, content:string) => {
+    await appendFile(path(id), line('user.message', {content, interactionId:content}))
+    await h.refreshRecords(tab)
+  }
+  h.failNextTaskSave()
+  await submit(a, SOURCE, 'private-request')
+  assert.match((await state()).taskWarnings![0]!.message, /save/)
+  await submit(b, FORK, 'second')
+  assert.equal((await state()).workflowTasks![0]!.title, 'second')
+  assert.equal((await state()).taskWarnings![0]!.tabId, a)
+  await submit(a, SOURCE, 'retry')
+  assert.equal((await state()).workflowTasks!.length, 2)
+  assert.deepEqual((await state()).taskWarnings, [])
+  await h.flushAppLog()
+  const log = await readFile(join(directory, 'logs', 'app.log'), 'utf8')
+  assert.match(log, /Task tracking: save \(Copilot CLI unknown\)/)
+  assert.doesNotMatch(log, /private-request|private-banner|private-write-error/)
+  h.setTemporaryReviewer(a)
+  await assert.rejects(async () => h.request('desktop:task-create', a, 'hidden', false), /local Copilot/)
+  assert.equal((await h.meetingCommand(a, 'task-status', SOURCE)).ok, false)
+  assert.deepEqual((await state()).taskWarnings, [])
+}))
+
+test('task binding failures warn without disclosing diagnostics or surviving a session switch', async () => fixture(async (h,directory) => {
+  const {profile} = configure(h,directory)
+  profile.tabs = [{title:'Restored',lastSessionId:SOURCE}]
+  const log = join(directory,'session-state',SOURCE,'events.jsonl')
+  await mkdir(dirname(log),{recursive:true})
+  await writeFile(log,JSON.stringify({type:'session.start',data:{sessionId:SOURCE,startTime:new Date().toISOString()}})+'\n')
+  await h.restoreSaved()
+  const tab = (await h.request('desktop:get-state')).activeTabId!
+  h.enableTasks(tab,'1.0.129')
+  h.configureBinding(tab, 7700, [])
+  const result = await h.meetingCommand(tab,'task-status',SOURCE)
+  assert.equal(result.ok,false)
+  assert.doesNotMatch(result.message, /Diagnostics|ownership/)
+  assert.match((await h.request('desktop:get-state')).taskWarnings![0]!.message, /verify/)
+  await h.flushAppLog()
+  const entries = await readFile(join(directory,'logs','app.log'),'utf8')
+  assert.match(entries, /Task tracking: binding/)
+  assert.doesNotMatch(entries, /Meeting request binding rejected|ownership/)
+  h.updateSessionId(tab,FORK)
+  assert.deepEqual((await h.request('desktop:get-state')).taskWarnings, [])
+}))
 
 test('manual task controls adopt without input and replace only at an idle empty prompt',async()=>fixture(async(h,directory)=>{
   const {profile}=configure(h,directory);profile.tabs=[{title:'Existing',lastSessionId:SOURCE}]

@@ -4,6 +4,7 @@ import {DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, MAX_CONCURRENCY, increasedLimi
 import {SESSION_CLIS, sessionCliLabel, type SessionCliChoice} from '../../main/session-cli.js'
 import {schedulePermissions} from '../../main/project-schedule-policy.js'
 import type {CliModelOption} from '../../main/cli-model-catalog.js'
+import { isWorkflowCliVersion, WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import type {WorkspaceProfile} from '../../main/types.js'
 import type {AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
 function issueReference(key:string):string|undefined {
@@ -114,7 +115,7 @@ function enableAutomatic(rule:AutomationRule):Promise<void> {
   return window.copilotDesktop.automationAction(rule.id,'automatic',rule.revision,rule.capacity?.version??'',confirm)
 }
 
-export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjects,error}:{profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
+export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjects,error,installedCliVersion}:{installedCliVersion?:string|null;profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
   const [project,setProject]=useState(profiles[0]?.id??''),[repository,setRepository]=useState(''),[template,setTemplate]=useState<'assigned-issue'|'default-ci'>('assigned-issue'),[actors,setActors]=useState('')
   const [failure,setFailure]=useState<string|null>(null),[pending,setPending]=useState(false),[limit,setLimit]=useState(30)
   const [editing,setEditing]=useState<string|undefined>(undefined)
@@ -139,6 +140,9 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   },[cli,selectedProject])
   const run=(action:()=>Promise<unknown>):void=>{setPending(true);setFailure(null);void action().catch(e=>setFailure(e instanceof Error?e.message:'Automation settings could not be saved')).finally(()=>setPending(false))}
   return <details className="workflow-automations"><summary>Automation · {paused?'Paused':`${rules.length} ${rules.length===1?'rule':'rules'}`}</summary>
+    {installedCliVersion && !isWorkflowCliVersion(installedCliVersion) && <p role="note">
+      Automatic Copilot investigations and PR follow-ups in new Copilot sessions require CLI {WORKFLOW_CLI_VERSION}. Task tracking remains available.
+    </p>}
     {(failure||error)&&<p role="alert">{failure||error}</p>}
     <button type="button" disabled={pending} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!paused))}>{paused?'Resume all automatic work':'Pause all automatic work'}</button>
     <p>Pause applies to schedules, task follow-ups and rule-created work, including tray sessions. Resume establishes a fresh baseline.</p>

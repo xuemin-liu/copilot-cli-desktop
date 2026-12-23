@@ -1027,6 +1027,7 @@ export function App(): JSX.Element {
         profiles={state.profiles}
         tabs={state.tabs}
         meetings={state.meetings ?? []}
+        taskWarnings={state.taskWarnings ?? []}
         workflowTasks={state.workflowTasks ?? []}
         tieredReviewDefault={state.tieredReviewDefault}
         tieredReviews={state.tieredReviews}

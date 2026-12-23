@@ -4,16 +4,16 @@ import type { WorkflowTask, TaskAction, TaskArtifact } from '../../main/workflow
 import type { DesktopSessionTab, WorkspaceProfile } from '../../main/types.js'
 import type { TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import type { TieredReviewView } from '../../main/tiered-review.js'
-import { isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION, workflowCliVersionNotice } from '../../main/workflow-capabilities.js'
+import { isTaskConversation, tabSupportsTaskReporting } from '../../main/workflow-capabilities.js'
 import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followups.js'
 import { ReviewPrForm, TaskFollowups } from './WorkflowFollowups.js'
 import { TieredReviewResults } from './TieredReviewResults.js'
 
-export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[],tabs=[],installedCliVersion=null,onRestart,
+export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[],tabs=[],warnings=[],
   profiles=[],activeProfileId, tieredReviewDefault, tieredReviews=[] }: {
   tasks: readonly WorkflowTask[]; error?: string | null; followups?: readonly FollowupGrant[]
   prPosts?: readonly import('../../main/types.js').PrPostView[]; defaults?: readonly FollowupDefault[]
-  tabs?: readonly DesktopSessionTab[]; installedCliVersion?: string | null; onRestart?: (tabId: string) => void
+  tabs?: readonly DesktopSessionTab[]; warnings?: readonly { tabId: string; message: string }[]
   profiles?: readonly WorkspaceProfile[]; activeProfileId?: string | null | undefined
   tieredReviewDefault?: TieredReviewSettings | undefined; tieredReviews?: readonly TieredReviewView[]
 }): JSX.Element | null {
@@ -21,7 +21,8 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
   const [historyLimit, setHistoryLimit] = useState(50)
   const [sessionChoice,setSessionChoice]=useState(''),[title,setTitle]=useState(''),[pending,setPending]=useState(false)
   // Task records follow Copilot sessions: another CLI's conversation is not in Copilot's store, so it is never offered.
-  const known=tabs.filter(tab=>tab.lastSessionId&&!tab.cli)
+  const known=tabs.filter(isTaskConversation)
+  const notices = warnings.filter(warning => known.some(tab => tab.id === warning.tabId))
   const selected=known.find(tab=>tab.id===sessionChoice)??known[0]
   const hasTieredWorkspace = profiles.some(profile => !profile.general && (profile.tieredReview?.tier ?? tieredReviewDefault?.tier ?? 'existing') !== 'existing')
   if (!tasks.length && !error && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
@@ -34,9 +35,6 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
     setFailure(null);setPending(true)
     void window.copilotDesktop.createTask(tabId,title.trim(),replace).then(()=>setTitle('')).catch(error=>setFailure(error instanceof Error?error.message:'The task could not be created.')).finally(()=>setPending(false))
   }
-  // A session started on the verified CLI keeps reporting after a newer one is installed; the notice must not deny that.
-  const sessionsReporting = known.some(tab => supportsTaskReporting({ version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }))
-  const versionNotice = workflowCliVersionNotice(installedCliVersion, sessionsReporting)
   const active = tasks.filter(task => task.outcome !== 'completed' && task.outcome !== 'cancelled')
   const history = tasks.filter(task => task.outcome === 'completed' || task.outcome === 'cancelled')
   const renderArtifacts=(artifacts:readonly TaskArtifact[]=[]):JSX.Element[]=>artifacts.map((artifact,index)=><p key={index}>{artifact.kind==='url'
@@ -72,13 +70,8 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
         {(() => {
           const tab=known.find(tab=>tab.lastSessionId===task.sessionId)
           if(!tab)return <p>The session is not open. Open it from History to continue.</p>
-          const capability={version:tab.cliVersion,sideChat:Boolean(tab.sideChat),remote:tab.remote,preset:tab.sessionPermissionPreset}
-          if(supportsTaskReporting(capability))return null
-          return <p>{isWorkflowCliVersion(tab.cliVersion)
-            ? 'Structured reports are unavailable; set outcomes manually.'
-            : `Structured reports need Copilot CLI ${WORKFLOW_CLI_VERSION}; this session runs ${tab.cliVersion ?? 'an unknown version'}. Set outcomes manually.`}
-            {onRestart&&supportsTaskReporting({...capability,version:installedCliVersion})&&<button type="button" onClick={()=>onRestart(tab.id)}>Resume with task support</button>}
-          </p>
+          if (tabSupportsTaskReporting(tab)) return null
+          return <p>Structured reports are unavailable. Set the outcome manually.</p>
         })()}
         <button type="button" onClick={() => finish(task.id, 'completed')}>Mark complete</button>
         <button type="button" title="End task tracking; the CLI session keeps running" onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
@@ -86,9 +79,11 @@ export function WorkflowTasks({ tasks, error,followups=[],prPosts=[],defaults=[]
       </>}
       {['completed','cancelled'].includes(task.outcome)&&<button type="button" title="Deletes only this local task record; sessions, files, worktrees and handoff evidence are kept" onClick={()=>{if(window.confirm(`Delete local task history for "${task.title}"? Its request copy and report history will be removed. Sessions, files, worktrees and handoff evidence are kept.`))finish(task.id,'delete')}}>Delete task history</button>}
     </li>)}</ul>
-  return <details className="needs-you workflow-tasks"><summary>Tasks · {tasks.length}{versionNotice ? (sessionsReporting ? ' · new sessions cannot report' : ' · reports off') : ''}</summary>
+  return <details className="needs-you workflow-tasks"><summary>Tasks · {tasks.length}{notices.length > 0 ? ' · Check tracking' : ''}</summary>
     {(error || failure) && <p role="status">{error || failure}</p>}
-    {versionNotice && <p role="note">{versionNotice}</p>}
+    {notices.map(({tabId, message}) => <p role="status" key={tabId}>
+      <strong>{known.find(tab => tab.id === tabId)?.title}</strong> · {message}
+    </p>)}
     {known.length>0&&<form onSubmit={event=>{
       event.preventDefault();const tab=selected;if(tab)chooseTask(tab.id,tasks.some(task=>task.sessionId===tab.lastSessionId&&!['completed','cancelled'].includes(task.outcome)))
     }}>

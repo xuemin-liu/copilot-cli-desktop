@@ -201,7 +201,9 @@ try {
   $meetingTimeout = $(if ($Command -eq 'start' -or $LocalReview) { 180 } elseif ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } elseif ($Command -eq 'next' -or $Command -eq 'show') { 60 } else { 30 })
   $meetingResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $meetingControl.port + '/' + $Command) -Headers $meetingHeaders -ContentType 'application/json; charset=utf-8' -Body $meetingBytes -TimeoutSec $meetingTimeout -MaximumRedirection 0
   $meetingResult = [System.Text.Encoding]::UTF8.GetString($meetingResponse.RawContentStream.ToArray()) | ConvertFrom-Json
-  [Console]::Out.WriteLine($meetingResult.message)
+  # A caller can pipe a successful status directly to ConvertFrom-Json in this PowerShell process.
+  if ($Command -eq 'task-status' -and $meetingResult.ok) { Write-Output $meetingResult.message }
+  else { [Console]::Out.WriteLine($meetingResult.message) }
   if (!$meetingResult.ok) { exit 1 }
 } catch {
   [Console]::Error.WriteLine('Meeting command failed: ' + $_.Exception.Message)
@@ -498,7 +500,7 @@ Review loops: when the desktop's continuation says you are the reviewer of a pul
 `
 
 const TASK_INSTRUCTIONS = `
-Task outcomes: Desktop tracks the first submitted request in this supported session. Reporting is optional and uses your existing shell permissions; it can require the person's approval. Never request broader permissions for reporting. Do not poll task-status or report progress. At most once, at the final handoff after the work is done, use ONE shell invocation to: read task-status from the meeting helper; if a task exists, write its taskId, assignmentId and scopeRevision plus outcome (ready, needs-input, blocked, failed) and summary to a report-<UUID>.json file directly inside COPILOT_DESKTOP_TASK_REPORT_DIR; include an optional question, artifacts as label/kind/value objects (kind url or path), and validation as name/status objects (passed, failed, not-run) with an optional tested revision; call task-report -File <that path>. The helper removes that report file. Never write a report in the project. If approval is declined or no task is tracked, finish normally without a report. Reports never complete tasks or grant permissions. Never include credentials, raw command arguments or CI logs.
+Task outcomes: Desktop tracks the first submitted request in this supported session. Reporting is optional and uses your existing shell permissions; it can require the person's approval. Never request broader permissions for reporting. Do not poll task-status or report progress. At most once, at the final handoff after the work is done, use ONE shell invocation to: read task-status from the meeting helper${process.platform === 'win32' ? ' with `$task = & "$env:COPILOT_DESKTOP_MEETING_HELPER" task-status | ConvertFrom-Json`' : ''}; if a task exists, write its taskId, assignmentId and scopeRevision plus outcome (ready, needs-input, blocked, failed) and summary to a report-<UUID>.json file directly inside COPILOT_DESKTOP_TASK_REPORT_DIR; include an optional question, artifacts as label/kind/value objects (kind url or path), and validation as name/status objects (passed, failed, not-run) with an optional tested revision; call task-report -File <that path>. The helper removes that report file. Never write a report in the project. If approval is declined or no task is tracked, finish normally without a report. Reports never complete tasks or grant permissions. Never include credentials, raw command arguments or CI logs.
 `
 
 /** Writes the helper and instructions into the session's helper folder (the browser's, already on the instructions path). */
