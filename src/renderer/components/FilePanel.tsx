@@ -63,6 +63,7 @@ export interface FileTabReadDeps {
   lastReadLocation: { current: string | null }
   shown: { current: string | null }
   fileRead(known: string | null): Promise<FileViewResult>
+  onCopyableChange?(copyable: boolean): void
   onResult(result: Exclude<FileViewResult, { status: 'busy' | 'unchanged' }>): void
   setFailure(message: string | null): void
 }
@@ -75,6 +76,7 @@ export async function runFileTabRead(deps: FileTabReadDeps): Promise<void> {
     // A read that finishes after a newer one started would put old content back or clear a newer error.
     if (current !== deps.request.current) return
     if (result.status === 'unchanged') {
+      if (result.copyable !== undefined) deps.onCopyableChange?.(result.copyable)
       deps.setFailure(null)
       return
     }
@@ -134,6 +136,8 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     lastReadLocation,
     shown,
     fileRead: known => window.copilotDesktop.fileRead(profileId, tab.id, known),
+    onCopyableChange: copyable => setView(current => current?.status === 'ok' && current.copyable !== copyable
+      ? { ...current, copyable } : current),
     onResult: result => {
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
@@ -397,9 +401,19 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     else if (event.key === 'Escape' && finding) { event.preventDefault(); setFinding(false); (pdf ? pdfBox : body).current?.focus() }
   }
 
-  const command = (name: 'reveal' | 'open' | 'copy-path'): void => {
+  const commandId = useRef(0)
+  useEffect(() => () => { commandId.current++ }, [active, fileLocation, file?.revision])
+  const copyDisabled = wsl ? 'Copy file is available on the host only. WSL files are not supported.'
+    : !file?.copyable ? 'Copy file requires a local workspace file without links.'
+    : failure || lastReadLocation.current !== fileLocation ? 'Reload the file before copying.' : null
+  const command = (name: 'reveal' | 'open' | 'copy-path' | 'copy-file'): void => {
+    const id = ++commandId.current
     setNotice(null)
-    void window.copilotDesktop.fileCommand(profileId, tab.id, name).then(() => { if (name === 'copy-path') setNotice('Path copied') }, error => setNotice(errorMessage(error)))
+    void window.copilotDesktop.fileCommand(profileId, tab.id, name, name === 'copy-file' ? file?.revision : undefined).then(() => {
+      if (id !== commandId.current) return
+      if (name === 'copy-path') setNotice('Path copied')
+      if (name === 'copy-file') setNotice('File copied')
+    }, error => { if (id === commandId.current) setNotice(errorMessage(error)) })
   }
   const openAttachment = async (index: number): Promise<void> => {
     if (!email) return
@@ -452,6 +466,9 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
         {findable && <button type="button" title="Find in this file (Ctrl+F)" onClick={openFind}>Find</button>}
         <button type="button" title="Read the file again" onClick={() => { setNotice(null); void load(true) }}>Reload</button>
         {file && <button type="button" title={file.path} onClick={() => command('copy-path')}>Copy path</button>}
+        {file && <button type="button" disabled={!!copyDisabled} title={copyDisabled ?? 'Copy this file for pasting into another app'}
+          aria-description={copyDisabled ?? undefined}
+          onMouseDown={event => event.preventDefault()} onClick={() => command('copy-file')}>Copy file</button>}
         {!wsl && file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {file?.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}
       </div>
