@@ -23,7 +23,7 @@ import type { GitSyncKind } from './GitSyncBar.js'
 import { GitDiffView, diffChangeSignature } from './GitDiffView.js'
 import { GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
-import type { DiffCommentAnchor, DiffCursor } from './GitDiffView.js'
+import type { DiffCommentAnchor, DiffCommentDraft, DiffCursor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
@@ -134,8 +134,8 @@ function entryOnSide(status: GitRepoStatusView, path: string, staged: boolean): 
   return groupsOnSide(status, staged).flat().find(entry => entry.path === path)
 }
 
-function reconcileSelection(selection: Selection | null, status: GitRepoStatusView, previous: GitRepoStatusView | null): Selection | null {
-  if (!selection || selection.repoId !== status.repoId || entryOnSide(status, selection.path, selection.staged)) return selection
+function reconcileSelection(selection: Selection | null, stateKey: string, status: GitRepoStatusView, previous: GitRepoStatusView | null): Selection | null {
+  if (!selection || selection.repoId !== stateKey || entryOnSide(status, selection.path, selection.staged)) return selection
   if (status.truncated) return selection
   if (entryOnSide(status, selection.path, !selection.staged)) return { ...selection, staged: !selection.staged }
   if (previous?.repoId !== status.repoId) return null
@@ -979,7 +979,15 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const pathFilter = filter && filter.repoId === repoId ? filter.value : ''
   const visibleRepo = useRef(repoId)
   useLayoutEffect(() => { visibleRepo.current = repoId }, [repoId])
-  const selection = picked?.repoId === repoId ? picked : null
+  const stateKey = repoId && (stateKeys?.key(repoId) ?? repoId)
+  const selection = picked?.repoId === stateKey ? picked : null
+  // Retain unfinished edits for this selection across WSL subscription changes.
+  // A different workspace, repository, file, side or diff mode gets fresh editors.
+  const drafts = useMemo(() => ({
+    comment: { current: null as DiffCommentDraft | null },
+    notes: { asking: null as string | null, questions: new Map<string, string>() },
+  }),
+    [profileId, selectionKey, picked?.repoId, picked?.path, picked?.staged, wholeFile])
   const amending = !wsl && amend !== null && amend.repoId === repoId
   const amendRepo = amend && view?.repos.find(item => item.id === amend.repoId)
   const amendReady = amendRepo?.state === 'ready' && amendRepo.statusLoaded !== false
@@ -987,7 +995,6 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const target = amending && amendReady && !lost ? amend.target : null
   const amendInfo = target && headCommit?.target === target ? headCommit.info : null
   const visibleOperation = operation?.repoId === repoId ? operation : null
-  const stateKey = repoId && (stateKeys?.key(repoId) ?? repoId)
   const feedback = stateKey ? feedbackByRepo.get(stateKey) : undefined
   const canShowOverview = Boolean(view && view.repos.length > 1)
   const showOverview = canShowOverview && overviewOpen && operation === null
@@ -1064,14 +1071,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   // Reconcile selection and comments before showing a fresh status, including changes from a terminal or Copilot.
   useLayoutEffect(() => {
-    if (!currentStatus) return
+    if (!currentStatus || !stateKey) return
     const previous = previousStatus.current
     previousStatus.current = currentStatus
-    setSelection(current => reconcileSelection(current, currentStatus, previous))
+    setSelection(current => reconcileSelection(current, stateKey, currentStatus, previous))
     if (currentStatus.truncated) return
     const staged = new Set(currentStatus.staged.map(entry => entry.path))
     const working = new Set(groupsOnSide(currentStatus, false).flat().map(entry => entry.path))
-    setComments(current => pruneCommentBuckets(current, stateKey ?? currentStatus.repoId, (path, isStaged) => (isStaged ? staged : working).has(path)))
+    setComments(current => pruneCommentBuckets(current, stateKey, (path, isStaged) => (isStaged ? staged : working).has(path)))
   }, [currentStatus, stateKey])
 
   // The diff of the selected file: reload on selection, on a changed list, and when the window regains focus.
@@ -1161,7 +1168,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     window.addEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
     return () => window.removeEventListener(GIT_CURSOR_CONTEXT_EVENT, provide)
   }, [detached, active, activeCursor, cursor?.id, repo, selection, diff, promptTarget?.id, promptTarget?.manualOnly, ready, currentStatusError])
-  const commentTarget = selection && stateKey ? { ...selection, repoId: stateKey } : null
+  const commentTarget = selection
   const commentKey = commentTarget ? bucketKey(commentTarget) : null
   const activeComments = commentKey ? comments.get(commentKey) ?? null : null
   const pendingComments = activeComments?.pending.length ?? 0
@@ -1465,12 +1472,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           const { paths, staged } = options.indexMove
           const destination = new Set(groupsOnSide(next, staged).flat().map(entry => entry.path))
           const moved = new Set(paths.filter(path => destination.has(path)))
-          setSelection(current => current?.repoId === owner.id && current.staged !== staged && moved.has(current.path)
+          const ownerKey = stateKeys?.key(owner.id) ?? owner.id
+          setSelection(current => current?.repoId === ownerKey && current.staged !== staged && moved.has(current.path)
             ? { ...current, staged } : current)
           setComments(current => {
             let updated = current
             for (const path of moved) {
-              const source = updated.get(bucketKey({ repoId: stateKeys?.key(owner.id) ?? owner.id, path, staged: !staged }))
+              const source = updated.get(bucketKey({ repoId: ownerKey, path, staged: !staged }))
               if (source) updated = moveCommentBucket(updated, source)
             }
             return updated
@@ -1643,8 +1651,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   const pickEntry = (entry: GitEntryView, staged: boolean, mode: MarkMode, list: readonly string[]): void => {
-    if (!repoId) return
-    setSelection({ repoId, path: entry.path, staged })
+    if (!repoId || !stateKey) return
+    setSelection({ repoId: stateKey, path: entry.path, staged })
     setMarks(current => nextMarks(current, staged ? 'staged' : 'working', entry.path, list, mode))
     if (feedback?.area === 'diff') updateFeedback(repoId, { area: 'diff' })
   }
@@ -1663,7 +1671,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
   const markedNow = marks ? markedEntries(marks, marks.side, sideEntries(marks.side)) : []
   const stagedSelection = marks?.side === 'staged' && markedNow.length > 0 ? markedNow
-    : selection?.staged && selection.repoId === repoId ? stagedFiles.filter(entry => entry.path === selection.path) : []
+    : selection?.staged ? stagedFiles.filter(entry => entry.path === selection.path) : []
   const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !merging && !amending && stagedSelection.length > 0
     ? { ...commitAttempt, entryIds: stagedSelection.map(entry => entry.id) } : null
   const requestedCommit = hookApproval?.attempt
@@ -1974,9 +1982,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diff && diff.scope === diffScope && (
                         <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
-                          comments={{ refreshing: !diffReady, items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
+                          comments={{ refreshing: !diffReady, ...(wsl ? { draft: drafts.comment } : {}),
+                            items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
                           notes={{
+                            ...(wsl ? { drafts: drafts.notes } : {}),
                             items: currentAiNotes,
                             refreshing: !diffReady,
                             canAsk: canUseGitNotes,

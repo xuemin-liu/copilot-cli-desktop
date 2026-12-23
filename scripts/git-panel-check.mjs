@@ -64,7 +64,7 @@ if (!process.versions.electron) {
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe} ? "git" : undefined} profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session' }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
+        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe} ? "git" : undefined} profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', gitNotesReady: ${wslResubscribe} }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
             {terminal && <div style={{ width: 480, flexShrink: 0, position: 'relative' }}><TerminalPane tabId={target} active sessionProcessId={1} /></div>}</>
         : <p id="closed">closed</p>;
     }
@@ -223,7 +223,9 @@ if (!process.versions.electron) {
     let drafts
     if (wslResubscribe) {
       ipcMain.handle('desktop:git-diff-context', () => null)
-      ipcMain.handle('desktop:git-notes-get', () => null)
+      ipcMain.handle('desktop:git-notes-get', () => ({ notes: [
+        { id: 'note-1', side: 'new', startLine: 2, endLine: 2, body: 'A note about the change', thread: [] },
+      ] }))
       ipcMain.handle('desktop:git-drafts-read', () => null)
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
@@ -1583,6 +1585,13 @@ ${point.missing}`)
       await click('.git-diff-add .git-diff-gutter')
       await until('!!document.querySelector(".git-diff-comment-input")', 'comment editor')
       window.webContents.insertText('Keep this addition')
+      const unfinished = 'document.querySelector(".git-diff-comment-input")?.value === "Keep this addition"'
+      await until(unfinished, 'unfinished comment')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe with an unfinished comment')
+      await ui('window.__setTool("git")')
+      await until(unfinished, 'restore the selected file and unfinished comment')
+      assert.equal(drafts?.comments.length ?? 0, 0, 'editing alone must not save the comment')
       await clickByText('.git-diff-comment-actions button', 'Save')
       const saved = 'document.querySelector(".git-diff-comment-text")?.textContent === "Keep this addition"'
       await until(saved, 'saved comment')
@@ -1590,7 +1599,6 @@ ${point.missing}`)
       await waitFor(() => !service.hasSubscribers(), 'hidden panel should unsubscribe')
       drafts = undefined
       await ui('window.__setTool("git")')
-      await choose()
       await until(saved, 'saved comment after resubscription')
       await waitFor(() => drafts, 'draft handoff after resubscription')
       assert.equal(drafts.comments.length, 1)
@@ -1607,7 +1615,30 @@ ${point.missing}`)
       await waitFor(() => !service.hasSubscribers(), 'unsubscribe after the write finishes')
       await ui('window.__setTool("git")')
       await until('document.body.innerText.includes("Simulated write failure")', 'write feedback on return')
+      await until(saved, 'saved comment after the failed write')
+      await until('!!document.querySelector(".git-diff-note")', 'note loaded')
+      await clickByText('.git-diff-note-actions button', 'Ask')
+      await until('!!document.querySelector(".git-diff-note-ask-form textarea")', 'question editor')
+      window.webContents.insertText('Why this change?')
+      const question = 'document.querySelector(".git-diff-note-ask-form textarea")?.value === "Why this change?"'
+      await until(question, 'unfinished note question')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe while editing a question')
+      await ui('window.__setTool("git")')
+      await until(question, 'restore the question on the same note')
+      await clickByText('.git-diff-note-ask-form button', 'Cancel')
       assert.equal(stages, 1, 'never replay the write')
+
+      await click('.git-diff-comment-edit')
+      await until(unfinished, 'edit saved comment')
+      window.webContents.insertText(' more')
+      await until('document.querySelector(".git-diff-comment-input")?.value.includes("more")', 'unsaved changes')
+      await ui('window.__setTool("browser")')
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe before file change')
+      await writeFile(join(alpha, 'a.txt'), 'one\nreplacement line\n')
+      await ui('window.__setTool("git")')
+      await until('document.querySelector(".git-diff")?.innerText.includes("replacement line")', 'changed diff')
+      assert.equal(await ui('!!document.querySelector(".git-diff-comment-input")'), false, 'never attach an edit to changed content')
     }
 
     async function checkSubscriptionRecovery() {
