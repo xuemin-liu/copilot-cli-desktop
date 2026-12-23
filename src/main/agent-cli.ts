@@ -575,8 +575,17 @@ export async function storedOtherCliConfig(
  */
 export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
   for await (const path of codexSessionRollouts(sessionId, env)) {
-    const meta = await codexRolloutMeta(path)
-    return meta ? meta.cwd : null
+    // A saved ID only needs its folder. Codex can append very large instructions
+    // after cwd, beyond the complete-record limit used for fresh ownership.
+    try {
+      const first = (await readHeadOrThrow(path, 8_192)).split('\n', 1)[0]!
+      if (!first.includes('"session_meta"')) return null
+      const match = /"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(first)
+      const cwd: unknown = match && JSON.parse(match[1]!)
+      return typeof cwd === 'string' ? cwd : null
+    } catch {
+      return null
+    }
   }
   return undefined
 }
