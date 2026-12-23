@@ -76,19 +76,15 @@ async function local(options: CheckoutOptions, id: string, repository: string): 
  * unique origin (or a previously pinned PR checkout) identifies the destination. */
 export async function chooseWslCheckout(options: CheckoutOptions, revision: WslRevision,
   commits: readonly string[], required?: WslCheckout): Promise<WslCheckout | CheckoutProblem> {
-  const candidate = required ?? await selectCheckout(options, revision, commits, true)
+  const candidate = required ?? await selectCheckout(options, revision, commits)
   if (typeof candidate === 'string') return candidate
   if (candidate.repository !== revision.repository) return 'mismatch'
   const result = await pinWslReview(options, candidate, commits)
   return result === true ? candidate : result
 }
 
-export function localMeetingCheckout(options: CheckoutOptions, revision: WslRevision) {
-  return selectCheckout({ ...options, meeting: true }, revision, [revision.head], false)
-}
-
 async function selectCheckout(options: CheckoutOptions, revision: WslRevision,
-  commits: readonly string[], allowFetch: boolean): Promise<WslCheckout | CheckoutProblem> {
+  commits: readonly string[]): Promise<WslCheckout | CheckoutProblem> {
   if (!validRevision(revision, options.meeting) || !commits.length || !commits.every(fullCommit)) return 'mismatch'
   let reason: CandidateProblem = 'no-project'
   const candidates: WslCheckout[] = []
@@ -108,12 +104,11 @@ async function selectCheckout(options: CheckoutOptions, revision: WslRevision,
     }
     if (!complete) continue
     if (selected) return 'ambiguous'
-    selected = allowFetch ? candidate : { ...candidate, localCommit: revision.head }
+    selected = candidate
   }
   if (!options.current()) return 'cancelled'
   if (selected) return await sameWslCheckout(options, selected) ? selected : 'changed'
   if (!candidates.length) return reason
-  if (!allowFetch) return 'commit'
   return candidates.length === 1 ? candidates[0]! : 'ambiguous-fetch'
 }
 

@@ -653,13 +653,16 @@ changes still go to your configured model providers and Desktop keeps the meetin
 
 In **WSL**, use **Skills → review-and-fix-local** in a shell-enabled session at the Linux Git root.
 In WSL Copilot, begin the first line with `/review-and-fix-local`. Codex uses `$review-and-fix-local`.
-The Linux helper captures changes and the host makes authorized fixes in WSL. Reviewers run on Windows.
-Desktop looks for exactly one trusted Windows project with the same origin and the Linux commit already
-on an origin-tracking branch. This local check never fetches. Desktop shares the verified
-snapshot and later updates with the configured reviewers automatically. Fixes still need your authorization.
-A Linux-only commit or repository without an origin cannot use this workflow in WSL. Restarting ends the meeting.
+Desktop runs each configured reviewer in the same distribution, in a private detached checkout
+of the Linux commit. A trusted repository with a local commit is enough, including a linked worktree.
+No remote, Windows clone or Windows Git credentials are required. Install and sign in to the selected
+Linux CLIs first. Desktop sends the verified snapshot to each read-only reviewer on standard input.
+If startup fails, correct the reported problem and choose **Retry**. Changed files or settings need a
+fresh request. A reviewer replaced during a round needs a new full round before sign-off.
+Closing the meeting stops reviewers and removes clean private checkouts. Inspect any path Desktop
+reports it could not safely remove. Only the host can make fixes you authorize.
 
-Reviewers need a channel on which Desktop counts the pages it serves: Claude Code, Codex and Antigravity
+For native sessions, Desktop counts the pages it serves. Claude Code, Codex and Antigravity
 reviewers use Desktop's meeting tools, and on Windows a Copilot reviewer reads through its Desktop helper.
 A Copilot reviewer counts only when it read every page that way and Desktop could tie its reply to the round.
 Otherwise it is a coverage gap. On macOS and Linux a Copilot reviewer cannot be verified. The receipt shows

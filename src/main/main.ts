@@ -25,8 +25,8 @@ import { switchHistory, type SwitchProgram } from './switch-history.js'
 import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import { checkLocalAttachment, localReviewNeedsTools, matchesLocalRevision, selectionKey, wslLocalRosterProblem } from './wsl-local-review.js'
-import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
+import { askLocalSharing, driveLinuxReviewer, LinuxReview, localReviewNeedsTools, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
 import { validRevision, type WslRevision } from './wsl-review-repo.js'
@@ -3977,6 +3977,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       taskWarnings.clear(id)
     }
     if (previous && previous !== sessionId) {
+      wslLocalConversations.delete(session)
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
       cancelHeldInput(id,true)
@@ -5613,6 +5614,8 @@ const terminalSizes = new Map<string, { cols: number; rows: number }>()
 /** Where each tab's session keeps its name, the prompt-draft state of its terminal, and the name last read from it. */
 const sessionNameRoots = new Map<string, string>()
 const promptDrafts = new Map<string, PromptDraft>()
+// Late discovery of the first conversation ID keeps its launch. A switch, even between checks, revokes it.
+const wslLocalConversations = new WeakMap<PtySession, object>()
 const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
  * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
@@ -7054,19 +7057,19 @@ interface WslReviewPin {
   commit: string | null
   checkout?: WslCheckout
   postsReason?: string
-  local?: { selection: string; current(): boolean }
+  local?: LinuxReview
   review?: { share: boolean; current(): boolean }
 }
 
 interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
-async function meetingRoster(profile: WorkspaceProfile): Promise<MeetingRoster> {
+async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
   const error = emptyReviewerOverrideError(profile)
   if (error) throw new MeetingReviewerError(error)
   const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
   if (!entries.length) throw new MeetingReviewerError('Choose at least one reviewer in Settings.')
   const allowAll = desktopConfig.reviewerAllowAll
-  const reviewers = await resolveReviewerEntries(entries, profile, getModelCatalog)
+  const reviewers = await resolveReviewerEntries(entries, profile, linux ? async () => [] : getModelCatalog)
   return { reviewers, allowAll }
 }
 
@@ -7297,8 +7300,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       approved = undefined
       delivery.clear()
       let approval: WslReviewerApproval | undefined
-      let needsTools = false
-      const meetingCurrent = () => !!tabForLaunch() && (!needsTools || guestMcp.url() !== null)
+      const meetingCurrent = () => !!tabForLaunch()
       const turn = request.reviewers ? intent?.capture(request.prompt.intent) : undefined
       const authorize = (decision: WslReviewerApproval) => {
         if (!current()) return false
@@ -7317,14 +7319,45 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         const snapshot = settings()
         const unchanged = () => settings() === snapshot
         const valid = localReviewGuards(() => meetingCurrent(), unchanged, turn).opening
+        if (request.localReview) {
+          const local = request.localReview
+          const tab = tabForLaunch()
+          const session = tab && managedTabs.get(tab.id)?.session
+          if (!session) return 'The WSL session ended.'
+          const conversation = {}
+          wslLocalConversations.set(session, conversation)
+          const active = () => meetingCurrent() && unchanged() && wslLocalConversations.get(session) === conversation
+          const read = async (descriptor: typeof local) => {
+            const client = await wslSessionClient(profile, root, tabForLaunch()?.id)
+            return client.call({ op: 'local-pin', local: descriptor })
+          }
+          const pending = () => current() && active() && valid()
+          while (pending()) {
+            try {
+              const roster = await meetingRoster(live, true)
+              const limit = meetingCapacityError(roster.reviewers.length, 0)
+              if (limit) throw new Error(limit + ' Wait for another review to finish.')
+              const review = new LinuxReview(await read(local), local, active, read)
+              if (!pending()) break
+              pin = { project: asked.wsl!.root, commit: review.pin.head, local: review, review: { share: true, current: active } }
+              return authorize({ roster: { ...roster, allowAll: false }, request: JSON.stringify(request), current: () => active() && valid() })
+            } catch (error) {
+              const problem = error instanceof Error ? error.message : 'Check the Linux repository and reviewer settings.'
+              const retry = await queueReviewerDecision(() => askLocalSharing(wanted, pending, async () =>
+                await showWslQuestion(asked, 'Private Linux review could not start', problem +
+                  '\n\nRetry rechecks this request and snapshot. If the files or settings changed, cancel and start a fresh /review-and-fix-local.',
+                  pending, ['Cancel', 'Retry']) === 1))
+              if (retry === 'busy') return 'busy'
+              if (!retry) return problem
+            }
+          }
+          return 'The session or settings changed. Start /review-and-fix-local again.'
+        }
         const roster = await meetingRoster(live).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
         const limit = meetingCapacityError(roster.reviewers.length, 0)
         if (limit) return limit
-        needsTools = !!request.localReview && localReviewNeedsTools(roster.reviewers)
-        const unfit = request.localReview ? wslLocalRosterProblem(roster.reviewers, guestMcp.url() !== null) : null
-        if (unfit) return unfit
         approval = { roster, request: JSON.stringify(request), current: valid }
         if (!approval.current()) return 'The request or reviewer settings changed. Start again.'
       }
@@ -7358,13 +7391,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (!active()) return false
         const grant = { share: true, current: meetingCurrent }
         const checkout = options && typeof revision !== 'string'
-          ? request.localReview ? await localMeetingCheckout(options, revision)
-            : await chooseWslCheckout(options, revision, [revision.head])
+          ? await chooseWslCheckout(options, revision, [revision.head])
           : 'git'
         if (!active()) return false
         if (typeof checkout === 'string' || typeof revision === 'string') {
           const reason = typeof revision === 'string' ? revision : checkoutHelp(typeof checkout === 'string' ? checkout : 'git')
-          if (request.localReview || request.requireCode || checkout === 'changed' || checkout === 'cancelled') return reason
+          if (request.requireCode || checkout === 'changed' || checkout === 'cancelled') return reason
           pin = { project: '', commit: null, review: grant, postsReason: reason }
           return authorize(decision)
         }
@@ -7372,8 +7404,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         if (!active()) return false
         if (!matchesLocalRevision(live, revision)) return 'The Linux revision changed. Start again.'
         checkout.localCommit = revision.head
-        pin = { project: checkout.project, commit: revision.head, checkout, review: grant,
-          ...(request.localReview ? { local: { selection: selectionKey(request.localReview), current: meetingCurrent } } : {}) }
+        pin = { project: checkout.project, commit: revision.head, checkout, review: grant }
         return authorize(decision)
       }
       return confirmWslAction(asked, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
@@ -7391,6 +7422,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
       if (prepared && request.prompt.intent === 'deliver-pr') {
         delivery.arm({ ...prepared.grant, meetingId: seat.meetingId, expiresAt: Date.now() + DELIVERY_GRANT_MS }, seat.id, request.prompt.offset)
       }
+      if (pin.local) pin.local.host = seat
       const message = await startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null,
         hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
       const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
@@ -7408,17 +7440,10 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         || !current()) throw new Error('The review checkout or revision changed. Start a new meeting.')
     },
     validateLocal: async (local, patch) => {
-      const { checkout, commit, local: consent } = pin
-      if (!checkout || !commit || !consent || consent.selection !== selectionKey(local)) throw new Error('Missing local review approval.')
-      checkLocalAttachment(patch, commit, consent.selection)
-      const active = () => pin.local === consent && !!tabForLaunch() && consent.current()
-      const runner = await meetingGitRunner()
-      if (!runner || !await sameWslCheckout({ ...wslCheckoutOptions(runner, active), meeting: true }, checkout)) {
-        throw new Error('The Windows checkout or review permission changed.')
-      }
-      const live = await readMeetingRevision(profile, at)
-      if (!active() || !matchesLocalRevision(live, { head: commit, repository: checkout.repository })) {
-        throw new Error('The approved Linux revision changed. Start a new local review.')
+      if (!pin.local) throw new Error('Missing local review approval.')
+      try { await pin.local.validate(local, patch) } catch (error) {
+        operationNotice('Private Linux review could not verify the snapshot. Check the Git panel and start a fresh review.')
+        throw error
       }
     },
     changes: async (signal, local) => {
@@ -7427,7 +7452,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         throw new Error('Local review authorization or selected files changed. Start a new review.')
       }
       // The worktree is confirmed again for every patch: a later round reads a new one, and the folder may have changed.
-      const patch = await (await wslSessionClient(profile, root, tabForLaunch()?.id)).call({ op: 'meeting-changes', ...(local ? { localReview: local } : {}) })
+      const patch = await wslSessionClient(profile, root, tabForLaunch()?.id)
+        .then(client => client.call({ op: 'meeting-changes', ...(local ? { localReview: local } : {}) }))
+        .catch(error => {
+          if (local && !signal?.aborted) operationNotice('Private Linux review could not attach changes. Check the Git panel and refresh the snapshot.')
+          throw error
+        })
       signal?.throwIfAborted()
       if (typeof patch !== 'string') throw new Error('Invalid Linux Git patch.')
       return patch
@@ -7537,8 +7567,8 @@ const guestDeps: GuestDeps = {
     try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
     catch (error) { if (error instanceof MeetingError) return { error: error.message }; throw error }
   },
-  post: (seat, kind, text, changes) => {
-    try { return { ok: true, message: meetingHub.post(seat.id, kind, text, changes) } }
+  post: (seat, kind, text, changes, verifiedVote) => {
+    try { return { ok: true, message: meetingHub.post(seat.id, kind, text, changes, verifiedVote) } }
     catch (error) { if (error instanceof MeetingError) return { ok: false, message: error.message }; throw error }
   },
   end: (seat) => {
@@ -9244,7 +9274,7 @@ async function startTempReviewersMcp(options: {
  */
 function hiddenReviewerSlotsInUse(): number {
   const pullSeats = tempReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.requiredSeats.values()].filter((seat) => seat.tabId === null && seat.lifecycle === 'starting').length), 0)
-  const meetingSeats = meetingReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.seats.values()].filter((seat) => seat.tabId === null && seat.lifecycle === 'starting').length), 0)
+  const meetingSeats = meetingReviewers.activeSeatCount(true)
   return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats + tieredReviews.slots()
 }
 
@@ -9269,7 +9299,7 @@ function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
   if (group.stage !== 'starting' || !meetingReviewers.settled(group)) return
   group.stage = 'active'
   if (meetingReviewers.joinedCount(group) === 0) {
-    group.notice = group.chat
+    group.notice = group.linuxReview ? 'No Linux reviewer joined. Check the seat errors and Retry. Sign-off requires all configured reviewers.' : group.chat
       ? 'No background session joined the chat. Retry a session or stop the chat.'
       : `No hidden reviewer joined meeting ${group.meetingId}. Retry a seat here, or have an agent join with "join meeting ${group.meetingId}".`
   }
@@ -9362,6 +9392,7 @@ async function releaseMeetingReviewerSeat(
   clearMeetingSeatJoinTimer(seat)
   stopMeetingCopilotWatch(seat.generation)
   const pendingLaunch = abortMeetingSeatLaunch(seat)
+  const linux = seat.stopLinux?.()
   const guestSeatId = seat.guestSeatId
   seat.guestSeatId = null
   // A Copilot seat is in the meeting as its tab. It leaves here, before anything is awaited, whether its tab stays for
@@ -9373,6 +9404,7 @@ async function releaseMeetingReviewerSeat(
     meetingHub.leave(guestSeatId)
     void rm(guestSeatFolder(guestRoot(), guestSeatId), { recursive: true, force: true }).catch(() => {})
   }
+  await linux
   if (options.keepTab) return
   if (!options.fromCloseTab) {
     await closeMeetingReviewerSeatTabOnly(seat)
@@ -9410,6 +9442,7 @@ function revokeMeetingReviewerSeats(seats: readonly MeetingReviewerSeat[], why: 
     clearMeetingSeatJoinTimer(seat)
     stopMeetingCopilotWatch(seat.generation)
     abortMeetingSeatLaunch(seat)
+    void seat.stopLinux?.()
     // Every session is told to stop now, also one that has not spawned yet: the teardown below takes the seats one
     // after another, and a CLI must not start for a seat that is waiting its turn to be torn down.
     if (seat.tabId) void managedTabs.get(seat.tabId)?.session.stop().catch(() => {})
@@ -9589,6 +9622,7 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
       return reason
     }
     meetingHub.release(meetingId)
+    if (options.wsl?.pin.local) operationNotice('Private Linux review could not start: ' + reason)
     if (options.wsl?.pin.local || options.localReview) return `Local review coverage gap: ${reason} End this meeting without sign-off.`
     return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
   }
@@ -9636,6 +9670,7 @@ async function runMeetingReviewers(group: MeetingReviewerGroup, profile: Workspa
   group.projectPath = pinned.project
   group.commit = pinned.commit
   if (wslPin?.checkout) group.wslCheckout = wslPin.checkout
+  if (wslPin?.local) group.linuxReview = wslPin.local
   if (wslPin?.review) group.wslReviewCurrent = wslPin.review.current
   group.stage = 'starting'
   broadcastState()
@@ -9668,6 +9703,62 @@ async function launchMeetingReviewerSeat(group: MeetingReviewerGroup, seat: Meet
   }
 }
 
+async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, profile: WorkspaceProfile,
+  review: LinuxReview, cancelled: () => boolean) {
+  const local = review.attached(guestMailbox)
+  await review.validate(local)
+  if (!profile.wsl || cancelled()) throw new Error('The WSL review was cancelled.')
+  const controller = new AbortController()
+  const { signal } = controller
+  const generation = seat.generation
+  const current = () => !signal.aborted && group.stage !== 'ended' && group.seats.get(seat.id) === seat
+    && seat.generation === generation && meetingHub.isOpen(group.meetingId)
+  const failed = (error: unknown) => {
+    if (!current()) return
+    const reason = error instanceof Error ? error.message : 'Linux reviewer disconnected. Retry the seat.'
+    if (!meetingReviewers.seatExited(seat, generation, reason)) return
+    void releaseMeetingReviewerSeat(seat, reason).then(() => { settleMeetingReviewerGate(group); broadcastState() })
+  }
+  // Before open resolves, its rejection owns the startup diagnostic. The connection
+  // may have failed before any request was sent to Linux.
+  let sent = false, opened = false
+  const client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {
+    if (opened) failed(new Error('Linux reviewer disconnected. Retry the seat.'))
+  })
+  let checkout = '/tmp/copilot-local-review-*'
+  const close = async () => {
+    controller.abort()
+    try { if (sent) await client.call({ op: 'reviewer-close' }) }
+    catch {
+      const message = 'Could not confirm Linux reviewer cleanup in ' + profile.wsl!.name + '. Inspect ' + checkout + '.'
+      group.notice = message
+      operationNotice(message)
+      void writeAppLog(message).catch(() => {})
+    } finally { client.close() }
+  }
+  let stopping: Promise<void> | undefined
+  seat.stopLinux = () => stopping ??= close()
+  const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
+  const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
+  const path = await client.call({ op: 'reviewer-open', pin: review.pin, local, reviewer }, () => {
+    if (cancelled() || signal.aborted) throw new Error('Linux reviewer startup cancelled.')
+    sent = true
+  })
+  opened = true
+  if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
+  checkout = path
+  await review.validate(local)
+  if (client.closed || cancelled() || review.attached(guestMailbox).snapshot !== local.snapshot) throw new Error('Review changed during launch. Retry this seat.')
+  const { seat: guest } = guestMailbox.invite(group.meetingId, seat.label, null, { managed: true, granted: true, wsl: true })
+  seat.guestSeatId = guest.id
+  seat.guestName = guest.name
+  const error = guestDeps.join(guest)
+  if (error) throw new Error(error)
+  guestMailbox.joined(guest)
+  void driveLinuxReviewer(guestMailbox, guestDeps, guest, review, signal, current,
+    turn => client.call({ op: 'reviewer-turn', turn })).catch(failed)
+}
+
 async function launchMeetingReviewerSeatNow(
   group: MeetingReviewerGroup,
   seat: MeetingReviewerSeat,
@@ -9680,6 +9771,7 @@ async function launchMeetingReviewerSeatNow(
     || seat.lifecycle !== 'starting' || !meetingHub.isOpen(group.meetingId) || group.wslReviewCurrent?.() === false
   )
   const cli = seat.cli
+  if (group.linuxReview) return launchLinuxReviewer(group, seat, profile, group.linuxReview, cancelled)
   if (cli !== 'copilot' && guestMcp.url() === null) throw new Error('The meeting tools are not served on this computer, so this reviewer could not join.')
   const store = reviewReservations()
   if (!store) throw new Error('Review reservations are unavailable')
@@ -10137,12 +10229,12 @@ function retryHostedReviewer(partyId: string, seatId: string, expected?: Pick<Me
 /** Validate and claim synchronously so callers see rejections before any background work begins. */
 function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, caller: 'ui' | 'host'): Promise<void> {
   if (shuttingDown() || !meetingHub.isOpen(group.meetingId)) throw new Error('The meeting is closed.')
-  if (group.wslReviewCurrent?.() === false) throw new Error('The WSL host disconnected.')
+  if (group.wslReviewCurrent?.() === false) throw new Error('The WSL host or reviewer settings changed. Start a new review.')
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
   if (!profile) throw new Error('Workspace profile is no longer available')
   // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
   const current = group.seats.get(seatId)
-  if (current && current.tabId === null && current.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+  if (current && current.tabId === null && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
     throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
   }
   if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {

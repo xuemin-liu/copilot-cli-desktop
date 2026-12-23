@@ -7,7 +7,7 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import { GitTrustStore } from './git-trust.js'
 import { fullCommit, readReviewRepo, reviewRepository, validRevision } from './wsl-review-repo.js'
-import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, localMeetingCheckout, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
+import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, pinWslReview, sameWslCheckout } from './wsl-review-checkout.js'
 
 
 test('WSL repository identity keeps scheme, port and path while dropping no embedded secrets', () => {
@@ -60,7 +60,7 @@ test('Windows reviewers require a matching Desktop project and recheck origin an
   assert.equal(await chooseWslCheckout(options, revision, [revision.head]), 'trust')
 })
 
-test('verified local meetings require exactly one trusted clone with the commit already on an origin branch', async t => {
+test('ordinary WSL code meetings prefer a unique trusted clone with the commit on an origin branch', async t => {
   const f = await createGitFixture()
   if (!f) { t.skip('Git unavailable'); return }
   t.after(() => f.cleanup())
@@ -79,27 +79,20 @@ test('verified local meetings require exactly one trusted clone with the commit 
     }
     return run(request)
   }
-  assert.equal(await localMeetingCheckout({ ...options, projects: () => [] }, revision), 'no-project')
-  assert.equal(await localMeetingCheckout(options, { ...revision, repository: identity + 'Other' }), 'mismatch')
-  assert.equal(await localMeetingCheckout(options, revision), 'commit') // present as HEAD only
   assert.equal(await chooseWslCheckout(options, revision, [revision.head]), 'ambiguous-fetch')
   assert.match(checkoutHelp('ambiguous-fetch'), /Fetch the required commits in one clone/)
   f.plain(second, 'update-ref', 'refs/remotes/origin/main', revision.head)
-  const selected = await localMeetingCheckout(options, revision)
-  assert.ok(typeof selected !== 'string')
-  assert.equal(selected.id, '1')
-  assert.equal(selected.localCommit, revision.head)
   const automatic = await chooseWslCheckout(options, revision, [revision.head])
   assert.ok(typeof automatic !== 'string' && automatic.id === '1')
+  const selected = { ...automatic, localCommit: revision.head }
   assert.equal(await sameWslCheckout(options, selected), true)
   f.plain(first, 'fetch', '-q', second, 'main:refs/remotes/origin/main')
-  assert.equal(await localMeetingCheckout(options, revision), 'ambiguous')
   assert.equal(await chooseWslCheckout(options, revision, [revision.head]), 'ambiguous')
   f.plain(second, 'update-ref', '-d', 'refs/remotes/origin/main')
   assert.equal(await sameWslCheckout(options, selected), false)
-  assert.equal(await localMeetingCheckout({ ...options, current: () => false }, revision), 'cancelled')
   f.plain(first, 'config', 'http.extraHeader', 'test: placeholder')
-  assert.equal(await localMeetingCheckout({ ...options, projects: () => projects.slice(0, 1) }, revision), 'trust')
+  assert.equal(await chooseWslCheckout({ ...options, current: () => false }, revision, [revision.head]), 'cancelled')
+  assert.equal(await chooseWslCheckout({ ...options, projects: () => projects.slice(0, 1) }, revision, [revision.head]), 'trust')
   assert.deepEqual(network, [])
 })
 
@@ -123,7 +116,6 @@ test('only an ordinary review can fetch missing branches from a unique trusted c
     }
     return run(request)
   }
-  assert.equal(await localMeetingCheckout(options, revision), 'commit')
   assert.deepEqual(fetches, [])
   const selected = await chooseWslCheckout(options, revision, [revision.head])
   assert.ok(typeof selected !== 'string' && selected.privateHistory)

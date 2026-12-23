@@ -488,3 +488,16 @@ test('a discovery that fails to start lets the channel idle out again', async t 
   t.mock.timers.tick(30_000)
   assert.equal(client.closed, true)
 })
+
+test('a private Linux reviewer stays connected between review rounds until explicitly stopped', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, client, result, exit } = await start('reviewer')
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  t.mock.timers.tick(120_000)
+  assert.equal(client.closed, false)
+  client.close()
+  exit(0)
+})
