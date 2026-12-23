@@ -720,8 +720,9 @@ export class MeetingHub {
       // may vote, even when the person allows more rounds after a long pause.
       if (held?.verifiedVoters && (held.verifiedVoters.length !== meeting.participants.size
         || held.verifiedVoters.some(id => !meeting.participants.has(id)))) {
-        meeting.stage = meeting.participants.size ? 'host' : 'waiting'
-        this.send(meeting, meeting.host.tabId, 'reminder', 'The verified reviewers changed. Request a fresh full review round before voting.')
+        // Keep the host's reminder deliverable even when the last reviewer left.
+        meeting.stage = 'host'
+        this.send(meeting, meeting.host.tabId, 'reminder', 'The verified reviewers changed. Retry missing reviewers and request a fresh full review round before voting, or end without sign-off.')
         this.changed(meeting)
         return
       }

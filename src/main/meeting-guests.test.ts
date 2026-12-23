@@ -1932,7 +1932,7 @@ test('native non-Copilot reviewers still need the Desktop meeting tools', () => 
   assert.equal(localReviewNeedsTools([{ cli: 'copilot' }, { cli: 'codex' }]), true)
 })
 
-for (const lost of [false, true]) test('managed Linux Copilot and Codex require the full roster, lost seat during vote pause ' + lost, async t => {
+for (const lost of [0, 1, 2]) test('managed Linux Copilot and Codex require the full roster, seats lost during vote pause ' + lost, async t => {
   const repo = await repository()
   t.after(repo.cleanup)
   const root = await realpath(repo.folder)
@@ -2002,18 +2002,19 @@ for (const lost of [false, true]) test('managed Linux Copilot and Codex require 
   assert.notEqual(received[0], received[2])
   assert.ok((await send(proposal)).ok)
   assert.equal(hub.views()[0]!.stage, 'paused')
-  if (lost) {
-    const seat = registry.dismiss(group.id, 'two')
+  for (const id of ['two', 'one'].slice(0, lost)) {
+    const seat = registry.dismiss(group.id, id)
     hub.leave(seat.guestSeatId!)
     mailbox.close(seat.guestSeatId!, 'Disconnected')
   }
   hub.resume('K7QF')
   if (lost) {
+    assert.match((await send({ command: 'next' })).message, /fresh full review round/)
     assert.equal(hub.views()[0]!.stage, 'host')
     assert.equal((await send(proposal)).ok, false)
     controller.abort()
   }
   await Promise.all(runs)
-  assert.equal(hub.isOpen('K7QF'), lost)
+  assert.equal(hub.isOpen('K7QF'), lost > 0)
   assert.equal(repo.git('show', ':login.cfg'), 'staged\n')
 })
