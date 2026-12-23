@@ -1,17 +1,22 @@
+import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
 import { validDelivery, type IssueDelivery } from './automation-delivery.js'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { validGithubRepository, type GithubApi } from './workflow-github.js'
-import { readAutomationEvents,resolveAutomationActors,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
+import { investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
 export class AutomationLaunchRefused extends Error {}
 
-export interface AutomationRule {delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
+const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
+export interface AutomationRule {upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
+  issueDigest?:string
+  /** A replacement always requires an explicit start, including after refusal or restart. */
+  reviewRequired?:'changed'|'legacy'
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
-export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string):void;ready(projectId:string):boolean;
+export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
   scopeKey(projectId:string,delivery?:IssueDelivery):string|null;
   launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}>;now?:()=>number}
 const clean=(value:string,max:number):string=>{
@@ -20,11 +25,6 @@ const clean=(value:string,max:number):string=>{
   while(result.length>max)result=redactDiagnosticText(result.slice(0,Math.max(0,max-16)))
   return result
 }
-const terminalPreview=(state:string):boolean=>!['launching','uncertain'].includes(state)
-const DAY=86400000
-/** Starts a rule may make in one UTC day, and in all. Only the second is final: see `dispatch`. */
-export const AUTOMATION_DAILY_STARTS=3,AUTOMATION_RULE_STARTS=10
-
 /** Person-owned rules. Source payloads cannot enable rules or change the fixed investigation launch profile. */
 export class WorkflowAutomations {
   private db:DatabaseSync;private busy=false;private stopped=false;private timer:NodeJS.Timeout|null=null
@@ -37,16 +37,95 @@ export class WorkflowAutomations {
     this.now=host.now??Date.now;this.db=new DatabaseSync(path)
     try{
       const version=(this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version
-      if(version!==0&&version!==1)throw new Error('Unsupported automation schema')
-      this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
+      if(version!==0&&version!==1&&version!==2)throw new Error('Unsupported automation schema')
+      this.db.exec('PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;BEGIN IMMEDIATE')
+      this.db.exec(`
         CREATE TABLE IF NOT EXISTS rules(id TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS previews(id TEXT PRIMARY KEY,rule TEXT NOT NULL,revision TEXT NOT NULL,source TEXT NOT NULL,version TEXT NOT NULL,value TEXT NOT NULL,UNIQUE(rule,revision,source,version));
         CREATE TABLE IF NOT EXISTS owners(source TEXT PRIMARY KEY,preview TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS switches(id TEXT PRIMARY KEY,value TEXT NOT NULL);
-        PRAGMA user_version=1;`)
+        CREATE TABLE IF NOT EXISTS observations(rule TEXT NOT NULL,source TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(rule,source));
+        CREATE TABLE IF NOT EXISTS project_limits(project TEXT PRIMARY KEY,concurrency INTEGER NOT NULL,version TEXT NOT NULL);
+        PRAGMA user_version=2;`)
+      if(version===1)this.upgradeRules()
+      // Validate existing rules while startup can still disable only the automation store.
+      for (const rule of this.rules()) this.projectLimits(rule.projectId)
       for(const preview of this.previews().filter(p=>p.state==='launching'))this.savePreview({...preview,state:'uncertain'})
+      this.db.exec('COMMIT')
     }catch(error){this.db.close();throw error}
   }
+  private upgradeRules():void {
+    const saturated = (this.db.prepare('SELECT COUNT(*) AS n FROM owners').get() as {n:number}).n >= 1000
+    const previews = this.previews()
+    for (const {value} of this.db.prepare('SELECT value FROM rules').all() as {value:string}[]) {
+      const legacy = JSON.parse(value)
+      if (legacy.launches > 10 || legacy.dayLaunches > 3) throw new Error('Invalid v1 automation record')
+      const rule = this.ruleValue(JSON.stringify({...legacy, dailyLimit:DEFAULT_DAILY_LIMIT}))
+      // Previously blocked intake must not turn the old backlog into new work.
+      if (saturated || Object.keys(rule.seen).length >= 1000 || rule.health === 'history limit' || rule.health === 'source limit')
+        rule.upgradeCutoff = Math.max(rule.activatedAt, this.now())
+      if (rule.mode === 'automatic' && rule.launches >= 10) {
+        rule.mode = 'preview'
+        rule.exhaustedOnUpgrade = true
+        rule.health = EXHAUSTED_NOTICE
+      }
+      this.observe(rule.id,rule.seen)
+      // v1 could stop after writing a preview but before saving the observation.
+      const add = this.db.prepare('INSERT OR IGNORE INTO observations VALUES(?,?,?)')
+      for (const p of previews) if (p.ruleId===rule.id && p.revision===rule.revision) add.run(rule.id,p.key,p.version)
+      this.writeRule({...rule,seen:{}})
+    }
+  }
+
+  private observe(id:string, seen:Record<string,string>):void {
+    const put = this.db.prepare('INSERT OR REPLACE INTO observations VALUES(?,?,?)')
+    for (const [key, version] of Object.entries(seen)) put.run(id,key,version)
+  }
+
+  projectLimits(projectId:string):{limit:number;version:string} {
+    const row=this.db.prepare('SELECT concurrency,version FROM project_limits WHERE project=?').get(projectId)
+    if (!row) return {limit:DEFAULT_CONCURRENCY,version:''}
+    if (!validConcurrency(row.concurrency) || typeof row.version!=='string' || !/^[-a-f0-9]{36}$/.test(row.version))
+      throw new Error('Invalid project concurrency settings')
+    return {limit:row.concurrency,version:row.version}
+  }
+
+  views():AutomationRule[] {
+    return this.rules().map(rule=>({...rule,capacity:{
+      ...this.projectLimits(rule.projectId),...(this.host.capacity?.(rule.projectId)??{active:0,tabLimit:0}),
+    }}))
+  }
+
+  // An edit does not rotate the evidence revision. The project version protects
+  // every editor and activation prompt sharing these slots from stale writes.
+  setLimits(id:string, revision:string, version:string, daily:unknown, concurrency:unknown, confirmed:unknown):void {
+    if (!validDailyLimit(daily) || !validConcurrency(concurrency) || typeof confirmed!=='boolean')
+      throw new Error('Invalid automation limits')
+    if (this.busy || this.stopped || this.failed) throw new Error('Automation is busy. Try again shortly.')
+    const rule=this.rules().find(r=>r.id===id)
+    if (!rule || revision!==rule.revision) throw new Error('Rule changed. Review the limits again.')
+    const current=this.projectLimits(rule.projectId)
+    if (current.version!==version) throw new Error('Limits changed. Review them again.')
+    if (!confirmed && (increasedLimit(rule.dailyLimit,daily) || concurrency>current.limit))
+      throw new Error('Confirm the increase in automatic work.')
+    const previews=this.previews().filter(p=>p.ruleId===id && p.revision===revision)
+    if (previews.some(p=>p.state==='launching')) throw new Error('A session is launching. Try again shortly.')
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare('INSERT OR REPLACE INTO project_limits VALUES(?,?,?)').run(rule.projectId,concurrency,randomUUID())
+      this.writeRule({...rule,dailyLimit:daily})
+      if (daily===null || startsToday(rule,Math.floor(this.now()/UTC_DAY))<daily) {
+        for (const p of previews) if (p.state==='preview' && p.waitUntil!==undefined) {
+          const {waitUntil,...rest}=p
+          this.writePreview(rest)
+          if (this.nextLaunch.get(p.id)===waitUntil) this.nextLaunch.delete(p.id)
+        }
+      }
+      this.db.exec('COMMIT')
+    } catch (error) {this.db.exec('ROLLBACK');throw error}
+    this.host.changed()
+  }
+
   rules():AutomationRule[]{return (this.db.prepare('SELECT value FROM rules ORDER BY rowid').all() as {value:string}[]).map(row=>this.ruleValue(row.value))}
   previews():AutomationPreview[]{return (this.db.prepare('SELECT value FROM previews ORDER BY rowid DESC').all() as {value:string}[]).map(row=>this.previewValue(row.value))}
   paused(projectId?:string):boolean {
@@ -85,21 +164,27 @@ export class WorkflowAutomations {
     if(previous&&current?.revision!==previous.revision)throw new Error('Rule changed; try again')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     if(previous)this.host.interrupt(previous.projectId)
-    this.saveRule({...(delivery?{delivery}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
+    this.saveRule({dailyLimit:current ? current.dailyLimit : DEFAULT_DAILY_LIMIT,...(delivery?{delivery}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
       seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
   }
-  async setMode(id:string,mode:AutomationRule['mode'],expectedRevision?:string):Promise<void>{
+  async setMode(id:string,mode:AutomationRule['mode'],expectedRevision?:string,version='',confirmed=false):Promise<void>{
     if(!['off','preview','automatic'].includes(mode))throw new Error('Invalid rule mode')
     const rule=this.rules().find(r=>r.id===id);if(!rule)throw new Error('Unknown rule')
     if((expectedRevision!==undefined||rule.delivery&&mode==='automatic')&&expectedRevision!==rule.revision)
       throw new Error('Rule changed. Review it again before enabling automatic work.')
+    const limits=this.projectLimits(rule.projectId)
+    if (mode==='automatic' && (limits.version!==version ||
+        ((increasedLimit(DEFAULT_DAILY_LIMIT,rule.dailyLimit) || limits.limit>DEFAULT_CONCURRENCY) && confirmed!==true)))
+      throw new Error('Review and confirm the current limits before enabling Automatic.')
     const events=mode==='off'?[]:await this.read(rule)
     if(this.stopped)return
     const current=this.rules().find(r=>r.id===id)
     if(current?.revision!==rule.revision)throw new Error('Rule changed; try again')
+    if(mode==='automatic' && this.projectLimits(rule.projectId).version!==version)throw new Error('Limits changed. Try again.')
     if(mode==='automatic'&&rule.delivery&&this.host.scopeKey(rule.projectId,rule.delivery)!==rule.scopeKey)
       throw new Error('Project settings changed. Edit and save this rule before enabling it.')
-    this.saveRule({...current,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
+    const {exhaustedOnUpgrade:_notice,...updated}=current
+    this.saveRule({...updated,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
     if(mode!=='automatic')this.host.interrupt(rule.projectId)
   }
   /**
@@ -115,6 +200,7 @@ export class WorkflowAutomations {
     try{
       for(const preview of this.previews().filter(p=>p.ruleId===id))this.nextLaunch.delete(preview.id)
       this.db.prepare('DELETE FROM previews WHERE rule=?').run(id)
+      this.db.prepare('DELETE FROM observations WHERE rule=?').run(id)
       this.db.prepare('DELETE FROM rules WHERE id=?').run(id)
       this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
@@ -148,24 +234,15 @@ export class WorkflowAutomations {
         const current=this.rules().find(r=>r.id===rule.id)
         if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))continue
         const changed=current.delivery&&this.host.scopeKey(current.projectId,current.delivery)!==current.scopeKey
-        const updated={...current,seen:{...current.seen},health:changed?'Project settings changed. Edit and save the rule.':current.mode as string}
-        for(const event of events){
-          if(updated.seen[event.key]===event.version)continue
-          if(!Object.hasOwn(updated.seen,event.key)){
-            if(Object.keys(updated.seen).length>=1000){updated.health='source limit';break}
-            if(event.at<updated.activatedAt){updated.seen[event.key]=event.version;continue}
-          }
-          if(!rule.actors.some(a=>a.id===event.actorId)){updated.seen[event.key]=event.version;continue}
-          if(!this.retain(rule.projectId)){updated.health='history limit';break}
-          const preview:AutomationPreview={...(rule.delivery?{delivery:rule.delivery}:{}),id:randomUUID(),ruleId:rule.id,revision:rule.revision,key:event.key,version:event.version,
-            title:clean(event.title,120),summary:clean(`Matched ${rule.template}; allowed actor ${event.actorId}. ${event.body}`,2000),createdAt:this.now(),state:'preview'}
-          this.savePreview(preview);updated.seen[event.key]=event.version
-        }
-        this.saveRule(updated)
+        const health=current.exhaustedOnUpgrade ? EXHAUSTED_NOTICE : current.mode
+        this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health)
       }
-      for(const preview of this.previews().filter(p=>p.state==='preview').reverse()){
+      for(const preview of this.previews().filter(p=>p.state==='preview'&&!p.reviewRequired).reverse()){
         const rule=this.rules().find(r=>r.id===preview.ruleId)
-        if(rule&&rule.revision===preview.revision&&rule.mode==='automatic'&&this.permitted(rule))await this.dispatch(rule,preview)
+        if(!rule||rule.revision!==preview.revision||rule.mode!=='automatic')continue
+        // Replacing an earlier preview may have pruned another row from this snapshot.
+        if(!this.db.prepare('SELECT 1 FROM previews WHERE id=?').get(preview.id))continue
+        await this.dispatch(rule,preview)
       }
     }finally{this.busy=false}
   }
@@ -175,40 +252,79 @@ export class WorkflowAutomations {
   };void run()}
   stop():void{this.stopped=true;if(this.timer)clearTimeout(this.timer)}
   close():void{this.stop();this.db.close()}
+  private makePreview(rule:AutomationRule,event:AutomationEvent,reviewRequired?:AutomationPreview['reviewRequired']):AutomationPreview {
+    const id=randomUUID()
+    return {
+      id,ruleId:rule.id,revision:rule.revision,key:event.key,
+      ...(rule.delivery?{delivery:rule.delivery}:{}),
+      ...(rule.template==='assigned-issue'&&!rule.delivery?{issueDigest:investigationDigest(event)}:{}),
+      ...(reviewRequired?{reviewRequired,version:replacementVersion(event,id)}:{version:event.version}),
+      title:clean(event.title,120),summary:clean(`Matched ${rule.template}; allowed actor ${event.actorId}. ${event.body}`,2000),
+      createdAt:this.now(),state:'preview',
+    }
+  }
+  private atDailyLimit(rule:AutomationRule,preview:AutomationPreview,day:number,manual:boolean):boolean {
+    if(rule.dailyLimit===null || startsToday(rule,day)<rule.dailyLimit) return false
+    const waitUntil=(day+1)*UTC_DAY
+    this.nextLaunch.set(preview.id,waitUntil)
+    if(preview.waitUntil!==waitUntil)this.savePreview({...preview,waitUntil})
+    if(manual)throw new Error(`This rule has started ${rule.dayLaunches} sessions today. It can start this one tomorrow.`)
+    return true
+  }
   private async dispatch(rule:AutomationRule,preview:AutomationPreview,manual=false):Promise<void>{
-    if(!this.permitted(rule,manual)||!this.host.ready(rule.projectId))return
-    if((this.sourceRetryAt.get(rule.id)??0)>this.now())return
-    if(!manual&&(this.nextLaunch.get(preview.id)??0)>this.now())return
-    const day=Math.floor(this.now()/DAY),count=rule.day===day?rule.dayLaunches:0
-    // The rule's lifetime budget is spent: this is final, until the person deletes the rule and makes a new one.
-    if(rule.launches>=AUTOMATION_RULE_STARTS){this.savePreview({...preview,state:'limit'});return}
-    // The day's budget is a rate, not a verdict on the event. It waits for the next day, where everything below runs
-    // again: the event must still be there, unchanged, from an allowed actor, or the preview goes stale.
-    if(count>=AUTOMATION_DAILY_STARTS){
-      const waitUntil=(day+1)*DAY
-      this.nextLaunch.set(preview.id,waitUntil)
-      if(preview.waitUntil!==waitUntil)this.savePreview({...preview,waitUntil})
-      if(manual)throw new Error(`This rule has started ${AUTOMATION_DAILY_STARTS} sessions today, its limit for a day. It can start this one tomorrow.`)
+    if(!manual&&preview.reviewRequired)return
+    if(!this.permitted(rule,manual)||!this.host.ready(rule.projectId)){
+      if(manual)throw new Error('Check automatic work, project settings and available project slots.')
       return
     }
+    if((this.sourceRetryAt.get(rule.id)??0)>this.now())return
+    if(!manual&&(this.nextLaunch.get(preview.id)??0)>this.now())return
+    if(this.atDailyLimit(rule,preview,Math.floor(this.now()/UTC_DAY),manual))return
     if(preview.waitUntil!==undefined){const {waitUntil:_waited,...rest}=preview;preview=rest}
     let events:AutomationEvent[]
     try{events=await this.read(rule)}catch{return}
     if(!this.permitted(rule,manual))return
-    const event=events.find(e=>e.key===preview.key&&e.version===preview.version&&rule.actors.some(a=>a.id===e.actorId))
+    const event=events.find(e=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
+      &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version)
     if(!event){this.savePreview({...preview,state:'stale'});return}
-    // One durable owner per source across all rules, revisions and restarts. Ambiguous launches never retry themselves.
+    const needsReview=rule.template==='assigned-issue'&&!rule.delivery&&preview.issueDigest!==investigationDigest(event)
+    // Re-read usage after the network call. UTC midnight may have passed in the meantime.
     this.db.exec('BEGIN IMMEDIATE')
+    let day:number
     try{
+      const current=this.rules().find(r=>r.id===rule.id)
+      if(!current || current.revision!==rule.revision)throw new Error('Rule changed before reservation')
+      day=Math.floor(this.now()/UTC_DAY)
+      const count=startsToday(current,day)
+      if(current.dailyLimit!==null && count>=current.dailyLimit) {
+        this.db.exec('ROLLBACK')
+        return
+      }
+      if(current.launches===Number.MAX_SAFE_INTEGER)throw new Error('Automation counter overflow')
+      // One durable owner per source across all rules, revisions and restarts.
       if(this.db.prepare('SELECT source FROM owners WHERE source=?').get(event.key)){
         this.savePreview({...preview,state:'overlap'});this.db.exec('COMMIT');return
       }
-      this.db.prepare('INSERT INTO owners VALUES(?,?)').run(event.key,preview.id)
-      this.savePreview({...preview,state:'launching'})
-      this.saveRule({...rule,launches:rule.launches+1,day,dayLaunches:count+1})
+      if(needsReview){
+        // Publish the stale row and manual replacement together, retaining the original observation.
+        this.writePreview({...preview,state:'stale'})
+        if(this.historyCapacity(rule.projectId,preview.id)()){
+          this.writePreview(this.makePreview(rule,event,preview.issueDigest?'changed':'legacy'))
+        }else this.writeRule({...current,health:'history limit'})
+      }else{
+        this.db.prepare('INSERT INTO owners VALUES(?,?)').run(event.key,preview.id)
+        this.writePreview({...preview,state:'launching'})
+        this.writeRule({...current,launches:current.launches+1,day,dayLaunches:count+1})
+      }
       this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
+    if(needsReview){
+      this.nextLaunch.delete(preview.id)
+      this.host.changed()
+      return
+    }
     try{
+      this.host.changed()
       const receipt=await this.host.launch(rule,event,()=>this.permitted(rule,manual))
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
@@ -222,11 +338,12 @@ export class WorkflowAutomations {
           this.db.prepare('DELETE FROM owners WHERE source=? AND preview=?').run(preview.key,preview.id)
           const current=this.rules().find(r=>r.id===rule.id)
           if(!current)throw new Error('Launch rule is missing')
-          this.saveRule({...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches})
-          this.savePreview({...preview,state:'preview',refusal:clean(error.message,300)})
+          this.writeRule({...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches})
+          this.writePreview({...preview,state:'preview',refusal:clean(error.message,300)})
           this.db.exec('COMMIT')
           this.nextLaunch.set(preview.id,this.now()+120000)
         }catch(failure){this.db.exec('ROLLBACK');throw failure}
+        this.host.changed()
       }else this.savePreview({...preview,state:'uncertain'})
     }
   }
@@ -248,33 +365,101 @@ export class WorkflowAutomations {
       throw error
     }
   }
-  private retain(projectId:string):boolean{
-    const ids=new Set(this.rules().filter(r=>r.projectId===projectId).map(r=>r.id))
-    const rows=this.previews().filter(p=>ids.has(p.ruleId))
-    for(const preview of rows.filter(p=>p.createdAt<this.now()-30*86400000&&terminalPreview(p.state)))this.db.prepare('DELETE FROM previews WHERE id=?').run(preview.id)
-    const remaining=this.previews().filter(p=>ids.has(p.ruleId))
-    if(remaining.length>=1000){const oldest=remaining.filter(p=>terminalPreview(p.state)).at(-1);if(!oldest)return false;this.db.prepare('DELETE FROM previews WHERE id=?').run(oldest.id)}
-    // Owner tombstones outlive preview retention. Refuse new launches once the bounded ownership ledger fills.
-    return (this.db.prepare('SELECT COUNT(*) AS n FROM owners').get() as {n:number}).n<1000
+  private collect(rule:AutomationRule,events:AutomationEvent[],health:string):void {
+    const previous=this.db.prepare('SELECT version FROM observations WHERE rule=? AND source=?')
+    const observed:Record<string,string>={}
+    const hasPreview=this.db.prepare('SELECT id FROM previews WHERE rule=? AND revision=? AND source=? AND version=?')
+    let reserveSpace:(()=>boolean)|undefined
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const event of events) {
+        const prior=previous.get(rule.id,event.key)
+        if (prior?.version===event.version) continue
+        // A changed version of a known source can also predate migration.
+        const eligible=rule.upgradeCutoff!==undefined ? event.at>=rule.upgradeCutoff : prior || event.at>=rule.activatedAt
+        if (eligible && rule.actors.some(a=>a.id===event.actorId)
+            && !hasPreview.get(rule.id,rule.revision,event.key,event.version)) {
+          reserveSpace??=this.historyCapacity(rule.projectId)
+          if (!reserveSpace()) {health='history limit';break}
+          this.writePreview(this.makePreview(rule,event))
+        }
+        observed[event.key]=event.version
+      }
+      this.observe(rule.id,observed)
+      this.writeRule({...rule,health})
+      this.db.exec('COMMIT')
+    } catch(error) {this.db.exec('ROLLBACK');throw error}
+    this.host.changed()
   }
+
+  // Limit only the visible history. Never evict unresolved or still actionable work.
+  private historyCapacity(projectId:string,keepId?:string):()=>boolean {
+    const rules=new Map(this.rules().filter(r=>r.projectId===projectId).map(r=>[r.id,r]))
+    const rows=this.previews().filter(p=>rules.has(p.ruleId))
+    let size=rows.length
+    const removable=rows.filter(p=>{
+      const rule=rules.get(p.ruleId)!
+      return p.id!==keepId && p.state!=='launching' && p.state!=='uncertain' &&
+        (p.state!=='preview'||rule.revision!==p.revision||rule.mode==='off')
+    }).reverse()
+    const remove=this.db.prepare('DELETE FROM previews WHERE id=?')
+    const drop=(p:AutomationPreview)=>{remove.run(p.id);this.nextLaunch.delete(p.id);size--}
+    const expired=this.now()-30*UTC_DAY
+    const candidates:AutomationPreview[]=[]
+    for (const row of removable) {
+      if (row.createdAt<expired) drop(row)
+      else candidates.push(row)
+    }
+    candidates.sort((a,b)=>Number(b.state==='stale')-Number(a.state==='stale'))
+    return ()=>{
+      if (size>=1000) {
+        const oldest=candidates.shift()
+        if (!oldest) return false
+        drop(oldest)
+      }
+      size++
+      return true
+    }
+  }
+
   private saveRule(rule:AutomationRule):void {
     const old=this.db.prepare('SELECT value FROM rules WHERE id=?').get(rule.id) as {value:string}|undefined
-    if(old&&this.ruleValue(old.value).revision!==rule.revision){this.next.delete(rule.id);this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)}
-    this.db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?)').run(rule.id,JSON.stringify(rule));this.host.changed()
+    if(!old || this.ruleValue(old.value).revision!==rule.revision) {
+      this.db.exec('BEGIN IMMEDIATE')
+      try {
+        this.db.prepare('DELETE FROM observations WHERE rule=?').run(rule.id)
+        this.observe(rule.id,rule.seen)
+        // Every new revision has its own baseline, including resumes after a pause.
+        const {upgradeCutoff:_cutoff,...fresh}=rule
+        this.writeRule({...fresh,seen:{}})
+        this.db.exec('COMMIT')
+      } catch(error) {this.db.exec('ROLLBACK');throw error}
+      this.next.delete(rule.id);this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)
+    } else this.writeRule(rule)
+    this.host.changed()
   }
-  private savePreview(p:AutomationPreview):void {this.db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(p.id,p.ruleId,p.revision,p.key,p.version,JSON.stringify(p));this.host.changed()}
+  private writeRule(rule:AutomationRule):void {
+    this.db.prepare('INSERT OR REPLACE INTO rules VALUES(?,?)').run(rule.id,JSON.stringify(rule))
+  }
+  private writePreview(p:AutomationPreview):void {
+    this.db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(p.id,p.ruleId,p.revision,p.key,p.version,JSON.stringify(p))
+  }
+  private savePreview(p:AutomationPreview):void {this.writePreview(p);this.host.changed()}
   private ruleValue(value:string):AutomationRule {
     const r=JSON.parse(value) as AutomationRule
     if(!r||(r.delivery!==undefined&&(r.template!=='assigned-issue'||!validDelivery(r.delivery)))||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
       ||!['assigned-issue','default-ci'].includes(r.template)||!['off','preview','automatic'].includes(r.mode)||!Array.isArray(r.actors)||r.actors.length>10
       ||!r.actors.every(a=>Number.isSafeInteger(a.id)&&a.id>0&&typeof a.login==='string'&&/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(a.login)&&a.kind===(r.template==='assigned-issue'?'user':'app'))
       ||typeof r.scopeKey!=='string'||!/^[a-f0-9]{64}$/.test(r.scopeKey)||!r.seen||Object.keys(r.seen).length>1000||!Object.entries(r.seen).every(([k,v])=>k.startsWith('github/')&&k.length<=300&&/^[a-f0-9]{64}$/.test(v))
-      ||!Number.isFinite(r.activatedAt)||typeof r.health!=='string'||r.health.length>100||!Number.isInteger(r.launches)||r.launches<0||r.launches>10||!Number.isInteger(r.day)||!Number.isInteger(r.dayLaunches)||r.dayLaunches<0||r.dayLaunches>3)throw new Error('Invalid automation record')
+      || (r.upgradeCutoff!==undefined&&!Number.isFinite(r.upgradeCutoff)) || (r.exhaustedOnUpgrade!==undefined&&r.exhaustedOnUpgrade!==true)
+      ||!Number.isFinite(r.activatedAt)||typeof r.health!=='string'||r.health.length>100||!validDailyLimit(r.dailyLimit)||!Number.isSafeInteger(r.launches)||r.launches<0||!Number.isSafeInteger(r.day)||!Number.isSafeInteger(r.dayLaunches)||r.dayLaunches<0||r.dayLaunches>r.launches)throw new Error('Invalid automation record')
     return r
   }
   private previewValue(value:string):AutomationPreview {
     const p=JSON.parse(value) as AutomationPreview
     if(!p||(p.delivery!==undefined&&!validDelivery(p.delivery))
+      ||(p.issueDigest!==undefined&&(typeof p.issueDigest!=='string'||!/^[a-f0-9]{64}$/.test(p.issueDigest)))
+      ||(p.reviewRequired!==undefined&&(!p.issueDigest||p.delivery||!['changed','legacy'].includes(p.reviewRequired)))
       ||(p.deliveryBranch!==undefined&&(!p.delivery||typeof p.deliveryBranch!=='string'||!/^desktop-[a-z0-9-]{1,60}$/.test(p.deliveryBranch)))
       ||!/^[-a-f0-9]{36}$/.test(p.id)||!/^[-a-f0-9]{36}$/.test(p.ruleId)||!/^[-a-f0-9]{36}$/.test(p.revision)||typeof p.key!=='string'||!p.key.startsWith('github/')||p.key.length>300||!/^[a-f0-9]{64}$/.test(p.version)
       ||typeof p.title!=='string'||p.title!==clean(p.title,120)||typeof p.summary!=='string'||p.summary!==clean(p.summary,2000)||!Number.isFinite(p.createdAt)

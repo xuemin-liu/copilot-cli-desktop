@@ -5,15 +5,42 @@ import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 import { WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
+test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
+  const rule={id:'id',revision:'rev',projectId:'proj-a',scopeKey:'a'.repeat(64),repository:'owner/repo',
+    template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'automatic',
+    launches:34,day:0,dayLaunches:18,dailyLimit:null,capacity:{active:2,limit:2,version:'version',tabLimit:1}}
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[profile('proj-a','My Project')]} rules={[rule]} previews={[]} paused={false} pausedProjects={[]} />)
+  assert.match(html,/0 of unlimited starts today/)
+  assert.match(html,/2 of 2 project slots in use/)
+  assert.match(html,/Unlimited daily starts/)
+  assert.match(html,/Concurrent workers in My Project/)
+  assert.match(html,/All project slots are in use/)
+  assert.doesNotMatch(html,/\/10 starts|ten per rule/)
+})
+
+test('replacement previews explain why manual review is required even with identical summaries',()=>{
+  const previews=(['changed','legacy'] as const).map(reviewRequired=>({
+    id:reviewRequired,reviewRequired,ruleId:'rule',revision:'rev',key:'github/org/issue/issue/7',version:'version',
+    title:'Investigate issue #7',summary:'Same text',createdAt:1,state:'preview' as const,
+  }))
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
+  assert.match(html,/The issue text changed/)
+  assert.match(html,/earlier preview could not verify/)
+  assert.match(html,/may omit or redact changes. Review org\/issue#7 on GitHub before starting manually/)
+})
+
 test('delivery history identifies each original repository and action after a rule edit', () => {
   const previews = ['alpha','beta'].map(name=>({
     id:name, ruleId:'rule', revision:'old', key:'github/org/'+name+'/issue/1', version:'version',
     title:'Investigate issue #1', summary:'Same text', createdAt:1, state:'started' as const,
-    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high'},
+    deliveryBranch:'desktop-'+name,
+    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high',...(name==='beta'?{requireMergeApproval:false}:{})},
   }))
   const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
   assert.match(html,/Fix org\/alpha#1 with deliver-pr/)
   assert.match(html,/Fix org\/beta#1 with deliver-pr/)
+  assert.match(html,/Separate merge approval required · desktop-alpha/)
+  assert.match(html,/May merge after reviews and checks · desktop-beta/)
   assert.doesNotMatch(html,/Investigate issue #1/)
 })
 

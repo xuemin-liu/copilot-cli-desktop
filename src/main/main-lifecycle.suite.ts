@@ -162,6 +162,8 @@ interface Harness {
   seedWorkflowHistory(count:number):void
   workflowBroadcastReads(active:boolean):number
   automaticPaste(tabId:string,authorized:()=>boolean): {result:string}
+  checkDeliverySlots(projectId:string,legacy:import('./workflow-automations.js').WorkflowAutomations,recover?:boolean):{active:number;canStart:boolean;stopped:number;canRestart:boolean}
+  checkDeliverySlots(projectId:string):{active:number;canStart:boolean;sameTab:boolean;otherTab:boolean;stopped:number;restored:number}
   issueController():Promise<import('./workflow-automations.js').WorkflowAutomations>
   trustIssueRepo(root:string):Promise<void>
   launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
@@ -947,6 +949,58 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           automaticPaste: (tabId,authorized) => sendSessionTask(tabId,'bounded automatic continuation',true,{
             beforePaste:authorized,beforeEnter:authorized,aborted:()=>meetingReader(tabId).cancelExpectedDesktopPrompt(),
           }),
+          checkDeliverySlots(projectId,legacy,recover) {
+            const tab=tabsState.tabs.find(t=>t.workspaceProfileId===projectId&&t.issueDelivery);
+            if(!tab)throw new Error('Delivery tab not marked');
+            const before=tabsState,previous=automations;
+            try{
+              automations={paused:()=>false,projectLimits:()=>({limit:1})};
+              const other={...tab,id:'ordinary',cli:'codex',issueDelivery:undefined,ownsLaunchWorktree:true,launchWorktreePath:tab.launchWorktreePath+'-other'};
+              tabsState={...before,tabs:[{...tab,status:'running'},other]};
+              writeProfileTabsIntoConfig();
+              const profile=desktopConfig.profiles.find(p=>p.id===projectId);
+              let saved=profile.tabs.find(t=>t.issueDelivery);
+              if(legacy){
+                delete saved.issueDelivery;
+                const ordinary=profile.tabs.find(t=>t!==saved);
+                if(!ordinary)throw new Error('Missing ordinary tab');
+                delete ordinary.issueDelivery;
+                // A new ordinary tab may share the old naming convention but has an explicit marker.
+                profile.tabs.push({...ordinary,launchWorktreePath:saved.launchWorktreePath,issueDelivery:false});
+                if(recover){
+                  // First boot has no controller. Persist the restored tabs and reload the saved values.
+                  restoreDeliveryMarkers(null);
+                  tabsState={...before,tabs:[]};
+                  for(const candidate of profile.tabs)addDormantSessionTab(profile,candidate);
+                  writeProfileTabsIntoConfig();
+                  profile.tabs=JSON.parse(JSON.stringify(profile.tabs));
+                  saved=profile.tabs[0];
+                  if(saved.issueDelivery!==true||profile.tabs[1].issueDelivery!==undefined||profile.tabs[2].issueDelivery!==false)
+                    throw new Error('Lost delivery, unknown or ordinary identity during failed open');
+                }
+                restoreDeliveryMarkers(legacy);
+                if(profile.tabs.some(t=>t!==saved&&t.issueDelivery))throw new Error('Marked unrelated worktree');
+                tabsState={...before,tabs:[]};
+                addDormantSessionTab(profile,saved);
+                tabsState.tabs[0].status='running';
+                const active=automaticSlots(projectId).size,canStart=automaticProjectReady(projectId);
+                tabsState.tabs[0].status='completed';
+                return {active,canStart,stopped:automaticSlots(projectId).size,canRestart:automaticProjectReady(projectId)};
+              }
+              const pending={projectId,tabId:tab.id};
+              pendingAutomaticLaunches.add(pending);
+              automaticTurns.set(tab.id,{grant:{projectId}});
+              const active=automaticSlots(projectId).size;
+              automaticTurns.delete(tab.id);pendingAutomaticLaunches.delete(pending);
+              const canStart=automaticProjectReady(projectId),sameTab=automaticProjectReady(projectId,tab.id),otherTab=automaticProjectReady(projectId,other.id);
+              tabsState={...before,tabs:[{...tab,status:'completed'},other]};
+              const stopped=automaticSlots(projectId).size;
+              tabsState={...before,tabs:[]};
+              addDormantSessionTab(profile,saved);
+              tabsState.tabs[0].status='approval-needed';
+              return {active,canStart,sameTab,otherTab,stopped,restored:automaticSlots(projectId).size};
+            }finally{tabsState=before;automations=previous}
+          },
           issueController: async () => new WorkflowAutomations(join(app.getPath('userData'),'fixture-issue.sqlite'),{
             api:await githubCliApi(app.getPath('userData')), changed:()=>{}, interrupt:()=>{},
             scopeKey:automationScope, ready:automaticProjectReady, launch:launchAutomationTask,
@@ -10574,7 +10628,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     const controller=await h.issueController()
     try{
       assigned=false
-      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high'})
+      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high',requireMergeApproval:false})
       const rule=controller.rules()[0]!
       await controller.setMode(rule.id,'automatic',rule.revision)
       assigned=true
@@ -10613,13 +10667,47 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
       assert.equal(controller.rules()[0]?.launches,1)
       result={deliveryBranch:controller.previews()[0]!.deliveryBranch!}
     }finally{controller.close()}
-  }else result=await h.launchIssue(profile.id,cli,head)
+    // Simulate the v1 state after moving the rule, leaving the original delivery tab open.
+    const {DatabaseSync}=await import('node:sqlite')
+    const db=new DatabaseSync(join(directory,'fixture-issue.sqlite'))
+    try{
+      db.exec(`UPDATE rules SET value=json_remove(json_set(value,'$.projectId','moved','$.revision','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'),'$.dailyLimit');
+        PRAGMA user_version=1; DROP TABLE observations; DROP TABLE project_limits;`)
+    }finally{db.close()}
+    const lock=new DatabaseSync(join(directory,'fixture-issue.sqlite'))
+    try{
+      lock.exec('BEGIN IMMEDIATE')
+      await assert.rejects(h.issueController(),/locked/)
+    }finally{lock.close()}
+    const migrated=await h.issueController()
+    try{
+      assert.equal(migrated.rules()[0]?.projectId,'moved')
+      assert.deepEqual(h.checkDeliverySlots(profile.id,migrated,true),{active:1,canStart:false,stopped:0,canRestart:true},'restart after a failed upgrade')
+      assert.deepEqual(h.checkDeliverySlots(profile.id,migrated),{active:1,canStart:false,stopped:0,canRestart:true})
+      const history=new DatabaseSync(join(directory,'fixture-issue.sqlite'))
+      try{
+        history.exec('CREATE TEMP TABLE old AS SELECT * FROM previews; DELETE FROM previews')
+        assert.deepEqual(h.checkDeliverySlots(profile.id,migrated),{active:1,canStart:false,stopped:0,canRestart:true},'pruned receipt')
+        history.exec('INSERT INTO previews SELECT * FROM old')
+      }finally{history.close()}
+      await migrated.remove(migrated.rules()[0]!.id)
+      assert.deepEqual(h.checkDeliverySlots(profile.id,migrated),{active:1,canStart:false,stopped:0,canRestart:true},'deleted rule')
+    }finally{migrated.close()}
+  }else{
+    result=await h.launchIssue(profile.id,cli,head)
+    const empty=await h.issueController()
+    try{
+      assert.deepEqual(h.checkDeliverySlots(profile.id,empty,true),{active:1,canStart:false,stopped:0,canRestart:true},'legacy delivery without history')
+    }finally{empty.close()}
+  }
   assert.equal(h.spawns.length,1)
   const spawned=h.spawns[0]!
   assert.notEqual(spawned.cwd,repo)
+  assert.deepEqual(h.checkDeliverySlots(profile.id),{active:1,canStart:false,sameTab:true,otherTab:false,stopped:0,restored:1})
   assert.equal(plain(spawned.cwd,'branch','--show-current').trim(),result.deliveryBranch)
   assert.equal(plain(spawned.cwd,'rev-parse','HEAD').trim(),head)
   assert.match(spawned.args.at(-1)!,/^(--(?:prompt-)?interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)
+  assert.match(spawned.args.at(-1)!,cli==='copilot'?/deliver through merge/:/Stop before merging/)
   assert.doesNotMatch(spawned.args.join(' '),/untrusted-title|edited-untrusted-text|--dangerously|--allow-all/)
   if(cli!=='antigravity')assert.match(spawned.args.join(' '),/high/)
   if(cli==='codex'){
