@@ -35,6 +35,8 @@ export async function configureAntigravityMeetingMcp(
   const current = object(config.mcpServers) ? config.mcpServers[GUEST_MCP_SERVER_NAME] : undefined
   const serverUrl = endpoint + DESKTOP_QUERY
   if (current !== undefined) {
+    // The plain address documented for manual setup works too. Never rewrite that entry.
+    if (object(current) && current.serverUrl === endpoint && Object.keys(current).length === 1) return true
     // Only replace a URL provisioned by Desktop. Additional fields indicate a user's customization.
     if (!object(current) || typeof current.serverUrl !== 'string' || !MANAGED_URL.test(current.serverUrl)
       || Object.keys(current).length !== 1) return false

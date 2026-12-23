@@ -163,7 +163,7 @@ interface Harness {
   workflowBroadcastReads(active:boolean):number
   automaticPaste(tabId:string,authorized:()=>boolean): {result:string}
   trustIssueRepo(root:string):Promise<void>
-  launchIssue(projectId:string,cli:'copilot'|'codex',head:string):Promise<{deliveryBranch:string}>
+  launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   launchRuleEvent(rule:{id:string;revision:string;projectId:string;repository:string;scopeKey?:string},eventKey:string,version:string,title:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   interruptAutomaticTurn(tabId:string):void
@@ -435,8 +435,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       './migration-service.js': 'export class MigrationService {}',
       './migration-import.js': 'export async function recoverMigrationReport() { return { issues: [], journals: [] } }',
       './migration-writers.js': 'export async function assertMigrationWritersStopped() {}',
-      // The real launch and MCP config checks cover Antigravity and multi-CLI skill provisioning without touching this harness's user settings.
-      './antigravity-mcp.js': 'export async function configureAntigravityMeetingMcp() {}',
+      // Exercise the real MCP config logic only inside the disposable fixture.
+      './antigravity-mcp.js': `
+        import { fileURLToPath } from 'node:url';
+        import * as real from ${JSON.stringify(join(dirname(mainPath), 'antigravity-mcp.js'))};
+        export function configureAntigravityMeetingMcp(url) {
+          return real.configureAntigravityMeetingMcp(url, fileURLToPath(new URL('.', import.meta.url)));
+        }
+      `,
       './codex-npm-update.js': `
         export let codexUpdateFixture = null;
         export function holdCodexUpdate(work, installing) { codexUpdateFixture = { work, installing, calls: 0, probes: 0, version: '0.171.0' }; return codexUpdateFixture; }
@@ -952,7 +958,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             prepareIssueSkills=async()=>{};
             guestMcp.url=()=>'http://127.0.0.1:10000/mcp';
             copilotCapabilities.supportedOptions.push('--interactive');
-            const delivery={cli,model:'model',reasoningEffort:'high'};
+            if(cli==='antigravity')otherCliHelp=async()=> 'Options: --model --prompt-interactive';
+            const delivery={cli,model:'model',reasoningEffort:cli==='antigravity'?'':'high'};
             const rule={id:randomUUID(),revision:randomUUID(),projectId,repository:'owner/repo',template:'assigned-issue',delivery};
             const api=await githubCliApi(app.getPath('userData'));
             const [event]=await readAutomationEvents(api,rule.repository,rule.template);
@@ -1645,7 +1652,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
-        builder.onResolve({ filter: /^(@xterm\/headless|js-yaml)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
+        builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
@@ -10506,7 +10513,7 @@ test('automatic paste uses production draft gates and rechecks authorization bef
   assert.ok(!spawn.written.includes('\r'),'revocation prevents submission')
 }))
 
-for(const cli of ['copilot','codex'] as const)test('issue delivery launches an isolated '+cli+' tab with a fixed skill prompt',async t=>fixture(async(h,directory)=>{
+for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery launches an isolated '+cli+' tab with a fixed skill prompt',async t=>fixture(async(h,directory)=>{
   const git=await findGitForTests();if(!git){t.skip('Git unavailable');return}
   const {repo,plain}=await worktreeRepository(directory,git.path)
   plain(repo,'remote','add','origin','https://github.com/owner/repo.git')
@@ -10527,6 +10534,17 @@ for(const cli of ['copilot','codex'] as const)test('issue delivery launches an i
     }
     throw new Error('Unexpected GitHub read')
   })
+  if(cli==='antigravity'){
+    const config=join(directory,'config','mcp_config.json')
+    await mkdir(join(directory,'config'),{recursive:true})
+    const serverUrl='http://127.0.0.1:10000/mcp'
+    const disabled=JSON.stringify({mcpServers:{'copilot-meeting':{serverUrl, disabled:true}}})
+    await writeFile(config,disabled)
+    await assert.rejects(h.launchIssue(profile.id,cli,head),err=>err instanceof Error&&err.constructor.name==='AutomationLaunchRefused'&&/Antigravity MCP/.test(err.message))
+    assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
+    assert.equal(await readFile(config,'utf8'),disabled)
+    await writeFile(config,JSON.stringify({mcpServers:{'copilot-meeting':{serverUrl}}}))
+  }
   await assert.rejects(h.launchIssue(profile.id,cli,'0'.repeat(40)),{name:'Error',message:/clean, current/})
   assert.equal(h.spawns.length,0)
   if(cli==='copilot'){
@@ -10544,9 +10562,9 @@ for(const cli of ['copilot','codex'] as const)test('issue delivery launches an i
   assert.notEqual(spawned.cwd,repo)
   assert.equal(plain(spawned.cwd,'branch','--show-current').trim(),result.deliveryBranch)
   assert.equal(plain(spawned.cwd,'rev-parse','HEAD').trim(),head)
-  assert.match(spawned.args.at(-1)!,/^(--interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)
+  assert.match(spawned.args.at(-1)!,/^(--(?:prompt-)?interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)
   assert.doesNotMatch(spawned.args.join(' '),/untrusted-title|edited-untrusted-text|--dangerously|--allow-all/)
-  assert.match(spawned.args.join(' '),/high/)
+  if(cli!=='antigravity')assert.match(spawned.args.join(' '),/high/)
   if(cli==='codex'){
     h.mockMeetingArgs([])
     await assert.rejects(h.launchIssue(profile.id,cli,head),error=>error instanceof Error&&error.constructor.name!=='AutomationLaunchRefused'&&/meeting tools/.test(error.message))

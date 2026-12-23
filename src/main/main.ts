@@ -1713,6 +1713,12 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
   try { await verify(profile.path, event.branch) }
   catch { throw new AutomationLaunchRefused('Check Git trust, fetch and push URLs, and the clean, current default branch') }
+  if (cli === 'antigravity') {
+    const url = guestMcp.url()
+    if (!url || !await configureAntigravityMeetingMcp(url).catch(() => false)) {
+      throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.')
+    }
+  }
   if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
   pendingAutomaticLaunches.set(projectId,(pendingAutomaticLaunches.get(projectId)??0)+1)
   // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
