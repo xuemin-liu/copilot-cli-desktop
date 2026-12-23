@@ -24,7 +24,7 @@ import { switchHistory, type SwitchProgram } from './switch-history.js'
 import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import { driveLinuxReviewer, LinuxReview, localReviewNeedsTools, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
+import { askLocalSharing, driveLinuxReviewer, LinuxReview, localReviewNeedsTools, matchesLocalRevision, selectionKey } from './wsl-local-review.js'
 import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
@@ -3957,6 +3957,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
     if (previous !== sessionId) transferGrants.delete(session)
     if (previous && previous !== sessionId) {
+      wslLocalConversations.delete(session)
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
       cancelHeldInput(id,true)
@@ -5593,6 +5594,8 @@ const terminalSizes = new Map<string, { cols: number; rows: number }>()
 /** Where each tab's session keeps its name, the prompt-draft state of its terminal, and the name last read from it. */
 const sessionNameRoots = new Map<string, string>()
 const promptDrafts = new Map<string, PromptDraft>()
+// Late discovery of the first conversation ID keeps its launch. A switch, even between checks, revokes it.
+const wslLocalConversations = new WeakMap<PtySession, object>()
 const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
  * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
@@ -7298,8 +7301,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         const valid = localReviewGuards(() => meetingCurrent(), unchanged, turn).opening
         if (request.localReview) {
           const local = request.localReview
-          const sessionId = tabForLaunch()?.lastSessionId
-          const active = () => meetingCurrent() && unchanged() && tabForLaunch()?.lastSessionId === sessionId
+          const tab = tabForLaunch()
+          const session = tab && managedTabs.get(tab.id)?.session
+          if (!session) return 'The WSL session ended.'
+          const conversation = {}
+          wslLocalConversations.set(session, conversation)
+          const active = () => meetingCurrent() && unchanged() && wslLocalConversations.get(session) === conversation
           const read = async (descriptor: typeof local) => {
             const client = await wslSessionClient(profile, root, tabForLaunch()?.id)
             return client.call({ op: 'local-pin', local: descriptor })
@@ -7316,10 +7323,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
               return authorize({ roster: { ...roster, allowAll: false }, request: JSON.stringify(request), current: () => active() && valid() })
             } catch (error) {
               const problem = error instanceof Error ? error.message : 'Check the Linux repository and reviewer settings.'
-              const retry = await wslQuestion(asked, 'Private Linux review could not start', problem +
-                '\n\nRetry rechecks this request and snapshot. If the files or settings changed, cancel and start a fresh /review-and-fix-local.',
-                () => wanted() && pending(), ['Cancel', 'Retry'], pending)
-              if (retry !== 1) return problem
+              const retry = await queueReviewerDecision(() => askLocalSharing(wanted, pending, async () =>
+                await showWslQuestion(asked, 'Private Linux review could not start', problem +
+                  '\n\nRetry rechecks this request and snapshot. If the files or settings changed, cancel and start a fresh /review-and-fix-local.',
+                  pending, ['Cancel', 'Retry']) === 1))
+              if (retry === 'busy') return 'busy'
+              if (!retry) return problem
             }
           }
           return 'The session or settings changed. Start /review-and-fix-local again.'
@@ -7538,8 +7547,8 @@ const guestDeps: GuestDeps = {
     try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
     catch (error) { if (error instanceof MeetingError) return { error: error.message }; throw error }
   },
-  post: (seat, kind, text, changes) => {
-    try { return { ok: true, message: meetingHub.post(seat.id, kind, text, changes) } }
+  post: (seat, kind, text, changes, verifiedVote) => {
+    try { return { ok: true, message: meetingHub.post(seat.id, kind, text, changes, verifiedVote) } }
     catch (error) { if (error instanceof MeetingError) return { ok: false, message: error.message }; throw error }
   },
   end: (seat) => {
@@ -9690,11 +9699,16 @@ async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: MeetingRev
     if (!meetingReviewers.seatExited(seat, generation, reason)) return
     void releaseMeetingReviewerSeat(seat, reason).then(() => { settleMeetingReviewerGate(group); broadcastState() })
   }
-  const client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => failed(new Error('Linux reviewer disconnected. Retry the seat.')))
+  // Before open resolves, its rejection owns the startup diagnostic. The connection
+  // may have failed before any request was sent to Linux.
+  let sent = false, opened = false
+  const client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {
+    if (opened) failed(new Error('Linux reviewer disconnected. Retry the seat.'))
+  })
   let checkout = '/tmp/copilot-local-review-*'
   const close = async () => {
     controller.abort()
-    try { await client.call({ op: 'reviewer-close' }) }
+    try { if (sent) await client.call({ op: 'reviewer-close' }) }
     catch {
       const message = 'Could not confirm Linux reviewer cleanup in ' + profile.wsl!.name + '. Inspect ' + checkout + '.'
       group.notice = message
@@ -9706,11 +9720,15 @@ async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: MeetingRev
   seat.stopLinux = () => stopping ??= close()
   const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
   const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
-  const path = await client.call({ op: 'reviewer-open', pin: review.pin, local, reviewer })
+  const path = await client.call({ op: 'reviewer-open', pin: review.pin, local, reviewer }, () => {
+    if (cancelled() || signal.aborted) throw new Error('Linux reviewer startup cancelled.')
+    sent = true
+  })
+  opened = true
   if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
   checkout = path
   await review.validate(local)
-  if (cancelled() || review.attached(guestMailbox).snapshot !== local.snapshot) throw new Error('Review changed during launch. Retry this seat.')
+  if (client.closed || cancelled() || review.attached(guestMailbox).snapshot !== local.snapshot) throw new Error('Review changed during launch. Retry this seat.')
   const { seat: guest } = guestMailbox.invite(group.meetingId, seat.label, null, { managed: true, granted: true, wsl: true })
   seat.guestSeatId = guest.id
   seat.guestName = guest.name

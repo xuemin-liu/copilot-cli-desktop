@@ -225,8 +225,8 @@ function hostDeps(hub: () => MeetingHub): Pick<GuestDeps, 'start' | 'post' | 'en
       try { return { meetingId: hub().start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes, coWork }).id } }
       catch (error) { return { error: (error as Error).message } }
     },
-    post: (seat, kind, text, changes) => {
-      try { return { ok: true, message: hub().post(seat.id, kind, text, changes) } } catch (error) { return { ok: false, message: (error as Error).message } }
+    post: (seat, kind, text, changes, verifiedVote) => {
+      try { return { ok: true, message: hub().post(seat.id, kind, text, changes, verifiedVote) } } catch (error) { return { ok: false, message: (error as Error).message } }
     },
     end: (seat) => { hub().end(seat.id); return { ok: true, message: 'The meeting is closed.' } },
     status: (seat) => `status of ${seat.meetingId}`,
@@ -243,7 +243,7 @@ const NO_HOST: Pick<GuestDeps, 'start' | 'post' | 'end' | 'status' | 'waitingOn'
 }
 
 /** A hub with a host, and a mailbox whose guests take part through `handleGuestRequest`, wired as main wires them. */
-function meeting(): {
+function meeting(maxRounds = 6): {
   deps: GuestDeps
   hub: MeetingHub; mailbox: GuestMailbox; timers: ReturnType<typeof clock>; files: Map<string, string>; toHost: MeetingDelivery[]
   call(seat: GuestSeat, command: Parameters<typeof handleGuestRequest>[3], fields?: Record<string, unknown>, via?: GuestChannel): Promise<string>
@@ -265,7 +265,7 @@ function meeting(): {
     sessionIdOf: (tabId) => tabId === 'tab-host' ? HOST_SESSION : tabId,
     undelivered: (tabId, _meetingId, item) => tabId !== 'tab-host' && item !== undefined && mailbox.given(tabId)?.id !== item.id,
     canNudgePending: (tabId) => tabId !== 'tab-host',
-  }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), timers, () => 'K7QF')
+  }, () => ({ maxRounds, roundTimeoutMinutes: 10 }), timers, () => 'K7QF')
   mailbox = new GuestMailbox(timers, () => {}, (seat, item) => guestDeliveryText(seat, item, hub.folderOf(item.meetingId), GUESTS), (seatId, item) => !hub.awaits(seatId, item))
   const deps: GuestDeps = {
     ready: () => true,
@@ -1932,7 +1932,7 @@ test('native non-Copilot reviewers still need the Desktop meeting tools', () => 
   assert.equal(localReviewNeedsTools([{ cli: 'copilot' }, { cli: 'codex' }]), true)
 })
 
-test('managed Linux Copilot and Codex deliveries require the full live roster across fixes and voting', async t => {
+for (const lost of [false, true]) test('managed Linux Copilot and Codex require the full roster, lost seat during vote pause ' + lost, async t => {
   const repo = await repository()
   t.after(repo.cleanup)
   const root = await realpath(repo.folder)
@@ -1946,7 +1946,7 @@ test('managed Linux Copilot and Codex deliveries require the full live roster ac
   const localReview = { snapshot: first.snapshot, untracked }
   const pin = { head: first.manifest.head, index: first.manifest.index, identity: 'd'.repeat(64) }
   const review = new LinuxReview(pin, localReview, () => true, async () => pin)
-  const { mailbox, deps, hub } = meeting()
+  const { mailbox, deps, hub } = meeting(2)
   const registry = new MeetingReviewerRegistry()
   const group = registry.create({ meetingId: 'K7QF', hostTabId: 'wsl', projectPath: root, profileId: 'linux', allowAll: false, reviewers: [
     { cli: 'codex', id: 'one', label: 'Codex', name: 'Codex', config: {} },
@@ -2001,7 +2001,19 @@ test('managed Linux Copilot and Codex deliveries require the full live roster ac
   }
   assert.notEqual(received[0], received[2])
   assert.ok((await send(proposal)).ok)
+  assert.equal(hub.views()[0]!.stage, 'paused')
+  if (lost) {
+    const seat = registry.dismiss(group.id, 'two')
+    hub.leave(seat.guestSeatId!)
+    mailbox.close(seat.guestSeatId!, 'Disconnected')
+  }
+  hub.resume('K7QF')
+  if (lost) {
+    assert.equal(hub.views()[0]!.stage, 'host')
+    assert.equal((await send(proposal)).ok, false)
+    controller.abort()
+  }
   await Promise.all(runs)
-  assert.equal(hub.isOpen('K7QF'), false)
+  assert.equal(hub.isOpen('K7QF'), lost)
   assert.equal(repo.git('show', ':login.cfg'), 'staged\n')
 })

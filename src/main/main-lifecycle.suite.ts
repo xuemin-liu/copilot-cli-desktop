@@ -150,8 +150,8 @@ interface Harness {
   /** The meeting host of a WSL session, as its launch builds it. `root`: the worktree the session runs in. */
   wslHost(profileId: string, tabId: string, root?: string, intent?: WslReviewIntent): import('./wsl-meeting.js').WslHost
   reviewerTrust(prompt: string, active: boolean): Promise<number>
-  startWslReviewer(profileId: string, tabId: string): Promise<{
-    id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null }
+  startWslReviewer(profileId: string, tabId: string, snapshot?: string): Promise<{
+    id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null }
   }>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
@@ -874,12 +874,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
-          async startWslReviewer(profileId, tabId) {
+          async startWslReviewer(profileId, tabId, snapshot) {
+            if (snapshot) wsl.reviewer = (_target, disconnected) => ({
+              call: async () => { disconnected(); throw new Error('Install Linux Node.js in Ubuntu.') },
+              close: disconnected,
+            });
             guestsReady = true;
             app.isReady = () => true;
             const host = wslHostFor(desktopConfig.profiles.find(p => p.id === profileId), () => tabsState.tabs.find(t => t.id === tabId));
             const relay = new WslMeeting(guestMailbox, guestDeps, () => ({ title: 'Linux', tag: 'WSL' }), host);
             const response = await relay.request({ command: 'start', topic: 'Review', text: 'Plan', changes: false,
+              ...(snapshot ? { requireCode: true, localReview: { snapshot, untracked: [] } } : {}),
               coWork: false, reviewers: true, prompt: { intent: 'confirm', offset: 0 } }, new AbortController().signal);
             const id = /Meeting ([A-Z0-9]+) is open/.exec(response.message)?.[1];
             const group = id && meetingReviewers.forMeeting(id);
@@ -887,7 +892,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const seat = group.seats.get('one');
             return {
               id: group.id, close: () => relay.close(),
-              state: () => ({ stage: group.stage, lifecycle: seat.lifecycle, tabId: seat.tabId }),
+              state: () => ({ stage: group.stage, lifecycle: seat.lifecycle, tabId: seat.tabId, error: seat.error, notice: group.notice }),
               join() {
                 if (!meetingReviewers.markJoined(seat, seat.generation)) throw new Error('Reviewer did not join');
                 settleMeetingReviewerGate(group);
@@ -9196,6 +9201,25 @@ test('clearing manual grants leaves configured WSL reviewers running before and 
   })
 })
 
+test('private WSL startup retains a connection failure and skips cleanup for a request never sent', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const pin = { head: 'a'.repeat(40), index: 'b'.repeat(64), identity: 'c'.repeat(64) }
+  const body = JSON.stringify({ ...pin, layers: [{}, {}, {}, { name: 'selected', paths: [] }] }) + '\n'
+  const { createHash } = await import('node:crypto')
+  const snapshot = createHash('sha256').update(body).digest('hex')
+  h.stubWsl((_id, request) => request.op === 'local-pin' ? pin : '# Desktop local review v1 ' + snapshot + '\n' + body, path => path)
+  const review = await h.startWslReviewer(project.id, await h.createWslCopilot(project.id), snapshot)
+  try {
+    await waitFor(review.state, state => state.stage === 'active', 'reviewer connection failed')
+    assert.match(review.state().error!, /Install Linux Node/)
+    assert.doesNotMatch(review.state().notice ?? '', /cleanup/)
+  } finally { review.close() }
+}))
+
 test('private WSL startup Retry rechecks the Linux snapshot, intent and roster without a Windows project', async () => fixture(async h => {
   const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
@@ -9209,17 +9233,30 @@ test('private WSL startup Retry rechecks the Linux snapshot, intent and roster w
     return { head: 'a'.repeat(40), index: 'b'.repeat(64), identity: 'c'.repeat(64) }
   }, path => path)
   const intent = new WslReviewIntent()
-  const host = h.wslHost(project.id, await h.createWslCopilot(project.id, intent), undefined, intent)
+  const tabId = await h.createWslCopilot(project.id, intent)
+  h.updateSessionId(tabId, null)
+  const host = h.wslHost(project.id, tabId, undefined, intent)
   const start = { command: 'start', text: 'Check', topic: 'Review', coWork: false, reviewers: true, changes: false,
     prompt: { intent: 'review-and-fix-local', offset: 42 }, requireCode: true, localReview: { snapshot: 'd'.repeat(64), untracked: [] } } as const
   const request = { ...start, localReview: { ...start.localReview, untracked: [] } }
-  const boxes = h.answerMessageBoxes(1, () => { if (reads > 1) intent.invalidate() })
-  assert.equal(await host.approve(request, () => true), true)
+  let waiting = true
+  const boxes = h.answerMessageBoxes(1, () => {
+    waiting = false // the helper returned pending while the dialog was open
+    if (reads > 1) intent.invalidate()
+  })
+  assert.equal(await host.approve(request, () => true, () => waiting), true)
+  const consent = host.reviewConsent!(request)!
+  h.updateSessionId(tabId, SOURCE)
+  assert.equal(consent.current(), true, 'first discovery keeps the launch')
+  h.updateSessionId(tabId, FORK)
+  assert.equal(consent.current(), false, 'switching conversations revokes it')
   assert.equal(reads, 2)
   assert.deepEqual(boxes[0]?.buttons, ['Cancel', 'Retry'])
   assert.match(boxes[0]!.detail, /Linux Git unavailable/)
   assert.notEqual(await host.approve(request, () => true), true)
   assert.equal(reads, 3, 'no read after the submission changed')
+  assert.equal(await host.approve(request, () => true, () => false), 'busy')
+  assert.equal(boxes.length, 2, 'an absent caller cannot open a new dialog')
   assert.equal(host.reviewConsent!(request), undefined)
 }))
 
