@@ -19033,7 +19033,13 @@ if (!app.requestSingleInstanceLock()) {
     const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
     // Publish the gate before startup opens the launcher, quota service, or restored sessions.
     if (!packageSmokeTest) startCodexStartupUpdate()
-    if (automations) restoreDeliveryMarkers(automations)
+    if (automations) {
+      try { restoreDeliveryMarkers(automations) }
+      catch {
+        automations.stop()
+        automationError='Automation history is unavailable; automatic work is disabled.'
+      }
+    }
     startupConfigPending = false
     // Week-old folders no record owns (from an older version); recorded ones are the sweep's, which checks their worktree.
     // Runs only after desktop.json has recorded withholdAutoStart / removed confirmed reviewer tabs (or held the reservation if saving failed or recovery is pending).

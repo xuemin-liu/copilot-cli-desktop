@@ -8,7 +8,8 @@ import { readAutomationEvents,resolveAutomationActors,type AutomationActor,type 
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
 export class AutomationLaunchRefused extends Error {}
 
-export interface AutomationRule {dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
+const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
+export interface AutomationRule {upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
@@ -44,6 +45,8 @@ export class WorkflowAutomations {
         CREATE TABLE IF NOT EXISTS project_limits(project TEXT PRIMARY KEY,concurrency INTEGER NOT NULL,version TEXT NOT NULL);
         PRAGMA user_version=2;`)
       if(version===1)this.upgradeRules()
+      // Validate existing rules while startup can still disable only the automation store.
+      for (const rule of this.rules()) this.projectLimits(rule.projectId)
       for(const preview of this.previews().filter(p=>p.state==='launching'))this.savePreview({...preview,state:'uncertain'})
       this.db.exec('COMMIT')
     }catch(error){this.db.close();throw error}
@@ -57,10 +60,11 @@ export class WorkflowAutomations {
       const rule = this.ruleValue(JSON.stringify({...legacy, dailyLimit:DEFAULT_DAILY_LIMIT}))
       // Previously blocked intake must not turn the old backlog into new work.
       if (saturated || Object.keys(rule.seen).length >= 1000 || rule.health === 'history limit' || rule.health === 'source limit')
-        rule.activatedAt = Math.max(rule.activatedAt, this.now())
+        rule.upgradeCutoff = Math.max(rule.activatedAt, this.now())
       if (rule.mode === 'automatic' && rule.launches >= 10) {
         rule.mode = 'preview'
-        rule.health = 'Review this previously exhausted rule before enabling Automatic again.'
+        rule.exhaustedOnUpgrade = true
+        rule.health = EXHAUSTED_NOTICE
       }
       this.observe(rule.id,rule.seen)
       // v1 could stop after writing a preview but before saving the observation.
@@ -176,7 +180,8 @@ export class WorkflowAutomations {
     if(mode==='automatic' && this.projectLimits(rule.projectId).version!==version)throw new Error('Limits changed. Try again.')
     if(mode==='automatic'&&rule.delivery&&this.host.scopeKey(rule.projectId,rule.delivery)!==rule.scopeKey)
       throw new Error('Project settings changed. Edit and save this rule before enabling it.')
-    this.saveRule({...current,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
+    const {exhaustedOnUpgrade:_notice,upgradeCutoff:_cutoff,...updated}=current
+    this.saveRule({...updated,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
     if(mode!=='automatic')this.host.interrupt(rule.projectId)
   }
   /**
@@ -226,7 +231,8 @@ export class WorkflowAutomations {
         const current=this.rules().find(r=>r.id===rule.id)
         if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))continue
         const changed=current.delivery&&this.host.scopeKey(current.projectId,current.delivery)!==current.scopeKey
-        this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':current.mode)
+        const health=current.exhaustedOnUpgrade ? EXHAUSTED_NOTICE : current.mode
+        this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health)
       }
       for(const preview of this.previews().filter(p=>p.state==='preview').reverse()){
         const rule=this.rules().find(r=>r.id===preview.ruleId)
@@ -336,7 +342,9 @@ export class WorkflowAutomations {
       for (const event of events) {
         const prior=previous.get(rule.id,event.key)
         if (prior?.version===event.version) continue
-        if ((prior || event.at>=rule.activatedAt) && rule.actors.some(a=>a.id===event.actorId)
+        // A changed version of a known source can also predate migration.
+        const eligible=rule.upgradeCutoff!==undefined ? event.at>=rule.upgradeCutoff : prior || event.at>=rule.activatedAt
+        if (eligible && rule.actors.some(a=>a.id===event.actorId)
             && !hasPreview.get(rule.id,rule.revision,event.key,event.version)) {
           reserveSpace??=this.historyCapacity(rule.projectId)
           if (!reserveSpace()) {health='history limit';break}
@@ -409,6 +417,7 @@ export class WorkflowAutomations {
       ||!['assigned-issue','default-ci'].includes(r.template)||!['off','preview','automatic'].includes(r.mode)||!Array.isArray(r.actors)||r.actors.length>10
       ||!r.actors.every(a=>Number.isSafeInteger(a.id)&&a.id>0&&typeof a.login==='string'&&/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(a.login)&&a.kind===(r.template==='assigned-issue'?'user':'app'))
       ||typeof r.scopeKey!=='string'||!/^[a-f0-9]{64}$/.test(r.scopeKey)||!r.seen||Object.keys(r.seen).length>1000||!Object.entries(r.seen).every(([k,v])=>k.startsWith('github/')&&k.length<=300&&/^[a-f0-9]{64}$/.test(v))
+      || (r.upgradeCutoff!==undefined&&!Number.isFinite(r.upgradeCutoff)) || (r.exhaustedOnUpgrade!==undefined&&r.exhaustedOnUpgrade!==true)
       ||!Number.isFinite(r.activatedAt)||typeof r.health!=='string'||r.health.length>100||!validDailyLimit(r.dailyLimit)||!Number.isSafeInteger(r.launches)||r.launches<0||!Number.isSafeInteger(r.day)||!Number.isSafeInteger(r.dayLaunches)||r.dayLaunches<0||r.dayLaunches>r.launches)throw new Error('Invalid automation record')
     return r
   }

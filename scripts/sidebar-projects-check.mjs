@@ -575,10 +575,11 @@ if (!process.versions.electron) {
       assert.equal(await ui(`document.querySelector('.workflow-automations label select').value`), 'proj-a', 're-adding Beta does not yank selection away from Alpha')
 
       // Editing a rule whose project disappears requires explicit replacement, even with only one remaining project or after re-addition.
-      const ruleB = { id: 'rule-b', projectId: 'proj-b', scopeKey: 'scope-b', repository: 'owner/repo', template: 'assigned-issue', actors: [{ id: '1', login: 'teammate' }], mode: 'preview', health: 'preview', launches: 0, revision: 'r1' }
+      const ruleB = { id: 'rule-b', projectId: 'proj-b', scopeKey: 'scope-b', repository: 'owner/repo', template: 'assigned-issue', actors: [{ id: '1', login: 'teammate' }], mode: 'preview', health: 'preview', launches: 0, dailyLimit: 3, day: 0, dayLaunches: 0, revision: 'r1' }
       await ui(`window.setAutomation({ rules: ${JSON.stringify([ruleB])}, previews: [] })`)
-      await until(`document.querySelector('.workflow-automations ul li button')?.textContent === 'Edit rule'`, 'rule renders Edit rule button')
-      await ui(`document.querySelector('.workflow-automations ul li button').click()`)
+      const editRule = `[...document.querySelectorAll('.workflow-automations ul li > button')].find(button => button.textContent === 'Edit rule')`
+      await until(`Boolean(${editRule})`, 'rule renders Edit rule button')
+      await ui(`${editRule}.click()`)
       await until(`document.querySelector('.workflow-automations label select')?.value === 'proj-b'`, 'Edit rule selects rule project Beta')
       await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha')])})`)
       await until(`document.querySelector('.workflow-automations label select')?.value === ''`, 'removing edited project switches to Choose a project placeholder')
@@ -598,7 +599,7 @@ if (!process.versions.electron) {
 
       // Clicking Edit rule when its project is already absent also requires explicit choice.
       await ui(`window.setProfiles(${JSON.stringify([mkProfile('proj-a', 'Alpha')])})`)
-      await ui(`document.querySelector('.workflow-automations ul li button').click()`)
+      await ui(`${editRule}.click()`)
       await until(`document.querySelector('.workflow-automations label select')?.value === '' && document.querySelector('.workflow-automations form button[type=submit]')?.disabled`, 'editing a rule with missing project starts at Choose a project with Save disabled')
       await ui(`document.querySelector('.workflow-automations form button[type=button]').click()`)
       await until(`document.querySelector('.workflow-automations label select')?.value === 'proj-a'`, 'Cancel editing restores fallback selection')

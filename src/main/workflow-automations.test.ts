@@ -36,7 +36,7 @@ async function setup(){
     block:(fn:()=>Promise<void>)=>{wait=fn},
     fail:(id:number,actor=9)=>{checks.push({id,name:`unit-${id} token=fixture-secret`,app:{id:actor},status:'completed',conclusion:'failure',completed_at:new Date(now+1).toISOString()})},
     pass:(id:number)=>{const index=checks.findIndex(check=>(check as {id:number}).id===id);if(index>=0)checks.splice(index,1)},
-    assign:()=>{assignments.push({id:1,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
+    assign:(id=1)=>{assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
 test('issue delivery is opt-in, revision-bound and survives restart without double launching',async()=>fixture(async h=>{
@@ -249,6 +249,36 @@ test('a delayed revalidation charges the day of reservation and a refusal refund
   assert.equal(h.store.rules()[0]?.dayLaunches,1)
 }))
 
+test('a corrupt v2 rule fails inside the guarded automation open before startup restores tabs',async()=>fixture(async h=>{
+  const db=new DatabaseSync(h.path)
+  try{db.exec("INSERT INTO rules VALUES('bad','{}')")}finally{db.close()}
+  assert.throws(()=>new WorkflowAutomations(h.path,h.host),/Invalid automation record/)
+  assert.equal(h.launches(),0)
+}))
+
+test('saturated v1 delivery skips an old reassignment and accepts the next new one',async()=>fixture(async h=>{
+  h.assign(41)
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,{cli:'codex',model:'example',reasoningEffort:'high'})
+  const r=h.store.rules()[0]!
+  await h.store.setMode(r.id,'automatic',r.revision)
+  const db=new DatabaseSync(h.path)
+  try{
+    const seen=Object.fromEntries(db.prepare('SELECT source,version FROM observations').all().map(x=>[x.source,x.version]))
+    assert.equal(Object.keys(seen).length,1)
+    db.exec('PRAGMA user_version=1; DROP TABLE observations; DROP TABLE project_limits;BEGIN IMMEDIATE')
+    db.prepare('UPDATE rules SET value=?').run(JSON.stringify({...h.store.rules()[0],dailyLimit:undefined,seen}))
+    const own=db.prepare('INSERT INTO owners VALUES(?,?)')
+    for(let i=2;i<=1001;i++)own.run('github/owner/repo/issue/'+i,'other')
+    db.exec('COMMIT')
+  }finally{db.close()}
+  h.advance();h.assign(42);h.advance();h.reopen()
+  await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.previews().length,0)
+  h.reopen();h.assign(43);h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+}))
+
 test('v1 upgrade preserves evidence, blocks backlog and keeps exhausted rules in Preview',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions'])
   const r=h.store.rules()[0]!
@@ -269,7 +299,11 @@ test('v1 upgrade preserves evidence, blocks backlog and keeps exhausted rules in
   h.fail(1);h.advance();h.reopen()
   await h.store.tick()
   assert.equal(h.launches(),0)
-  assert.equal(h.store.rules().find(x=>x.id!==r.id)?.mode,'preview')
+  const exhausted=h.store.rules().find(x=>x.id!==r.id)!
+  assert.equal(exhausted.mode,'preview')
+  assert.match(exhausted.health,/previously exhausted/)
+  await h.store.setMode(exhausted.id,'off')
+  assert.equal(h.store.rules().find(x=>x.id===exhausted.id)?.health,'off')
   assert.equal(h.store.rules().find(x=>x.id===r.id)?.dailyLimit,3)
   h.fail(2);h.advance();await h.store.tick()
   assert.equal(h.launches(),1)
