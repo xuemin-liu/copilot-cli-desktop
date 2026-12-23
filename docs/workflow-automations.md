@@ -48,7 +48,8 @@ are released, and the budget refunded, when the host proves it refused before cr
 preview stays retryable with a redacted reason; automatic retries back off for two minutes. Other failures remain uncertain.
 Source owner tombstones
 outlive preview retention. Maximums: five configured rules, 1,000 source versions per rule, 1,000 previews per project,
-30 days of ordinary preview history, 1,000 ownership records. Unresolved launch evidence is preserved, and intake stops
+30 days of ordinary preview history, 1,000 ownership records. Pending previews for current rule revisions and
+unresolved launch evidence are preserved. Desktop prunes stale history first at capacity, and intake stops
 at a limit when it cannot be pruned safely. GitHub reads are paginated and bounded; polling is every two minutes with
 backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
 

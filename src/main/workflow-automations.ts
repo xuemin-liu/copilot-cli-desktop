@@ -279,15 +279,15 @@ export class WorkflowAutomations {
   }
   private retain(projectId:string,keepId?:string):boolean{
     const revisions=new Map(this.rules().filter(r=>r.projectId===projectId).map(r=>[r.id,r.revision]))
-    // Refreshing one issue must not evict other queued work. Its assignment is already in seen.
+    // A replacement can fill the last slot. Neither it nor later intake may evict queued work already in seen.
     const prunable=(p:AutomationPreview)=>p.id!==keepId&&terminalPreview(p.state)
-      &&!(keepId&&p.state==='preview'&&revisions.get(p.ruleId)===p.revision)
+      &&!(p.state==='preview'&&revisions.get(p.ruleId)===p.revision)
     const rows=this.previews().filter(p=>revisions.has(p.ruleId))
     for(const preview of rows.filter(p=>p.createdAt<this.now()-30*86400000&&prunable(p)))this.db.prepare('DELETE FROM previews WHERE id=?').run(preview.id)
     const remaining=this.previews().filter(p=>revisions.has(p.ruleId))
     if(remaining.length>=1000){
       const candidates=remaining.filter(prunable)
-      const oldest=(keepId&&candidates.findLast(p=>p.state==='stale'))||candidates.at(-1)
+      const oldest=candidates.findLast(p=>p.state==='stale')??candidates.at(-1)
       if(!oldest)return false
       this.db.prepare('DELETE FROM previews WHERE id=?').run(oldest.id)
     }

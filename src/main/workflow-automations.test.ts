@@ -169,42 +169,53 @@ test('legacy investigation previews require review even when the summary matches
   assert.equal(h.store.previews()[0]!.reviewRequired,'legacy')
   assert.equal(h.store.previews()[1]!.state,'stale')
 }))
-function fillHistory(h:Awaited<ReturnType<typeof setup>>,state:'uncertain'|'stale'){
+function fillHistory(h:Awaited<ReturnType<typeof setup>>,state:'uncertain'|'stale',capacity=1000){
   const previews=h.store.previews()
   const preview=previews[0]!
   const db=new DatabaseSync(h.path)
   try{
     db.exec('BEGIN')
     const insert=db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?)')
-    for(let i=previews.length;i<1000;i++){
-      const row={...preview,key:'github/owner/repo/issue/'+(i+1),id:randomUUID(),state}
+    for(let i=previews.length;i<capacity;i++){
+      const row={...preview,key:'github/owner/repo/issue/'+(i+100),id:randomUUID(),state}
       insert.run(row.id,row.ruleId,row.revision,row.key,row.version,JSON.stringify(row))
     }
     db.exec('COMMIT')
   }finally{db.close()}
 }
-test('replacing a preview at capacity preserves the other queued assignment',async()=>fixture(async h=>{
+for(const nextIntake of [false,true])test(nextIntake
+  ?'new intake after a replacement preserves queued assignments at capacity'
+  :'replacing a preview at capacity preserves the other queued assignment',async()=>fixture(async h=>{
   const api=h.host.api
   const second={...h.issue,body:'Unchanged'}
+  const issues=[{number:1},{number:2}]
   h.host.api=async(path,paged)=>{
-    if(path.includes('/issues?assignee='))return [[{number:1},{number:2}]]
+    if(path.includes('/issues?assignee='))return [issues]
     if(path.endsWith('/issues/2'))return second
-    return api(path.replace('/issues/2/events','/issues/1/events'),paged)
+    if(path.endsWith('/issues/3'))return {...second,body:'New issue'}
+    return api(path.replace(/\/issues\/[23]\/events/,'/issues/1/events'),paged)
   }
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   h.host.ready=()=>false
   h.assign();await h.store.tick()
-  fillHistory(h,'stale')
-  h.issue.body='Edited'
+  fillHistory(h,'stale',nextIntake?999:1000)
   h.host.ready=()=>true
+  if(nextIntake){
+    second.body='Edited'
+    const queued=h.store.previews().find(p=>p.key.endsWith('/issue/2'))!
+    await h.store.startPreview(queued.id)
+    issues.push({number:3})
+    h.advance()
+  }else h.issue.body='Edited'
   await h.store.tick()
   h.reopen();h.advance();await h.store.tick()
   const rows=h.store.previews()
   assert.equal(rows.length,1000)
-  assert.equal(rows.find(p=>p.key.endsWith('/issue/2'))?.state,'started')
-  assert.equal(rows[0]!.reviewRequired,'changed')
-  assert.equal(h.launches(),1)
+  assert.equal(rows.find(p=>p.key.endsWith(nextIntake?'/issue/1':'/issue/2'))?.state,'started')
+  assert.equal(rows.filter(p=>p.state==='preview'&&p.reviewRequired==='changed').length,1)
+  if(nextIntake)assert.equal(rows.find(p=>p.key.endsWith('/issue/3'))?.state,'started')
+  assert.equal(h.launches(),nextIntake?2:1)
 }))
 test('replacing a preview respects the history cap and never evicts uncertain evidence',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
