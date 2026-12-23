@@ -226,32 +226,78 @@ test('narrow docked Linux Copilot footers, clipped hints, model slugs, exit warn
     'Interactive · Manual Approval · @ files ·',
     'Interactive · Manual Approval · @',
     'INTERACTIVE · MANUAL APPROVAL · / COM TEST-MODEL',
+    // Copilot CLI v1.0.128 / v1.0.129 draft footers, trailing plan hint, ellipsis clipping, Plan/Autopilot no-hint drafts, and narrow <=42 col footers
+    'Interactive · Allow All · @ files/sessions · # issues',
+    '← open sidebar · Interactive · Allow All · @ files/sessions · # issues',
+    'Interactive · Allow All · @ files/sessions · # issues claude-sonnet-4.5',
+    'Interactive · Allow All · @ files/sessions · # issues · ctrl+y view/edit plan',
+    'Interactive · Allow All · @ files/sessions · # issues · ctrl+y view/edit plan claude-opus-4.6 (1x)',
+    'Interactive · Future Mode · @ files/sessions · # issues',
+    'Interactive · Allow All · @ files/sessions … claude-sonnet-4.5',
+    'Interactive · Allow All · @ fil… claude-sonnet-4.5',
+    'Interactive · Allow All · / com… claude-sonnet-4.5',
+    'Interactive · Manual Approval · / comma… claude-sonnet-4.5',
+    'Interactive · Allow All · … claude-sonnet-4.5',
+    'Interactive · Allow All · ctrl+y view/edit plan',
+    'Interactive · Allow All · ctrl+y view/edit… claude-sonnet-4.5',
+    'Plan · Allow All · / commands · ctrl+y view/edit plan',
+    'Plan · Allow All',
+    'Plan · Allow All claude-sonnet-4.5',
+    'Plan · Manual Approval claude-sonnet-4.5',
+    'Autopilot · Allow All claude-sonnet-4.5',
+    'Interactive · Allow · claude-sonnet-4.5',
+    'Interactive · Allow ·',
+    'Interactive · Manual · claude-sonnet-4.5',
+    'Interactive claude-sonnet-4.5',
+    'Interactive gpt-5.4 (high) (1x)',
+    'Plan claude-opus-4.6 (medium) (3x)',
+    'Interactive · Manual Approval · gpt-5.4 (none) (1x)',
+    'Interactive · Manual Approval · gpt-5.4 (minimal) (0.33x)',
+    'Interactive · Manual Approval · gpt-5.4 (xhigh) (1x)',
+    'Interactive · Manual Approval · claude-opus-4.6 (fast) (2x)',
   ]
   for (const footer of validIdleFooters) {
     assert.equal(classifyScreen('copilot', box('❯', footer)), 'idle', `empty: ${footer}`)
     assert.equal(classifyScreen('copilot', box('❯ [Paste #1 - 20 lines]', footer)), 'idle', `draft: ${footer}`)
   }
 
-  // All four live working spinner glyphs observed in Copilot CLI v1.0.104
+  // All four live working spinner glyphs observed in Copilot CLI v1.0.104+
   for (const glyph of ['○', '◎', '◉', '●']) {
     assert.equal(classifyScreen('copilot', box('❯', `${glyph} Working esc esc edit prompt`)), 'working', glyph)
   }
+  assert.equal(classifyScreen('copilot', box('❯', '● Retrying model request · 0s ctrl+c interrupt')), 'working')
 
   // Exit warning must reject both standalone and appended two-line forms on wide and narrow footers
   assert.equal(classifyScreen('copilot', box('❯', 'ctrl+c again to exit')), null)
   assert.equal(classifyScreen('copilot', [...box('❯', 'Interactive · Manual Approval · / commands'), 'ctrl+c again to exit']), null)
+  assert.equal(classifyScreen('copilot', [...box('❯', 'Interactive · Allow All · @ files/sessions · # issues'), 'ctrl+c again to exit']), null)
   assert.equal(classifyScreen('copilot', [...box('❯', '← open sidebar · Interactive · Manual Approval · / commands · ? help'), 'Press Ctrl+C again to exit']), null)
 
-  // Unknown approval labels must not match bare/clipped hints, and plain English words must not match as model slugs
+  // Unknown/short approval labels, arbitrary trailing words, and ctrl+ prefixes must not match
   for (const invalid of [
     'Interactive · Unknown state ·',
     'Interactive · Unknown state · / com',
     'Interactive · Unknown state · claude-sonnet-4.5',
+    'Interactive · Unknown state claude-sonnet-4.5',
+    'Interactive · AllowX · claude-sonnet-4.5',
+    'Interactive · Man · claude-sonnet-4.5',
     'Interactive · Manual Approval · paused',
+    'Interactive · Manual Approval · paused…',
     'Interactive · Manual Approval · random text',
     'Interactive · Manual Approval · random text gpt-5',
     'Interactive · Manual Approval · Loading…',
     'Interactive · Manual Approval · error.',
+    'Interactive · Manual Approval · c',
+    'Interactive · Manual Approval · ctrl+',
+    'Interactive · Manual Approval · ctrl+c',
+    'Plan · Allow All random text gpt-5',
+    'Plan · Allow All-foo',
+    'Plan · Allow All /',
+    'Plan · Allow All @',
+    'Interactive',
+    'Interactive random text',
+    'Interactive random text gpt-5',
+    'Interactive · foo-bar',
   ]) {
     assert.equal(classifyScreen('copilot', box('❯', invalid)), null, `empty invalid: ${invalid}`)
     assert.equal(classifyScreen('copilot', box('❯ draft', invalid)), null, `draft invalid: ${invalid}`)
@@ -259,35 +305,42 @@ test('narrow docked Linux Copilot footers, clipped hints, model slugs, exit warn
 })
 
 test('TerminalActivity tracks narrow Linux Copilot empty -> clipped draft -> Enter -> ○ Working -> narrow idle', async t => {
-  const screen = new TerminalActivity('copilot', { cols: 64, rows: 24 }, () => {})
-  t.after(() => screen.dispose())
-  const promptState = (): 'empty' | 'draft' | null => screen.idleCopilotPrompt
+  for (const [cols, emptyFooter, draftFooter] of [
+    [64, 'Interactive · Manual Approval · / commands   claude-sonnet-4.5', 'Interactive · Manual Approval · @ files · #  claude-sonnet-4.5'],
+    [80, 'Interactive · Allow All · / commands         claude-sonnet-4.5', 'Interactive · Allow All · @ files/sessions · # issues'],
+    [64, 'Interactive · Allow All · / com… claude-sonnet-4.5', 'Interactive · Allow All · @ files/sessions … claude-sonnet-4.5'],
+    [96, 'Interactive · Allow All · / commands         claude-sonnet-4.5', 'Interactive · Allow All · @ files/sessions · # issues · ctrl+y view/edit plan'],
+  ] as const) {
+    const screen = new TerminalActivity('copilot', { cols, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    const promptState = (): 'empty' | 'draft' | null => screen.idleCopilotPrompt
 
-  // 1. Narrow docked idle empty prompt (no `open sidebar`)
-  screen.output(redraw + box('❯', 'Interactive · Manual Approval · / commands   claude-sonnet-4.5').join('\r\n'))
-  await expectState(screen, 'idle')
-  assert.equal(promptState(), 'empty')
+    // 1. Narrow docked idle empty prompt (no `open sidebar`)
+    screen.output(redraw + box('❯', emptyFooter).join('\r\n'))
+    await expectState(screen, 'idle')
+    assert.equal(promptState(), 'empty', emptyFooter)
 
-  // 2. Multiline paste renders clipped draft footer with model slug
-  screen.input('\u001b[200~Question line 1\nQuestion line 2\u001b[201~')
-  screen.output(redraw + box('❯ [Paste #1 - 20 lines]', 'Interactive · Manual Approval · @ files · #  claude-sonnet-4.5').join('\r\n'))
-  for (let i = 0; i < 100 && promptState() !== 'draft'; i++) await delay(20)
-  assert.equal(promptState(), 'draft')
+    // 2. Multiline paste renders draft footer
+    screen.input('\u001b[200~Question line 1\nQuestion line 2\u001b[201~')
+    screen.output(redraw + box('❯ [Paste #1 - 20 lines]', draftFooter).join('\r\n'))
+    for (let i = 0; i < 100 && promptState() !== 'draft'; i++) await delay(20)
+    assert.equal(promptState(), 'draft', draftFooter)
 
-  // 3. Submit with Enter -> submitted=true suppresses stale idle until working arrives
-  screen.input('\r')
-  assert.equal(promptState(), null)
-  screen.output(redraw + box('❯', 'Interactive · Manual Approval · / commands   claude-sonnet-4.5').join('\r\n'))
-  await delay(140)
-  assert.equal(promptState(), null, 'stale idle before working must stay suppressed')
+    // 3. Submit with Enter -> submitted=true suppresses stale idle until working arrives
+    screen.input('\r')
+    assert.equal(promptState(), null)
+    screen.output(redraw + box('❯', emptyFooter).join('\r\n'))
+    await delay(140)
+    assert.equal(promptState(), null, 'stale idle before working must stay suppressed')
 
-  // 4. ○ Working spinner clears submitted and transitions to working
-  screen.output(redraw + box('❯', '○ Working esc esc edit prompt').join('\r\n'))
-  await expectState(screen, 'working')
-  assert.equal(promptState(), null)
+    // 4. ○ Working spinner clears submitted and transitions to working
+    screen.output(redraw + box('❯', '○ Working esc esc edit prompt').join('\r\n'))
+    await expectState(screen, 'working')
+    assert.equal(promptState(), null)
 
-  // 5. Return to narrow docked idle empty prompt -> idleCopilotPrompt === 'empty' again
-  screen.output(redraw + box('❯', 'Interactive · Manual Approval · / commands   claude-sonnet-4.5').join('\r\n'))
-  await expectState(screen, 'idle')
-  assert.equal(promptState(), 'empty')
+    // 5. Return to narrow docked idle empty prompt -> idleCopilotPrompt === 'empty' again
+    screen.output(redraw + box('❯', emptyFooter).join('\r\n'))
+    await expectState(screen, 'idle')
+    assert.equal(promptState(), 'empty', `return to idle: ${emptyFooter}`)
+  }
 })
