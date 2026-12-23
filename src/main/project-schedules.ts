@@ -43,10 +43,14 @@ const hourMs = 3600000
 const dayMs = 24 * hourMs
 const dailyTime = /^([01]\d|2[0-3]):[0-5]\d$/
 
+function localDay(at: number): number {
+  const date = new Date(at)
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+}
+
 // Capture the intended day before Date rolls a nonexistent local time past midnight.
 function nextDailyDeadline(time: string, after: number) {
-  const date = new Date(after)
-  let dailyDate = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+  let dailyDate = localDay(after)
   let next = localDeadline(dailyDate, time)
   if (next <= after) {
     dailyDate += dayMs
@@ -89,6 +93,21 @@ function resolveDaily(row: ProjectSchedule): ProjectSchedule | null {
   const next = localDeadline(dailyDate, row.timing.time)
   if (!Number.isFinite(next)) return null
   return next === row.next && dailyDate === date ? row : { ...row, dailySlot: { date: dailyDate, at: next }, next }
+}
+
+// Coalesce missed days without skipping a later occurrence still in its grace period.
+// Yesterday can qualify just after midnight, including when a DST gap pushed the run forward.
+function dueSchedule(row: ProjectSchedule, now: number): ProjectSchedule {
+  if (row.timing.kind !== 'daily' || row.next === null || now - row.next <= SCHEDULE_LATE_MS) return row
+  const today = localDay(now)
+  for (const date of [today - dayMs, today]) {
+    const next = localDeadline(date, row.timing.time)
+    if (next >= now - SCHEDULE_LATE_MS && next <= now) {
+      const missed = { id: randomUUID(), at: now, result: 'Missed time' }
+      return { ...row, next, dailySlot: { date, at: next }, history: [missed, ...row.history] }
+    }
+  }
+  return row
 }
 
 function advance(row: ProjectSchedule, now: number) {
@@ -195,8 +214,10 @@ export class ProjectSchedules {
     try {
       for (const stored of this.list()) {
         if (this.closed || this.rows.get(stored.id) !== stored || stored.status !== 'active') continue
-        const row = resolveDaily(stored)
-        if (!row || row.next === null) continue
+        const resolved = resolveDaily(stored)
+        if (!resolved) continue
+        const row = dueSchedule(resolved, now)
+        if (row.next === null) continue
         if (now < row.next) {
           if (row !== stored) {
             this.save(row)

@@ -168,6 +168,31 @@ test('moving east uses the earlier local deadline for both the grace period and 
   }
 })
 
+test('an expired date does not consume an eligible daily run after crossing the date line', async t => {
+  restoreZoneAfter(t)
+  const nine = Date.parse('2026-12-23T09:00+14:00')
+  for (const [delay, expected] of [
+    [0, 'Session opened'], [60000, 'Session opened'], [120000, 'Session opened'], [120001, 'Missed time'],
+    [0, 'Automatic work paused'], [0, 'Previous session still busy or idle state unknown'],
+  ] as const) {
+    process.env.TZ = 'Pacific/Honolulu'
+    let launches = 0
+    const store = new ProjectSchedules(':memory:', {
+      ...host, paused: () => expected === 'Automatic work paused', busy: () => expected.startsWith('Previous'),
+      launch: async () => { launches++; return null },
+    })
+    t.after(() => store.close())
+    store.create(daily, '', '', Date.parse('2026-12-22T05:00-10:00'))
+    process.env.TZ = 'Pacific/Kiritimati'
+    await store.tick(nine + delay)
+    await store.tick(nine + delay + 1000)
+    const row = store.list()[0]!
+    assert.equal(row.history[0]?.result, expected)
+    assert.equal(launches, expected === 'Session opened' ? 1 : 0)
+    assert.equal(row.next, Date.parse('2026-12-24T09:00+14:00'))
+  }
+})
+
 test('resuming a daily schedule compares the current local deadline before skipping', t => {
   restoreZoneAfter(t)
   process.env.TZ = 'America/New_York'
