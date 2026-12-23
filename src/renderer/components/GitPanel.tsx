@@ -885,10 +885,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
-  // Confirmed questions still need status and diff reads before delivery. Keep their
-  // subscription, like a pending write, until every in-flight request has settled.
-  const [pendingQuestions, setPendingQuestions] = useState(0)
-  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, !wsl || active || !!operation || pendingQuestions > 0, folder)
+  // Prompt preparation can still be reading diffs when the last WSL panel hides.
+  // Hold the existing subscription through delivery, including overlapping actions.
+  const [pendingPrompts, setPendingPrompts] = useState(0)
+  const keepSubscribed = <T,>(action: Promise<T>): Promise<T> => {
+    if (!wsl) return action
+    setPendingPrompts(count => count + 1)
+    return action.finally(() => setPendingPrompts(count => count - 1))
+  }
+  const enabled = !wsl || active || !!operation || pendingPrompts > 0
+  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, enabled, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
   useLayoutEffect(() => {
@@ -1053,9 +1059,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setHeadCommit(null)
     setHooks(null)
     setPublish(null)
-    // WSL releases its subscription on hide. Only paths survive, never entry IDs.
-    if (!wsl) setMarks(null)
     setCursor(null)
+  }, [generation])
+  // Changing the panel mode alone does not invalidate the current Git status.
+  // WSL marks retain paths across subscriptions and use newly loaded entry IDs.
+  useLayoutEffect(() => {
+    if (!wsl) setMarks(null)
   }, [generation, wsl])
   const currentBranches = branches && branches.repoId === repo?.id && branches.headOid === repo.headOid
     && branches.branch === repo.branch && branches.reload === branchReload ? branches : null
@@ -1308,8 +1317,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (!wholeFile) { void send(diff.value).catch(cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')); return }
     // The whole file would crowd the change out of the prompt: send the change with its usual context instead.
     updateFeedback(repo.id, { area: 'diff' })
-    window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
-      .then(send).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    const compact = window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
+    void keepSubscribed(compact.then(send)).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
   }
 
   const canUseGitNotes = Boolean(promptTarget && promptTarget.gitNotesReady && !(detached && wsl))
@@ -1338,7 +1347,6 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     const pathNow = selection.path
     const stagedNow = selection.staged
     const cursorIdNow = cursor?.id
-    setPendingQuestions(count => count + 1)
     try {
       const outcome = await window.copilotDesktop.gitNotesAsk(
         profileId, repoIdNow, pathNow, stagedNow, wholeFile, noteId, promptTarget.id, question,
@@ -1357,8 +1365,6 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     } catch (cause) {
       reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff')
       return false
-    } finally {
-      setPendingQuestions(count => count - 1)
     }
   }
 
@@ -1417,7 +1423,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     const omitted = currentStatus.staged.slice(MAX_DRAFT_FILES).map(entry => entry.path)
     setWorking(true)
     updateFeedback(repo.id, { area: 'commit' })
-    Promise.all(read.map(entry => window.copilotDesktop.gitDiff(profileId, repo.id, entry.id, true).then(value => ({ path: entry.path, diff: value }))))
+    const prepare = Promise.all(read.map(entry => window.copilotDesktop.gitDiff(profileId, repo.id, entry.id, true).then(value => ({ path: entry.path, diff: value }))))
       .then(async parts => {
         if (!isCurrent()) { interruptAction(repo.relativePath); return }
         const target = currentPromptTarget.current
@@ -1426,6 +1432,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         if (!await pasteContext(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }), 'commit')) return
         updateFeedback(repo.id, { area: 'commit', notice: `Asked “${target.title}” to draft a commit message. Review the prompt and press Enter to send.` })
       })
+    void keepSubscribed(prepare)
       .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit')).finally(() => setWorking(false))
   }
 
@@ -2010,7 +2017,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             refreshing: !diffReady,
                             canAsk: canUseGitNotes,
                             askUnavailable: gitNotesUnavailable,
-                            onAsk: askOnNote,
+                            onAsk: (noteId, question) => keepSubscribed(askOnNote(noteId, question)),
                             onDeleteNote: deleteAiNote,
                             onDeleteQuestion: deleteAiNoteQuestion,
                           }} />

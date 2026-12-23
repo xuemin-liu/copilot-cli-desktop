@@ -60,7 +60,7 @@ if (!process.versions.electron) {
           tabs:['tab-1','tab-2','other-project'].map(id=>({id,title:id,...linux,status:id===target && availability!=='popped'?availability:'running',workspaceProfileId:id==='other-project'?'other':'${PROFILE}'})),
           multipleDocuments:host!=='single', windowSessionId:host==='document'?target:undefined,
           poppedOutTabIds:availability==='popped'?[target]:[]}}
-        tools={{projects:[{profileId:'${PROFILE}',browserProfileId:'profile',overrides:'shared',visible:true,width:600,activeId:tool,
+        tools={{global:{tabs:[]},projects:[{profileId:'${PROFILE}',browserProfileId:'profile',overrides:'shared',visible:true,width:600,activeId:tool,
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
@@ -226,8 +226,14 @@ if (!process.versions.electron) {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared
     let sends = 0, preparing = false
-    if (wslResubscribe) {
+    if (wslResubscribe || activeSession) {
       window.webContents.setBackgroundThrottling(false)
+      ipcMain.handle('desktop:git-diff-context', () => null)
+      ipcMain.handle('desktop:git-drafts-read', () => null)
+      ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
+    }
+    if (activeSession) ipcMain.handle('desktop:git-notes-get', () => ({ notes: [] }))
+    if (wslResubscribe) {
       const { GitDiffNotesService } = await import('../dist/src/main/git-diff-notes.js')
       const notes = new GitDiffNotesService({
         userData: directory,
@@ -242,7 +248,6 @@ if (!process.versions.electron) {
         readRepoDiff: (profile, sender, repo, ...args) => service.getDiff(sender, profile, repo, ...args),
       })
       let seeded = false
-      ipcMain.handle('desktop:git-diff-context', () => null)
       ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile) => {
         if (path !== 'a.txt' || staged) return { notes: [] }
         if (!seeded) {
@@ -260,8 +265,6 @@ if (!process.versions.electron) {
         prepared = await notes.createQuestionFromUi({ profileId, senderId: event.sender.id, repoId, path, staged, wholeFile, noteId, question, targetSessionId })
         return { result: 'sent' } // Simulate only the final delivery to a CLI.
       })
-      ipcMain.handle('desktop:git-drafts-read', () => null)
-      ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
     registerGitIpc({ ipcMain, service: () => service, assertTrustedSender: () => undefined, isMainWindowSender: event => event.sender.id === window.webContents.id })
     await window.loadFile(join(out, 'index.html'))
@@ -1615,6 +1618,42 @@ ${point.missing}`)
         await clickByText('.git-group[aria-label="Changes"] .git-entry', 'a.txt')
         await until('!!document.querySelector(".git-diff-add .git-diff-gutter")', 'working file')
       }
+      // Hold each requested diff after Git finishes but before IPC returns to the panel.
+      const switchDuringPrompt = async clickAction => {
+        const before = await ui('window.__inserted.length')
+        holdContext()
+        try {
+          await clickAction()
+          await waitFor(() => contextWaiting, 'prompt diff reached the IPC barrier')
+          await ui('window.__setTool("browser")')
+          await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+          assert.equal(service.hasSubscribers(), true, 'keep the prompt action subscribed while hidden')
+        } finally {
+          releaseContext()
+        }
+        await waitFor(() => !service.hasSubscribers(), 'release the hidden subscription after prompt insertion')
+        await ui('window.__setTool("git")')
+        await until('!!document.querySelector(".git-group")', 'return after preparing a prompt')
+        const prompts = await ui('window.__inserted')
+        assert.equal(prompts.length, before + 1, 'insert exactly once')
+        assert.equal(prompts[before].tabId, 'tab-1')
+        return prompts[before].text
+      }
+      await until('!!document.querySelector(".git-commit-row")', 'staged file ready')
+      const message = await switchDuringPrompt(() => clickByText('.git-commit-row button', 'Draft with Copilot'))
+      assert.match(message, /conventional-commit message/)
+      assert.match(message, /### b\.txt/)
+      await clickByText('.git-entry', 'b.txt')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'staged diff')
+      await click('.git-diff-whole-file')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file loaded')
+      const compact = await switchDuringPrompt(() => click('.git-diff-head .git-diff-add-prompt'))
+      assert.match(compact, /staged change to .*b\.txt[\s\S]*\+buzz/)
+      assert.doesNotMatch(compact, /^ bee$/m)
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file restored')
+      await click('.git-diff-whole-file')
+      await until('document.querySelector(".git-diff-whole-file")?.ariaPressed === "false"', 'reset whole file')
+
       await choose()
       await until('!!document.querySelector(".git-diff-note")', 'note seeded')
       await click('.git-diff-add .git-diff-gutter')
