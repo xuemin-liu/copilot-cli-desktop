@@ -21,7 +21,8 @@ if (!process.versions.electron) {
   await mkdir(out, { recursive: true })
   const directory = join(out, `run-${Date.now()}`)
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
-  for (const pass of process.argv.includes('--quote-only') ? ['quote'] : ['1', '2', 'quote']) {
+  const clipboardOnly = process.argv.includes('--clipboard-only')
+  for (const pass of clipboardOnly ? ['clipboard'] : process.argv.includes('--quote-only') ? ['quote'] : ['1', '2', 'quote']) {
     if (pass === 'quote') {
       const bin = join(directory, 'bin')
       await mkdir(bin, { recursive: true })
@@ -44,7 +45,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, `pass ${pass} failed`) }
     finally { clearTimeout(timer) }
   }
-  if (!process.argv.includes('--quote-only')) console.log(`PASS: File tabs in the real app, across a restart${process.argv.some(arg => arg.startsWith('--asar=')) ? ' (packaged archive)' : ''}`)
+  if (!clipboardOnly && !process.argv.includes('--quote-only')) console.log(`PASS: File tabs in the real app, across a restart${process.argv.some(arg => arg.startsWith('--asar=')) ? ' (packaged archive)' : ''}`)
 } else {
   const { app, BrowserWindow, shell, clipboard, dialog } = await import('electron')
   const [directory, pass] = process.argv.slice(-2)
@@ -61,7 +62,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     shell.showItemInFolder = path => { revealed.push(path) }
     const openedWithApp = []
     shell.openPath = async path => { openedWithApp.push(path); return '' }
-    if (pass === '1' || pass === 'quote') {
+    if (pass !== '2') {
       await mkdir(join(directory, 'userdata'), { recursive: true })
       await mkdir(join(directory, 'copilot-home'), { recursive: true })
       await mkdir(join(workspace, 'src'), { recursive: true })
@@ -247,6 +248,63 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     const session = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
     const open = (path, location, source = { tabId: session }) => ui(`window.copilotDesktop.openFile(${JSON.stringify(source)}, ${JSON.stringify(path)}, ${JSON.stringify(location ?? null)})`)
 
+    if (pass === 'clipboard') {
+      const button = `[...document.querySelectorAll('${panel} button')].find(b => b.textContent === 'Copy file')`
+      const notice = text => `document.querySelector('${panel} .file-panel-notice')?.textContent.includes(${JSON.stringify(text)})`
+      // Paste into a separate file-accepting document. Only read the File delivered by Chromium's paste event.
+      const receiver = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false } })
+      await receiver.loadURL('data:text/html,<div contenteditable autofocus>Paste here</div>')
+      for (const [name, bytes] of [['test image.png', PNG], ['notes #100%.txt', Buffer.from('Synthetic text file\n')]]) {
+        const path = join(workspace, name)
+        await writeFile(path, bytes)
+        await fileSystem.chmod(path, 0o444)
+        try {
+          await clipboard.writeText('before copy')
+          assert.deepEqual(await open(name), { ok: true })
+          await until(`${button}?.disabled === false && document.querySelector('${panel} .file-panel-title strong')?.textContent === ${JSON.stringify(name)}`, 'copyable file')
+          assert.equal(await clipboard.readText(), 'before copy')
+          if (name.endsWith('.txt')) {
+            await until(`document.querySelector('${panel} .file-lc')`, 'text to select')
+            await q('.file-lc', 'getSelection().selectAllChildren(element)')
+          }
+          const selection = await ui('getSelection().toString()')
+          if (name.endsWith('.txt')) assert.match(selection, /Synthetic text/)
+          const point = await ui(`(() => { const r = ${button}.getBoundingClientRect(); return { x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) } })()`)
+          for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 })
+          await until(notice('File copied'), 'native file write')
+          assert.equal(await ui('getSelection().toString()'), selection)
+          assert.equal(await ui('window.copilotDesktop.getState().then(s => s.activeTabId)'), session)
+          assert.equal(await clipboard.has('text/uri-list'), true)
+          await receiver.webContents.executeJavaScript(`
+            document.querySelector('div').focus()
+            window.result = new Promise(resolve => {
+              addEventListener('paste', async event => {
+                event.preventDefault()
+                const files = event.clipboardData.files
+                if (files.length !== 1) return resolve({ count: files.length })
+                const file = files[0]
+                resolve({ name: file.name, size: file.size, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) })
+              }, { once: true })
+              setTimeout(() => resolve('Paste timed out'), 5000)
+            })
+            true`)
+          receiver.webContents.paste()
+          assert.deepEqual(await receiver.webContents.executeJavaScript('window.result'), { name, size: bytes.length, bytes: [...bytes] })
+          await click('Copy path')
+          await until(notice('Path copied'), 'path text')
+          assert.equal(await clipboard.readText(), path)
+          const id = (await tools()).activeId
+          await assert.rejects(ui(`window.copilotDesktop.fileCommand(${JSON.stringify(profileId)}, ${JSON.stringify(id)}, 'copy-file', '0'.repeat(64))`), /changed/)
+          assert.equal(await clipboard.readText(), path)
+          assert.deepEqual(await readFile(path), bytes)
+        } finally { await fileSystem.chmod(path, 0o644) }
+      }
+      receiver.destroy()
+      console.log('PASS: File tab native paste, read-only PNG and text bytes, selection, Copy path and stale revision')
+      app.exit(0)
+      return
+    }
+
     if (pass === 'quote') {
       process.env.NODE_REPL_EXTERNAL_MODULE = resolve(directory, '..', 'prompt.cjs')
       const tabs = () => ui('window.copilotDesktop.getState().then(state => state.tabs)')
@@ -286,6 +344,10 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       let confirm = async () => ({ response: 1 })
       dialog.showMessageBox = (window, options) => options.title === 'Quote in prompt' ? confirm() : Promise.resolve({ response: 0 })
       await select()
+      await click('Copy file')
+      await until(notice('File copied'), 'copied source file while editing a draft')
+      assert.equal(await log(target), 'Explain')
+      assert.equal(await ui(quoteButton + '.disabled'), false)
       await click('Quote in prompt')
       await until(notice('Quote added'), 'quote appended to draft')
       const fence = '```'
@@ -601,7 +663,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     assert.ok((await buttons()).includes('Open with default app'))
     assert.deepEqual(await open('tool.exe'), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-card`)})`, 'card for a program')
-    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Reveal in folder', 'Reveal in folder'], 'a program is never offered Open with default app')
+    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Copy file', 'Reveal in folder', 'Reveal in folder'], 'a program is never offered Open with default app')
     const exe = (await fileTabs()).find(tab => tab.file.path === 'tool.exe')
     await assert.rejects(ui(`window.copilotDesktop.fileCommand(${JSON.stringify(profileId)}, ${JSON.stringify(exe.id)}, 'open')`), /not opened from here/)
     assert.deepEqual(openedWithApp, [], 'the main process refuses to start a program even when asked directly')
@@ -613,7 +675,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     assert.equal(await clipboard.readText(), join(workspace, 'tool.exe'))
     assert.deepEqual(await open('archive.zip'), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-card`)})?.textContent.includes('archive.zip')`, 'card for an archive')
-    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Reveal in folder', 'Reveal in folder'], 'a file with no viewer is only revealed')
+    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Copy file', 'Reveal in folder', 'Reveal in folder'], 'a file with no viewer can be copied or revealed')
     const zip = (await fileTabs()).find(tab => tab.file.path === 'archive.zip')
     await assert.rejects(ui(`window.copilotDesktop.fileCommand(${JSON.stringify(profileId)}, ${JSON.stringify(zip.id)}, 'open')`), /not opened from here/)
     assert.deepEqual(openedWithApp, [])
@@ -697,7 +759,8 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     await until(`(${pdfText}).includes('Second page delta')`, 'reloaded at the stamped time')
     await writeFile(report, same)
     await utimes(report, stamp, stamp)
-    assert.equal(await revisionOf(), stamped, 'new bytes, same size and time: the same revision')
+    assert.equal((await statFile(report)).mtimeMs, stamp.getTime())
+    assert.notEqual(await revisionOf(), stamped, 'the change time distinguishes new bytes with the same size and mtime')
     // An open find is run again in the reloaded document: "delta" is gone from it.
     await click('Find')
     await findFor('delta')

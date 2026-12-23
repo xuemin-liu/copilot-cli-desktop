@@ -109,6 +109,7 @@ interface Harness {
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
   mockSwitchClis(): { writes: string[]; ids: string[]; text: string; owned: boolean }
+  mockFileClipboard(): { writes: number; ignore: boolean; uri: string }
   /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
   mockOtherCliSideChat(inlineHelp?: 'supported' | 'missing' | 'unavailable'): {
@@ -413,6 +414,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           close() { this.destroy(); }
           destroy() { if (!this.destroyed) { this.destroyed = true; this.emit('closed'); } }
         };
+        export class ClipboardItem {
+          constructor(data) { this.data = data; this.types = Object.keys(data) }
+          async getType(type) { return new Blob([this.data[type]]) }
+        }
         export const clipboard = {}, dialog = {}, globalShortcut = { isRegistered: () => false, register: () => true, unregister() {} }, nativeImage = {}, safeStorage = {}, Tray = {};
         export class Notification extends EventEmitter { static enabled=false;static shown=[];static isSupported(){return this.enabled} constructor(options){super();this.options=options}show(){Notification.shown.push(this.options)} }
         // Desktop control starts only on Windows and is exercised by its own tests and desktop-control-check.mjs.
@@ -794,6 +799,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               invalidateCopilotContext: async () => {},
               stop: async () => {},
             };
+          },
+          mockFileClipboard() {
+            const state = { writes: 0, ignore: false, uri: 'file:///sentinel' }
+            clipboard.write = async items => {
+              state.writes++
+              if (!state.ignore) state.uri = await (await items[0].getType('text/uri-list')).text()
+            }
+            clipboard.read = async () => [{ types: ['text/uri-list'], getType: async () => new Blob([state.uri]) }]
+            return state
           },
           mockSwitchClis() {
             copilotCapabilities.supportedOptions.push('--model', '--effort')
@@ -5624,6 +5638,9 @@ test('outside files: a link back into the workspace uses its tab, turning the se
   // An outside file, watched while it is shown; turning the setting off stops that watch, the workspace one stays.
   assert.deepEqual(await open(join(outside, 'secret.txt')), { ok: true })
   const outsideTab = (await fileTabs()).find(tab => tab.file!.path === 'secret.txt')!
+  const viewed = await harness.request<{ revision: string; copyable: boolean }>('desktop:file-read', profile.id, outsideTab.id, null)
+  assert.equal(viewed.copyable, false)
+  await assert.rejects(harness.request('desktop:file-command', profile.id, outsideTab.id, 'copy-file', viewed.revision), /local workspace/)
   await harness.request('desktop:file-watch', profile.id, outsideTab.id, true)
   await harness.request('desktop:file-watch', profile.id, inside[0]!.id, true)
   assert.ok(harness.watchedFile(outsideTab.id)?.endsWith('secret.txt'))
@@ -7939,6 +7956,49 @@ test('desktop:open-file opens a workspace file whose filename contains spaces', 
     assert.equal(read.text, '# My Notes\nline 2\n')
   })
 })
+
+test('Copy file verifies the native write and refuses stale tabs, links and guest requests', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  const clipboard = h.mockFileClipboard()
+  const open = async (path: string) => {
+    assert.deepEqual(await h.request('desktop:open-file', { profileId: profile.id, folder: directory }, path, null), { ok: true })
+    const tools = await h.request<{ projects: { activeId: string }[] }>('desktop:tools-state', 800)
+    const id = tools.projects[0]!.activeId
+    const read = await h.request<{ revision: string; copyable: boolean }>('desktop:file-read', profile.id, id, null)
+    return { ...read, id, copy: () => h.request('desktop:file-command', profile.id, id, 'copy-file', read.revision) }
+  }
+  const path = join(directory, 'report #1.txt')
+  await writeFile(path, 'report')
+  await mkdir(join(directory, 'data'))
+  await writeFile(join(directory, 'data', 'note.txt'), 'note')
+  const report = await open('report #1.txt')
+  assert.equal(report.copyable, true)
+  clipboard.ignore = true
+  await assert.rejects(report.copy(), /confirm/)
+  assert.equal(clipboard.uri, 'file:///sentinel')
+  clipboard.ignore = false
+  await report.copy()
+  assert.equal(clipboard.uri, pathToFileURL(path).href)
+  await rename(path, path + '.old')
+  await assert.rejects(report.copy(), /changed/)
+  await writeFile(path, 'edited')
+  await assert.rejects(report.copy(), /changed/)
+  const note = await open('data/note.txt')
+  await assert.rejects(report.copy(), /Select the file/)
+  const pending = assert.rejects(note.copy(), /Select the file/)
+  await h.request('desktop:tools-action', profile.id, { type: 'select', id: report.id })
+  await pending
+  await h.request('desktop:tools-action', profile.id, { type: 'select', id: note.id })
+  await rename(join(directory, 'data'), join(directory, 'original'))
+  await symlink(join(directory, 'original'), join(directory, 'data'), 'junction')
+  await assert.rejects(note.copy(), /changed/)
+  const linked = await h.request<{ copyable: boolean }>('desktop:file-read', profile.id, note.id, null)
+  assert.equal(linked.copyable, false)
+  Object.assign(profile, { path: null, wsl: { name: 'Test', guid: 'test', root: '/home/test' } })
+  await assert.rejects(note.copy(), /local workspace/)
+  assert.equal(clipboard.writes, 2)
+}))
 
 test('profile permission edits affect new sessions but restart preserves an existing session permission', async () => {
   await fixture(async (harness, directory) => {

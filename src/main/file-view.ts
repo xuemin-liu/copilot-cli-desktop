@@ -1,4 +1,5 @@
-import { constants, watch, type FSWatcher } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { constants, watch, type BigIntStats, type FSWatcher } from 'node:fs'
 import { lstat, open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import { caseInsensitivePaths, hostPath, isSameOrInside, pathKey, samePath } from './host-path.js'
 import { isLocalFilesystemPath, isPathWithinRoot } from './external-targets.js'
@@ -19,6 +20,8 @@ interface FileFacts {
   revision: string
   /** Whether Open with default app is offered: never for programs and scripts the system would run. */
   openable: boolean
+  /** Set only by the host File tab after checking workspace membership. */
+  copyable?: boolean
 }
 export type FileViewResult =
   /** Text kinds. A CSV is shown as a table and a notebook rendered, each with its text as the Source view. */
@@ -219,6 +222,13 @@ export async function resolveInRoot(root: string, relative: string): Promise<Res
 export interface OpenedFile { handle: FileHandle; absolute: string; resolvedName: string; size: number; mtimeMs: number; revision: string }
 export type OpenResult = { ok: true; file: OpenedFile } | { ok: false; reason: 'missing' | 'root-missing' | 'outside' | 'directory' }
 
+/** Quote can reach the same file through another spelling of the root. Bind to the real path and
+ * the opened file, including replacements that retain the original size and modification time. */
+export function fileRevision(real: string, info: BigIntStats, absolute = real): string {
+  const allowed = openableNames({ absolute, resolvedName: hostPath.basename(real) })
+  return createHash('sha256').update(`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${allowed}:${real}`).digest('hex')
+}
+
 /**
  * Open a file under `root` and prove that the open file is inside the root. Checking the path and then reading the path
  * would be two separate lookups, and a link swapped between them would be read without ever being checked. So the file is
@@ -257,7 +267,9 @@ export async function openInRoot(root: string, relative: string, hooks?: OpenHoo
       if (!there.isFile() || there.dev !== opened.dev || there.ino !== opened.ino || !samePath(await realpath(real), real)) return await refuse('outside')
     }
     // The time in nanoseconds: two saves inside one millisecond are still two versions.
-    return { ok: true, file: { handle, absolute: first.absolute, resolvedName: hostPath.basename(real), size: Number(opened.size), mtimeMs: Number(opened.mtimeMs), revision: `${opened.mtimeNs}-${opened.size}` } }
+    const resolvedName = hostPath.basename(real)
+    const revision = fileRevision(real, opened, first.absolute)
+    return { ok: true, file: { handle, absolute: first.absolute, resolvedName, size: Number(opened.size), mtimeMs: Number(opened.mtimeMs), revision } }
   } catch { return refuse('missing') }
 }
 
@@ -281,7 +293,7 @@ export async function readOpened(file: OpenedFile, limit: number): Promise<Uint8
 }
 
 /** A link and its verified target must both be safe to hand to the shell. */
-function openableNames(file: OpenedFile): boolean {
+function openableNames(file: Pick<OpenedFile, 'absolute' | 'resolvedName'>): boolean {
   return canOpenWithDefaultApp(hostPath.basename(file.absolute)) && canOpenWithDefaultApp(file.resolvedName)
 }
 
@@ -293,7 +305,7 @@ export async function readFileView(root: string, relative: string, known?: strin
   try {
     // A link may change launch eligibility without changing the target's size or modification time.
     const allowed = openableNames(file)
-    const revision = `${file.revision}-${Number(allowed)}`
+    const revision = file.revision
     if (known && known === revision) return { status: 'unchanged' }
     const name = hostPath.basename(file.absolute)
     const head = await readOpened(file, SNIFF_BYTES - 1)

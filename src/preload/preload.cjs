@@ -283,7 +283,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   fileAsset: (profileId, tabId, href) => ipcRenderer.invoke('desktop:file-asset', profileId, tabId, href),
   viewerAsset: (kind, filename) => ipcRenderer.invoke('desktop:viewer-asset', kind, filename),
   fileWatch: (profileId, tabId, on) => ipcRenderer.invoke('desktop:file-watch', profileId, tabId, on),
-  fileCommand: (profileId, tabId, command) => ipcRenderer.invoke('desktop:file-command', profileId, tabId, command),
+  fileCommand: (profileId, tabId, command, revision) => ipcRenderer.invoke('desktop:file-command', profileId, tabId, command, revision),
   onFileChanged: (listener) => { const handler = (_event, tabId) => listener(tabId); ipcRenderer.on('desktop:file-changed', handler); return () => ipcRenderer.removeListener('desktop:file-changed', handler) },
   copyDiagnostics: () => ipcRenderer.invoke('desktop:copy-diagnostics'),
   retryResolution: () => ipcRenderer.invoke('desktop:retry-resolution'),
