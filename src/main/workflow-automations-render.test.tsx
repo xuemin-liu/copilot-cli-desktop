@@ -7,13 +7,13 @@ import { WorkflowAutomations, resolveAutomationProject } from '../renderer/compo
 
 test('replacement previews explain why manual review is required even with identical summaries',()=>{
   const previews=(['changed','legacy'] as const).map(reviewRequired=>({
-    id:reviewRequired,reviewRequired,ruleId:'rule',revision:'rev',key:'github/org/repo/issue/7',version:'version',
+    id:reviewRequired,reviewRequired,ruleId:'rule',revision:'rev',key:'github/org/issue/issue/7',version:'version',
     title:'Investigate issue #7',summary:'Same text',createdAt:1,state:'preview' as const,
   }))
   const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
   assert.match(html,/The issue text changed/)
   assert.match(html,/earlier preview could not verify/)
-  assert.match(html,/may omit or redact changes. Review org\/repo#7 on GitHub before starting manually/)
+  assert.match(html,/may omit or redact changes. Review org\/issue#7 on GitHub before starting manually/)
 })
 
 test('delivery history identifies each original repository and action after a rule edit', () => {

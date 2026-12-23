@@ -169,20 +169,48 @@ test('legacy investigation previews require review even when the summary matches
   assert.equal(h.store.previews()[0]!.reviewRequired,'legacy')
   assert.equal(h.store.previews()[1]!.state,'stale')
 }))
-test('replacing a preview respects the history cap and never evicts uncertain evidence',async()=>fixture(async h=>{
-  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
-  h.assign();await h.store.tick()
-  const preview=h.store.previews()[0]!
+function fillHistory(h:Awaited<ReturnType<typeof setup>>,state:'uncertain'|'stale'){
+  const previews=h.store.previews()
+  const preview=previews[0]!
   const db=new DatabaseSync(h.path)
   try{
     db.exec('BEGIN')
     const insert=db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?)')
-    for(let i=0;i<999;i++){
-      const row={...preview,key:'github/owner/repo/issue/'+(i+2),id:randomUUID(),state:'uncertain'}
+    for(let i=previews.length;i<1000;i++){
+      const row={...preview,key:'github/owner/repo/issue/'+(i+1),id:randomUUID(),state}
       insert.run(row.id,row.ruleId,row.revision,row.key,row.version,JSON.stringify(row))
     }
     db.exec('COMMIT')
   }finally{db.close()}
+}
+test('replacing a preview at capacity preserves the other queued assignment',async()=>fixture(async h=>{
+  const api=h.host.api
+  const second={...h.issue,body:'Unchanged'}
+  h.host.api=async(path,paged)=>{
+    if(path.includes('/issues?assignee='))return [[{number:1},{number:2}]]
+    if(path.endsWith('/issues/2'))return second
+    return api(path.replace('/issues/2/events','/issues/1/events'),paged)
+  }
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  h.host.ready=()=>false
+  h.assign();await h.store.tick()
+  fillHistory(h,'stale')
+  h.issue.body='Edited'
+  h.host.ready=()=>true
+  await h.store.tick()
+  h.reopen();h.advance();await h.store.tick()
+  const rows=h.store.previews()
+  assert.equal(rows.length,1000)
+  assert.equal(rows.find(p=>p.key.endsWith('/issue/2'))?.state,'started')
+  assert.equal(rows[0]!.reviewRequired,'changed')
+  assert.equal(h.launches(),1)
+}))
+test('replacing a preview respects the history cap and never evicts uncertain evidence',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const preview=h.store.previews()[0]!
+  fillHistory(h,'uncertain')
   h.issue.body='Edited'
   await h.store.startPreview(preview.id)
   const rows=h.store.previews()

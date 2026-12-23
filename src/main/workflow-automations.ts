@@ -278,12 +278,19 @@ export class WorkflowAutomations {
     }
   }
   private retain(projectId:string,keepId?:string):boolean{
-    const ids=new Set(this.rules().filter(r=>r.projectId===projectId).map(r=>r.id))
+    const revisions=new Map(this.rules().filter(r=>r.projectId===projectId).map(r=>[r.id,r.revision]))
+    // Refreshing one issue must not evict other queued work. Its assignment is already in seen.
     const prunable=(p:AutomationPreview)=>p.id!==keepId&&terminalPreview(p.state)
-    const rows=this.previews().filter(p=>ids.has(p.ruleId))
+      &&!(keepId&&p.state==='preview'&&revisions.get(p.ruleId)===p.revision)
+    const rows=this.previews().filter(p=>revisions.has(p.ruleId))
     for(const preview of rows.filter(p=>p.createdAt<this.now()-30*86400000&&prunable(p)))this.db.prepare('DELETE FROM previews WHERE id=?').run(preview.id)
-    const remaining=this.previews().filter(p=>ids.has(p.ruleId))
-    if(remaining.length>=1000){const oldest=remaining.filter(prunable).at(-1);if(!oldest)return false;this.db.prepare('DELETE FROM previews WHERE id=?').run(oldest.id)}
+    const remaining=this.previews().filter(p=>revisions.has(p.ruleId))
+    if(remaining.length>=1000){
+      const candidates=remaining.filter(prunable)
+      const oldest=(keepId&&candidates.findLast(p=>p.state==='stale'))||candidates.at(-1)
+      if(!oldest)return false
+      this.db.prepare('DELETE FROM previews WHERE id=?').run(oldest.id)
+    }
     // Owner tombstones outlive preview retention. Refuse new launches once the bounded ownership ledger fills.
     return (this.db.prepare('SELECT COUNT(*) AS n FROM owners').get() as {n:number}).n<1000
   }
