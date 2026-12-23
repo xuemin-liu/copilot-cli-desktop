@@ -256,7 +256,7 @@ test('a corrupt v2 rule fails inside the guarded automation open before startup 
   assert.equal(h.launches(),0)
 }))
 
-test('saturated v1 delivery skips an old reassignment and accepts the next new one',async()=>fixture(async h=>{
+async function upgradeSaturatedDelivery(h:Awaited<ReturnType<typeof setup>>):Promise<void>{
   h.assign(41)
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,{cli:'codex',model:'example',reasoningEffort:'high'})
   const r=h.store.rules()[0]!
@@ -272,6 +272,26 @@ test('saturated v1 delivery skips an old reassignment and accepts the next new o
     db.exec('COMMIT')
   }finally{db.close()}
   h.advance();h.assign(42);h.advance();h.reopen()
+}
+
+for (const project of [undefined,'project']) test(`resuming a ${project??'global'} pause replaces the v1 upgrade cutoff`,async()=>fixture(async h=>{
+  await upgradeSaturatedDelivery(h)
+  await h.store.setPaused(true,project)
+  h.advance();h.assign(43);h.advance()
+  // The issue is closed during the baseline scan and reopens with the same assignment.
+  const api=h.host.api
+  h.host.api=async(path,paged)=>path.includes('/issues?')?[[]]:api(path,paged)
+  await h.store.setPaused(false,project)
+  h.host.api=api
+  h.reopen();await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.previews().length,0)
+  h.assign(44);h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+}))
+
+test('saturated v1 delivery skips an old reassignment and accepts the next new one',async()=>fixture(async h=>{
+  await upgradeSaturatedDelivery(h)
   await h.store.tick()
   assert.equal(h.launches(),0)
   assert.equal(h.store.previews().length,0)

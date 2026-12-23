@@ -180,7 +180,7 @@ export class WorkflowAutomations {
     if(mode==='automatic' && this.projectLimits(rule.projectId).version!==version)throw new Error('Limits changed. Try again.')
     if(mode==='automatic'&&rule.delivery&&this.host.scopeKey(rule.projectId,rule.delivery)!==rule.scopeKey)
       throw new Error('Project settings changed. Edit and save this rule before enabling it.')
-    const {exhaustedOnUpgrade:_notice,upgradeCutoff:_cutoff,...updated}=current
+    const {exhaustedOnUpgrade:_notice,...updated}=current
     this.saveRule({...updated,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
     if(mode!=='automatic')this.host.interrupt(rule.projectId)
   }
@@ -397,7 +397,9 @@ export class WorkflowAutomations {
       try {
         this.db.prepare('DELETE FROM observations WHERE rule=?').run(rule.id)
         this.observe(rule.id,rule.seen)
-        this.writeRule({...rule,seen:{}})
+        // Every new revision has its own baseline, including resumes after a pause.
+        const {upgradeCutoff:_cutoff,...fresh}=rule
+        this.writeRule({...fresh,seen:{}})
         this.db.exec('COMMIT')
       } catch(error) {this.db.exec('ROLLBACK');throw error}
       this.next.delete(rule.id);this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)
