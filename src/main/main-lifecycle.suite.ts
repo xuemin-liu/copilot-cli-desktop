@@ -10628,7 +10628,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     const controller=await h.issueController()
     try{
       assigned=false
-      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high'})
+      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high',requireMergeApproval:false})
       const rule=controller.rules()[0]!
       await controller.setMode(rule.id,'automatic',rule.revision)
       assigned=true
@@ -10707,6 +10707,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
   assert.equal(plain(spawned.cwd,'branch','--show-current').trim(),result.deliveryBranch)
   assert.equal(plain(spawned.cwd,'rev-parse','HEAD').trim(),head)
   assert.match(spawned.args.at(-1)!,/^(--(?:prompt-)?interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)
+  assert.match(spawned.args.at(-1)!,cli==='copilot'?/deliver through merge/:/Stop before merging/)
   assert.doesNotMatch(spawned.args.join(' '),/untrusted-title|edited-untrusted-text|--dangerously|--allow-all/)
   if(cli!=='antigravity')assert.match(spawned.args.join(' '),/high/)
   if(cli==='codex'){
