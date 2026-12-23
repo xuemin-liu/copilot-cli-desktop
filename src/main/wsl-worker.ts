@@ -6,6 +6,7 @@ import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFileView } from './file-view.js'
+import { proveWslFile } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
@@ -293,6 +294,7 @@ async function handle(request: WslRequest): Promise<unknown> {
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
+    case 'file-proof': return proveWslFile(root, request.path, request.revision)
     case 'open': {
       const file = await workspaceFolderEntry(root, request.path, 'file')
       return file.ok ? { ok: true, path: file.canonical } : file
