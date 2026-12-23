@@ -10,6 +10,18 @@ const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|c
 const shortcuts = /\? for shortcuts/i
 const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
 const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
+const copilotModelSlug = /(?:^| )[a-z0-9]+(?:[-.][a-z0-9._-]*[a-z0-9]|\d[a-z0-9._-]*)$/i
+
+function isCopilotClippedHint(value: string): boolean {
+  return value === '' || '/ commands'.startsWith(value) || '@ files · # issues'.startsWith(value)
+}
+
+function matchesCopilotClippedIdle(rest: string): boolean {
+  const lower = rest.toLowerCase()
+  if (isCopilotClippedHint(lower)) return true
+  const withoutModel = lower.replace(copilotModelSlug, '').trim()
+  return withoutModel !== lower && isCopilotClippedHint(withoutModel)
+}
 
 // A split redraw or narrow pane can cut off the interrupt hint. It is
 // neither an indented tool continuation nor evidence of an idle prompt.
@@ -86,13 +98,17 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) ? 'idle' : null
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
-    case 'copilot':
-      // Beside the Git panel Copilot shortens its footer, then swaps the command hints for file hints while typing.
-      if (/^[●◉⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
-      if (/\b(?:thinking|working|esc to cancel)\b/i.test(footer)) return null
-      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
-        || /^(?:← )?open sidebar · (?:Interactive|Plan|Autopilot) · [\w -]+ · \/ commands(?: |$)/i.test(footer)
-        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · @ files · # issues(?: |$)/i.test(footer) ? 'idle' : null
+    case 'copilot': {
+      // Beside the Git panel Copilot drops `open sidebar`, clips hints, and cycles ○/◎/◉/● while working.
+      if (/^[○◎◉●◯◌◦•⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
+      if (/\b(?:thinking|working|esc to cancel|ctrl\+c again to exit)\b/i.test(footer)) return null
+      if (/^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
+        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · (?:\/ commands|@ files · # issues)(?: |$)/i.test(footer)) {
+        return 'idle'
+      }
+      const narrow = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · (?:Manual Approval|Assisted Approval|Allow All) ·(?: (.*))?$/i.exec(footer)
+      return narrow && matchesCopilotClippedIdle(narrow[1] ?? '') ? 'idle' : null
+    }
   }
 }
 
