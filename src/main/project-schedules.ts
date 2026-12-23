@@ -18,7 +18,8 @@ export interface ProjectSchedule extends ProjectScheduleInput {
   snapshot: string
   permissions: string
   next: number | null
-  dailyDate?: number // Local calendar date encoded as UTC midnight, independent of the current zone.
+  // Local calendar date encoded as UTC midnight, paired with the instant it resolved to.
+  dailySlot?: { date: number; at: number }
   status: 'active' | 'paused' | 'held' | 'finished' | 'launching'
   history: LaunchRecord[]
 }
@@ -51,7 +52,7 @@ function nextDailyDeadline(time: string, after: number) {
     dailyDate += dayMs
     next = localDeadline(dailyDate, time)
   }
-  return { next, dailyDate }
+  return { next, dailySlot: { date: dailyDate, at: next } }
 }
 
 export function nextDaily(time: string, after: number): number {
@@ -81,12 +82,13 @@ function resolveDaily(row: ProjectSchedule): ProjectSchedule | null {
   if (row.timing.kind !== 'daily') return row
   if (row.next === null || !Number.isSafeInteger(row.next) || !Number.isFinite(new Date(row.next).getTime()) ||
       typeof row.timing.time !== 'string' || !dailyTime.test(row.timing.time)) return null
-  const date = row.dailyDate
+  // Older versions can advance next while copying unknown fields from the consumed slot.
+  const date = row.dailySlot?.at === row.next ? row.dailySlot.date : undefined
   const dailyDate = date !== undefined && Number.isSafeInteger(date) && date % dayMs === 0 && Math.abs(date - row.next) < 2 * dayMs
     ? date : recoverDailyDate(row.next, row.timing.time)
   const next = localDeadline(dailyDate, row.timing.time)
   if (!Number.isFinite(next)) return null
-  return next === row.next && dailyDate === date ? row : { ...row, dailyDate, next }
+  return next === row.next && dailyDate === date ? row : { ...row, dailySlot: { date: dailyDate, at: next }, next }
 }
 
 function advance(row: ProjectSchedule, now: number) {

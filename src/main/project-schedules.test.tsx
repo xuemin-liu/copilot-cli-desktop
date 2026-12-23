@@ -236,6 +236,32 @@ test('legacy date-line ambiguity picks the closest date, but a saved date surviv
   assert.equal(tie.store.list()[0]!.next, Date.parse('2026-06-02T09:00Z'))
 })
 
+test('an older writer advancing only the deadline and history cannot replay a daily run', async t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'America/New_York'
+  const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'history.sqlite')
+  const original = new ProjectSchedules(file, host)
+  original.create(daily, '', '', Date.parse('2026-12-22T07:00-05:00'))
+  const row = original.list()[0]!
+  original.close()
+  const db = new DatabaseSync(file)
+  const history = [{ id: 'previous', at: row.next, result: 'Session opened' }]
+  const next = Date.parse('2026-12-23T09:00-05:00')
+  db.prepare('UPDATE schedules SET data = ? WHERE id = ?').run(JSON.stringify({ ...row, next, history }), row.id)
+  db.close()
+  const reopened = new ProjectSchedules(file, host)
+  try {
+    await reopened.tick(Date.parse('2026-12-22T09:01-05:00'))
+    assert.equal(reopened.list()[0]!.next, next)
+    process.env.TZ = 'America/Chicago'
+    await reopened.tick(Date.parse('2026-12-22T09:00-06:00'))
+    assert.deepEqual(reopened.list()[0]!.history, history)
+    assert.equal(reopened.list()[0]!.next, Date.parse('2026-12-23T09:00-06:00'))
+  } finally { reopened.close() }
+})
+
 test('unusable daily rows cannot launch or resume and do not block a recoverable sibling', async t => {
   restoreZoneAfter(t)
   process.env.TZ = 'UTC'
@@ -252,7 +278,7 @@ test('unusable daily rows cannot launch or resume and do not block a recoverable
     { ...row, id: 'bad', next: 'invalid' },
     { ...row, id: 'paused', status: 'paused', next: null },
     { ...row, id: 'clock', timing: { kind: 'daily', time: '25:00' } },
-    { ...row, id: 'valid', dailyDate: 'bad metadata' },
+    { ...row, id: 'valid', dailySlot: { date: 'bad metadata', at: next } },
   ]) insert.run(item.id, JSON.stringify(item))
   db.close()
   const launched: string[] = []
