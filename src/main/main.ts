@@ -5,7 +5,8 @@ import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from 
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
 import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
 import { fitToolWindow, type ToolWindowBounds } from './tool-window-placement.js'
-import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, supportsTaskReporting } from './workflow-capabilities.js'
+import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, isTaskConversation, tabSupportsTaskReporting } from './workflow-capabilities.js'
+import { TaskWarnings } from './task-warnings.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
@@ -1596,6 +1597,12 @@ function meetingDeliveryNotice(delivery:MeetingDelivery,error:unknown):void {
 let workflowStore: WorkflowStore | null = null
 let workflowError: string | null = null
 let workflowNotice: string | null = null
+const taskWarnings = new TaskWarnings(message => { void writeAppLog(message) })
+
+function taskStoreUnavailable(): void {
+  if (!workflowError) void writeAppLog('Task tracking: store unavailable')
+  workflowError = 'Task tracking is unavailable. Your terminal sessions remain usable.'
+}
 let followups: WorkflowFollowups | null = null
 let followupError: string | null = null
 let followupOpening: Promise<WorkflowFollowups> | null = null
@@ -1915,7 +1922,7 @@ function followupTab(task: import('./workflow-types.js').WorkflowTask): DesktopS
 function followupPermission(task: import('./workflow-types.js').WorkflowTask):string|null {
   if(shuttingDown()||workflowError||deliveryError||workflowsPaused(task.projectId))return null
   const tab=followupTab(task),session=tab?managedTabs.get(tab.id)?.session:null
-  if(!tab||!session||!session.sessionCwd||!supportsTaskReporting({version:tab.cliVersion,sideChat:Boolean(tab.sideChat),remote:tab.remote,preset:tab.sessionPermissionPreset}))return null
+  if(!tab||!session||!session.sessionCwd||!isWorkflowCliVersion(tab.cliVersion)||!tabSupportsTaskReporting(tab))return null
   if(isReviewerTask(task.id)&&(!validReviewerTask(task.id,tab)||!sameRealPath(session.sessionCwd,reviewerTasks.get(task.id)!.area.checkout)))return null
   // Unlike manual meeting delivery, unattended work requires positively established ownership.
   const binding=session.bindingDiagnostic
@@ -2568,7 +2575,7 @@ async function openFollowups():Promise<WorkflowFollowups> {
 function workflows(): WorkflowStore | null {
   if (typeof app.isReady !== 'function' || !app.isReady() || workflowError) return null
   try { return workflowStore ??= new WorkflowStore(join(app.getPath('userData'), 'workflows.sqlite')) }
-  catch { workflowError = 'Task tracking is unavailable. Your terminal sessions remain usable.'; return null }
+  catch { taskStoreUnavailable(); return null }
 }
 
 function deliveryViews(): import('./workflow-deliveries.js').WorkflowDelivery[] {
@@ -2583,8 +2590,13 @@ function taskContext(tab:DesktopSessionTab):import('./workflow-types.js').TaskCo
 }
 function linkTaskContext(tabId:string,extra:import('./workflow-types.js').TaskContext={}):void {
   const tab=tabsState.tabs.find(tab=>tab.id===tabId)
-  if(!tab?.lastSessionId||tab.cli||!workflowStore)return
-  try{workflowStore.link(tab.lastSessionId,{...taskContext(tab),...extra})}catch{workflowError='Task context could not be saved. Your terminal session remains usable.'}
+  if (!tab?.lastSessionId || !isTaskConversation(tab) || !workflowStore) return
+  try {
+    workflowStore.link(tab.lastSessionId, { ...taskContext(tab), ...extra })
+    if (taskWarnings.clear(tabId, 'context')) broadcastState()
+  } catch {
+    if (taskWarnings.warn(tab, 'context')) broadcastState()
+  }
 }
 const workflowResources=new WorkflowResources(async path=>{
   try{return (await stat(path)).isDirectory()}catch(error){return ['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code??'')?false:null}
@@ -2599,7 +2611,7 @@ const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!ses
 function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[],Date.now(),{keepGoing:view.keepGoing??[],schedules:view.schedules??[]}):workflowAttention(tabsState.tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews(),Date.now(),{keepGoing:keepGoingViews(),schedules:scheduleViewsNow()})}
 function workflowViews(): import('./workflow-types.js').WorkflowTask[] {
   try { return workflowResources.views(workflowStore?.list()??[],new Set(tabsState.tabs.map(tab=>tab.lastSessionId).filter((id):id is string=>id!==null))) }
-  catch { workflowError = 'Task tracking is unavailable. Your terminal sessions remain usable.'; return [] }
+  catch { taskStoreUnavailable(); return [] }
 }
 
 function navigableSessionIds(): ReadonlySet<string> {
@@ -2657,6 +2669,7 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
     tieredReviews: tieredReviews.views(),
     tieredReviewDefault: desktopConfig.tieredReview,
     workflowTasks: tasks,
+    taskWarnings: taskWarnings.views(tabsState.tabs),
     workflowFollowups: followupViews(),
     workflowPrPosts: prPostViews(),
     workflowPrPostsError: prPostsError,
@@ -2678,7 +2691,8 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
     }),
     scheduleError,
     workflowDeliveryError: deliveryError??(meetingDeliveryNotices.size?`${meetingDeliveryNotices.size} meeting handoff(s) are waiting: ${[...meetingDeliveryNotices.values()][0]}. Other handoffs and recovery controls remain available.`:null),
-    workflowError: workflowError ?? workflowNotice,
+    workflowError,
+    workflowNotice,
     meetingToolsUrl: guestMcp.url(),
     meetingToolsFallback: guestMcp.usesFallbackPort(),
     desktopControlAllowed: desktopControl !== null && desktopConfig.desktopControl,
@@ -3813,6 +3827,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
   endDesktopSends(id, 'closed')
   followUpConfirmations.clear(id)
+  taskWarnings.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab?.lastSessionId && isProtectedSession(wiredTab.lastSessionId)) switchRecipients.add(id)
@@ -3960,7 +3975,10 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       draft?.conversationIdentified()
     }
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
-    if (previous !== sessionId) transferGrants.delete(session)
+    if (previous !== sessionId) {
+      transferGrants.delete(session)
+      taskWarnings.clear(id)
+    }
     if (previous && previous !== sessionId) {
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
@@ -6593,7 +6611,7 @@ function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budge
   const snapshot = desktopSendSnapshot(tabId)
   if (!snapshot) throw new Error('The session has not started a conversation yet.')
   const task = workflows()?.active(sessionId)
-  const reporting = supportsTaskReporting({ version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset })
+  const reporting = tabSupportsTaskReporting(tab)
     && task && !task.awaitingSubmission ? { taskId: task.id, assignmentId: task.assignmentId } : null
   if (current) finishKeepGoing(current)
   const loop = new KeepGoingLoop({ tabId, sessionId, snapshot, delaySeconds: options.delaySeconds as number, budget: options.budget as number,
@@ -8374,7 +8392,7 @@ async function launchTempReviewerSeatNow(
           area.helper,
           await meetingControl.register(id),
           plan.env,
-          { version: plan.cliVersion, sideChat: false, remote: false, preset: reviewerPreset },
+          { version: plan.cliVersion, sideChat: false, remote: false, preset: reviewerPreset, tempReviewer: true },
           { tools, state: seatStateDir },
         )
         plan.env = {
@@ -9881,7 +9899,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
     plan = await buildSessionSpawnPlan(launchProfile, 'new', null, [], null, title, area.checkout)
     plan.nameSession = true
     plan.sessionId = generation
-    plan.env = await prepareMeetingSessionEnvironment(area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset })
+    plan.env = await prepareMeetingSessionEnvironment(area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset, tempReviewer: true })
   } catch (error) {
     meetingControl.forget(id)
     throw error
@@ -10731,12 +10749,20 @@ async function validateMeetingCallerBinding(
   })
   if (!tab || tab.wslDistro || tab.remote) return unavailable('missing-tab')
   const committedSessionId = tab.lastSessionId
+  const callerSession = managedTabs.get(tabId)?.session
+  const taskCommand = command === 'task-status' || command === 'task-report'
+  const rejectTaskBinding = () => {
+    const current = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (current && current.lastSessionId === committedSessionId && callerSession &&
+        managedTabs.get(tabId)?.session === callerSession && !callerSession.sessionBindingPending &&
+        taskWarnings.warn(current, 'binding')) broadcastState()
+    return { ok: false as const, response: { ok: false, message: 'Task reports require one verified foreground CLI session.' } }
+  }
   const canRebind = command === 'start' || command === 'join'
   try {
     if (request.sessionId !== undefined && !canRebind && request.sessionId !== tab.lastSessionId) {
       return { ok: false, response: { ok: command === 'status', message: 'This CLI session is not bound to an open meeting in this tab.' } }
     }
-    const callerSession = managedTabs.get(tabId)?.session
     if (canRebind || command === 'retry-reviewer' || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
     const currentTab = tabsState.tabs.find(candidate => candidate.id === tabId)
     if (!currentTab || currentTab.remote || (command === 'start' && currentTab.wslDistro)) return unavailable('missing-tab')
@@ -10759,6 +10785,7 @@ async function validateMeetingCallerBinding(
       const session = callerSession
       const binding = session?.bindingDiagnostic
       if (!session || managedTabs.get(tabId)?.session !== session || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId) {
+        if (taskCommand) return rejectTaskBinding()
         const diagnostic = JSON.stringify({ tabId, requestSessionId: isValidSessionId(request.sessionId) ? request.sessionId : '<invalid>',
           binding: binding ?? null, ownership: session?.bindingOwnershipDiagnostic ?? null })
         void writeAppLog(`Meeting request binding rejected: ${diagnostic}`).catch(() => {})
@@ -10768,6 +10795,7 @@ async function validateMeetingCallerBinding(
     }
     return { ok: true, currentTab, callerSession }
   } catch {
+    if (taskCommand) return rejectTaskBinding()
     return { ok: false, response: { ok: false, message: 'The desktop could not verify this session binding.' } }
   }
 }
@@ -11147,18 +11175,32 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
       }
       case 'task-status':
       case 'task-report': {
-        if (!supportsTaskReporting({ version: currentTab.cliVersion, sideChat: Boolean(currentTab.sideChat), remote: currentTab.remote, preset: currentTab.sessionPermissionPreset })) return { ok: false, message: 'This session does not support task reporting.' }
+        if (!tabSupportsTaskReporting(currentTab)) return { ok: false, message: 'This session does not support task reporting.' }
         const binding = callerSession?.bindingDiagnostic
-        if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady)
+        if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady) {
+          if (callerSession && !callerSession.sessionBindingPending && taskWarnings.warn(currentTab, 'binding')) broadcastState()
           return { ok: false, message: 'Task reports require one verified foreground CLI session.' }
+        }
         const store = workflows()
-        if (!store) return { ok: false, message: workflowError ?? 'Task tracking is unavailable.' }
-        try {
-          const task = command === 'task-report' ? store.report(request.sessionId, JSON.parse(request.text)) : store.active(request.sessionId)
-          if (command === 'task-report' && task) keepGoingTaskReported(request.sessionId, task)
+        if (!store) {
           broadcastState()
-          return { ok: Boolean(task), message: task ? JSON.stringify({ version:1,taskId: task.id, assignmentId: task.assignmentId, scopeRevision: task.scopeRevision, outcome: task.outcome }) : 'No active task is tracked.' }
-        } catch { return { ok: false, message: 'Invalid, stale, or foreign task report.' } }
+          return { ok: false, message: workflowError ?? 'Task tracking is unavailable.' }
+        }
+        const reporting = command === 'task-report'
+        let task
+        try {
+          task = reporting ? store.report(request.sessionId, JSON.parse(request.text.replace(/^\uFEFF/, ''))) : store.active(request.sessionId)
+        } catch {
+          if (taskWarnings.warn(currentTab, reporting ? 'report' : 'status')) broadcastState()
+          return { ok: false, message: reporting ? 'Invalid, stale, or foreign task report.' : 'Task status could not be read.' }
+        }
+        taskWarnings.clear(tabId, 'binding', 'status')
+        if (reporting && task) {
+          taskWarnings.clear(tabId, 'report')
+          keepGoingTaskReported(request.sessionId, task)
+        }
+        broadcastState()
+        return { ok: Boolean(task), message: task ? JSON.stringify({ version:1,taskId: task.id, assignmentId: task.assignmentId, scopeRevision: task.scopeRevision, outcome: task.outcome }) : 'No active task is tracked.' }
       }
       case 'join': {
         const session = callerSession
@@ -11341,7 +11383,10 @@ function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<ty
  */
 function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: number): void {
   const reader = meetingReader(tabId)
-  const prompt = reader.consume(line, live, recordEnd)
+  const prompt = reader.consume(line, live, recordEnd, () => {
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (tab && managedTabs.get(tabId)?.session.sessionBindingReady && taskWarnings.warn(tab, 'prompt')) broadcastState()
+  })
   const usage = reader.takeUsageChange()
   // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
   // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
@@ -11372,13 +11417,17 @@ function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: 
   }
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
-  if (tab && !tab.remote && supportsTaskReporting({ version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }) && tab.lastSessionId && session?.sessionBindingReady) {
-    try { workflows()?.submitted(tab.lastSessionId, tab.workspaceProfileId, prompt.content,taskContext(tab)); workflowNotice = null; broadcastState() }
-    catch (error) {
-      if (error instanceof WorkflowTaskLimitError) workflowNotice = error.message
-      else workflowError = 'Task tracking could not save this request. Your terminal session remains usable.'
-      broadcastState()
+  if (tab?.lastSessionId && session?.sessionBindingReady && tabSupportsTaskReporting(tab)) {
+    const store = workflows()
+    if (store) {
+      try {
+        store.submitted(tab.lastSessionId, tab.workspaceProfileId, prompt.content, taskContext(tab))
+        taskWarnings.clear(tabId)
+      } catch (error) {
+        taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
+      }
     }
+    broadcastState()
   }
   const request = joinRequest(prompt.content)
   if (!request) return
@@ -11443,6 +11492,7 @@ function forgetMeetingSession(tabId: string): void {
   sessionLastOutputAt.delete(tabId)
   meetingHub.leave(tabId)
   meetingOutbox.forget(tabId)
+  taskWarnings.clear(tabId)
   meetingReaders.delete(tabId)
   sessionAnswers.delete(tabId)
 }
@@ -12259,7 +12309,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, handleToolSetupFailure)) {
       sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env).catch(handleToolSetupFailure)
       if (sessionTools) plan.env = sessionTools.env
-      plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
+      plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: sessionPermissionPreset, tempReviewer: Boolean(tab.tempReviewer) }, bundledPrWorkflows())
       if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, { ...tab, sessionPermissionPreset }, plan.env)
     }
     if (desktopEnvironment) plan.env = desktopEnvironment
@@ -16447,6 +16497,7 @@ ipcMain.handle('desktop:task-create', (event,tabId:unknown,title:unknown,replace
   const tab=tabsState.tabs.find(tab=>tab.id===tabId),store=workflows()
   if(!tab?.lastSessionId||!store)throw new Error('Open a known session before tracking it')
   if(tab.cli)throw new Error(`Tasks track Copilot sessions; this one runs ${sessionCliLabel(tab.cli)}.`)
+  if (!isTaskConversation(tab)) throw new Error('Choose a local Copilot conversation to track.')
   const recipient=managedTabs.get(tabId)?.session
   const verifiedIdle=recipient?.sessionBindingReady&&recipient.bindingDiagnostic.kind==='bound'&&recipient.bindingDiagnostic.sessionId===tab.lastSessionId&&recipient.lastSessionId===tab.lastSessionId&&recipient.activity==='idle'
   // Adoption is bookkeeping. Replacement additionally requires proof that no old worker/input is in flight.
@@ -16456,7 +16507,7 @@ ipcMain.handle('desktop:task-create', (event,tabId:unknown,title:unknown,replace
   if(Boolean(previous)!==replace)throw new Error('Task state changed; refresh the task list')
   store.manual(tab.lastSessionId,tab.workspaceProfileId,title,replace,taskContext(tab))
   if(previous)for(const grant of followupViews().filter(g=>g.taskId===previous.id&&g.enabled))followups?.pause(grant.id)
-  workflowNotice=null;broadcastState()
+  taskWarnings.clear(tabId);broadcastState()
 })
 ipcMain.handle('desktop:task-action', (event, id: unknown, action: unknown): void => {
   assertTrustedIpcSender(event)
@@ -16468,13 +16519,16 @@ ipcMain.handle('desktop:task-action', (event, id: unknown, action: unknown): voi
     if(!task||workflowDestinationBlocked(task.sessionId)||[...automaticTurns.values()].some(run=>run.grant.taskId===id))throw new Error('Reconcile active work and handoffs before deleting its task history')
     store.remove(id);broadcastState();return
   }
-  if(action!=='completed'&&action!=='cancelled'){
-    store.manualOutcome(id,action as import('./workflow-types.js').TaskOutcome);broadcastState();return
+  const sessionId = store.sessionIdForTask(id)
+  const finish = action === 'completed' || action === 'cancelled'
+  if (finish) store.finish(id, action)
+  else store.manualOutcome(id, action as import('./workflow-types.js').TaskOutcome)
+  for (const tab of tabsState.tabs) {
+    if (sessionId && tab.lastSessionId === sessionId) taskWarnings.clear(tab.id)
   }
-  store.finish(id, action)
+  if (!finish) { broadcastState(); return }
   for(const run of automaticTurns.values())if(run.grant.taskId===id)interruptAutomatic(run.grant)
   for(const grant of followupViews().filter(g=>g.taskId===id&&g.enabled))followups?.pause(grant.id)
-  workflowNotice = null
   broadcastState()
 })
 ipcMain.handle('desktop:followup-enroll', async(event,taskId:unknown,url:unknown,reviewers:unknown,checks:unknown,completeOnMerge:unknown=false,options:unknown={}):Promise<void>=>{

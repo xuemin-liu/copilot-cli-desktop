@@ -1027,6 +1027,7 @@ export function App(): JSX.Element {
         profiles={state.profiles}
         tabs={state.tabs}
         meetings={state.meetings ?? []}
+        taskWarnings={state.taskWarnings ?? []}
         workflowTasks={state.workflowTasks ?? []}
         tieredReviewDefault={state.tieredReviewDefault}
         tieredReviews={state.tieredReviews}
@@ -1043,6 +1044,7 @@ export function App(): JSX.Element {
         workflowPausedProjects={state.workflowPausedProjects??[]}
         workflowAutomationError={state.workflowAutomationError??null}
         workflowError={state.workflowError ?? null}
+        workflowNotice={state.workflowNotice ?? null}
         workflowDeliveries={state.workflowDeliveries ?? []}
         workflowDeliveryError={state.workflowDeliveryError ?? null}
         installedCliVersion={state.resolution?.version ?? null}

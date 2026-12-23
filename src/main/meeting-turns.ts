@@ -241,7 +241,7 @@ export class MeetingTurnReader {
    * Returns the prompt when the record is a new one, so joins can be read from what the person typed. History read when the
    * session (re)starts is not `live`: it only tells the usage so far, never a prompt to act on.
    */
-  consume(line: string, live = true, recordEnd: number | null = null): PromptSeen | null {
+  consume(line: string, live = true, recordEnd: number | null = null, onMalformedPrompt?: () => void): PromptSeen | null {
     let record: TurnRecord
     try { record = JSON.parse(line) } catch { return null }
     if (!record || typeof record !== 'object' || record.agentId || record.data?.parentToolCallId) return null
@@ -259,7 +259,10 @@ export class MeetingTurnReader {
     }
     if (!live) return null
     if (record.type === 'user.message') {
-      if (typeof data.content !== 'string') return null
+      if (typeof data.content !== 'string') {
+        onMalformedPrompt?.()
+        return null
+      }
       const exact = this.expectedExact
       const matched = this.matchesExpected(data.content)
       const confirmedDeliveryId = matched ? this.expectedDeliveryId : null
