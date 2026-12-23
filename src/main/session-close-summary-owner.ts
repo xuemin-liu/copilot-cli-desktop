@@ -3,6 +3,7 @@ import { readdir, readFile, readlink, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { antigravityDataRoot, codexSessionsRoot } from './agent-cli.js'
+import { codexOwnerIds } from './codex-rollout.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { ownedProcessIds } from './process-tree.js'
 import { windowsOwnedStoreIds } from './session-close-summary-windows.js'
@@ -34,8 +35,8 @@ export function storedId(cli: StoreCli, root: string, file: string, platform = p
   return isForkSessionId(sessionId) ? sessionId.toLowerCase() : null
 }
 
-async function linuxOwnedStores(pids: readonly number[], identify: (path: string) => string | null, signal?: AbortSignal): Promise<Set<string>> {
-  const ids = new Set<string>()
+async function linuxOwnedStores(pids: readonly number[], identify: (path: string) => string | null, signal?: AbortSignal): Promise<Map<string, string>> {
+  const stores = new Map<string, string>()
   for (const pid of pids) {
     const folder = join('/proc', String(pid))
     const descriptors = await readdir(join(folder, 'fd')).catch((error: NodeJS.ErrnoException) => {
@@ -51,27 +52,28 @@ async function linuxOwnedStores(pids: readonly number[], identify: (path: string
       if (!id) continue
       const info = await readFile(join(folder, 'fdinfo', descriptor), 'utf8').catch(() => '')
       const mode = Number.parseInt(/^flags:\s*([0-7]+)$/m.exec(info)?.[1] ?? '0', 8) & 3
-      if ((mode === 1 || mode === 2) && await readlink(file).catch(() => '') === target) ids.add(id)
+      if ((mode === 1 || mode === 2) && await readlink(file).catch(() => '') === target) stores.set(target, id)
     }
   }
-  return ids
+  return stores
 }
 
-async function macOwnedStores(pids: readonly number[], identify: (path: string) => string | null, signal?: AbortSignal): Promise<Set<string>> {
+async function macOwnedStores(pids: readonly number[], identify: (path: string) => string | null, signal?: AbortSignal): Promise<Map<string, string>> {
   const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-p', pids.join(','), '-F0fan'], {
     timeout: 2_000, maxBuffer: 1024 * 1024, ...(signal ? { signal } : {}),
   })
-  const ids = new Set<string>()
+  const stores = new Map<string, string>()
   let writable = false
   for (const field of stdout.split('\0')) {
     const value = field.replace(/^\n/, '')
     if (value.startsWith('f') || value.startsWith('p')) writable = false
     if (value === 'aw' || value === 'au') writable = true
     if (!writable || !value.startsWith('n')) continue
-    const id = identify(value.slice(1))
-    if (id) ids.add(id)
+    const path = value.slice(1)
+    const id = identify(path)
+    if (id) stores.set(path, id)
   }
-  return ids
+  return stores
 }
 
 /** Fresh tab discovery only knows the workspace. Confirm the native store is open for writing by this PTY's tree. */
@@ -118,18 +120,19 @@ export async function ownsDiscoveredCloseSummary(
     }
     const identify = (path: string) => storedId(cli, root, path)
     const readOwners = process.platform === 'linux' ? linuxOwnedStores : macOwnedStores
-    let ids = await readOwners([pid], identify, signal)
-    if (ids.size === 0) {
+    let stores = await readOwners([pid], identify, signal)
+    if (stores.size === 0) {
       // The npm launchers can spawn the CLI binary as a child. Prefer the PTY process's own store when present.
       const pids = await ownedProcessIds(pid)
       if (!pids.delete(pid) || pids.size === 0) { report('no-store-handle'); return false }
       if (pids.size > 31) { report('too-many-descendants'); return false }
-      ids = await readOwners([...pids], identify, signal)
+      stores = await readOwners([...pids], identify, signal)
     }
+    const ids = cli === 'codex' ? await codexOwnerIds(stores, signal) : [...new Set(stores.values())]
     signal?.throwIfAborted()
-    if (ids.size === 0) { report('no-store-handle'); return false }
-    if (ids.size > 1) { report('multiple-store-handles'); return false }
-    if (!ids.has(sessionId.toLowerCase())) { report('store-id-mismatch'); return false }
+    if (ids.length === 0) { report('no-store-handle'); return false }
+    if (ids.length > 1) { report('multiple-store-handles'); return false }
+    if (ids[0] !== sessionId.toLowerCase()) { report('store-id-mismatch'); return false }
     return true
   } catch {
     report('probe-error')

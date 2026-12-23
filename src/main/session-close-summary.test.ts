@@ -11,6 +11,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
+import { codexOwnerIds } from './codex-rollout.js'
+import { checkSourceOwner } from './switch-history.js'
 import {
   runWindowsStoreProbeWithRetry,
   WindowsProbeError,
@@ -233,6 +235,57 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
   assert.equal(await generateCloseSummary('antigravity', id, launch, signal), null)
 })
 
+const guardianId = '42345678-1234-4234-8234-123456789012'
+const userMeta = { id, session_id: id, source: 'cli', thread_source: 'user' }
+const guardianMeta = {
+  id: guardianId, session_id: id, parent_thread_id: id,
+  source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review',
+}
+
+test('Codex owner proof rejects ambiguous, incomplete and unrelated writable rollouts', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'summary-guardian-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const root = join(cwd, 'user.jsonl')
+  const child = join(cwd, 'guardian.jsonl')
+  const files = new Map([[child, guardianId], [root, id]])
+  const header = (meta: object) => jsonl({ type: 'session_meta', payload: { cwd, ...meta } })
+  await writeFile(root, header(userMeta))
+  const guardian = header(guardianMeta)
+  await writeFile(child, guardian)
+  assert.deepEqual(await codexOwnerIds(files), [id])
+  if (process.platform === 'win32') {
+    await writeFile(child, header({ ...guardianMeta, cwd: '\\\\?\\' + cwd }))
+    assert.deepEqual(await codexOwnerIds(files), [id])
+    await writeFile(child, header({ ...guardianMeta, cwd: cwd.slice(2) }))
+    assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+    await writeFile(child, guardian)
+  }
+  const duplicate = join(cwd, 'duplicate.jsonl')
+  await writeFile(duplicate, guardian)
+  assert.equal((await codexOwnerIds(new Map([...files, [duplicate, guardianId]]))).length, 3)
+  assert.equal((await codexOwnerIds(new Map([[child, guardianId], [duplicate, guardianId]]))).length, 2)
+  for (const invalid of [
+    guardian.trimEnd(), '{broken}\n' + guardian, header({ ...guardianMeta, instructions: 'x'.repeat(256 * 1024) }),
+    header({ ...userMeta, id: guardianId, session_id: guardianId }),
+    ...[
+      { id }, { session_id: guardianId }, { parent_thread_id: guardianId }, { parent_thread_id: null },
+      { source: { subagent: { other: 'worker' } } }, { thread_source: 'user' },
+      { cwd: join(cwd, 'elsewhere') }, { forked_from_id: id },
+    ].map(change => header({ ...guardianMeta, ...change })),
+  ]) {
+    await writeFile(child, invalid)
+    assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+  }
+  await writeFile(child, guardian)
+  for (const change of [{ source: 'exec' }, { thread_source: 'guardian_review' }, { parent_thread_id: guardianId }, { session_id: null }]) {
+    await writeFile(root, header({ ...userMeta, ...change }))
+    assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+  }
+  await writeFile(root, header({ ...userMeta, cwd: '.' }))
+  await writeFile(child, header({ ...guardianMeta, cwd: '.' }))
+  assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+})
+
 test('fresh close summaries verify the writable native store of the PTY process', {
   skip: !['linux', 'darwin', 'win32'].includes(process.platform),
 }, async t => {
@@ -287,6 +340,27 @@ test('fresh close summaries verify the writable native store of the PTY process'
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, outsidePid, env), false)
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, { CODEX_HOME: join(home, 'missing') }), false)
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env, AbortSignal.abort()), false)
+
+  const guardian = join(day, 'rollout-fixture-' + guardianId + '.jsonl')
+  await writeFile(codex, jsonl(
+    { type: 'session_meta', payload: { cwd: home, ...userMeta } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Check this task.' } },
+  ))
+  await writeFile(guardian, jsonl(
+    { type: 'session_meta', payload: { cwd: home, base_instructions: 'x'.repeat(20_000), ...guardianMeta } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Wrong thread.' } },
+  ))
+  const pid = await start('a', guardian, codex, codex)
+  const reasons: string[] = []
+  const verifyStore = (candidate: string) => ownsDiscoveredCloseSummary('codex', candidate, pid, env, undefined, reason => reasons.push(reason))
+  assert.equal(await verifyStore(id), true)
+  assert.equal(await verifyStore(guardianId), false)
+  assert.deepEqual(reasons, ['store-id-mismatch'])
+  const program = { command: 'unused', prefixArgs: [], version: null, cwd: home, env }
+  await checkSourceOwner({ cli: 'codex', id, pid }, program)
+  await assert.rejects(checkSourceOwner({ cli: 'codex', id: guardianId, pid }, program), /verify/)
+  assert.deepEqual(await generateCloseSummary('codex', id, program, new AbortController().signal),
+    { source: 'local', text: 'Check this task.' })
 
   if (process.platform === 'win32') {
     // The npm launcher has no store handles itself. Its child has an append
