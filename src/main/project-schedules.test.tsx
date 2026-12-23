@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createWorkspaceProfile } from './desktop-config.js'
-import { ProjectSchedules, nextDaily, scheduledArgs, type ProjectScheduleInput, type ScheduleHost } from './project-schedules.js'
+import { ProjectSchedules, nextDaily, scheduledArgs, scheduleSessionIds, type ProjectScheduleInput, type ScheduleHost } from './project-schedules.js'
 import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
 import { scheduledProfile } from './project-schedule-policy.js'
 import { ScheduleDialog } from '../renderer/components/ProjectSchedules.js'
@@ -219,6 +219,46 @@ test('a missed day cannot evict the previous session before the daily busy check
   assert.equal(row.history[0]?.result, 'Previous session still busy or idle state unknown')
   assert.equal(row.history[1]?.result, 'Missed time')
   assert.equal(row.next, Date.parse('2026-12-23T09:00+14:00'))
+})
+
+test('a restored daily session stays identifiable after a missed day trims history and SQLite reopens', async t => {
+  restoreZoneAfter(t)
+  const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
+  const file = join(dir, 'history.sqlite')
+  const first = Date.parse('2026-12-01T09:00-10:00')
+  const nine = Date.parse('2026-12-22T09:00+14:00')
+  const history = Array.from({ length: 20 }, (_, i) => ({
+    id: String(i), at: first + (19 - i) * 86400000,
+    ...(i === 19 ? { result: 'Session opened', sessionId: 'restored' } : { result: 'Automatic work paused' }),
+  }))
+  const db = new DatabaseSync(file)
+  db.exec('CREATE TABLE schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+  const legacy = { ...daily, id: 'schedule', status: 'active', next: nine, history }
+  db.prepare('INSERT INTO schedules VALUES (?, ?)').run(legacy.id, JSON.stringify(legacy))
+  db.close()
+
+  process.env.TZ = 'Pacific/Honolulu'
+  const initial = new ProjectSchedules(file, host)
+  process.env.TZ = 'Pacific/Kiritimati'
+  await initial.tick(nine - 1000)
+  assert.equal(initial.list()[0]!.history[0]?.result, 'Missed time')
+  assert.ok(initial.list()[0]!.history.every(run => !run.sessionId))
+  initial.close()
+
+  let busy = true, launches = 0
+  const reopened = new ProjectSchedules(file, {
+    ...host, busy: row => busy && scheduleSessionIds(row).includes('restored'),
+    launch: async () => { launches++; return 'new-session' },
+  })
+  t.after(() => { reopened.close(); rmSync(dir, { recursive: true, force: true }) })
+  await reopened.tick(nine)
+  assert.equal(launches, 0)
+  assert.equal(reopened.list()[0]!.history[0]?.result, 'Previous session still busy or idle state unknown')
+  busy = false
+  await reopened.tick(nine + 86400000)
+  assert.equal(launches, 1)
+  assert.deepEqual(scheduleSessionIds(reopened.list()[0]!), ['new-session'])
+  assert.equal(reopened.list()[0]!.history.length, 20)
 })
 
 test('resuming a daily schedule compares the current local deadline before skipping', t => {

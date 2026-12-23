@@ -20,11 +20,19 @@ export interface ProjectSchedule extends ProjectScheduleInput {
   next: number | null
   // Local calendar date encoded as UTC midnight, paired with the instant it resolved to.
   dailySlot?: { date: number; at: number }
+  // The last known daily session can outlive all 20 displayed history entries.
+  lastSessionId?: string
   status: 'active' | 'paused' | 'held' | 'finished' | 'launching'
   history: LaunchRecord[]
 }
 
 export class LaunchBlocked extends Error {}
+
+export function scheduleSessionIds(row: ProjectSchedule): string[] {
+  const ids = row.history.flatMap(run => run.sessionId ?? [])
+  if (row.lastSessionId && !ids.includes(row.lastSessionId)) ids.push(row.lastSessionId)
+  return ids
+}
 
 export function scheduledArgs(cli: SessionCli, occurrence: string, text: string, file: string): string[] {
   return interactivePromptArgs(cli, '[Copilot CLI Desktop · scheduled · ' + occurrence + ']\n' + text, file)
@@ -146,6 +154,11 @@ export class ProjectSchedules {
         // Leave unreadable records on disk, outside the timer and the schedule dialog.
         if (typeof stored?.id !== 'string' || !stored.id || stored.id !== record.id) continue
         if (!stored.timing || typeof stored.timing !== 'object') continue
+        // An older writer may have recorded a newer session only in history.
+        if (stored.timing.kind === 'daily' && Array.isArray(stored.history)) {
+          const latest = stored.history.find(run => run?.sessionId)?.sessionId
+          if (latest) stored.lastSessionId = latest
+        }
         const row = resolveDaily(stored) ?? stored
         if (row.status === 'launching') {
           row.history[0]!.result = 'Launch uncertain after interruption. Check sessions before retrying.'
@@ -247,7 +260,9 @@ export class ProjectSchedules {
         }
         if (this.closed) return
         if (this.rows.get(row.id) === claim) {
-          this.save({ ...claim, status, history: [result, ...history.slice(1)] })
+          const completed = { ...claim, status, history: [result, ...history.slice(1)] }
+          if (row.timing.kind === 'daily' && result.sessionId) completed.lastSessionId = result.sessionId
+          this.save(completed)
           this.host.changed()
         }
         // Re-read wall time and availability on the next tick after asynchronous preparation.

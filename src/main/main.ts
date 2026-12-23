@@ -49,7 +49,7 @@ import { stopWindowsCloseSummaryProbes } from './session-close-summary-windows.j
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
-import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
+import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
 import { deliveryProfile, deliveryPrompt, deliveryScope, validDelivery, validateDeliveryModel, type IssueDelivery } from './automation-delivery.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
@@ -5950,7 +5950,7 @@ function projectTarget(id: string, cli: SessionCli) {
 }
 
 function previousRunBusy(row: ProjectSchedule): boolean {
-  const known = row.history.flatMap(run => run.sessionId ?? [])
+  const known = scheduleSessionIds(row)
   return tabsState.tabs.some(tab => {
     if (tab.workspaceProfileId !== row.projectId || (tab.cli ?? 'copilot') !== row.cli) return false
     if (tab.status === 'completed' || tab.status === 'crashed' || tab.status === 'dormant') return false
