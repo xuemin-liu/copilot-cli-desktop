@@ -1,4 +1,4 @@
-import { GitHistory } from './GitHistory.js'
+import { GitHistory, type HistoryNavigation } from './GitHistory.js'
 import { GitTurns } from './GitTurns.js'
 import { GitOutput } from './GitOutput.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -900,6 +900,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [selectionKey])
   const [tab, setTab] = useState<Tab>('changes')
   const [overviewOpen, setOverviewOpen] = useState(false)
+  const history = useRef<HistoryNavigation | null>(null)
   const [picked, setSelection] = useState<Selection | null>(null)
   const [filter, setFilter] = useState<{ repoId: string; value: string } | null>(null)
   const [marked, setMarks] = useState<(Marks & { repoId: string }) | null>(null)
@@ -1001,8 +1002,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const showOverview = canShowOverview && overviewOpen && operation === null
 
   useEffect(() => {
-    if (!canShowOverview) setOverviewOpen(false)
-  }, [canShowOverview])
+    // A released WSL subscription has no view until the next scan.
+    if (!canShowOverview && (!wsl || view)) setOverviewOpen(false)
+  }, [canShowOverview, wsl, view])
+  useEffect(() => {
+    if (tab !== 'history') history.current = null
+  }, [tab])
   useEffect(() => {
     setOverviewOpen(false)
   }, [profileId, selectionKey])
@@ -2062,6 +2067,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
               {!wsl && tab === 'turns' && <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={`${repo.generation}:${repo.contentStamp ?? ""}`} />}
 
               {tab === 'history' && <GitHistory key={JSON.stringify([profileId, repo.id, repo.headOid])}
+                {...(wsl ? { history, scope: JSON.stringify([selectionKey, stateKey, repo.headOid]) } : {})}
                 profileId={profileId} repoId={repo.id} headOid={repo.headOid} />}
             </>
           )}

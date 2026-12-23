@@ -1677,6 +1677,39 @@ ${point.missing}`)
       await clickByText('.git-group[aria-label="Untracked"] button', 'Stage shown')
       await until('document.querySelectorAll(".git-group[aria-label=Staged] .git-entry").length === 2', 'stage fresh matching entries')
       assert.deepEqual(git(alpha, 'diff', '--cached', '--name-only').trim().split(/\r?\n/).sort(), ['b.txt', 'new.txt', 'new2.txt'])
+
+      const hide = async () => {
+        await ui('window.__setTool("browser")')
+        await waitFor(() => !service.hasSubscribers(), 'unsubscribe while reading')
+      }
+      await click('.git-overview-toggle')
+      const overview = 'document.querySelectorAll(".git-overview-row").length === 4 && !document.querySelector(".git-repo-view")'
+      await until(overview, 'read-only overview')
+      await hide()
+      await ui('window.__setTool("git")')
+      await until(overview, 'restore read-only overview')
+      await click('.git-overview-toggle')
+      await chooseRepo('delta')
+      await until('!!document.querySelector(".git-tabs")', 'delta ready')
+      await clickByText('.git-tabs button', 'History')
+      for (const count of [50, 100]) {
+        await until('document.querySelectorAll(".git-log li").length === ' + count, 'history page')
+        await click('.git-history > button')
+      }
+      await until('document.querySelectorAll(".git-log li").length === 120', 'third page')
+      await click('.git-log li:last-child .git-log-subject')
+      await until('!!document.querySelector(".git-commit-file")', 'root commit files')
+      await clickByText('.git-commit-file', 'base.txt')
+      const patch = 'document.querySelectorAll(".git-log li").length === 120 && document.querySelector(".git-commit-details .git-diff")?.innerText.includes("base")'
+      await until(patch, 'open third-page patch')
+      await hide()
+      await ui('window.__setTool("git")')
+      await until(patch, 'restore third-page patch')
+      await hide()
+      git(delta, 'commit', '-qm', 'New tip')
+      await ui('window.__setTool("git")')
+      await until('document.querySelector(".git-log-subject")?.textContent === "New tip" && document.querySelectorAll(".git-log li").length === 50', 'new tip resets history')
+      assert.equal(await ui('!!document.querySelector(".git-commit-details")'), false)
     }
 
     async function checkSubscriptionRecovery() {
