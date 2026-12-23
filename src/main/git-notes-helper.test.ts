@@ -9,7 +9,7 @@ import test from 'node:test'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { composeAddDiffNotesPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
-import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, handleGitNotesHttpRequest, readBoundedStdin, type BoundedStdinStream } from './git-notes-helper.js'
+import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
 import { parseSessionCommand } from './wsl-session-command.js'
@@ -197,7 +197,20 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   assert.match(out.win, /powershell\.exe.*COPILOT_DESKTOP_GIT_NOTES_HELPER/)
   assert.match(out.wsl, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
   assert.match(out.fallback, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
+  for (const prompt of [out.win, out.wsl, out.fallback]) {
+    assert.ok(prompt.length <= 11_000)
+    assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
+    assert.match(prompt, /up to 50 notes per `add` call/i)
+    assert.match(prompt, /Do NOT collapse multiple changes into a single file-wide summary note/i)
+    assert.match(prompt, /side: "old"` only for deleted `old:<line>` lines/i)
+  }
   assert.match(GIT_NOTES_HELPER_SH, /gsub\(\/\\\\\/, "&&"\)/)
+  const hostGuide = gitNotesInstructions('linux')
+  assert.match(hostGuide, /"action":"add"/)
+  assert.match(hostGuide, /up to 50 notes/i)
+  assert.match(hostGuide, /"startLine":12.*"startLine":42/)
+  assert.match(WSL_GIT_NOTES_GUIDE, /up to 50 notes/i)
+  assert.match(WSL_GIT_NOTES_GUIDE, /"startLine":12.*"startLine":42/)
 })
 
 test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-8 responses', { skip: process.platform !== 'win32' }, async () => {

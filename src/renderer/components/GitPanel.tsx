@@ -214,6 +214,59 @@ const matchesGitError = (cause: unknown, message: string): boolean => {
 const retryGitMessage = 'The Git panel lost its connection. Use Rescan repositories to reconnect.'
 
 /** Shared subscription lifecycle for `useGitProject`, exported for deterministic unit testing. */
+export type GitNoteAskOutcome =
+  | { result: 'sent'; questionId: string }
+  | { result: 'pasted'; questionId: string }
+  | { result: 'paste'; questionId: string; prompt: string }
+  | { result: 'refused'; message: string }
+
+/** Apply a `desktop:git-notes-ask` outcome without ever double-pasting on `'pasted'` and always clearing stale cursor selection. */
+export async function applyGitNoteAskOutcome(
+  outcome: GitNoteAskOutcome,
+  targetTitle: string,
+  actions: {
+    paste(prompt: string): Promise<boolean>
+    deleteQuestion(questionId: string): Promise<void>
+    clearCursor(): void
+    reloadNotes(): void
+    setNotice(message: string): void
+    setError(message: string): void
+    reportError(cause: unknown): void
+  },
+): Promise<boolean> {
+  if (outcome.result === 'refused') {
+    actions.setError(outcome.message)
+    return false
+  }
+  if (outcome.result === 'sent') {
+    actions.clearCursor()
+    actions.reloadNotes()
+    actions.setNotice(`Sent your question to “${targetTitle}”. The reply will appear on this note.`)
+    return true
+  }
+  if (outcome.result === 'pasted') {
+    actions.clearCursor()
+    actions.reloadNotes()
+    actions.setNotice(`Question added to the prompt box of “${targetTitle}”. Inspect the terminal and press Enter to send; the reply will appear on this note.`)
+    return true
+  }
+  let pasted = false
+  try {
+    pasted = await actions.paste(outcome.prompt)
+  } catch (cause) {
+    await actions.deleteQuestion(outcome.questionId).catch(() => undefined)
+    actions.reportError(cause)
+    return false
+  }
+  if (!pasted) {
+    await actions.deleteQuestion(outcome.questionId).catch(() => undefined)
+    return false
+  }
+  actions.reloadNotes()
+  actions.setNotice(`Question added to the prompt box of “${targetTitle}”. Press Enter to send; the reply will appear on this note.`)
+  return true
+}
+
 export function acquireGitProjectSubscription(
   profileId: string,
   ipc: GitPanelIpcClient,
@@ -1214,34 +1267,22 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     const repoIdNow = repo.id
     const pathNow = selection.path
     const stagedNow = selection.staged
+    const cursorIdNow = cursor?.id
     try {
       const outcome = await window.copilotDesktop.gitNotesAsk(
         profileId, repoIdNow, pathNow, stagedNow, wholeFile, noteId, promptTarget.id, question,
       )
-      if (outcome.result === 'refused') {
-        updateFeedback(repoIdNow, { area: 'diff', error: outcome.message })
-        return false
-      }
-      if (outcome.result === 'sent') {
-        setNotesReload(count => count + 1)
-        updateFeedback(repoIdNow, { area: 'diff', notice: `Sent your question to “${promptTarget.title}”. The reply will appear on this note.` })
-        return true
-      }
-      let pasted = false
-      try {
-        pasted = await pasteContext(promptTarget.id, outcome.prompt, 'diff')
-      } catch (cause) {
-        await window.copilotDesktop.gitNotesDeleteQuestion?.(profileId, repoIdNow, pathNow, stagedNow, noteId, outcome.questionId).catch(() => undefined)
-        reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff')
-        return false
-      }
-      if (!pasted) {
-        await window.copilotDesktop.gitNotesDeleteQuestion?.(profileId, repoIdNow, pathNow, stagedNow, noteId, outcome.questionId).catch(() => undefined)
-        return false
-      }
-      setNotesReload(count => count + 1)
-      updateFeedback(repoIdNow, { area: 'diff', notice: `Question added to the prompt box of “${promptTarget.title}”. Press Enter to send; the reply will appear on this note.` })
-      return true
+      return await applyGitNoteAskOutcome(outcome, promptTarget.title, {
+        paste: prompt => pasteContext(promptTarget.id, prompt, 'diff'),
+        deleteQuestion: async questionId => {
+          await window.copilotDesktop.gitNotesDeleteQuestion?.(profileId, repoIdNow, pathNow, stagedNow, noteId, questionId)
+        },
+        clearCursor: () => setCursor(current => current?.id === cursorIdNow ? null : current),
+        reloadNotes: () => setNotesReload(count => count + 1),
+        setNotice: notice => updateFeedback(repoIdNow, { area: 'diff', notice }),
+        setError: error => updateFeedback(repoIdNow, { area: 'diff', error }),
+        reportError: cause => reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff'),
+      })
     } catch (cause) {
       reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff')
       return false

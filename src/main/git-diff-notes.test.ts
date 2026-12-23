@@ -787,3 +787,48 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('single add call persists multiple non-overlapping notes across multiple hunks while skipping intra-batch overlaps', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-multi-hunk-'))
+  try {
+    const fx = makeFixture(dir)
+    const multiHunkDiff = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,3 +1,3 @@',
+      ' const a = 1',
+      '-const b = 2',
+      '+const b = guardInput()',
+      ' const c = 3',
+      '@@ -20,2 +20,4 @@',
+      ' const x = 10',
+      '+const y = retryFetch()',
+      '+const z = logResult(y)',
+      ' const w = 30',
+    ].join('\n')
+    fx.setDiff(multiHunkDiff)
+    fx.service.reportDiffContext(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    })
+    const cur = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string }
+    const res = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add',
+      contextId: cur.contextId,
+      notes: [
+        { side: 'new', startLine: 2, endLine: 2, title: 'Hunk 1', body: 'Guards invalid input' },
+        { side: 'old', startLine: 2, endLine: 2, title: 'Deleted line', body: 'Old static assignment removed' },
+        { side: 'new', startLine: 21, endLine: 22, title: 'Hunk 2', body: 'Retries transient fetch and logs' },
+        { side: 'new', startLine: 22, endLine: 22, title: 'Overlap', body: 'Should be skipped as already-noted' },
+      ],
+    }) as { added: Array<{ title?: string; side: string; startLine: number; endLine: number }>; skipped: Array<{ reason: string }> }
+    assert.equal(res.added.length, 3)
+    assert.equal(res.skipped.length, 1)
+    assert.equal(res.skipped[0]!.reason, 'already-noted')
+    const persisted = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+    assert.equal(persisted.notes.length, 3)
+    assert.deepEqual(persisted.notes.map(n => n.title), ['Hunk 1', 'Deleted line', 'Hunk 2'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
