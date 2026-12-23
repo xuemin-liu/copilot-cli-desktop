@@ -175,6 +175,7 @@ import { collectionAliases, editCollections, resolveMembers, type CollectionActi
 import type { FileQuote } from './source-selection.js'
 import { fileOpenable, normalizeRelativePath, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
 import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
+import { copyWorkspaceFile } from './file-clipboard.js'
 import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
@@ -17562,7 +17563,7 @@ async function fileRoots(profile: WorkspaceProfile, hints: readonly (string | nu
   // A worktree inside the project folder is its own root, so it is tried before the project.
   return [...roots, profile.path]
 }
-async function trustedFile(profileId: unknown, toolTabId: unknown): Promise<{ file: ToolFile; trusted: boolean; guest?: WslLocation }> {
+async function trustedFile(profileId: unknown, toolTabId: unknown): Promise<{ file: ToolFile; trusted: boolean; workspace?: boolean; guest?: WslLocation }> {
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
   const profile = desktopConfig.profiles.find(item => item.id === profileId)
   if (!profile) throw new Error('The workspace is unavailable')
@@ -17583,7 +17584,7 @@ async function trustedFile(profileId: unknown, toolTabId: unknown): Promise<{ fi
   // the read then uses that approved folder, never the saved spelling: on a file system that tells names apart by case,
   // a saved path can come to name another folder than the one it was saved for.
   for (const root of await fileRoots(profile, [saved.root])) {
-    if (await isSameFolder(saved.root, root)) return { file: { ...saved, root }, trusted: true }
+    if (await isSameFolder(saved.root, root)) return { file: { ...saved, root }, trusted: true, workspace: true }
   }
   // A file opened from outside the workspace keeps its own folder as its root. It is read only while the setting that
   // allowed it is still on: turning the setting off closes that door for tabs already open too.
@@ -17949,12 +17950,17 @@ ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: st
 
 ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown): Promise<FileViewResult> => {
   assertFileTabSender(event, profileId, toolTabId)
-  const { file, trusted, guest } = await trustedFile(profileId, toolTabId)
+  const { file, trusted, guest, workspace } = await trustedFile(profileId, toolTabId)
   const revision = typeof known === 'string' && known.length <= 64 ? known : null
   // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
   if (guest && typeof profileId === 'string') return wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: revision })
   if (!trusted) return { status: 'root-missing' }
-  return readFileView(file.root, file.path, revision)
+  const result = await readFileView(file.root, file.path, revision)
+  // Workspace membership can change independently of the file. Keep the viewer's cached bytes and zoom.
+  if (result.status === 'ok' || result.status === 'unchanged') {
+    result.copyable = Boolean(workspace && (await workspaceFolderEntry(file.root, file.path, 'file')).ok)
+  }
+  return result
 })
 let openingEmailAttachment = false
 ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: unknown, toolTabId: unknown, digest: unknown, index: unknown): Promise<void> => {
@@ -17996,19 +18002,62 @@ ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null, event.sender.id)
 })
-ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown): Promise<void> => {
+function fileCopySelection(event: IpcMainInvokeEvent, profileId: string, id: string) {
+  assertFileTabSender(event, profileId, id)
+  const profile = desktopConfig.profiles.find(item => item.id === profileId)
+  const { root, path } = projectTools().fileTab(profileId, id)
+  // Reject guests before trustedFile can ask Linux about a worktree.
+  if (!profile || profile.wsl || root.startsWith('wsl:')) throw new Error('Copy file is only available for local workspace files.')
+  const detached = toolWindows.forSender(event.sender)
+  if (detached) {
+    if (detached.kind !== 'file' || detached.profileId !== profileId || detached.tabId !== id) throw new Error('Select the file again.')
+    return { root, path, project: profile.path, selection: null }
+  }
+  const actor = panelActor(event, profileId)
+  if (!actor && desktopConfig.activeProfileId !== profileId) throw new Error('Select the file again.')
+  return { root, path, project: profile.path, selection: projectTools().workspaceFolderSelection(profileId, id, 'file', actor?.ownerId) }
+}
+
+// The clipboard is shared by all File windows. A later copy supersedes an older one still checking the disk.
+let fileCopyRequest = 0
+ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown, revision: unknown): Promise<void> => {
   assertFileTabSender(event, profileId, toolTabId)
+  const request = command === 'copy-file' || command === 'copy-path' ? ++fileCopyRequest : null
+  const assertLatest = () => {
+    if (request !== fileCopyRequest) throw new Error('A newer copy replaced this request.')
+  }
+  if (command === 'copy-file') {
+    if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof revision !== 'string' || revision.length !== 64) throw new Error('Reload the file and try again.')
+    const before = fileCopySelection(event, profileId, toolTabId)
+    const assertCurrent = () => {
+      assertLatest()
+      const now = fileCopySelection(event, profileId, toolTabId)
+      if (now.root !== before.root || now.path !== before.path || now.project !== before.project
+        || now.selection?.owner !== before.selection?.owner || now.selection?.selectionRevision !== before.selection?.selectionRevision
+        || now.selection?.openRevision !== before.selection?.openRevision) throw new Error('Select the file again.')
+    }
+    const { file, workspace } = await trustedFile(profileId, toolTabId)
+    if (!workspace) throw new Error('Copy file is only available for local workspace files.')
+    return copyWorkspaceFile(file.root, file.path, revision, async () => {
+      assertCurrent()
+      const current = await trustedFile(profileId, toolTabId)
+      if (!current.workspace || current.file.root !== file.root || current.file.path !== file.path) throw new Error('Select the file again.')
+    }, assertCurrent)
+  }
   const { file, trusted, guest } = await trustedFile(profileId, toolTabId)
   if (guest) {
     if (command !== 'copy-path') throw new Error('Open this file from the Linux terminal.')
-    clipboard.writeText(posix.join(guest.root, file.path))
+    assertLatest()
+    await clipboard.writeText(posix.join(guest.root, file.path))
     return
   }
   const resolved = trusted ? await resolveInRoot(file.root, file.path) : null
   if (!resolved?.ok) throw new Error('The file is no longer available')
   if (command === 'reveal') shell.showItemInFolder(resolved.absolute)
-  else if (command === 'copy-path') clipboard.writeText(resolved.absolute)
-  else if (command === 'open') {
+  else if (command === 'copy-path') {
+    assertLatest()
+    await clipboard.writeText(resolved.absolute)
+  } else if (command === 'open') {
     // Only files the panel can show are opened, and never programs or scripts; the panel offers Reveal in folder for the rest.
     const openable = await fileOpenable(file.root, file.path)
     if (!openable) throw new Error('This kind of file is not opened from here. Use Reveal in folder.')

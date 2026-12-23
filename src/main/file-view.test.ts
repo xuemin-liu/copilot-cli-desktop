@@ -124,7 +124,9 @@ test('email view decodes nested MIME, headers, transfer encodings and attachment
     assert.ok(before.status === 'ok' && before.kind === 'eml')
     await writeFile(path, source.replace('YWJj', 'eHl6'))
     await utimes(path, timestamp, timestamp)
-    assert.deepEqual(await readFileView(root, 'message.EML', before.revision), { status: 'unchanged' })
+    const refreshed = await readFileView(root, 'message.EML', before.revision)
+    // On filesystems with coarse change times the old view may still be cached. The digest must protect it either way.
+    assert.ok(refreshed.status === 'unchanged' || (refreshed.status === 'ok' && refreshed.kind === 'eml' && refreshed.digest !== before.digest))
     assert.equal(await readEmailAttachment(root, 'message.EML', before.digest, 0), null, 'same size and time cannot open different attachment bytes')
   } finally { await rm(base, { recursive: true, force: true }) }
 })
@@ -354,7 +356,26 @@ test('the shell gate rejects ambiguous suffixes', () => {
   if (process.platform === 'win32') assert.equal(canOpenWithDefaultApp('notes.msc::$DATA'), false)
 })
 
-test('a text link cannot hide a blocked target even when a rename preserves the file revision', async t => {
+test('a replacement with the same size and timestamp invalidates the displayed file revision', async () => {
+  const { base, root } = await fixture()
+  try {
+    const path = join(root, 'report.txt')
+    const timestamp = new Date('2026-11-28T15:00:00Z')
+    await writeFile(path, 'before')
+    await utimes(path, timestamp, timestamp)
+    const before = await readFileView(root, 'report.txt')
+    assert.ok(before.status === 'ok')
+    await rename(path, path + '.old')
+    await writeFile(path, 'edited')
+    await utimes(path, timestamp, timestamp)
+    const after = await readFileView(root, 'report.txt', before.revision)
+    assert.ok(after.status === 'ok' && after.kind === 'text')
+    assert.equal(after.text, 'edited')
+    assert.notEqual(after.revision, before.revision)
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('a text link cannot hide a blocked target even when a rename preserves size and mtime', async t => {
   const { base, root } = await fixture()
   try {
     const alias = join(root, 'alias.txt')
