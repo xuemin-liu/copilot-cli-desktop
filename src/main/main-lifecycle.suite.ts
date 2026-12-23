@@ -10590,7 +10590,25 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
         assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
         assert.equal(h.spawns.length,0)
       }finally{finish();await updating}
-      await controller.startPreview(controller.previews()[0]!.id)
+      const preview=controller.previews()[0]!.id
+      const retryRefused=async(reason:RegExp)=>{
+        await controller.startPreview(preview)
+        assert.equal(controller.previews()[0]?.state,'preview')
+        assert.match(controller.previews()[0]?.refusal??'',reason)
+        assert.equal(controller.rules()[0]?.launches,0)
+        assert.equal(controller.rules()[0]?.dayLaunches,0)
+        assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
+        assert.equal(h.spawns.length,0)
+      }
+      const config={...DEFAULT_DESKTOP_CONFIG,activeProfileId:profile.id}
+      h.configure({...config,profiles:[{...profile,reviewerOverride:true,reviewerEntries:[]}]},capabilities)
+      await retryRefused(/no reviewers/)
+      h.configure({...config,profiles:[profile]},capabilities)
+      plain(repo,'config','remote.origin.pushurl','https://github.com/owner/repo.git')
+      plain(repo,'config','--add','remote.origin.url','https://github.com/owner/other.git')
+      await retryRefused(/one fetch and one push/)
+      plain(repo,'config','--unset','remote.origin.url','other')
+      await controller.startPreview(preview)
       assert.equal(controller.previews()[0]?.state,'started')
       assert.equal(controller.rules()[0]?.launches,1)
       result={deliveryBranch:controller.previews()[0]!.deliveryBranch!}

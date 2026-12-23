@@ -1700,10 +1700,13 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   }
   const verify = async (cwd:string, branch:string) => {
     await verifyWorkflowCheckout(cwd, {...snapshot, branch}, runner, gitTrustStore())
-    const push = await runner.run({cwd, kind:'read', args:['remote','get-url','--push','--all','origin'], timeoutMs:15_000, maxStdoutBytes:4096})
-    const urls = push.stdout.toString('utf8').trim().split(/\r?\n/)
-    if (push.exitCode !== 0 || push.stdoutTruncated || push.cancelled || push.timedOut ||
-        urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected push destination')
+    // Match native delivery's single fetch and push requirement, even with an explicit pushurl.
+    for (const flags of [[], ['--push']]) {
+      const result = await runner.run({cwd, kind:'read', args:['remote','get-url',...flags,'--all','origin'], timeoutMs:15_000, maxStdoutBytes:4096})
+      const urls = result.stdout.toString('utf8').trim().split(/\r?\n/)
+      if (result.exitCode !== 0 || result.stdoutTruncated || result.cancelled || result.timedOut ||
+          urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected origin destination')
+    }
   }
   // Trust is granted per checkout. A new worktree has no approval for shared Git settings,
   // even if the person already reviewed those settings in the main checkout.
@@ -1712,7 +1715,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   if (!shared) throw new AutomationLaunchRefused('Cannot check the shared Git settings for this project')
   if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
   try { await verify(profile.path, event.branch) }
-  catch { throw new AutomationLaunchRefused('Check Git trust, fetch and push URLs, and the clean, current default branch') }
+  catch { throw new AutomationLaunchRefused('Check Git trust, one fetch and one push URL on origin, and the clean, current default branch') }
   if (cli === 'codex') {
     const args = await otherCliResolution(cli, true)
       .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
@@ -1725,6 +1728,14 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
       throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.')
     }
   }
+  // Meetings use the workspace's full reviewer configuration, including an explicitly empty override.
+  const workspace = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!workspace) throw new AutomationLaunchRefused('Select an existing local workspace')
+  const settings = reviewSettings(workspace)
+  const problem = await meetingPreflight(workspace, false)
+  if (problem) throw new AutomationLaunchRefused(problem)
+  const latest = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!latest || reviewSettings(latest) !== settings) throw new AutomationLaunchRefused('Reviewer settings changed. Try again.')
   if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
   if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
