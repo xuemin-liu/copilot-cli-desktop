@@ -175,7 +175,8 @@ import { collectionAliases, editCollections, resolveMembers, type CollectionActi
 import type { FileQuote } from './source-selection.js'
 import { fileOpenable, normalizeRelativePath, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
 import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
-import { copyWorkspaceFile } from './file-clipboard.js'
+import { copyWorkspaceFile, copyWslFile } from './file-clipboard.js'
+import { validCopySize, wslCopyPath } from './wsl-file-copy.js'
 import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
@@ -17953,7 +17954,17 @@ ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId:
   const { file, trusted, guest, workspace } = await trustedFile(profileId, toolTabId)
   const revision = typeof known === 'string' && known.length <= 64 ? known : null
   // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
-  if (guest && typeof profileId === 'string') return wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: revision })
+  if (guest && typeof profileId === 'string') {
+    const result = await wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: revision })
+    // Use only the existing read and local name checks for the button. No share or distribution probes.
+    const supported = process.platform === 'win32' && !!wslCopyPath(guest, file.path)
+    if (result.status === 'ok') result.copyable = supported && validCopySize(result.size)
+    if (result.status === 'unchanged') {
+      if (supported) delete result.copyable // The displayed revision already includes size.
+      else result.copyable = false
+    }
+    return result
+  }
   if (!trusted) return { status: 'root-missing' }
   const result = await readFileView(file.root, file.path, revision)
   // Workspace membership can change independently of the file. Keep the viewer's cached bytes and zoom.
@@ -18006,16 +18017,17 @@ function fileCopySelection(event: IpcMainInvokeEvent, profileId: string, id: str
   assertFileTabSender(event, profileId, id)
   const profile = desktopConfig.profiles.find(item => item.id === profileId)
   const { root, path } = projectTools().fileTab(profileId, id)
-  // Reject guests before trustedFile can ask Linux about a worktree.
-  if (!profile || profile.wsl || root.startsWith('wsl:')) throw new Error('Copy file is only available for local workspace files.')
+  if (!profile || Boolean(profile.wsl) !== root.startsWith('wsl:')) throw new Error('Select a file in the current local workspace.')
+  const project = profile.wsl ? profile.wsl.name + ':' + wslKey(profile.wsl) : profile.path
+  if (profile.wsl && (process.platform !== 'win32' || !wslKeyRoot(profile.wsl, root))) throw new Error('This WSL file is unavailable.')
   const detached = toolWindows.forSender(event.sender)
   if (detached) {
     if (detached.kind !== 'file' || detached.profileId !== profileId || detached.tabId !== id) throw new Error('Select the file again.')
-    return { root, path, project: profile.path, selection: null }
+    return { root, path, project, selection: null }
   }
   const actor = panelActor(event, profileId)
   if (!actor && desktopConfig.activeProfileId !== profileId) throw new Error('Select the file again.')
-  return { root, path, project: profile.path, selection: projectTools().workspaceFolderSelection(profileId, id, 'file', actor?.ownerId) }
+  return { root, path, project, selection: projectTools().workspaceFolderSelection(profileId, id, 'file', actor?.ownerId) }
 }
 
 // The clipboard is shared by all File windows. A later copy supersedes an older one still checking the disk.
@@ -18036,8 +18048,22 @@ ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTab
         || now.selection?.owner !== before.selection?.owner || now.selection?.selectionRevision !== before.selection?.selectionRevision
         || now.selection?.openRevision !== before.selection?.openRevision) throw new Error('Select the file again.')
     }
-    const { file, workspace } = await trustedFile(profileId, toolTabId)
-    if (!workspace) throw new Error('Copy file is only available for local workspace files.')
+    const { file, workspace, guest } = await trustedFile(profileId, toolTabId)
+    if (guest) {
+      const target = { ...guest }
+      if (!wslCopyPath(target, file.path)) throw new Error('This WSL path cannot be copied to Windows.')
+      return copyWslFile(target, file.path, async () => {
+        assertCurrent()
+        const current = await trustedFile(profileId, toolTabId)
+        if (!current.guest || current.guest.name !== target.name || wslKey(current.guest) !== wslKey(target)
+          || current.file.path !== file.path) throw new Error('Select the WSL file again.')
+        assertCurrent()
+        return wsl.forSession(profileId, target.root).call({ op: 'file-proof', path: file.path, revision })
+      }, assertCurrent)
+    }
+    if (!workspace) throw new Error(file.root.startsWith('wsl:')
+      ? 'The WSL worktree is unavailable. Reopen the file.'
+      : 'Copy file is only available for local workspace files.')
     return copyWorkspaceFile(file.root, file.path, revision, async () => {
       assertCurrent()
       const current = await trustedFile(profileId, toolTabId)

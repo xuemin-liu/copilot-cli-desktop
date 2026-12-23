@@ -347,6 +347,21 @@ test('a read that times out fails alone; its one late answer is dropped and a se
   assert.equal(client.closed, true)
 })
 
+test('a late WSL file proof is discarded without interrupting the workspace', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const proof = client.call({ op: 'file-proof', path: 'file.txt', revision: '0'.repeat(64) })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(proof, WslReadTimeout)
+  const next = client.call({ op: 'clis' })
+  await flush()
+  answer(2, { size: 0, sha256: '0'.repeat(64) })
+  answer(3, [])
+  assert.deepEqual(await next, [])
+  assert.equal(client.closed, false)
+})
+
 test('listing existing worktrees is a read: it times out alone and another request still goes through', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, answer, flush } = await connected(t)
