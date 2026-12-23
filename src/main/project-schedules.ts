@@ -18,6 +18,7 @@ export interface ProjectSchedule extends ProjectScheduleInput {
   snapshot: string
   permissions: string
   next: number | null
+  dailyDate?: number // Local calendar date encoded as UTC midnight, independent of the current zone.
   status: 'active' | 'paused' | 'held' | 'finished' | 'launching'
   history: LaunchRecord[]
 }
@@ -49,19 +50,59 @@ export function nextDaily(time: string, after: number): number {
   return date.getTime()
 }
 
-function advance(row: ProjectSchedule, now: number): number | null {
+const hourMs = 3600000
+const dayMs = 24 * hourMs
+const dailyTime = /^([01]\d|2[0-3]):[0-5]\d$/
+
+function deadline(timing: ProjectScheduleInput['timing'], next: number) {
+  if (timing.kind !== 'daily') return { next }
+  const date = new Date(next)
+  return { next, dailyDate: Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) }
+}
+
+function localDeadline(day: number, time: string): number {
+  const date = new Date(day)
+  return new Date(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(),
+    Number(time.slice(0, 2)), Number(time.slice(3))).getTime()
+}
+
+// Older rows only saved an instant. A move across midnight can change even its local date.
+// Find dates compatible with the original clock time and UTC offsets from -12 to +14 hours.
+function recoverDailyDate(next: number, time: string): number {
+  const midnight = next - Number(time.slice(0, 2)) * hourMs - Number(time.slice(3)) * 60000
+  const first = Math.ceil((midnight - 12 * hourMs) / dayMs) * dayMs
+  const second = first + dayMs
+  if (second <= midnight + 14 * hourMs &&
+      Math.abs(localDeadline(second, time) - next) < Math.abs(localDeadline(first, time) - next)) return second
+  return first
+}
+
+// An unreadable deadline must neither launch nor prevent other schedules from running.
+function resolveDaily(row: ProjectSchedule): ProjectSchedule | null {
+  if (row.timing.kind !== 'daily') return row
+  if (row.next === null || !Number.isSafeInteger(row.next) || !Number.isFinite(new Date(row.next).getTime()) ||
+      typeof row.timing.time !== 'string' || !dailyTime.test(row.timing.time)) return null
+  const date = row.dailyDate
+  const dailyDate = date !== undefined && Number.isSafeInteger(date) && date % dayMs === 0 && Math.abs(date - row.next) < 2 * dayMs
+    ? date : recoverDailyDate(row.next, row.timing.time)
+  const next = localDeadline(dailyDate, row.timing.time)
+  if (!Number.isFinite(next)) return null
+  return next === row.next && dailyDate === date ? row : { ...row, dailyDate, next }
+}
+
+function advance(row: ProjectSchedule, now: number) {
   const timing = row.timing
-  if (timing.kind === 'once') return null
+  if (timing.kind === 'once') return { next: null }
   const due = row.next!
-  if (timing.kind === 'daily') return nextDaily(timing.time, Math.max(due, now))
+  if (timing.kind === 'daily') return deadline(timing, nextDaily(timing.time, Math.max(due, now)))
   const interval = timing.minutes * 60000
-  return due + (1 + Math.max(0, Math.floor((now - due) / interval))) * interval
+  return { next: due + (1 + Math.max(0, Math.floor((now - due) / interval))) * interval }
 }
 
 function first(timing: ProjectScheduleInput['timing'], now: number): number {
   if (timing?.kind === 'once' && Number.isSafeInteger(timing.at) && timing.at > now && timing.at <= 8640000000000000) return timing.at
   if (timing?.kind === 'every' && Number.isInteger(timing.minutes) && timing.minutes >= 15 && timing.minutes <= SCHEDULE_MAX_EVERY_MINUTES) return now + timing.minutes * 60000
-  if (timing?.kind === 'daily' && typeof timing.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(timing.time)) return nextDaily(timing.time, now)
+  if (timing?.kind === 'daily' && typeof timing.time === 'string' && dailyTime.test(timing.time)) return nextDaily(timing.time, now)
   throw new Error('Choose a future time, a daily time or an interval from 15 to 10,080 minutes.')
 }
 
@@ -85,13 +126,17 @@ export class ProjectSchedules {
     try {
       this.db.exec('CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
       for (const record of this.db.prepare('SELECT data FROM schedules').all()) {
-        const row = JSON.parse(String(record.data)) as ProjectSchedule
-        if (row.status === 'launching') {
-          const pending = row.history?.[0]
+        const stored = JSON.parse(String(record.data)) as ProjectSchedule
+        if (stored.status === 'launching') {
+          const pending = stored.history?.[0]
           if (!pending) throw new Error('Missing scheduled launch record.')
           pending.result = 'Launch uncertain after interruption. Check sessions before retrying.'
-          this.save({ ...row, status: 'held' })
-        } else this.rows.set(row.id, row)
+          this.save({ ...(resolveDaily(stored) ?? stored), status: 'held' })
+        } else {
+          const row = resolveDaily(stored)
+          if (row && row !== stored) this.save(row)
+          else this.rows.set(stored.id, stored)
+        }
       }
     } catch (error) {
       this.db.close()
@@ -119,7 +164,7 @@ export class ProjectSchedules {
     const next = first(timing, now)
     const cadence = timing.kind === 'once' ? { kind: timing.kind, at: next }
       : timing.kind === 'daily' ? { kind: timing.kind, time: timing.time } : { kind: timing.kind, minutes: timing.minutes }
-    this.save({ projectId, cli, timing: cadence, text, permissions, snapshot, id: randomUUID(), next, status: 'active', history: [] })
+    this.save({ projectId, cli, timing: cadence, text, permissions, snapshot, id: randomUUID(), ...deadline(timing, next), status: 'active', history: [] })
     this.host.changed()
   }
 
@@ -132,8 +177,10 @@ export class ProjectSchedules {
     } else if (action === 'pause' && row.status === 'active') {
       this.save({ ...row, status: 'paused' })
     } else if (action === 'resume' && (row.status === 'paused' || row.status === 'held')) {
-      if (row.next === null || (row.next <= now && row.timing.kind === 'once')) this.save({ ...row, status: 'held', next: null })
-      else this.save({ ...row, status: 'active', next: row.next <= now ? advance(row, now) : row.next })
+      const resumed = resolveDaily(row)
+      if (!resumed) throw new Error('Invalid daily schedule. Delete it and create a new one.')
+      if (resumed.next === null || (resumed.next <= now && resumed.timing.kind === 'once')) this.save({ ...resumed, status: 'held', next: null })
+      else this.save({ ...resumed, status: 'active', ...(resumed.next <= now ? advance(resumed, now) : {}) })
     } else if (action === 'run' && row.status === 'held' && row.timing.kind === 'once') {
       if (this.host.paused(row.projectId)) throw new Error('Automatic work is paused.')
       this.save({ ...row, status: 'active', next: now })
@@ -145,24 +192,33 @@ export class ProjectSchedules {
     if (this.running || this.closed) return
     this.running = true
     try {
-      for (const row of this.list()) {
-        if (this.closed || this.rows.get(row.id) !== row || row.status !== 'active' || row.next === null || now < row.next) continue
-        const next = advance(row, now)
+      for (const stored of this.list()) {
+        if (this.closed || this.rows.get(stored.id) !== stored || stored.status !== 'active') continue
+        const row = resolveDaily(stored)
+        if (!row || row.next === null) continue
+        if (now < row.next) {
+          if (row !== stored) {
+            this.save(row)
+            this.host.changed()
+          }
+          continue
+        }
+        const upcoming = advance(row, now)
         const skip = now - row.next > SCHEDULE_LATE_MS ? 'Missed time'
           : this.host.paused(row.projectId) ? 'Automatic work paused'
           : this.host.busy(row) ? 'Previous session still busy or idle state unknown' : null
         const run: LaunchRecord = { id: randomUUID(), at: now, result: skip ?? 'Launching' }
         const history = [run, ...row.history].slice(0, SCHEDULE_KEPT_OCCURRENCES)
         if (skip) {
-          this.save({ ...row, next, history, status: next === null ? 'held' : 'active' })
+          this.save({ ...row, ...upcoming, history, status: upcoming.next === null ? 'held' : 'active' })
           this.host.changed()
           continue
         }
-        const claim: ProjectSchedule = { ...row, next, history, status: 'launching' }
+        const claim: ProjectSchedule = { ...row, ...upcoming, history, status: 'launching' }
         this.save(claim)
         this.host.changed()
         const current = () => !this.closed && this.rows.get(row.id) === claim && !this.host.paused(row.projectId)
-        let status: ProjectSchedule['status'] = next === null ? 'finished' : 'active'
+        let status: ProjectSchedule['status'] = upcoming.next === null ? 'finished' : 'active'
         let result: LaunchRecord
         try {
           const sessionId = await this.host.launch(claim, run.id, current)

@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -15,6 +15,7 @@ const input: ProjectScheduleInput = { projectId: 'project', cli: 'codex', timing
 const host: ScheduleHost = { paused: () => false, busy: () => false, launch: async () => 'session', changed: () => {} }
 const interval = 15 * 60000
 const repeat: ProjectScheduleInput = { ...input, timing: { kind: 'every', minutes: 15 } }
+const daily: ProjectScheduleInput = { ...input, timing: { kind: 'daily', time: '09:00' } }
 
 test('initial prompts cannot become options, Desktop worktrees or CLI subcommands', () => {
   for (const cli of SESSION_CLIS) {
@@ -119,6 +120,146 @@ test('reopened SQLite holds an interrupted claim and never automatically replays
   assert.equal(recovered.list()[0]?.status, 'held')
   assert.match(recovered.list()[0]!.history[0]!.result, /uncertain/)
   recovered.close()
+})
+
+function restoreZoneAfter(t: TestContext) {
+  const tz = process.env.TZ
+  t.after(() => { if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz })
+}
+
+test('daily launch follows local time after moving west and consumes the date only once', async t => {
+  restoreZoneAfter(t)
+  let calls = 0, changes = 0
+  const store = new ProjectSchedules(':memory:', { ...host, launch: async () => { calls++; return null }, changed: () => { changes++ } })
+  t.after(() => store.close())
+  process.env.TZ = 'America/New_York'
+  store.create(daily, '', '', Date.parse('2026-12-22T07:00-05:00'))
+  process.env.TZ = 'America/Chicago'
+  const nine = Date.parse('2026-12-22T09:00-06:00')
+  await store.tick(Date.parse('2026-12-22T08:00-06:00'))
+  await store.tick(nine - 1)
+  assert.equal(calls, 0)
+  assert.equal(changes, 2)
+  assert.deepEqual(store.list()[0]!.history, [])
+  assert.equal(store.list()[0]!.next, nine)
+  await store.tick(nine)
+  await store.tick(nine + 1000)
+  assert.equal(calls, 1)
+  assert.equal(store.list()[0]!.history.length, 1)
+  assert.equal(store.list()[0]!.next, Date.parse('2026-12-23T09:00-06:00'))
+})
+
+test('moving east uses the earlier local deadline for both the grace period and missed slots', async t => {
+  restoreZoneAfter(t)
+  for (const delay of [120000, 120001]) {
+    let changes = 0
+    const store = new ProjectSchedules(':memory:', { ...host, changed: () => { changes++ } })
+    t.after(() => store.close())
+    process.env.TZ = 'America/Chicago'
+    store.create(daily, '', '', Date.parse('2026-12-22T07:00-06:00'))
+    process.env.TZ = 'America/New_York'
+    await store.tick(Date.parse('2026-12-22T09:00-05:00') + delay)
+    assert.equal(store.list()[0]!.history[0]?.result, delay === 120000 ? 'Session opened' : 'Missed time')
+    assert.equal(changes, delay === 120000 ? 3 : 2)
+    process.env.TZ = 'America/Chicago'
+    await store.tick(Date.parse('2026-12-22T09:00-06:00'))
+    assert.equal(store.list()[0]!.history.length, 1)
+    assert.equal(store.list()[0]!.next, Date.parse('2026-12-23T09:00-06:00'))
+  }
+})
+
+test('resuming a daily schedule compares the current local deadline before skipping', t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'America/New_York'
+  const store = new ProjectSchedules(':memory:', host)
+  t.after(() => store.close())
+  store.create(daily, '', '', Date.parse('2026-12-22T07:00-05:00'))
+  const { id } = store.list()[0]!
+  store.action(id, 'pause')
+  const now = Date.parse('2026-12-22T08:30-06:00')
+  process.env.TZ = 'America/Chicago'
+  store.action(id, 'resume', now)
+  assert.equal(store.list()[0]!.next, Date.parse('2026-12-22T09:00-06:00'))
+  store.action(id, 'pause')
+  process.env.TZ = 'America/New_York'
+  store.action(id, 'resume', now)
+  assert.equal(store.list()[0]!.next, Date.parse('2026-12-23T09:00-05:00'))
+})
+
+function legacyDaily(t: TestContext, time: string, saved: string, status = 'active') {
+  const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
+  const file = join(dir, 'history.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('CREATE TABLE schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+  const next = Date.parse(saved)
+  const history = [{ id: 'previous', at: next - 86400000, result: 'Session opened' }]
+  const row = { ...daily, id: 'legacy', status, timing: { kind: 'daily', time }, next, history }
+  db.prepare('INSERT INTO schedules VALUES (?, ?)').run(row.id, JSON.stringify(row))
+  db.close()
+  let changes = 0
+  const store = new ProjectSchedules(file, { ...host, changed: () => { changes++ } })
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+  assert.equal(changes, 0)
+  return { store, file }
+}
+
+test('legacy daily deadlines retain the intended date across midnight and large zone changes', async t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'America/Chicago'
+  for (const saved of ['2026-01-06T00:30-05:00', '2026-01-06T00:30+09:00']) {
+    const { store } = legacyDaily(t, '00:30', saved)
+    await store.tick(Date.parse('2026-01-05T00:30-06:00'))
+    assert.equal(store.list()[0]!.history.length, 1)
+    assert.equal(store.list()[0]!.next, Date.parse('2026-01-06T00:30-06:00'))
+  }
+  process.env.TZ = 'America/New_York'
+  const { store } = legacyDaily(t, '23:30', '2026-01-05T23:30-06:00')
+  await store.tick(Date.parse('2026-01-05T23:30-05:00'))
+  assert.equal(store.list()[0]!.history.length, 2)
+  assert.equal(store.list()[0]!.history[0]?.result, 'Session opened')
+})
+
+test('legacy date-line ambiguity picks the closest date, but a saved date survives a move', t => {
+  restoreZoneAfter(t)
+  const saved = '2026-06-03T09:00+14:00'
+  process.env.TZ = 'Pacific/Kiritimati'
+  const { file } = legacyDaily(t, '09:00', saved, 'paused')
+  process.env.TZ = 'Pacific/Honolulu'
+  const { store } = legacyDaily(t, '09:00', saved)
+  assert.equal(store.list()[0]!.next, Date.parse('2026-06-02T09:00-10:00'))
+  const reopened = new ProjectSchedules(file, host)
+  try {
+    assert.equal(reopened.list()[0]!.next, Date.parse('2026-06-03T09:00-10:00'))
+  } finally { reopened.close() }
+  process.env.TZ = 'UTC'
+  const tie = legacyDaily(t, '09:00', '2026-06-03T09:00+12:00')
+  assert.equal(tie.store.list()[0]!.next, Date.parse('2026-06-02T09:00Z'))
+})
+
+test('unusable daily rows cannot launch or resume and do not block a recoverable sibling', async t => {
+  restoreZoneAfter(t)
+  process.env.TZ = 'UTC'
+  const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
+  const file = join(dir, 'history.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('CREATE TABLE schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+  const insert = db.prepare('INSERT INTO schedules VALUES (?, ?)')
+  const next = Date.parse('2026-06-02T09:00Z')
+  const row = { ...daily, next, status: 'active', history: [] }
+  for (const item of [
+    { ...row, id: 'bad', next: 'invalid' },
+    { ...row, id: 'paused', status: 'paused', next: null },
+    { ...row, id: 'clock', timing: { kind: 'daily', time: '25:00' } },
+    { ...row, id: 'valid', dailyDate: 'bad metadata' },
+  ]) insert.run(item.id, JSON.stringify(item))
+  db.close()
+  const launched: string[] = []
+  const store = new ProjectSchedules(file, { ...host, launch: async row => { launched.push(row.id); return null } })
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+  assert.throws(() => store.action('paused', 'resume', next), /Invalid daily schedule/)
+  await store.tick(next)
+  await store.tick(next)
+  assert.deepEqual(launched, ['valid'])
 })
 
 test('local daily time advances through the DST gap and only once in the repeated hour', () => {
