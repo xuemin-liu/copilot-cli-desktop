@@ -63,7 +63,7 @@ export interface NewTabInput {
   launchWorktreePath?: string
   ownsLaunchWorktree?: true
   /** Interactive issue delivery consumes a project slot while its process is live. */
-  issueDelivery?: true
+  issueDelivery?: boolean
   privateOverrides?: boolean
   tempReviewer?: TempReviewerTabInfo
   reviewer?: true
@@ -137,7 +137,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
     ...(input.launchWorktree !== undefined ? { launchWorktree: input.launchWorktree } : {}),
     ...(input.launchWorktreePath ? { launchWorktreePath: input.launchWorktreePath } : {}),
-    ...(input.issueDelivery && !input.sideChat && input.launchWorktreePath ? { issueDelivery: true as const } : {}),
+    ...(input.issueDelivery!==undefined && !input.sideChat && input.launchWorktreePath ? { issueDelivery: input.issueDelivery } : {}),
     ...(input.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
     ...(input.privateOverrides ? { privateOverrides: true as const } : {}),
     ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),

@@ -194,7 +194,7 @@ export interface DesktopSessionTab {
   /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
   /** Interactive issue delivery consumes a project slot while its process is live. */
-  issueDelivery?: true
+  issueDelivery?: boolean
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
    * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is

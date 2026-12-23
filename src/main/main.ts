@@ -1688,17 +1688,25 @@ function openAutomations():WorkflowAutomations {
 }
 
 // On upgrade, recover identity from the original worktree folder even if Git has switched branches.
-function restoreDeliveryMarkers(controller:WorkflowAutomations):void {
+function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void {
   // A rule can move projects after launch. The saved worktree belongs to the original profile.
-  const receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[]))
+  let receipts:Set<string>|undefined
+  if (controller) {
+    try { receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[])) }
+    catch {
+      controller.stop()
+      automationError='Automation history is unavailable; automatic work is disabled.'
+    }
+  }
   for (const profile of desktopConfig.profiles) for (const tab of profile.tabs) {
     if (!tab.ownsLaunchWorktree || !tab.launchWorktreePath || tab.sideChat || tab.issueDelivery!==undefined) continue
     const folder=basename(tab.launchWorktreePath)
     // V1 retained owned checkouts after rule deletion and history pruning. Only deliveries
     // pre-created owned Copilot tabs. For other CLIs conservatively count matching delivery
     // names (worktreeNameFor truncates the slug to 24 characters before adding six hex digits).
-    if (!tab.cli || receipts.has(folder) || /^desktop-fix-issue-[1-9][0-9]{0,13}-[a-f0-9]{6}$/.test(folder))
+    if (!tab.cli || receipts?.has(folder) || /^desktop-fix-issue-[1-9][0-9]{0,13}-[a-f0-9]{6}$/.test(folder))
       tab.issueDelivery=true
+    else if (receipts) tab.issueDelivery=false
   }
 }
 async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
@@ -3083,7 +3091,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.cli && tab.otherCliConfig && Object.keys(tab.otherCliConfig).length > 0 ? { otherCliConfig: tab.otherCliConfig } : {}),
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
           ...(tab.launchWorktreePath ? { launchWorktreePath: tab.launchWorktreePath } : {}),
-          ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const, issueDelivery: tab.issueDelivery===true } : {}),
+          ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const, issueDelivery: tab.issueDelivery } : {}),
           ...(profile.wsl && tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
@@ -5303,8 +5311,7 @@ async function startOtherCliTab(
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
       canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
-      ...(options.issueDelivery ? { issueDelivery: true as const } : {}),
-      ...(createdName || options.issueDelivery ? { ownsLaunchWorktree: true as const } : {}),
+      ...(createdName || options.issueDelivery ? { ownsLaunchWorktree: true as const, issueDelivery: options.issueDelivery===true } : {}),
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
       ...(side ? {
@@ -12480,7 +12487,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
       canFork: sideCli || profile.wsl ? false : otherCliCanFork(candidate.cli),
       privateOverrides: candidate.privateOverrides === true,
       launchWorktree: false,
-      ...(candidate.issueDelivery && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { issueDelivery: true as const } : {}),
+      ...(candidate.issueDelivery!==undefined && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { issueDelivery: candidate.issueDelivery } : {}),
       ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !sideCli ? { ownsLaunchWorktree: true as const } : {}),
       ...(candidate.launchWorktreePath ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
       autoTitle: false,
@@ -12516,7 +12523,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     privateOverrides: candidate.privateOverrides === true,
     launchWorktree: !profile.wsl && !candidate.sideChat && (candidate.launchWorktree ?? profile.launch.worktree === true),
     ...(candidate.launchWorktreePath && !candidate.sideChat ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
-    ...(candidate.issueDelivery && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { issueDelivery: true as const } : {}),
+    ...(candidate.issueDelivery!==undefined && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { issueDelivery: candidate.issueDelivery } : {}),
     ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { ownsLaunchWorktree: true as const } : {}),
     // A saved tab from an older release has no flag; one still titled with the project's name was never renamed.
     autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
@@ -19037,13 +19044,8 @@ if (!app.requestSingleInstanceLock()) {
     const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
     // Publish the gate before startup opens the launcher, quota service, or restored sessions.
     if (!packageSmokeTest) startCodexStartupUpdate()
-    if (automations) {
-      try { restoreDeliveryMarkers(automations) }
-      catch {
-        automations.stop()
-        automationError='Automation history is unavailable; automatic work is disabled.'
-      }
-    }
+    // Even a locked store must not prevent recovery of legacy worktree identities.
+    restoreDeliveryMarkers(automations)
     startupConfigPending = false
     // Week-old folders no record owns (from an older version); recorded ones are the sweep's, which checks their worktree.
     // Runs only after desktop.json has recorded withholdAutoStart / removed confirmed reviewer tabs (or held the reservation if saving failed or recovery is pending).
