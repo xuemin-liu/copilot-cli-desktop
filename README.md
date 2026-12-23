@@ -97,6 +97,11 @@ handle, only input/output/resize events.
   are shown as tables, one tab for each sheet, with the values Excel saved; Jupyter notebooks are shown rendered, with
   their saved text and picture outputs; pictures are shown; other files get a card with **Reveal in folder**. The tab
   follows the file as the agent edits it.
+  Choose **Copy file** to paste a local workspace or worktree file into a compatible app on Windows, macOS or Linux.
+  The clipboard points to the original file. Leave it in place and unchanged until you paste. Read-only files work.
+  Links below the workspace root and files outside the workspace are excluded. **Copy path** copies the path as text.
+  WSL files support **Copy path** only. Copying guest files would require a separate transfer with size limits,
+  private storage and cleanup.
   In a docked text or code tab, including Markdown **Source**, select text and choose **Quote in prompt**.
   Confirm that the current local CLI prompt is idle. Desktop adds the relative path, line range and selection to
   the end of your draft for review. It requires the same workspace or worktree, a known cursor position and

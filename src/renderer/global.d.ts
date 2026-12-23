@@ -291,7 +291,7 @@ export interface CopilotDesktopBridge {
   /** A data file shipped with the app that the PDF viewer needs for some documents (character maps, standard fonts, image decoders). */
   viewerAsset(kind: 'cMapUrl' | 'standardFontDataUrl' | 'wasmUrl', filename: string): Promise<Uint8Array>
   fileWatch(profileId: string, tabId: string, on: boolean): Promise<void>
-  fileCommand(profileId: string, tabId: string, command: 'reveal' | 'open' | 'copy-path'): Promise<void>
+  fileCommand(profileId: string, tabId: string, command: 'reveal' | 'open' | 'copy-path' | 'copy-file', revision?: string): Promise<void>
   onFileChanged(listener: (tabId: string) => void): () => void
   copyDiagnostics(): Promise<void>
   retryResolution(): Promise<DesktopState>
