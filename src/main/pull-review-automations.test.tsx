@@ -14,6 +14,7 @@ import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 import { AutomationLaunchRefused, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
 import { readAutomationEvents } from './workflow-automation-source.js'
+import { GithubReadFailed } from './workflow-github.js'
 
 const head = 'a'.repeat(40)
 const choice = { cli: 'copilot', model: '', reasoningEffort: '' } as const
@@ -44,8 +45,8 @@ async function setup() {
       throw new Error('Unexpected fixture path ' + path)
     },
     launch: async (_rule, event, authorized, reserve, recheck) => {
-      assert.equal(authorized(), true)
       await recheck()
+      if (!authorized()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
       reserve(worktreeName)
       started.push(event.key)
       return { worktreeName }
@@ -289,6 +290,39 @@ for (const state of ['queued', 'a draft', 'being started']) for (const closes of
   assert.ok(asked > 0)
   await h.tick(3_600_001); await h.tick()
   assert.deepEqual(h.started, closes ? [] : [key(1)])
+}))
+
+for (const idle of ['off', 'paused']) test(`a rule that is ${idle} collects nothing, so it cannot hold up another rule of the repository`, async () => fixture(async h => {
+  for (let number = 1; number <= 100; number++) h.open(number, { user: { id: 99 } })
+  const { api } = h.host
+  h.host.api = async path => {
+    if (path === 'users/other') return { id: 8, login: 'other' }
+    if (path === 'repos/owner/repo/pulls/101') throw new Error('offline')
+    return api(path)
+  }
+  await h.store.configure('idle', 'owner/repo', 'opened-pr', ['other'], undefined, undefined, choice)
+  const [rule] = h.store.rules()
+  if (idle === 'off') await h.store.setMode(rule!.id, 'off')
+  else await h.store.setPaused(true, 'idle')
+  await h.store.configure('project', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+  await h.store.setMode(h.store.rules()[1]!.id, 'automatic', h.store.rules()[1]!.revision)
+  h.open(101, { user: { id: 8 } })
+  await h.tick()
+  h.pulls.pop(); h.open(102)
+  await h.tick()
+  assert.deepEqual(h.started, [key(102)])
+}))
+
+test('a waiting pull request that GitHub no longer shows is gone, and does not hold up others', async () => fixture(async h => {
+  for (let number = 1; number <= 100; number++) h.open(number, { user: { id: 99 } })
+  await h.rule()
+  h.open(101, { draft: true })
+  await h.tick()
+  const { api } = h.host
+  h.host.api = async path => { if (path === 'repos/owner/repo/pulls/101') throw new GithubReadFailed(404, false); return api(path) }
+  h.pulls.pop(); h.open(102)
+  await h.tick()
+  assert.deepEqual(h.started, [key(102)])
 }))
 
 test('one failed reading does not hold up the next', async () => fixture(async h => {

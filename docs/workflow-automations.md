@@ -60,7 +60,9 @@ to it, and then refuses to start an unattended review with them. In WSL it also 
 needs you, the preview says what to fix and waits: nothing was created, the start is refunded, and Desktop does not try
 again by itself. Fix it and select **Start PR review**. When the fix is in the rule or its project's settings, save the
 rule. That starts a new baseline, so review this pull request by running **review-pr** with its URL in a CLI tab (a Linux
-tab for a WSL project). Work that only waits for a slot, a tab or a pause retries every two minutes.
+tab for a WSL project). Work that only waits for a slot or a tab retries every two minutes. Resuming after a pause
+starts a new baseline too: pull requests already open by then are skipped, so run **review-pr** yourself for one you still
+want reviewed.
 
 **Starting point.** Desktop fetches nothing. It uses GitHub's current default-branch commit if the project has it, or else
 the newest one the project fetched.

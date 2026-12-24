@@ -380,7 +380,7 @@ export class WorkflowAutomations {
     this.starting=starting
     try{
       this.host.changed()
-      const receipt=await this.host.launch(rule,event,()=>this.permitted(rule,manual),worktreeName=>{
+      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&this.permitted(rule,manual),worktreeName=>{
         if(!rule.pullReview||!WORKTREE_NAME.test(worktreeName))throw new Error('Invalid worktree name')
         // Every later write starts from `preview`, so the name also stays when the start fails.
         preview={...preview,worktreeName}
@@ -434,8 +434,9 @@ export class WorkflowAutomations {
    * the second the baseline was asked for: what it lists is already known, and is not new work.
    */
   private activation(asked:number,pullReview?:PullReview):number {return pullReview?Math.floor(asked/1000)*1000:this.now()}
+  /** The pull request rules at work. An Off or paused rule collects nothing, and starts from a new baseline when it is back. */
   private pullRules(repository:string):Map<string,AutomationRule>{
-    return new Map(this.rules().filter(r=>r.pullReview&&r.repository===repository).map(r=>[r.id,r]))
+    return new Map(this.rules().filter(r=>r.pullReview&&r.repository===repository&&r.mode!=='off'&&!this.paused(r.projectId)).map(r=>[r.id,r]))
   }
   /** Every pull request of the repository that has not started yet, or is starting: what `settleClosed` looks for. */
   private waitingFor(repository:string):string[]{
@@ -452,10 +453,10 @@ export class WorkflowAutomations {
    * see: whichever reading sees it closed, it does not start when it reopens.
    */
   private settleClosed(repository:string,events:AutomationEvent[]):void {
-    const rules=this.pullRules(repository)
-    if(!rules.size)return
     const open=new Set(events.map(e=>e.key))
     if(this.starting?.key.startsWith(`github/${repository}/pull/`)&&!open.has(this.starting.key))this.starting.closed=true
+    const rules=this.pullRules(repository)
+    if(!rules.size)return
     const closed=this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision&&!open.has(p.key))
     const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
     const known=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')

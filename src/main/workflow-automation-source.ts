@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { validGithubRepository, type GithubApi } from './workflow-github.js'
+import { GithubReadFailed, validGithubRepository, type GithubApi } from './workflow-github.js'
 export const AUTOMATION_TEMPLATES=['assigned-issue','default-ci','opened-pr'] as const
 export type AutomationTemplate=(typeof AUTOMATION_TEMPLATES)[number]
 /** CI events come from GitHub apps. Everything else is done by a user or a bot user. */
@@ -50,13 +50,18 @@ function openPullRequests(rows:Record<string,unknown>[],repository:string,head:s
 }
 /**
  * GitHub pages by position, so one that closes while a long list is read can hide another that is still open. Each expected
- * one that such a list lacks is therefore asked for by number. When that fails, so does the reading.
+ * one that such a list lacks is therefore asked for by number. When that fails, so does the reading, except that one GitHub
+ * no longer shows, such as after its author's account is hidden, is gone.
  */
 async function listPullRequests(api:GithubApi,root:string,repository:string,expected:()=>string[]):Promise<Record<string,unknown>[]> {
   const rows=await pages(api,`${root}/pulls?state=open&per_page=100`)
   if(rows.length<100)return rows
   const prefix=`github/${repository.toLowerCase()}/pull/`,listed=new Set(rows.map(row=>`${prefix}${id(row.number)}`))
-  for(const key of expected())if(!listed.has(key))rows.push(object(await api(`${root}/pulls/${id(Number(key.slice(prefix.length)))}`)))
+  for(const key of expected()){
+    if(listed.has(key))continue
+    try{rows.push(object(await api(`${root}/pulls/${id(Number(key.slice(prefix.length)))}`)))}
+    catch(error){if(!(error instanceof GithubReadFailed&&error.status===404))throw error}
+  }
   return rows
 }
 /**
