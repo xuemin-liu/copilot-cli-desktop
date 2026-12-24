@@ -6640,23 +6640,35 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
   broadcastState()
 }
 
+// A command that only opens a panel and an empty Enter have no working frame to disarm the stale-echo guard.
+// Require a redraw after that exact input and fresh proof of the same Linux owner.
+const wslNoTurn = new WeakMap<PromptDraft, { revision: number; output: number; recipient: string }>()
+
 async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Promise<void> {
   const tabId = tab.id, run = desktopSendTurns.get(tabId)
   const old = relay.status
   const draft = promptDrafts.get(tabId)
-  const reconcile = draft?.awaitingConversation && draft.empty && draft.quiet()
+  const pending = draft && wslNoTurn.get(draft)
+  const recover = pending && pending.revision === draft?.revision && (sessionOutputSequences.get(tabId) ?? 0) > pending.output
+  const reconcile = draft && (draft.awaitingConversation || recover) && draft.empty && draft.quiet()
   const status = await relay.probe({ ...(run ? { nonce: run.nonceLine } : {}), fresh: !!reconcile || relay.awaitingRefresh })
   const current = tabsState.tabs.find(t => t.id === tabId)
   if (!current || promptRelay(current) !== relay || desktopSendTurns.get(tabId) !== run) return
   const loop = keepGoingLoops.get(tabId)
-  if (relay.partial) return
+  if (relay.awaitingRefresh) return
   const session = managedTabs.get(tabId)?.session
   if (reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
-    && session?.idleCopilotPrompt === 'empty' && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
+    && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
-    draft.conversationIdentified()
-    draft.commandOpensNoDialog()
+    if (recover && pending.revision === draft.revision && desktopSendBound(tabId, pending.recipient)) {
+      session.confirmEmptyCopilotPrompt()
+    }
+    if (session.idleCopilotPrompt === 'empty') {
+      wslNoTurn.delete(draft)
+      draft.conversationIdentified()
+      draft.commandOpensNoDialog()
+    }
   }
   if (run && (!relay.connected || !desktopSendBound(tabId, run.sessionId))) {
     endDesktopSends(tabId, 'changed')
@@ -16326,7 +16338,16 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
   const noteInput = (input: string, dialogShown = false) => {
-    const submission = promptDrafts.get(tabId)?.note(input, Date.now(), dialogShown)
+    const prompt = promptDrafts.get(tabId)
+    const track = tab?.wslDistro && prompt && !prompt.approvalPending && !prompt.beforeFirstEnter
+    const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen && session?.idleCopilotPrompt === 'empty'
+    const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
+      || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
+    const submission = prompt?.note(input, Date.now(), dialogShown)
+    if (track && (emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
+      const recipient = desktopRecipient(tab)
+      if (recipient) wslNoTurn.set(prompt, { revision: prompt.revision, output: sessionOutputSequences.get(tabId) ?? 0, recipient })
+    }
     if (submission !== undefined) intent?.invalidate()
   }
   if (session) {
@@ -16648,6 +16669,7 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
     }
   } catch (error) {
     if (error instanceof ScheduleRejected) throw new Error(error.message)
+    if (pauseForScheduleLock(error)) throw new Error('Scheduled prompts are busy. Try saving again in a moment.')
     scheduleError = 'Scheduled prompts are unavailable: their history could not be saved.'
     broadcastState()
     throw new Error(scheduleError)

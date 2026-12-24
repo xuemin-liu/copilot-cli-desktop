@@ -22,11 +22,7 @@ export class WslPromptRelay {
   private last: WslPromptStatus | null = null
   private identity?: string
   private checked = 0
-  private partialSince: number | undefined
-  /** An incomplete record can delay reconciliation but can never authorize typing. */
-  get partial(): boolean {
-    return this.connected && this.partialSince !== undefined && Date.now() - this.partialSince < 5000
-  }
+  private retrySince: number | undefined
   busy = false
 
   constructor(private readonly client: Pick<WslClient, 'target' | 'started' | 'call'>,
@@ -38,9 +34,11 @@ export class WslPromptRelay {
     const age = Date.now() - this.checked
     return this.connected && age >= 0 && age < 6000 ? this.last : null
   }
-  /** After sleep, let the next poll distinguish expired evidence from lost ownership. */
+  /** Wait briefly for a complete, timely answer. No cached evidence authorizes input during a retry. */
   get awaitingRefresh(): boolean {
-    return this.partial || (this.connected && this.last !== null && !this.status)
+    return this.connected && (this.retrySince !== undefined
+      ? Date.now() - this.retrySince < 5000
+      : this.last !== null && !this.status)
   }
   get target() { return this.client.target }
 
@@ -55,12 +53,15 @@ export class WslPromptRelay {
     this.busy = true
     try {
       const start = Date.now()
-      const result = await this.client.call({ op: 'prompt-status', ...options }).catch(() => null)
-      if (!options.recover) this.partialSince = result === 'partial' ? this.partialSince ?? start : undefined
-      const status = result !== 'partial' && this.connected && Date.now() - start <= 3000 && validStatus(result)
-        && (!this.identity || result.identity === this.identity) ? result : null
+      const result = await this.client.call({ op: 'prompt-status', ...options }).catch(() => 'unanswered' as const)
+      const missing = result === 'partial' || result === 'unanswered'
+      const verified = !missing && this.connected && validStatus(result) && (!this.identity || result.identity === this.identity)
+      const late = Date.now() - start > 3000
+      const status = verified && !late ? result : null
       if (status) this.identity = status.identity
       if (!options.recover) {
+        // A negative reply (including a different identity) is definitive, even if late.
+        this.retrySince = this.connected && (missing || (verified && late)) ? this.retrySince ?? Date.now() : undefined
         this.last = status
         this.checked = start
       }

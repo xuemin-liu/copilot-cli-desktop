@@ -135,6 +135,7 @@ export class PtySession extends EventEmitter {
   get screenActivity() { return this.screen?.activity ?? null }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }
 
   private trustScreen: TerminalActivity | undefined
   get meetingFolderTrust(): 'once' | 'peek' | null {

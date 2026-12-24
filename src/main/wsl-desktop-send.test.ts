@@ -82,6 +82,37 @@ test('recovery counts an interrupted nonce without assigning the resumed answer 
   assert.deepEqual([summary.recorded, summary.interrupted, summary.end, summary.done], [true, true, null, false])
 })
 
+test('late and unanswered checks block input and share a bounded retry window until fresh verification', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const status: WslPromptStatus = { identity: 'a'.repeat(64), offset: 40, version: null, mode: null, idle: true,
+    end: null, tool: false, done: false, takeover: false, recorded: false }
+  let outcome = 'ok'
+  const relay = new WslPromptRelay({ started: true, target: { name: 'Ubuntu', root: '/project', guid: randomUUID() },
+    call: (async () => {
+      if (outcome === 'late') t.mock.timers.tick(3100)
+      if (outcome === 'lost') throw new Error('Read timeout')
+      return outcome === 'invalid' ? null : status
+    }) as WslClient['call'] }, { close() {}, request: async () => ({ ok: false, message: '' }) }, id)
+  assert.equal(await relay.probe({}), status)
+  outcome = 'late'
+  assert.equal(await relay.probe({}), null)
+  assert.equal(relay.status, null)
+  assert.equal(relay.awaitingRefresh, true)
+  outcome = 'lost'
+  t.mock.timers.tick(4000)
+  assert.equal(await relay.probe({ fresh: true }), null)
+  t.mock.timers.tick(1001)
+  assert.equal(relay.awaitingRefresh, false)
+  outcome = 'ok'
+  assert.equal(await relay.probe({}), status)
+  outcome = 'lost'
+  await relay.probe({})
+  assert.equal(relay.awaitingRefresh, true)
+  outcome = 'invalid'
+  assert.equal(await relay.probe({}), null)
+  assert.equal(relay.awaitingRefresh, false)
+})
+
 test('a stopped distribution cannot be started by polling or a late probe, and identity changes invalidate verification', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const status: WslPromptStatus = { identity: 'a'.repeat(64), offset: 40, version: null, mode: null, idle: true,

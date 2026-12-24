@@ -192,7 +192,8 @@ interface Harness {
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
-  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
+  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>, realScreen?: boolean,
+    Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
   /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
@@ -1111,7 +1112,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const journal = deliveryJournal, begin = journal.begin;
             journal.begin = () => { journal.begin = begin; beforeRefusal(); return null; };
           },
-          simulateLinuxPrompt(tabId, read) {
+          simulateLinuxPrompt(tabId, read, realScreen = false, Relay) {
             app.isReady = () => true;
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
@@ -1128,8 +1129,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 return this.last = control.partial ? null : await read();
               }
             };
-            wslPromptRelays.set(session, relay);
-            Object.defineProperties(session, {
+            if (Relay) {
+              const live = new Relay({ started: true, target: relay.target, call: read }, {}, tab.lastSessionId);
+              wslPromptRelays.set(session, live);
+              Object.defineProperty(control, 'recipient', { get: () => live.recipient(tab.workspaceProfileId) });
+            } else wslPromptRelays.set(session, relay);
+            if (!realScreen) Object.defineProperties(session, {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
               idleCopilotPrompt: { get: () => control.screen }
@@ -14264,6 +14269,93 @@ test('a model read from the conversation never stops a Claude Code tab from rest
   } finally { delete process.env.ANTHROPIC_MODEL }
 }))
 
+for (const action of ['empty Enter', 'cancelled /resume', '/usage', 'model selected', 'open picker', 'stale echo', 'changed recipient']) {
+  test('WSL desktop sends use the real terminal tracker after ' + action, async () => fixture(async h => {
+    const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    h.stubWsl(() => { throw new Error('Must not launch Linux') }, path => path)
+    const tab = await h.createWslCopilot(project.id)
+    const spawn = h.spawns.at(-1)!
+    const control = h.simulateLinuxPrompt(tab, async () => ({ identity: '1'.repeat(64), offset: 12, version: null, mode: null,
+      idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }), true)
+    const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
+      spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
+    const write = (data: string) => h.request('desktop:write-tab', tab, data)
+    const pasted = () => spawn.written.filter(chunk => chunk.includes('Copilot CLI Desktop'))
+    frame()
+    h.desktopSendTick()
+    await pause(250)
+    await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
+    if (action === 'stale echo') await write('real prompt')
+    if (action === '/usage') await write('/usage')
+    if (action === 'model selected') await write('/model')
+    if (action === 'cancelled /resume' || action === 'open picker') await write('/resume')
+    await write('\r')
+    if (action === 'cancelled /resume' || action === 'open picker' || action === 'model selected') {
+      frame('', 'Enter to select · Esc to cancel')
+      await pause(180)
+      if (action === 'cancelled /resume') await write('\x1b')
+      if (action === 'model selected') await write('\r')
+    }
+    if (action === 'changed recipient') control.recipient = 'wsl:' + 'b'.repeat(64)
+    if (action !== 'open picker') frame()
+    await pause(2150)
+    for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
+    if (['open picker', 'stale echo', 'changed recipient'].includes(action)) {
+      assert.deepEqual(pasted(), [])
+      return
+    }
+    assert.equal(pasted().length, 1)
+    frame('Check CI')
+    await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'the verified paste is submitted once')
+  }))
+}
+
+test('WSL desktop sends retry one unanswered check while due and while recorded without losing or duplicating the turn', async () => fixture(async h => {
+  const { WslPromptRelay } = await import('./wsl-desktop-send.js')
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.stubWsl(() => { throw new Error('Must not launch Linux') }, path => path)
+  const tab = await h.createWslCopilot(project.id)
+  const spawn = h.spawns.at(-1)!
+  const status: import('./wsl-protocol.js').WslPromptStatus = { identity: '1'.repeat(64), offset: 12, version: null, mode: null,
+    idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
+  let rejectNext = false
+  const control = h.simulateLinuxPrompt(tab, async () => {
+    if (rejectNext) { rejectNext = false; throw new Error('Read timeout') }
+    return { ...status }
+  }, false, WslPromptRelay)
+  const tick = async () => { h.desktopSendTick(); await pause(60) }
+  const state = () => h.request('desktop:get-state')
+  const pasted = () => spawn.written.filter(chunk => chunk.includes('Copilot CLI Desktop'))
+  await tick()
+  await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
+  rejectNext = true
+  await tick()
+  assert.equal(rejectNext, false)
+  assert.equal(pasted().length, 0)
+  await tick()
+  assert.equal((await state()).schedules![0]!.pending!.hold, null)
+  await tick()
+  await waitFor(pasted, messages => messages.length === 1, 'the recovered schedule is pasted')
+  control.screen = 'draft'
+  await waitFor(() => spawn.written.includes('\r'), Boolean, 'verified Enter')
+  status.idle = false
+  status.recorded = true
+  await tick()
+  rejectNext = true
+  await tick()
+  assert.equal(rejectNext, false)
+  assert.equal((await state()).workflowDeliveries!.some(row => row.state === 'uncertain'), false)
+  status.idle = true
+  status.end = 'final'
+  await tick()
+  assert.equal((await state()).schedules![0]!.state, 'ended')
+  assert.equal(pasted().length, 1)
+}))
+
 test('WSL desktop sends recheck the recipient after paste, cancel on manual input and hold when disconnected', async () => fixture(async h => {
   const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -14627,6 +14719,30 @@ test('a scheduled handoff whose schedule cannot be saved stays to be discarded a
   await h.request('desktop:delivery-action',row.id,'discard')
   const schedule=(await h.request('desktop:get-state')).schedules![0]!
   assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))
+
+test('a temporary schedule edit lock leaves the editor retryable and unrelated prompts active', async () => fixture(async (h, directory) => {
+  const { tab, turn, ready, typed } = await desktopSendSession(h, directory)
+  await turn('w1', 'Start', 'Started.')
+  await ready()
+  const future = { text: 'Later', kind: 'once', at: Date.now() + 60_000 }
+  await h.request('desktop:schedule-create', tab, future)
+  const id = (await h.request('desktop:get-state')).schedules![0]!.id
+  const edit = await h.request('desktop:schedule-edit', tab, id) as import('./workflow-schedules.js').ScheduleEdit
+  const save = () => h.request('desktop:schedule-create', tab, { ...future, text: 'Updated', editId: id, revision: edit.revision })
+  await h.request('desktop:schedule-create', tab, { text: 'Run now', kind: 'once', at: Date.now() })
+  const { DatabaseSync } = await import('node:sqlite')
+  const lock = new DatabaseSync(join(directory, 'workflow-schedules.sqlite'))
+  try {
+    lock.exec('BEGIN IMMEDIATE')
+    await assert.rejects(async () => save(), /Try saving again/)
+    lock.exec('ROLLBACK')
+  } finally { lock.close() }
+  assert.equal((await h.request('desktop:get-state')).schedules!.length, 2)
+  await save()
+  await pause(2150)
+  await waitFor(() => { h.desktopSendTick(); return typed('scheduled') }, texts => texts.length === 1, 'unrelated prompt retries after unlock')
+  assert.match(typed('scheduled')[0]!, /Run now/)
 }))
 
 test('a failed schedule begin under a persistent write lock leaves no queued rows and retries without a duplicate paste',async()=>fixture(async(h,directory)=>{

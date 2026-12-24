@@ -170,7 +170,18 @@ export class TerminalActivity {
 
   /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
   get idleCopilotPrompt(): 'empty' | 'draft' | null {
-    if (this.cli !== 'copilot' || this.value !== 'idle' || this.disposed || this.writing || this.queue.length
+    return this.value === 'idle' ? this.copilotFrame() : null
+  }
+
+  /** The caller verified that this Enter did not start a turn and a new frame has settled. */
+  confirmEmptyCopilotPrompt(): void {
+    if (!this.submitted || this.timer || this.copilotFrame() !== 'empty') return
+    this.submitted = false
+    this.publish('idle')
+  }
+
+  private copilotFrame(): 'empty' | 'draft' | null {
+    if (this.cli !== 'copilot' || this.disposed || this.writing || this.queue.length
       || this.term.modes.synchronizedOutputMode) return null
     const lines = this.logicalTail().map(row => row.trim())
     if (classifyScreen('copilot', lines) !== 'idle') return null
