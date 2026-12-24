@@ -62,6 +62,8 @@ interface Harness {
   folderRevision(profileId: string, id: string, owner: string): number
   simulateDocumentGit(): { writing: boolean; writeDuringFlush: boolean; flushes: string[] }
   mockDocumentRepo(tabId: string): void
+  observeGitRefresh(): string[]
+  hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
   openSettings(platform: NodeJS.Platform): Promise<void>
@@ -728,6 +730,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           beforeTrash(callback) { shell.beforeTrash = callback; },
           watchedFile: (id) => projectTools().watchedFile(id),
           folderRevision: (profileId, id, owner) => projectTools().workspaceFolderSelection(profileId, id, 'folder', owner).openRevision,
+          hasLiveTab: id => tabsState.tabs.some(tab => tab.id === id),
+          observeGitRefresh() {
+            const calls = []
+            gitServiceInstance().requestRefresh = id => calls.push(id)
+            return calls
+          },
           mockDocumentRepo(tabId) {
             gitServiceInstance().repoFolder = sender => {
               if (sender !== sessionWindows.get(tabId).webContents.id) throw new Error('Unknown Git subscriber')
@@ -3216,6 +3224,65 @@ test('document focus and New session reselect the workspace even when the launch
   await h.requestIn(id, 'desktop:new-session-from-window')
   assert.equal((await h.request('desktop:get-state')).activeProfileId, profile.id)
   assert.ok(h.windowFor().messages.some(message => message.channel === 'desktop:new-session-request'))
+}))
+
+test('document focus ignores a tab removed during its archive write', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const { id } = await savedUpdateTab(h, directory)
+  const window = h.windowFor(id)
+  const active = (await h.createMain()).activeTabId
+  await h.flushConfig()
+  const refreshes = h.observeGitRefresh()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const started = new Promise<void>(resolve => {
+    h.holdDesktopConfigWrite(config => !!(config.sessionArchive as { closed?: unknown[] })?.closed?.length, () => held, resolve)
+  })
+  const close = h.request('desktop:close-tab', id)
+  try {
+    await Promise.race([started, close])
+    assert.equal(window.destroyed, false)
+    // The renderer snapshot isn't published until after the save.
+    assert.equal(h.hasLiveTab(id), false)
+    refreshes.length = 0
+    window.emit('focus')
+    assert.deepEqual(refreshes, [])
+    assert.equal((await h.request('desktop:get-state')).activeTabId, active)
+  } finally {
+    release()
+    await close
+  }
+  assert.equal(window.destroyed, true)
+}))
+
+test('document focus waits for a pending close and recovers after a Git veto', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  const window = h.windowFor(id)
+  await h.requestIn(id, 'desktop:tools-action', profile.id, { type: 'add', kind: 'git' })
+  const active = (await h.createMain()).activeTabId
+  const git = h.simulateDocumentGit()
+  const refreshes = h.observeGitRefresh()
+  Object.assign(window.webContents, { isLoading: () => false })
+  window.emit('close', { preventDefault() {} })
+  const flush = window.messages.find(m => m.channel === 'desktop:tool-window-flush')
+  assert.ok(flush)
+  h.focusDocument(id)
+  assert.deepEqual(refreshes, [])
+  assert.equal((await h.request('desktop:get-state')).activeTabId, active)
+  git.writing = true
+  await h.requestIn(id, 'desktop:tool-window-flushed', flush.payload)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(window.destroyed, false)
+  assert.equal((await h.request('desktop:get-state')).activeTabId, id)
+  assert.deepEqual(refreshes, [profile.id])
+  git.writing = false
 }))
 
 test('Resolve with Copilot uses the Git document owner even when another session is active', async () => fixture(async (h, directory) => {
