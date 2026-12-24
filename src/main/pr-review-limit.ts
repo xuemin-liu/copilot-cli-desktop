@@ -6,6 +6,19 @@ export function isPrReviewMaxRounds(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= MIN_PR_REVIEW_ROUNDS && value <= MAX_PR_REVIEW_ROUNDS
 }
 
+export const DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES = 45
+export const MAX_PR_REVIEWER_TIMEOUT_MINUTES = 120
+
+export function isPrReviewerTimeoutMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_PR_REVIEWER_TIMEOUT_MINUTES
+}
+
+export function prReviewerTimeoutOverrideMs(value: string | undefined): number | null {
+  const ms = Number(value)
+  // Larger delays overflow Node's timer and fire almost immediately.
+  return ms >= 500 && ms <= 2_147_483_647 ? Math.round(ms) : null
+}
+
 export type PrReviewerFinishOutcome = 'approved' | 'stopped' | 'round-limit'
 
 export interface PrReviewerFinishOptions {

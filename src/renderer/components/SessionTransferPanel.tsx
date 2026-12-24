@@ -1,10 +1,11 @@
-import { useEffect, useState, type JSX } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react'
 import { describeOtherCliPermissions } from '../../main/agent-cli-settings.js'
 import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from '../../main/session-cli.js'
 import { cleanTransferText, MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from '../../main/session-transfer-format.js'
 import type { DesktopState, WorkspaceProfile } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
+import { useShowImport } from './ImportedContext.js'
 
 export interface TransferPreview {
   mode: 'import' | 'export'
@@ -16,25 +17,37 @@ function permissions(profile: WorkspaceProfile, cli: SessionCli): string {
   return describeOtherCliPermissions(cli, profile.otherCli?.[cli])
 }
 
-export function SessionTransferPanel({ preview, desktop, close }: {
+export function SessionTransferPanel({ preview, desktop, dialogProfileId, close }: {
   preview: TransferPreview
   desktop: DesktopState
-  close: (notice?: string) => void
+  /** New session opens a modal for the chosen workspace. The Sessions dock stays inline. */
+  dialogProfileId?: string
+  close: (notice?: string, started?: boolean) => void
 }): JSX.Element {
   const importing = preview.mode === 'import'
+  const showImport = useShowImport()
   const { data } = preview
   const [text, setText] = useState(data.text)
   const [normalized, setNormalized] = useState(false)
   const [cli, setCli] = useState(data.cli)
   const [choices, setChoices] = useState<SessionCliChoice[]>([])
-  const [destination, setDestination] = useState(desktop.activeProfileId ?? '')
+  const [destination, setDestination] = useState(dialogProfileId ?? desktop.activeProfileId ?? '')
+  const dialog = useRef<HTMLDialogElement>(null)
+  const finishing = useRef(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const [confirmed, setConfirmed] = useState<string | null>(null)
-  const profile = desktop.profiles.find(item => item.id === destination)
+  const profile = desktop.profiles.find(item => !item.wsl && item.id === destination)
   const access = profile && permissions(profile, cli)
   const review = JSON.stringify([destination, profile?.path, cli, access])
   const ready = confirmed === review && !!text.trim() && !pending
+
+  useLayoutEffect(() => {
+    const element = dialog.current
+    if (!element) return
+    element.showModal()
+    return () => element.close()
+  }, [])
 
   useEffect(() => {
     if (!importing) return
@@ -42,7 +55,8 @@ export function SessionTransferPanel({ preview, desktop, close }: {
   }, [importing])
 
   async function finish(start: boolean): Promise<void> {
-    if (!ready) return
+    if (!ready || finishing.current) return
+    finishing.current = true
     setPending(true)
     setError('')
     let copied = false
@@ -55,18 +69,25 @@ export function SessionTransferPanel({ preview, desktop, close }: {
       await window.copilotDesktop.copyText(transferPrompt(edited))
       copied = true
       if (start) {
-        await window.copilotDesktop.createTab('new', destination, null, cli === 'copilot' ? { worktree: false } : { cli })
+        const tabId = await window.copilotDesktop.startSessionTransfer(destination, cli, edited)
+        if (!tabId) throw new Error('The new session is no longer open.')
+        showImport?.(tabId, edited)
+        close('Context copied. Choose Paste into prompt in the new session when the CLI is ready.', true)
+        return
       }
-      close('Context copied. Paste it at the CLI prompt, add your next request and review before sending.')
+      close('Context copied. Paste it into a CLI prompt, add your next request and review before sending.')
     } catch (cause) {
       setError((copied ? 'Context copied, but the session could not start. ' : '') + errorMessage(cause))
     } finally {
+      finishing.current = false
       setPending(false)
     }
   }
 
-  return <div className="session-transfer">
+  const cancel = (): void => { if (!finishing.current) close() }
+  const panel = <div className="session-transfer">
     <h3>{importing ? 'Import session' : 'Export session'} · {sessionCliLabel(data.cli)}</h3>
+    {dialogProfileId && <p>Import uses the workspace folder and CLI below. Cancel to return to your draft.</p>}
     {!data.text ? <p role="status">No verified text is available. Write a handoff with the goal, progress and next steps.</p>
       : data.partial && <p role="status">Partial conversation. Earlier or recent messages may be missing. Check the goal and latest progress.</p>}
     <p>{importing
@@ -87,7 +108,7 @@ export function SessionTransferPanel({ preview, desktop, close }: {
       <label>Destination workspace
         <select value={profile?.id ?? ''} disabled={pending} onChange={event => setDestination(event.target.value)}>
           <option value="">Choose a workspace</option>
-          {desktop.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {desktop.profiles.filter(item => !item.wsl).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>
       <label>Run
@@ -101,7 +122,7 @@ export function SessionTransferPanel({ preview, desktop, close }: {
         </select>
       </label>
       {profile ? <p>Start in {profile.path}<br />Permissions · {access}</p> : <p>Add or select a workspace to start a session.</p>}
-      <p>Paste at the new CLI prompt when ready. Desktop sends nothing. Bring your code separately.</p>
+      <p>The new session will show a preview. Choose Paste into prompt when the CLI is ready. Desktop sends nothing. Bring your code separately.</p>
     </> : <p>Transfers conversation text only. The other computer starts a fresh session. Files, tools and permissions stay here.</p>}
     <label className="transfer-confirm">
       <input type="checkbox" checked={confirmed === review} disabled={pending}
@@ -114,7 +135,14 @@ export function SessionTransferPanel({ preview, desktop, close }: {
         disabled={!ready || !profile || !choices.some(choice => choice.cli === cli && !choice.error)}
         onClick={() => void finish(true)}>Copy &amp; start new session</button>}
       <button type="button" disabled={!ready} onClick={() => void finish(false)}>{importing ? 'Copy only' : 'Save transfer…'}</button>
-      <button type="button" disabled={pending} onClick={() => close()}>Cancel</button>
+      <button type="button" disabled={pending} onClick={cancel}>Cancel</button>
     </div>
   </div>
+  if (!dialogProfileId) return panel
+  // Repeated Escape can fire a non-cancelable native close. Keep errors visible until the operation settles.
+  return <dialog className="session-import-dialog" aria-label="Import session" ref={dialog}
+    closedby={pending ? 'none' : 'closerequest'}
+    onCancel={event => { event.preventDefault(); cancel() }}>
+    {panel}
+  </dialog>
 }

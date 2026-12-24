@@ -1,3 +1,5 @@
+import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { LocalReviewDelivery, validLocalReview, type NativeReader, type ReviewRound } from './local-review-delivery.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { cleanRole, CO_WORK_SCOPE, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MEETING_HELPER_COMMAND, roundPaths } from './meeting-messages.js'
@@ -16,9 +18,9 @@ import type { PrReviewerFinishOptions, PrReviewerFinishOutcome } from './pr-revi
 
 export const GUEST_ID_PATTERN = /^guest:[0-9a-f]{16}$/
 /** A reviewer's commands, then a host's. */
-export const GUEST_COMMANDS = ['next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status'] as const
+export const GUEST_COMMANDS = ['next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status', 'retry-reviewer'] as const
 export type GuestCommand = typeof GUEST_COMMANDS[number]
-const HOST_COMMANDS: readonly GuestCommand[] = ['start', 'round', 'propose-close', 'end']
+const HOST_COMMANDS: readonly GuestCommand[] = ['start', 'round', 'propose-close', 'end', 'retry-reviewer']
 export type GuestKind = 'reviewer' | 'host'
 export const GUEST_MATERIAL = ['post', 'changes', 'replies', 'transcript'] as const
 export type GuestMaterial = typeof GUEST_MATERIAL[number]
@@ -91,6 +93,8 @@ export interface GuestSeat {
    * person made for that meeting; asked for when the agent took its seat with only the meeting's id).
    */
   granted: boolean
+  /** Process-local binding only. Never persist automatic access as a manual grant. */
+  configuredHost?: { tag: string; current(seat: GuestSeat): boolean }
   /** The message a host gets once after its meeting closed by agreement, before "The meeting is closed.". */
   farewell: string | null
   name: string
@@ -116,6 +120,13 @@ export interface GuestSeat {
    * after a restart, so neither does its seat (see `restore`).
    */
   managed?: boolean
+  /** A WSL helper and its seat both expire with a single Linux process tree. */
+  wsl?: true
+  /**
+   * Desktop made this host seat for a Windows Copilot tab that hosts a verified local review through its own helper.
+   * Nobody holds its token, and it ends with that tab's conversation.
+   */
+  native?: true
 }
 
 export type GuestChannel = 'helper' | 'mcp'
@@ -162,6 +173,7 @@ export function guestSeatFolder(root: string, seatId: string): string {
  * only as hashes.
  */
 export class GuestMailbox {
+  readonly localReview = new LocalReviewDelivery()
   private readonly seats = new Map<string, GuestSeat>()
   private readonly queues = new Map<string, Queue>()
   /** At most one waiting `next` per seat: a newer call takes over from an older one. */
@@ -208,7 +220,7 @@ export class GuestMailbox {
   ) {}
 
   /** A reviewer seat for a meeting, or (`kind: 'host'`, no meeting id) a seat whose agent may start one. */
-  invite(meetingId: string, name: string, role: string | null, options: { kind?: GuestKind; folder?: string | null; granted?: boolean; managed?: boolean } = {}): { seat: GuestSeat; token: string } {
+  invite(meetingId: string, name: string, role: string | null, options: { kind?: GuestKind; folder?: string | null; granted?: boolean; managed?: boolean; wsl?: boolean; native?: boolean } = {}): { seat: GuestSeat; token: string } {
     const token = randomBytes(32).toString('hex')
     let id: string
     do id = `guest:${randomBytes(8).toString('hex')}`; while (this.seats.has(id))
@@ -218,6 +230,8 @@ export class GuestMailbox {
       name: cleanGuestName(name) || 'Outside agent', role: kind === 'host' ? null : role ? cleanRole(role) || null : null,
       tokenHash: hashGuestToken(token), createdAt: this.timers.now(), joined: false, lastSeenAt: null, closed: null, closedAt: null, via: null, codexThread: null, desktopTag: null,
       ...(options.managed === true && kind === 'reviewer' ? { managed: true } : {}),
+      ...(options.wsl ? { wsl: true } : {}),
+      ...(options.native === true && kind === 'host' && !options.wsl ? { native: true } : {}),
     }
     this.seats.set(id, seat)
     this.changed()
@@ -810,7 +824,8 @@ export class GuestMailbox {
 
   /** The seats as saved: tokens only as hashes, and nothing a reviewer could read (they live outside the meeting folder). */
   serialize(): string {
-    return JSON.stringify({ version: 1, seats: [...this.seats.values()] })
+    // A relay's seat belongs to one live launch or conversation. Nothing could take it up again after a restart.
+    return JSON.stringify({ version: 1, seats: [...this.seats.values()].filter(seat => !seat.wsl && !seat.native) })
   }
 
   /** Seats saved before the app closed. Their queues are not saved: the hub sends again what each had not answered. */
@@ -879,7 +894,9 @@ export interface GuestDeps {
    * The host asked for hidden reviewer sessions with its start: the desktop starts one per configured reviewer CLI.
    * Answers what the host is told. It holds the first round before it waits for anything.
    */
+  prepareReview?(tag: string | null, folder: string | null, local: boolean): Promise<NonNullable<GuestSeat['configuredHost']> | string>
   startReviewers?(seat: GuestSeat, desktopTag: string | null, hasChanges: boolean): Promise<string>
+  retryReviewer?(seat: GuestSeat, seatId: string): GuestResponse
   leave(seat: GuestSeat): void
   turnCompleted(seat: GuestSeat, delivery: MeetingDelivery, reply: string): void
   /** A meeting file by its fixed name, or null when there is none. */
@@ -887,13 +904,26 @@ export interface GuestDeps {
   /** A host seat opens its meeting; the meeting id, or why it could not. */
   start(seat: GuestSeat, topic: string, post: string, changes: string | null, coWork?: boolean): { meetingId: string } | { error: string }
   /** The host's next round or its proposal to close; the answer for the host, or an error. */
-  post(seat: GuestSeat, kind: 'round' | 'propose-close', text: string, changes: string | null): GuestResponse
+  post(seat: GuestSeat, kind: 'round' | 'propose-close', text: string, changes: string | null, verifiedVote?: boolean): GuestResponse
   end(seat: GuestSeat): GuestResponse
   status(seat: GuestSeat): string
   /** Whom its meeting waits for, in a sentence; null when that is not known. */
   waitingOn(seat: GuestSeat): string | null
   /** The uncommitted changes of the host's folder (`seat.folder`). Throws with a message to show. `signal` stops the read. */
-  changes(seat: GuestSeat, signal?: AbortSignal): Promise<string>
+  changes(seat: GuestSeat, signal?: AbortSignal, local?: LocalReview): Promise<string>
+  /** Installed by the live WSL host relay only, never inferred from guest fields. */
+  wslLocalHost?: {
+    live(seat: GuestSeat): boolean
+    validate(local: LocalReview, patch: string): Promise<void>
+    validateUnattended?(): Promise<void>
+  }
+  /** Installed by the live relay of a Windows Copilot host tab only, never inferred from guest fields. */
+  nativeLocalHost?: {
+    live(seat: GuestSeat): boolean
+  }
+  /** The live session a hidden Copilot reviewer's pages are counted under. */
+  nativeReader?: NativeReader
+  reviewRound?(id: string): ReviewRound | null
   /**
    * Asks the person whether a host that named its own folder may attach that folder's uncommitted changes. Left out,
    * the answer is no. `busy`: another question is on the person's screen, so this one was not put.
@@ -925,7 +955,7 @@ export interface GuestDeps {
   prReviewersFinish?(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<GuestResponse>
 }
 
-export interface GuestResponse { ok: boolean; message: string }
+export interface GuestResponse { ok: boolean; message: string; retryStart?: true }
 
 /** `-Changes` from the helper (form "1" or JSON true), `changes: true` from the tools. */
 const wantsChanges = (value: unknown): boolean => value === true || value === 'true' || value === '1'
@@ -946,6 +976,29 @@ function nextStep(via: GuestChannel): string {
   return via === 'mcp' ? 'Call meeting_next' : 'Run next'
 }
 
+export const PAGE_OFFSET_ERROR = 'Use the continuation offset from the previous page.'
+
+/**
+ * One page of meeting material from `offset`, and where it ends. `next` words the call that reads the following page.
+ * The shell encodes each page independently as UTF-8, so no page starts or ends inside a surrogate pair: null for an
+ * offset that would.
+ */
+export function materialPage(text: string, offset: number, next: (offset: number) => string): { end: number; message: string } | null {
+  const splitsPair = (at: number): boolean => at > 0 && (text.codePointAt(at - 1) ?? 0) > 0xffff
+  if (splitsPair(offset)) return null
+  let end = Math.min(text.length, offset + GUEST_PAGE_CHARS)
+  if (splitsPair(end)) end--
+  const more = end < text.length ? `\n[${text.length - end} more characters: ${next(end)}]` : '\n[end]'
+  return { end, message: text.slice(offset, end) + more }
+}
+
+/** A host seat that Desktop drives for a live session of its own: the WSL relay's, or a Windows Copilot tab's. */
+function relayLive(deps: GuestDeps, seat: GuestSeat): boolean {
+  if (seat.kind !== 'host') return false
+  if (seat.wsl) return deps.wslLocalHost?.live(seat) === true
+  return seat.native === true && deps.nativeLocalHost?.live(seat) === true
+}
+
 /**
  * One guest request, from a known seat. `fields` are the request's form or JSON fields, all untrusted. `signal` ends a
  * waiting `next` when the guest's connection goes away. `via` is the channel it came through, which words the answers.
@@ -955,6 +1008,11 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
   const nothingYet = (): string => {
     const waitingOn = deps.waitingOn(seat)
     return `Nothing yet. ${waitingOn ? `${waitingOn} ` : ''}${nextStep(via)} again; ${GUEST_STAY_IN_TURN}.`
+  }
+  // A rejected retry must leave the host's one-time closing message for next.
+  if (command === 'retry-reviewer') {
+    if (!deps.ready()) return { ok: false, message: 'The desktop is still starting.' }
+    if (seat.closed !== null || !deps.isOpen(seat.meetingId)) return { ok: false, message: 'Retry requires an open meeting. This seat or meeting is closed.' }
   }
   // A closed meeting's closing message names its material, so that stays readable. A seat taken out of an open meeting reads no more.
   const closedReading = command === 'show' && seat.closed === CLOSED
@@ -1005,6 +1063,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (text.length > MAX_MEETING_REPLY_CHARS) return { ok: false, message: `The reply is longer than ${MAX_MEETING_REPLY_CHARS} characters; shorten it.` }
       const delivery = mailbox.answer(seat.id)
       if (!delivery) return { ok: false, message: `There is no message to answer. ${nextStep(via)}.` }
+      if (delivery.kind === 'post') mailbox.localReview.reply(seat, delivery.round)
       deps.turnCompleted(seat, delivery, text)
       return { ok: true, message: `Reply sent. ${nextStep(via)} for the next message; ${GUEST_STAY_IN_TURN}.` }
     }
@@ -1048,10 +1107,16 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         }
         if (late()) return later('the person has not answered yet whether you may read the changes this meeting shares')
       }
-      const page = text.slice(offset, offset + GUEST_PAGE_CHARS)
-      const end = offset + page.length
-      const more = end < text.length ? `\n[${text.length - end} more characters: ${guestMaterialCall(via, name, round, end)}]` : '\n[end]'
-      return { ok: true, message: page + more }
+      const verifiedChannel = via === 'mcp' ? !seat.wsl && !seat.native
+        : seat.kind === 'host' && mailbox.localReview.active(seat) && relayLive(deps, seat)
+      if (fields.verifySnapshot !== undefined) {
+        if (!verifiedChannel || name !== 'changes' || seat.kind !== 'host' || offset !== 0) return { ok: false, message: 'Only the host can verify a changes attachment.' }
+        return mailbox.localReview.verify(mailbox, seat, deps.reviewRound?.(seat.meetingId) ?? null, round, text, fields.verifySnapshot, deps.nativeReader)
+      }
+      const page = materialPage(text, offset, (next) => guestMaterialCall(via, name, round, next))
+      if (!page) return { ok: false, message: PAGE_OFFSET_ERROR }
+      if (name === 'changes' && verifiedChannel && !signal?.aborted) mailbox.localReview.page(seat, round, text, offset, page.end)
+      return { ok: true, message: page.message }
     }
     case 'leave':
       deps.leave(seat)
@@ -1064,7 +1129,10 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       // Only the newest call posts, and only within its own time: a call the agent gave up on never posts after its retry.
       // A round that waits (on the person, on Git) holds a ticket from its start. One that posts at once takes its ticket
       // only once its post was accepted: a refused close proposal must not supersede a round still under way.
-      const waits = command === 'round' && wantsChanges(fields.changes)
+      if (command === 'round' && mailbox.localReview.active(seat) !== (fields.localReview !== undefined)) {
+        return { ok: false, message: 'Keep the same attachment mode. Each local review round needs a fresh local_review snapshot.' }
+      }
+      const waits = command === 'round' && (wantsChanges(fields.changes) || fields.localReview !== undefined)
       const ticket = waits ? mailbox.takeTicket(seat.id) : null
       const deadline = mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via))
       let changes: string | null = null
@@ -1083,14 +1151,16 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         }
         if (got.kind === 'later') return later(got.waitingFor)
         // Its time ran out on the way here after all: the read stays for the retry, and nothing goes out from this call.
-        if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${seat.folder}`)
+        if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${hostChangesFolder(seat)}`)
         changes = got.changes
       }
       if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
       if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
-      const answer = deps.post(seat, command, text, changes)
+      const verifiedVote = command === 'propose-close' && seat.wsl && mailbox.localReview.active(seat)
+      const answer = deps.post(seat, command, text, changes, verifiedVote)
       if (!answer.ok) return { ok: false, message: outsideHostWords(answer.message, via) }
+      if (validLocalReview(fields.localReview)) mailbox.localReview.attach(seat, fields.localReview.snapshot)
       // Posted: any round still under way from before is superseded now.
       if (ticket === null) mailbox.takeTicket(seat.id)
       // A read of the changes was for this post or one before it: the next round reads afresh.
@@ -1099,12 +1169,18 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       const answered = mailbox.answer(seat.id)
       mailbox.dropHostNotices(seat.id, seat.meetingId)
       if (answered) deps.turnCompleted(seat, answered, '')
-      return { ok: true, message: outsideHostWords(answer.message, via) }
+      const note = validLocalReview(fields.localReview) ? ' Local snapshot ' + fields.localReview.snapshot : ''
+      return { ok: true, message: outsideHostWords(answer.message, via) + note }
     }
     case 'end':
       return deps.end(seat)
     case 'status':
       return { ok: true, message: deps.status(seat) }
+    case 'retry-reviewer':
+      if (typeof fields.seatId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(fields.seatId)) {
+        return { ok: false, message: 'Specify a reviewer seat ID from meeting status.' }
+      }
+      return deps.retryReviewer?.(seat, fields.seatId) ?? { ok: false, message: 'Reviewer retry is unavailable.' }
     case 'start':
       return { ok: false, message: 'Only a host invitation starts a meeting.' }
   }
@@ -1148,16 +1224,30 @@ function postKey(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 32)
 }
 
+// The WSL endpoint supplies its own bound Linux changes reader. Never give its seat a host path.
+function hostChangesFolder(seat: GuestSeat): string | null {
+  return seat.wsl ? 'the WSL workspace' : seat.folder
+}
+
 /**
  * The host's changes when it asked for them, from the folder the person picked. The person's answer and the read are shared
  * by the seat's calls, so a retry joins them; a call stops waiting at its deadline, and the work goes on for its retry.
  */
 async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, call: ChangesCall): Promise<ChangesOutcome> {
-  if (!wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
-  const folder = seat.folder
+  const local = fields.localReview
+  const relay = call.via === 'helper' && seat.wsl && seat.kind === 'host' ? deps.wslLocalHost : undefined
+  // Local MCP, or a host seat that Desktop itself drives for a live session. An outside agent's helper is neither.
+  const authorized = call.via === 'mcp' ? !seat.wsl && !seat.native : call.via === 'helper' && relayLive(deps, seat)
+  if (local !== undefined && (!validLocalReview(local) || fields.changes !== undefined || !authorized)) {
+    return { kind: 'refused', response: { ok: false, message: 'Pass local_review with a snapshot and untracked list on local MCP, without changes.' } }
+  }
+  if (!local && !wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
+  const folder = hostChangesFolder(seat)
   if (folder === null) return { kind: 'refused', response: { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' } }
-  // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
-  if (!seat.granted) {
+  if (seat.configuredHost && (call.via !== 'mcp' || !seat.configuredHost.current(seat))) {
+    return { kind: 'refused', response: { ok: false, message: 'The configured review host changed.' } }
+  }
+  if (!seat.granted && !seat.configuredHost) {
     // A cancelled call puts no question: a "no" to it would hold back the next live call's question for minutes.
     if (call.signal?.aborted) return { kind: 'later', waitingFor: `the person's answer about attaching the uncommitted changes of ${folder}` }
     const stage = `the person's answer to the desktop's question about attaching the uncommitted changes of ${folder}`
@@ -1169,7 +1259,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
     if (seat.closed !== null) return { kind: 'closed' }
     if (!answer.done) return { kind: 'later', waitingFor: stage }
     if (!('value' in answer) || answer.value !== 'allowed') {
-      return { kind: 'refused', response: { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` } }
+      return { kind: 'refused', response: { ok: false, message: local ? 'Sharing declined. Stop this local review.' : `The person has not allowed attaching the uncommitted changes of ${folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` } }
     }
   }
   // A newer round superseded this call while the person was asked: the grant stands, but no Git is read for it.
@@ -1179,11 +1269,30 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if ((call.deadline !== null && mailbox.now() >= call.deadline) || call.signal?.aborted) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${folder}`)
   let read: Awaited<ReturnType<typeof mailbox.hold<string>>>
-  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal, true) }
+  const key = local ? call.key + ':' + postKey(JSON.stringify(local)) : call.key
+  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, key, (signal) => deps.changes(seat, signal, local)), call.deadline, call.signal, true) }
   finally { mailbox.setStartStage(seat.id, null) }
   if (seat.closed !== null) return { kind: 'closed' }
   if (!read.done) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   if ('error' in read) return { kind: 'refused', response: { ok: false, message: read.error instanceof Error ? read.error.message : String(read.error) } }
+  if (local && localSnapshotId(read.value) !== local.snapshot) {
+    return { kind: 'refused', response: { ok: false, message: 'The supplied snapshot does not match the captured local changes.' } }
+  }
+  if (seat.configuredHost && !seat.configuredHost.current(seat)) {
+    mailbox.dropRead(seat.id)
+    return { kind: 'refused', response: { ok: false, message: 'The configured review host changed.' } }
+  }
+  // A retry may reuse a completed read. Validate the live pin outside that cache.
+  if (relay && (local || relay.validateUnattended)) {
+    try {
+      if (local) await relay.validate(local, read.value)
+      else await relay.validateUnattended!()
+      if (!relay.live(seat)) throw new Error('This WSL host is no longer active.')
+    } catch (error) {
+      mailbox.dropRead(seat.id)
+      return { kind: 'refused', response: { ok: false, message: error instanceof Error ? error.message : 'Local review validation failed.' } }
+    }
+  }
   return { kind: 'ready', changes: read.value }
 }
 
@@ -1194,7 +1303,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
  */
 async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, via: GuestChannel, signal?: AbortSignal): Promise<GuestResponse> {
   const coWork = fields.coWork === true
-  if (coWork && via !== 'mcp') return { ok: false, message: 'Start co-work directly with the meeting tools and invite attendees manually.' }
+  if (coWork && via !== 'mcp' && !seat.wsl) return { ok: false, message: 'Start co-work directly with the meeting tools and invite attendees manually.' }
   const text = postText(fields)
   if (typeof text !== 'string') return text
   const owner = mailbox.beginStartRun(seat.id)
@@ -1206,21 +1315,30 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     if (got.kind === 'closed') return { ok: false, message: mailbox.closing(seat) }
     if (got.kind === 'refused') return got.response
-    if (got.kind === 'later') return { ok: false, message: `Nothing was started yet: the desktop is waiting for ${got.waitingFor}. Run start again now with the same post: it picks up where this one stopped.` }
+    // Only the WSL relay retains a pending seat based on this distinction. Keep it off the guest wire.
+    const later = (waitingFor: string): GuestResponse => ({
+      ok: false, ...(seat.wsl ? { retryStart: true } : {}),
+      message: `Nothing was started yet: the desktop is waiting for ${waitingFor}. Run start again now with the same post: it picks up where this one stopped.`,
+    })
+    if (seat.configuredHost && !seat.configuredHost.current(seat)) return { ok: false, message: 'The configured review host changed.' }
+    if (got.kind === 'later') return later(got.waitingFor)
     // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
     if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
     if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     // Its time ran out on the way here after all: the read stays for the retry, and nothing is started from this call.
     if (deadline !== null && got.changes !== null && mailbox.now() >= deadline) {
-      return { ok: false, message: `Nothing was started yet: the desktop is waiting for Git to read the uncommitted changes of ${seat.folder}. Run start again now with the same post: it picks up where this one stopped.` }
+      return later(`Git to read the uncommitted changes of ${hostChangesFolder(seat)}`)
     }
     const started = coWork ? deps.start(seat, topic, text, got.changes, true) : deps.start(seat, topic, text, got.changes)
     if ('error' in started) return { ok: false, message: started.error }
     mailbox.started(seat, started.meetingId)
+    if (validLocalReview(fields.localReview)) mailbox.localReview.attach(seat, fields.localReview.snapshot)
     mailbox.dropRead(seat.id)
     return {
       ok: true,
-      message: `${coWork ? 'Co-work meeting' : 'Meeting'} ${started.meetingId} is open. Tell the person its id now, in a message that does not end your turn: they add ${coWork ? 'attendees' : 'reviewers'} by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
+      message: (seat.wsl || seat.native) && validLocalReview(fields.localReview)
+        ? `Meeting ${started.meetingId} is open. Local snapshot ${fields.localReview.snapshot}. Share the meeting ID now. Only configured reviewers count. Run next for replies.`
+        : `${coWork ? 'Co-work meeting' : 'Meeting'} ${started.meetingId} is open.${validLocalReview(fields.localReview) ? ' Local snapshot ' + fields.localReview.snapshot + '.' : ''} Tell the person its id now, in a message that does not end your turn: they add ${coWork ? 'attendees' : 'reviewers'} by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
     }
   } finally {
     mailbox.endStartRun(seat.id, owner)
@@ -1261,17 +1379,31 @@ export function startOutcome(mailbox: GuestMailbox, seat: GuestSeat, via: GuestC
 }
 
 /** Where a guest's answer goes: a file the helper sends, or the argument of `meeting_reply`. A host answers with its commands. */
-export type GuestReplyTarget = { via: 'helper'; path: string } | { via: 'mcp' } | { via: GuestChannel; host: true }
+export type GuestReplyTarget = { via: 'helper'; path: string } | { via: 'helper'; stdin: true } | { via: 'mcp' } | { via: GuestChannel; host: true; wsl?: true; native?: true }
+
+/** How a Windows Copilot tab that hosts a verified local review runs its commands: its own helper, with no invitation. */
+export const NATIVE_HOST_COMMANDS = `Run these with ${MEETING_HELPER_COMMAND}: show, round -File <your answer.md> -LocalReview <descriptor.json>, propose-close -File <agreed items.md>, end, status and next. `
+  + 'After answering, stay in this turn and run next again. Running next before you answer counts as not answering.'
 
 /** The host's commands as a Copilot host's messages name them, and as an outside host runs them. */
-function hostCommandSwaps(via: GuestChannel): Array<[string, string]> {
+function hostCommandSwaps(via: GuestChannel, wsl: boolean, native = false): Array<[string, string]> {
   const mcp = via === 'mcp'
+  if (native && !mcp) {
+    return [
+      [`${MEETING_HELPER_COMMAND} round -File <your answer.md> [-Changes]`, 'round -File <your answer.md> -LocalReview <descriptor.json>'],
+      ['say what you changed; add -Changes if you changed code.', 'say what you changed; every round needs a descriptor of a fresh snapshot.'],
+      [`${MEETING_HELPER_COMMAND} propose-close -File <agreed items.md>`, 'propose-close -File <agreed items.md>'],
+      [`${MEETING_HELPER_COMMAND} end`, 'end'],
+      ['Then end your turn: the next replies arrive as your next message.', NATIVE_HOST_COMMANDS],
+    ]
+  }
   return [
     [`${MEETING_HELPER_COMMAND} round -File <your answer.md> [-Changes]`, mcp ? 'meeting_round(post: "<your answer>", changes: true if you changed code)' : 'round -File <your answer.md> [-Changes]'],
     [`${MEETING_HELPER_COMMAND} propose-close -File <agreed items.md>`, mcp ? 'meeting_propose_close(items: "<the agreed items>")' : 'propose-close -File <agreed items.md>'],
     [`${MEETING_HELPER_COMMAND} end`, mcp ? 'meeting_end()' : 'end'],
     ['Then end your turn: the next replies arrive as your next message.', mcp
       ? 'Then call meeting_next: the next replies arrive there. Calling it before you answer counts as not answering.'
+      : wsl ? 'Use sh "$COPILOT_DESKTOP_MEETING_HELPER" for these commands. After answering, stay in this turn and run next again.'
       : 'Run them with the helper and token from your invitation, then run next: the next replies arrive there. Running it before you answer counts as not answering.'],
   ]
 }
@@ -1291,7 +1423,7 @@ export function guestMessage(text: string, folder: string, round: number, reply:
     const paths = roundPaths(folder, index)
     for (const name of ['post', 'changes', 'replies'] as const) swaps.push([paths[name], guestMaterialRef(via, name, index)])
   }
-  swaps.push(...hostCommandSwaps(via))
+  swaps.push(...hostCommandSwaps(via, !!reply && 'host' in reply && !!reply.wsl, !!reply && 'host' in reply && !!reply.native))
   for (const [path, command] of swaps) header = header.split(path).join(command)
   if (reply === null || 'host' in reply) return header + body
   return [
@@ -1300,6 +1432,8 @@ export function guestMessage(text: string, folder: string, round: number, reply:
     '-----',
     reply.via === 'mcp'
       ? 'To answer, call meeting_reply with your whole reply.'
+      : 'stdin' in reply
+      ? 'To answer, send your whole reply on standard input to sh "$COPILOT_DESKTOP_MEETING_HELPER" reply using a quoted here-document. Then run next again.'
       : `To answer, write your whole reply to ${reply.path} and run the reply command from your invitation with -File "${reply.path}".`,
   ].join('\n')
 }
@@ -1317,7 +1451,8 @@ export function guestReplyPath(root: string, seatId: string, delivery: MeetingDe
 export function guestDeliveryText(seat: GuestSeat, delivery: MeetingDelivery, folder: string | null, replyRoot: string): string {
   if (folder === null) return delivery.text
   const via: GuestChannel = seat.via === 'mcp' ? 'mcp' : 'helper'
-  const reply: GuestReplyTarget = seat.kind === 'host' ? { via, host: true }
+  const reply: GuestReplyTarget = seat.kind === 'host' ? { via, host: true, ...(seat.wsl ? { wsl: true } : {}), ...(seat.native ? { native: true } : {}) }
+    : seat.wsl ? { via: 'helper', stdin: true }
     : via === 'mcp' ? { via } : { via, path: guestReplyPath(replyRoot, seat.id, delivery) }
   return guestMessage(delivery.text, folder, delivery.round, reply)
 }
@@ -1431,7 +1566,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** The Windows guest helper. It finds the desktop's port in `endpoint.json` beside it, so it keeps working after a restart. */
 export const GUEST_HELPER = String.raw`[CmdletBinding(PositionalBinding=$false)]
 param(
-  [Parameter(Position=0)][ValidateSet('next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status')][string]$Command = 'next',
+  [Parameter(Position=0)][ValidateSet('next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status', 'retry-reviewer')][string]$Command = 'next',
+  [string]$SeatId = '',
   [string]$Token = '',
   [int]$Wait = 100,
   [string]$File,
@@ -1450,6 +1586,10 @@ try {
   $guestEndpoint = Get-Content -LiteralPath $guestEndpointFile -Raw | ConvertFrom-Json
   if ($guestEndpoint.port -notmatch '^\d+$' -or [long]$guestEndpoint.port -lt 1 -or [long]$guestEndpoint.port -gt 65535) { throw 'The desktop endpoint file is invalid.' }
   $guestBody = @{}
+  if ($Command -eq 'retry-reviewer') {
+    if ($SeatId -notmatch '\A[0-9A-Za-z_-]{1,80}\z') { throw 'Use retry-reviewer -SeatId <id from status>.' }
+    $guestBody.seatId = $SeatId
+  } elseif ($SeatId) { throw 'Only retry-reviewer takes -SeatId.' }
   $guestTimeout = 30
   if ($Command -eq 'next') {
     if ($Wait -lt 1 -or $Wait -gt 540) { throw '-Wait takes 1 to 540 seconds.' }
@@ -1499,12 +1639,14 @@ export const GUEST_HELPER_SH = String.raw`# Copilot CLI Desktop review meetings,
 fail() { printf 'Meeting command failed: %s\n' "$1" >&2; exit 1; }
 quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\r\n\t' '   '; }
 command=next
+seat_id=''
 if [ $# -gt 0 ]; then command=$1; shift; fi
 token=''; wait=100; file=''; name=''; round=1; offset=0; topic=''; changes=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -Token) [ $# -ge 2 ] || fail 'Usage: -Token <token>'; token=$2; shift 2 ;;
     -Topic) [ $# -ge 2 ] || fail 'Usage: -Topic "<one line>"'; topic=$2; shift 2 ;;
+    -SeatId) [ $# -ge 2 ] || fail 'Usage: -SeatId <id from status>'; seat_id=$2; shift 2 ;;
     -Changes) changes=1; shift ;;
     -Wait) [ $# -ge 2 ] || fail 'Usage: -Wait <seconds>'; wait=$2; shift 2 ;;
     -File) [ $# -ge 2 ] || fail 'Usage: -File <path>'; file=$2; shift 2 ;;
@@ -1514,7 +1656,11 @@ while [ $# -gt 0 ]; do
     *) fail "Unknown argument: $1" ;;
   esac
 done
-case "$command" in next|reply|show|leave|start|round|propose-close|end|status) ;; *) fail "Unknown command: $command" ;; esac
+case "$command" in next|reply|show|leave|start|round|propose-close|end|status|retry-reviewer) ;; *) fail "Unknown command: $command" ;; esac
+if [ "$command" = retry-reviewer ]; then
+  case "$seat_id" in ''|*[!0-9A-Za-z_-]*) fail 'Use retry-reviewer -SeatId <id from status>.' ;; esac
+  [ "$(printf '%s' "$seat_id" | wc -c)" -le 80 ] || fail 'Use retry-reviewer -SeatId <id from status>.'
+elif [ -n "$seat_id" ]; then fail 'Only retry-reviewer takes -SeatId.'; fi
 case "$command" in start|round) ;; *) [ "$changes" -eq 0 ] || fail "$command takes no -Changes." ;; esac
 printf '%s' "$token" | grep -Eq '^[a-f0-9]{64}$' || fail 'Pass -Token with the token from your invitation.'
 for number in "$wait" "$round" "$offset"; do case "$number" in ''|*[!0-9]*) fail '-Wait, -Round and -Offset take whole numbers.' ;; esac; done
@@ -1533,6 +1679,7 @@ timeout=30
   printf 'form-string = "helper=sh"\n'
 } > "$work/config"
 chmod 600 "$work/config"
+if [ -n "$seat_id" ]; then printf 'form-string = "seatId=%s"\n' "$seat_id" >> "$work/config"; fi
 case "$command" in
   next)
     if [ "$wait" -lt 1 ] || [ "$wait" -gt 540 ]; then fail '-Wait takes 1 to 540 seconds.'; fi

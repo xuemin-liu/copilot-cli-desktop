@@ -41,7 +41,9 @@ export function DiagnosticsView({ resolution, onRetry, onInstall, onCopyDiagnost
     <div className={`diagnostics-view${compact ? ' diagnostics-view-compact' : ''}`}>
       {compact ? <h2>Copilot CLI is unavailable</h2> : <h1>Copilot CLI was not found</h1>}
       {compact ? (
-        <p role="status">Existing terminals remain available, but new sessions need the Copilot CLI. Install it or retry detection.</p>
+        <p role="status">{isWindows
+          ? 'Existing terminals remain available. Install Copilot CLI for Windows or retry detection. To use a Linux CLI, choose Add workspace → WSL.'
+          : 'Existing terminals remain available, but new sessions need the Copilot CLI. Install it or retry detection.'}</p>
       ) : (
         <p>
           This desktop app could not locate the <code>copilot</code> binary.{' '}

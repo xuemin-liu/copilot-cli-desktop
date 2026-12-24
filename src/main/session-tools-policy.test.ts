@@ -1,6 +1,32 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+
+test('desktop control requires a native local Copilot session with known shell permissions', () => {
+  for (const sessionPermissionPreset of ['default', 'trusted-directory', 'full-auto', 'full-access'] as const) {
+    assert.equal(sessionDesktopAllowed({ sessionPermissionPreset }), true)
+  }
+  const denied: SessionToolsPolicy[] = [{ cli: 'claude' }, { cli: 'codex' }, { cli: 'antigravity' },
+    { otherCliConfig: { approval: 'allow-all' } }, { wslDistro: 'Ubuntu' }, { remote: true }, { sideChat: true },
+    { reviewer: true }, { tempReviewer: { seatId: 'a' } as NonNullable<SessionToolsPolicy['tempReviewer']> }, { sessionPermissionPreset: 'read-only' }]
+  for (const extra of denied) assert.equal(sessionDesktopAllowed({ sessionPermissionPreset: 'default', ...extra }), false)
+  assert.equal(sessionDesktopAllowed({}), false)
+  assert.equal(sessionDesktopAllowed(undefined), false)
+})
+
+test('copying Windows skills requires a live, unrestricted Copilot session in WSL', () => {
+  const tab = { status: 'running', wslDistro: 'Rocky10', sessionPermissionPreset: 'default' } as const
+  assert.ok(canCopyWslSkills(tab))
+  assert.ok(canCopyWslSkills({ ...tab, status: 'approval-needed' }))
+  assert.ok(!canCopyWslSkills({ status: 'running', sessionPermissionPreset: 'default' }))
+  for (const status of ['starting', 'dormant', 'completed', 'crashed', 'stopping'] as const) {
+    assert.ok(!canCopyWslSkills({ ...tab, status }))
+  }
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) assert.ok(!canCopyWslSkills({ ...tab, cli }))
+  assert.ok(!canCopyWslSkills({ ...tab, sessionPermissionPreset: 'read-only' }))
+  assert.ok(!canCopyWslSkills({ ...tab, remote: true }))
+  assert.ok(!canCopyWslSkills({ ...tab, sideChat: true }))
+})
 
 test('browser and terminal eligibility respect the saved harness settings independently', () => {
   for (const cli of ['codex', 'claude', 'antigravity'] as const) {
@@ -34,15 +60,17 @@ test('only explicit tool capabilities survive a process environment merge', () =
       COPILOT_DESKTOP_BROWSER_STATE: 'unrelated',
       COPILOT_DESKTOP_TERMINAL_STATE: 'unrelated',
       COPILOT_DESKTOP_CONTROL_HELPER: 'unrelated',
+      COPILOT_DESKTOP_GIT_NOTES_HELPER: 'unrelated',
       ...(process.platform === 'win32' ? { Copilot_Desktop_Browser_Helper: 'mixed-case-unrelated' } : {}),
     }
     const restricted = sessionToolsSpawnEnvironment(env)
     assert.equal(restricted[inherited], 'user-guide')
-    assert.deepEqual(Object.keys(restricted).filter(key => /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL)_/i.test(key)), [])
+    assert.deepEqual(Object.keys(restricted).filter(key => /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES)_/i.test(key)), [])
     const allowed = sessionToolsSpawnEnvironment(env, { COPILOT_DESKTOP_BROWSER_STATE: 'own-endpoint' })
     assert.equal(allowed.COPILOT_DESKTOP_BROWSER_STATE, 'own-endpoint')
     assert.equal(allowed.COPILOT_DESKTOP_TERMINAL_STATE, undefined)
     assert.equal(allowed.COPILOT_DESKTOP_CONTROL_HELPER, undefined)
+    assert.equal(allowed.COPILOT_DESKTOP_GIT_NOTES_HELPER, undefined)
   } finally {
     if (previous === undefined) delete process.env[inherited]
     else process.env[inherited] = previous

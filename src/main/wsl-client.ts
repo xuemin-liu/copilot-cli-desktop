@@ -1,0 +1,573 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
+import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
+import { GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from './git-types.js'
+import { checkDistribution, wslLaunch } from './wsl-process.js'
+import { safeRepoSegments } from './git-untracked.js'
+import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
+import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
+import { MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+
+// Report the actual runtime before the host writes the bundle. In particular, let stdout drain
+// normally on old Node versions. Only the installed app's bytes may reach the module loader.
+const bootstrap = `
+const version = process.versions.node
+const hello = Buffer.from(JSON.stringify({ event: 'node', version }))
+const header = Buffer.alloc(4)
+header.writeUInt32BE(hello.length)
+process.stdout.write(Buffer.concat([header, hello]))
+const length = Number(process.argv[1])
+const source = Buffer.alloc(length)
+let offset = 0
+function load(chunk) {
+  offset += chunk.copy(source, offset)
+  if (offset < length) return
+  process.stdin.pause()
+  process.stdin.off('data', load)
+  import('data:text/javascript;base64,' + source.toString('base64')).then(() => process.stdin.resume(), () => process.exit(1))
+}
+if (Number(version.split('.')[0]) >= 24) process.stdin.on('data', load)
+`
+
+function nodeProblem(reason: string): Error {
+  return new Error(`${reason}. Install or link native Linux Node.js 24 or later at ~/.local/bin/node. `
+    + 'Desktop searches ~/.local/bin, /usr/local/bin, /usr/bin and /bin in order, without loading your shell profile. '
+    + 'If Node.js comes from nvm or your shell profile, open a WSL terminal where node --version shows 24 or later and run '
+    + 'mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node. The link keeps pointing at that version.')
+}
+
+type GitRequest = Extract<WslRequest, { op: 'git' }>
+
+/** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
+export class WslReadTimeout extends Error {}
+
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin'])
+const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
+// Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
+const MAX_EXPIRED = 64
+
+/** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
+function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
+  if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
+  // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
+  if (request.op === 'worktree') {
+    return new Error(`WSL ${ending} while creating the worktree ${request.name}. ${WSL_WORKTREE_PARTIAL}`)
+  }
+  return new Error(`WSL ${ending} during this change. ${WSL_WRITE_UNKNOWN}`)
+}
+
+/** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
+function isRead(request: WslRequest): boolean {
+  if (request.op === 'git') return READ_GIT.has(request.channel)
+  if (request.op === 'discovery') return request.action === 'check'
+  return READ_OPS.has(request.op)
+}
+
+/** Changes in Linux. Losing one leaves its outcome unknown. */
+function isWrite(request: WslRequest): boolean {
+  return request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
+}
+
+/** An approval must belong to the repository the person reviewed, with the exact displayed hash.
+ * GitService deliberately distinguishes a pending include from the same settings after following it. */
+export function permitsWslApproval(request: GitRequest, action: TrustAction, hash: string): boolean {
+  if (action === 'approveHooks') return (request.channel === 'commit' && request.args[4] === hash)
+    || (request.channel === 'commit-selected' && request.args[5] === hash)
+  if (request.channel !== 'trust') return false
+  const expected = request.args[2]
+  return (action === 'trust' && expected === hash)
+    || ((action === 'trust' || action === 'approveIncludes') && expected === heldIncludesHash(hash))
+}
+
+export interface WslDiscardHost {
+  idle(profileId: string): boolean
+  confirm(sender: number, message: string, detail: string, signal: AbortSignal): Promise<boolean>
+}
+
+// File names on Linux can include line breaks, terminal controls and bidi overrides.
+function displayName(path: string): string {
+  const escaped = path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => '\\u{' + ch.codePointAt(0)!.toString(16) + '}')
+  return escaped.length > 240 ? escaped.slice(0, 110) + '…' + escaped.slice(-120) : escaped
+}
+
+function discardDetail(value: unknown, repo: string, count: number): string | null {
+  if (!value || typeof value !== 'object' || !('repo' in value) || value.repo !== repo
+    || !('tracked' in value) || !('untracked' in value)) return null
+  const { tracked, untracked } = value
+  if (!Array.isArray(tracked) || !Array.isArray(untracked) || count < 1 || count > 500 || tracked.length + untracked.length !== count) return null
+  const paths = [...tracked, ...untracked]
+  if (paths.some(path => typeof path !== 'string' || path.length > 4096 || !safeRepoSegments(path))) return null
+  const shown = paths.slice(0, 12).map((path, i) => '  ' + displayName(path) + (i >= tracked.length ? ' (untracked)' : ''))
+  return displayName(repo) + '\n' + shown.join('\n') + (paths.length > 12 ? '\n  …and ' + (paths.length - 12) + ' more' : '')
+    + '\n\n' + (tracked.length ? 'Tracked files return to their staged or committed version. Desktop saves a copy first.\n' : '')
+    + (untracked.length ? 'Desktop moves untracked items into recovery.\n' : '')
+    + 'Recovery copies stay in ~/' + WSL_RECOVERY + ' in this WSL distribution until you remove them.'
+}
+
+interface Pending {
+  discard?: { subscription: symbol; controller: AbortController; prompted: boolean }
+  resolve(value: unknown): void
+  reject(error: Error): void
+  timer: NodeJS.Timeout
+  request: WslRequest
+}
+
+export interface WslRelayEndpoint {
+  request(value: unknown, signal: AbortSignal): Promise<WslRelayResponse>
+  close(): void
+}
+
+interface ClientOptions {
+  discard?: WslDiscardHost
+  trust?: GitTrustStore
+  relay?: WslRelayEndpoint
+  notify?(sender: number, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
+  disconnected?(): void
+  /**
+   * A workspace's channel only: the worktrees its sessions run in now, each confirmed by the host. The worker is told
+   * before a Git request whenever they changed, and Git approvals may name exactly these folders outside the root.
+   */
+  sessionWorktrees?(): readonly string[]
+}
+
+/** One private channel per workspace. Pickers and per-launch relays have no project operations. */
+export class WslClient {
+  private child: ChildProcessWithoutNullStreams | undefined
+  private nextId = 0
+  private readonly pending = new Map<number, Pending>()
+  private connecting: Promise<void> | undefined
+  private cancelStart: ((error: Error) => void) | undefined
+  private stopped: Error | undefined
+  private idle: NodeJS.Timeout | undefined
+  private readonly repositories = new Map<string, string>()
+  private readonly subscriptions = new Map<number, symbol>()
+  private readonly discoveries = new Set<string>()
+  /** IDs of reads that timed out alone. Each may still receive exactly one late answer. */
+  private readonly expired = new Set<number>()
+  private relayCall: { id: number; controller: AbortController } | undefined
+  /** The session worktrees this connection's worker holds, and a list on its way there. A client is one connection. */
+  /** The list the worker is known to hold. Null while that is not known: a message is on its way, or the last one failed. */
+  private toldWorktrees: string | null = '[]'
+  private tellingWorktrees: { list: string; sent: Promise<void> } | undefined
+
+  constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
+
+  get busy(): boolean {
+    return [...this.pending.values()].some(({ request }) => isWrite(request))
+  }
+
+  /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */
+  get closed(): boolean {
+    return this.stopped !== undefined
+  }
+
+  /** A cached client alone is not a connection. A closed client can never start again. */
+  get started(): boolean { return !!this.connecting && !this.closed }
+
+  /** Deliberate workspace open. Share startup with reads arriving as the workspace is shown. */
+  async open(): Promise<void> {
+    if (this.stopped) throw this.stopped
+    try { await (this.connecting ??= this.start()) }
+    finally { this.armIdle() }
+  }
+
+  private disconnected(status = ''): Error {
+    if (this.profileId === 'picker') return new Error(`The WSL folder picker lost its connection to ${this.target.name}${status}. Try again.`)
+    return new Error('WSL disconnected. Reopen the tab to reconnect.')
+  }
+
+  protected async prepareWorker() {
+    const [, bundle] = await Promise.all([
+      checkDistribution(this.target),
+      readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
+        .catch(() => { throw new Error('Could not read the bundled WSL workspace helper. Reinstall Desktop and try again.') }),
+    ])
+    if (bundle.length > 4 * 1024 * 1024) throw new Error('WSL workspace helper exceeds its size limit.')
+    const launch = wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bundle.length), this.profileId, this.target.root])
+    return { bundle, spawnWorker: () => spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true, shell: false }) }
+  }
+
+  private start(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.cancelStart = reject
+      void this.connect(resolve).catch(error => this.close(error))
+    })
+  }
+
+  private async connect(resolve: () => void): Promise<void> {
+    const { bundle, spawnWorker } = await this.prepareWorker()
+    if (this.stopped) return
+    const { name } = this.target
+    let phase: 'launch' | 'node' | 'helper' | 'ready' = 'launch'
+    const failure = (code?: number | null): Error => {
+      const status = typeof code === 'number' ? ` (exit code ${code})` : ''
+      switch (phase) {
+        case 'launch': return new Error(`Desktop could not connect to ${name} through WSL${status}. Check that the distribution opens in WSL and try again.`)
+        case 'node': return nodeProblem(`Desktop found node in ${name} but could not run it${status}`)
+        case 'helper': return new Error(`The WSL workspace helper could not start in ${name}${status}. Try again.`)
+        case 'ready': return this.disconnected(status)
+      }
+    }
+    let child: ChildProcessWithoutNullStreams
+    try { child = this.child = spawnWorker() } catch { throw failure() }
+    const timer = setTimeout(() => {
+      const step = phase === 'launch' ? 'WSL startup' : phase === 'node' ? 'Linux Node.js' : 'the WSL workspace helper'
+      this.close(new Error(`Timed out waiting for ${step} in ${name}. Try again.`))
+    }, 25_000)
+    let pipeTimer: NodeJS.Timeout | undefined
+    const cancel = this.cancelStart!
+    this.cancelStart = error => { clearTimeout(timer); clearTimeout(pipeTimer); cancel(error) }
+    // wsl.exe can report EOF/EPIPE before the last stdout frame and the exit status arrive.
+    const pipeError = () => {
+      if (this.stopped) return
+      if (phase === 'ready') this.close(this.disconnected())
+      else pipeTimer ??= setTimeout(() => this.close(failure()), 1000)
+    }
+    const reader = new FrameReader(message => {
+      if (this.stopped) return
+      if (phase === 'ready') return this.receive(message)
+      if (phase === 'launch' && message.event === 'node-missing') {
+        return this.close(nodeProblem(`Desktop could not find Linux Node.js in ${name}`))
+      }
+      if (phase === 'launch' && message.event === 'node-found') {
+        phase = 'node'
+        return
+      }
+      if (phase === 'node' && message.event === 'node') {
+        const version = message.version
+        if (typeof version !== 'string' || !/^\d{1,5}\.\d{1,5}\.\d{1,5}(?:[-+][\w.-]{1,64})?$/.test(version)) return this.close(failure())
+        if (Number(version.split('.')[0]) < 24) return this.close(nodeProblem(`Desktop found Node.js ${version} in ${name}`))
+        if (pipeTimer) return
+        phase = 'helper'
+        child.stdin.write(bundle)
+        return
+      }
+      if (phase !== 'helper' || message.event !== 'ready') return this.close(failure())
+      if (pipeTimer) return
+      clearTimeout(timer)
+      this.cancelStart = undefined
+      phase = 'ready'
+      resolve()
+    })
+    // Launcher and runtime errors can include untrusted paths, shell output or the entire bundle.
+    // Only render known startup signals. WSL itself can also emit a UTF-16 diagnostic on stdout.
+    child.stderr.on('error', () => {}).resume()
+    child.stdout.on('data', (data: Buffer) => {
+      if (this.stopped) return
+      try { reader.push(data) } catch { this.close(failure()) }
+    })
+    child.on('error', () => this.close(failure()))
+    child.stdin.on('error', pipeError)
+    child.stdout.on('error', pipeError)
+    child.once('close', code => this.close(failure(code)))
+  }
+
+  private rememberRepositories(view: unknown): void {
+    if (!view || typeof view !== 'object' || !('repos' in view) || !Array.isArray(view.repos)) return
+    this.repositories.clear()
+    for (const repo of view.repos) {
+      if (typeof repo?.id === 'string' && validLinuxRoot(repo.folder)) this.repositories.set(repo.id, repo.folder)
+    }
+  }
+
+  private receive(message: Record<string, unknown>): void {
+    const { event, sender, id, result, error } = message
+    const relay = this.profileId === 'meeting' || this.profileId === 'tools'
+    if (event === 'relay' || event === 'cancel' || (relay && event !== undefined)) {
+      if (!relay || !this.options.relay || typeof id !== 'number' || !Number.isSafeInteger(id)) {
+        throw new Error('Invalid WSL relay event.')
+      }
+      if (event === 'cancel') {
+        if (this.relayCall?.id === id) this.cancelRelayCall()
+        return
+      }
+      if (event !== 'relay' || this.relayCall) throw new Error('Unexpected WSL relay request.')
+      void this.answerRelay(this.options.relay, id, message.request)
+      return
+    }
+    if (event === 'discard') { void this.checkDiscard(message); return }
+    if (event === 'approval') { void this.approval(message); return }
+    if (event === 'changed' || event === 'progress') {
+      if (typeof sender === 'number' && this.subscriptions.has(sender)) {
+        if (event === 'changed') this.rememberRepositories(message.view)
+        this.options.notify?.(sender, event, event === 'changed' ? message.view : message.progress)
+      }
+      return
+    }
+    const pending = typeof id === 'number' ? this.pending.get(id) : undefined
+    if (!pending) {
+      // The late answer to a read that already timed out. A second copy is not expected and closes the channel.
+      if (typeof id === 'number' && this.expired.delete(id)) return
+      throw new Error('Unknown WSL response.')
+    }
+    clearTimeout(pending.timer)
+    this.pending.delete(id as number)
+    pending.discard?.controller.abort()
+    if (typeof error === 'string') pending.reject(new Error(error))
+    else {
+      if (pending.request.op === 'git') this.rememberRepositories(result)
+      if (pending.request.op === 'read' && result && typeof result === 'object' && 'bytes' in result && typeof result.bytes === 'string') {
+        result.bytes = Buffer.from(result.bytes, 'base64')
+      }
+      pending.resolve(result)
+    }
+  }
+
+  private cancelRelayCall(): void {
+    this.relayCall?.controller.abort()
+    this.relayCall = undefined
+  }
+
+  // A guest long poll belongs to this launch alone. On socket loss the mailbox must leave the post unread.
+  private async answerRelay(endpoint: WslRelayEndpoint, id: number, request: unknown): Promise<void> {
+    const controller = new AbortController()
+    this.relayCall = { id, controller }
+    let relayResult: WslRelayResponse
+    try { relayResult = await endpoint.request(request, controller.signal) }
+    catch { relayResult = { ok: false, message: this.profileId === 'tools'
+      ? 'Request failed. Check the result before repeating any actions.' : 'The meeting request failed. Try again.' } }
+    if (controller.signal.aborted || this.stopped) return
+    this.relayCall = undefined
+    if (this.profileId === 'tools') {
+      // PNGs in a single comparison report can exceed the worker's frame budget.
+      if (Buffer.byteLength(relayResult.message) > MAX_TOOL_REPLY) {
+        relayResult = { ok: false, message: 'Result too large. Check the page before repeating any actions.' }
+      }
+      const size = 1024 * 1024
+      let offset = 0
+      while (relayResult.message.length - offset > size) {
+        this.child?.stdin.write(encodeFrame({ id, toolChunk: relayResult.message.slice(offset, offset + size) }))
+        offset += size
+      }
+      relayResult = { ...relayResult, message: relayResult.message.slice(offset) }
+    }
+    this.child?.stdin.write(encodeFrame({ id, relayResult }))
+  }
+
+  private async checkDiscard({ id, check, prompt }: Record<string, unknown>): Promise<void> {
+    if (typeof id !== 'number' || typeof check !== 'number' || !Number.isSafeInteger(check)) return
+    let discardResult = false
+    try {
+      const pending = this.pending.get(id)
+      const host = this.options.discard
+      if (!pending?.discard || !host || pending.request.op !== 'git') return
+      const { sender, args } = pending.request
+      const state = pending.discard
+      const { signal } = state.controller
+      const current = () => !signal.aborted && this.subscriptions.get(sender) === state.subscription && this.pending.get(id) === pending
+      if (!current()) return
+      if (prompt === undefined) {
+        // Linux checks the folder against its list of session worktrees after this answer. Sessions that have left the
+        // list are not among those asked about here, so the answer is yes only when Linux holds the list as it is
+        // now, or has it on the way: a list that was sent leaves before this answer does.
+        const list = JSON.stringify(this.sessionWorktrees())
+        const told = this.tellingWorktrees ? this.tellingWorktrees.list === list : this.toldWorktrees === list
+        discardResult = (!this.options.sessionWorktrees || told) && host.idle(this.profileId) === true
+        return
+      }
+      const repo = typeof args[1] === 'string' && this.repositories.get(args[1])
+      if (state.prompted || !repo || !Array.isArray(args[2])) return
+      const count = args[2].length
+      const detail = discardDetail(prompt, repo, count)
+      if (!detail) return
+      state.prompted = true
+      clearTimeout(pending.timer)
+      try {
+        const message = `Discard ${count} change${count === 1 ? '' : 's'} in ${this.target.name}?`
+        discardResult = await host.confirm(sender, message, detail, signal) && current() && this.repositories.get(args[1] as string) === repo
+      } finally {
+        if (this.pending.has(id)) pending.timer = this.requestTimer(id, pending.request)
+      }
+    } catch { /* A missing window or failed activity check cannot authorize a discard. */ }
+    finally { if (!this.stopped) this.child?.stdin.write(encodeFrame({ id: check, discardResult })) }
+  }
+
+  private async approval(message: Record<string, unknown>): Promise<void> {
+    const { id, folder, hash } = message
+    const action = message.action as TrustAction
+    const store = this.options.trust
+    let approvalResult: boolean | null = null
+    try {
+      if (!store || !trustActions.includes(action) || !validLinuxRoot(folder) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)
+        || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/')
+          // Outside the workspace only a worktree its sessions run in now, and exactly that folder: never one below it.
+          && !this.sessionWorktrees().includes(folder))) return
+      // The worker may never grant itself an approval through a background read.
+      if (['trust', 'approveIncludes', 'approveHooks'].includes(action) && ![...this.pending.values()].some(({ request }) =>
+        request.op === 'git' && typeof request.args[1] === 'string' && this.repositories.get(request.args[1]) === folder
+          && permitsWslApproval(request, action, hash))) return
+      approvalResult = await store[action](folder, hash) ?? true
+    } catch { /* Report a failed store operation to the worker. */ }
+    finally { if (!this.stopped && typeof id === 'number') this.child?.stdin.write(encodeFrame({ id, approvalResult })) }
+  }
+
+  private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
+    const writing = request.op === 'git' && wslGitWrites.has(request.channel)
+    const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
+    return setTimeout(() => {
+      const pending = this.pending.get(id)
+      if (!pending) return
+      // A read changed nothing, so it can fail alone while the rest of the channel carries on.
+      if (isRead(request) && this.expired.size < MAX_EXPIRED) {
+        this.pending.delete(id)
+        this.expired.add(id)
+        pending.reject(new WslReadTimeout(message))
+        return
+      }
+      if (isWrite(request)) {
+        this.pending.delete(id)
+        pending.discard?.controller.abort()
+        pending.reject(unknownResult(request, 'timed out'))
+      }
+      this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
+      // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
+    }, request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
+      : request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
+      : request.op === 'switch-create' ? 180_000 : writing ? 660_000 : 90_000)
+  }
+
+  private armIdle(): void {
+    if (!this.stopped && this.profileId !== 'reviewer' && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+      clearTimeout(this.idle)
+      this.idle = setTimeout(() => this.close(), 30_000).unref()
+    }
+  }
+
+  async call<T extends WslRequest>(request: T, beforeSend?: () => void): Promise<WslResponse<T>> {
+    if (this.stopped) throw this.stopped
+    const subscription = request.op === 'git' && request.channel === 'discard' && request.args[0] === this.profileId
+      ? this.subscriptions.get(request.sender) : undefined
+    try {
+      await (this.connecting ??= this.start())
+      // A concurrent open() can arm idle cleanup as shared startup resolves.
+      clearTimeout(this.idle)
+      if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
+      // Reads that timed out may still be running in Linux, so they count against the limit until answered. The list of
+      // session worktrees is not held back by it: it takes folders away from requests that are already waiting there.
+      if (request.op !== 'session-worktrees' && this.pending.size + this.expired.size >= 128) throw new Error('WSL is busy. Try again.')
+      const id = ++this.nextId
+      const frame = encodeFrame({ id, request })
+      beforeSend?.()
+      return await new Promise<WslResponse<T>>((resolve, reject) => {
+        const timer = this.requestTimer(id, request)
+        const state = subscription ? { discard: { subscription, controller: new AbortController(), prompted: false } } : {}
+        this.pending.set(id, { timer, request, ...state, resolve: result => resolve(result as WslResponse<T>), reject })
+        this.child!.stdin.write(frame)
+      })
+    } finally {
+      this.armIdle()
+    }
+  }
+
+  private sessionWorktrees(): string[] {
+    const listed = [...new Set(this.options.sessionWorktrees?.() ?? [])].sort().slice(0, MAX_WSL_SESSION_WORKTREES)
+    return validSessionWorktrees(listed) ? listed : []
+  }
+
+  /**
+   * Tells the worker which worktrees the workspace's sessions run in, when that differs from what this connection
+   * holds. Called in the same turn as the Git request that follows it, so its frame is written first and the worker,
+   * which takes the list before it awaits anything, already has it for that request. Requests made meanwhile share
+   * the one message. What the worker holds counts as known only once the newest message is answered: one that failed
+   * or timed out may or may not have been applied, and an earlier one that a refused later one was meant to replace
+   * may have been. Until then every request sends the list again, also when it is back to what was last confirmed.
+   */
+  syncSessionWorktrees(): Promise<void> {
+    if (!this.options.sessionWorktrees || this.stopped) return Promise.resolve()
+    const paths = this.sessionWorktrees()
+    const list = JSON.stringify(paths)
+    if (this.tellingWorktrees?.list === list) return this.tellingWorktrees.sent
+    if (!this.tellingWorktrees && this.toldWorktrees === list) return Promise.resolve()
+    this.toldWorktrees = null
+    const telling: { list: string; sent: Promise<void> } = { list, sent: this.call({ op: 'session-worktrees', paths }).then(() => {
+      // A later list may already be on its way: the worker holds whichever arrived last.
+      if (this.tellingWorktrees === telling) { this.toldWorktrees = list; this.tellingWorktrees = undefined }
+    }, (error: unknown) => {
+      if (this.tellingWorktrees === telling) this.tellingWorktrees = undefined
+      throw error
+    }) }
+    telling.sent.catch(() => {})
+    this.tellingWorktrees = telling
+    return telling.sent
+  }
+
+  async git(sender: number, channel: string, args: unknown[]): Promise<unknown> {
+    if (channel === 'turns') return { available: false, turns: [] }
+    if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
+    // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
+    // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
+    if ((channel === 'close' || channel === 'cancel') && !this.subscriptions.has(sender)) return
+    if (channel !== 'open' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
+    if (channel === 'close' || channel === 'open' || channel === 'cancel') {
+      for (const { request, discard } of this.pending.values()) {
+        if (discard && request.op === 'git' && (channel === 'cancel' ? request.args[1] === args[1] : request.sender === sender)) {
+          discard.controller.abort()
+        }
+      }
+    }
+    const token = Symbol('subscription')
+    if (channel === 'open') this.subscriptions.set(sender, token)
+    else if (channel === 'close') this.subscriptions.delete(sender)
+    // JSON would turn an omitted optional argument (e.g. expected HEAD on initial commit) into null.
+    while (args.length && args[args.length - 1] === undefined) args.pop()
+    // Not awaited: the Git request must leave in this same turn, straight after the list, to keep its place among others.
+    if (channel !== 'close' && channel !== 'cancel') void this.syncSessionWorktrees().catch(() => {})
+    try { return await this.call({ op: 'git', channel, sender, args }) }
+    catch (error) {
+      if (channel === 'open' && this.subscriptions.get(sender) === token) this.unsubscribe(sender)
+      throw error
+    }
+  }
+
+  unsubscribe(sender: number): void {
+    if (this.subscriptions.has(sender)) void this.git(sender, 'close', [this.profileId]).catch(() => {})
+  }
+
+  repoFolder(repoId: string): string | null {
+    return this.repositories.get(repoId) ?? null
+  }
+
+  /** A live scan keeps this channel from idling out. A restored scan counts too, and a check that times out keeps it. */
+  async discovery<T extends Extract<WslRequest, { op: 'discovery' }>>(request: T): Promise<WslResponse<T>> {
+    if (request.action === 'start' || (request.action === 'check' && request.snapshot)) this.discoveries.add(request.key)
+    if (request.action === 'cancel') this.discoveries.delete(request.key)
+    try { return await this.call(request) }
+    catch (error) {
+      if (request.action === 'start') {
+        this.discoveries.delete(request.key)
+        // call() checked for idleness while the key was still held. A failed start leaves nothing to keep the channel.
+        this.armIdle()
+      }
+      throw error
+    }
+  }
+
+  close(reason = this.disconnected()): void {
+    if (this.stopped) return
+    this.stopped = reason
+    this.cancelRelayCall()
+    this.options.relay?.close()
+    this.cancelStart?.(reason)
+    this.cancelStart = undefined
+    clearTimeout(this.idle)
+    // A change that was sent may have finished in Linux. Never let its error suggest it simply failed.
+    for (const { timer, reject, discard, request } of this.pending.values()) {
+      clearTimeout(timer)
+      discard?.controller.abort()
+      reject(isWrite(request) ? unknownResult(request, 'disconnected') : reason)
+    }
+    this.pending.clear()
+    this.expired.clear()
+    const child = this.child
+    if (child && child.exitCode === null) {
+      child.stdin.end()
+      const timer = setTimeout(() => child.kill(), 8000).unref()
+      child.once('exit', () => clearTimeout(timer))
+    }
+    for (const sender of this.subscriptions.keys()) {
+      this.options.notify?.(sender, 'disconnected', reason.message)
+    }
+    this.subscriptions.clear()
+    this.options.disconnected?.()
+  }
+}

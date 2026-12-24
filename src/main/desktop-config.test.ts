@@ -71,28 +71,23 @@ test('turn checkpoints are on by default and turn off only for an explicit false
 test('reviewer entries migrate legacy CLIs and round-trip global and workspace overrides', async () => {
   assert.deepEqual(DEFAULT_DESKTOP_CONFIG.reviewerEntries.map((entry) => entry.cli), ['copilot'])
   assert.equal(DEFAULT_DESKTOP_CONFIG.reviewerAllowAll, true)
+  assert.equal('reviewerStartPrompt' in normalizeDesktopConfig({ reviewerStartPrompt: true }), false)
   assert.deepEqual(normalizeDesktopConfig({}).reviewerEntries.map((entry) => entry.cli), ['copilot'])
   assert.equal(normalizeDesktopConfig({}).reviewerAllowAll, true)
   for (const value of ['false', 0, null, {}]) assert.equal(normalizeDesktopConfig({ reviewerAllowAll: value }).reviewerAllowAll, true, String(value))
   assert.equal(normalizeDesktopConfig({ reviewerAllowAll: false }).reviewerAllowAll, false)
-  assert.equal(DEFAULT_DESKTOP_CONFIG.reviewerStartPrompt, false)
-  assert.equal(normalizeDesktopConfig({}).reviewerStartPrompt, false)
-  for (const value of ['true', 1, null, {}]) assert.equal(normalizeDesktopConfig({ reviewerStartPrompt: value }).reviewerStartPrompt, false, String(value))
-  assert.equal(normalizeDesktopConfig({ reviewerStartPrompt: true }).reviewerStartPrompt, true)
   assert.deepEqual(normalizeDesktopConfig({ reviewerClis: ['antigravity', 'codex', 'claude'] }).reviewerEntries.map((entry) => entry.cli), ['claude', 'codex', 'antigravity'])
   assert.deepEqual(normalizeDesktopConfig({ reviewerClis: ['unknown-cli'] }).reviewerEntries.map((entry) => entry.cli), ['copilot'])
   await withTempFile(async filename => {
     const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
     config.reviewerEntries = [{ id: 'one', cli: 'codex', model: 'first', reasoningEffort: 'high' }, { id: 'two', cli: 'codex', model: 'second' }]
     config.reviewerAllowAll = false
-    config.reviewerStartPrompt = true
     const profile = activateWorkspaceProfile(config, 'C:\\work\\reviewers')
     profile.reviewerEntries = [{ id: 'workspace', cli: 'claude' }]
     await writeDesktopConfig(filename, config)
     const loaded = await readDesktopConfig(filename)
     assert.deepEqual(loaded.reviewerEntries, config.reviewerEntries)
     assert.equal(loaded.reviewerAllowAll, false)
-    assert.equal(loaded.reviewerStartPrompt, true)
     assert.deepEqual(loaded.profiles[0]?.reviewerEntries, profile.reviewerEntries)
     assert.deepEqual(normalizeDesktopConfig({ profiles: [{ ...profile, reviewerEntries: undefined, reviewerClis: ['codex'] }] }).profiles[0]?.reviewerEntries, [{ id: 'legacy-codex', cli: 'codex' }])
   })
@@ -128,7 +123,7 @@ test('the workspace reviewer override is its own setting: upgraded, kept off wit
     Object.assign(empty, { reviewerOverride: true, reviewerEntries: [] })
     await writeDesktopConfig(filename, config)
     const loaded = await readDesktopConfig(filename)
-    const byPath = (path: string) => loaded.profiles.find((profile) => profile.path.endsWith(path))!
+    const byPath = (path: string) => loaded.profiles.find((profile) => profile.path?.endsWith(path))!
     assert.equal(byPath('off').reviewerOverride, false)
     assert.deepEqual(byPath('off').inactiveReviewerEntries, own, 'the same entries, order, models and efforts come back')
     assert.equal(byPath('off').reviewerEntries, undefined, 'an older build sees no list to run')
@@ -171,6 +166,8 @@ test('worktree timeout defaults to ten minutes, validates saved values and persi
 test('activateWorkspaceProfile creates a profile on first use and reuses it afterward', () => {
   const config: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG, profiles: [] }
   const first = activateWorkspaceProfile(config, 'C:\\work\\project-a')
+  assert.equal(first.useDesktopDefaults, true)
+  assert.deepEqual(first.overriddenFields, [])
   assert.equal(first.permissionPreset, 'default')
   assert.equal(first.defaultResumeMode, 'auto-resume')
   assert.equal(first.launch.mode, 'interactive')
@@ -183,6 +180,28 @@ test('activateWorkspaceProfile creates a profile on first use and reuses it afte
   const reactivatedFirst = activateWorkspaceProfile(config, 'C:\\work\\project-a')
   assert.equal(reactivatedFirst.id, first.id)
   assert.equal(config.profiles.length, 2, 'reactivating an existing profile does not duplicate it')
+})
+
+test('new project, general and WSL workspaces inherit Desktop defaults when saved and reopened', async () => {
+  await withTempFile(async filename => {
+    const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
+    config.workspaceDefaults.permissionPreset = 'read-only'
+    config.workspaceDefaults.otherCli = { codex: { model: 'example-model', reasoningEffort: 'high', sandbox: 'read-only' } }
+    activateWorkspaceProfile(config, 'project')
+    activateWorkspaceProfile(config, 'general', new Set(), { general: true })
+    activateWorkspaceProfile(config, { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/project' })
+    await writeDesktopConfig(filename, config)
+    const reloaded = await readDesktopConfigSnapshot(filename)
+    assert.equal(reloaded.readOnlyReason, undefined)
+    for (const profile of reloaded.config.profiles) {
+      assert.equal(profile.useDesktopDefaults, true)
+      assert.deepEqual(profile.overriddenFields, [])
+      assert.equal(profile.inactiveLaunchPins, undefined)
+      assert.equal(profile.permissionPreset, 'read-only')
+      assert.deepEqual(profile.otherCli, config.workspaceDefaults.otherCli)
+    }
+    assert.equal(reloaded.config.profiles.length, 3)
+  })
 })
 
 test('activateWorkspaceProfile never evicts a profile with open session tabs', () => {
@@ -498,6 +517,18 @@ test('a saved tab keeps the existing worktree it was started in', () => {
   assert.deepEqual(config.profiles[0]!.tabs.map((tab) => tab.launchWorktreePath), ['D:\\project.worktrees\\feature', undefined, undefined, undefined])
 })
 
+test('only explicitly owned other-CLI and pre-created Copilot checkouts keep cleanup ownership', () => {
+  const tab = { title: 'Owned', lastSessionId: null, cli: 'claude', launchWorktreePath: 'linked', ownsLaunchWorktree: true, issueDelivery: true }
+  const config = normalizeDesktopConfig({ profiles: [{ id: 'p', name: 'project', path: 'D:\\project', tabs: [
+    tab, { ...tab, cli: undefined, launchWorktree: true }, { ...tab, sideChat: true },
+    { ...tab, ownsLaunchWorktree: 'yes' }, { ...tab, launchWorktreePath: '' },
+    { ...tab, cli: undefined, launchWorktree: false }, { ...tab, cli: undefined, launchWorktree: false, sideChat: true },
+    { ...tab, issueDelivery: false },
+  ] }] })
+  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.issueDelivery), [true, undefined, undefined, undefined, undefined, true, undefined, false])
+  assert.deepEqual(config.profiles[0]!.tabs.map(entry => entry.ownsLaunchWorktree), [true, undefined, undefined, undefined, undefined, true, undefined, true])
+})
+
 test('the Local Overrides default for new sessions is shared unless set, and a saved tab keeps its own choice', () => {
   assert.equal(normalizeDesktopConfig({}).browserOverrides, 'shared')
   assert.equal(normalizeDesktopConfig({ browserOverrides: 'private' }).browserOverrides, 'private')
@@ -520,6 +551,26 @@ test('worktree cleanup defaults to removing safe worktrees and keeps a valid sav
   })
 })
 
+test('PR verification defaults to Verified and workspace overrides survive independently of reviewer lists', async () => {
+  assert.equal(normalizeDesktopConfig({}).prVerificationMode, 'verified')
+  for (const invalid of [null, 'Deep', 'constructor', 1, false]) {
+    const config = normalizeDesktopConfig({ prVerificationMode: invalid, profiles: [{ path: 'repo', prVerificationMode: invalid }] })
+    assert.equal(config.prVerificationMode, 'verified')
+    assert.equal(config.profiles[0]!.prVerificationMode, undefined)
+  }
+  await withTempFile(async filename => {
+    const config = normalizeDesktopConfig({ prVerificationMode: 'quick', profiles: [
+      { path: 'own', reviewerOverride: false, prVerificationMode: 'deep' },
+      { path: 'inherit', reviewerOverride: true, reviewerEntries: [] },
+      { path: 'general', general: true, prVerificationMode: 'quick' },
+    ] })
+    await writeDesktopConfig(filename, config)
+    const loaded = await readDesktopConfig(filename)
+    assert.equal(loaded.prVerificationMode, 'quick')
+    assert.deepEqual(loaded.profiles.map(profile => profile.prVerificationMode), ['deep', undefined, undefined])
+  })
+})
+
 test('a failed preference save restores the values it changed but not a newer change', () => {
   const preferences = (config: DesktopConfig) => ({
     closeBehavior: config.closeBehavior,
@@ -537,15 +588,17 @@ test('a failed preference save restores the values it changed but not a newer ch
     meetingMaxRounds: config.meetingMaxRounds,
     meetingRoundTimeoutMinutes: config.meetingRoundTimeoutMinutes,
     meetingDiscussion: config.meetingDiscussion,
+    multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
     desktopControl: config.desktopControl,
     openFilesOutsideWorkspace: config.openFilesOutsideWorkspace,
     turnCheckpoints: config.turnCheckpoints,
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
-    reviewerStartPrompt: config.reviewerStartPrompt,
+    prVerificationMode: config.prVerificationMode,
     prReviewRoundLimit: config.prReviewRoundLimit,
     prReviewMaxRounds: config.prReviewMaxRounds,
+    prReviewerTimeoutMinutes: config.prReviewerTimeoutMinutes,
     minorFindingDeferral: config.minorFindingDeferral,
     minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
@@ -557,6 +610,9 @@ test('a failed preference save restores the values it changed but not a newer ch
   // A newer save already changed close behavior again: leave that one alone.
   assert.deepEqual(preferenceRollback(before, applied, { ...applied, closeBehavior: 'quit' }), { trayEnabled: true })
   assert.deepEqual(preferenceRollback(before, before, before), {})
+  const deep = { ...before, prVerificationMode: 'deep' as const }
+  assert.deepEqual(preferenceRollback(before, deep, deep), { prVerificationMode: 'verified' })
+  assert.deepEqual(preferenceRollback(before, deep, { ...deep, prVerificationMode: 'quick' }), {})
   const appliedQuota = { ...before, showCliUsage: false }
   assert.deepEqual(preferenceRollback(before, appliedQuota, appliedQuota), { showCliUsage: true })
   assert.equal(normalizeDesktopConfig({ showCliUsage: false }).showCliUsage, false)
@@ -564,6 +620,16 @@ test('a failed preference save restores the values it changed but not a newer ch
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('PR reviewer timeout defaults to 45 minutes independently of the meeting timeout', () => {
+  assert.equal(normalizeDesktopConfig({ meetingRoundTimeoutMinutes: 30 }).prReviewerTimeoutMinutes, 45)
+  for (const prReviewerTimeoutMinutes of [0, 121, 1.5, '60', null]) {
+    assert.equal(normalizeDesktopConfig({ prReviewerTimeoutMinutes }).prReviewerTimeoutMinutes, 45)
+  }
+  for (const prReviewerTimeoutMinutes of [1, 60, 120]) {
+    assert.equal(normalizeDesktopConfig({ prReviewerTimeoutMinutes }).prReviewerTimeoutMinutes, prReviewerTimeoutMinutes)
+  }
 })
 
 test('the PR review round limit defaults to nine and persists opt-out and a custom count', async () => {
@@ -866,6 +932,7 @@ test('the original version 1 launch shape stays writable when launch fields evol
     assert.equal(next.readOnlyReason, undefined, 'migrate earlier settings before enforcing a new schema')
     assert.equal(next.config.profiles.length, 1)
     assert.deepEqual(next.config.profiles[0]!.overriddenFields, [])
+    assert.equal(next.config.profiles[0]!.useDesktopDefaults, undefined)
   })
 })
 
@@ -914,4 +981,32 @@ test('an unknown or inconsistent schema keeps concrete permissions without recom
       if (snapshot.config.profiles.length) assert.equal(snapshot.config.profiles[0]!.permissionPreset, 'read-only')
     }
   })
+})
+
+test('invalid inactive launch settings block writes instead of silently losing permissions', async () => {
+  await withTempFile(async file => {
+    const config = normalizeDesktopConfig({ profiles: [{ path: 'project' }] })
+    const base = { ...config.profiles[0], useDesktopDefaults: true }
+    for (const invalid of [
+      { useDesktopDefaults: 'yes' }, { useDesktopDefaults: false, inactiveLaunchPins: {} },
+      { overriddenFields: ['permissionPreset'] }, { inactiveLaunchPins: null },
+      { inactiveLaunchPins: { unknown: { value: 'bad' } } },
+      { inactiveLaunchPins: { permissionPreset: 'reset' } },
+      { inactiveLaunchPins: { permissionPreset: { value: 'bad' } } },
+      { inactiveLaunchPins: { 'launch.worktree': { value: 1 } } },
+    ]) {
+      await writeFile(file, JSON.stringify({ ...config, profiles: [{ ...base, ...invalid }] }))
+      assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason, JSON.stringify(invalid))
+    }
+    await writeFile(file, JSON.stringify({ profiles: [{ path: 'legacy', useDesktopDefaults: true }] }))
+    assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason)
+  })
+})
+
+test('multiple documents is opt-in and survives a settings round trip', () => {
+  for (const value of [undefined, null, 'true', 1, false]) {
+    assert.equal(normalizeDesktopConfig({ multipleDocuments: value }).multipleDocuments, false)
+  }
+  const saved = normalizeDesktopConfig({ multipleDocuments: true })
+  assert.equal(normalizeDesktopConfig(JSON.parse(JSON.stringify(saved))).multipleDocuments, true)
 })

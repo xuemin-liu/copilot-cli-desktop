@@ -2,42 +2,57 @@ import { SessionStatus } from './SessionStatus.js'
 import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
+import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
+import { WslSessionInfo } from './WslSessionInfo.js'
 import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { KeepGoingBar } from './KeepGoingBar.js'
 import { keepGoingAvailable } from '../keep-going-format.js'
+import { sessionCloseButtonLabel, sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
+export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
+  tabs?: readonly Pick<DesktopSessionTab, 'id' | 'status'>[]
+  active?: boolean
+  focused?: boolean
   scheduleError?: string | null
   keepGoing?: KeepGoingView | undefined
   desktopSendAvailability?: DesktopSendAvailability | undefined
   schedules?: readonly ScheduleView[]
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
+  onManageSkillPacks?: (tab: DesktopSessionTab) => void
+  multipleDocuments?: boolean
+  toolsControl?: ReactNode
   chatControl?: ReactNode
   onReturn: () => void
+  onClose?: (options?: SessionCloseOptions) => void
   onRestart: () => void
   onShowLog: () => void
   onChooseFolder?: () => void
   onDismissError?: () => void
 }): JSX.Element {
-  const [browserError, setBrowserError] = useState<string | null>(null)
+  const [toolError, setToolError] = useState<string | null>(null)
   const [desktopPanel, setDesktopPanel] = useState(false)
   const [keepGoingPanel, setKeepGoingPanel] = useState(false)
   const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
     || schedules.some(view => view.sessionId === tab.lastSessionId && (view.state === 'active' || view.pending !== null)))
-  const showDesktop = desktopControl !== undefined && !tab.sideChat && !tab.remote && !tab.cli && (desktopControl.allowed || desktopControl.view?.enabled === true)
+  const showDesktop = !tab.wslDistro && desktopControl !== undefined && !tab.sideChat && !tab.remote && !tab.cli && !tab.reviewer && !tab.tempReviewer && (desktopControl.allowed || desktopControl.view?.enabled === true)
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
-      <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setBrowserError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
-      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
+      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} detached />}
+      {toolsControl}
+      <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
+      {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>}
+      <CodexTerminalControl tab={tab} onError={setToolError} />
+      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
@@ -46,13 +61,19 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
-      <button type="button" onClick={onReturn} title="Return without stopping the session (Ctrl+W)">Return to main window</button>
+      <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">{multipleDocuments ? 'Close window' : 'Return to main window'}</button>
+      {multipleDocuments && onClose && <button type="button" className="session-close"
+        data-close-session-id={tab.id}
+        onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
+        onClick={(event) => onClose({ skipConfirm: shouldSkipCloseConfirm(event), source: 'window' })}
+        aria-label={`${sessionCloseButtonLabel(tab)} ${tab.title}`}
+        title={sessionCloseButtonTitle(tab, tabs)}>{sessionCloseButtonLabel(tab)}</button>}
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
     {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
-    {browserError && <OperationError message={browserError} onDismiss={() => setBrowserError(null)} />}
+    {toolError && <OperationError message={toolError} onDismiss={() => setToolError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
-    <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
+    <SessionTerminal tab={tab} active={active} focused={focused} onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
 
   </main>
 }

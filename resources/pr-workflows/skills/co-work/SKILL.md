@@ -22,6 +22,12 @@ Make changes only in your own workspace unless your person explicitly specifies 
 Take focused work that fits the round, then report what changed, how it was tested, blockers, and the next handoff. Address requests to named attendees. When at least two attendees reply, they receive each other's replies in a discussion pass. Send requests that arise in discussion and any late handoffs through the host's next round. With one attendee, the host relays requests.
 
 - With the tools, read each message with `meeting_next` and use `meeting_show` for material it names. Attendees reply with `meeting_reply`. The host relays assignments and progress with `meeting_round`.
-- With the native helper, end the turn so Desktop can deliver the next message. Attendees answer in the session. The host uses `round -File <answer.md>` for the next handoff.
+- With the native helper outside WSL, end the turn so Desktop can deliver the next message. Attendees answer in the session. The host uses `round -File <answer.md>` for the next handoff.
+
+### WSL sessions
+
+Prefer the Linux helper in WSL. Copilot reads the meeting ID from the person's join request. Claude Code, Codex and Antigravity attendees run `sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with the host's ID, optionally adding `-Role "<role>"`, and wait for Desktop confirmation.
+
+For the helper under `/tmp/copilot-meeting-*`, use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` and regular UTF-8 post files in the project or `/tmp`. Wait for Desktop approval and retry the same command if instructed. Share the ID and stay in this turn. Run `next` one command at a time with a timeout of at least 40 seconds. Repeat if nothing has arrived. The host answers with `round -File <answer.md>`, attendees pipe their answers to `reply`, then everyone runs `next` again through the closing vote. Use `status` to recover after interruption. Restarting the host tab ends the meeting.
 
 When the shared work is ready to wrap up, the host summarizes the results and remaining items with `meeting_propose_close` or `propose-close -File <summary.md>`. Attendees vote on the summary. Use the transcript to recover earlier handoffs.

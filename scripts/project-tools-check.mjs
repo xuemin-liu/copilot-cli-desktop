@@ -78,12 +78,46 @@ if (!process.versions.electron) {
     currentSession = null
     await action({ type: 'add', kind: 'folder' })
     const sharedFolderId = state().activeId
+    tools.showProject('p1')
+    const workspaceSelection = state().selectionRevision
     currentSession = 's1'
     await action({ type: 'select', id: sharedFolderId })
+    const beforeSwitch = tools.workspaceFolderSelection('p1', sharedFolderId)
     currentSession = 's2'
+    tools.refreshConnections()
     await action({ type: 'select', id: sharedFolderId })
+    const otherSelection = state().selectionRevision
+    assert.ok(otherSelection > beforeSwitch.selectionRevision)
     currentSession = 's1'
-    assert.equal(tools.workspaceFolderSelection('p1', sharedFolderId).owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    const afterSwitch = tools.workspaceFolderSelection('p1', sharedFolderId)
+    assert.equal(afterSwitch.owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    assert.equal(afterSwitch.selectionRevision, beforeSwitch.selectionRevision, 'a tool selection in s2 leaves Chat selected in s1')
+    assert.notEqual(afterSwitch.openRevision, beforeSwitch.openRevision, 'the round trip still invalidates pending file opens')
+    assert.equal(Object.hasOwn(state(), 'revisions'), false, 'other owners’ stamps stay in main')
+
+    await tools.action('p1', { type: 'add', kind: 'folder' }, { sessionId: 's2', ownerId: sessions.get('s2').browserProfileId })
+    assert.equal(state().selectionRevision, beforeSwitch.selectionRevision)
+    currentSession = 's2'
+    tools.refreshConnections()
+    const backgroundSelection = state().selectionRevision
+    assert.ok(backgroundSelection > otherSelection, 'the background tool takes over from s2’s Chat')
+    const finishUnload = await tools.releaseSession('s2', true)
+    currentSession = 's1'
+    finishUnload()
+    assert.equal(state().selectionRevision, beforeSwitch.selectionRevision)
+    currentSession = 's2'
+    tools.refreshConnections()
+    assert.equal(state().selectionRevision, backgroundSelection, 'unloading preserves the selection')
+    const finishClose = await tools.releaseSession('s2', false)
+    currentSession = null
+    finishClose()
+    assert.equal(state().selectionRevision, workspaceSelection)
+    currentSession = 's2'
+    tools.refreshConnections()
+    assert.equal(state().selectionRevision, 0, 'closing forgets the old selection')
+    currentSession = 's1'
+    tools.refreshConnections()
+    tools.showProject(null)
     const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
     tools.openFile('p1', outerLocation, { dock: true, originFolderId: sharedFolderId })
     const savedFileId = state().activeId
@@ -337,6 +371,26 @@ if (!process.versions.electron) {
     const returnReply = await s2(placement('return'), 'POST')
     assert.deepEqual(returnReply.body, { pageId: reopened.pageId, window: false, ready: false, changed: true })
     assert.deepEqual((await s2(placement('return'), 'POST')).body, { ...returnReply.body, changed: false })
+    // A document owns its private page while the launcher has no foreground session.
+    options.multipleDocuments = () => true
+    currentSession = null
+    tools.showProject('p1')
+    options.documentWindow = () => null
+    assert.equal((await s2(placement('pop-out'), 'POST')).status, 409, 'closed document has no panel')
+    options.documentWindow = (profileId, owner) => profileId === 'p1' && owner === reopened.ownerId ? win : null
+    assert.deepEqual((await s2(placement('pop-out'), 'POST')).body, outReply.body)
+    assert.deepEqual((await s2(placement('pop-out'), 'POST')).body, { ...outReply.body, changed: false })
+    sessions.set('sibling', { browserProfileId: '33333333-3333-4333-8333-333333333333', workspaceProfileId: 'p1', status: 'running' })
+    const sibling = await bridge('sibling')
+    assert.equal((await sibling(placement('return'), 'POST')).status, 409, 'another session cannot return the page')
+    await tools.stopBridge('sibling')
+    sessions.delete('sibling')
+    assert.deepEqual((await s2(placement('return'), 'POST')).body, returnReply.body)
+    delete options.documentWindow
+    delete options.multipleDocuments
+    currentSession = 's2'
+    tools.showProject('p1')
+    await action({ type: 'select', id: reopened.id })
     assert.equal(contents(reopened), sameContents)
     tools.bounds(reopened.resource, { x: 0, y: 0, width: 900, height: 650 })
     const afterReturn = await s2('/test', 'POST', {

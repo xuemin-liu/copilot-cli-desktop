@@ -99,6 +99,11 @@ async function readManagedMarker(markerPath: string): Promise<ManagedSkillMarker
   return null
 }
 
+export function managedSkillMarker(skill: PrWorkflowSkillName, sha256: string): string {
+  const marker: ManagedSkillMarker = { managedBy: MANAGED_BY, skill, sha256 }
+  return JSON.stringify(marker, null, 2) + '\n'
+}
+
 async function writeManagedSkill(
   skillDir: string,
   skillName: PrWorkflowSkillName,
@@ -106,13 +111,8 @@ async function writeManagedSkill(
   sourceSha256: string,
 ): Promise<void> {
   await mkdir(skillDir, { recursive: true })
-  const marker: ManagedSkillMarker = {
-    managedBy: MANAGED_BY,
-    skill: skillName,
-    sha256: sourceSha256,
-  }
   await writeFileAtomic(join(skillDir, 'SKILL.md'), sourceContent)
-  await writeFileAtomic(join(skillDir, MANAGED_SKILL_MARKER_FILE), `${JSON.stringify(marker, null, 2)}\n`)
+  await writeFileAtomic(join(skillDir, MANAGED_SKILL_MARKER_FILE), managedSkillMarker(skillName, sourceSha256))
 }
 
 async function allocateBackupPath(backupsDir: string, baseName: string): Promise<string> {
@@ -237,7 +237,7 @@ async function provisionSingleSkill(
   await writeManagedSkill(skillDir, skillName, sourceContent, sourceSha256)
 }
 
-const inFlightBySkillsDir = new Map<string, Promise<void>>()
+const inFlightBySkillsDir = new Map<string, Promise<unknown>>()
 
 /**
  * Ensures every skill in `PR_WORKFLOW_SKILL_NAMES` from `prToolsDir/skills` is provisioned in `cli`'s global
@@ -251,15 +251,20 @@ export function provisionPrWorkflowSkillsForCli(
   home: string = homedir(),
 ): Promise<void> {
   const locations = cliSkillsLocations(cli, env, home)
-  const key = normalizeLockKey(locations.skillsDir)
-  const previous = inFlightBySkillsDir.get(key) ?? Promise.resolve()
-  const run = previous.catch(() => {}).then(async () => {
+  return withSkillsLock(locations.skillsDir, async () => {
     // A locked or inaccessible old skill does not prevent provisioning current skills.
     await archiveRetiredCrewSkill(locations).catch(() => {})
     for (const skillName of PR_WORKFLOW_SKILL_NAMES) {
       await provisionSingleSkill(locations, skillName, prToolsDir)
     }
   })
+}
+
+/** Pack management and bundled provisioning must not interleave in the same skills directory. */
+export function withSkillsLock<T>(skillsDir: string, work: () => Promise<T>): Promise<T> {
+  const key = normalizeLockKey(skillsDir)
+  const previous = inFlightBySkillsDir.get(key) ?? Promise.resolve()
+  const run = previous.catch(() => {}).then(work)
   inFlightBySkillsDir.set(key, run)
   return run.finally(() => {
     if (inFlightBySkillsDir.get(key) === run) {

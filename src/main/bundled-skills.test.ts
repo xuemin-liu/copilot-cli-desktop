@@ -5,6 +5,7 @@ import test from 'node:test'
 import {
   BUNDLED_SKILL_INFO,
   PR_WORKFLOW_SKILL_NAMES,
+  bundledSkillProblem,
   TrustScreenTracker,
   bundledSkillsPickerShown,
   bundledSkillsUnavailableReason,
@@ -345,4 +346,19 @@ test('an edit that may change the start of the line leaves its first key unknown
   // Backspace at the end of known text changes nothing at its start.
   for (const key of ['f', 'i', 'x', 'x', '\x7f', '\x1b[D', 'e', '\r']) draft.note(key)
   assert.equal(draft.panelMayBeOpen, false, 'a plain prompt with an ordinary typo fix')
+})
+
+test('verified local review needs native MCP or a provisioned WSL session', () => {
+  assert.equal(skillInvocation('codex', 'review-and-fix-local'), '$review-and-fix-local ')
+  for (const cli of SESSION_CLIS) {
+    // A Copilot tab hosts through its helper, which has the local review commands on Windows only.
+    assert.equal(bundledSkillProblem({ cli }, 'review-and-fix-local', true), null)
+    assert.equal(!!bundledSkillProblem({ cli }, 'review-and-fix-local', false), cli === 'copilot')
+    for (const windows of [true, false]) {
+      assert.ok(bundledSkillProblem({ cli, wslDistro: 'Debian' }, 'review-and-fix-local', windows))
+      assert.equal(bundledSkillProblem({ cli, wslDistro: 'Debian', wslSkills: ['review-and-fix-local'] }, 'review-and-fix-local', windows), null)
+    }
+  }
+  assert.equal(bundledSkillProblem({}, 'review-and-fix-local', true), null)
+  assert.match(bundledSkillProblem({}, 'review-and-fix-local', false) ?? '', /On this system.*Claude Code, Codex or Antigravity/)
 })

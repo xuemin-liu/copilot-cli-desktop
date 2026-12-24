@@ -12,6 +12,13 @@ test('batch excerpts redact before truncation, retain source versions and fit th
     const input=githubBatchInput('session','scope','Original scope '.repeat(300),'a'.repeat(40),events),stored=journal.enqueue(input)
     assert.ok(stored.text.length<=12000);assert.doesNotMatch(stored.text,/fixture-secret/)
     assert.equal(stored.batch?.members.length,10)
+    const reviewer=githubBatchInput('session','review','Original scope '.repeat(300),'a'.repeat(40),events,undefined,
+      {role:'reviewer',repository:'owner/repo',number:12,marker:'🤖 ',reviewedHead:'b'.repeat(40),prVerificationMode:'deep'})
+    const review=journal.enqueue(reviewer)
+    assert.match(review.text,/Deep Review/)
+    assert.ok(review.text.length<=12000)
+    assert.doesNotMatch(review.text,/fixture-secret/)
+    for(const event of events)assert.ok(review.text.includes(event.source))
     assert.equal(githubBatchInput('session','scope','Other text','a'.repeat(40),[...events].reverse()).source,input.source,'source identity ignores provider ordering and display text')
   }finally{journal.close();await rm(directory,{recursive:true,force:true})}
 })

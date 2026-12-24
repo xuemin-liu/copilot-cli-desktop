@@ -6,13 +6,18 @@ font zoom, context-menu paste, and focus handling, plus **Add to prompt** for th
 selection or recent output. No destination session needs to be selected.
 
 Local terminals open PowerShell on Windows or the configured shell on macOS/Linux in the owning session’s working folder or worktree. Workspace shells default to the project folder. Splits and reconnects reuse the tab’s starting folder.
-WSL opens the default distribution or the distribution you enter. **SSH** offers saved MyTerminal connections
+In a Windows project, WSL opens the default distribution or the distribution you enter. In a
+[WSL workspace](../README.md#wsl-workspaces), **WSL terminal** opens the selected Linux folder in that
+workspace’s distribution. Splits and restarts use the same folder and distribution. That terminal starts with
+`PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin` and runs your shell as an interactive shell that is not a login
+shell, so `.bashrc` or `.zshrc` can extend the path. Agent CLIs in that workspace read neither file. Link tools such
+as nvm's Node.js into `~/.local/bin` for them. **SSH** offers saved MyTerminal connections
 with password/private-key authentication and optional jump hosts. Credentials use the OS credential store;
 the renderer receives presence flags, not saved passwords. New or changed host fingerprints require verification.
 The **OpenSSH (native)** form remains available for existing config aliases and native authentication prompts.
 WSL and native OpenSSH must be installed to use those options.
 
-WSL offers the installed distributions as suggestions, with manual entry still available. Saved SSH connections
+Standalone WSL terminals offer the installed distributions as suggestions, with manual entry still available. Saved SSH connections
 reuse MyTerminal's searchable, collapsible groups and right-click Edit, Save a copy and Delete actions.
 The connection toolbar exports connections without credentials; Settings & backup provides the full backup.
 In the SSH dialog, **Connect** opens a temporary connection without saving it. Its credentials stay in memory
@@ -33,6 +38,17 @@ a fresh shell. **Reconnect** after an exit starts a new process, not a resumed s
 can exist at once, including split panes. Managed SSH uses MyTerminal's bounded reconnect countdown even while
 its tab/panel is hidden or another project is active. This includes SSH split panes. The five-attempt policy resets after a successful connection;
 Cancel or closing the tab stops a pending retry. Native shells reconnect explicitly. Terminal bells use MyTerminal's five-second notification cooldown while the app is unfocused, including hidden tabs and other projects. Split panes close with their parent and are not restored on restart.
+
+During a [Desktop update](../README.md#desktop-updates), Desktop asks before closing terminals.
+On Windows, **Stop terminals and update** closes local PowerShell terminals across workspaces,
+including hidden tabs and split panes. Desktop cannot verify that PowerShell is idle. Save input
+and finish jobs first. Commands may be interrupted and programs started from a shell may keep
+running. New input cancels the attempt. Close WSL and SSH terminals manually when safe.
+
+On Linux, Desktop uses a temporary Bash prompt hook for `/bin/bash` or `/usr/bin/bash` if the environment
+doesn't already set `PROMPT_COMMAND`. It leaves startup files untouched. If a startup file replaces the hook,
+Readline has bracketed paste disabled, or Desktop cannot check the shell and its jobs, the terminal stays open
+and blocks installation. Finish any work and close that terminal manually when you're ready.
 
 The terminal toolbar includes **Snippets**, **Split pane**, **Start/stop logging**, **Export terminal output**,
 and **Settings & backup**. Settings and snippets are project-scoped. Logging runs in the main process, including
@@ -58,7 +74,68 @@ from revision `3de4e4a`, plus its SSH/tunnel managers, service handlers, dialogs
 The imported source, original tests, history notes and explicit adapter patch are
 tracked in [vendor/myterminal](../vendor/myterminal/UPSTREAM.md).
 
+## Copilot in a native WSL workspace
+
+Open a **WSL terminal** in a Copilot session with shell access. Try asking “Run `ls -A` in my
+session terminal and read back the result.” If more than one pane is open, name the tab and say
+whether to use the main pane or its split. The helper lists eligible panes without reporting focus.
+
+Select **WSL · distribution** in the session header to check helper availability. For a restricted
+session, start a regular Copilot session with shell access. If the helpers are disconnected, restart
+the Copilot session. If the terminal itself is disconnected, click **Connect** on its tab. After
+an exit or error, click **Reconnect**. A shared workspace terminal (including one moved out of the
+session), another session’s pane, an SSH connection or a Windows shell is outside this helper’s scope.
+
+Copilot calls the helper from its Linux shell tool. The command runs in the chosen Desktop pane.
+The pane itself needs no helper or Windows token. The following example applies only to native WSL
+Copilot sessions. Substitute the intended pane ID from `list` and the cursor from the pre-send `read`.
+
+```sh
+cat "$COPILOT_DESKTOP_TERMINAL_GUIDE"
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" list
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID
+# Continue only at a clear, idle shell prompt in the requested running pane.
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" send-line TERMINAL_ID <<'COMMAND'
+ls -A
+COMMAND
+sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID CURSOR
+```
+
+`send-line` accepts a single nonblank UTF-8 line of up to 63,999 bytes without control characters
+and adds one Enter. The quoted delimiter keeps expansion in the target shell. Input goes directly
+to the running program. Stop if the target is unclear, busy, or waiting for credentials or confirmation.
+
+A write receipt confirms delivery. Read again for completion. If the generation changes, the cursor
+is invalid or output has been dropped (`start` exceeds the cursor), inspect the pane again without
+a cursor. Never automatically resend a command after a timeout or reconnect.
+
+For raw input, `request` still accepts an absolute path to a private JSON file on Linux storage,
+for example `{"action":"write","id":"TERMINAL_ID","text":"pwd\r"}`. Here `\r` sends Enter.
+Use `interrupt TERMINAL_ID` for Ctrl+C. The helper cannot create, reconnect, broadcast to or close terminals.
+The commands below for managing other kinds of terminal apply to local projects.
+
 ## CLI and shell access
+
+### Windows Codex, including General workspaces
+
+Ask Codex to use the `session_terminal` tool to list panes. Desktop starts the tool with each eligible
+Windows Codex process. It works even when sandboxed PowerShell reports **Access denied** on the shell
+helper or its guide. The protected session files stay private.
+
+Choose **Allow terminal** for this session’s **Local terminal** tabs and splits. An empty list means
+there are no eligible panes. This grant excludes WSL, SSH and shared tabs. For a Rocky Linux WSL
+pane, use a native WSL Copilot session in that distribution. Windows Codex can also use WSL panes
+when launched with Desktop **Allow all**, which grants much broader permissions. Changing Codex
+`/permissions` alone does not change Desktop’s grant.
+
+To review before running, ask Codex to read the intended pane and paste the command without Enter.
+The tool sends exactly the requested text. A carriage return or newline can execute it.
+
+**Shell only** means Desktop could not configure the tool. Check the app log and Codex MCP support,
+then restart the session. If the tool is missing at runtime, check the Codex MCP startup messages.
+The shell helper remains available where PowerShell has access to the protected files and loopback.
+
+### Shell helper
 
 New/resumed Copilot sessions receive terminal instructions and `COPILOT_DESKTOP_TERMINAL_HELPER`.
 The helper works without any Browser tab. On Windows:
@@ -77,9 +154,9 @@ sh "$COPILOT_DESKTOP_TERMINAL_HELPER" read TERMINAL_ID
 sh "$COPILOT_DESKTOP_TERMINAL_HELPER" request /path/request.json
 ```
 
-WSL uses a small wrapper around Windows PowerShell to reach the Windows listener under both NAT and mirrored
-networking. Local/WSL terminal shells receive the helper automatically. Remote SSH shells do not receive the
-desktop's local helper/token; the CLI can still read and write their SSH terminal by ID from the desktop.
+In a Windows project, standalone WSL terminals use a small wrapper around Windows PowerShell to reach the Windows listener
+under both NAT and mirrored networking. Local and standalone WSL terminal shells receive the helper automatically.
+A local project's CLI can read and write its SSH terminal by ID. Remote SSH shells do not receive the local helper.
 The same commands are available through `copilot-desktop terminal` when that executable is on PATH.
 
 Example request files:
@@ -99,11 +176,22 @@ Example request files:
 Other actions: `list`, `read` (optional `cursor` and `generation`), `interrupt`, `close`, `start`, `restart`,
 `split` and `unsplit` (parent terminal ID). `list` includes split channel IDs with their `parentId`.
 Terminal IDs are explicit: selecting another visible tab never redirects input. An eligible live Copilot CLI session can
-use its own terminals in the background and shared workspace terminals while active. Codex CLI, Claude Code and
-Antigravity CLI receive the terminal helper only when Desktop launched them with explicit **Allow all** approval and
-the session is eligible for the browser bridge. Codex full-access sandbox mode alone leaves approval separate.
-The browser and terminal routes check their permissions independently. The session's guide is available through
-`COPILOT_DESKTOP_TERMINAL_GUIDE` when terminal access is enabled. A shell helper can access terminals belonging to its
+use its own terminals in the background and shared workspace terminals while active. Eligible Codex sessions receive
+`COPILOT_DESKTOP_TERMINAL_HELPER` and `COPILOT_DESKTOP_TERMINAL_GUIDE` at launch. Desktop **Allow all** enables
+full terminal access at launch for eligible Codex, Claude Code and Antigravity sessions. Claude Code and Antigravity
+receive the helper only in that mode.
+
+For other eligible Codex sessions, open a **Local terminal** in the session, choose **Allow terminal** in the session
+header and confirm. Codex can list, read, write to and interrupt its own local terminals and their splits. This excludes
+shared workspace terminals, other sessions, WSL and SSH tabs. Input can run commands outside Codex's sandbox and
+approval prompts. Choose **Revoke terminal** to stop further access. Commands already sent can keep running.
+The grant ends with the CLI process. Changing conversations in that process or using Codex `/permissions` does
+not change the grant. The helper also needs permission to reach 127.0.0.1.
+
+Restart an eligible session launched without the helper, including after updating Desktop. For a read-only launch,
+start a new local session with a writable sandbox. Remote sessions, side chats and reviewers are ineligible.
+
+The browser and terminal routes check their permissions independently. A shell helper can access terminals belonging to its
 owner. Workspace shell helpers run while their project is active. An input request already accepted before switching may continue
 executing; switching does not kill background work.
 

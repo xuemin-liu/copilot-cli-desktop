@@ -31,6 +31,8 @@ if (!process.versions.electron) {
     const env = { ...process.env, CLI_DIR: directory, CLI_ARTIFACTS: artifacts, COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'), [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter) }
     delete env.ELECTRON_RUN_AS_NODE
+    // This computer's own Claude Code model settings decide whether a resume passes a model.
+    for (const name of Object.keys(env)) if (/^(ANTHROPIC_(DEFAULT_.*)?MODEL|CLAUDE_CODE_USE_)/i.test(name)) delete env[name]
     delete env.SHELL // Keep the fixture first when Electron constructs its POSIX PATH.
     if (process.platform === 'win32') await copyFile(process.execPath, agy)
     else await symlink(process.execPath, agy)
@@ -48,7 +50,7 @@ if (!process.versions.electron) {
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
   }
 } else {
-  const { app, BrowserWindow } = await import('electron')
+  const { app, BrowserWindow, clipboard } = await import('electron')
   const directory = process.env.CLI_DIR
   const out = process.env.CLI_ARTIFACTS
   const userData = join(directory, 'userdata')
@@ -168,13 +170,13 @@ if (!process.versions.electron) {
     assert.equal(offered.value, 'copilot')
     assert.deepEqual(offered.options, ['Copilot CLI', `Claude Code ${installed.claude.version}`, `Codex CLI ${installed.codex.version}`, `Antigravity CLI ${installed.antigravity.version}`])
 
-    // Claude Code: the dialog says what the tab is, and a new worktree is not offered for it.
+    // Claude Code: the project folder is selected and a new worktree is available.
     await chooseCli('claude')
     await until(`/Claude Code itself/.test(document.querySelector('.input-dialog .fork-hint')?.innerText ?? '')`, 'hint for Claude Code')
     const claudeDialog = await ui(`({ placeholder: document.querySelector('#input-dialog-value').placeholder,
       newWorktreeDisabled: document.querySelector('select[name="start-in"] option[value="new"]').disabled,
       startIn: document.querySelector('select[name="start-in"]').value })`)
-    assert.deepEqual(claudeDialog, { placeholder: 'Claude Code', newWorktreeDisabled: true, startIn: 'folder' })
+    assert.deepEqual(claudeDialog, { placeholder: 'Claude Code', newWorktreeDisabled: false, startIn: 'folder' })
     await delay(400)
     await writeFile(join(out, 'dialog-claude.png'), (await main.webContents.capturePage()).toPNG())
     press('Return')
@@ -278,7 +280,8 @@ if (!process.versions.electron) {
 
     // Restart, session stored (staged: the file Claude Code writes with the first prompt): it resumes by id.
     await mkdir(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project'), { recursive: true })
-    await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project', `${claude.lastSessionId}.jsonl`), '')
+    await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project', `${claude.lastSessionId}.jsonl`),
+      JSON.stringify({ type: 'assistant', sessionId: claude.lastSessionId, effort: 'high', message: { role: 'assistant', model: 'claude-sonnet-5-5', content: [] } }) + '\n')
     const secondPid = claude.processId
     const restartedClaude = ui(`window.copilotDesktop.restartTab(${JSON.stringify(claude.id)}).then(() => true, () => false)`)
     let resumed = null
@@ -289,6 +292,8 @@ if (!process.versions.electron) {
     }
     await restartedClaude
     assert.ok(resumed?.includes(`--resume ${claude.lastSessionId}`), `a stored session is resumed by id: ${resumed}`)
+    assert.match(resumed, /--effort high\b/, 'a resumed session keeps the effort it last used')
+    assert.doesNotMatch(resumed, /--model\b/, 'a resumed session keeps its own model')
     results.claudeResumed = resumed
 
     // Restart, Codex: it resumes the session whose id the tab took.
@@ -375,6 +380,67 @@ if (!process.versions.electron) {
     }
 
     for (const tab of all) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
+
+    // An explicit selection survives switching CLI and reaches the actual launch for all three CLIs.
+    for (const cli of ['claude', 'codex', 'antigravity']) {
+      await click(`[aria-label="New session in ${project.name}"]`)
+      await until('!!document.querySelector(".input-dialog select[name=\\"cli\\"]")', 'new worktree dialog')
+      await chooseCli(cli)
+      const selectable = await ui(`(() => {
+        const select = document.querySelector('select[name="start-in"]')
+        if (select.value !== 'folder' || select.querySelector('option[value="new"]').disabled) return false
+        select.value = 'new'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+        return true
+      })()`)
+      assert.equal(selectable, true)
+      await chooseCli('copilot')
+      await chooseCli(cli)
+      await until(`document.querySelector('select[name="start-in"]').value === 'new'
+        && /own Git worktree and branch/.test(document.querySelector('.input-dialog .fork-hint')?.innerText ?? '')`, 'worktree preview')
+      press('Return')
+      const tab = await tabWhere(tab => tab.cli === cli && tab.processId && tab.worktree, cli + ' in a new worktree')
+      assert.equal(tab.ownsLaunchWorktree, true)
+      assert.equal(tab.sessionCwd, tab.launchWorktreePath)
+      assert.match(tab.worktree.branch, /^desktop-[a-z-]+-[0-9a-f]{6}$/)
+      assert.equal(git('-C', tab.sessionCwd, 'branch', '--show-current').trim(), tab.worktree.branch)
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`)
+    }
+
+    // Use a real dirty worktree and the installed CLIs. Isolate the clipboard as well as the homes.
+    const worktree = join(directory, 'switch-worktree')
+    git('worktree', 'add', '-q', '-b', 'agent-switch-check', worktree)
+    await writeFile(join(worktree, 'a.txt'), 'unsaved in Git\n')
+    const sourceId = await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Shared task',
+      { cli: 'claude', worktreePath: ${JSON.stringify(worktree)} }).then(state => state.activeTabId)`)
+    const source = await tabWhere(tab => tab.id === sourceId && tab.processId && tab.sessionCwd, 'Claude in the linked checkout')
+    await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project', `${source.lastSessionId}.jsonl`),
+      JSON.stringify({ cwd: worktree, sessionId: source.lastSessionId, type: 'user', message: { role: 'user', content: 'Check the edited file.' } }) + '\n')
+    const writes = []
+    const originalWrite = clipboard.writeText
+    clipboard.writeText = text => writes.push(text)
+    try {
+      // This isolated, unsigned CLI has only an incomplete user turn. Never launch a blank destination.
+      const dialog = '.switch-agent-dialog'
+      const action = `[data-session-actions-toggle-id="${sourceId}"]`
+      await until(`!!document.querySelector('${action}')`, 'session actions')
+      await click(action)
+      await until(`!!document.querySelector('.session-switch-agent')`, 'switch action')
+      await click('.session-switch-agent')
+      await until(`!!document.querySelector('${dialog} [role=alert]')`, 'unverifiable conversation')
+      assert.equal(await ui(`!!document.querySelector('${dialog} .primary-button:enabled')`), false)
+      await writeFile(join(out, 'switch-agent.png'), (await main.webContents.capturePage()).toPNG())
+      press('Escape')
+      await until(`!document.querySelector('${dialog}')`, 'cancel without opening a new tab')
+      assert.equal((await tabs()).length, 1)
+      assert.equal((await tabs())[0].processId, source.processId)
+      assert.equal(await readFile(join(worktree, 'a.txt'), 'utf8'), 'unsaved in Git\n')
+      assert.deepEqual(writes, [])
+      results.agentSwitch = { source: source.cli, refusedIncompleteHistory: true, preservedDirtyWorktree: true }
+    } finally {
+      clipboard.writeText = originalWrite
+    }
+    for (const tab of await tabs()) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`)
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
   }

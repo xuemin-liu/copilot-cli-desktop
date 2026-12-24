@@ -14,7 +14,7 @@ Use this skill when the person asks Desktop to start the hidden reviewers. For a
 
 Use whichever of these this session has:
 
-- **Meeting tools** of the `copilot-meeting` MCP server (Claude Code, Codex CLI, Antigravity CLI, or any session with them): `meeting_start`, `meeting_next`, `meeting_round`, `meeting_propose_close`, `meeting_end`, `meeting_status`, `meeting_show`.
+- **Meeting tools** of the `copilot-meeting` MCP server (Claude Code, Codex CLI, Antigravity CLI, or any session with them): `meeting_start`, `meeting_next`, `meeting_round`, `meeting_propose_close`, `meeting_end`, `meeting_status`, `meeting_retry_reviewer`, `meeting_show`.
 - **Meeting helper** (Copilot CLI, or any session with `COPILOT_DESKTOP_MEETING_HELPER` set):
   - Windows (PowerShell): `& $env:COPILOT_DESKTOP_MEETING_HELPER <command> ...`
   - macOS / Linux: `sh "$COPILOT_DESKTOP_MEETING_HELPER" <command> ...`
@@ -23,6 +23,18 @@ If this session has neither, the meeting cannot be started from here: tell the p
 
 Never start reviewer CLIs yourself, and never answer for a reviewer.
 
+## WSL sessions
+
+If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Configured reviewers run on Windows.
+
+Add `-RequireCode` to `start -Reviewers` when reviewers must inspect the repository, for example to review commits. If that fails, report the reason and stop. Do not retry without the flag. For a plan or self-contained patch, omit it. Report the exact commit or tell the person why reviewers only have posts and patches.
+
+Desktop shares requested source and changes automatically with configured reviewers across all workspaces and worktrees. Only start a review the person requested.
+
+Desktop selects a matching trusted Windows project automatically. It can fetch missing branches from a unique matching origin for ordinary meetings. Verified local reviews never fetch.
+
+Stay in this turn. If a checkout or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
+
 ## 1. Start the meeting
 
 1. Write what is to be reviewed: the plan, or a short summary of your changes and what you want checked. Say what you are unsure about. Reviewers get a checkout of the project's last commit, not your working files, so attach uncommitted changes when they matter.
@@ -30,8 +42,8 @@ Never start reviewer CLIs yourself, and never answer for a reviewer.
    - **Tools**: `meeting_start({ topic: "<one line>", post: "<the text>", folder: "<absolute project folder>", reviewers: true, changes: true if your uncommitted changes are part of it })`. `folder` is required for reviewers, and it must be the folder of a project the desktop has as a workspace, or one of its worktrees (a subfolder is refused).
    - **Helper**: write the text to a file, then `start -Topic "<one line>" -File <that file> -Reviewers`, adding `-Changes` to attach your uncommitted changes. This works from a session tab of a project workspace on this computer.
 3. Read the answer to the start. Tell the person the meeting id at once.
-   - With the tools, a start that has to wait (for the person to allow attaching your changes, say) answers "Your meeting is still starting" with what it waits on. Tell the person what it waits on. Then call `meeting_next`, which answers with the meeting id and seat key once the meeting is open. Do not end your turn meanwhile.
-   - If it says hidden reviewer sessions are being started, tell the person which reviewers are starting. Only if it also says the person is being asked to allow them, tell the person to answer the desktop's question; it names the reviewers, what they are given and what their permissions allow.
+   - With the tools, a start that has to wait (for example, while reading changes) answers "Your meeting is still starting" with what it waits on. Tell the person what it waits on. Then call `meeting_next`, which answers with the meeting id and seat key once the meeting is open. Do not end your turn meanwhile.
+   - If it says hidden reviewer sessions are being started, tell the person which reviewers are starting.
    - If it says hidden reviewers were not started, there is no question to answer: tell the person the reason it gives, and that reviewers can join with "join meeting <id>".
    - If they decline, the meeting stays open: tell them reviewers can still join with "join meeting <id>".
 4. Keep the seat key a tool answer gives you; it gets your host seat back after a desktop restart.
@@ -40,16 +52,16 @@ The first round opens only when each hidden reviewer has joined or failed to, so
 
 ## 2. Follow the seats
 
-`meeting_status` (helper: `status`) lists the hidden reviewers: `starting`, `in the meeting`, `failed`, `left`, `stopped`, each with its reason.
+`meeting_status` (helper `status`) lists each hidden reviewer's `seat_id`, state and any failure reason. Use the ID to distinguish reviewers with the same name.
 
-- A seat that failed or left is the person's to deal with: tell them plainly which reviewer and why, and that the meeting's chip in the strip above the terminal opens details with **Peek**, **Retry** and **Dismiss** for it. A seat that failed before its session started (its CLI is not installed, for one) has no terminal to Peek at: give the reason, and point to Retry or Dismiss. Do not wait for it; go on with the reviewers who are in.
-- If no reviewer joined (the person declined, or every seat failed), no replies will come: the meeting waits for a reviewer. When a wait for replies reports that nobody has joined, or no replies arrive for several minutes, look at the status. Seats still `starting`, or a question the person has not answered, mean wait; when every seat is settled and none is in the meeting, say so. If the run is still open (seats `failed` or `left`), ask the person whether to Retry a seat (open the meeting's chip in the strip above the terminal; **Retry** is in its details) or have agents join by id. If the status says the hidden reviewers are closed (the person declined or stopped them), there is no Retry: agents can join by id, or you end the meeting and start a new one with reviewers. With the helper, run `status` when the person asks where the meeting stands, as nothing arrives by itself in that case.
-- A reviewer started again joins from your next round, not the one under way.
+- If a reviewer `failed` or `left`, tell the person which reviewer and why. As host of an open review meeting, you can retry that seat with `meeting_retry_reviewer({ seat_id: "<id from status>" })` or the helper's `retry-reviewer -SeatId <id>`. Desktop uses the original reviewer settings. Check status again for the outcome. A replacement joins the next eligible round and cannot vote in a vote already under way.
+- Continue with reviewers who are in. If nobody joined, check status. Wait while seats are `starting`. If a failure persists, avoid repeated retries and tell the person how to open the meeting's chip for **Peek**, **Retry** and **Dismiss**. A session that never started has no terminal to inspect.
+- If the person declined or stopped hidden reviewers, the run is closed and cannot be retried. Agents can still join an open meeting by ID. With the helper, run `status` when the person asks where the meeting stands.
 
 ## 3. Run the rounds
 
 - **Tools**: call `meeting_next` for the replies; they arrive together, once per round. Answer the round first, then call `meeting_next` again. Do not end your turn until the meeting is closed, unless the person tells you to. Messages reach you only through that call.
-- **Helper** (Copilot): end your turn after each command; the replies arrive as your next message.
+- **Helper outside WSL** (Copilot) delivers replies in the next message. End your turn after each command.
 
 For each round's replies:
 

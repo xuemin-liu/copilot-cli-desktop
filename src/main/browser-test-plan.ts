@@ -268,7 +268,7 @@ export function testRequestMatches(rule: TestRequestMatch, url: string, method: 
 }
 
 /** Closed shapes and bounded fixed actions, never arbitrary scripts, headers, bodies or replay. */
-export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
+export function validateBrowserTestPlan(value: unknown, baselinePlatform: NodeJS.Platform = process.platform): BrowserTestPlan {
   const fail = (message: string): never => { throw new Error(`Invalid browser test: ${message}`) }
   const object = (v: unknown): Record<string, unknown> => {
     if (!v || typeof v !== 'object' || Array.isArray(v)) fail('expected an object.')
@@ -782,7 +782,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
         const earlier = (plan.steps as Record<string, unknown>[])[Number(step.baselineStep) - 1]
         if (typeof step.baselineStep !== 'number' || !Number.isInteger(step.baselineStep) || step.baselineStep < 1 || step.baselineStep > index || !['screenshot', 'compareScreenshot'].includes(String(earlier?.action))) fail('baselineStep must name an earlier screenshot or comparison.')
       } else {
-        validateBaselinePath(step.baseline)
+        validateBaselinePath(step.baseline, baselinePlatform)
         if (step.baselineImage === undefined) fail('the reference image was not attached. Run the plan with the session browser helper, which reads the baseline file.')
         if (typeof step.baselineImage !== 'string' || !step.baselineImage || step.baselineImage.length > MAX_BASELINE_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(step.baselineImage)) fail('the reference image must be a PNG of at most 2 MiB.')
       }

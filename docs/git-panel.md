@@ -47,11 +47,15 @@ Git shows the latest operation result for each repository beside the controls th
   and asks you to review the staged files.
 - Git has to know who you are. If `user.name` or `user.email` is missing the panel says so and shows the two commands to run;
   it never changes your Git configuration.
-- **Hooks.** A commit runs the repository's own hook files (`pre-commit`, `commit-msg`, and the few others a commit can
+- **Hooks.** A commit can run hooks from Git settings and hook files (`pre-commit`, `commit-msg`, and the few others a commit can
   trigger). A repository can arrive with hooks you have never seen, so the first commit lists them and waits for you to allow
   them. The approval prompt applies to the repository, branch, and staged changes shown when you asked Git to commit.
   If those change or you switch repositories, review the changes and click Commit again. Your approval is remembered for
-  those exact hook files and asked again if any of them changes. Staging never runs hooks.
+  the hook files and configured commands, including global settings. Changes to either require fresh approval.
+  A configured command may call an external program whose contents Desktop cannot check. Staging never runs hooks.
+  Desktop also counts disabled event registrations for approval and pre-push checks. An empty event list clears a registration.
+  On Git 2.54, conditional includes can change the hooks when switching branches or creating worktrees. Desktop refuses
+  these operations when it cannot suppress hooks safely. Use Git 2.55 or later in that case.
 - While a commit runs, expand **Live Git output** under the message box to follow the hooks. **Cancel** stops the whole process tree. If
   Git left a lock file behind after a cancel, the message says which file to delete; the panel never deletes it for you.
 - Writes happen one at a time per repository. If another program (Copilot, an editor) is using the repository, the panel waits up
@@ -150,7 +154,14 @@ panel that destroys work, so it is built around three promises:
 
 - **You are asked first, in a native window** that lists the files (up to twelve, then a count) and says what will happen. Cancel is
   the default. Nothing is discarded unless you press **Discard**.
-- **Nothing is lost for good.**
+- **Desktop keeps recoverable copies.** In a WSL workspace, look in `~/.copilot-desktop-git-discarded`
+  inside the distribution. Each folder has a `manifest.json` with the original location and a `files` folder
+  with the saved contents. Copy them back manually to recover your work. Both tracked copies and untracked
+  items stay there until you remove them. Desktop needs a private Linux home and a recovery folder outside
+  the workspace. Untracked moves require the same filesystem, so a selection containing an untracked file
+  on a Windows drive such as `/mnt/c` is refused before confirmation. The filename restrictions below
+  also apply in Linux, including names like `con.txt`, colons and trailing dots or spaces.
+- **In local workspaces** the recovery location depends on the file.
   - A tracked file goes back to its staged (or committed) version, and **a copy of what was on disk is saved first** under the app's
     data folder (`git-discarded`, in a folder named by the date and the repository, with a `manifest.json`). The message names the
     folder. The newest 30 copies are kept. The copy is taken from the file as it is when the discard runs, so work that was added
@@ -162,7 +173,7 @@ panel that destroys work, so it is built around three promises:
     stream, `..`), or a path that resolves outside the repository. A **link or junction in any folder above** a file counts too
     (Git does not notice a Windows junction, so a restore through one would overwrite a file outside the repository);
   - for an untracked **folder that contains a git repository** (that would delete a whole history), a folder with more than 20,000
-    items, and anything inside a `.git` folder. One refusal stops the whole request, so a mixed selection is all-or-nothing.
+    items, and anything inside a `.git` folder. One failed preflight check stops the whole request. If a later move fails, check the result message for items already moved.
 - **Waiting for another Git process does not weaken any of this.** A restore can wait for `index.lock` for seconds, so before every
   attempt the repository's settings, the session, and the paths are checked again, and the saved copy is renewed if a file changed
   (a copy made earlier is never trusted over newer work). Each untracked item is checked once more right before it is moved.
@@ -234,21 +245,34 @@ shows its upstream (`↑` commits to push, `↓` to pull, "local only", or "upst
 Click a code line in the diff, then type a question such as **“Why is this code needed?”** in the CLI and press
 Enter. The selected line is highlighted, and **CLI context** below the diff identifies it. Your next question automatically
 includes the repository folder, file, staged/working-tree side, old/new line number and a short excerpt around that line.
+To ask about a block, drag across the code instead. Desktop highlights and includes the selected rows with their
+old and new line ranges, including in WSL Copilot sessions. Partial lines count as whole lines. Long excerpts are
+shortened. Detached Git windows do not attach context.
 Moving the pointer or scrolling keeps the selected reference. It clears after the CLI confirms that the excerpt was attached,
 so later prompts do not reuse it. If context cannot be attached, the panel says so and keeps the reference selected.
 **Clear**, closing the panel, changing files, repositories, sessions,
 views or branches, or a changed diff clears it. No inline comment is required. Credential-like values and private keys are
 redacted, and contents of files named for secrets are withheld, just as with **Add to prompt**.
 
-Automatic context accompanies ordinary prompts in a local, idle CLI with bracketed paste enabled. Slash commands, shell
+Automatic context accompanies ordinary prompts in an idle Copilot CLI with bracketed paste enabled. Slash commands, shell
 commands (`!`), approvals, the resume picker, and empty Enter presses keep their normal behavior. If prompt navigation or an
 unrecognized editing key makes the caret position uncertain, that submission is left alone; a fresh prompt can attach context.
+
+In WSL, the docked Git panel uses the active session in the same workspace and distribution. Desktop must recognize
+an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
+command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
+when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL; user-confirmed
+AI Note follow-up questions auto-submit when the docked WSL Copilot prompt is idle and empty.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
-- **Comments on diff lines.** Hover a line of the diff and select the **+** in its gutter to write a comment under it
-  (Ctrl+Enter saves, Esc cancels; an existing comment shows **✎** and can be edited or removed). Comments collect under
+- **Ask about one line.** Select **+** beside the line, type your question and choose **Add to prompt** in the editor.
+  This saves the comment and puts the question, file, line number and nearby code in the CLI prompt. Review it and
+  press Enter to send. **Add comments to prompt** includes this comment again along with the others saved for the file.
+- **Comments on diff lines.** Choose **Save** or press Ctrl+Enter to collect comments for later. Esc cancels the edit.
+  An existing comment shows **✎** and can be edited or removed. Comments collect under
   the diff with a count, **Add comments to prompt** and **Clear**. **Add comments to prompt** puts a numbered list in the
   prompt box, each item naming its line ("Line 45" in the new file, "Old line 12" for a deleted line) and quoting the diff
   line as it was shown. Nothing is sent. Choosing another file keeps the comments until you return. When a file moves
@@ -269,6 +293,30 @@ unrecognized editing key makes the caret position uncertain, that submission is 
 - If the active session is open in its own window, the buttons are disabled: the panel lives in the main window.
 - In a Git tab opened in its own window (↗ in the tools panel), these buttons and **Resolve with Copilot** are disabled and
   say "Return this tab to the panel to send it to a session".
+
+## AI Diff Notes (Notebook mode)
+
+For notebook-style code review without cluttering source files with excessive comments, Desktop's Git diff panel lets
+an eligible CLI session attach explanatory **AI Notes** directly to changed lines or small code blocks, stored outside
+your repository under Desktop's app data.
+
+- **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
+  *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
+  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), adds focused notes for each distinct changed hunk or logical block
+  (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
+  anchored note (Desktop also enforces overlap deduplication server-side and returns `already-noted`), and never touches
+  any source files.
+- **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
+  For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
+  when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for
+  you to press Enter. The CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the
+  diff panel.
+- **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
+  native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
+  sessions.
+- **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
+  multiline private keys (classified independently across old and new file streams) are withheld/redacted from diff
+  excerpts, stored quotes, note text, and prompts. All note content is rendered as plain text.
 
 ## Worktree sessions
 
@@ -320,7 +368,7 @@ repository's config names programs, the worktree asks for the same review before
 ## Repositories that need review
 
 A repository's own settings (`.git/config`) can make Git run programs: clean filters, `core.sshCommand`, credential
-helpers, a custom excludes or attributes file, includes, URL rewrites and similar. Because opening a repository you did not
+helpers, hook settings, a custom excludes or attributes file, includes, URL rewrites and similar. Because opening a repository you did not
 create can then run something, the panel does not read such a repository until you have looked at those settings.
 
 It lists them **in full** and offers **Trust this repository**. Trusting accepts the whole value of every setting, so nothing is
@@ -356,6 +404,8 @@ error and is never opened. This is checked again before every command, not only 
 - `pnpm git:check` runs the real main process and the real bridge against throwaway repositories.
 - `pnpm git-panel:check` renders the real panel in Electron against a real service and saves screenshots under
   `test-results/git-panel/`.
+- On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks both ways of asking about a line
+  with Linux Copilot and a local mock model. Replace `Rocky10` with your distribution.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,
   `Ctrl+Shift+G` with the terminal focused, persistence across a reload, the narrow-window takeover, and that the terminal is
   never remounted. It starts a real session, so like the other real-session checks it is run by hand.

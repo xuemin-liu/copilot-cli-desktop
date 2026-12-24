@@ -6,13 +6,14 @@ export interface ToolWindowState {
   profileId: string
   tab: ToolTab
   folder: string | null
+  wsl?: boolean
   general: boolean
   worktreeSessions: WorktreeSession[]
   /** The owning session's worktree, for a session's own Git tab. */
   sessionWorktreePath: string | null
   /** The session the tab belongs to, or null for a workspace tab. */
   ownerTitle: string | null
-  promptTarget: { id: string; title: string; cwd: string | null; taskBlocker: string | null } | null
+  promptTarget: { id: string; title: string; cwd: string | null; taskBlocker: string | null; gitNotesReady?: boolean } | null
 }
 
 export interface ToolPromptInsert { tabId: string; text: string; repoId?: string; resolve?: true }

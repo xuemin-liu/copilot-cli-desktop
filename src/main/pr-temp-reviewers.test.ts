@@ -58,6 +58,94 @@ const resolvedReviewers = (clis: readonly ReviewerCli[]): ResolvedReviewer[] => 
     : { ...identity, cli, config: {} }
 })
 
+test('all temporary modes keep validation and describe evidence, budget and per-attempt reporting', () => {
+  for (const mode of ['quick', 'verified', 'deep'] as const) {
+    const brief = buildReviewerBrief({
+      tag: '[Codex CLI]', repository: 'one/two', prLabel: 'PR #1', prNumber: 1, prUrl: null, marker: '🤖 ',
+      head: HEAD, base: BASE, verificationMode: mode, verificationAttempt: '0123456789abcdef', timeoutMs: 90_000,
+      prToolsDir: '/app/tools', seatReceiptConfigPath: '/helper/seat-receipt.json',
+    })
+    assert.match(brief, /90 second budget/)
+    assert.match(brief, /pr-verify.mjs" 0123456789abcdef report/)
+    assert.match(brief, /typecheck, build and relevant tests/)
+    assert.match(brief, /try to disprove/)
+    assert.match(brief, /Test-confirmed.*Reproduced.*Code-proven/)
+    assert.equal(brief.includes('prepare base'), mode !== 'quick')
+    assert.equal(brief.includes('runtime, functional and integration'), mode === 'deep')
+    assert.match(brief, /Never bypass restrictions/)
+  }
+})
+
+test('progress is display-only, sequenced, frozen on settlement and invalidated before handovers', async () => {
+  let clock = 2000
+  const registry = new TempReviewerRegistry(() => clock)
+  const { group } = registry.createGroup({
+    hostTabId: null, hostSessionId: null, profileId: 'p', projectPath: '.', repository: 'one/two',
+    prNumber: 1, prUrl: null, prLabel: 'PR #1', head: HEAD, base: BASE, origin: 'https://github.com/one/two',
+    reviewers: resolvedReviewers(['copilot']), allowAll: false, verificationMode: 'deep',
+  })
+  const seat = group.requiredSeats.get('copilot')!
+  const view = () => registry.views()[0]!.seats[0]!.verification
+  const progress = { sequence: 2, identified: 1, verifying: 1, confirmed: 0, disproved: 0, inconclusive: 0, tests: [] }
+  seat.verification = { id: 'first' }
+  assert.equal(registry.recordProgress(seat, 'first', progress), false, 'no consent')
+  group.consentGranted = true
+  group.stage = 'active'
+  seat.lifecycle = 'running'
+  seat.seatReceiptTokenHash = 'hash'
+  const signature = registry.settledStateKey(group)
+  const abort = new AbortController()
+  const wait = registry.waitForChange(5000, abort.signal)
+  assert.equal(registry.recordProgress(seat, 'wrong', progress), false)
+  assert.equal(registry.recordProgress(seat, 'first', progress), true)
+  assert.equal(registry.recordProgress(seat, 'first', { ...progress, sequence: 1 }), false)
+  assert.equal(registry.recordProgress(seat, 'first', progress), false)
+  assert.deepEqual(view()?.report, progress)
+  assert.equal(registry.views()[0]?.verificationMode, 'deep')
+  assert.equal(registry.settledStateKey(group), signature)
+  assert.doesNotMatch(registry.statusPayload(group), /identified|verifying|tokens|verification/)
+  assert.equal(seat.submittedReceipt, null)
+  assert.equal(registry.allApprovedCurrentHead(group), false)
+  abort.abort()
+  assert.equal(await wait, 'aborted', 'progress never woke the host')
+  const previous = snapshotReviewerSeats([group])
+  const generation = seat.generation
+  registry.advanceRound(group.id, HEAD2, BASE, 'new head', { force: true })
+  assert.equal(seat.generation, generation)
+  assert.equal(view(), undefined, 'old progress cleared synchronously on in-place reuse')
+  assert.equal(seat.seatReceiptTokenHash, null)
+  seat.verification = { id: 'next' }
+  let stopped = false
+  await shutdownActiveReviewerSeats(previous, null, async () => { stopped = true })
+  assert.equal(stopped, false, 'old shutdown did not reach new attempt')
+  assert.equal(registry.recordProgress(seat, 'first', progress), false)
+  assert.equal(registry.recordProgress(seat, 'next', progress), true)
+  registry.recordSeatOutcome(seat, 'incomplete')
+  assert.equal(registry.recordProgress(seat, 'next', { ...progress, sequence: 3 }), false)
+  assert.equal(view()?.endedAt, 2000)
+  registry.resetSeatGeneration(group.id, seat.id, { keepArea: true })
+  assert.equal(view(), undefined)
+  seat.verification = { id: 'retry' }
+  assert.equal(registry.recordProgress(seat, 'next', progress), false)
+  assert.equal(registry.recordProgress(seat, 'retry', progress), true)
+  clock = 3000
+  registry.endGroup(group.id, 'stopped', null)
+  assert.equal(view()?.endedAt, 3000)
+  assert.deepEqual(view()?.report, progress)
+  assert.equal(registry.recordProgress(seat, 'retry', { ...progress, sequence: 3 }), false)
+})
+
+test('a failed verification folder discloses the limitation and keeps reporting available', () => {
+  const brief = buildReviewerBrief({
+    tag: '[Codex CLI]', repository: 'one/two', prLabel: 'PR #1', prNumber: 1, prUrl: null, marker: '🤖 ',
+    head: HEAD, base: BASE, verificationAttempt: '0123456789abcdef', prToolsDir: '/app/tools',
+    verificationWarning: 'Temporary tests are unavailable.',
+  })
+  assert.match(brief, /Temporary tests are unavailable. Disclose this limitation/)
+  assert.doesNotMatch(brief, /prepare head|prepare base/)
+  assert.match(brief, /0123456789abcdef report/)
+})
+
 test('parseAnyPullRequestInput, repositoryLabelFromOrigin, and prReviewAndFixRequest work across Gitea, GitLab, GitHub, and plain numbers', () => {
   assert.deepEqual(
     parseAnyPullRequestInput('http://omaha:3001/daq/daq-service/pulls/12'),
@@ -162,6 +250,8 @@ test('buildReviewerBrief instructs every reviewer CLI to run review-pr directly 
     })
     assert.match(brief, /review-pr\/SKILL\.md/)
     assert.match(brief, /Post all reviews, inline findings, thread replies, and approvals directly onto the PR on its remote host/)
+    assert.ok(brief.includes(`Review complete with findings\`, then \`${tag}\`, \`Reviewed head: ${HEAD}\` and \`Reviewed base: ${BASE}\``))
+    assert.match(brief, /Use the summary ID for the findings receipt/)
     assert.ok(brief.includes(tag), `brief includes reviewer tag ${tag}`)
     assert.ok(
       brief.includes(`pr-approve.mjs" "https://github.com/xuemin-liu/copilot-cli-desktop/pull/322" 322 ${HEAD} ${BASE}`),
@@ -170,6 +260,7 @@ test('buildReviewerBrief instructs every reviewer CLI to run review-pr directly 
     assert.ok(brief.includes(`\`${tag}\` on its own line, followed by your validation note`), 'documents pr-approve.mjs base-bound tagged format')
     assert.ok(brief.includes('pr-seat-receipt.mjs'), 'documents seat completion receipt helper')
     assert.ok(brief.includes('Prior Round Context'), 'includes prior round summary')
+    assert.match(brief, /follow the `review-pr` validation policy when eligible, using Prior Round Context to verify earlier coverage and evidence of unrelated failures/)
     assert.match(brief, /Do NOT start `pr-poll\.mjs --watch-head`/, 'managed single-round brief forbids background poll loop')
     assert.doesNotMatch(brief, /--invert --watch-head --wait/, 'managed single-round brief never gives reviewer a watch-head wait command')
     assert.doesNotMatch(brief, /copilot-pr-reviewer|pr_review\(|pr-review -File/, 'never uses local review endpoints')
@@ -872,7 +963,7 @@ test('prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, and inspectR
     execFileSync(gitExe.path, ['commit', '-q', '-m', 'round-1'], { cwd: repo, env: gitEnv })
     const head1Sha = execFileSync(gitExe.path, ['rev-parse', 'HEAD'], { cwd: repo, env: gitEnv, encoding: 'utf8' }).trim()
 
-    const runner = new GitRunner({ gitPath: gitExe.path, hooksDirectory: hooks, baseEnvironment: gitEnv })
+    const runner = new GitRunner({ gitPath: gitExe.path, gitVersion: gitExe.version, hooksDirectory: hooks, baseEnvironment: gitEnv })
 
     // Unpushed local-only commits are rejected before launching reviewers:
     const unpushedArea = await makeReviewerArea(planReviewerArea(join(dir, 'areas')))
@@ -1314,4 +1405,10 @@ test('legacy Codex reviewers keep root approval flags out of exec for PR and mee
   assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, help: help + ' --config', configArgs: [...options.configArgs, ...meeting] }),
     ['exec', ...model, '--config', 'approval_policy="never"', ...sandbox, ...meeting, ...tail])
   assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, oneShot: false }), [...options.configArgs, ...tail])
+})
+
+test('private local review cannot authorize a PR review', () => {
+  for (const prompt of ['/review-and-fix-local', '$review-and-fix-local', 'review and fix my local changes', '/review-and-fix-local check #42']) {
+    assert.equal(prReviewAndFixRequest(prompt), null)
+  }
 })

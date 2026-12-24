@@ -87,8 +87,25 @@ export class PromptDraft {
   private typedChars: number | null = 0
   private contextText: string | null = ''
   private lastInputAt = 0
+  private lastSubmitAt = 0
+  private inputRevision = 0
+
+  /** A confirmation or disk read must not outlive the draft it was for. */
+  get revision(): number { return this.inputRevision }
+
+  get canQuote(): boolean {
+    return !this.pickerShowing && !this.answeringApproval && !this.commandSubmitted && !this.panelOpen
+      && !this.recalled && !this.caretMoved && this.lineStart !== 'unknown' && this.contextText !== null
+      && (this.empty ? this.contextText === '' : this.canAttachContext)
+      && Date.now() - this.lastSubmitAt >= 2_000
+  }
   private pickerShowing: boolean
   private commandSubmitted = false
+  private resumePending = false
+
+  /** A resume picker or command can redraw another conversation before the store binding changes. */
+  get awaitingConversation(): boolean { return this.resumePending }
+  conversationIdentified(): void { this.resumePending = false }
   /**
    * A `/command` other than a bundled skill went in (or text not known that may have been one), which may have opened a panel
    * that has the keys, with or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting
@@ -133,16 +150,20 @@ export class PromptDraft {
   /** Still before the first Enter of a session that opened on the resume picker. */
   get beforeFirstEnter(): boolean { return this.pickerShowing }
 
-  /** `dialogShown`: a dialog's hints are on screen as this key is pressed, so an arrow key moves its selection. */
-  note(data: string, now = Date.now(), dialogShown = false): void {
+  /** When a dialog's hints are on screen, an arrow key moves its selection. Returns a known submission,
+   * null for an unknown submission or abort, and undefined for other input. */
+  note(data: string, now = Date.now(), dialogShown = false): string | null | undefined {
     const text = data.replace(NON_TEXT_INPUT, '')
     if (!text) return
+    let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
     this.noteContextText(text)
     this.lastInputAt = now
+    this.inputRevision++
     const last = text.at(-1)
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
+      this.lastSubmitAt = now
       const prefix = text.slice(0, -1)
       // An Up taken as a dialog's or an approval's may have recalled a prompt instead, whatever the screen says now: its Enter
       // may send it.
@@ -171,7 +192,10 @@ export class PromptDraft {
       const mayBeCommand = sentText === null
         ? this.lineStart !== 'other'
         : sentText.startsWith('/') && !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
-      if (last === '\x03') this.panelOpen = false
+      if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
+        this.resumePending = true
+      }
+      if (last === '\x03') { this.panelOpen = false; submission = null }
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
       this.lineStart = 'none'
@@ -180,6 +204,7 @@ export class PromptDraft {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
         if (submitted !== '') {
+          submission = this.panelOpen ? null : submitted
           const id = ++this.submissions
           this.unrecorded.push({ id, text: submitted })
           if (this.commandSubmitted) this.commandEntry = id
@@ -199,6 +224,7 @@ export class PromptDraft {
       if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
     }
     if (last === '\r') this.pickerShowing = false
+    return submission
   }
 
   /**
@@ -323,6 +349,8 @@ export class PromptDraft {
   /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context, and its
    * Enter, which answers the approval, from counting as a prompt sent. */
   suppressContext(): void { this.contextText = null; this.answeringApproval = true }
+
+  get approvalPending(): boolean { return this.answeringApproval }
 
   /** The turn that asked for an approval ended without it being answered here: the next Enter sends a prompt again. */
   approvalEnded(): void { this.endApproval() }

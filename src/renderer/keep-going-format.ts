@@ -5,7 +5,7 @@ import type { ScheduleEnd, ScheduleView } from '../main/workflow-schedules.js'
 
 /** Tabs that can take keep going and scheduled prompts at all: local, foreground Copilot sessions. Main checks the rest. */
 export function keepGoingAvailable(tab: DesktopSessionTab): boolean {
-  return !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+  return !tab.wslDistro && !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
 }
 
 export function clockTime(at: number): string {
@@ -60,8 +60,9 @@ export function nextTimeOfDay(value: string, now: number): number | null {
   if (!match) return null
   const hours = Number(match[1]), minutes = Number(match[2])
   if (hours > 23 || minutes > 59) return null
-  const at = new Date(now)
-  at.setHours(hours, minutes, 0, 0)
-  if (at.getTime() <= now) at.setDate(at.getDate() + 1)
-  return at.getTime()
+  const at = new Date(now).setHours(hours, minutes, 0, 0)
+  if (at > now) return at
+  // A spring gap may have shifted today's hour. Use the requested time again tomorrow.
+  const today = new Date(now)
+  return new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1, hours, minutes).getTime()
 }

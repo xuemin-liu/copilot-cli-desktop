@@ -1,0 +1,527 @@
+import assert from 'node:assert/strict'
+import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import test from 'node:test'
+import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslDiscardHost } from './wsl-client.js'
+import { wslLaunch } from './wsl-process.js'
+import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
+
+const target = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
+const bundle = Buffer.from('workspace helper')
+const browse = { op: 'browse', path: null } as const
+const found = encodeFrame({ event: 'node-found' })
+const version = (value: string) => encodeFrame({ event: 'node', version: value })
+const compatible = Buffer.concat([found, version('24.21.0')])
+const ready = encodeFrame({ event: 'ready' })
+
+test('only the worker launch writes a binary lookup signal before Node output', { skip: process.platform !== 'linux' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'desktop-picker-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const bin = join(home, '.local', 'bin')
+  await mkdir(bin, { recursive: true })
+  await symlink(process.execPath, join(bin, 'node'))
+  const run = (program: string) => {
+    const { args } = wslLaunch(target, program, ['--version'])
+    return execFileSync('/bin/sh', args.slice(6), { env: { HOME: home }, timeout: 5000 })
+  }
+  const output = Buffer.from(process.version + '\n')
+  assert.deepEqual(run('node'), output)
+  assert.deepEqual(run('worker'), Buffer.concat([found, output]))
+})
+
+// Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
+function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, kill() { child.exitCode = 1 },
+  })
+  let disconnects = 0
+  class Fixture extends WslClient {
+    protected override async prepareWorker() {
+      return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
+    }
+  }
+  const client = new Fixture(profile, target, { ...(discard ? { discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  function exit(code: number) {
+    child.exitCode = code
+    child.emit('exit', code)
+    child.emit('close', code)
+  }
+  return { client, child, exit, disconnects: () => disconnects }
+}
+
+async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
+  const fixture = createFixture(profile, meeting, discard)
+  const { client } = fixture
+  const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
+    : meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
+    : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
+  await Promise.resolve() // prepareWorker resolves before any child events.
+  return { ...fixture, result }
+}
+
+test('a request joining workspace startup keeps the channel alive until it settles, then idle cleanup resumes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child } = createFixture('0123456789abcdef')
+  t.after(() => client.close())
+  const opening = client.open()
+  const listing = client.call({ op: 'list', path: '/project' })
+  await Promise.resolve() // Let prepareWorker attach the pipes.
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await opening
+  t.mock.timers.tick(31_000)
+  child.stdout.write(encodeFrame({ id: 1, result: { entries: [] } }))
+  assert.deepEqual(await listing, { entries: [] })
+  t.mock.timers.tick(29_999)
+  assert.equal(client.closed, false)
+  t.mock.timers.tick(1)
+  assert.equal(client.closed, true)
+})
+
+test('WSL discard binds activity and one escaped confirmation to the current request and window', async t => {
+  const profile = 'ab'.repeat(8)
+  const sender = 12
+  let answer!: (value: boolean) => void
+  const pending = new Promise<boolean>(resolve => { answer = resolve })
+  let asked = 0
+  let observed: AbortSignal | undefined
+  let detail = ''
+  let idle = false
+  const { child, client, result } = await start(profile, undefined, {
+    idle: id => id === profile && idle,
+    confirm: async (owner, title, text, signal) => {
+      assert.equal(owner, sender)
+      assert.equal(title, 'Discard 1 change in Rocky10?')
+      asked++
+      observed = signal
+      detail = text
+      return pending
+    },
+  })
+  t.after(() => client.close())
+  const send = (frame: unknown) => child.stdout.write(encodeFrame(frame))
+  const flush = () => new Promise(resolve => setImmediate(resolve))
+  child.stdout.write(compatible)
+  child.stdin.read()
+  child.stdout.write(ready)
+  await flush()
+  send({ id: 1, result: [] })
+  await result
+  const opened = client.git(sender, 'open', [profile])
+  await flush()
+  send({ id: 2, result: { repos: [{ id: 'repo-1', folder: '/project' }] } })
+  await opened
+  const op = client.git(sender, 'discard', [profile, 'repo-1', ['e1-1'], 1])
+  await flush()
+  child.stdin.read()
+  assert.equal(client.busy, true)
+  const prompt = { repo: '/project', tracked: ['a\n\u202efile'], untracked: [] }
+  function probe(id: number, check: number, answer: boolean, fields = {}) {
+    send({ event: 'discard', id, check, ...fields })
+    assert.deepEqual(child.stdin.read(), encodeFrame({ id: check, discardResult: answer }))
+  }
+  probe(2, 10, false, { prompt })
+  probe(3, 11, false, { prompt: { ...prompt, repo: '/other' } })
+  probe(3, 12, false, { prompt: { ...prompt, tracked: ['../unsafe'] } })
+  probe(3, 13, false)
+  idle = true
+  probe(3, 14, true)
+  assert.equal(asked, 0)
+  send({ event: 'discard', id: 3, check: 15, prompt })
+  assert.ok(detail.includes('a\\u{a}\\u{202e}file'))
+  probe(3, 16, false, { prompt })
+  assert.equal(asked, 1)
+  client.unsubscribe(sender)
+  assert.ok(observed?.aborted)
+  await flush()
+  child.stdin.read()
+  answer(true)
+  await flush()
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 15, discardResult: false }))
+  send({ id: 3, result: false })
+  send({ id: 4, result: null })
+  assert.equal(await op, false)
+  assert.equal(client.busy, false)
+
+  const reopened = client.git(sender, 'open', [profile])
+  await flush()
+  send({ id: 5, result: { repos: [{ id: 'repo-1', folder: '/project' }] } })
+  await reopened
+  const next = client.git(sender, 'discard', [profile, 'repo-1', ['e2-1'], 2])
+  await flush()
+  send({ event: 'discard', id: 6, check: 17, prompt })
+  assert.equal(asked, 2)
+  assert.equal(observed?.aborted, false)
+  child.emit('close', 1)
+  await assert.rejects(next, /disconnected/)
+  assert.ok(observed?.aborted)
+})
+
+test('send the worker only after the native Node version, then wait for ready before browsing', async () => {
+  const { child, result, client, exit, disconnects } = await start()
+  child.stdout.write(compatible.subarray(0, -1))
+  assert.equal(child.stdin.read(), null)
+  child.stdout.write(compatible.subarray(-1))
+  assert.deepEqual(child.stdin.read(), bundle)
+  child.stdout.write(ready)
+  await Promise.resolve()
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 1, request: browse }))
+  const directory = { path: '/home/user', folders: [], truncated: false }
+  child.stdout.write(encodeFrame({ id: 1, result: directory }))
+  assert.deepEqual(await result, directory)
+  client.close()
+  exit(0)
+  assert.equal(disconnects(), 1)
+})
+
+test('missing, old and unusable Linux Node diagnostics survive a broken pipe and hide arbitrary output', async () => {
+  for (const [frame, expected] of [
+    [encodeFrame({ event: 'node-missing' }), /could not find Linux Node.js/],
+    [Buffer.concat([found, version('22.18.0')]), /Node.js 22\.18\.0/],
+    [found, /could not run it.*exit code 9/],
+    [Buffer.concat([found, version('24.0.0\nSECRET')]), /could not run it/],
+  ] as const) {
+    const { child, result, exit, disconnects } = await start()
+    child.stderr.write('SECRET: startup warning')
+    child.stdin.emit('error', new Error('write EOF'))
+    child.stdout.write(frame)
+    exit(9)
+    await assert.rejects(result, (error: Error) => {
+      assert.match(error.message, expected)
+      assert.match(error.message, /Rocky10.*Node\.js 24 or later.*~\/\.local\/bin, \/usr\/local\/bin, \/usr\/bin and \/bin/)
+      assert.doesNotMatch(error.message, /SECRET|write EOF|reopen|Copilot/i)
+      return true
+    })
+    assert.equal(child.stdin.read(), null)
+    assert.equal(disconnects(), 1)
+  }
+})
+
+test('spawn failure, Windows launcher output and silent close do not claim a Node version problem', async () => {
+  for (const kind of ['spawn', 'utf16', 'silent', 'premature-ready']) {
+    const { child, result, exit } = await start()
+    if (kind === 'spawn') child.emit('error', new Error('spawn SECRET ENOENT'))
+    if (kind === 'utf16') child.stdout.write(Buffer.from('Windows failure SECRET', 'utf16le'))
+    if (kind === 'premature-ready') child.stdout.write(ready)
+    if (kind !== 'spawn') exit(0xffffffff)
+    await assert.rejects(result, (error: Error) => {
+      assert.match(error.message, /could not connect to Rocky10 through WSL/)
+      assert.doesNotMatch(error.message, /SECRET|Node|reopen/i)
+      return true
+    })
+    assert.equal(child.stdin.read(), null)
+  }
+})
+
+test('a failed bundle write reports helper startup failure even when EPIPE precedes close', async () => {
+  const { child, result, exit } = await start()
+  child.stdout.write(compatible)
+  child.stdin.emit('error', new Error('write EPIPE'))
+  child.stderr.write('SECRET: data URL stack')
+  exit(7)
+  await assert.rejects(result, /workspace helper could not start in Rocky10 \(exit code 7\)/)
+})
+
+test('an exit after ready while browsing offers a retry, but a workspace tab still needs reopening', async () => {
+  for (const profile of ['picker', '0123456789abcdef']) {
+    const { child, result, exit } = await start(profile)
+    child.stdout.write(Buffer.concat([compatible, ready]))
+    await Promise.resolve()
+    assert.ok(child.stdin.readableLength > bundle.length)
+    exit(0)
+    await assert.rejects(result, profile === 'picker' ? /lost its connection to Rocky10 \(exit code 0\). Try again/ : /Reopen the tab/)
+  }
+})
+
+test('startup, stalled pipes and browsing have bounded, distinct timeouts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const [frame, expected] of [
+    [Buffer.alloc(0), /Timed out waiting for WSL startup/],
+    [found, /Timed out waiting for Linux Node.js/],
+    [compatible, /Timed out waiting for the WSL workspace helper/],
+    [Buffer.concat([compatible, ready]), /Timed out reading folders in Rocky10/],
+  ] as const) {
+    const { child, result, exit } = await start()
+    child.stdout.write(frame)
+    await Promise.resolve()
+    t.mock.timers.tick(90_000)
+    await assert.rejects(result, expected)
+    exit(0)
+  }
+  const { child, result } = await start()
+  child.stdin.emit('error', new Error('write EOF'))
+  t.mock.timers.tick(1000)
+  await assert.rejects(result, /could not connect to Rocky10 through WSL/)
+})
+
+test('explicit close settles all waiting callers immediately and ignores late worker messages', async () => {
+  const { client, child, result, exit, disconnects } = await start()
+  const second = client.call(browse)
+  client.close(new Error('Picker closed'))
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.all([assert.rejects(result, /Picker closed/), assert.rejects(second, /Picker closed/)])
+  assert.equal(child.stdin.read(), null)
+  exit(0)
+  assert.equal(disconnects(), 1)
+})
+
+test('the session tools channel transmits large replies within the frame limit and cancels in-flight work', async () => {
+  const message = 'a'.repeat(1024 * 1024 - 1) + '🌎' + 'b'.repeat(16 * 1024 * 1024)
+  let active: AbortSignal | undefined
+  const { child, result, exit } = await start('tools', {
+    async request(_value, signal) { active = signal; return { ok: true, message } },
+    close() {},
+  })
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdin.read()
+  child.stdout.write(encodeFrame({ id: 1, result: '/tmp/copilot-tools-123abc' }))
+  await result
+  const parts: string[] = []
+  const reader = new FrameReader(({ id, toolChunk, relayResult }) => {
+    assert.equal(id, 1)
+    parts.push(typeof toolChunk === 'string' ? toolChunk : (relayResult as { message: string }).message)
+  })
+  // PassThrough can apply backpressure after a single chunk. Consume the stream like the worker.
+  child.stdin.on('data', (chunk: Buffer) => reader.push(chunk))
+  child.stdout.write(encodeFrame({ event: 'relay', id: 1, request: {} }))
+  await new Promise<void>(done => setImmediate(done))
+  assert.equal(parts.length, 18)
+  assert.equal(parts.join('') === message, true)
+  child.stdout.write(encodeFrame({ event: 'relay', id: 2, request: {} }))
+  child.stdout.write(encodeFrame({ event: 'cancel', id: 2 }))
+  await Promise.resolve()
+  assert.equal(active?.aborted, true)
+  assert.equal(parts.length, 18)
+  exit(0)
+})
+
+test('a dedicated meeting channel stays alive when idle, cancels one poll at a time and leaves on disconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const signals: AbortSignal[] = []
+  let closed = 0
+  const { child, client, result, exit } = await start('meeting', {
+    async request(value, signal) {
+      signals.push(signal)
+      if ((value as { command: string }).command === 'next') await new Promise(done => signal.addEventListener('abort', done, { once: true }))
+      return { ok: true, message: 'answer' }
+    },
+    close() { closed++ },
+  })
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdin.read()
+  child.stdout.write(encodeFrame({ id: 1, result: '/tmp/copilot-meeting-123abc' }))
+  await result
+  t.mock.timers.tick(120_000)
+  assert.equal(closed, 0)
+  const poll = (id: number) => child.stdout.write(encodeFrame({ event: 'relay', id, request: { command: 'next' } }))
+  poll(1)
+  child.stdout.write(encodeFrame({ event: 'cancel', id: 1 }))
+  child.stdout.write(encodeFrame({ event: 'relay', id: 2, request: { command: 'status' } }))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(signals[0]?.aborted, true)
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, relayResult: { ok: true, message: 'answer' } }))
+  poll(3)
+  child.stdout.write(encodeFrame({ event: 'cancel', id: 1 }))
+  assert.equal(signals[2]?.aborted, false)
+  exit(1)
+  client.close()
+  assert.equal(signals[2]?.aborted, true)
+  assert.equal(closed, 1)
+  await Promise.resolve()
+  assert.equal(child.stdin.read(), null)
+})
+
+/** A workspace channel past startup, answering its first request. Frames go out in call order. */
+async function connected(t: { after(fn: () => void): void }) {
+  const fixture = await start('0123456789abcdef')
+  const { child, client, result } = fixture
+  t.after(() => client.close())
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdin.read()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  const answer = (id: number, value: unknown) => child.stdout.write(encodeFrame({ id, result: value }))
+  return { ...fixture, answer, flush: () => new Promise(resolve => setImmediate(resolve)) }
+}
+
+test('a read that times out fails alone; its one late answer is dropped and a second copy closes the channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const listing = client.call({ op: 'list', path: '/project' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(listing, (error: Error) => error instanceof WslReadTimeout && /did not answer in time\. Try again/.test(error.message))
+  assert.equal(client.closed, false)
+  const clis = client.call({ op: 'clis' })
+  await flush()
+  answer(2, { entries: [] })
+  answer(3, [])
+  assert.deepEqual(await clis, [])
+  assert.equal(client.closed, false)
+  answer(2, { entries: [] })
+  await flush()
+  assert.equal(client.closed, true)
+})
+
+test('a late WSL file proof is discarded without interrupting the workspace', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const proof = client.call({ op: 'file-proof', path: 'file.txt', revision: '0'.repeat(64) })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(proof, WslReadTimeout)
+  const next = client.call({ op: 'clis' })
+  await flush()
+  answer(2, { size: 0, sha256: '0'.repeat(64) })
+  answer(3, [])
+  assert.deepEqual(await next, [])
+  assert.equal(client.closed, false)
+})
+
+test('listing existing worktrees is a read: it times out alone and another request still goes through', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const listed = client.call({ op: 'worktrees' })
+  const chosen = client.call({ op: 'worktrees', path: '/home/u/repo.worktrees/a' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const read of [listed, chosen]) {
+    await assert.rejects(read, (error: Error) => error instanceof WslReadTimeout && /did not answer in time\. Try again/.test(error.message))
+  }
+  assert.equal(client.closed, false)
+  const again = client.call({ op: 'worktrees' })
+  await flush()
+  answer(4, [{ path: '/home/u/repo.worktrees/a', name: 'a', branch: null }])
+  assert.deepEqual(await again, [{ path: '/home/u/repo.worktrees/a', name: 'a', branch: null }])
+  assert.equal(client.closed, false)
+})
+
+test('an answer nobody asked for closes the channel', async t => {
+  const { client, answer, flush } = await connected(t)
+  answer(99, null)
+  await flush()
+  assert.equal(client.closed, true)
+})
+
+test('a change that times out or loses its connection reports an unknown result and closes the channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const ending of ['timeout', 'exit'] as const) {
+    const { client, exit, flush } = await connected(t)
+    const copy = client.call({ op: 'import-skills', skills: [], explicitOnly: false })
+    const read = client.call({ op: 'clis' })
+    await flush()
+    if (ending === 'timeout') t.mock.timers.tick(90_000)
+    else exit(1)
+    await assert.rejects(copy, ending === 'timeout'
+      ? /^Error: WSL timed out during this change\. Its result is unknown\. Rescan before trying again\.$/
+      : /^Error: WSL disconnected during this change\. Its result is unknown\. Rescan before trying again\.$/)
+    // Reads lose the connection as before: they changed nothing.
+    await assert.rejects(read, ending === 'timeout' ? /WSL timed out\. Check the Linux workspace/ : /WSL disconnected\. Reopen the tab/)
+    assert.equal(client.closed, true)
+  }
+})
+
+test('creating a worktree waits as long as worktrees are allowed, and an unknown result says what to look at', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const name = 'desktop-fix-login-abcdef'
+  // The same advice as the worker gives when Git itself is stopped part-way.
+  assert.match(WSL_WORKTREE_PARTIAL, /^It may be partly created\. In a WSL terminal, check "git worktree list" and the repository's \.worktrees folder, and remove what remains before trying again\.$/)
+  const lost = (ending: string) => ({ message: `WSL ${ending} while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL}` })
+  for (const [timeoutMinutes, waits] of [[25, 26], [0, 11], [1e9, 11]] as const) {
+    const { client, flush } = await connected(t)
+    const made = client.call({ op: 'worktree', name, timeoutMinutes })
+    await flush()
+    assert.equal(client.busy, true, 'an update or a second Git change waits for it')
+    // A checkout is not cut off at the limit of an ordinary request, or of a Git change.
+    t.mock.timers.tick(waits * 60_000 - 1)
+    await flush()
+    assert.equal(client.closed, false)
+    t.mock.timers.tick(1)
+    await assert.rejects(made, lost('timed out'))
+    assert.equal(client.closed, true)
+  }
+  const { client, exit, answer, flush } = await connected(t)
+  const made = client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  await flush()
+  exit(1)
+  await assert.rejects(made, lost('disconnected'))
+  assert.equal(client.closed, true)
+  // The answer is what Linux reports. The host checks it before opening anything.
+  const next = await connected(t)
+  const done = next.client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  await next.flush()
+  next.answer(2, { path: '/home/u/repo.worktrees/' + name })
+  assert.deepEqual(await done, { path: '/home/u/repo.worktrees/' + name })
+  void answer
+})
+
+test('timed-out reads count against the busy limit, and one more past the expired limit closes the channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const first = Array.from({ length: 64 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const error of await Promise.all(first)) assert.ok(error instanceof WslReadTimeout)
+  assert.equal(client.closed, false)
+  const second = Array.from({ length: 64 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
+  await flush()
+  await assert.rejects(client.call({ op: 'clis' }), /WSL is busy/)
+  t.mock.timers.tick(90_000)
+  assert.equal(client.closed, true)
+  for (const error of await Promise.all(second)) assert.match(String(error), /WSL timed out\. Check the Linux workspace/)
+})
+
+test('a discovery check that times out keeps its scan, so the channel does not idle out until it is cancelled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const scan = { op: 'discovery', key: 'scan-1', cli: 'codex' } as const
+  const started = client.discovery({ ...scan, action: 'start' })
+  await flush()
+  answer(2, { snapshot: [] })
+  assert.deepEqual(await started, { snapshot: [] })
+  const check = client.discovery({ ...scan, action: 'check' })
+  await flush()
+  t.mock.timers.tick(90_000)
+  await assert.rejects(check, WslReadTimeout)
+  t.mock.timers.tick(60_000)
+  assert.equal(client.closed, false)
+  const cancel = client.discovery({ ...scan, action: 'cancel' })
+  await flush()
+  answer(3, null)
+  answer(4, null)
+  assert.equal(await cancel, null)
+  t.mock.timers.tick(30_000)
+  assert.equal(client.closed, true)
+})
+
+test('a discovery that fails to start lets the channel idle out again', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child, flush } = await connected(t)
+  const started = client.discovery({ op: 'discovery', key: 'scan-1', cli: 'codex', action: 'start' })
+  await flush()
+  child.stdout.write(encodeFrame({ id: 2, error: 'Folder changed.' }))
+  await assert.rejects(started, /Folder changed/)
+  t.mock.timers.tick(30_000)
+  assert.equal(client.closed, true)
+})
+
+test('a private Linux reviewer stays connected between review rounds until explicitly stopped', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, client, result, exit } = await start('reviewer')
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  t.mock.timers.tick(120_000)
+  assert.equal(client.closed, false)
+  client.close()
+  exit(0)
+})

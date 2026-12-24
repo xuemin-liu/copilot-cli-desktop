@@ -2,6 +2,17 @@ import * as esbuild from 'esbuild'
 import { resolve } from 'node:path'
 import { cp, readFile, rm, writeFile } from 'node:fs/promises'
 
+// Keep local builds debuggable. Packaged windows use React's production build.
+const release = process.argv.includes('--release')
+// The Linux side runs from the app's bytes over wsl.exe stdin, without a project install or guest files.
+for (const name of ['wsl-worker', 'wsl-tool-helper']) {
+  await esbuild.build({
+    entryPoints: [`src/main/${name}.ts`],
+    outfile: `dist/src/main/${name}.bundle.mjs`,
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', minify: release, logLevel: 'info',
+  })
+}
+
 const entries = [
   { in: 'src/renderer/renderer.tsx', out: 'dist/src/renderer/app.js' },
   { in: 'src/renderer/settings.tsx', out: 'dist/src/renderer/settings.js' },
@@ -16,7 +27,9 @@ for (const entry of entries) {
     platform: 'browser',
     target: 'es2022',
     jsx: 'automatic',
-    sourcemap: true,
+    sourcemap: !release,
+    minify: release,
+    ...(release ? { define: { 'process.env.NODE_ENV': '"production"' } } : {}),
     logLevel: 'info',
   })
 }

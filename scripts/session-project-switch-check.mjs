@@ -178,6 +178,53 @@ if (!process.versions.electron) {
     assert.equal(saved, one.id, 'the active project is saved')
     results.selectSwitchesProject = true
 
+    // Switching with the picker follows normal activation and restores the destination's own tools.
+    const key = (keyCode, modifiers = []) => {
+      for (const type of ['keyDown', 'keyUp']) main.webContents.sendInputEvent({ type, keyCode, modifiers })
+    }
+    const recent = 'document.querySelector(".recent-sessions:modal [aria-selected=true]")'
+    key('Tab', ['control'])
+    await until(`${recent}?.textContent.includes(${JSON.stringify(two.name)})`, 'previous project selected')
+    assert.equal((await state()).activeTabId, selected.activeTabId)
+    key('Enter')
+    await waitForProject(two)
+    await waitForRepos('two')
+    // Leave an unsent draft in project two, visit one's Git panel and return to the same Chat tab.
+    await until('!!document.querySelector(".session-pane-focused .session-chat-toggle")', 'session chat ready')
+    await click('.session-pane-focused .session-chat-toggle')
+    const composer = 'document.querySelector("#session-chat-message")'
+    await until(`${composer} && document.activeElement === ${composer}`, 'Chat composer focused')
+    await main.webContents.insertText('Unsent in project two')
+    key('Tab', ['control'])
+    await until(`${recent}?.textContent.includes(${JSON.stringify(one.name)})`, 'first project selected')
+    key('Enter')
+    await waitForProject(one)
+    await waitForRepos('one')
+    key('Tab', ['control'])
+    await until(`${recent}?.textContent.includes(${JSON.stringify(two.name)})`, 'return to Chat selected')
+    key('Enter')
+    await waitForProject(two)
+    await until(`${composer}?.getClientRects().length && ${composer}.value === "Unsent in project two"`, 'Chat draft restored')
+    await click('[aria-label="Close Chat tab"]')
+    await waitForRepos('two')
+
+    await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(selected.activeTabId)})`)
+    key('Tab', ['control'])
+    await until(`${recent}?.textContent.includes("Dormant")`, 'unloaded session selected without starting it')
+    key('Down')
+    key('Up')
+    key('Escape')
+    await until('!document.querySelector(".recent-sessions")', 'picker closed')
+    await waitForProject(two)
+    const unloaded = async () => (await state()).tabs.find(tab => tab.id === selected.activeTabId)
+    assert.equal((await unloaded()).status, 'dormant')
+    key('Tab', ['control'])
+    await until(`${recent}?.textContent.includes("Dormant")`, 'previous session still dormant')
+    key('Enter')
+    await waitForProject(one)
+    assert.equal((await unloaded()).status, 'dormant')
+    results.recentSessions = true
+
     // Closing that session leaves project two's session on screen, and the project follows it.
     await ui(`window.copilotDesktop.closeTab(${JSON.stringify(selected.activeTabId)})`)
     await until(`document.querySelectorAll(".sidebar-session").length === 1`, 'session closed')

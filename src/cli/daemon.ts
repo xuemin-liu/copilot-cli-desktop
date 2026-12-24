@@ -28,6 +28,8 @@ import {
   writeDaemonState,
   type DaemonState,
 } from './runtime-state.js'
+import { parseLogTail } from './control-client.js'
+import { DaemonStateStore, type DaemonUpdate } from './daemon-state.js'
 import { parseStartArguments } from './start-arguments.js'
 
 const paths = getCliPaths()
@@ -42,11 +44,10 @@ if (!lockToken) throw new Error('The controller startup lock token is missing')
 delete process.env.COPILOT_DESKTOP_LOCK_TOKEN
 const token = randomBytes(32).toString('hex')
 let session: PtySession | null = null
-let state: DaemonState | null = null
+let state: DaemonStateStore | null = null
 let shuttingDown = false
 let stoppingRequested = false
 let controllerLockClaimed = false
-let stateWriteQueue = Promise.resolve()
 let mutationQueue = Promise.resolve()
 let copilotResolution: CopilotResolution | null = null
 let copilotCapabilities: CopilotCapabilities = { ...EMPTY_COPILOT_CAPABILITIES }
@@ -58,18 +59,17 @@ function log(message: string): Promise<void> {
   return operation
 }
 
-async function updateState(patch: Partial<DaemonState>): Promise<void> {
+function controllerState(): DaemonStateStore {
   if (!state) throw new Error('Controller state is not initialized')
-  state = { ...state, ...patch }
-  const stateSnapshot = { ...state }
-  const write = stateWriteQueue.then(() => writeDaemonState(paths, stateSnapshot))
-  stateWriteQueue = write.then(() => undefined, () => undefined)
-  await write
+  return state
+}
+
+function updateState(patch: DaemonUpdate): Promise<void> {
+  return controllerState().update(patch)
 }
 
 function currentState(): DaemonState {
-  if (!state) throw new Error('Controller state is not initialized')
-  return state
+  return controllerState().current
 }
 
 function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -127,23 +127,39 @@ function createSession(): PtySession {
 }
 
 async function startSession(status: 'starting' | 'restarting', instance: PtySession): Promise<void> {
-  if (stoppingRequested) return
-  await updateState({ status, processId: null, error: null })
+  const active = () => session === instance && !stoppingRequested && !shuttingDown
+  if (!active()) return
+  const store = controllerState()
+  await store.update({ status, processId: null, error: null })
+  const starting = store.current
+  if (!active() || starting.status !== status) return
+  const stillStarting = () => active() && store.current === starting
   try {
     await instance.start()
-    if (session !== instance || stoppingRequested) return
+    if (!stillStarting()) return
     // "Started" means there is a process. One that ended already has been, or is about to be, recorded by its exit.
-    if (instance.processId === null) {
+    const processId = instance.processId
+    if (processId === null) {
       if (instance.status === 'running') throw new Error('copilot did not start')
       return
     }
-    await updateState({ status: 'running', processId: instance.processId, error: null })
+    const published = await store.publishRunning(processId, () => active() && instance.processId === processId)
+    if (!published) return
     // A log that cannot be written does not make a running Copilot a crashed one.
-    await log(`copilot started for ${workspace} (pid ${String(instance.processId)})`).catch(() => undefined)
+    await log(`copilot started for ${workspace} (pid ${processId})`).catch(() => undefined)
   } catch (error) {
-    if (session !== instance || stoppingRequested) return
+    if (!stillStarting()) return
     const message = error instanceof Error ? error.message : String(error)
-    await updateState({ status: 'crashed', processId: null, error: message })
+    // A failed state write can leave a live child behind after a successful spawn.
+    if (instance.processId !== null) {
+      try {
+        await instance.stop()
+      } catch (stopError) {
+        await log(`Failed to stop copilot: ${String(stopError)}`).catch(() => undefined)
+      }
+      if (!stillStarting()) return
+    }
+    await store.update({ status: 'crashed', processId: null, error: message })
     await log(`copilot failed to start: ${message}`).catch(() => undefined)
   }
 }
@@ -181,7 +197,13 @@ const server = createServer((request, response) => {
     }
 
     if (request.method === 'GET' && requestUrl.pathname === '/logs') {
-      writeJson(response, 200, { ...toPublicState(currentState()), logs: [...(session?.recentOutput ?? [])].slice(-200) })
+      const counts = requestUrl.searchParams.getAll('tail')
+      const tail = counts.length === 0 ? 200 : counts.length === 1 ? parseLogTail(counts[0]!) : null
+      if (tail === null) {
+        writeJson(response, 400, { message: 'Invalid log line count' })
+        return
+      }
+      writeJson(response, 200, { ...toPublicState(currentState()), logs: session?.recentLogLines(tail) ?? [] })
       return
     }
 
@@ -328,7 +350,7 @@ async function initialize(): Promise<void> {
   })
 
   const address = server.address() as AddressInfo
-  state = {
+  state = new DaemonStateStore({
     version: 1,
     pid: process.pid,
     controlPort: address.port,
@@ -339,7 +361,7 @@ async function initialize(): Promise<void> {
     startedAt: new Date().toISOString(),
     error: null,
     warning: null,
-  }
+  }, snapshot => writeDaemonState(paths, snapshot))
   await updateState({})
   await log(`Controller started (PID ${process.pid}) for ${workspace}`)
   if (stoppingRequested) return

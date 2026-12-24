@@ -136,6 +136,36 @@ inside cross-origin frames are not supported.
 
 ## Session CLI access
 
+The browser guide asks Copilot to record application settings before changing them in a test, restore
+and verify them even on failure unless you asked to keep the changes, and report rollback separately.
+Desktop restores viewport geometry automatically. Application settings require the agent to undo the changes.
+After an interrupted run, check for unverified settings.
+
+### Copilot in a native WSL workspace
+
+Open the web app in **Browser**. In the same Copilot session, ask “Inspect this page and run a UI test.”
+In a regular WSL session with shell access, the CLI receives instructions to run these Linux commands.
+
+```sh
+cat "$COPILOT_DESKTOP_BROWSER_GUIDE"
+sh "$COPILOT_DESKTOP_BROWSER_HELPER" tabs
+sh "$COPILOT_DESKTOP_BROWSER_HELPER" select PAGE_ID
+sh "$COPILOT_DESKTOP_BROWSER_HELPER" snapshot
+sh "$COPILOT_DESKTOP_BROWSER_HELPER" test /tmp/plan.json
+```
+
+Use the page ID from `tabs`. Desktop runs the test against the actual browser and applies the same visibility,
+origin and interaction checks as for local sessions. Show the page for screenshots. Keep plans and PNG baselines
+on native Linux storage. The helper creates the report and images there and refuses to overwrite files.
+Recording sharing and **Add to prompt** are unavailable in WSL.
+
+Select **WSL · distribution** in the header for help. If disconnected, restart the session after updating Desktop.
+If restricted, start a regular Copilot session with shell access. Use the conversation Desktop launched.
+The helper directory, instructions, state and private socket under `/tmp` are temporary for each launch.
+The Linux account is the trust boundary. Keep state private. The helper needs no Windows token or network listener.
+
+### Local projects
+
 Desktop provides a private browser helper to eligible local Copilot CLI, Codex CLI,
 Claude Code and Antigravity CLI sessions. Ask **"Find any exceptions in the browser
 console"** or **"Inspect failed network requests"** from the owning session.

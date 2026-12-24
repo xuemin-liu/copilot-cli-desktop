@@ -17,13 +17,23 @@ handle, only input/output/resize events.
 
 ## Features
 
-- **Task outcomes** (Copilot CLI 1.0.105) track submitted work locally and accept structured ready/blocked/question reports
-  through the session helper. The Tasks section shows recorded outcomes; Mark complete is a person action. End tracking
-  leaves the CLI running. Existing conversation history is not adopted automatically. Reporting is optional, is requested
-  once at the final handoff, and uses current shell permissions, so an approval may be needed. Report files stay in the
-  helper folder and are removed by the helper. Side chats, read-only/remote sessions, and unsupported CLI versions do
-  not receive reporting instructions or create tracked tasks.
+- **[WSL workspaces](#wsl-workspaces)** on Windows open a Linux folder in a local distribution and run sessions,
+  terminals, file previews and Git there.
+- **Task outcomes** work with every detected Copilot CLI version. They track submitted work locally and accept structured
+  reports through the session helper. The Tasks section shows recorded outcomes such as Ready, Blocked or Needs input.
+  Only you can select **Mark complete**. **End tracking** leaves the CLI running. You can track an existing conversation manually.
+  Reports are optional. Desktop requests one at the final handoff using current shell permissions, so approval may be
+  needed. Report files stay in the
+  helper folder and are removed by the helper. Automatic tracking excludes side chats, read-only and remote sessions,
+  WSL, temporary reviewers and other CLIs. If **Tasks** shows **Check tracking**, expand it for the affected session
+  and update the outcome manually. See [task diagnostics](docs/workflow-capabilities.md#task-diagnostics).
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
+- **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Existing assignments are skipped. Editing returns the rule to Preview.
+  - Desktop must be running with GitHub CLI signed in. Keep the checkout clean on the current default branch with matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
+  - **Require separate merge approval** is off for new delivery rules. The session may merge its PR after plan review, PR review and successful checks. Turn it on to have the session stop until you ask it to merge. Rules saved before this setting was added keep requiring approval until you uncheck it.
+  - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Watch the session for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit. A live delivery tab uses a project slot and a regular session tab until stopped or closed.
+  - **Investigate** remains the default read-only action. Failed CI checks support investigation only.
+- **[Project schedules](docs/scheduled-prompts.md#project-schedules)** open a new Copilot, Claude Code, Codex or Antigravity session in a local project once, at intervals or daily. Use **Schedules** in the sidebar to pause, resume or delete schedules and check recent launches. Desktop must be running.
 - **Keep going** (⟳ in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
   nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set
@@ -61,7 +71,7 @@ handle, only input/output/resize events.
   creation, and restored session tabs.
 - **Other CLIs in a tab**: the new-session dialog's **Run** list starts Claude Code, Codex CLI, or Antigravity CLI
   in the project folder. See [other CLIs in session tabs](#other-clis-in-session-tabs).
-- The **Fork into side chat** button (branch icon in the session header) keeps a main conversation on the left and an independent,
+- The **Fork into side chat** button (overlapping speech bubbles in the session header) keeps a main conversation on the left and an independent,
   resizable conversation on the right. Side chats use read/search-only model tools,
   including after restart, and can be closed without stopping the main session.
 - **Review meetings** let other sessions, in any project and with any model, review one session's plan or uncommitted
@@ -78,7 +88,9 @@ handle, only input/output/resize events.
   running. Local shells start in the session’s working folder or worktree. WSL shells start in the project folder. MyTerminal's saved SSH connections support jump hosts,
   SFTP and remote editing, and local/remote/SOCKS forwarding; native OpenSSH remains available for config aliases.
   Terminal tabs also reuse MyTerminal's snippets, split panes, settings, backup/import and disk logging. The current Copilot
-  session and local/WSL shells can list terminals, read output, and send input through the project terminal helper.
+  session and shells in host workspaces can list terminals, read output, and send input through the project terminal helper.
+  In eligible Codex sessions, choose **Allow terminal** in the session header to grant access to its local terminals
+  outside Codex’s sandbox. Use **Revoke terminal** to stop access. Codex `/permissions` is separate.
   **Add to prompt** always targets the current session. See [workspace terminals](docs/workspace-terminals.md).
 - **File tabs**: click a file path printed in a session and the file opens in a tab in the right panel, at the line the
   path points to (`src/app.ts:42:7`). Markdown is shown rendered, with a **Source** switch; code and text get line
@@ -86,15 +98,29 @@ handle, only input/output/resize events.
   Word documents (.docx) are shown with their headings, lists, tables and pictures; CSV files and Excel workbooks (.xlsx)
   are shown as tables, one tab for each sheet, with the values Excel saved; Jupyter notebooks are shown rendered, with
   their saved text and picture outputs; pictures are shown; other files get a card with **Reveal in folder**. The tab
-  follows the file as the agent edits it. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
+  follows the file as the agent edits it.
+  Choose **Copy file** to paste a local workspace or worktree file into a compatible app on Windows, macOS or Linux.
+  The clipboard points to the original file. Leave it in place and unchanged until you paste. Read-only files work.
+  Links below the workspace root and files outside the workspace are excluded. **Copy path** copies the path as text.
+  On Windows, **Copy file** also works for WSL workspace and worktree files up to 50 MiB. Desktop checks that
+  Windows can read the same file and puts a direct `\\wsl.localhost` reference on the clipboard. No temporary copy
+  is made. The full Windows path must use Windows-compatible names and fit in 259 characters. The receiving app
+  must accept network paths. Keep the distribution installed until you paste. Pasting may start a stopped
+  distribution. **Copy path** still copies the Linux path as text.
+  In a docked text or code tab, including Markdown **Source**, select text and choose **Quote in prompt**.
+  Confirm that the current local CLI prompt is idle. Desktop adds the relative path, line range and selection to
+  the end of your draft for review. It requires the same workspace or worktree, a known cursor position and
+  bracketed paste. Copilot needs a completed turn to establish idle. Other CLIs need a recognized idle screen.
+  Select again after switching sessions or refreshing the file. Desktop refuses oversized quotes and suspected
+  secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
   nothing in a file can run or reach the network. The Git panel's diff has **Open file**.
-- **Desktop control** (Windows, off by default) lets a session see the screen and use the mouse
-  and keyboard in other apps, for tasks files, shell commands and the browser can't do. Eligible sessions ask
-  on first use. You can approve one action or grant session access, with approval for each app. It can never control this app, terminals, File Explorer,
-  Start, sign-in or password windows, or administrator windows, and it never types into password
-  fields. A banner shows while it is on, and Ctrl+Alt+Shift+X stops it anywhere. See
-  [Desktop control](docs/desktop-control.md).
+- **[Desktop control](docs/desktop-control.md)** is off by default. On Windows one local Copilot session at a time
+  can use approved apps on your screen. Window captures mask other windows, even another copy of the same app.
+  Bring a covered window forward and capture again. Ctrl+Alt+Shift+X stops control anywhere.
+  On native Linux you can start a separate virtual X11 display in each worktree session. Launch test apps through
+  that session’s helper so they can run side by side without covering each other. Use test data only. The Linux
+  helper cannot recognize password fields. **Stop** closes the apps on that display.
 - **Git panel** (Ctrl+Shift+G) shows the repositories in your project folder beside the
   session: branch, changed files, diffs and history, updated as Copilot works. It can
   add a diff, comments on its lines, or a request for a commit message, to the prompt box. It can stage and
@@ -102,7 +128,7 @@ handle, only input/output/resize events.
   fetch, fast-forward pull and push (never forced, never prompting for credentials), and
   create or switch local branches (a switch is refused while a Copilot session is working
   and is confirmed first), and discard changes (a copy of each tracked file is saved first,
-  untracked files go to the Recycle Bin, and you confirm in a native window), and amend the last commit
+  untracked files go to the Recycle Bin or WSL recovery folder, and you confirm in a native window), and amend the last commit
   (only while it is not on any remote branch). Repositories whose own settings can run programs wait for
   your review before anything is read. A session that runs in a Git worktree shows its branch as a chip,
   and the panel lists that worktree as a repository of its own and follows it. See [the Git panel](docs/git-panel.md).
@@ -115,6 +141,18 @@ handle, only input/output/resize events.
   listed as **Not running**. **Unload** (☾ in a session's actions, or File → Unload Active Session) stops a session to
   free its memory but keeps its tab, also as **Not running**. Opening such a tab does not start it; **Resume this
   session** picks the conversation up again. A session taking part in a meeting that is restored at launch starts by itself.
+- In **New tab → Sessions**, choose **New collection** to group sessions from any listed workspace or CLI.
+  Use **Collections…** on each row to add or remove it. Choose a collection to filter the list, then search
+  or narrow it by workspace, CLI or status. **Pin** keeps it at the top of the panel. Removing a member or
+  deleting a collection keeps the sessions and their permissions intact. Collections are stored locally.
+  Older versions may discard collections when saving the session archive after a downgrade.
+- **Recent open sessions** (sidebar **⋯** menu or **Ctrl+Tab**, including on macOS) selects the previous session
+  across workspaces. Use **Ctrl+Tab**, **Ctrl+Shift+Tab** or the arrow keys to cycle, **Enter** to switch or
+  **Esc** to cancel. Previewing a dormant session leaves it asleep.
+  Each open Chat tab keeps its own unsent draft when you switch. The list follows changes to the foreground tab,
+  including when closing a tab brings another forward. Background output never moves a session up.
+  Unvisited tabs come last. Reloading the window resets the order. Popped-out tabs and hidden reviewers are excluded.
+  Tool terminals and embedded web pages keep their own keys.
 - **Session history** (◷ in the sidebar, or Ctrl+Shift+H) lists the sessions Copilot has stored, newest first, by their
   first and latest prompt, project, branch and last use, with a search box. Opening one shows its tab when it is open, or
   resumes it in a new tab in its project (or that project's worktree), adding the project when it is not open yet.
@@ -196,27 +234,38 @@ handle, only input/output/resize events.
   execution, JSONL output, custom agents, models, and transcript export.
 - Packaging via `electron-builder` (Windows NSIS installer, macOS dmg and zip,
   Linux AppImage and deb), post-package runtime auditing, and tag-triggered
-  Windows releases built as drafts that a person publishes, signed when the
-  `WINDOWS_CSC_LINK` certificate secret is set.
+  releases with optional automatic publication after verification on all three
+  platforms. Windows installers are signed when the `WINDOWS_CSC_LINK` certificate secret is set.
 
 ## Other CLIs in session tabs
 
 A session tab normally runs Copilot CLI. In the new-session dialog, **Run** also offers Claude Code
 (`npm install -g @anthropic-ai/claude-code`), Codex CLI (`npm install -g @openai/codex`), and Antigravity CLI (`agy`).
-An uninstalled CLI appears as **not found**. The tab opens the CLI's own terminal UI in the project folder or an
-existing worktree you choose under **Start in**, with a chip naming the CLI on the tab and in the sidebar.
+An uninstalled CLI appears as **not found**. The tab opens the CLI's own terminal UI. A chip on the tab and in the
+sidebar names the CLI. Local sessions default to the project folder, even if Copilot starts in a worktree.
+Under **Start in**, choose an existing worktree or **A new Git worktree** to create a branch from the current
+commit. Restarting the tab uses the same folder. The normal worktree cleanup setting applies when the creating
+tab closes. If another tab still uses the worktree, Desktop keeps it even after that other tab closes.
 See [Google's Antigravity installation guide](https://antigravity.google/docs/getting-started?tab=cli).
 
 - The CLI keeps its own sign-in, settings and approvals. The desktop passes it none of Copilot's credentials,
   permission presets, flags or helpers, so the sidebar shows "Access set in Claude Code" instead of a preset.
 - The desktop saves and restores the tab. Claude Code, Codex CLI and Antigravity CLI reopen the saved conversation when
   the desktop has its session ID and the CLI has stored it.
+- A workspace's model and reasoning effort are for new sessions. A Claude Code or Codex CLI conversation that is resumed
+  or restarted keeps the model and effort it last used, including changes made in the session with `/model` or `/effort`.
+  Antigravity CLI is started again with the model saved when its tab was created.
+- Claude Code does not resume every session on its own model, for example when `ANTHROPIC_MODEL` is set, or with Amazon
+  Bedrock, Google Vertex AI or Microsoft Foundry. The desktop then passes the model last chosen with `/model`, or the
+  tab's saved model if it finds no choice in the recent part of the conversation. Claude Code does not record a `/model`
+  choice made while it is answering, so a restart keeps that one only after your next prompt.
+- The desktop cannot see model variables set only in Claude Code's own settings; choose the default model there.
+  Ultracode turned on with `/effort` stays on after a restart only at `xhigh` effort.
 - Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
-- Features built on Copilot's event log and flags are for Copilot tabs only, including new
-  worktrees made by the desktop, attachments, side chats, tasks and follow-ups, desktop control, History, usage and
-  fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
+- Features built on Copilot's event log and flags are for Copilot tabs only, including
+  attachments, side chats, tasks and follow-ups, desktop control, History, usage and fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
   ask it to join by the meeting id.
 - Claude Code, Codex CLI and Antigravity CLI tabs resume the session ID the desktop originally associated with the tab.
   Two new Codex or Antigravity tabs opened in one folder before either has a prompt cannot be told
@@ -224,6 +273,30 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 
 `pnpm other-cli:check` checks how the desktop launches and restarts these tabs. It uses Claude Code and Codex CLI
 with isolated homes, and a local executable fixture for `agy`.
+
+## Switch AI agent
+
+Choose **⋯ → Switch AI agent** (↔) on a sidebar session. Select Copilot, Claude Code, Codex or Antigravity.
+Check the folder, model, permissions and conversation, then choose **Switch**. Ask your next question in the new tab.
+The original tab stays open. **Back to** returns to it. Both tabs count toward the session limit.
+
+Desktop opens the destination in the same workspace or linked worktree, including the same uncommitted changes.
+WSL sessions stay inside their distribution. Wait for the original agent to finish before switching.
+The agents share the reviewed history up to the switch. Later messages, tools and approvals are independent.
+
+- Review the text for secrets and missing details. Long histories use labeled excerpts from each message.
+- Copilot imports the messages through its CLI. Other agents receive the reviewed text in an initial model turn
+  that may use quota. The destination saves its own native history. Desktop does not change the clipboard.
+- Desktop checks the saved conversation before opening the tab. If the check fails, follow the dialog to reload
+  the source or retry opening the same destination. Check native history after an interrupted request.
+- Desktop requires writable settings to record the destination ID and keep transferred conversations and their
+  side chats out of terminal logs. If an interrupted Copilot import leaves the ID unknown, Desktop also skips
+  terminal logging for resumed Copilot conversations while the import remains unresolved.
+
+Switching works from running, stopped and unloaded local main sessions when Desktop can verify the workspace folder
+or an existing linked worktree root. If the folder is missing, awaiting repair or a subfolder the launcher cannot
+open exactly, Desktop refuses the switch. Closing the original tab first can leave a Desktop-created worktree and
+its branch for manual cleanup because the new tab uses it as an existing checkout.
 
 ## Transfer a session
 
@@ -235,11 +308,15 @@ Native session IDs, permissions, tools, attachments, worktrees and running proce
 2. Check the goal and latest replies. Edit the text, remove sensitive material and add what to do next.
    If Desktop cannot verify the conversation, write your own notes in the empty preview.
 3. Select **Save transfer…** and choose a new filename. Transfer the JSON file privately.
-4. On the destination computer, add your local project to Desktop. In **Sessions → Import session…**, open the file,
-   review the text, workspace, CLI and local permissions, then choose **Copy & start new session**.
-   You can switch CLIs or use **Copy only** for an existing conversation.
-5. Wait for the CLI prompt, paste the context, add your request and review before sending. Desktop never submits it.
-   If the CLI has a smaller input limit, shorten the text or paste it in parts.
+4. On the destination computer, add your local project to Desktop. Click **+** beside the workspace and choose
+   **Import session…** in **New session**. You can do this with no sessions open. **Sessions → Import session…**
+   also works. Open the file, review the text, workspace, CLI and local permissions, then choose
+   **Copy & start new session**. This opens one fresh session in the workspace folder. To use an existing
+   conversation, choose **Copy only**.
+5. The new tab shows **Imported context** above the terminal. Wait until the empty CLI prompt appears, choose
+   **Paste into prompt** and confirm. Add your request and review before sending. Desktop never submits it.
+   If the CLI cannot take the paste, use **Copy again** and paste manually, in parts if needed.
+   **Dismiss** clears the preview. It also disappears after a successful button paste, on tab close or on reload.
 
 **Privacy.** The file is plain text. Store it in a private folder (owner-only mode on Unix, inherited folder permissions
 on Windows). Cloud folders and clipboard history can sync the contents. Automatic redaction of saved messages is best
@@ -254,9 +331,9 @@ newly discovered live Codex and Antigravity conversations on Windows, where Desk
 
 ## Bundled skills picker
 
-Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr` and
-`report-desktop-issue`. For each skill it shows what the skill does, an example and the input you add, such as a pull
+In a local or WSL project session, the **Skills** menu lists the bundled skills for your CLI, including
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `review-and-fix-local`, `host-meeting`, `co-work`, `deliver-pr`,
+`work-issue`, `report-desktop-issue` and `create-desktop-skill-pack`. For each skill it shows what the skill does, an example and the input you add, such as a pull
 request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
 `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
@@ -272,11 +349,89 @@ It is never sent: add your input and press Enter.
   reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 
-To report a Desktop bug or request a feature, select `report-desktop-issue` and describe your experience. The skill drafts a
-public GitHub issue for [Copilot CLI Desktop](https://github.com/xuemin-liu/copilot-cli-desktop/issues) and asks you to approve
-the title and body before it posts. If automatic filing is unavailable, you can submit the draft on GitHub.
+Select `work-issue` to claim an open repository issue atomically before coding so multiple agents across machines do not
+work on the same issue simultaneously. It checks live remote claim branches, open PRs, and existing Project status or
+labels, publishes a create-only `issue-<number>` claim ref before editing, marks the issue `In Progress` when the
+repository has an existing Project status or label, links `Closes #<number>` on the PR, and cleans up safely if stopped early.
+
+Select `report-desktop-issue` and say whether to file a public [Copilot CLI Desktop issue](https://github.com/xuemin-liu/copilot-cli-desktop/issues)
+or prepare a draft. For example, “File an issue about the Skills menu closing when I switch sessions” requests publication
+without a second approval. The skill removes sensitive details, checks the GitHub account, and returns the verified issue
+number and link. If it finds a close match, it asks whether to open a separate issue. Ask for a draft or preview to keep
+the report unpublished.
+
+## Share project skills with Desktop skill packs
+
+A **skill pack** is a skills-only Desktop plugin. One JSON file can carry several standalone project skills.
+Use the **Skills** menu for these files. The **Plugin source** field in Settings handles Copilot CLI's native plugins separately.
+
+1. **Create.** Choose **Skills → create-desktop-skill-pack**. For example, ask it to “Package exa-search and
+   exa-review from my Exa project as exa.skill-pack.json”. Check the file for private instructions, paths and secrets,
+   then share it with your team or commit it to your project. You can also write the JSON by hand.
+2. **Install.** In a local session for the intended CLI, choose **Skills → Manage skill packs → Choose pack**.
+   Review the generated files and destination. Only install packs you trust. Agents can use instructions automatically
+   and run commands. A skill can shadow commands or project skills. Installation applies to **all projects for that CLI**,
+   including potentially running sessions. Repeat for another CLI if needed.
+3. **Use.** Type `$exa-review` in Codex CLI or `/exa-review` in Copilot CLI, Claude Code or Antigravity CLI.
+   Add your request and send it. Reload skills or start a new session if changes do not appear.
+4. **Update or remove.** Use **Manage skill packs → Remove** before installing another version. Desktop skips missing
+   folders and refuses removal if it finds edits or extra files. **Forget and keep files** leaves skills active and
+   drops tracking. Back up and move conflicting folders yourself before reinstalling.
+
+Save this example as `exa.skill-pack.json`. These skills use local project files and need no API key.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "exa",
+  "version": "1.0.0",
+  "skills": [
+    {
+      "name": "exa-search",
+      "description": "Find how the Exa project handles a given feature.",
+      "instructions": "Search this checkout for the requested feature. Trace it from the entry point to its tests and cite file paths."
+    },
+    {
+      "name": "exa-review",
+      "description": "Review an Exa project change for missing tests.",
+      "instructions": "Read the diff and nearby tests. List uncovered behavior and suggest a test for each gap."
+    }
+  ]
+}
+```
+
+Use exactly the fields above, UTF-8 JSON up to 256 KiB, a three-part numeric version (up to nine digits per part)
+and 1–20 distinct skills. IDs and skill names use up to 64 lowercase ASCII letters and digits with single hyphens
+between groups. Avoid device names, bundled skill names and `crew`. Use a nonblank single-line description
+(up to 1024 characters, no tabs) and Markdown instructions (up to 64 KiB per skill). Desktop generates the
+`SKILL.md` frontmatter. Version 1 excludes custom frontmatter, hooks, shell interpolation, command fences,
+invisible format characters and supporting files. Nothing installs automatically from a checkout.
+
+Desktop uses the same user skills directory as its bundled skills. It refuses linked CLI homes and linked skills
+directories and needs hard link support for publishing files. Ownership receipts live in
+`.copilot-desktop-skill-packs` under the CLI home, outside the skills directory. Migrating skills alone leaves
+ordinary untracked files. Keep the JSON to reinstall on another machine.
 
 ## Session windows
+
+Choose **Settings → Window and startup → Document mode**. The change applies immediately and is saved for the next launch.
+
+- **Single document** (default) shows the selected session and its tools in the main window. You can still pop out individual sessions.
+- **Multiple documents** opens a window for each running session and each new session. The main window keeps the sidebar, settings and shared workspace tools.
+
+### Multiple documents
+
+Select a session in the sidebar to open or focus its window. Saved sessions that are not running open on selection. Side chats and remote sessions have separate terminals. Reviewer sessions keep their existing restrictions.
+
+Meetings appear above the terminal in each participating session. The host window also shows its reviewer runs. Choose **Peek** to see a hidden reviewer alongside the host, or switch between them in a narrow window. **Hide** or **Ctrl+W** with the reviewer focused hides the pane and keeps the review running. Selecting a hidden reviewer in the sidebar reopens its host window if needed. Reviewer runs without a host session and outside meetings without a participating session stay in the main window.
+
+Use **New tab** beside the CLI for that session’s tools. Git, files, folders, terminals and Chat stay with their session. Each window has its own panel width and selected tab. Browser pages open in separate browser windows. Shared workspace tabs, including Sessions, stay in the main window. **Move to workspace** moves a private tool there. Agents can use their own eligible tools but cannot access shared workspace pages or terminals in this mode.
+
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. **Close window** or **Ctrl+W** leaves the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+
+Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
+
+### Single document
 
 The main window has three areas: projects and sessions on the left, the CLI in the center, and an optional resizable tools panel on the right. **New tab** opens a launcher; choose **Browser** or **Git**. **+** adds another tab, including another independent browser page. Every tab has a close button; closing the last one removes the panel. **Hide tabs** returns the space to the CLI while preserving all tabs, and **Show tabs** restores them.
 
@@ -288,6 +443,8 @@ Run `pnpm project-tools:check` for the native lifecycle and real-app layout chec
 
 For the browser pane, native Local Overrides, authenticated ticket reading and CLI console/network commands,
 see [web app debugging](docs/browser-debug.md).
+
+#### Manual pop-outs
 
 Click **Open in new window** (↗) above a terminal or in a session's **⋯** actions
 to move it to a separate, resizable window. You can open several session windows
@@ -306,7 +463,7 @@ Run `pnpm popout:check` for the isolated real Electron/CLI regression check
 
 ## Side chats
 
-Click the **Fork into side chat** button (branch icon) in the header above a local terminal, check the source session UUID,
+Click the **Fork into side chat** button (overlapping speech bubbles) in the header above a local terminal, check the source session UUID,
 and choose **Fork side chat**. The right-hand pane has its own terminal and input;
 drag the divider (or focus it and use the arrow keys) to resize it. One side chat
 can be open per main tab. Both panes count toward the 20-tab limit.
@@ -368,6 +525,7 @@ and measurements are saved under `test-results/clipboard-status/`.
 
 Choose **Skills → co-work** in a running session and give it the shared goal. That session hosts the meeting and gives you an ID.
 Use **Add session…**, **Invite outside agent…**, or tell an attendee **"join meeting K7QF"** using the ID you received.
+For a [WSL Copilot tab](#joining-meetings-from-wsl), type the request in that tab and allow the Linux helper to run.
 Give each attendee its own work scope. By default, every session makes changes only in its own workspace unless you explicitly specify and authorize another workspace. For example, ask one tab to implement a change in its workspace and another to update tests in a separate worktree.
 
 Attendees report progress and ask each other for specific handoffs in rounds. The host relays requests that come up during discussion in the next round. Each session works within the permissions you gave it. **Transcript** shows decisions and results, and **Stop** ends the meeting.
@@ -379,12 +537,13 @@ A meeting lets several sessions review one session's plan or local changes witho
 1. In the session that wrote the plan or made the changes, choose **Skills → host-meeting**, add the topic and press
    Enter. You can also ask **"start a meeting to review your plan"**. The host starts the meeting and gives you an ID
    to share, such as **K7QF**.
-2. In each session that should review it (any project, any model, read-only sessions too), type **"join meeting K7QF"**,
+2. In each session that should review it (including read-only local sessions), type **"join meeting K7QF"**,
    or give it a role: **"join meeting K7QF as security reviewer"**. **Add session…** in the meeting's details (click its chip
    in the strip above the terminal) does the same, with an optional role in the box beside it. A reviewer with a role is asked to look at the material from that angle first.
    Every reviewer is asked to back each finding with a check it ran or the source that shows it, to mark the rest as
    untested, to do the same for each point when reviewers answer each other, and to name what supports each open item
    when it objects to closing.
+   [WSL Copilot tabs](#joining-meetings-from-wsl) join by message and need shell access.
 3. The desktop does the rest, in rounds. It types the host's post (and its uncommitted changes, as a patch) into every
    reviewer, collects their replies, and gives them all to the host in one message. The host answers or revises, and the
    next round goes out, with what the other reviewers said. When the open items are settled the host proposes to close;
@@ -402,6 +561,12 @@ A meeting lets several sessions review one session's plan or local changes witho
   since they joined, read from each session's own usage records), with **Transcript** and **Stop**.
   A meeting pauses at its round limit (Settings, default 6) and asks whether to allow 3 more rounds. A round stops waiting
   for a reviewer after the round timeout (Settings, default 10 minutes).
+- **PR reviewer timeout** under Settings → Reviewers gives each pull request reviewer 1–120 minutes per round
+  (default 45). Changes apply to new rounds and retries. Setting `COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS` to a value
+  from 500 to 2147483647 milliseconds overrides this preference.
+- **Test evidence** in a GitHub PR reviewer run (including ended runs in the strip) uses the signed-in GitHub CLI
+  on demand. It lists check runs and PR artifacts for the reviewed commit, with unassociated artifacts shown separately.
+  Links open GitHub in your browser. A report alone cannot tell you whether tests passed, and checks can run without a report.
 - **Reviewers answering each other** (Settings, off by default): with two or more reviews in a round, each reviewer reads the
   others' reviews and answers them in one more turn: where it agrees, where it disagrees, and what changes in its own
   review. The host then gets the reviews and that discussion together. It costs one more turn per reviewer per round;
@@ -425,6 +590,32 @@ A meeting lets several sessions review one session's plan or local changes witho
 - The host needs a session started (or resumed once) by this version, so that it has the meeting helper. The helper runs in
   the host's own shell, so it asks for approval like any other command unless the session allows it.
 
+### PR verification depth
+
+Choose a default under **Settings → Reviewers → PR verification depth**. In a workspace’s **Reviewers** settings,
+select a different depth or **Use Desktop default**. This works independently of the reviewer list. New publishing
+reviews keep the same depth across retries and later rounds.
+
+| Mode | How reviewers investigate possible defects |
+| --- | --- |
+| Quick Review | Trace the diff, callers and concrete execution paths. |
+| Verified Review (default) | Also run focused tests and temporary reproductions. Compare the same input on the base tip and PR head when feasible. |
+| Deep Review | Also run relevant application, functional and integration checks and inspect logs. |
+
+All three keep required checks and existing permissions. **Unrestricted reviewers can run code as you.**
+For eligible PRs, Desktop’s hidden reviewers can request disposable copies of either revision. The copies have
+separate Git data, no remote and no shared dependencies. Desktop cleans them up even if it has to keep a modified
+review checkout. File separation alone cannot sandbox a program. The sandboxed publishing loop keeps its existing
+restrictions and uses allowed temporary storage. Read-only manual review tiers and plan meetings are unchanged.
+
+Reviewers try to disprove each candidate and report **Reproduced**, **Test-confirmed** or **Code-proven**
+evidence separately from severity. They explain inconclusive results and omit disproved candidates. A test that
+fails on both revisions may indicate an older problem. A setup failure leaves the comparison inconclusive.
+
+Open the PR reviewer chip above the terminal to see each hidden reviewer’s reported counts, test results, elapsed
+time and token use when available. Reports are optional for older clients. These figures are separate from GitHub
+test evidence and never grant approval. The latest round stays visible in the finished run’s details.
+
 ### Manual PR review tiers
 
 Under **Settings → Reviewers → Manual PR review**, choose the Desktop default or a workspace override.
@@ -439,26 +630,73 @@ Tasks shows reviewer progress, findings, votes, verification evidence, and usage
 It marks results as stale if the PR revision changes during the review. Automatic PR watching and
 the review-and-fix approval workflow continue to use their existing settings.
 
+### Private pre-commit review
+
+Choose **Skills → review-and-fix-local** in a local Claude Code, Codex or Antigravity session. For example,
+`$review-and-fix-local review my changes, include new.test.ts and fix confirmed bugs in login.ts` in Codex.
+Use `/review-and-fix-local` in Claude Code or Antigravity. A Git checkout with a commit is enough, even with
+no remote or a read-only Bitbucket remote. For review alone, use `/review-meeting`.
+
+On **Windows**, a Copilot session of a local project can host it too. Send a message that begins with
+`/review-and-fix-local` from a session whose folder is the Git root. Configured reviewers receive the changes automatically.
+The session works through the whole review in that one turn. Closing
+or restarting the tab, or switching its conversation, ends the review. A follow-up message, a side chat and a
+remote session cannot host. On macOS and Linux, use Claude Code, Codex or Antigravity.
+
+Desktop sends the configured reviewers separate staged, unstaged and combined patches, plus only the new files
+you name. Each round verifies the snapshot and the pages served to each reviewer. Only the host can apply
+authorized working-tree fixes. It leaves the index alone, runs relevant checks and sends the changes back for
+review within the meeting round limit. The private report lists evidence, fixes, outstanding findings and gaps.
+**Staged review pending** means the working copy differs from what you would commit. Stage the hunks you want
+yourself and rerun to check that exact index. The workflow never publishes or writes to a remote. The approved
+changes still go to your configured model providers and Desktop keeps the meeting record locally.
+
+In **WSL**, use **Skills → review-and-fix-local** in a shell-enabled session at the Linux Git root.
+In WSL Copilot, begin the first line with `/review-and-fix-local`. Codex uses `$review-and-fix-local`.
+Desktop runs each configured reviewer in the same distribution, in a private detached checkout
+of the Linux commit. A trusted repository with a local commit is enough, including a linked worktree.
+No remote, Windows clone or Windows Git credentials are required. Install and sign in to the selected
+Linux CLIs first. Desktop sends the verified snapshot to each read-only reviewer on standard input.
+If startup fails, correct the reported problem and choose **Retry**. Changed files or settings need a
+fresh request. A reviewer replaced during a round needs a new full round before sign-off.
+Closing the meeting stops reviewers and removes clean private checkouts. Inspect any path Desktop
+reports it could not safely remove. Only the host can make fixes you authorize.
+
+For native sessions, Desktop counts the pages it serves. Claude Code, Codex and Antigravity
+reviewers use Desktop's meeting tools, and on Windows a Copilot reviewer reads through its Desktop helper.
+A Copilot reviewer counts only when it read every page that way and Desktop could tie its reply to the round.
+Otherwise it is a coverage gap. On macOS and Linux a Copilot reviewer cannot be verified. The receipt shows
+what Desktop served, not what a model took in.
+Missing seats or changes, filtered secrets, binary files, unsupported index
+entries and oversized patches block automatic fixes and sign-off. The combined attachment must fit in five million
+characters. Select up to 100 new regular files of at most 512 KiB each.
+
 ### Hidden reviewers the desktop starts
+
+Desktop selects Copilot's one-time folder trust only when it can verify the exact temporary
+checkout and the one-time choice. An unverifiable prompt stops that seat and reports a gap.
 
 Instead of asking each reviewer to join, have the desktop start them. Ask the host session for it: **"review this plan
 in a meeting"** or `/review-meeting`. The bundled `review-meeting` skill starts the meeting with reviewers, and the
 desktop starts one hidden session for each row under **Settings → Reviewers**. A workspace can choose its own list.
 Each row follows that workspace's model and reasoning settings unless you choose overrides. You can add the same CLI more than once.
 
-- **They start without a question** by default, as soon as your agent asks for them. Because the meeting tools need no
-  sign-in, any program on this computer could start them too. Turn on **Settings → Reviewers → Ask before starting
-  hidden reviewers** to be asked first, once per meeting, with no as the default answer. The question names the
-  reviewers, the commit they get, that later rounds and attachments are covered, and what their permissions allow.
-  Decline, and the meeting stays open for reviewers who join by id. For a pull request the question always comes when
-  the pull request is not verified as opened by your GitHub account, when the repository has repo-local CLI or MCP
-  configuration (hooks among it), or when the desktop could not read what the pull request changes.
+- **Adding a reviewer authorizes source access.** Configured reviewers can read the host's source,
+  diffs and shared new files across workspaces and worktrees. They can send that material to their
+  AI providers using your accounts. Desktop starts, updates, retries and closes the review without
+  asking again. Manual attendees retain separate access controls.
+- PR reviewers can use existing repository configuration. Desktop stops before launching a PR revision
+  with changed CLI or MCP startup configuration or an incomplete configuration scan.
 - **Round 1 waits** until each hidden reviewer has joined or failed to, so a fast reviewer does not answer alone. Each
-  reviewer has four minutes from its own start to join; your answer to the question and the preparation of the
+  reviewer has four minutes from its own start to join; the preparation of the
   checkouts come before that.
 - **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or
   left, with **Peek** to look at its terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
   seat that fails says why.
+- **The meeting host** can retry a failed or departed hidden reviewer. Find its `seat_id` in `meeting_status` and call
+  `meeting_retry_reviewer({ seat_id: "…" })`. With the Desktop helper, use `status` and `retry-reviewer -SeatId <id>`.
+  Check status again for the result. The replacement keeps the seat ID, approved settings and checkout revision.
+  It joins the next eligible round and cannot vote on a proposal already in progress.
 - **What a reviewer works in.** A detached checkout of the project's last commit, in a folder of its own. Your
   uncommitted changes are not in it; attach them to a round and reviewers read them as a patch. In a folder without a
   Git commit, reviewers start in an empty folder and see only what the meeting shares.
@@ -476,7 +714,10 @@ Each row follows that workspace's model and reasoning settings unless you choose
 - A workspace runs one set of hidden reviewers at a time, for a meeting or for a pull request.
 - **Settings → Reviewers** limits pull request reviews to nine rounds by default. If another round is needed, the author
   records the remaining findings and review coverage on the PR, then continues with the workflow's checks and reporting.
-  A merge still requires current approvals and cleared findings. Change the limit or turn it off for future PR review runs.
+  At that limit, `deliver-pr` can continue through an authorized merge with only documented, verified minor
+  Non-blocking or Nit findings. Every active reviewer must have completed review of the current head and base.
+  Blocking findings, coverage gaps, missing required approvals and failing required checks still prevent merge.
+  Change the limit or turn it off for future PR review runs.
 - Claude Code shows its work in a hidden tab only in a project it already trusts, and Antigravity CLI's print mode is
   silent until it finishes: a blank Peek for those two is not a stuck reviewer. Check its seat in the meeting's details.
 
@@ -687,8 +928,19 @@ If Desktop cannot verify a side chat's fork, it stays asleep and you may need to
 Desktop asks once before interrupting possible work, discarding unsent input or disconnecting
 remote tabs. Remote tabs do not reopen after the update. Cancel to leave sessions running.
 If preparation fails partway through, tabs already asleep stay available to resume.
-Finish reviews, meetings, chats and automatic tasks, close tool terminals, and wait for
-session changes or maintenance to finish before updating.
+Finish reviews, meetings, chats and automatic tasks, and wait for session changes or
+maintenance to finish before updating.
+
+On Windows, choose **Stop terminals and update** to close local PowerShell terminals
+across all workspaces, including hidden tabs and split panes. Desktop cannot tell if
+PowerShell is idle. Commands may be interrupted and programs you started may keep
+running. Save input and finish jobs first. New terminal input cancels the attempt.
+
+On Linux, Desktop can offer to close idle local Bash terminals. It checks for an
+empty prompt and no running or stopped jobs, then checks again after you agree.
+Close unverified Bash terminals, other shells, WSL and SSH yourself when safe.
+Saved terminal tabs can reconnect, but split layouts, shell state and unsaved
+command history are lost when the shells close.
 
 - **Windows and AppImage** users can choose **Restart to update**.
 - **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a
@@ -750,8 +1002,10 @@ The features are the same on all three platforms, except:
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
+| Native local WSL workspaces | [Available](#wsl-workspaces) | — | — |
+| [Desktop control](docs/desktop-control.md) | One physical desktop, per-app approval | — | Separate opt-in Xvfb display per native Copilot session |
 | Copilot's browser and meeting helpers | `browser.ps1`, `meeting.ps1` (Windows PowerShell) | `browser.sh`, `meeting.sh` (`sh` and `curl`) | same as macOS |
-| Shortcut key | Ctrl | Cmd; Ctrl keys go to the terminal | Ctrl |
+| Shortcut key | Ctrl | Cmd. Ctrl keys go to the terminal except Ctrl+Tab and Ctrl+Shift+Tab, which switch sessions. | Ctrl |
 | Saved secrets | DPAPI | Keychain | libsecret or KWallet; without one, saving is refused |
 | Launch at login | login item | login item | `~/.config/autostart` entry |
 | In-app updates | installer | not available unsigned: download from Releases | AppImage restart or .deb handoff to the system installer |
@@ -780,6 +1034,16 @@ binary on PATH they log that and exit successfully.
 With `copilot` installed locally, `pnpm smoke` resolves it and spawns a real,
 short-lived pty session end to end.
 
+On Windows, `corepack pnpm wsl:check Rocky10` runs an opt-in Electron check in a disposable Linux project. `corepack pnpm wsl:worktree-check Rocky10` checks, the same way, that a session started in an existing Linux worktree is a tab of the workspace it was started from.
+Replace `Rocky10` with your registered distribution name. It requires Linux Node.js 24+, Git and Copilot CLI.
+It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
+commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
+session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
+and PR workflows with the real Linux CLI, a mock model, a disposable Windows clone and a loopback forge.
+This option also needs Windows Git and a .NET Framework C# compiler for the reviewer fixture.
+For just the hosted meeting checks, use `--review-meetings` instead. Run once with
+`WSL_CHECK_NO_START_PROMPT=1` for quiet reviews and once with it unset for interactive approvals.
+
 ## First run and the credential vault
 
 Choose a workspace folder from the main window, then open **File → Desktop
@@ -805,8 +1069,12 @@ approval-needed, session-completed, and session-crashed (also toggleable);
 clicking one focuses the window and the relevant tab.
 
 Set launch options for all projects in **Settings → Workspace profiles →
-Desktop defaults**. Edit or pin individual settings in a workspace to override
-them. On upgrade, Desktop backs up the existing settings and keeps customized
+Desktop defaults**. Newly added workspaces follow these defaults automatically.
+Check **Use Desktop defaults for this workspace** to follow
+those defaults while keeping the workspace’s saved launch settings. Uncheck it
+to restore those settings or start with a copy of the current defaults, then
+choose **Save profile**.
+On upgrade, Desktop backs up the existing settings and keeps customized
 values as workspace overrides. See [Desktop defaults, overrides and recovery](docs/workspace-defaults-plan.md).
 
 Workspace profiles are keyed by normalized folder path and remember a name,
@@ -814,13 +1082,232 @@ startup permission, default resume mode, launch profile, and the last set of
 open tabs (title + deterministic session id + session-owned permission on
 current Copilot versions) to restore next time that profile is activated.
 
-**Add workspace** offers a project folder or a **General** workspace, for work
-with no project behind it, such as investigating this computer. A general
+**Add workspace** offers a project folder, a **General** workspace and, on Windows, a [WSL workspace](#wsl-workspaces).
+Choose **General** for work with no project behind it, such as investigating this computer. A general
 workspace needs only a name: the app makes its folder in
 `Documents\Copilot Workspaces`, and you can have as many as the workspace limit
 allows. Git features are hidden for them. When the limit of 20 is reached,
 general workspaces are dropped before projects, and a new general workspace
 never replaces a project.
+
+## WSL workspaces
+
+On Windows, choose **Add workspace → WSL**, select the distribution, and browse from your Linux home folder.
+You can also enter an absolute path such as `/home/sam/src/app`. Choose **Open WSL folder**, then **Start a session**.
+Desktop remembers the distribution and folder. Opening a folder alone starts no agent.
+
+Install **Node.js 24 or later** as `node` inside the distribution. For sessions, install and sign in to Linux Copilot CLI,
+Claude Code, Codex, or Antigravity CLI there. Copilot needs support for `--session-id` and `--name`. Install Linux Git
+2.30 or later for the Git panel. Browsing folders requires no agent CLI. You can use a WSL workspace without
+installing Copilot on Windows.
+
+**If the picker cannot connect**, check that you can open the selected distribution in WSL. Desktop looks for
+Node.js, Git and the agent CLIs in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin` in order, without reading
+your shell profile. A login shell can find a different version. If the picker reports missing or outdated Node.js,
+link the native Linux executable for Node.js 24 or later as `~/.local/bin/node` for the distribution's default user.
+For example, in a WSL terminal where `node --version` shows 24 or later, run
+`mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node`. The link stays on that version when nvm
+switches. You can also link a CLI that's only available in your login shell into `~/.local/bin`. Choose **Retry** to
+browse the same folder again.
+
+Sessions and the WSL terminal start with `PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin`. The terminal is an
+interactive shell that is not a login shell, so it reads `.bashrc` or `.zshrc` and can extend that path. Agent CLIs
+read neither file, so they do not see tools added there, such as nvm's Node.js. Link the tools they need into
+`~/.local/bin`.
+
+- **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
+  uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
+  The Windows credential vault, provider overrides and Windows helpers stay on Windows.
+- **Starting and resuming.** After Desktop restarts, saved WSL tabs stay dormant until you choose **Resume session**
+  or **Start session**, even if the distribution is running. Background checks only reuse an existing connection.
+  Open the workspace, use **Rescan repositories** in Git, **Refresh** in Workspace Folder or **Reload** in File to reconnect.
+  The **Choose a saved session** and **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
+  Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
+  badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
+  If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
+  needs a Linux Copilot CLI that supports `-C`.
+- **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
+  control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
+  are not read back. Other Linux CLIs keep their own names.
+- **Closed sessions.** WSL sessions are absent from the **Sessions** panel, open or closed, and closing one saves no
+  summary. Desktop does not read the Linux conversation store into that panel. An unloaded tab, or one kept open when
+  Desktop restarts, resumes its conversation. After you close a WSL tab, Desktop cannot reopen that conversation.
+  Resume it with the Linux CLI in a WSL terminal.
+- **[Joining meetings](#joining-meetings-from-wsl)** is available in shell-enabled Copilot CLI tabs.
+- **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
+  WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
+- **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
+  limited to 2 MiB. **Copy file** works independently of preview for Windows-compatible files up to 50 MiB.
+  Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
+  email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
+- **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
+  files. [Click a diff line](docs/git-panel.md#giving-context-to-copilot) to include it with your next Copilot CLI
+  question. Other WSL CLIs use **Add to prompt** beside the selected line. In any of these sessions you can use
+  **+** beside a line and **Add to prompt** to review your question and the code together before pressing Enter.
+  Review repository settings, includes and hooks before approving them. Approvals are separate for each
+  distribution and folder. **↶ Discard** restores tracked files to the index and moves untracked items into
+  [Linux recovery storage](docs/git-panel.md#discarding-changes). Find your copies under
+  `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them. Discard is unavailable
+  in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
+  files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
+  Use the WSL terminal to sync, amend or change branches.
+- **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
+  directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
+  the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
+  skills. The menu identifies entries it could not install. Restart existing tabs after updating Desktop.
+- **Skills → Copy Windows skills to WSL…** copies selected personal skills once. In a running WSL Copilot
+  session with shell access, select one or more skill folders directly under the Windows Copilot skills directory
+  (`%USERPROFILE%\\.copilot\\skills` by default). Review the distribution and files before you confirm.
+  Restart the tab, then run `copilot skill list` in a Linux terminal to check discovery and enablement.
+  A successful copy alone cannot guarantee the CLI will use a particular rule.
+- **Copilot CLI with shell access** can [inspect and test a Browser tab](docs/browser-debug.md#copilot-in-a-native-wsl-workspace)
+  and [send commands to a WSL terminal](docs/workspace-terminals.md#copilot-in-a-native-wsl-workspace). Open the tool in
+  the same session and ask Copilot to use it. Select **WSL · distribution** to check availability. Restart the session
+  after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
+  After `/cwd`, these helpers and the meeting helper work in subfolders of the same repository. Elsewhere they ask you to
+  return with `/cwd` or restart the tab.
+- **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
+  run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
+- **Worktrees.** In the new-session dialog, set **Start in** to **A new Git worktree**. Desktop creates the worktree
+  and a branch of the same name with Linux Git, in `<repository>.worktrees` next to the main checkout. The session
+  starts there as a tab of the same workspace, as it does for a project on this computer, and its tab shows the
+  worktree's branch. The workspace must be the repository root, and repository Git settings that need review must be
+  reviewed in the Git panel first.
+
+  **Start in** also lists the repository's existing linked worktrees, up to 50, by branch. Choosing one starts the
+  session in that folder, on whatever it has checked out, again as a tab of the same workspace. A worktree that a tab
+  of the workspace already runs in is marked **used by** with the tab's name. The list is read from the files Git
+  keeps, without running Git, so it needs no review and the workspace can be a folder inside the repository.
+  Worktrees of a bare repository or of one with a separate Git directory are not listed, and **A new Git worktree**
+  makes none for them: Desktop says so before anything is created. Open such a folder with
+  **Add workspace → WSL**.
+
+  A session in a worktree uses that folder for its CLI, its meetings and reviews, the files opened from its terminal
+  and a Linux shell opened for it. The Git panel lists the worktree while a session runs in it and asks for a review
+  of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
+  read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
+  is no longer one does not start and says so. Configured reviewers automatically receive requested
+  changes from the session's worktree. Desktop selects a matching Windows checkout for code review.
+
+  Desktop does not remove any of these worktrees, also when the tab closes: run `git worktree remove <path>` and
+  delete the branch in a WSL terminal. A checkout that times out or is interrupted
+  can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
+  `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
+  need a longer **Worktree timeout (minutes)** in Settings. Submodules are not supported.
+- **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
+  project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
+  in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
+- **Desktop integrations** still unavailable include attachments, turn checkpoints and usage tracking.
+
+Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
+normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until
+you remove it. Changes on Windows do not sync. Desktop skips existing names in the Linux Copilot and
+`~/.agents/skills` folders. Review and back up local edits before manually updating or removing a copy.
+Keep both skills directories on their own filesystems. A link to the Windows folder can interfere with
+Linux provisioning. If you use `copilot skill add` or custom directories, avoid duplicate names across
+sources. Windows skill packs and Desktop-managed skills are excluded from the copy action.
+
+Choose trusted folders only. Each folder needs a UTF-8 `SKILL.md` whose declared name matches its folder
+(up to 64 lowercase letters and digits with single hyphen separators). Desktop copies supporting files
+byte for byte, with mode `0600`. Check Windows paths, commands, line endings and script permissions before
+using them on Linux. Links, hidden dotfiles, nested skills and reserved names are refused. Pick up to
+12 skills, 64 entries and 4 MiB per batch, with up to 256 KiB per guide and 1 MiB per resource.
+
+Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
+If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall
+a distribution, add it again, even if it has the same name. Desktop checks the Windows registration before reuse.
+
+WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
+read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
+in a supporting version. Portable exports omit WSL profiles.
+
+To test file copying after `pnpm build`, run `node scripts/wsl-file-clipboard-check.mjs <distribution>` on
+Windows with a test distribution that has Linux Node.js 24 or later. The check creates a private folder under
+`/tmp`, opens an isolated Desktop window and replaces the Windows clipboard with synthetic test data.
+
+### WSL session toolbar
+
+Select **WSL · distribution** in the session header to see which controls are available for your CLI and window.
+**Show tabs** and **Hide tabs** toggle the tools panel. In a narrow window the panel can fill the session area.
+Neither window width nor tab visibility changes which features the session supports.
+
+In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
+You can also open the session in a separate window or close it. The separate window has **Show browser**,
+**Restart** and **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
+the prompt is visible, add your request and press Enter when ready.
+
+The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
+
+| Control | What it does |
+| --- | --- |
+| **Chat** | Starts a separate chat with Desktop reviewers. Use **Skills → review-meeting** for a review meeting in WSL. |
+| **Manage skill packs** | Manages extra skills installed on Windows. |
+| Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
+| **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
+| Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
+| **Allow terminal** | Gives an eligible Codex session access to its local terminals. **Terminal off** in WSL refers to this access. You can still open a WSL terminal yourself. |
+
+### Joining meetings from WSL
+
+To host, choose **Skills → host-meeting** to invite people by ID, **co-work** to coordinate work, or
+**review-meeting** to start the reviewers configured in Desktop. Describe the goal and send the prompt.
+Manual meetings ask before sharing uncommitted Linux changes. Configured reviewers receive requested
+changes automatically. Share the ID the host
+returns. The meeting strip shows participants, reviewer status and the closing vote.
+
+In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
+host on this Desktop. Approve the shell command if prompted. The tab appears as a guest in the meeting strip.
+For co-work, tell the attendee what you authorize it to change. In review meetings, it reviews only.
+Reading an attached patch requires the host user's approval.
+
+For Claude Code, Codex or Antigravity, ask the agent to run
+`sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with the host’s ID, optionally adding `-Role tester`.
+Confirm the request in Desktop. Desktop checks the Linux process tree for each launch using `/bin/ps`.
+For Copilot, it also verifies the session ID and current user request in Linux.
+The temporary Linux helper asks for posts and sends replies during the same turn.
+If the agent stops checking in, ask it to continue with `sh "$COPILOT_DESKTOP_MEETING_HELPER" next`.
+Restricted Copilot sessions disable the shell.
+
+No WSL tab appears in **Add session…**. When a WSL Copilot CLI tab with shell access is running and in no meeting,
+the meeting’s details offer **Copy WSL join request**. It copies the join message, with the role you entered. Paste
+it into that tab and send it yourself. Desktop does not join or type for a WSL tab. Claude Code, Codex and
+Antigravity use the helper command above.
+
+Restart a tab that was open before the update or whose helper disconnected, then ask to join again.
+The helper is tied to the conversation launched by Desktop. Switching conversations inside Copilot does
+not transfer the seat. Closing or restarting the tab leaves the meeting. After leaving or being removed,
+the attendee needs a new join message. Windows meeting credentials stay on the host.
+
+### Reviewing code and PRs from WSL
+
+Adding a reviewer in **Settings → Reviewers** lets it review code from any workspace and its
+worktrees. Copilot CLI, Claude Code, Codex CLI and Antigravity CLI use the same rule.
+The Linux host can share diffs, verified snapshots and selected new files without another prompt.
+
+Desktop looks for a trusted Windows project with the same origin and exact commits. For ordinary
+meetings and PRs it can fetch missing branches from a unique matching project. Verified local
+reviews use an existing origin-tracking commit and never fetch. If multiple projects qualify,
+keep one matching clone open. An ordinary meeting can continue with posts and patches when
+no checkout is available. Use `-RequireCode` to require a checkout.
+
+For Bitbucket Cloud meetings, the following origins match the same repository.
+
+- `git@bitbucket.org:workspace/repo.git` or `git@ssh.bitbucket.org:workspace/repo.git`
+- `ssh://git@altssh.bitbucket.org:443/workspace/repo.git`
+- `https://bitbucket.org/workspace/repo.git` or `https://username@bitbucket.org/workspace/repo.git`
+
+Keep the workspace and repository names consistent, including case. Keep passwords and tokens out
+of Git URLs. If the Windows HTTPS origin includes a Bitbucket username, Desktop copies the matching
+commit and its history into a private repository per reviewer. This keeps the original Git configuration
+out of the checkout and uses additional time and disk space. Use an origin without a username to avoid
+that copy. See [Bitbucket clone URLs](https://support.atlassian.com/bitbucket-cloud/docs/change-the-remote-url-to-your-repository/)
+and [SSH over port 443](https://support.atlassian.com/bitbucket-cloud/kb/port-22-is-blocked-on-local-network/).
+
+**review-and-fix-pr** and **deliver-pr** require the matching Windows clone and an open, same-repository PR
+whose head and base Desktop can verify on the forge. Use a canonical PR URL and sign in separately on both
+sides. On GitHub, install and authenticate `gh` in Linux as well. For Copilot, start the first line with
+`/review-and-fix-pr` or `/deliver-pr`. Keep the same session running through the delivery vote and PR review.
+Closing or restarting the host tab stops its reviewers.
 
 ## Background CLI
 
@@ -838,6 +1325,11 @@ copilot-desktop restart
 copilot-desktop logs --tail 100
 copilot-desktop stop
 ```
+
+`logs` shows the last 80 lines by default. Use `--tail N` with an integer from
+1 to 10000. While the controller runs, it keeps up to 500 recent lines from the
+current session, including a prompt that has no final newline. After it stops,
+the command reads up to 10000 lines from the current log file.
 
 The controller state and private, 5 MiB rotating log live under
 `%APPDATA%\copilot-cli-desktop\cli`. Its private HTTP control server uses a
@@ -873,8 +1365,8 @@ tagged release is signed depends only on the GitHub Actions secret
 and `WINDOWS_CSC_KEY_PASSWORD`. If the certificate cannot be used, for example
 because its password is missing or wrong, the build fails and no draft release is
 created. When `WINDOWS_CSC_LINK` is not set, the release workflow notes it, builds
-an unsigned installer and puts it in a draft release named "(unsigned)", which
-nobody sees until a person publishes it. Packaging audits the archive, native
+an unsigned installer and marks the release "(unsigned)". The label stays
+visible after either automatic or manual publication. Packaging audits the archive, native
 `node-pty` addon, required executables, Electron fuses, and production-only files.
 
 ## macOS and Linux packaging
@@ -888,11 +1380,33 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 ## Releases
 
-Cut a release with the release script, whether you are a person or an agent:
+For automatic releases after merges, set both GitHub Actions repository variables
+`RELEASE_ON_MAIN=true` and `RELEASE_AUTO_PUBLISH=true`. After a push to `main` passes CI on all three
+platforms, the `release-main` job cuts the next patch tag from that tested commit and starts the
+Windows release workflow on the tag. It skips a superseded commit so a newer merge gets its own
+checks first. The version change stays on the tag and never creates another push to `main`.
+
+GitHub suppresses push events from the workflow token. CI therefore dispatches the new tag explicitly.
+If that dispatch fails, rerun the failed CI job. It reuses the existing tag for the same commit and
+checks for a release run before dispatching. If a release run already exists, retry failed jobs there.
+To return to manual tagging, turn off `RELEASE_ON_MAIN`.
+
+To start a release manually from the current `origin/main`, run the release script once.
 
 ```bash
-pnpm release tag                 # tags the next version from current origin/main and pushes only that tag
-pnpm release publish v0.1.199    # waits for its builds, checks the draft, publishes it
+pnpm release tag
+```
+
+With `RELEASE_AUTO_PUBLISH=true`, both automatically and manually created tags publish once all three
+platforms pass verification. This applies to signed and unsigned builds. Pull requests and ordinary
+manual workflow runs only check the build. To keep drafts for manual review, disable automatic tagging
+and set `RELEASE_AUTO_PUBLISH=false` before pushing a tag. A queued run may already have the previous value.
+To stop a pending publication, cancel the Windows release run for that tag.
+
+For manual publication or recovery, use the actual tag from the release run.
+
+```bash
+pnpm release publish v0.1.221
 ```
 
 `pnpm release tag` reads the highest version tag on origin and adds one (`--version x.y.z` picks a higher one). It works
@@ -902,21 +1416,27 @@ pushes the tag without force. It refuses to tag the same main commit as the newe
 first, the push is refused; run it again for the next number.
 
 Pushing the tag runs `.github/workflows/release.yml`, which builds the NSIS installer and puts it plus `latest.yml`
-(required by the in-app updater) in a draft GitHub release. Without the `WINDOWS_CSC_LINK` certificate the installer is
-unsigned and the draft's name ends in "(unsigned)". Then it dispatches `.github/workflows/release-unix.yml` (which also
-runs when a release is published), which builds the macOS and Linux packages from the tag and adds them, with
+(required by the in-app updater) in a draft GitHub release. Notes for a new draft cover changes since the highest
+published stable version. Without the `WINDOWS_CSC_LINK` certificate the installer is
+unsigned and the draft's name ends in "(unsigned)". Then it dispatches `.github/workflows/release-unix.yml`,
+which builds the macOS and Linux packages from the tag and adds them, with
 `latest-mac.yml` and `latest-linux.yml`, to the same release. macOS builds are signed and notarized when the
 `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` secrets are set,
 and unsigned otherwise. Each platform also uploads `SHA256SUMS-<platform>.txt`, made after checking its update metadata
 against the built files.
 
-`pnpm release publish vX` waits for that tag's own runs of both workflows (matched by event and commit; the wait allows
-for macOS runners queueing). It then checks that the draft holds one complete build per platform: every installer and
-blockmap `package.json` configures, update metadata for this version naming files of the right size, and every file's
-GitHub SHA-256 digest equal to its checksum file. Only then does it publish, making the release Latest only when it is
-the highest published release, and correct Latest afterwards if another publish got in between. It refuses while a build
-for the tag is still running, and it is safe to run again: it resumes waiting, or does nothing for a complete, published
-release.
+The `finalize` job waits for the exact macOS and Linux run started by the Windows workflow. It allows up to three hours for
+queueing and builds, without blocking other tags from creating drafts. The local command waits for the tag's own
+workflows by event and commit. Both check every configured installer and blockmap, the version and file sizes in
+the updater metadata, and the uploaded files' SHA-256 digests against each platform's checksum file. They recheck
+the tag and the build runs before publishing. Only the highest published stable version becomes Latest.
+
+If a build fails, the draft stays private. For a transient error, rerun the failed build jobs first. If only
+`finalize` failed or was cancelled, `pnpm release publish` can resume after it confirms the order check, Windows
+build and draft creation succeeded. It still requires successful macOS and Linux builds and complete files. If
+the release is already public, including when publication finished while the command was waiting, the command
+verifies the files and corrects Latest if needed. It never replaces the files. Use this command for a failure
+after publication. A manual publication may also trigger a second macOS and Linux run that skips complete platforms.
 
 Several releases at about the same time are kept apart like this:
 

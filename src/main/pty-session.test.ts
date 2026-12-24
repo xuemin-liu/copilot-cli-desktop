@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import test from 'node:test'
 import { CodexSessionDiscovery } from './agent-cli.js'
 import { PtySession } from './pty-session.js'
 import { SessionPermissionMonitor } from './session-permission-monitor.js'
 import { MeetingTurnReader } from './meeting-turns.js'
+import { mockSessionLogStat } from './fixtures/session-log-stat.js'
 import { SessionBindingReader } from './session-binding.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
@@ -50,6 +51,56 @@ class FakePty extends EventEmitter implements PtyLike {
 function fakeSpawnPty(pty: FakePty): SpawnPtyFn {
   return () => pty
 }
+
+test('interactive reviewer trust requires the live exact folder and one-time choice before any other input', async t => {
+  const cwd = join(tmpdir(), 'private review', 'checkout')
+  const frame = (path: string, selected = true) => [
+    '│ Confirm folder trust │', '│ ───── │', '│ ╭─────╮ │', '│ │ ' + path + ' │ │', '│ ╰─────╯ │',
+    '│ Do you trust the files in this folder? │', (selected ? '│ ❯ ' : '│ ') + '1. Yes │',
+    (selected ? '│ ' : '│ ❯ ') + '2. Yes, and remember this folder for future sessions │',
+    '│ 3. No (Esc) │', '│ ↑/↓ to navigate · enter to select · esc to cancel │', '╰─────╯',
+  ].join('\r\n')
+  const open = async () => {
+    const pty = new FakePty()
+    const session = new PtySession({ cwd, cols: 200, rows: 42, file: 'copilot', args: [], spawnPty: fakeSpawnPty(pty), watchMeetingTrust: true })
+    await session.start()
+    t.after(() => session.stop())
+    const paint = async (text: string) => {
+      pty.emit('data', '\x1b[2J\x1b[H' + text)
+      for (let i = 0; !session.meetingFolderTrust && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    return { pty, session, paint }
+  }
+  const { pty, session, paint } = await open()
+  const [title, ...rest] = frame(cwd).split('\r\n')
+  await paint(title!)
+  assert.equal(session.meetingFolderTrust, 'peek')
+  const decision = session.settledMeetingFolderTrust()
+  pty.emit('data', '\r\n' + rest.join('\r\n'))
+  assert.equal(await decision, 'once')
+  await paint(frame(cwd + '-other'))
+  assert.equal(session.meetingFolderTrust, 'peek')
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  await paint(frame(cwd, false))
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  await paint(frame(cwd))
+  assert.equal(session.meetingFolderTrust, 'once')
+  pty.emit('data', '\x1b[2J') // A repaint in flight invalidates a pending decision.
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  await paint(frame(cwd))
+  assert.equal(session.acceptMeetingFolderOnce(), true)
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  assert.deepEqual(pty.written, ['\r'])
+  for (const event of ['input', 'exit']) {
+    const next = await open()
+    await next.paint(frame(cwd))
+    assert.equal(next.session.meetingFolderTrust, 'once')
+    if (event === 'input') next.session.write('\x1b[B')
+    else next.pty.emit('exit', { exitCode: 0 })
+    assert.equal(next.session.acceptMeetingFolderOnce(), false)
+    assert.ok(!next.pty.written.includes('\r'))
+  }
+})
 
 test('one PTY rebinds A to B to A from verified caller IDs without borrowing history, Desktop turns or an old monitor', async () => {
   const { appendFile, mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
@@ -119,6 +170,46 @@ test('one PTY rebinds A to B to A from verified caller IDs without borrowing his
     assert.equal(session.monitorDiagnostic, null)
   } finally { await session.stop(); await rm(home, { recursive: true, force: true }) }
 })
+
+for (const change of ['appended', 'replaced', 'oversized'] as const) {
+  test(`a PTY checks the log before reusing a checkpoint after switching sessions (${change})`, async t => {
+    const home = await mkdtemp(join(tmpdir(), 'pty-log-id-'))
+    const a = '11111111-1111-4111-8111-111111111111', b = '22222222-2222-4222-8222-222222222222'
+    const path = (id: string) => join(home, 'session-state', id, 'events.jsonl')
+    const log = mockSessionLogStat(t, path(a))
+    const pty = new FakePty(); pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: [], cwd: home, env: { COPILOT_HOME: home },
+      spawnPty: fakeSpawnPty(pty), sessionId: a, monitorSessionPermissions: true,
+      sessionBindingReader: { read: async (current, hint) => ({
+        kind: 'bound', sessionId: hint ?? current ?? a, ownerPid: 11, deliveryReady: true,
+      }) } })
+    const reader = new MeetingTurnReader()
+    session.on('session-record', (record, live) => reader.consume(record, live))
+    session.on('session-record-reset', reason => reader.reset(reason))
+    const history = JSON.stringify({ type: 'session.start', data: { sessionId: a } }) + '\n'
+    const request = JSON.stringify({ type: 'user.message', data: { content: 'start a meeting', interactionId: 'away' } }) + '\n'
+    try {
+      for (const id of [a, b]) await mkdir(join(home, 'session-state', id), { recursive: true })
+      await writeFile(path(a), history)
+      await writeFile(path(b), '')
+      await session.start()
+      await session.refreshSessionRecords(b)
+      assert.equal(session.lastSessionId, b)
+
+      // Either file has a complete request at the old offset. Only an append to the original is live.
+      await appendFile(path(a), request)
+      const receipt = session.captureSessionRecordBoundary(a)
+      assert.ok(receipt)
+      if (change === 'replaced') log.ino++
+      if (change === 'oversized') log.size = BigInt(Number.MAX_SAFE_INTEGER) + 1n
+      await session.refreshSessionRecords(a)
+      assert.equal(receipt(Buffer.byteLength(history + request)), change === 'appended')
+      assert.equal(reader.answeringPerson, change === 'appended')
+      if (change === 'oversized') assert.equal(session.monitorDiagnostic, null)
+      else assert.equal(session.monitorDiagnostic?.replayHistory, Buffer.byteLength(change === 'appended' ? history : history + request))
+    } finally { await session.stop(); await rm(home, { recursive: true, force: true }) }
+  })
+}
 
 test('a binding lookup that finishes after process exit cannot attach a monitor or emit a new session ID', async () => {
   let release!: () => void
@@ -303,6 +394,43 @@ test('closing a session aborts a pending worktree preparation before a PTY start
   assert.equal(session.status, 'completed')
 })
 
+for (const stage of ['discovery', 'hook', 'spawn', 'ready', 'running']) test('worktree startup cancellation during ' + stage, async () => {
+  const pty = new FakePty()
+  let entered!: () => void, release!: () => void
+  const waiting = new Promise<void>(resolve => { entered = resolve })
+  const hold = new Promise<void>(resolve => { release = resolve })
+  const gate = async (point: string) => { if (stage === point) { entered(); await hold } }
+  let spawned = false
+  const session = new PtySession({
+    file: 'copilot', args: ['--worktree=test'], cwd: '.',
+    discoverSessionIdFromStore: { root: '.', since: 0, launchCwd: '.', worktreeName: 'test' },
+    sessionIdDiscovery: { ready: () => gate('discovery'), find: async () => null, cancel() {} },
+    spawnPty: async () => {
+      spawned = true
+      await gate('spawn')
+      return Object.assign(pty, { ready: gate('ready') })
+    },
+  })
+  const starting = session.start(() => gate('hook'))
+  if (stage === 'running') {
+    await starting
+    session.cancelWorktreeStart()
+    assert.equal(session.status, 'running')
+    assert.deepEqual(pty.killed, [])
+    pty.emit('exit', { exitCode: 0 })
+    await session.stop()
+    return
+  }
+  await waiting
+  session.cancelWorktreeStart()
+  release()
+  await assert.rejects(starting, /startup cancelled/)
+  assert.equal(session.processId, null)
+  assert.equal(spawned, stage === 'spawn' || stage === 'ready')
+  assert.equal(pty.killed.length, spawned ? 1 : 0)
+  assert.equal(pty.disposed, spawned ? 1 : 0)
+})
+
 test('stop waits for permission drain after the PTY has already exited', async (context) => {
   let release!: () => void
   const drained = new Promise<void>((resolve) => { release = resolve })
@@ -353,6 +481,26 @@ test('approval-heuristic output flips status to approval-needed, and write() cle
   session.write('y\n')
   assert.equal(session.status, 'running')
   assert.deepEqual(pty.written, ['y\n'])
+})
+
+test('redrawing approval prose after each input never raises a badge or notification', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: tmpdir(), spawnPty: fakeSpawnPty(pty) })
+  const notifications: string[] = []
+  session.on('desktop-event', event => notifications.push(event.type))
+  await session.start()
+  for (const input of ['start a meeting\r', 'try again\r']) {
+    session.write(input)
+    pty.emit('data', '\x1b[2K\rThis draft needs your appro')
+    pty.emit('data', 'val before publication.\r\n\x1b[?25h')
+    assert.equal(session.status, 'running')
+  }
+  assert.deepEqual(notifications, [])
+  pty.emit('data', 'Do you want to all')
+  pty.emit('data', 'ow this tool call?\r\n')
+  pty.emit('data', '\x1b[?25h')
+  assert.equal(session.status, 'approval-needed')
+  assert.deepEqual(notifications, ['approval-needed'])
 })
 
 test('empty input and empty bracketed paste preserve the approval badge', async () => {
@@ -509,6 +657,30 @@ test('output history is bounded by bytes, not just line count', async () => {
   // single pendingLine string without limit.
   for (let i = 0; i < 600; i += 1) pty.emit('data', 'b'.repeat(8_000))
   assert.ok(session.recentOutput.length <= 500)
+})
+
+test('live log tails include the unfinished prompt without changing completed output', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
+  await session.start()
+  assert.deepEqual(session.recentLogLines(1), [])
+  pty.emit('data', Array.from({ length: 300 }, (_, i) => `line ${i + 1}\n`).join('') + 'waiting')
+  assert.deepEqual(session.recentLogLines(1), ['waiting'])
+  const lines = session.recentLogLines(250)
+  assert.equal(lines.length, 250)
+  assert.equal(lines[0], 'line 52')
+  assert.deepEqual(lines.slice(-2), ['line 300', 'waiting'])
+  assert.equal(session.recentOutput.at(-1), 'line 300')
+  pty.emit('data', ' for input\r\n')
+  assert.deepEqual(session.recentLogLines(2), ['line 300', 'waiting for input'])
+  pty.emit('data', 'line\n'.repeat(600) + 'x'.repeat(20_000))
+  const replay = session.recentOutputText
+  assert.equal(session.recentLogLines(10_000).length, 500)
+  assert.match(session.recentLogLines(1)[0]!, /truncated/)
+  assert.equal(session.recentOutputText, replay)
+  assert.ok(replay.endsWith('x'.repeat(20_000)))
+  assert.equal(session.recentOutput.at(-1), 'line')
+  assert.deepEqual(session.recentLogLines(0), [])
 })
 
 test('recentOutputText reconstructs retained lines plus any unterminated fragment', async () => {
@@ -677,7 +849,117 @@ test('a session without an id adopts the new store directory, announces it, and 
   } finally { await rm(home, { recursive: true, force: true }) }
 })
 
-test('PTY stop captures a Codex or Copilot worktree ID written between polls', async t => {
+test('close summary refresh discovers a delayed Codex session before the next poll', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pty-delayed-codex-'))
+  const id = '12345678-1234-4321-8765-123456789abc'
+  let now = new Date(2026, 11, 15, 12)
+  let resume!: () => void
+  const wait = new Promise<void>(resolve => { resume = resolve })
+  const claims: string[] = []
+  const discovery = new CodexSessionDiscovery({
+    root, cwd: root, now: () => now.getTime(), sleep: () => wait,
+    claim: value => { claims.push(value); return true },
+  })
+  const pty = new FakePty()
+  pty.pid = 0
+  const session = new PtySession({ file: 'codex', args: [], cwd: root, spawnPty: fakeSpawnPty(pty), sessionIdDiscovery: discovery })
+  t.after(async () => {
+    if (session.acceptsInput) await session.stop()
+    resume()
+    await rm(root, { recursive: true, force: true })
+  })
+  const events: string[] = []
+  session.on('session-id', value => events.push(value))
+  await session.start()
+  now = new Date(2026, 11, 20, 12)
+  const folder = join(root, '2026', '12', '15')
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, `rollout-2026-12-15T12-00-00-${id}.jsonl`),
+    JSON.stringify({ type: 'session_meta', payload: { id, cwd: root } }) + '\n')
+  await session.refreshDiscoveredSessionId(new AbortController().signal)
+  assert.equal(session.lastSessionId, id)
+  assert.deepEqual(events, [id])
+  resume()
+  await new Promise(resolve => setImmediate(resolve))
+  await session.stop()
+  assert.deepEqual(events, [id])
+  assert.deepEqual(claims, [id])
+})
+
+for (const outcome of ['exit', 'stop', 'skip', 'error', 'disabled']) test('final discovery during ' + outcome + ' preserves event order', async () => {
+  const pty = new FakePty()
+  pty.pid = 0
+  let complete!: (id: string) => void
+  const check = new Promise<string>(resolve => { complete = resolve })
+  let checks = 0
+  const session = new PtySession({
+    file: 'codex', args: [], cwd: '.', spawnPty: fakeSpawnPty(pty),
+    discoverOnExit: () => outcome !== 'disabled',
+    sessionIdDiscovery: {
+      ready: async () => {}, find: async () => null, cancel() {},
+      check: async () => { checks++; if (outcome === 'error') throw new Error('missing'); return check },
+    },
+  })
+  await session.start()
+  const events: string[] = []
+  session.on('session-id', id => events.push(id))
+  session.on('exit', exit => events.push(exit.expected ? 'expected' : 'unexpected'))
+  const exited = once(session, 'exit')
+  const stopping = outcome === 'stop' ? session.stop() : null
+  pty.emit('exit', { exitCode: 1 })
+  const restarting = outcome === 'skip' ? session.stop({ skipDiscovery: true }) : null
+  complete('found')
+  await Promise.all([exited, stopping, restarting])
+  assert.equal(checks, outcome === 'disabled' ? 0 : 1)
+  assert.deepEqual(events, outcome === 'stop' ? ['found', 'expected'] : outcome === 'exit' ? ['found', 'unexpected'] : ['unexpected'])
+  assert.equal(session.status, stopping || restarting ? 'completed' : 'crashed')
+  assert.equal(session.monitorDiagnostic, null)
+  assert.deepEqual(pty.killed, [])
+})
+
+for (const stopFirst of [false, true]) for (const hit of [false, true]) test(
+  (stopFirst ? 'stop then exit' : 'exit') + ' joins a pending worktree listing and rescans only after a miss: ' + hit, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pty-exit-poll-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const id = '12345678-1234-4321-8765-123456789abc'
+  const worktreeName = 'desktop-tests-abc123'
+  let listed!: () => void, release!: () => void
+  const listing = new Promise<void>(resolve => { listed = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  let scans = 0
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: root, spawnPty: fakeSpawnPty(pty),
+    discoverSessionIdFromStore: {
+      root, worktreeName, launchCwd: root, since: Date.now(),
+      listSessions: async () => {
+        if (++scans === 1) return new Set()
+        if (scans === 2) { listed(); await held; if (!hit) return new Set() }
+        return new Set([id])
+      },
+    },
+  })
+  await session.start()
+  await listing
+  await mkdir(join(root, id))
+  await writeFile(join(root, id, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: join(root, worktreeName) } },
+  }) + '\n')
+  const exited = once(session, 'exit')
+  const events: string[] = []
+  session.on('session-id', value => events.push(value))
+  session.on('exit', () => events.push('exit'))
+  const stopping = stopFirst ? session.stop() : null
+  pty.emit('exit', { exitCode: 0 })
+  release()
+  await Promise.all([exited, stopping])
+  assert.deepEqual(events, [id, 'exit'])
+  assert.deepEqual(pty.killed, [])
+  assert.equal(session.lastSessionId, id)
+  assert.equal(session.monitorDiagnostic, null)
+  assert.equal(scans, hit ? 2 : 3)
+})
+
+for (const event of ['stop', 'exit']) test('PTY ' + event + ' captures a Codex or Copilot worktree ID written between polls', async t => {
   for (const cli of ['codex', 'copilot'] as const) await t.test(cli, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pty-final-store-check-'))
     const id = '12345678-1234-4321-8765-123456789abc'
@@ -695,7 +977,7 @@ test('PTY stop captures a Codex or Copilot worktree ID written between polls', a
     const pty = new FakePty()
     pty.pid = 0
     const session = new PtySession({ file: cli, args: [], cwd, spawnPty: fakeSpawnPty(pty),
-      sessionIdDiscovery: discovery, forceKillTimeoutMs: 50 })
+      sessionIdDiscovery: discovery, discoverOnExit: () => true, forceKillTimeoutMs: 50 })
     try {
       await session.start()
       await polled
@@ -712,7 +994,12 @@ test('PTY stop captures a Codex or Copilot worktree ID written between polls', a
         }) + '\n')
       }
       assert.equal(session.lastSessionId, null)
-      await session.stop()
+      if (event === 'stop') await session.stop()
+      else {
+        const exited = once(session, 'exit')
+        pty.emit('exit', { exitCode: 0 })
+        await exited
+      }
       assert.equal(session.lastSessionId, id)
     } finally {
       resume()

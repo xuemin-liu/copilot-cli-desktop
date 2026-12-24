@@ -117,3 +117,24 @@ export function buildSessionLaunchArgs(
   else if (normalized.remoteExport === 'disable') args.push('--no-remote-export')
   return args
 }
+
+export function checkedSessionLaunchArgs(launch: SessionLaunchConfig, connectSessionId: string | null, freshSession: boolean,
+  copilotCapabilities: Pick<import('./copilot-command.js').CopilotCapabilities, 'supportedOptions' | 'probeFailed'>): string[] {
+  const launchArgs = buildSessionLaunchArgs(
+    connectSessionId ? { ...launch, remoteControl: 'inherit', remoteExport: 'inherit' } : launch,
+    freshSession,
+    copilotCapabilities.supportedOptions,
+  )
+  if (launchArgs.length > 0 && copilotCapabilities.probeFailed) {
+    throw new Error('Could not determine Copilot CLI capabilities. Retry CLI detection from Settings before starting a session.')
+  }
+  const unsupportedLaunchOptions = launchArgs.filter((argument) => (
+    argument.startsWith('--') && !copilotCapabilities.supportedOptions.includes(argument)
+  ))
+  if (unsupportedLaunchOptions.length > 0) {
+    throw new Error(
+      `This Copilot CLI version does not support ${[...new Set(unsupportedLaunchOptions)].join(', ')}; update it or change the workspace launch profile`,
+    )
+  }
+  return launchArgs
+}

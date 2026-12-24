@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { antigravityDataRoot, claudeConfigRoot, codexSessionsRoot } from './agent-cli.js'
+import { copilotSessionRoot } from './session-fork.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
+import type { WslSession } from './wsl-protocol.js'
+
+// Runs in the Linux CI job as well as in a local distro. Only --version and --help reach these fixtures.
+test('Linux CLI launch and resume use native settings and verified guest stores', { skip: process.platform !== 'linux' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'wsl-native-cli-'))
+  const original = process.env
+  const bin = join(home, '.local', 'bin')
+  // os.homedir() can still consult the real user when process.env is replaced. Specify every CLI store.
+  process.env = { HOME: home, PATH: bin, COPILOT_HOME: join(home, '.copilot'), CLAUDE_CONFIG_DIR: join(home, '.claude'),
+    CODEX_HOME: join(home, '.codex'), ANTIGRAVITY_GEMINI_DIR: join(home, '.gemini') }
+  t.after(async () => { process.env = original; await rm(home, { recursive: true, force: true }) })
+  for (const folder of [copilotSessionRoot(process.env), claudeConfigRoot(), codexSessionsRoot(), antigravityDataRoot()]) {
+    assert.ok(folder.startsWith(home + '/'), 'Session stores must be in the disposable fixture')
+  }
+  const cwd = join(home, 'Project with spaces')
+  const write = async (path: string, text: string) => {
+    assert.ok(path.startsWith(home + '/'))
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, text, { mode: 0o700 })
+  }
+  await mkdir(cwd)
+  for (const name of ['copilot', 'claude', 'codex', 'agy']) await write(join(bin, name), [
+    '#!/bin/sh', 'case "$1" in', '  --version) echo 1.2.3 ;;',
+    '  --help) echo "--session-id --name --model --effort --no-alt-screen --no-server --no-daemon --available-tools"; echo "-C <directory>" ;;',
+    '  *) exit 1 ;;', 'esac', '',
+  ].join('\n'))
+  await write(join(bin, 'windows.exe'), '#!/bin/sh\nexit 1\n')
+  await symlink(join(bin, 'windows.exe'), join(bin, 'shim'))
+  assert.equal(await nativeProgram('shim', process.env), null)
+  const choices = await linuxClis()
+  assert.equal(choices.length, 4)
+  assert.ok(choices.every(choice => choice.version === '1.2.3'))
+  const request: WslSession = { cli: 'copilot', title: 'Linux $project', preset: 'default',
+    launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG, model: 'test-model' }, resumeMode: 'new', id: null }
+  const copilot = await linuxSession(cwd, request)
+  const id = copilot.sessionId!
+  assert.equal(copilot.program, join(bin, 'copilot'))
+  assert.ok(copilot.args.includes('--name=Linux $project'))
+  assert.ok(copilot.args.includes('--session-id=' + id))
+  assert.ok(copilot.args.includes('test-model'))
+  const empty = await linuxSession(cwd, { ...request, id, title: 'Project "two"' })
+  assert.ok(empty.args.includes('--session-id=' + id))
+  assert.ok(!empty.args.some(arg => arg.startsWith('--name=')))
+  await assert.rejects(linuxSession(cwd, { ...request, resumeMode: 'picker' }), /picker/)
+  await assert.rejects(linuxSession(cwd, { ...request, launch: { ...request.launch, worktree: true } }), /Worktrees/)
+  await write(join(copilotSessionRoot(process.env), id, 'events.jsonl'),
+    JSON.stringify({ type: 'session.start', data: { startTime: '2026-01-01T00:00:00Z', context: { cwd } } }) + '\n')
+  const resumed = await linuxSession(cwd, { ...request, id })
+  assert.ok(resumed.args.includes('--resume=' + id) && resumed.args.includes(cwd))
+  assert.ok(!resumed.args.includes('test-model'))
+  const imported = await linuxSession(cwd, { ...request, id, imported: true })
+  assert.ok(imported.args.includes('--resume=' + id) && imported.args.includes('test-model'))
+  await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, id }), /no longer belongs/)
+
+  // /cwd rewrites the folder in workspace.yaml. The tab still restarts, back in its own folder.
+  const state = join(copilotSessionRoot(process.env), id)
+  const began = (folder: string) => write(join(state, 'events.jsonl'),
+    JSON.stringify({ type: 'session.start', data: { startTime: '2026-01-01T00:00:00Z', sessionId: id, context: { cwd: folder } } }) + '\n')
+  await began(cwd)
+  for (const folder of [cwd + '/packages', '/elsewhere', '/' + 'x'.repeat(2000)]) {
+    await write(join(state, 'workspace.yaml'), 'cwd: ' + folder + '\n')
+    const back = await linuxSession(cwd, { ...request, id })
+    assert.ok(back.args.includes('--resume=' + id))
+    assert.equal(back.args[back.args.indexOf('-C') + 1], cwd)
+  }
+  // A conversation that began elsewhere is another workspace's, even one that worked in this folder's subfolder last.
+  await began('/elsewhere')
+  await write(join(state, 'workspace.yaml'), 'cwd: ' + cwd + '/packages\n')
+  await assert.rejects(linuxSession(cwd, { ...request, id }), /no longer belongs/)
+  // Without -C Copilot would resume in the other folder. One that never moved needs no -C.
+  await began(cwd)
+  const program = await readFile(join(bin, 'copilot'), 'utf8')
+  await write(join(bin, 'copilot'), program.replace('; echo "-C <directory>"', ''))
+  await assert.rejects(linuxSession(cwd, { ...request, id }), /version supporting -C/)
+  await write(join(state, 'workspace.yaml'), 'cwd: ' + cwd + '\n')
+  assert.ok((await linuxSession(cwd, { ...request, id })).args.includes('--resume=' + id))
+  await write(join(bin, 'copilot'), program)
+
+  const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })
+  assert.deepEqual(claude.args, ['--model', 'test-model', '--session-id', claude.sessionId])
+  await write(join(claudeConfigRoot(), 'projects', 'folder', claude.sessionId + '.jsonl'), JSON.stringify({ cwd }) + '\n')
+  assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--resume', claude.sessionId])
+  await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', config: { approval: 'plan' } }), /settings/)
+  // A stored conversation keeps what it last used, with or without saved settings.
+  await write(join(claudeConfigRoot(), 'projects', 'folder', claude.sessionId + '.jsonl'),
+    JSON.stringify({ type: 'assistant', sessionId: claude.sessionId, cwd, effort: 'high', message: { model: 'claude-sonnet-5-5' } }) + '\n')
+  for (const config of [undefined, { model: 'test-model', reasoningEffort: 'low' }]) {
+    const saved = await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId, ...(config ? { config } : {}) })
+    assert.deepEqual(saved.args, ['--effort', 'high', '--resume', claude.sessionId])
+  }
+  await assert.rejects(linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId, config: { approval: 'plan' } }), /settings/)
+  await write(join(bin, 'claude'), '#!/bin/sh\ncase "$1" in\n  --version) echo 1.2.4 ;;\n  --help) echo "--session-id --model" ;;\nesac\n')
+  assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--resume', claude.sessionId])
+  // Nor does the model it last used stop it, when this CLI cannot be confirmed to take one.
+  await write(join(bin, 'claude'), '#!/bin/sh\ncase "$1" in\n  --version) echo 1.2.5 ;;\n  --help) echo "--session-id --effort" ;;\nesac\n')
+  const variable = process.env.ANTHROPIC_MODEL
+  process.env.ANTHROPIC_MODEL = 'haiku'
+  try {
+    assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--effort', 'high', '--resume', claude.sessionId])
+  } finally { if (variable === undefined) delete process.env.ANTHROPIC_MODEL; else process.env.ANTHROPIC_MODEL = variable }
+
+  const scans = new LinuxDiscoveries()
+  for (const cli of ['codex', 'antigravity'] as const) {
+    const scan = { op: 'discovery', cli, key: randomUUID() } as const
+    const id = randomUUID()
+    assert.equal((await linuxSession(cwd, { ...request, cli })).sessionId, null)
+    await scans.run(cwd, { ...scan, action: 'start' })
+    assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), null)
+    if (cli === 'codex') {
+      const day = new Date()
+      const dir = join(codexSessionsRoot(), String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'))
+      await write(join(dir, 'rollout-now-' + id + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n')
+    } else {
+      const root = antigravityDataRoot()
+      await write(join(root, 'conversations', id + '.pb'), 'payload')
+      const db = new DatabaseSync(join(root, 'conversation_summaries.db'))
+      try {
+        db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)')
+        db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run(id, JSON.stringify([pathToFileURL(cwd).href]))
+      } finally { db.close() }
+    }
+    assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), id)
+    await scans.run(cwd, { ...scan, action: 'cancel' })
+    await assert.rejects(scans.run(cwd, { ...scan, action: 'check' }), /disconnected/)
+    const saved = await linuxSession(cwd, { ...request, cli, id, ...(cli === 'codex' ? { config: { model: 'test-model' } } : {}) })
+    assert.deepEqual(saved.args, cli === 'codex' ? ['--no-daemon', '--no-alt-screen', 'resume', id] : ['--no-server', '--conversation', id])
+    await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, cli, id }), /could not verify/i)
+  }
+})
+
+test('Linux Antigravity discovery claims a conversation for the launch that holds its presence lock', { skip: process.platform !== 'linux' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'wsl-presence-owner-'))
+  const original = process.env
+  process.env = { ...original, ANTIGRAVITY_GEMINI_DIR: join(home, '.gemini') }
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    process.env = original
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const done = once(child, 'exit')
+      child.kill()
+      await done
+    }))
+    await rm(home, { recursive: true, force: true })
+  })
+  const root = antigravityDataRoot()
+  assert.ok(root.startsWith(home + '/'), 'The Antigravity store must be in the disposable fixture')
+  const cwd = join(home, 'project')
+  await mkdir(cwd)
+  await mkdir(join(root, 'conversations'), { recursive: true })
+  await mkdir(join(root, 'presence'), { recursive: true })
+  const scans = new LinuxDiscoveries()
+  const launchId = randomUUID()
+  const scan = { op: 'discovery', cli: 'antigravity', key: randomUUID(), launchId } as const
+  await scans.run(cwd, { ...scan, action: 'start' })
+  const id = randomUUID()
+  await writeFile(join(root, 'conversations', id + '.pb'), 'payload')
+  const lock = join(root, 'presence', id + '.lock')
+  await writeFile(lock, '')
+  const db = new DatabaseSync(join(root, 'conversation_summaries.db'))
+  try {
+    db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)')
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run(id, JSON.stringify([pathToFileURL(cwd).href]))
+  } finally { db.close() }
+  // No process of this launch holds the conversation yet, so it is not claimed.
+  assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), null)
+  // The launch marker must be in the process's own initial environment, as wsl-process.ts sets it.
+  const script = 'require("node:fs").openSync(process.argv[1], "r+"); process.stdout.write("ready"); process.stdin.on("end", () => process.exit()); process.stdin.resume(); setInterval(() => {}, 1000)'
+  const holder = spawn('sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3" "$4"', 'sh', launchId, process.execPath, script, lock],
+    { stdio: ['pipe', 'pipe', 'inherit'] })
+  children.push(holder)
+  await Promise.race([
+    once(holder.stdout!, 'data'),
+    once(holder, 'exit').then(() => { throw new Error('Presence fixture exited before holding the lock') }),
+  ])
+  assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), id)
+})

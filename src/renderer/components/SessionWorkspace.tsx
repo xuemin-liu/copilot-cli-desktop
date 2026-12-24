@@ -5,9 +5,14 @@ import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
+import { WslSessionInfo } from './WslSessionInfo.js'
+import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
+import { OperationError } from './OperationError.js'
+import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import type { DesktopControlTabView, DesktopSendAvailability } from '../../main/types.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
@@ -19,6 +24,8 @@ import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
 interface SessionWorkspaceProps {
+  /** Keep the document's own toolbar while sharing the split and reviewer panes. */
+  renderDocument?: ((visible: boolean, focused: boolean) => JSX.Element) | undefined
   tabs: DesktopSessionTab[]
   activeTabId: string | null
   activeProfileId?: string | null
@@ -34,8 +41,12 @@ interface SessionWorkspaceProps {
   onCreate: () => void
   /** Project tools live in the existing session toolbar; also available with no sessions. */
   toolsControl?: ReactNode
+  onManageSkillPacks?: (tab: DesktopSessionTab) => void
   chatControl?: ReactNode
+  documentWindows?: string[] | null
   poppedOutTabIds?: string[]
+  /** Native popovers paint above the app's overlays. Unmount them while a dialog or tools cover the session. */
+  toolbarObscured?: boolean
   onPopOut?: (tabId: string) => void
   /** Browser controls select a session in the shared tools dock. */
   browserOpenId?: string | null
@@ -67,7 +78,8 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, documentWindows, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+  const [terminalError, setTerminalError] = useState<{ id: string; message: string } | null>(null)
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
   const focusedTabId = effectiveFocusedPeekId ?? activeTabId
@@ -147,26 +159,33 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
             aria-label={`${tab.tempReviewer ? 'Temporary reviewer' : tab.sideChat ? 'Side chat' : 'Main session'}: ${tab.title}`}
             onFocusCapture={() => { if (!focused) activatePane(tab) }}
             onPointerDown={() => { if (!focused) activatePane(tab) }}>
+            {renderDocument && !tab.tempReviewer ? renderDocument(visible, focused) : <>
             <header className="session-pane-header">
               <span className="session-pane-title" title={tab.title}>{tab.title}
                 {tab.cli && <span className="session-cli-chip" title={`This tab runs ${sessionCliLabel(tab.cli)}${tab.cliVersion ? ` ${tab.cliVersion}` : ''}`}>{sessionCliLabel(tab.cli)}</span>}
-                {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
+                {(tab.worktree ?? tab.wslWorktree) && <span className="session-worktree-chip" title={`Worktree ${(tab.worktree ?? tab.wslWorktree)!.path}`}>⎇ {(tab.worktree ?? tab.wslWorktree)!.branch ?? (tab.worktree ?? tab.wslWorktree)!.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
+              {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
+                ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
+                : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} />)}
               {tab.id === main?.id && chatControl}
-              {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} />}
+              {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
+                onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
+              {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
               {onToggleGit && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
                   title="Git (Ctrl+Shift+G)" onClick={onToggleGit}><GitBranchIcon /></button>
               )}
               {onOpenBrowser && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-browser-toggle" aria-expanded={browserOpenId === tab.id} aria-label="Open browser"
                 title="Browser" onClick={() => onOpenBrowser(tab.id)}><BrowserIcon /></button>}
-              {(desktopControlAllowed || desktopControl[tab.id]?.enabled) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (
+              {!tab.wslDistro && (desktopControlAllowed || desktopControl[tab.id]?.enabled) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (
                 <DesktopControlToggle view={desktopControl[tab.id]} open={desktopPanels.has(tab.id)} onToggle={() => toggleDesktopPanel(tab.id)} />
               )}
               {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown(tab)}
                 aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => toggleKeepGoingPanel(tab.id)}>⟳</button>}
-              {onPopOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" title="Open in new window" aria-label={`Open ${tab.title} in new window`} onClick={() => onPopOut(tab.id)}>↗</button>}
+              {!documentWindows && onPopOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" title="Open in new window" aria-label={`Open ${tab.title} in new window`} onClick={() => onPopOut(tab.id)}>↗</button>}
               {tab.tempReviewer ? (
                 <>
                   <span className="side-chat-badge" title={`Temporary reviewer for ${tab.tempReviewer.repository} ${tab.tempReviewer.prLabel}`}>Temp reviewer</span>
@@ -179,7 +198,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 <span className="side-chat-badge" title="Sandboxed pull request review session">PR reviewer</span>
               ) : tab.sideChat ? (
                 <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>{tab.cli === 'codex' ? 'Read-only sandbox' : 'Read/search only'}</span>
-              ) : !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
+              ) : !tab.wslDistro && !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
                 <button type="button" className="icon-button session-fork" aria-label="Fork into side chat"
                   disabled={busy || !canOpenTab || side !== null || !tab.canFork || tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed'}
                   title={!tab.canFork
@@ -191,7 +210,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
               {!tab.remote && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-restart" disabled={busy} onClick={() => onRestart(tab.id)}
                   aria-label={`Restart ${tab.title}`}
-                  title="Restart this session with its saved settings, keeping the same conversation">↻</button>
+                  title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>
               )}
               <button type="button" className="icon-button session-close"
                 data-close-session-id={tab.id}
@@ -200,6 +219,8 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
                 title={sessionCloseButtonTitle(tab, tabs)}>×</button>
             </header>
+            {terminalError?.id === tab.id && <OperationError message={terminalError.message} onDismiss={() => setTerminalError(null)} />}
+            <ImportedContext tab={tab} poppedOut={poppedOutTabIds.includes(tab.id)} />
             {tab.cli && tab.otherCliBlocked && tab.otherCliBlocked.length > 0 && (
               <div className="other-cli-blocked" role="alert">
                 <p>
@@ -223,12 +244,14 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
             {/* A popped-out session shows its terminal and its stopped notice in its own window only. */}
             {poppedOutTabIds.includes(tab.id) ? (
               <div className="session-terminal">
-                <div className="empty-state"><p>This session is open in another window.</p>
+                <div className="empty-state"><p>{documentWindows && !documentWindows.includes(tab.id)
+                  ? 'This session window is closed.' : 'This session is open in another window.'}</p>
                   <button type="button" onClick={() => onActivate(tab.id)}>Show session window</button>
                 </div>
               </div>
             ) : <SessionTerminal tab={tab} active={visible} focused={focused} onRestart={() => onRestart(tab.id)} onShowLog={() => onShowLog(tab.id)}
               onChooseFolder={onChooseFolder ? () => onChooseFolder(tab.id) : undefined} />}
+          </>}
           </section>
         )
       })}

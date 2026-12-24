@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  MeetingReviewerError, MeetingReviewerRegistry, meetingReviewerBrief, meetingReviewerConsentDetail, meetingReviewerPromptLine, meetingSeatStallReason,
+  MeetingReviewerError, MeetingReviewerRegistry, meetingReviewerBrief, meetingReviewerPromptLine, meetingSeatStallReason,
 } from './meeting-reviewers.js'
 
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
@@ -22,8 +22,8 @@ const run = (registry: MeetingReviewerRegistry, meetingId = 'K7QF', profileId = 
 test('a run is recorded before anything starts, one per meeting, and multiple meetings can run in the same workspace', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)
-  assert.equal(group.stage, 'consent', 'recorded while the person is still being asked')
-  assert.equal(group.allowAll, false, 'the permission mode is recorded before consent')
+  assert.equal(group.stage, 'preparing', 'recorded while the checkout is prepared')
+  assert.equal(group.allowAll, false, 'the permission mode is recorded before launch')
   assert.deepEqual([...group.seats.keys()], ['claude', 'codex'])
   assert.equal(registry.forMeeting('K7QF'), group)
   assert.throws(() => run(registry, 'K7QF', 'p2'), /already has hidden reviewers/)
@@ -41,17 +41,12 @@ test('a run is recorded before anything starts, one per meeting, and multiple me
   assert.equal(run(registry, 'P4PP', 'p1').meetingId, 'P4PP')
 })
 
-test('a run made with the question turned off never says the person is being asked', () => {
+test('a configured reviewer needs no confirmation, including chat', () => {
   const registry = new MeetingReviewerRegistry()
-  const asked = run(registry)
-  assert.equal(asked.ask, true, 'asks unless told otherwise')
-  assert.match(registry.statusText('K7QF'), /waiting for the person to allow them/)
-  const quiet = registry.create({ meetingId: 'M2MM', hostTabId: 'tab-2', profileId: 'p2', projectPath: 'D:\\web', reviewers: resolvedReviewers(['codex']), allowAll: true, ask: false })
-  assert.equal(quiet.stage, 'consent')
-  assert.match(registry.statusText('M2MM'), /^Hidden reviewers: preparing to start\./)
-  assert.doesNotMatch(registry.statusText('M2MM'), /allow them/)
-  assert.throws(() => registry.replace(quiet.id, 'codex'), /Wait until the hidden reviewers have started/)
-  assert.throws(() => registry.replace(asked.id, 'claude'), /Answer the question about hidden reviewers first/)
+  const chat = registry.create({ meetingId: 'M2MM', hostTabId: 'tab-2', profileId: 'p2', projectPath: 'path', reviewers: resolvedReviewers(['codex']), allowAll: true, chat: true })
+  assert.equal(chat.stage, 'preparing')
+  assert.match(registry.statusText('M2MM'), /sessions are starting/)
+  assert.equal(registry.view(chat).awaitingConsent, undefined)
 })
 
 test('a seat is joined only by its own meeting seat, and the run is settled when no seat is still starting', () => {
@@ -101,6 +96,36 @@ test('events of an earlier launch of a seat do not touch the launch that replace
   assert.equal(next.lifecycle, 'failed')
 })
 
+test('a host retries only the selected failed or departed seat, once per launch, even with identical CLI labels', () => {
+  const registry = new MeetingReviewerRegistry()
+  const reviewers = resolvedReviewers(['claude', 'claude']).map((reviewer, i) => ({ ...reviewer, id: `entry-${i}` }))
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: null, profileId: 'p1', projectPath: '/repo', reviewers, allowAll: false })
+  const [other, initial] = [group.seats.get('entry-0')!, group.seats.get('entry-1')!]
+  assert.throws(() => registry.replace(group.id, initial.id, 'host'), /Wait until/)
+  group.stage = 'active'
+  registry.failSeat(initial, initial.generation, 'CLI exited')
+  registry.failSeat(other, other.generation, 'No join')
+  group.notice = 'No hidden reviewer joined'
+  assert.match(registry.statusText('K7QF'), /Claude Code: failed \(CLI exited\) \[seat_id: entry-1\]/)
+  assert.throws(() => registry.replace(group.id, 'unknown', 'host'), /not in this run/)
+  const { next } = registry.replace(group.id, initial.id, 'host')
+  assert.equal(next.id, initial.id)
+  assert.equal(next.replacement, true)
+  assert.equal(group.seats.get(other.id), other)
+  assert.match(registry.statusText('K7QF'), /starting \[seat_id: entry-1\]/)
+  for (const caller of ['host', 'ui'] as const) assert.throws(() => registry.replace(group.id, next.id, caller), /already starting/)
+  assert.equal(group.seats.get(next.id), next)
+  registry.markJoined(next, next.generation)
+  assert.equal(group.notice, null)
+  assert.throws(() => registry.replace(group.id, next.id, 'host'), /failed or left/)
+  registry.seatExited(next, next.generation, 'Left')
+  const retry = registry.replace(group.id, next.id, 'host').next
+  registry.markJoined(retry, retry.generation)
+  assert.equal(registry.replace(group.id, retry.id, 'ui').previous, retry, 'manual retry still works on a joined seat')
+  registry.end(group.id, 'stopped')
+  assert.throws(() => registry.replace(group.id, other.id, 'host'), /over/)
+})
+
 test('a retried chat seat clears the empty roster message when it joins', () => {
   const registry = new MeetingReviewerRegistry()
   const group = registry.create({
@@ -116,10 +141,10 @@ test('a retried chat seat clears the empty roster message when it joins', () => 
   assert.equal(group.notice, null)
 })
 
-test('nothing can be started again before the person has answered, and a closed tab ends its seat', () => {
+test('nothing can be started again before the checkout is ready, and a closed tab ends its seat', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)
-  assert.throws(() => registry.replace(group.id, 'claude'), /Answer the question about hidden reviewers first/)
+  assert.throws(() => registry.replace(group.id, 'claude'), /Wait until the hidden reviewers have started/)
   assert.equal(group.seats.get('claude')!.replacement, false, 'the seat was not replaced')
   group.stage = 'active'
   const claude = group.seats.get('claude')!
@@ -167,7 +192,7 @@ test('dismissing a seat takes it out of the run; ending a run stops what is left
 test('dismissing the last remaining seat ends the meeting reviewer group immediately and frees its slots', () => {
   const registry = new MeetingReviewerRegistry()
   const single = run(registry, 'K7QF', 'p1', ['claude'])
-  assert.equal(single.stage, 'consent')
+  assert.equal(single.stage, 'preparing')
   const removed = registry.dismiss(single.id, 'claude')
   assert.equal(removed.lifecycle, 'stopped')
   assert.equal(single.stage, 'ended')
@@ -192,7 +217,7 @@ test('the bar and meeting_status show the seats of a meeting run', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)
   assert.equal(registry.statusText('ZZZZ'), '')
-  assert.match(registry.statusText('K7QF'), /waiting for the person to allow them/)
+  assert.match(registry.statusText('K7QF'), /preparing to start/)
   group.stage = 'starting'
   group.commit = 'a'.repeat(40)
   const claude = group.seats.get('claude')!
@@ -232,25 +257,12 @@ test('what a hidden reviewer is told holds its credential, the rules, and what i
   assert.match(line, /meeting-reviewer\.md/)
 })
 
-test('the consent names the reviewers, what they are given, where it goes, and what full access means', () => {
-  const flags = { claude: '--dangerously-skip-permissions', codex: '--dangerously-bypass-approvals-and-sandbox' }
-  const on = meetingReviewerConsentDetail({ reviewers: resolvedReviewers(['claude', 'codex']), allowAll: true, allowAllFlags: flags, commit: 'abcdef0123456789'.padEnd(40, '0'), projectPath: 'D:\\api', hasChanges: true })
-  assert.match(on, /Reviewers: Claude Code, Codex CLI\./)
-  assert.match(on, /detached checkout of D:\\api at commit abcdef012345/)
-  assert.match(on, /the attached changes/)
-  assert.match(on, /including changes the host attaches later in this meeting/)
-  assert.match(on, /Claude Code, Codex CLI send what they read to their own providers/)
-  assert.match(on, /Claude Code \(--dangerously-skip-permissions\), Codex CLI \(--dangerously-bypass-approvals-and-sandbox\) run without permission prompts/)
-  assert.match(on, /nothing prevents them from reading or changing files anywhere your account can/)
-  assert.match(on, /not a sandbox/)
-  const off = meetingReviewerConsentDetail({ reviewers: resolvedReviewers(['copilot']), allowAll: false, allowAllFlags: {}, commit: null, projectPath: 'D:\\notes', hasChanges: false })
-  assert.match(off, /no Git commit to check out in D:\\notes/)
-  assert.match(off, /start in an empty folder/)
-  assert.doesNotMatch(off, /their own providers/)
-  assert.match(off, /Copilot CLI sends what it reads to the model provider this workspace's Copilot sessions use, including a custom provider/, 'a host that is not Copilot has not sent it there yet')
-  assert.doesNotMatch(on, /Copilot sessions use/)
-  assert.doesNotMatch(off, /the attached changes/)
-  assert.match(off, /is off: each reviewer uses its workspace permission settings/)
+test('a posts-only review labels the material without assigning a project path', () => {
+  const registry = new MeetingReviewerRegistry()
+  const options = { reviewers: resolvedReviewers(['copilot']), allowAll: false, projectPath: '' }
+  const group = registry.create({ ...options, meetingId: 'K7QF', hostTabId: 'tab', profileId: 'p1' })
+  assert.equal(group.projectPath, '')
+  assert.equal(registry.view(group).repository, 'Meeting posts and patches')
 })
 
 test('a seat the desktop joins by its tab is marked joined only while this launch is still starting', () => {

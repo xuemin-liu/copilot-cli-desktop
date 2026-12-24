@@ -14,7 +14,7 @@ const OWN = 'C:\\Program Files\\Copilot CLI Desktop\\Copilot CLI Desktop.exe'
 const NOTEPAD = 'C:\\Windows\\notepad.exe'
 
 function window(id: string, programPath: string, bounds: DesktopRect, extra: Partial<DesktopNativeWindow> = {}): DesktopNativeWindow {
-  return { id, pid: Number(id), title: `${id} title`, className: 'Window', bounds, minimized: false, clickThrough: false, toolWindow: false, owner: null, programPath, aumid: null, elevated: false, ...extra }
+  return { id, pid: Number(id), processCreated: '133700000000000001', title: `${id} title`, className: 'Window', bounds, minimized: false, clickThrough: false, toolWindow: false, owner: null, programPath, aumid: null, elevated: false, ...extra }
 }
 
 class FakeNative implements DesktopNativeLayer {
@@ -92,7 +92,12 @@ async function harness(t: test.TestContext): Promise<Harness> {
     locked: () => false,
     log: () => {},
   }
-  const control = new DesktopControl(host, native, monitor)
+  const tickets = new Set<symbol>()
+  const control = new DesktopControl(host, native, monitor, () => {
+    const ticket = Symbol()
+    tickets.add(ticket)
+    return { position: () => [...tickets].indexOf(ticket) + 1, close: () => tickets.delete(ticket) }
+  })
   t.after(() => control.dispose())
   await control.register('tab')
   return { control, host, native, monitor, folder, answers, asked, paint: value => { fill = value }, overlay, refusal }
@@ -262,13 +267,132 @@ test('closing the helper request dismisses first-use approval without granting s
   assert.equal(h.control.isEnabled('tab'), false)
 })
 
-test('only one session controls the desktop at a time', async t => {
+test('manual activation waits until the previous owner releases the monitor and stop key', async t => {
   const h = await harness(t)
   await Promise.all([h.control.register('a'), h.control.register('b')])
   await h.control.enable('a')
-  await h.control.enable('b')
+  const waiting = h.control.enable('b')
+  assert.deepEqual(h.control.view('b').queue, { state: 'waiting', position: 2 })
+  assert.deepEqual(h.control.enabledTabs(), ['a'])
+  await h.control.disable('a')
+  await waiting
   assert.deepEqual(h.control.enabledTabs(), ['b'])
-  assert.match(h.control.view('a').log.at(-1)!.message, /another session/)
+  assert.deepEqual(h.control.view('b').queue, { state: 'active', position: 1 })
+})
+
+test('a GUI reservation survives one-time access without granting or retaining desktop permissions', async t => {
+  const h = await harness(t)
+  const { control } = h
+  await control.register('b')
+  const first = await control.handle('tab', 'acquire', {})
+  assert.equal(first.state, 'active')
+  assert.deepEqual(await control.handle('tab', 'acquire', {}), first)
+  assert.equal(control.isEnabled('tab'), false)
+  assert.deepEqual(h.asked, [])
+  const second = await control.handle('b', 'acquire', {})
+  assert.equal(second.position, 2)
+  h.answers.push('once')
+  await control.handle('tab', 'windows', {})
+  assert.equal(control.isEnabled('tab'), false)
+  assert.deepEqual(await control.handle('b', 'acquire', { ticket: second.ticket }), second)
+  await control.handle('tab', 'release', { ticket: first.ticket })
+  assert.equal((await control.handle('b', 'acquire', { ticket: second.ticket })).state, 'active')
+  assert.equal((await control.handle('b', 'release', { ticket: first.ticket })).released, false)
+  assert.equal(control.view('b').queue?.state, 'active')
+})
+
+test('canceling a middle ticket preserves FIFO and a stale poll cannot rejoin', async t => {
+  const { control } = await harness(t)
+  await control.register('b')
+  await control.register('c')
+  await control.handle('tab', 'acquire', {})
+  const b = await control.handle('b', 'acquire', {})
+  assert.equal((await control.handle('c', 'acquire', {})).position, 3)
+  await control.handle('b', 'cancel', {})
+  await refused(control.handle('b', 'acquire', { ticket: b.ticket }), /ended/)
+  assert.equal((await control.handle('c', 'acquire', {})).position, 2)
+  await control.forget('tab')
+  assert.equal((await control.handle('c', 'acquire', {})).state, 'active')
+})
+
+test('a failed poll at the front releases the ticket immediately and leaves the next waiter eligible', async t => {
+  const { control, native } = await harness(t)
+  await control.register('b')
+  await control.register('c')
+  await control.handle('tab', 'acquire', {})
+  const b = await control.handle('b', 'acquire', {})
+  const c = await control.handle('c', 'acquire', {})
+  await control.handle('tab', 'release', {})
+  native.desktopAvailable = async () => false
+  await refused(control.handle('b', 'acquire', { ticket: b.ticket }), /unavailable/)
+  assert.equal(control.view('b').queue, undefined)
+  native.desktopAvailable = async () => true
+  assert.equal((await control.handle('c', 'acquire', { ticket: c.ticket })).state, 'active')
+})
+
+test('repeated panel release and cancel do not block future requests', async t => {
+  const { control } = await harness(t)
+  await control.register('b')
+  await control.handle('tab', 'acquire', {})
+  await control.handle('b', 'acquire', {})
+  await control.handle('b', 'cancel', {})
+  await control.disable('b')
+  assert.equal(control.view('b').promptsBlocked, false)
+  await control.handle('tab', 'release', {})
+  await control.disable('tab')
+  assert.equal((await control.handle('tab', 'acquire', {})).state, 'active')
+  await Promise.all([control.disable('tab'), control.disable('tab')])
+  assert.equal(control.view('tab').promptsBlocked, false)
+})
+
+test('a long test can renew only its own turn and late cleanup is harmless after lock or replacement', async t => {
+  const { control } = await harness(t)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const first = await control.handle('tab', 'acquire', {})
+  const original = { ticket: first.ticket }
+  t.mock.timers.tick(25 * 60_000)
+  assert.deepEqual(await control.handle('tab', 'acquire', original), first)
+  t.mock.timers.tick(10 * 60_000)
+  await control.register('tab')
+  assert.equal(control.view('tab').queue?.state, 'active')
+  await control.disableAll('Screen locked.')
+  assert.equal((await control.handle('tab', 'release', original)).released, false)
+  await refused(control.handle('tab', 'acquire', original), /ended/)
+  assert.equal(control.view('tab').queue, undefined)
+  const next = await control.handle('tab', 'acquire', {})
+  assert.equal((await control.handle('tab', 'release', original)).released, false)
+  assert.deepEqual(await control.handle('tab', 'acquire', {}), next)
+})
+
+test('abandoned helper waits expire separately from idle reservations', async t => {
+  const { control } = await harness(t)
+  await control.register('b')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  await control.handle('tab', 'acquire', {})
+  await control.handle('b', 'acquire', {})
+  t.mock.timers.tick(60_000)
+  await control.register('b')
+  assert.equal(control.view('b').queue, undefined)
+  assert.equal(control.view('tab').queue?.state, 'active')
+  t.mock.timers.tick(29 * 60_000)
+  await control.register('tab')
+  assert.equal(control.view('tab').queue, undefined)
+})
+
+test('stop key cancels queued actions before prompts without blocking shutdown', async t => {
+  const h = await harness(t)
+  let stop!: () => void
+  h.host.stopKey = (active, callback) => { if (active) stop = callback; return true }
+  await h.control.register('b')
+  await h.control.handle('tab', 'acquire', {})
+  const ended = refused(h.control.handle('b', 'windows', {}), /turned off/)
+  assert.equal(h.control.view('b').queue?.state, 'waiting')
+  stop()
+  await ended
+  assert.deepEqual(h.asked, [])
+  assert.equal(h.control.view('b').queue, undefined)
+  assert.equal(h.control.view('tab').queue, undefined)
+  await refused(h.control.handle('b', 'acquire', {}), /turn on desktop control/i)
 })
 
 test('blocked windows are refused without asking; other apps need the person’s approval', async t => {
@@ -337,9 +461,32 @@ test('a point covered by another app or a blocked window is refused', async t =>
   h.native.list[0] = window('8', 'C:\\Program Files\\Paint\\paint.exe', { x: 100, y: 100, width: 50, height: 50 })
   await refused(h.control.handle('tab', 'click', { frameId, x: 10, y: 10 }), /another app’s window/)
   // A click-through window (the on-screen banner) is not in the way.
+  h.host.ownPid = 7
   h.native.list[0] = window('7', OWN, { x: 0, y: 0, width: 1000, height: 800 }, { clickThrough: true })
   await h.control.handle('tab', 'click', { frameId, x: 10, y: 10 })
   assert.deepEqual(h.native.actions, ['click 110,110 left 1'])
+})
+
+test('a click-through sibling can still paint over the target', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  h.native.list.unshift(window('12', NOTEPAD, h.native.list[0]!.bounds, { clickThrough: true, pid: 11 }))
+  const shot = await h.control.handle('tab', 'screenshot', { target: '11' })
+  assert.equal(shot.coverage, 'full')
+  await refused(h.control.handle('tab', 'click', { frameId: shot.frameId, x: 20, y: 20 }), /hidden|painted|covered|masked/i)
+  assert.deepEqual(h.native.actions, [])
+})
+
+test('a same-process focus change during the password check prevents keyboard dispatch', async t => {
+  const h = await harness(t)
+  const frameId = await notepadReady(h)
+  h.native.focused = async () => {
+    h.native.front = '12'
+    h.native.list.unshift(window('12', NOTEPAD, h.native.list[0]!.bounds, { pid: 11 }))
+    return { pid: 11, password: false, id: null }
+  }
+  await refused(h.control.handle('tab', 'type', { frameId, text: 'wrong document' }), /focused window|focus|screenshot/i)
+  assert.deepEqual(h.native.actions, [])
 })
 
 test('a click goes only to the window the frame showed at that point, not to another window of the same app', async t => {
@@ -349,6 +496,99 @@ test('a click goes only to the window the frame showed at that point, not to ano
   h.native.list.unshift(window('12', NOTEPAD, { x: 100, y: 100, width: 400, height: 300 }, { className: 'Notepad', pid: 11 }))
   await refused(h.control.handle('tab', 'click', { frameId, x: 380, y: 20 }), /different window/)
   await refused(h.control.handle('tab', 'drag', { frameId, x: 380, y: 20, toX: 10, toY: 10 }), /different window/)
+  assert.deepEqual(h.native.actions, [])
+})
+
+test('a same-app sibling covering a window before capture is masked and cannot receive pointer actions', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  const target = h.native.list[0]!
+  const overlap = { x: 300, y: 100, width: 300, height: 300 }
+  let masks: DesktopRect[] = []
+  h.host.capture = async (_, size, blank) => { masks = blank; return Buffer.alloc(size.width * size.height * 4, 200) }
+  for (const pid of [11, 12]) {
+    h.native.list = [window('12', NOTEPAD, overlap, { pid }), target]
+    const shot = await h.control.handle('tab', 'screenshot', { target: target.id })
+    assert.deepEqual(masks, [overlap])
+    assert.equal(shot.coverage, 'partial')
+    assert.equal(shot.maskedPixels, 200 * 300)
+    assert.match(String(shot.hint), /focus/i)
+    const hidden = { frameId: shot.frameId, x: 300, y: 100 }
+    for (const command of ['click', 'move', 'scroll', 'drag']) {
+      await refused(h.control.handle('tab', command, { ...hidden, dy: 1, toX: 50, toY: 100 }), /different window/)
+    }
+    await refused(h.control.handle('tab', 'drag', { ...hidden, x: 50, toX: 300, toY: 100 }), /different window/)
+    assert.deepEqual(h.native.actions, [])
+    await h.control.handle('tab', 'click', { ...hidden, x: 50 })
+    assert.deepEqual(h.native.actions.splice(0), ['click 150,200 left 1'])
+    // Reset the action limiter between the two instances.
+    await h.control.disable('tab')
+    await notepadReady(h)
+  }
+  h.native.list = [window('12', NOTEPAD, overlap), window('13', NOTEPAD, { ...overlap, x: 50 }), target]
+  const shot = await h.control.handle('tab', 'screenshot', { target: target.id })
+  assert.equal(shot.coverage, 'full')
+  assert.equal(shot.maskedPixels, 400 * 300)
+  await refused(h.control.handle('tab', 'click', { frameId: shot.frameId, x: 1, y: 1 }), /different window/)
+  h.native.list = [target]
+  await refused(h.control.handle('tab', 'key', { frameId: shot.frameId, chord: 'a' }), /completely covered/)
+})
+
+test('only a verified owner chain to the target admits a popup, including on final dispatch', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  const target = h.native.list[0]!
+  const menu = window('20', NOTEPAD, { x: 150, y: 150, width: 80, height: 80 }, { pid: 11, owner: '21' })
+  const dialog = window('21', NOTEPAD, { x: 150, y: 250, width: 80, height: 80 }, { pid: 11, owner: '11' })
+  h.native.list = [menu, dialog, target]
+  const shot = await h.control.handle('tab', 'screenshot', { target: target.id })
+  assert.equal(shot.coverage, 'clear')
+  const point = { frameId: shot.frameId, x: 80, y: 80 }
+  await h.control.handle('tab', 'click', point)
+  assert.deepEqual(h.native.actions.splice(0), ['click 180,180 left 1'])
+  h.native.list = [menu, { ...dialog, owner: null }, target]
+  await refused(h.control.handle('tab', 'click', point), /different window/)
+  for (const extra of [{ owner: '20' }, { owner: '99' }, { pid: 22 }, { processCreated: '133700000000000002' },
+    { processCreated: null }, { className: 'ConsoleWindowClass' }]) {
+    h.native.list = [menu, { ...dialog, ...extra }, target]
+    assert.equal((await h.control.handle('tab', 'screenshot', { target: '11' })).coverage, 'partial')
+  }
+  h.native.list = [{ ...menu, owner: '99' }, { ...target, owner: '99' }]
+  assert.equal((await h.control.handle('tab', 'screenshot', { target: '11' })).coverage, 'partial')
+  h.native.list = [{ ...menu, owner: '11', aumid: 'Test.App' }, { ...target, aumid: 'Test.App' }]
+  h.answers.push('session')
+  assert.equal((await h.control.handle('tab', 'screenshot', { target: '11' })).coverage, 'partial')
+})
+
+test('a recycled process or a sibling arriving during capture invalidates the window frame', async t => {
+  const h = await harness(t)
+  const frameId = await notepadReady(h)
+  const target = h.native.list[0]!
+  h.native.list = [{ ...target, processCreated: '133700000000000002' }]
+  await refused(h.control.handle('tab', 'click', { frameId, x: 10, y: 20 }), /different window/)
+  await refused(h.control.handle('tab', 'key', { frameId, chord: 'a' }), /keyboard focus moved/)
+  assert.deepEqual(h.native.actions, [])
+  const capture = h.host.capture
+  h.host.capture = async (...args) => {
+    h.native.list.unshift(window('12', NOTEPAD, target.bounds))
+    return capture(...args)
+  }
+  await refused(h.control.handle('tab', 'screenshot', { target: '11' }), /changed during capture/)
+})
+
+test('window process metadata is withheld for blocked windows and blocked owners', async t => {
+  const h = await harness(t)
+  await notepadReady(h)
+  const target = h.native.list[0]!
+  h.native.list = [{ ...target, owner: '12' }, window('12', OWN, target.bounds)]
+  const { windows } = await h.control.handle('tab', 'windows', {}) as { windows: Record<string, unknown>[] }
+  assert.equal(windows[0]!.pid, 11)
+  assert.equal(windows[0]!.owner, null)
+  assert.equal(windows[0]!.processCreated, target.processCreated)
+  for (const field of ['processCreated', 'pid', 'bounds', 'owner']) assert.equal(field in windows[1]!, false)
+  h.native.list = [{ ...target, processCreated: '133700000000000002' }]
+  await refused(h.control.handle('tab', 'focus', { windowId: target.id }), /run windows again/)
+  await refused(h.control.handle('tab', 'screenshot', { target: target.id }), /run windows again/)
   assert.deepEqual(h.native.actions, [])
 })
 
@@ -516,11 +756,15 @@ test('a stop while typing waits for the focus to move after a Tab ends the reque
   assert.deepEqual(h.native.actions, ['type alice', 'type \t'])
 })
 
-test('two sessions turning control on at once leave one owner', async t => {
+test('simultaneous toolbar activations can cancel the waiter without stopping the owner', async t => {
   const h = await harness(t)
   await Promise.all([h.control.register('a'), h.control.register('b')])
-  await Promise.all([h.control.enable('a'), h.control.enable('b')])
-  assert.deepEqual(h.control.enabledTabs(), ['b'])
+  const first = h.control.enable('a')
+  const canceled = h.control.enable('b')
+  await first
+  await h.control.disable('b')
+  await canceled
+  assert.deepEqual(h.control.enabledTabs(), ['a'])
 })
 
 test('control turns off if the input monitor stops by itself', async t => {

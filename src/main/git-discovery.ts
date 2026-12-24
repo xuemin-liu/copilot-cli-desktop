@@ -1,3 +1,4 @@
+import { constants } from 'node:fs'
 import { lstat, open, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { hostPath, samePath } from './host-path.js'
@@ -155,12 +156,7 @@ async function alternatesIssue(roots: readonly string[]): Promise<string | null>
   return null
 }
 
-/**
- * Where a repository keeps its own config, found from the filesystem alone: `local` is the shared `config`, `worktree`
- * is this working tree's `config.worktree` (which Git reads only when `extensions.worktreeConfig` is on). Null when
- * there is no usable `.git` here. Nothing is checked for safety; that is `inspectGitEntry`.
- */
-export async function repoConfigFiles(folder: string): Promise<{ local: string; worktree: string } | null> {
+async function worktreeGitDir(folder: string): Promise<string | null> {
   const entry = hostPath.join(folder, '.git')
   let info
   try { info = await lstat(entry) } catch { return null }
@@ -171,6 +167,43 @@ export async function repoConfigFiles(folder: string): Promise<{ local: string; 
     const match = pointer.kind === 'text' ? /^gitdir:\s*(.+?)\s*$/m.exec(pointer.text) : null
     gitDir = match?.[1] ? localAbsolute(folder, match[1]) : null
   }
+  return gitDir
+}
+
+/** MERGE_HEAD belongs to the checkout, not the common Git directory. A branch of that name is not a merge. */
+export async function readMergeHead(folder: string): Promise<string | null> {
+  const gitDir = await worktreeGitDir(folder)
+  const root = gitDir && await realPathNative(gitDir)
+  if (!root || !isLocalFilesystemPath(root)) throw new Error('Cannot locate the local Git directory.')
+  const path = hostPath.join(root, 'MERGE_HEAD')
+  const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!info) return null
+  const invalid = new Error('Cannot verify the merge parents. Check MERGE_HEAD in a terminal.')
+  if (!info.isFile() || info.size === 0n || info.size > 65536n) throw invalid
+  const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  const handle = await open(path, flags)
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) throw invalid
+    const buffer = Buffer.alloc(Number(info.size) + 1)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    if (bytesRead !== Number(info.size)) throw invalid
+    const parents = buffer.toString('utf8', 0, bytesRead).replace(/\r?\n$/, '').split(/\r?\n/)
+    if (!parents.every(oid => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(oid) && oid.length === parents[0]?.length)) throw invalid
+    return parents.join('\n')
+  } finally { await handle.close() }
+}
+
+/**
+ * Where a repository keeps its own config, found from the filesystem alone: `local` is the shared `config`, `worktree`
+ * is this working tree's `config.worktree` (which Git reads only when `extensions.worktreeConfig` is on). Null when
+ * there is no usable `.git` here. Nothing is checked for safety; that is `inspectGitEntry`.
+ */
+export async function repoConfigFiles(folder: string): Promise<{ local: string; worktree: string } | null> {
+  const gitDir = await worktreeGitDir(folder)
   if (!gitDir) return null
   const common = await readPointerFile(hostPath.join(gitDir, 'commondir'), GIT_POINTER_MAX_BYTES)
   if (common.kind === 'unsafe') return null
@@ -386,19 +419,23 @@ const MAX_LISTED_WORKTREES = 50
  * finds a project or parent repository; when the project is itself a linked worktree, its main repository. Null when there
  * is none, it is unsafe to open, or the only one encloses the home folder or a drive root.
  */
-async function projectRepository(projectPath: string, homeDirectory?: string): Promise<{ project: string; mainRoot: string } | null> {
+export async function projectRepository(projectPath: string, homeDirectory?: string): Promise<{ project: string; root: string; mainRoot: string } | null> {
   if (!isLocalFilesystemPath(projectPath)) return null
   let project: string
   try { project = await realPathNative(projectPath) } catch { return null }
+  if (!isLocalFilesystemPath(project)) return null
   const rawHome = homeDirectory ?? homedir()
   const home = await realPathNative(rawHome).catch(() => rawHome)
   for (let folder = project, previous = ''; folder !== previous; previous = folder, folder = hostPath.dirname(folder)) {
     let info
-    try { info = await lstat(hostPath.join(folder, '.git')) } catch { continue }
+    try { info = await lstat(hostPath.join(folder, '.git')) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      return null
+    }
     if (folder !== project && isAncestorTooBroad(folder, home)) return null
-    if (info.isDirectory()) return (await inspectGitEntry(folder))?.issue === null ? { project, mainRoot: folder } : null
-    const mainRoot = (await inspectSessionWorktree(folder, () => true))?.mainRoot
-    return mainRoot ? { project, mainRoot } : null
+    if (info.isDirectory()) return (await inspectGitEntry(folder))?.issue === null ? { project, root: folder, mainRoot: folder } : null
+    const linked = await inspectSessionWorktree(folder, () => true)
+    return linked && !linked.issue ? { project, root: folder, mainRoot: linked.mainRoot } : null
   }
   return null
 }

@@ -1,7 +1,8 @@
+import { ownedSessionWorktree } from '../main/session-tab-machine.js'
 import type { MeetingView } from '../main/meeting.js'
 import type { DesktopSessionTab, SessionLifecycleStatus, TempReviewerGroupView } from '../main/types.js'
 
-export type SessionCloseSource = 'header' | 'sidebar'
+export type SessionCloseSource = 'header' | 'sidebar' | 'window'
 
 export interface SessionCloseOptions {
   /** Skip the confirmation dialog (only set for Shift+pointer click). */
@@ -21,6 +22,8 @@ export interface SessionClosePromptContext {
   hasSideChat?: boolean
   /** For a side chat tab, whether its paired main session tab is still open and running (not stopping/stopped). */
   hasLiveMainSession?: boolean
+  /** Which UI control opened the confirmation dialog, so the Shift+click hint names it accurately. */
+  source?: SessionCloseSource
 }
 
 export interface SessionClosePromptCopy {
@@ -34,6 +37,19 @@ const LIVE_STATUSES: ReadonlySet<SessionLifecycleStatus> = new Set(['starting', 
 const RUNNING_PARENT_STATUSES: ReadonlySet<SessionLifecycleStatus> = new Set(['starting', 'running', 'approval-needed'])
 
 export const CLOSE_SHORTCUT_HINT = 'Hold Shift while clicking × to skip this confirmation.'
+
+export function sessionCloseButtonLabel(tab: Pick<DesktopSessionTab, 'sideChat'>): string {
+  return tab.sideChat ? 'Close side chat' : 'Close session'
+}
+
+export function sessionCloseShortcutHint(
+  tab: Pick<DesktopSessionTab, 'sideChat'>,
+  source?: SessionCloseSource,
+): string {
+  return source === 'window'
+    ? `Hold Shift while clicking ${sessionCloseButtonLabel(tab)} to skip this confirmation.`
+    : CLOSE_SHORTCUT_HINT
+}
 
 /**
  * Only a pointer click with Shift held skips the confirmation dialog.
@@ -89,9 +105,9 @@ export function buildSessionClosePromptContext(
 
 /** Matches `cleanUpSessionWorktree` eligibility for Desktop-created worktrees that may be removed automatically. */
 export function mayAutoRemoveSessionWorktree(
-  tab: Pick<DesktopSessionTab, 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'sideChat' | 'remote'>,
+  tab: Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>,
 ): boolean {
-  return Boolean(tab.worktree?.path && tab.launchWorktree === true && !tab.launchWorktreePath && !tab.sideChat && !tab.remote)
+  return Boolean(ownedSessionWorktree(tab))
 }
 
 export function sessionCloseButtonTitle(
@@ -110,7 +126,7 @@ export function sessionCloseButtonTitle(
 }
 
 export function describeSessionClosePrompt(
-  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'worktree' | 'launchWorktree' | 'launchWorktreePath'>,
+  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree'>,
   context: SessionClosePromptContext = {},
 ): SessionClosePromptCopy {
   let title: string
@@ -172,7 +188,7 @@ export function describeSessionClosePrompt(
   return {
     title,
     message: sentences.join(' '),
-    hint: CLOSE_SHORTCUT_HINT,
+    hint: sessionCloseShortcutHint(tab, context.source),
     confirmLabel,
   }
 }

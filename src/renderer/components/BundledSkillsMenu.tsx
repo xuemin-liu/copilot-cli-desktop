@@ -5,11 +5,14 @@ import {
   BUNDLED_SKILL_INFO,
   PR_WORKFLOW_SKILL_NAMES,
   bundledSkillsUnavailableReason,
+  bundledSkillProblem,
   skillUsageExample,
   type PrWorkflowSkillName,
 } from '../../main/bundled-skills.js'
+import { canCopyWslSkills } from '../../main/session-tools-policy.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { focusPrompt } from '../prompt-insert.js'
+import { isWindows } from '../platform.js'
 
 const MENU_WIDTH = 440
 
@@ -17,7 +20,7 @@ const MENU_WIDTH = 440
  * The session header's list of Desktop's bundled skills. Choosing one puts its invocation in this session's own prompt box
  * through main, which checks the session again and never presses Enter; anything already typed stays.
  */
-export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Element {
+export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; onManage?: ((tab: DesktopSessionTab) => void) | undefined }): JSX.Element {
   const [open, setOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   // A refusal that rests only on what Desktop cannot see: the skill the person may insert anyway once they have looked.
@@ -28,6 +31,7 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuId = useId()
   const unavailable = bundledSkillsUnavailableReason(tab)
+    ?? (!tab.wslSkills?.length ? bundledSkillProblem(tab, PR_WORKFLOW_SKILL_NAMES[0], isWindows) : null)
   const cliLabel = sessionCliLabel(tab.cli)
 
   useEffect(() => {
@@ -65,10 +69,31 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   useEffect(() => {
     if (!open || !placed) return
     const root = rootRef.current
-    const target = root?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+    const target = root?.querySelector<HTMLButtonElement>('.bundled-skills-item:enabled')
+      ?? root?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
       ?? root?.querySelector<HTMLDivElement>('[role="menu"]')
     target?.focus()
   }, [open, placed])
+
+  // The confirmation follows the whole list. Keep it visible even in a short detached window.
+  useLayoutEffect(() => {
+    if (open && notice) {
+      const menu = rootRef.current?.querySelector('.bundled-skills-menu')
+      if (menu) menu.scrollTop = menu.scrollHeight
+    }
+  }, [open, notice])
+
+  const copySkills = (): void => {
+    if (pending) return
+    // Keep keyboard navigation in the menu while its buttons are disabled for the native dialogs.
+    rootRef.current?.querySelector<HTMLElement>('[role="menu"]')?.focus()
+    setPending(true)
+    setNotice(null)
+    setOverridable(null)
+    void window.copilotDesktop.copyWslSkills(tab.id).then(setNotice,
+      error => setNotice(String(error).replace(/^Error: Error invoking remote method '[^']+': Error: /, '')))
+      .finally(() => setPending(false))
+  }
 
   const choose = (name: PrWorkflowSkillName, promptConfirmed = false): void => {
     if (pending) return
@@ -108,22 +133,30 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   return (
     <div className="bundled-skills" ref={rootRef} onKeyDown={onMenuKeyDown}>
       <button type="button" ref={buttonRef} className="bundled-skills-toggle" aria-haspopup="menu" aria-expanded={open}
-        aria-controls={open ? menuId : undefined} title="Desktop's bundled skills: insert one into this session's prompt"
+        aria-controls={open ? menuId : undefined} title={tab.wslDistro ? 'Insert a bundled skill in WSL' : 'Insert a bundled skill or manage skill packs'}
         onClick={() => { setNotice(null); setOverridable(null); setOpen(value => !value) }}>Skills ▾</button>
       {open && (
         <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} tabIndex={-1}
           style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
+          {canCopyWslSkills(tab) && (
+            <button type="button" role="menuitem" className="copy-wsl-skills" disabled={pending} aria-haspopup="dialog"
+              onClick={copySkills}>Copy Windows skills to WSL…</button>
+          )}
+          {tab.wslDistro && !tab.cli && <p className="bundled-skills-intro">Copilot uses Linux skills in {tab.wslDistro}. Personal Windows skills are separate.</p>}
+          {!tab.wslDistro && onManage && <button type="button" role="menuitem" className="manage-skill-packs" disabled={pending} aria-haspopup="dialog"
+            onClick={() => { setOpen(false); buttonRef.current?.focus(); onManage(tab) }}>Manage skill packs…</button>}
           <p className="bundled-skills-intro">
             Inserts the skill into this {cliLabel} prompt without sending it. Add your input, then press Enter.
           </p>
           {unavailable && <p className="bundled-skills-notice" role="note">{unavailable}</p>}
           {PR_WORKFLOW_SKILL_NAMES.map((name) => {
             const info = BUNDLED_SKILL_INFO[name]
+            const problem = !unavailable && bundledSkillProblem(tab, name, isWindows)
             return (
-              <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || pending}
+              <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || !!problem || pending}
                 onClick={() => choose(name)}>
                 <span className="bundled-skills-name">{name}</span>
-                <span className="bundled-skills-summary">{info.summary}</span>
+                <span className="bundled-skills-summary">{problem || info.summary}</span>
                 <span className="bundled-skills-example">Example: <code>{skillUsageExample(tab.cli, name)}</code></span>
                 <span className="bundled-skills-input">You supply: {info.argument.hint}</span>
               </button>

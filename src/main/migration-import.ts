@@ -165,7 +165,7 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
         const mapped = project ? mappings[project.id] : undefined
         if (!mapped) { plan.preview.warnings.push('An unmapped Desktop workspace profile was skipped.'); continue }
         // The folder finds the profile; a profile whose folder was repaired keeps the id it was created with.
-        const index = profiles.findIndex((candidate) => profilePathKey(candidate.path) === profilePathKey(mapped))
+        const index = profiles.findIndex((candidate) => profilePathKey(candidate.wsl ?? candidate.path) === profilePathKey(mapped))
         const id = index < 0 ? newWorkspaceProfileId(mapped, new Set(profiles.map((candidate) => candidate.id))) : profiles[index]!.id
         const launch = normalizeSessionLaunchConfig(profile.launch)
         if (!choices.allowPermissions) { launch.mode = 'interactive'; launch.remoteControl = 'inherit'; launch.remoteExport = 'inherit' }

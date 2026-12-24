@@ -1,0 +1,353 @@
+// Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { WslRecovery } from './wsl-recovery.js'
+import { realpathSync } from 'node:fs'
+import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { readFileView } from './file-view.js'
+import { proveWslFile } from './wsl-file-copy.js'
+import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
+import { discoverRepos } from './git-discovery.js'
+import { registerGitIpc } from './git-ipc.js'
+import { GitService, type GitServiceOptions } from './git-service.js'
+import { GitRunner, resolveGitExecutable } from './git-runner.js'
+import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { createContinuation, verifyContinuation } from './switch-destination.js'
+import { linuxLaunchPid, switchHistory } from './switch-history.js'
+import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { isForkSessionId } from './copilot-rpc.js'
+import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { LinuxSessionRelay } from './wsl-linux-meeting.js'
+import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
+import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
+import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
+import { folderChanges } from './meeting-folder-changes.js'
+import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
+import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
+
+const profileId = process.argv[2]!
+const root = process.argv[3]!
+const picker = profileId === 'picker'
+const isRelay = profileId === 'meeting' || profileId === 'tools'
+const reviewer = profileId === 'reviewer'
+if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+  throw new Error('Invalid Linux workspace.')
+}
+
+function send(message: unknown): void {
+  if (!stopping) process.stdout.write(encodeFrame(message))
+}
+
+async function browse(path: string | null): Promise<WslDirectory> {
+  const requested = path ?? homedir()
+  if (!validLinuxRoot(requested)) throw new Error('Enter an absolute Linux folder such as /home/user/project.')
+  const folder = await realpath(requested)
+  if (!validLinuxRoot(folder)) throw new Error('Invalid Linux folder.')
+  const folders: string[] = []
+  let count = 0
+  for await (const entry of await opendir(folder)) {
+    if (++count > 5000 || folders.length === 500) break
+    if (entry.isDirectory() && validLinuxRoot(join(folder, entry.name))) folders.push(entry.name)
+  }
+  // Discard recovery uses the raw home folder and refuses it when it resolves elsewhere. The picker explains both limits.
+  const home = homedir()
+  const homeInfo = validLinuxRoot(home) ? { home, homeLinked: await realpath(home).then(real => real !== home, () => true) } : {}
+  return { path: folder, folders: folders.sort((a, b) => a.localeCompare(b)), truncated: count > 5000 || folders.length === 500, ...homeInfo }
+}
+
+async function verifyRoot(): Promise<void> {
+  if (await realpath(root).catch(() => null) !== root || !(await stat(root)).isDirectory()) {
+    throw new Error('The Linux workspace folder is missing or changed. Restore it or open a new WSL workspace.')
+  }
+}
+
+// All Git commands, checks and files stay on Linux.
+let approvalId = 0
+const approvals = new Map<number, (value: boolean | null) => void>()
+function approval(action: TrustAction, folder: string, hash: string): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const id = ++approvalId
+    const timer = setTimeout(() => { approvals.delete(id); reject(new Error('WSL Git approval timed out.')) }, 10_000)
+    approvals.set(id, value => {
+      clearTimeout(timer)
+      approvals.delete(id)
+      if (value === null) reject(new Error('Could not access WSL Git approvals.'))
+      else resolve(value)
+    })
+    send({ event: 'approval', id, action, folder, hash })
+  })
+}
+const trustStore: GitServiceOptions['trustStore'] = {
+  isTrusted: (folder, hash) => approval('isTrusted', folder, hash),
+  areIncludesApproved: (folder, hash) => approval('areIncludesApproved', folder, hash),
+  areHooksApproved: (folder, hash) => approval('areHooksApproved', folder, hash),
+  trust: async (folder, hash) => { await approval('trust', folder, hash) },
+  approveIncludes: async (folder, hash) => { await approval('approveIncludes', folder, hash) },
+  approveHooks: async (folder, hash) => { await approval('approveHooks', folder, hash) },
+}
+
+let hooks: string | undefined
+async function gitRuntime() {
+  const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
+  if (!executable) return null
+  hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
+  return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
+}
+// Preserve the originating request across GitService's per-repository write queue.
+const discardId = new AsyncLocalStorage<number>()
+const checks = new Map<number, (answer: boolean) => void>()
+function checkDiscard(prompt?: { repo: string; tracked: string[]; untracked: string[] }): Promise<boolean> {
+  const id = discardId.getStore()
+  if (stopping || id === undefined) return Promise.resolve(false)
+  return new Promise(resolve => {
+    const check = ++approvalId
+    const finish = (answer: boolean) => {
+      clearTimeout(timer)
+      checks.delete(check)
+      resolve(answer)
+    }
+    // A person may keep the dialog open. Only activity probes have a short timeout.
+    const timer = prompt ? undefined : setTimeout(() => finish(false), 10_000)
+    checks.set(check, finish)
+    send({ event: 'discard', id, check, prompt })
+  })
+}
+
+/**
+ * The worktrees the workspace's sessions run in, as the host last listed them. They lie outside the workspace root, so
+ * each is confirmed here, when it is listed and before every command there: see `sessionWorktreeCheck`.
+ */
+let sessionFolders: readonly string[] = []
+const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
+
+const git = new GitService({
+  recovery: Object.assign(new WslRecovery(root, undefined, repo => sessionFolders.includes(repo)), {
+    confirm: (repo: string, tracked: string[], untracked: string[]) => checkDiscard({ repo, tracked, untracked }),
+  }),
+  sessionActivity: async () => ({
+    busy: !await checkDiscard(), detail: 'A WSL session may be working or Desktop could not verify its activity',
+  }),
+  trustStore,
+  unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
+  resolveProject: id => id === profileId && !picker ? root : null,
+  sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
+  sessionWorktreeOwner: sessionWorktree,
+  maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
+  getRuntime: gitRuntime,
+  discover: async (folder, options) => {
+    const result = await discoverRepos(folder, options)
+    result.repos = result.repos.filter(repo => repo.root === root || repo.root.startsWith(root === '/' ? '/' : root + '/'))
+    return result
+  },
+  onChanged: (sender, _profileId, view) => send({ event: 'changed', sender, view }),
+  onProgress: (sender, _profileId, progress) => send({ event: 'progress', sender, progress }),
+})
+
+// Reuse the exact same argument validators, subscription ownership and stale-write checks as local Git.
+const handlers = new Map<string, (event: never, ...args: unknown[]) => unknown>()
+registerGitIpc({
+  ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+  service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
+})
+
+const discoveries = new LinuxDiscoveries()
+
+async function switchProgram(cli: SessionCli) {
+  if (!SESSION_CLIS.includes(cli)) throw new Error('Unknown Linux agent.')
+  const resolved = await resolveCli(cli)
+  if (!resolved.version) throw new Error('Install the selected Linux CLI to switch agents.')
+  return { command: resolved.command, prefixArgs: resolved.prefixArgs, cwd: root, env: process.env }
+}
+
+async function linuxSwitch(request: Extract<WslRequest, { op: 'switch-read' | 'switch-create' }>) {
+  const { cli, id, launchId } = request.source
+  const program = await switchProgram(cli)
+  const read = async () => {
+    await verifyRoot()
+    const pid = launchId === null ? null : await linuxLaunchPid(launchId)
+    return switchHistory({ cli, id, pid }, program)
+  }
+  const history = await read()
+  if (request.op === 'switch-read') return { revision: history.revision, transfer: history.transfer }
+  const { destination, revision } = request
+  if (!isForkSessionId(destination.operation) || destination.cli === cli || revision !== history.revision) {
+    throw new Error('The Linux conversation changed. Review the switch again.')
+  }
+  const target = await switchProgram(destination.cli)
+  const check = async () => {
+    if ((await read()).revision !== revision) throw new Error('The Linux conversation changed. Review the switch again.')
+  }
+  let saved = request.existingId
+  try {
+    saved ??= await createContinuation(target, history, destination, check, id => { saved = id })
+    await verifyContinuation(target, history, destination, saved)
+    return { id: saved, verified: true }
+  } catch (error) {
+    // Even an unconfirmed save must be reconciled by ID on the next attempt.
+    if (saved) return { id: saved, verified: false }
+    throw error
+  }
+}
+let relay: LinuxSessionRelay | undefined
+let seat: LinuxReviewSeat | undefined
+let closingSeat = false
+let opening: Promise<string> | undefined
+
+async function handle(request: WslRequest): Promise<unknown> {
+  if (reviewer) {
+    if (request.op === 'reviewer-close') {
+      closingSeat = true
+      await seat?.close()
+      return null
+    }
+    if (request.op === 'reviewer-open' && !seat) {
+      await verifyRoot()
+      const runtime = await gitRuntime()
+      if (!runtime || closingSeat || stopping || seat) throw new Error('Cannot start Linux Git for the review.')
+      seat = new LinuxReviewSeat(root, { runner: runtime.runner, trust: trustStore })
+    }
+    if (!seat || (request.op !== 'reviewer-open' && request.op !== 'reviewer-turn')) throw new Error('Invalid reviewer request.')
+    return seat.request(request)
+  }
+  if (isRelay) {
+    if ((request.op !== 'meeting' && request.op !== 'tools') || request.op !== profileId || relay) {
+      throw new Error('Only one matching helper can run on this connection.')
+    }
+    const helper = request.op === 'tools'
+      ? new LinuxSessionRelay(root, request.sessionId, send, 'copilot', request.bundle)
+      : new LinuxSessionRelay(root, request.sessionId, send, request.cli)
+    relay = helper
+    opening = verifyRoot().then(() => helper.open())
+    return opening
+  }
+  if (picker && request.op === 'browse') return browse(request.path)
+  if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
+  if (request.op === 'pause') return git.setPaused(request.paused)
+  if (request.op === 'session-worktrees') {
+    // Set before anything is awaited: a Git request sent after this one must already see the list.
+    if (!validSessionWorktrees(request.paths)) throw new Error('Invalid session worktrees.')
+    const changed = request.paths.length !== sessionFolders.length || request.paths.some(path => !sessionFolders.includes(path))
+    sessionFolders = [...request.paths]
+    if (changed) git.requestRefresh(profileId)
+    return null
+  }
+  if (request.op === 'git') {
+    const { channel, sender, args } = request
+    if (!wslGitCommands.has(channel) || args[0] !== profileId) throw new Error('Unsupported WSL Git operation.')
+    const handler = handlers.get('desktop:git-' + channel)
+    if (!handler) throw new Error('Unknown Git action.')
+    // Register open synchronously so a close arriving during resolution cancels that exact subscription.
+    if (channel === 'open') {
+      if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
+    } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
+    return handler({ sender: { id: sender, on() {} } } as never, ...args)
+  }
+  await verifyRoot()
+  switch (request.op) {
+    case 'switch-read':
+    case 'switch-create':
+      return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
+    case 'clis': return linuxClis()
+    case 'local-pin': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution and Retry.')
+      return linuxReviewPin(root, { runner: runtime.runner, trust: trustStore }, request.local)
+    }
+    case 'import-skills': return importPersonalSkills(request.skills, request.explicitOnly)
+    case 'review-revision': {
+      const runtime = await gitRuntime()
+      if (!runtime) return { problem: 'git' }
+      try {
+        const repo = await readReviewRepo(root, runtime.runner, trustStore, request.deliveryBranch ?? (request.meeting ? { meeting: true } : undefined))
+        return repo.revision
+      } catch (error) {
+        return { problem: reviewProblem(error) }
+      }
+    }
+    case 'meeting-changes': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution to attach changes.')
+      const patch = await folderChanges(root, { runner: runtime.runner, trust: trustStore, exactRoot: true }, request.localReview)
+      // Verified patches already passed the filter. Never rewrite a signed layer.
+      const shared = request.localReview ? patch : shareablePatch(patch)
+      if (shared.length > MAX_MEETING_PATCH_CHARS || Buffer.byteLength(JSON.stringify(shared)) > 12 * 1024 * 1024) {
+        if (request.localReview) throw new Error('The verified local review is too large to transfer. No partial patch was shared.')
+        throw new Error('The WSL patch is too large to attach. Describe it in the post.')
+      }
+      return shared
+    }
+    case 'launch': {
+      const command = await linuxSession(root, request.session)
+      const { cli, preset } = request.session
+      if (request.skills && (cli !== 'copilot' || preset !== 'read-only')) {
+        const workflows = await installWslSkills(cli, request.skills).catch(() => undefined)
+        if (workflows) command.workflows = workflows
+      }
+      return command
+    }
+    case 'worktree': {
+      const runtime = await gitRuntime()
+      return createLinuxWorktree(root, request, runtime && { supported: runtime.executable.supported, runner: runtime.runner }, trustStore)
+    }
+    case 'worktrees': return linuxWorktrees(root, request.path)
+    case 'discovery': return discoveries.run(root, request)
+    case 'list': return listWorkspaceFolder(root, request.path)
+    case 'file-proof': return proveWslFile(root, request.path, request.revision)
+    case 'open': {
+      const file = await workspaceFolderEntry(root, request.path, 'file')
+      return file.ok ? { ok: true, path: file.canonical } : file
+    }
+    case 'read': {
+      const entry = await workspaceFolderEntry(root, request.path, 'file')
+      if (!entry.ok) return { status: entry.reason === 'outside-workspace' ? 'outside' : 'missing' }
+      const result = await readFileView(root, entry.canonical, request.known, undefined, 2 * 1024 * 1024)
+      if (result.status !== 'ok') return result
+      return { ...result, openable: false, ...('bytes' in result ? { bytes: Buffer.from(result.bytes).toString('base64') } : {}) }
+    }
+    default: throw new Error('Unknown WSL operation.')
+  }
+}
+
+let stopping = false
+async function stop(): Promise<void> {
+  if (stopping) return
+  stopping = true
+  await opening?.catch(() => {})
+  await relay?.close().catch(() => {})
+  for (const done of approvals.values()) done(null)
+  for (const done of checks.values()) done(false)
+  await seat?.close().catch(() => {})
+  await git.dispose().catch(() => {})
+  if (hooks) await rmdir(hooks).catch(() => {})
+  process.exit()
+}
+
+const reader = new FrameReader(({ id, request, approvalResult, discardResult, relayResult, toolChunk }) => {
+  if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
+  if (profileId === 'tools' && typeof toolChunk === 'string') {
+    relay?.chunk(id, toolChunk)
+    return
+  }
+  if (isRelay && relayResult !== undefined) {
+    relay?.answer(id, relayResult as WslRelayResponse)
+    return
+  }
+  if (discardResult !== undefined) {
+    checks.get(id)?.(discardResult === true)
+    return
+  }
+  if (approvalResult !== undefined) {
+    approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
+    return
+  }
+  void discardId.run(id, handle, request as WslRequest).then(result => send({ id, result })).catch(error => {
+    send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
+  })
+})
+process.stdin.on('data', (chunk: Buffer) => { try { reader.push(chunk) } catch { void stop() } })
+process.stdin.on('end', stop).on('error', stop)
+process.stdout.on('error', stop)
+process.on('SIGHUP', stop).on('SIGTERM', stop)
+send({ event: 'ready' })

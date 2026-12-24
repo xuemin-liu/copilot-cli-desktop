@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { localReleaseBase } from './release.mjs'
+import { localReleaseBase, publishRelease, releaseMain } from './release.mjs'
 import { test } from 'node:test'
 import {
   checkReleaseCommitShape,
@@ -15,17 +15,19 @@ import {
   expectedInventory,
   formatSha256Sums,
   highestVersionTag,
-  latestFlag,
   nextVersionTag,
+  onlyFinalizeFailed,
   parseLsRemoteTags,
   parseSha256Sums,
   parseUpdateMetadata,
   pickRun,
   platformState,
+  publishedStable,
   releaseForTag,
   setPackageVersion,
   shouldBeLatest,
   verifyReleaseAssets,
+  workflowRelease,
 } from './release-lib.mjs'
 
 const build = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).build
@@ -104,7 +106,7 @@ function completeRelease({ drop = [], tamper = {} } = {}) {
     texts[sums] = text
     assets.push({ name: sums, size: text.length, digest: `sha256:${'0'.repeat(64)}` })
   }
-  return { assets, texts }
+  return { assets: assets.map((asset, i) => ({ ...asset, id: i + 1, state: 'uploaded' })), texts }
 }
 
 test('release tags sort by semver, not by text', () => {
@@ -436,8 +438,15 @@ test('Latest is set only for the highest published release, and always explicitl
   assert.equal(shouldBeLatest('v0.1.199', ['v0.1.197', 'v0.1.198']), true)
   assert.equal(shouldBeLatest('v0.1.198', ['v0.1.197', 'v0.1.199']), false)
   assert.equal(shouldBeLatest('v0.1.199', ['v0.1.199', 'v0.1.100']), true)
-  assert.equal(latestFlag(true), '--latest')
-  assert.equal(latestFlag(false), '--latest=false')
+})
+
+test('the comparison tag for release notes skips drafts, preview builds and non-version tags', () => {
+  const releases = [
+    { tag_name: 'v0.1.9' }, { tag_name: 'v0.1.11', draft: true }, { tag_name: 'v2.0.0', prerelease: true },
+    { tag_name: 'v0.1.10' }, { tag_name: 'nightly' },
+  ]
+  assert.equal(highestVersionTag(publishedStable(releases)), 'v0.1.10')
+  assert.equal(highestVersionTag(publishedStable([])), null)
 })
 
 test('the run for a tag matches event and commit, newest first', () => {
@@ -449,4 +458,234 @@ test('the run for a tag matches event and commit, newest first', () => {
   ]
   assert.equal(pickRun(runs, { event: 'workflow_dispatch', headSha: 'abc' }).databaseId, 2)
   assert.equal(pickRun(runs, { event: 'push', headSha: 'abc' }), null)
+})
+
+const pushed = {
+  GITHUB_ACTIONS: 'true', GITHUB_JOB: 'finalize', RELEASE_AUTO_PUBLISH: 'true', GITHUB_EVENT_NAME: 'push',
+  GITHUB_REPOSITORY: 'owner/name', GITHUB_REF_TYPE: 'tag', GITHUB_REF: `refs/tags/v${V}`, GITHUB_REF_NAME: `v${V}`,
+  GITHUB_SHA: 'a'.repeat(40), GITHUB_RUN_ID: '101', GITHUB_RUN_ATTEMPT: '2', UNIX_RUN_ID: '202',
+}
+const workflowContext = (changes = {}) => workflowRelease({ ...pushed, ...changes }, pushed.GITHUB_SHA, { version: V, build })
+
+test('main CI releases only the tested commit and resumes an interrupted tag without a second dispatch', async () => {
+  const env = { ...pushed, GITHUB_JOB: 'release-main', GITHUB_REF: 'refs/heads/main', GITHUB_REF_TYPE: 'branch' }
+  const head = env.GITHUB_SHA
+  const target = { repo: env.GITHUB_REPOSITORY, tag: 'v1.2.3', commit: 'c'.repeat(40) }
+  const cut = async options => { assert.deepEqual(options, { testedSha: head }); return target }
+  const runs = []
+  const calls = []
+  const send = async (args, options) => {
+    calls.push(args)
+    assert.equal(options.attempts, 1)
+    return '12345\n'
+  }
+  const start = (changes = {}, tag = cut) => releaseMain({ ...env, ...changes }, head, tag, async () => runs, send)
+  for (const changes of [{ GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_REF: 'refs/heads/other' },
+    { GITHUB_SHA: target.commit }, { GITHUB_JOB: 'test' }, { GITHUB_ACTIONS: '' }]) {
+    await assert.rejects(start(changes), /main CI push/)
+  }
+  await start({}, async () => undefined)
+  assert.equal(calls.length, 0)
+  runs.push({ event: 'workflow_dispatch', actor: 'person', headSha: target.commit })
+  await start()
+  assert.ok(calls[0].includes('repos/owner/name/actions/workflows/release.yml/dispatches'))
+  assert.ok(calls[0].includes('ref=v1.2.3'))
+  assert.ok(calls[0].includes('inputs[release_commit]=' + target.commit))
+  runs.push({ event: 'workflow_dispatch', actor: 'github-actions[bot]', headSha: target.commit })
+  await start()
+  assert.equal(calls.length, 1)
+})
+
+test('the final job can only target the checked-out, opted-in version tag push and its dispatch', () => {
+  assert.deepEqual(workflowContext().workflow, { event: 'push', runId: 101, attempt: 2, unixId: 202 })
+  for (const changes of [
+    { GITHUB_ACTIONS: '' }, { GITHUB_JOB: 'build' }, { RELEASE_AUTO_PUBLISH: '' }, { RELEASE_AUTO_PUBLISH: 'false' },
+    { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_EVENT_NAME: 'workflow_dispatch' }, { GITHUB_REF_TYPE: 'branch' },
+    { GITHUB_REF: 'refs/heads/main' }, { GITHUB_SHA: 'b'.repeat(40) }, { GITHUB_REPOSITORY: '' },
+    { GITHUB_REF_NAME: 'v0.1.198', GITHUB_REF: 'refs/tags/v0.1.198' }, { GITHUB_RUN_ATTEMPT: '0' },
+    { GITHUB_RUN_ID: '1.2' }, { UNIX_RUN_ID: 'null' }, { UNIX_RUN_ID: '' }, { UNIX_RUN_ID: '99999999999999999' },
+  ]) assert.throws(() => workflowContext(changes), undefined, JSON.stringify(changes))
+})
+
+test('a main CI release must match the bot, opted-in tag, commit and actual originating workflow', async () => {
+  const dispatch = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_ACTOR: 'github-actions[bot]',
+    RELEASE_COMMIT: pushed.GITHUB_SHA, RELEASE_ON_MAIN: 'true' }
+  for (const invalid of [{ GITHUB_ACTOR: 'person' }, { RELEASE_COMMIT: 'f'.repeat(40) }, { RELEASE_ON_MAIN: '' }]) {
+    assert.throws(() => workflowContext({ ...dispatch, ...invalid }))
+  }
+  const f = publication()
+  f.context.workflow = workflowContext(dispatch).workflow
+  await assert.rejects(f.run(), /originating/)
+  f.push.event = 'workflow_dispatch'
+  await assert.rejects(f.run(), /originating/)
+  f.push.actor = 'github-actions[bot]'
+  await f.run()
+  assert.equal(f.writes.length, 1)
+})
+
+function publication() {
+  const context = workflowContext()
+  const { assets, texts } = completeRelease()
+  const release = { id: 77, tag_name: context.tag, draft: true, prerelease: false, assets }
+  const push = { databaseId: 101, attempt: 2, event: 'push', headSha: context.commit, status: 'in_progress' }
+  const child = {
+    databaseId: 202, attempt: 1, event: 'workflow_dispatch', headSha: context.commit, status: 'completed', conclusion: 'success',
+  }
+  const runs = { 'release.yml': [push], 'release-unix.yml': [child] }
+  const jobs = ['order', 'build', 'publish', 'finalize'].map((name) => ({
+    name, run_id: 101, run_attempt: 2, status: 'completed', conclusion: name === 'finalize' ? 'failure' : 'success',
+  }))
+  const writes = []
+  let now = 0
+  const api = {
+    now: () => now,
+    sleep: async (ms) => { now += ms },
+    listReleases: async () => [structuredClone(release)],
+    tagCommit: async () => context.commit,
+    listRuns: async (repo, workflow, tag) => {
+      assert.equal(repo, context.repo)
+      assert.equal(tag, context.tag)
+      return structuredClone(runs[workflow])
+    },
+    ghJson: async (args) => {
+      assert.match(args[1], /actions\/runs\/101\/jobs\?filter=latest/)
+      return { jobs }
+    },
+    gh: async (args, options) => {
+      if (args[1].startsWith('repos/owner/name/releases/assets/')) {
+        const asset = assets.find((a) => a.id === Number(args[1].split('/').pop()))
+        return texts[asset.name]
+      }
+      if (args[1] === 'repos/owner/name/releases/latest') return context.tag
+      writes.push({ args, attempts: options?.attempts })
+      release.draft = false
+      return JSON.stringify(release)
+    },
+  }
+  return { api, context, release, push, child, runs, jobs, writes, run: () => publishRelease(context, api) }
+}
+
+test('wait for the exact dispatch to appear and succeed before publishing the verified release ID once', async () => {
+  const { api, runs, child, writes, run } = publication()
+  const unix = runs['release-unix.yml']
+  unix[0] = { ...child, databaseId: 303 }
+  let polls = 0
+  api.sleep = async () => {
+    assert.equal(writes.length, 0)
+    if (++polls === 1) unix.push({ ...child, status: 'queued', conclusion: null })
+    else if (polls === 2) unix[1] = child
+    else assert.fail('extra wait')
+  }
+  await run()
+  assert.equal(polls, 2)
+  assert.deepEqual(writes, [{
+    args: [
+      'api', '--method', 'PATCH', 'repos/owner/name/releases/77', '-f', `tag_name=v${V}`,
+      '-F', 'draft=false', '-f', 'make_latest=true', '--jq', '{id, tag_name, draft, prerelease}',
+    ],
+    attempts: 1,
+  }])
+  await run()
+  assert.equal(writes.length, 1)
+})
+
+test('an unexpected publication response fails without a second write or changing Latest', async () => {
+  const { api, run, writes } = publication()
+  const perform = api.gh
+  api.gh = async (args, options) => {
+    const result = await perform(args, options)
+    return args[2] === 'PATCH' ? JSON.stringify({ ...JSON.parse(result), tag_name: 'untagged' }) : result
+  }
+  await assert.rejects(run(), /did not confirm publication/)
+  assert.equal(writes.length, 1)
+})
+
+test('failed or mismatched runs, stale tags and incomplete or changing releases leave drafts untouched', async () => {
+  for (const [change, error] of [
+    [(f) => { f.child.databaseId++ }, /appeared/],
+    [(f) => { f.child.headSha = 'wrong' }, /Wrong event or commit/],
+    [(f) => { f.child.event = 'release' }, /Wrong event or commit/],
+    [(f) => { f.child.conclusion = 'failure' }, /ended failure/],
+    [(f) => { f.child.status = 'queued' }, /still queued/],
+    [(f) => { f.push.databaseId++ }, /originating/],
+    [(f) => { f.push.attempt++ }, /originating/],
+    [(f) => { f.push.event = 'workflow_dispatch' }, /originating/],
+    [(f) => { f.push.headSha = 'wrong' }, /originating/],
+    [(f) => { f.push.status = 'completed' }, /originating/],
+    [(f) => { f.runs['release.yml'].push({ ...f.push, databaseId: 303 }) }, /Another build/],
+    [(f) => { f.runs['release-unix.yml'].push({ ...f.child, databaseId: 304, status: 'pending' }) }, /Another build/],
+    [(f) => { f.api.tagCommit = async () => 'moved' }, /tag .* moved/],
+    [(f) => { f.release.assets.pop() }, /missing/],
+    [(f) => { f.release.assets[0].state = 'starter' }, /fully uploaded/],
+    [(f) => { f.release.assets[0].digest = 'sha256:' + '0'.repeat(64) }, /not the file/],
+    [(f) => { f.release.prerelease = true }, /Unexpected draft/],
+    [(f) => { f.api.tagCommit = async () => { await f.api.sleep(180 * 60000); return f.context.commit } }, /deadline/],
+    [(f) => {
+      const list = f.api.listReleases
+      f.api.listReleases = async () => { f.release.id++; return list() }
+    }, /replaced/],
+    [(f) => {
+      const list = f.api.listRuns
+      f.api.listRuns = async (...args) => { const result = await list(...args); f.child.attempt++; return result }
+    }, /run for .* changed/],
+  ]) {
+    const f = publication()
+    change(f)
+    await assert.rejects(f.run(), error)
+    assert.equal(f.writes.length, 0)
+  }
+})
+
+test('only a failed final job permits manual recovery of a failed push', async (t) => {
+  const { context, run, jobs, push, writes } = publication()
+  push.status = 'completed'
+  push.conclusion = 'failure'
+  assert.equal(onlyFinalizeFailed(jobs, push), true)
+  for (const changed of [
+    jobs.slice(1), [...jobs, jobs[0]], jobs.map((j) => ({ ...j, run_attempt: 1 })),
+    jobs.map((j) => ({ ...j, run_id: 99 })), jobs.map((j) => ({ ...j, status: 'in_progress' })),
+    jobs.map((j) => ({ ...j, conclusion: 'success' })),
+    ...[0, 1, 2].map((i) => jobs.with(i, { ...jobs[i], conclusion: 'failure' })),
+  ]) assert.equal(onlyFinalizeFailed(changed, push), false)
+  delete context.workflow
+  context.commonDir = mkdtempSync(join(tmpdir(), 'release-manual-'))
+  t.after(() => rmSync(context.commonDir, { recursive: true, force: true }))
+  jobs[2].conclusion = 'failure'
+  await assert.rejects(run(), /ended failure/)
+  assert.equal(writes.length, 0)
+  jobs[2].conclusion = 'success'
+  context.notesFile = 'release notes.md'
+  await run()
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0].args.slice(-2), ['-F', 'body=@release notes.md'])
+})
+
+test('finishing an older draft preserves a newer stable release as Latest', async () => {
+  const { api, run, writes } = publication()
+  const list = api.listReleases
+  const read = api.gh
+  const newer = { id: 88, tag_name: 'v0.1.198', draft: false, prerelease: false }
+  api.listReleases = async () => [...await list(), newer]
+  api.gh = async (args, options) => args[1] === 'repos/owner/name/releases/latest' ? newer.tag_name : read(args, options)
+  await run()
+  assert.equal(writes.length, 1)
+  assert.ok(writes[0].args.includes('make_latest=false'))
+})
+
+test('a local publisher waiting on the tag push verifies a concurrent publication without editing it', async (t) => {
+  const { api, context, release, push, run, writes } = publication()
+  delete context.workflow
+  context.commonDir = mkdtempSync(join(tmpdir(), 'release-concurrent-'))
+  t.after(() => rmSync(context.commonDir, { recursive: true, force: true }))
+  api.sleep = async () => {
+    push.status = 'completed'
+    push.conclusion = 'success'
+    release.draft = false
+  }
+  await run()
+  assert.equal(release.draft, false)
+  assert.equal(writes.length, 0)
+  release.assets.pop()
+  await assert.rejects(run(), /missing/)
+  assert.equal(writes.length, 0)
 })

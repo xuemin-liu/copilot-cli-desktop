@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
+import { terminalUpdateBlocked } from './terminal-update.js'
 import type { PtyLike } from './pty-backend.js'
 import { spawnMyTerminal } from './myterminal-backend.js'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
@@ -14,6 +15,30 @@ test('SSH uses argument boundaries, native config, and validates host/options', 
   assert.throws(() => terminalLaunch('ssh', { host: 'ok', port: 70000 }), /port/)
   assert.throws(() => terminalLaunch('wsl', {}, '/work', 'linux'), /Windows/)
   assert.deepEqual(terminalLaunch('wsl', { distro: 'Ubuntu-24.04' }, 'D:\\work', 'win32').args, ['--distribution', 'Ubuntu-24.04', '--cd', 'D:\\work'])
+})
+
+test('a WSL project uses Windows OpenSSH with system and profile paths but no helper bridge', { skip: process.platform !== 'win32' }, async t => {
+  const launches: { file: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string }[] = []
+  const manager = new ToolTerminals((file, args, { env, cwd }) => {
+    launches.push({ file, args, env, cwd })
+    return mockPty()
+  })
+  t.after(() => manager.dispose())
+  const target = { name: 'Test', guid: '11111111-2222-3333-4444-555555555555', root: '/home/sam/test' }
+  const host = { COPILOT_DESKTOP_TERMINAL_STATE: 'private', WSLENV: 'SECRET', SECRET: 'host-only' }
+  const status = await manager.start('p', 'ssh', 'ssh', { host: 'my-server' }, null, host, target)
+  assert.equal(status.status, 'running')
+  const launch = launches[0]!
+  assert.match(launch.file, /OpenSSH\\ssh\.exe$/i)
+  assert.deepEqual(launch.args, ['--', 'my-server'])
+  assert.notEqual(launch.cwd, target.root)
+  assert.ok(launch.env.SystemRoot && launch.env.USERPROFILE)
+  assert.equal(launch.env.SystemRoot, process.env.SystemRoot)
+  assert.equal(launch.env.USERPROFILE, process.env.USERPROFILE)
+  assert.match(launch.env.PATH!, /\\System32$/i)
+  for (const key of Object.keys(host)) assert.equal(launch.env[key], undefined)
+  await assert.rejects(manager.start('p', 'local', 'local', {}, null, host, target), /Linux shell/)
+  assert.equal(launches.length, 1)
 })
 
 function mockPty(): PtyLike & { data(text: string): void; exit(): void; writes: string[]; kills: number; disposed: number } {
@@ -34,8 +59,10 @@ test('background lifecycle distinguishes transport failure from explicit close a
   spawn = async () => pty
   await manager.start('p', 't', 'ssh', config, '/work', {})
   assert.equal(manager.hasActive(), true)
+  assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked }, 'managed SSH cannot establish remote idleness')
   pty.exit(); assert.equal(ended.at(-1), true)
   assert.equal(manager.hasActive(), false)
+  assert.deepEqual(manager.updateTargets().targets, [])
   manager.close('p', 't'); pty.exit(); assert.equal(ended.at(-1), false, 'late exit cannot schedule retry')
   let release!: (pty: PtyLike) => void
   spawn = () => new Promise(resolve => { release = resolve })
@@ -58,6 +85,42 @@ test('terminal output cursors, project ownership, exit, and close are independen
   pty.exit(); assert.equal(manager.read('p1', 't1').exitCode, 7); assert.throws(() => manager.write('p1', 't1', 'bad'), /not running/)
   manager.close('p1', 't1'); assert.throws(() => manager.read('p1', 't1'), /not connected/)
 })
+test('unverified processes and SSH clients cannot authorize an update with prompt-looking output', async () => {
+  for (const kind of ['ssh', 'local'] as const) {
+    const pty = mockPty(), manager = new ToolTerminals(() => pty)
+    await manager.start('p', 't', kind, { host: 'example' }, '/work', {})
+    pty.data('\x1b]133;B\x07\x1b[?2004h$ ')
+    if (kind === 'local' && process.platform === 'win32') {
+      assert.equal(manager.updateTargets().mode, 'powershell', 'prompt-looking output never authorizes an idle close')
+    } else assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked })
+    assert.equal(pty.kills, 0)
+    manager.dispose()
+  }
+})
+
+test('PowerShell consent covers output but not new input, replacements or mixed connections', { skip: process.platform !== 'win32' }, async () => {
+  const pty = mockPty()
+  const manager = new ToolTerminals(() => pty)
+  const start = () => manager.start('p', 'tab', 'local', {}, null, {})
+  await start()
+  const batch = manager.updateTargets()
+  await batch.verify()
+  pty.data('progress...')
+  batch.check()
+  manager.write('p', 'tab', 'draft')
+  assert.throws(batch.check, /activity changed/)
+  const replacement = manager.updateTargets()
+  manager.close('p', 'tab')
+  await start()
+  assert.throws(replacement.check, /activity changed/, 'even when a PID is reused')
+  for (const kind of ['wsl', 'ssh'] as const) {
+    await manager.start('q', 'other', kind, { host: 'example' }, null, {})
+    assert.throws(() => manager.updateTargets(), /WSL and SSH/)
+    manager.close('q', 'other')
+  }
+  manager.dispose()
+})
+
 test('closing a tab during asynchronous spawn cannot leak the eventual process', async () => {
   let resolve!: (pty: PtyLike) => void
   const pty = mockPty(), manager = new ToolTerminals(() => new Promise<PtyLike>(done => { resolve = done }))

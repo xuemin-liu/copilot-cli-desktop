@@ -18,7 +18,7 @@ export class SessionHistoryValidationError extends Error {
 export async function visitSessionHistoryLines(
   path: string,
   visit: (line: string, offset: number) => void,
-  options: { snapshotPath?: string; allowPartial?: boolean; allowEmpty?: boolean; offset?: number; checkpoint?: (completeBytes: number) => void } = {},
+  options: { snapshotPath?: string; allowPartial?: boolean; allowEmpty?: boolean; offset?: number; limitFromOffset?: boolean; checkpoint?: (completeBytes: number) => void } = {},
 ): Promise<{ completeBytes: number; size: number }> {
   const { snapshotPath } = options
   const info = await lstat(path)
@@ -29,9 +29,11 @@ export async function visitSessionHistoryLines(
     const openedInfo = await input.stat()
     if (!openedInfo.isFile()) throw new SessionHistoryValidationError('History must be a regular file')
     const { size } = openedInfo
-    if ((!size && !options.allowEmpty) || size > MAX_HISTORY_BYTES) throw new SessionHistoryValidationError('History must contain saved records and be no larger than 128 MiB')
     const offset = options.offset ?? 0
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > size || (snapshotPath && offset)) throw new SessionHistoryValidationError('Invalid history offset')
+    // A live reader with a verified pre-launch cursor can bound just the new bytes. Snapshots always start at zero.
+    const bytes = options.limitFromOffset ? size - offset : size
+    if ((!size && !options.allowEmpty) || bytes > MAX_HISTORY_BYTES) throw new SessionHistoryValidationError('History must contain saved records and be no larger than 128 MiB')
     if (offset === size && options.allowEmpty) return { completeBytes: offset, size }
     if (snapshotPath) output = await open(snapshotPath, 'wx')
     let completeBytes = offset

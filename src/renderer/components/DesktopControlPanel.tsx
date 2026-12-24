@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { JSX } from 'react'
 import type { DesktopControlTabView, DesktopSessionTab } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
@@ -20,12 +20,26 @@ export function DesktopControlToggle({ view, open, onToggle }: { view: DesktopCo
   const state = view?.enabled ? (view.paused ? 'paused' : 'on') : 'off'
   const label = state === 'on' ? 'Desktop control is on' : state === 'paused' ? 'Desktop control is paused' : 'Desktop control'
   return <button type="button" className={`icon-button session-desktop-toggle session-desktop-${state}`} aria-expanded={open} aria-label={label}
-    title={`${label}: let Copilot use the mouse and keyboard in apps you approve`} onClick={onToggle}><DesktopControlIcon /></button>
+    title={view?.virtual ? 'Manage this session’s virtual test display' : `${label}: let Copilot use the mouse and keyboard in apps you approve`} onClick={onToggle}><DesktopControlIcon /></button>
 }
 
 function time(at: string): string {
   const date = new Date(at)
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+}
+
+function Preview({ id, frame }: { id: string; frame: { id: string; at: string } }): JSX.Element {
+  const [src, setSrc] = useState<string | null>(null)
+  useEffect(() => {
+    let active = true
+    void window.copilotDesktop.desktopControlPreview(id, frame.id)
+      .then(data => { if (active) setSrc(data) }).catch(() => {})
+    return () => { active = false }
+  }, [id, frame.id])
+  return <figure className="desktop-control-preview">
+    {src && <img src={src} alt="Last screenshot from this session’s virtual display" />}
+    <figcaption>Last capture · <time dateTime={frame.at}>{time(frame.at)}</time></figcaption>
+  </figure>
 }
 
 export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopControlProps): JSX.Element {
@@ -37,6 +51,9 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
     void operation().catch(failure => setError(errorMessage(failure))).finally(() => setPending(false))
   }
   const enabled = view?.enabled === true
+  const virtual = view?.virtual === true
+  const queue = view?.queue
+  const waiting = queue?.state === 'waiting'
   const log = [...(view?.log ?? [])].reverse().slice(0, 20)
   const unavailable = !allowed
     ? 'Allow desktop control in Settings → Desktop control first. It is off by default.'
@@ -46,23 +63,33 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
           : null
   return <section className="desktop-control-panel" aria-label="Desktop control">
     <div className="desktop-control-row">
-      <strong>Desktop control</strong>
+      <strong>{virtual ? 'Virtual display' : 'Desktop control'}</strong>
       <span className={`desktop-control-state desktop-control-state-${enabled ? (view!.paused ? 'paused' : 'on') : 'off'}`}>{enabled ? (view!.paused ? 'Paused' : 'On') : 'Off'}</span>
       <span className="desktop-control-spacer" />
+      {virtual && enabled && !view!.paused && <button type="button" disabled={pending} onClick={() => run(() => window.copilotDesktop.desktopControlPause(tab.id))}>Pause</button>}
       {enabled && view!.paused && <button type="button" disabled={pending} onClick={() => run(() => window.copilotDesktop.desktopControlResume(tab.id))}>Resume</button>}
-      <button type="button" className={enabled ? 'danger-button' : ''} disabled={pending || (!enabled && unavailable !== null)}
-        onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, !enabled))}>{enabled ? 'Turn off' : 'Turn on'}</button>
+      {queue && !enabled && <button type="button" disabled={pending && !waiting} onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, false))}>
+        {waiting ? 'Cancel wait' : 'Release'}
+      </button>}
+      {!waiting && <button type="button" className={enabled ? 'danger-button' : ''} disabled={pending || (!enabled && unavailable !== null)}
+        onClick={() => run(() => window.copilotDesktop.desktopControlSet(tab.id, !enabled))}>{virtual ? enabled ? 'Stop' : 'Start display' : enabled ? 'Turn off' : 'Turn on'}</button>}
     </div>
+    {queue && <p className="desktop-control-note" role="status">{waiting
+      ? `Waiting for the Windows desktop · position ${queue.position} in the shared queue`
+      : 'This session holds the Windows desktop. Close test windows before releasing it.'}</p>}
     {unavailable && !enabled
       ? <p className="desktop-control-note">{unavailable}</p>
-      : <p className="desktop-control-note">
+      : virtual ? <p className="desktop-control-note">
+        {enabled ? 'Stop closes apps on this display. Pause suspends helper actions.' : 'Start to let Copilot capture and control X11 apps launched through this session’s helper.'}
+        {' '}Use test data only. This display cannot detect password fields. Apps run as your user.
+      </p> : <p className="desktop-control-note">
         {!enabled && (view?.promptsBlocked ? 'Requests are stopped. Select Turn on to allow desktop access again. ' : 'You’ll be asked when Copilot first needs desktop access. ')}
         Copilot can see and use apps you approve, one at a time. It can never control this app, terminals, File Explorer,
         Start, sign-in or password windows, or administrator windows, and it never types into password fields.
         Press <kbd>{STOP_KEY}</kbd> anywhere to stop it.
       </p>}
     {error && <p className="desktop-control-error" role="alert">{error}</p>}
-    {enabled && <>
+    {enabled && !virtual && <>
       <label className="desktop-control-check">
         <input type="checkbox" checked={view!.fullScreen} disabled={pending}
           onChange={event => run(() => window.copilotDesktop.desktopControlFullScreen(tab.id, event.target.checked))} />
@@ -76,11 +103,14 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
               onClick={() => run(() => window.copilotDesktop.desktopControlRevoke(tab.id, app.key))}>×</button></span>)}
       </div>
     </>}
+    <div className={virtual && view?.preview ? 'desktop-control-evidence' : undefined}>
+    {enabled && virtual && view?.preview && <Preview key={tab.id + view.preview.id} id={tab.id} frame={view.preview} />}
     {log.length > 0 && <ol className="desktop-control-log" aria-label="Recent desktop actions">
       {log.map((entry, index) => <li key={`${entry.at}-${index}`} className={`desktop-control-log-${entry.result}`}>
         <span className="desktop-control-muted">{time(entry.at)}</span> <span>{entry.command}</span>
         {entry.app && <span className="desktop-control-muted"> · {entry.app}</span>} <span>— {entry.message}</span>
       </li>)}
     </ol>}
+    </div>
   </section>
 }

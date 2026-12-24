@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import type { WorkspaceProfile } from './types.js'
+import { WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
+
+test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
+  const rule={id:'id',revision:'rev',projectId:'proj-a',scopeKey:'a'.repeat(64),repository:'owner/repo',
+    template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'automatic',
+    launches:34,day:0,dayLaunches:18,dailyLimit:null,capacity:{active:2,limit:2,version:'version',tabLimit:1}}
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[profile('proj-a','My Project')]} rules={[rule]} previews={[]} paused={false} pausedProjects={[]} />)
+  assert.match(html,/0 of unlimited starts today/)
+  assert.match(html,/2 of 2 project slots in use/)
+  assert.match(html,/Unlimited daily starts/)
+  assert.match(html,/Concurrent workers in My Project/)
+  assert.match(html,/All project slots are in use/)
+  assert.doesNotMatch(html,/\/10 starts|ten per rule/)
+})
+
+test('replacement previews explain why manual review is required even with identical summaries',()=>{
+  const previews=(['changed','legacy'] as const).map(reviewRequired=>({
+    id:reviewRequired,reviewRequired,ruleId:'rule',revision:'rev',key:'github/org/issue/issue/7',version:'version',
+    title:'Investigate issue #7',summary:'Same text',createdAt:1,state:'preview' as const,
+  }))
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
+  assert.match(html,/The issue text changed/)
+  assert.match(html,/earlier preview could not verify/)
+  assert.match(html,/may omit or redact changes. Review org\/issue#7 on GitHub before starting manually/)
+})
+
+test('delivery history identifies each original repository and action after a rule edit', () => {
+  const previews = ['alpha','beta'].map(name=>({
+    id:name, ruleId:'rule', revision:'old', key:'github/org/'+name+'/issue/1', version:'version',
+    title:'Investigate issue #1', summary:'Same text', createdAt:1, state:'started' as const,
+    deliveryBranch:'desktop-'+name,
+    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high',...(name==='beta'?{requireMergeApproval:false}:{})},
+  }))
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
+  assert.match(html,/Fix org\/alpha#1 with deliver-pr/)
+  assert.match(html,/Fix org\/beta#1 with deliver-pr/)
+  assert.match(html,/Separate merge approval required · desktop-alpha/)
+  assert.match(html,/May merge after reviews and checks · desktop-beta/)
+  assert.doesNotMatch(html,/Investigate issue #1/)
+})
+
+const profile = (id: string, name = id): WorkspaceProfile => ({
+  id,
+  name,
+  path: `D:\\projects\\${id}`,
+  permissionPreset: 'default',
+  defaultResumeMode: 'new',
+  launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG },
+  tabs: [],
+})
+
+test('resolveAutomationProject keeps valid selections and falls back when creating or pausing', () => {
+  const a = profile('proj-a', 'Project A')
+  const b = profile('proj-b', 'Project B')
+  const c = profile('proj-c', 'Project C')
+
+  assert.equal(resolveAutomationProject([], ''), '')
+  assert.equal(resolveAutomationProject([], 'proj-a'), '')
+  assert.equal(resolveAutomationProject([a, b], ''), 'proj-a', 'adding the first projects selects the first project')
+  assert.equal(resolveAutomationProject([a, b], 'proj-b'), 'proj-b', 'valid selection is retained')
+  assert.equal(resolveAutomationProject([a, b, c], 'proj-b'), 'proj-b', 'growing the list keeps the selected project')
+  assert.equal(resolveAutomationProject([b, c], 'proj-b'), 'proj-b', 'removing an unselected project keeps the selected project')
+  assert.equal(resolveAutomationProject([a], 'proj-b'), 'proj-a', 'removing the selected project falls back to the first remaining project')
+  assert.equal(resolveAutomationProject([], 'proj-a'), '', 'removing the last project clears the selection')
+})
+
+test('resolveAutomationProject requires explicit replacement when editing a rule whose project is unavailable', () => {
+  const a = profile('proj-a', 'Project A')
+  const b = profile('proj-b', 'Project B')
+
+  assert.equal(resolveAutomationProject([a, b], 'proj-b', true), 'proj-b', 'keeps the rule project when still present')
+  assert.equal(resolveAutomationProject([a], 'proj-b', true), '', 'does not silently retarget when only one project remains')
+  assert.equal(resolveAutomationProject([a, b], 'proj-gone', true), '', 'does not silently retarget when multiple projects remain')
+  assert.equal(resolveAutomationProject([], 'proj-b', true), '', 'stays empty when no projects remain')
+})
+
+test('WorkflowAutomations disables project actions with no profiles and binds Pause/Resume to the selected profile', () => {
+  const emptyHtml = renderToStaticMarkup(
+    <WorkflowAutomations profiles={[]} rules={[]} previews={[]} paused={false} pausedProjects={[]} />,
+  )
+  assert.match(emptyHtml, /<button type="button" disabled="">Pause project<\/button>/)
+  assert.match(emptyHtml, /<button disabled="" type="submit">Create Preview rule<\/button>/)
+
+  const a = profile('proj-a', 'Project A')
+  const b = profile('proj-b', 'Project B')
+  const pausedHtml = renderToStaticMarkup(
+    <WorkflowAutomations profiles={[a, b]} rules={[]} previews={[]} paused={false} pausedProjects={['proj-a']} />,
+  )
+  assert.match(pausedHtml, /<option value="proj-a" selected="">Project A<\/option>/)
+  assert.match(pausedHtml, /<button type="button">Resume project<\/button>/)
+  assert.match(pausedHtml, /<button type="submit">Create Preview rule<\/button>/)
+
+  const activeHtml = renderToStaticMarkup(
+    <WorkflowAutomations profiles={[a, b]} rules={[]} previews={[]} paused={false} pausedProjects={['proj-b']} />,
+  )
+  assert.match(activeHtml, /<button type="button">Pause project<\/button>/)
+})

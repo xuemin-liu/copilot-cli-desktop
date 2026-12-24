@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFil
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { prepareSessionWorktree } from './session-worktree-launch.js'
+import { GitTrustStore, scanRepoConfig } from './git-trust.js'
+import { createOtherCliWorktree, prepareSessionWorktree } from './session-worktree-launch.js'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import type { GitRunOptions, GitRunResult } from './git-runner.js'
 
@@ -28,7 +29,8 @@ test('worktree checkout gets ten minutes and preserves private browser environme
   assert.equal(calls[1]!.timeoutMs, 600_000)
   assert.equal(calls[1]!.disableHooks, true)
   assert.equal(calls[1]!.signal, controller.signal)
-  assert.deepEqual(calls[1]!.args, ['worktree', 'add', '-b', name, worktree, 'HEAD'])
+  assert.deepEqual(calls[0]!.args, ['worktree', 'list', '--porcelain', '-z'], 'the host listing is unchanged')
+  assert.deepEqual(calls[1]!.args, ['-c', 'submodule.recurse=false', 'worktree', 'add', '-b', name, worktree, 'HEAD'])
   assert.deepEqual(prepared.args, ['--mouse=on', '--name=Large checkout'])
   assert.equal(prepared.options.cwd, worktree)
   assert.equal(prepared.options.env, options.env)
@@ -61,6 +63,33 @@ test('checkout failures and cancellation prevent a CLI launch', async () => {
       async () => ++calls === 1 ? success(`worktree ${printed}\0\0`) : { ...success(), exitCode: null, timedOut: !cancelled, cancelled }),
     cancelled ? /cancelled/ : /timed out/)
   }
+})
+
+test('other CLI checkouts require a supported repository and approval for the exact Git settings', async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  try {
+    const trust = new GitTrustStore(join(fixture.root, 'trust.json'))
+    const create = (cwd: string) => createOtherCliWorktree(name, { cwd, env: fixture.env }, trust)
+    const separate = join(fixture.root, 'separate')
+    const metadata = join(fixture.root, 'metadata')
+    fixture.plain(fixture.root, 'init', '-q', '--separate-git-dir', metadata, separate)
+    await assert.rejects(create(separate), /supported local Git repository/)
+    assert.equal(existsSync(metadata + '.worktrees'), false)
+
+    const repo = fixture.repo('project')
+    const subfolder = join(repo, 'subfolder')
+    mkdirSync(subfolder)
+    fixture.plain(repo, 'config', 'filter.example.smudge', 'cat')
+    await assert.rejects(create(subfolder), /Git panel/)
+    const root = realpathSync.native(repo)
+    await trust.trust(root, (await scanRepoConfig(fixture.runner, root)).hash)
+    fixture.plain(repo, 'config', 'filter.example.clean', 'cat')
+    await assert.rejects(create(subfolder), /Git panel/)
+    assert.equal(fixture.plain(repo, 'branch', '--list', 'desktop-*'), '')
+    await trust.trust(root, (await scanRepoConfig(fixture.runner, root)).hash)
+    assert.equal(await create(subfolder), join(root + '.worktrees', name))
+  } finally { fixture.cleanup() }
 })
 
 test('creates a real linked worktree from the selected HEAD, including when launched in another worktree', async t => {

@@ -136,6 +136,13 @@ export interface GitAvailability {
   error: string | null
 }
 
+export type GitProjectChange =
+  | { profileId: string; view: GitProjectView }
+  | { profileId: string; connection: 'opened' }
+  | { profileId: string; connection: 'disconnected'; error: string }
+
+export const WSL_WRITE_UNKNOWN = 'Its result is unknown. Rescan before trying again.'
+
 export interface GitProjectView {
   git: GitAvailability
   repos: GitRepoSummary[]

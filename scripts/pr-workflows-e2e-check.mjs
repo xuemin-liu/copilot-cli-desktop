@@ -63,9 +63,10 @@ if (!process.versions.electron) {
       stubScript,
       [
         "import { execFileSync } from 'node:child_process'",
-        "import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'",
+        "import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'",
         "import { join } from 'node:path'",
         'const args = process.argv.slice(2)',
+        "if (args[0] === 'models') process.exit(0)",
         "if (args.includes('--version')) { console.log('agy 2.0.99-e2e'); process.exit(0) }",
         "if (args.includes('--help')) {",
         "  console.log('Usage: agy [options]\\n  --dangerously-skip-permissions\\n  --add-dir <dir>\\n  --prompt-interactive <prompt>\\n  --print <prompt>\\n  --conversation <id>\\n  --mode <mode>\\n  --model <model>')",
@@ -99,10 +100,29 @@ if (!process.versions.electron) {
         '    const prompt = args[args.indexOf("--print") + 1]',
         '    const briefPath = /"([^"]+reviewer-brief[.]md)"/.exec(prompt)?.[1]',
         '    const briefText = readFileSync(briefPath, "utf8")',
+        '    if (behavior.verify) {',
+        '      const cfg = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, "utf8"))',
+        '      const attempt = /pr-verify[.]mjs" ([a-f0-9]+) report/.exec(briefText)?.[1]',
+        '      if (!attempt || attempt !== cfg.attempt || cfg.verificationMode !== "deep") throw new Error("Wrong verification brief")',
+        '      const verify = (...args) => execFileSync(process.execPath, [join(process.env.COPILOT_DESKTOP_PR_TOOLS, "pr-verify.mjs"), attempt, ...args], { encoding: "utf8" })',
+        '      const { port, verificationMode, ...identity } = cfg',
+        '      const report = { sequence: 1, identified: 1, verifying: 1, confirmed: 0, disproved: 0, inconclusive: 0, tests: [] }',
+        '      for (const wrong of [{ seatToken: "0".repeat(64) }, { round: 0 }, { head: cfg.base }, { base: cfg.head }, { attempt: "stale" }, { generation: "stale" }, { kind: "approved" }]) {',
+        '        const answer = await fetch(`http://127.0.0.1:${port}/pr-seat-progress`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...identity, report, ...wrong }) })',
+        '        if (answer.status !== 400) throw new Error("Bad progress accepted")',
+        '      }',
+        '      verify("report", "1", "1", "1", "0", "0", "0")',
+        '      for (let i = 0; i < 400 && !existsSync(behavior.observed); i++) await new Promise(r => setTimeout(r, 50))',
+        '      if (!existsSync(behavior.observed)) throw new Error("Live verification never reached the renderer")',
+        '      const copy = JSON.parse(verify("prepare", "base"))',
+        '      if (copy.sha !== cfg.base || !readFileSync(join(copy.directory, "unrelated-main.ts"), "utf8").includes("mainExtra")) throw new Error("Did not get exact base tip")',
+        '      copyFileSync(behavior.verify, join(copy.directory, "test.asar"))',
+        '      writeFileSync(join(dumpDir, `scratch-${dumpPid}.json`), JSON.stringify(copy))',
+        '      verify("report", "2", "2", "0", "1", "1", "0", "--test", "base:passed:version", "--test", "head:failed:version", "--tokens", "17")',
+        '    }',
         '    if (dumpDir) writeFileSync(join(dumpDir, `brief-${dumpPid}.md`), briefText)',
         '    const tag = briefText.match(/\\[Antigravity CLI[^\\]]*\\]/)[0]',
         '    const followUp = behavior.followUp ? `\\nFollow-up: ${behavior.followUp}` : ""',
-        '    if (behavior.holdMs) await new Promise((r) => setTimeout(r, behavior.holdMs))',
         '    if (behavior.mode === "silent") {',
         '      return',
         '    }',
@@ -229,12 +249,10 @@ class AgyStub {
   const userData = join(directory, 'userdata')
   app.setPath('userData', userData)
 
-  let grantRoundConsent
+  const prompts = []
   dialog.showMessageBox = async (...args) => {
-    if (args.at(-1)?.detail?.includes('round 3 adds or modifies repo-local')) {
-      return new Promise((accept) => { grantRoundConsent = () => accept({ response: 1, checkboxChecked: false }) })
-    }
-    return { response: 1, checkboxChecked: false }
+    prompts.push(args.at(-1)?.title)
+    return { response: 0, checkboxChecked: false }
   }
 
   let giteaServer = null
@@ -381,7 +399,9 @@ class AgyStub {
 
     // Create bare remote origin + working repository with main (base) and feat/gitea-pr-12 (head1).
     const originBare = join(directory, 'origin.git')
-    const repo = join(directory, 'project')
+    const workspace = join(directory, 'project')
+    const repo = join(workspace, 'service')
+    const linked = join(workspace, 'feature')
     await mkdir(originBare, { recursive: true })
     await mkdir(repo, { recursive: true })
     execFileSync('git', ['init', '--bare', '-q'], { cwd: originBare, env: process.env, stdio: 'pipe' })
@@ -414,13 +434,14 @@ class AgyStub {
     assert.notEqual(baseSha, mergeBaseSha, 'target branch tip advanced past merge-base')
     git('push', '-q', originBare, 'main:refs/heads/main')
     git('update-ref', 'refs/remotes/origin/main', baseSha)
-    git('checkout', '-q', 'feat/gitea-pr-12')
+    git('worktree', 'add', '-q', '--detach', linked, head1Sha)
 
     giteaBase = baseSha
     giteaHead = head1Sha
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo, 'default', 'new')
+    const project = createWorkspaceProfile(workspace, 'default', 'new')
+    project.prVerificationMode = 'deep'
     // A second workspace with its own override, which nothing below may change.
     const otherWorkspace = createWorkspaceProfile(join(directory, 'other-workspace'))
     Object.assign(otherWorkspace, { reviewerOverride: true, reviewerEntries: [{ id: 'other-only', cli: 'antigravity', model: 'other-model' }] })
@@ -434,6 +455,7 @@ class AgyStub {
       activeProfileId: project.id,
       reviewerAllowAll: true,
       reviewerStartPrompt: true,
+      prVerificationMode: 'quick',
       prReviewMaxRounds: 3,
       closeBehavior: 'quit',
       trayEnabled: false,
@@ -441,7 +463,7 @@ class AgyStub {
       automaticUpdateChecks: false,
     })
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
 
     let main
@@ -472,7 +494,7 @@ class AgyStub {
       ['codex', join(process.env.CODEX_HOME, 'skills')],
       ['antigravity', join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'skills')],
     ]) {
-      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue']) {
+      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']) {
         const skillMd = await readFile(join(skillsRoot, skillName, 'SKILL.md'), 'utf8')
         assert.match(skillMd, new RegExp(`^name: ${skillName}$`, 'm'), `${cliName} has ${skillName}`)
         assert.doesNotMatch(skillMd, /Legacy /, `${cliName} ${skillName} upgraded from legacy`)
@@ -533,7 +555,7 @@ class AgyStub {
     assert.ok(restartDump.prTools && restartDump.prTools.endsWith('pr-workflows'))
 
     // 3. Exercise full hardened MCP pr_reviewers_* lifecycle on Gitea PR #12!
-    const mcpUrl = state.meetingToolsUrl
+    const mcpUrl = tagged(state.meetingToolsUrl, restartedFgTab.id)
     const initRes = await mcpPost(mcpUrl, {
       jsonrpc: '2.0',
       id: 1,
@@ -545,27 +567,23 @@ class AgyStub {
 
     // 3a. Mode "silent": one-shot reviewer exits 0 WITHOUT posting to Gitea -> must settle as 'incomplete' and refuse finish('approved')!
     await writeFile(behaviorFile, JSON.stringify({ mode: 'silent', giteaOrigin }))
-    const startRes = await mcpPost(
-      mcpUrl,
-      {
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'pr_reviewers_start',
-          arguments: {
-            folder: repo,
-            pr: 12,
-            pr_url: prUrl,
-            head: head1Sha,
-            base: 'origin/main',
-          },
-        },
-      },
-      mcpSessionId,
-    )
-    assert.equal(startRes.json.result.isError, undefined, startRes.json.result.content?.[0]?.text)
-    const startPayload = JSON.parse(startRes.json.result.content[0].text)
+    const callReviewerTool = async (name, args) => {
+      const result = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } }, mcpSessionId)
+      return result.json.result
+    }
+    // Neither checkout is an open workspace. The parent has no origin, and only the linked checkout has HEAD at the PR.
+    const invalid = join(repo, 'not-a-repo')
+    await mkdir(join(invalid, '.git'), { recursive: true })
+    const climbed = await callReviewerTool('pr_reviewers_start', { folder: invalid, pr: 12, pr_url: prUrl })
+    assert.equal(climbed.isError, true)
+    assert.match(climbed.content[0].text, /exact Git checkout root/)
+    await rm(invalid, { recursive: true })
+    const wrongRepo = await callReviewerTool('pr_reviewers_start', { folder: repo, pr: 12, pr_url: prUrl.replace('daq-service', 'other') })
+    assert.equal(wrongRepo.isError, true)
+    assert.match(wrongRepo.content[0].text, /matching .*origin/)
+    const startRes = await callReviewerTool('pr_reviewers_start', { folder: linked, pr: 12, pr_url: prUrl, head: 'HEAD', base: 'origin/main' })
+    assert.equal(startRes.isError, undefined, startRes.content[0].text)
+    const startPayload = JSON.parse(startRes.content[0].text)
     const groupId = startPayload.group.id
     assert.equal(startPayload.group.prNumber, 12)
     assert.equal(startPayload.roundLimit.maxRounds, 3)
@@ -602,7 +620,7 @@ class AgyStub {
     )
     assert.equal(prematureFinish1.json.result.isError, true, 'finish("approved") refused when seat is incomplete')
 
-    // Changing Settings after consent must not alter this run's model or permissions.
+    // Changing Settings after launch must not alter this run's model or permissions.
     await ui('window.copilotDesktop.openSettings()')
     let settings
     for (let attempt = 0; attempt < 120 && !settings; attempt++) {
@@ -620,13 +638,15 @@ class AgyStub {
       const saved = await api.updatePreferences({ reviewerAllowAll: false, minorFindingDeferral: true, minorFindingDeferralRounds: 1 })
       const profile = saved.profiles.find((candidate) => candidate.id === ${JSON.stringify(project.id)})
       await api.updateWorkspaceProfile(profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode,
-        profile.launch, profile.otherCli, [{ id: 'changed', cli: 'antigravity', model: 'changed-model' }])
+        profile.launch, profile.otherCli, [{ id: 'changed', cli: 'antigravity', model: 'changed-model' }], undefined, undefined, undefined, 'quick')
     })()`)
     settings.close()
 
-    // 3b. Mode "findings" + holdMs 1500: Retry seat from UI; while running, verify pr_reviewers_round refuses premature advance; then verify 'findings' settles!
+    // 3b. Retry the seat, observe the running check before allowing the stub to post, then verify its verdict.
     const FOLLOW_UP = 'rename `version` to `serviceVersion` — cosmetic, no behaviour change (deferred at round 1)'
-    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, holdMs: 1200, followUp: FOLLOW_UP }))
+    const observed = join(dumpDir, 'live-verification-seen')
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, observed, followUp: FOLLOW_UP,
+      verify: join(process.resourcesPath, 'default_app.asar') }))
     await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`)
 
     let retryRunningTab = null
@@ -649,6 +669,15 @@ class AgyStub {
     assert.equal(reviewerDump1.allowHttpOrigin, giteaOrigin.toLowerCase())
     const worktreePath1 = reviewerDump1.cwd
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head1Sha)
+    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(restartedFgTab.id)})`)
+    const runChip = '.meeting-strip-chips button.meeting-strip-chip:not(.meeting-strip-history)'
+    for (let i = 0; i < 100 && !await ui(`!!document.querySelector('${runChip}')`); i++) await delay(50)
+    await ui(`document.querySelector('${runChip}[aria-expanded="false"]')?.click()`)
+    const counters = '[...document.querySelectorAll(".pr-verification-seat dd")].map(cell => cell.textContent)'
+    for (let i = 0; i < 200 && !await ui(`(${counters}).length`); i++) await delay(50)
+    assert.deepEqual(await ui(counters), ['1', '1', '0', '0', '0'])
+    assert.equal(giteaIssueComments.length, 0)
+    await writeFile(observed, 'ready')
 
     // Wait for Round 1 findings to settle on Gitea!
     let findingsPayload = null
@@ -666,6 +695,27 @@ class AgyStub {
       await delay(100)
     }
     assert.ok(findingsPayload, 'Gitea findings + seat receipt settled seat as findings')
+    assert.equal(findingsPayload.group.seats[0].verification, undefined, 'progress stays out of author status')
+    const verifiedRun = (await getState()).tempReviewerGroups.find(group => group.id === groupId)
+    assert.equal(verifiedRun.verificationMode, 'deep', 'retry retained the approved depth after settings changed')
+    const verification = verifiedRun.seats[0].verification
+    assert.equal(verification.report.tokens, 17)
+    assert.deepEqual(verification.report.tests.map(test => test.result), ['passed', 'failed'])
+    assert.ok(verification.endedAt >= verification.startedAt)
+    const results = '.pr-verification-seat details'
+    for (let i = 0; i < 100 && !await ui(`!!document.querySelector('${results}')`); i++) await delay(50)
+    assert.deepEqual(await ui(counters), ['2', '0', '1', '1', '0'])
+    assert.match(await ui('document.querySelector(".pr-verification")?.innerText'), /Deep Review[\s\S]*17 tokens/)
+    await ui(`document.querySelector('${results} summary').click()`)
+    assert.deepEqual(await ui(`[...document.querySelectorAll('${results} li')].map(row => [...row.children].map(cell => cell.textContent))`),
+      [['Base', 'version', 'passed'], ['PR', 'version', 'failed']])
+    await ui(`document.querySelector('${results}').scrollIntoView({ block: 'center' })`)
+    await delay(100)
+    await writeFile(join(out, 'verification-results.png'), (await main.webContents.capturePage()).toPNG())
+    await ui(`document.querySelector('${runChip}[aria-expanded="true"]')?.click()`)
+    const copy = JSON.parse(await readFile(join(dumpDir, `scratch-${retryRunningTab.processId}.json`), 'utf8'))
+    for (let i = 0; i < 120 && await stat(copy.directory).catch(() => null); i++) await delay(100)
+    await assert.rejects(stat(copy.directory), { code: 'ENOENT' }, 'successful reviewer exit cleaned even an Electron archive')
     assert.equal(findingsPayload.allApprovedCurrentHead, false)
     assert.deepEqual(findingsPayload.minorDeferral, { afterRounds: 1, active: true }, 'status says deferral applies')
     assert.match(await readFile(join(dumpDir, `brief-${retryRunningTab.processId}.md`), 'utf8'), /## Deferring minor findings \(active from round 1; this is round 1\)/)
@@ -683,6 +733,7 @@ class AgyStub {
 
     // 3c. Author fixes finding, pushes head2Sha, and calls pr_reviewers_round -> verifies worktree reuse + pr-approve.mjs approval!
     await writeFile(behaviorFile, JSON.stringify({ mode: 'approve', giteaOrigin, followUp: FOLLOW_UP }))
+    git('checkout', '-q', 'feat/gitea-pr-12')
     await writeFile(join(repo, 'service.ts'), 'export const version = 3\n')
     git('add', '.')
     git('commit', '-q', '-m', 'fix reviewer finding round 2')
@@ -709,6 +760,8 @@ class AgyStub {
       mcpSessionId,
     )
     assert.equal(roundRes.json.result.isError, undefined, roundRes.json.result.content?.[0]?.text)
+    assert.equal((await getState()).tempReviewerGroups.find(group => group.id === groupId).seats[0].verification?.report,
+      undefined, 'new round clears results before worktree reuse')
 
     // Wait for Round 2 approval to settle!
     let approvedPayload = null
@@ -734,35 +787,32 @@ class AgyStub {
     // Verify worktree was reused cleanly on Round 2 (same checkout path, updated to head2Sha)!
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
 
-    // A changed reviewer configuration needs fresh consent before any launch on the new head.
+    // A changed startup configuration is rejected before changing rounds.
     await mkdir(join(repo, '.claude'), { recursive: true })
     await writeFile(join(repo, '.claude', 'settings.json'), '{}\n')
     git('add', '.claude/settings.json')
     git('commit', '-q', '-m', 'change local reviewer config for round 3')
-    const head3Sha = git('rev-parse', 'HEAD')
-    git('push', '-q', originBare, 'feat/gitea-pr-12:refs/heads/feat/gitea-pr-12')
-    git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', head3Sha)
-    giteaHead = head3Sha
-    const callReviewerTool = async (name, args) => {
-      const result = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } }, mcpSessionId)
-      return result.json.result
+    const advance = async () => {
+      giteaHead = git('rev-parse', 'HEAD')
+      git('push', '-q', originBare, 'feat/gitea-pr-12:refs/heads/feat/gitea-pr-12')
+      git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', giteaHead)
+      return callReviewerTool('pr_reviewers_round', { head: giteaHead, base: baseSha, summary: 'Update reviewer config.' })
     }
-    const advance = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'Update reviewer config.' })
-    assert.equal(advance.isError, undefined, advance.content[0].text)
-    for (let i = 0; i < 150 && !grantRoundConsent; i++) await delay(100)
-    assert.ok(grantRoundConsent, 'the new revision has its own consent dialog')
-    await assert.rejects(ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`), /Answer the question about hidden reviewers/)
-    const blockedAdvance = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'Still waiting for consent.', force: true })
-    assert.equal(blockedAdvance.isError, true)
-    assert.match(blockedAdvance.content[0].text, /Answer the question about hidden reviewers/)
-    grantRoundConsent()
+    const blocked = await advance()
+    assert.equal(blocked.isError, true)
+    assert.match(blocked.content[0].text, /startup configuration/)
+    git('revert', '--no-edit', 'HEAD')
+    const accepted = await advance()
+    assert.equal(accepted.isError, undefined, accepted.content[0].text)
+    const head3Sha = giteaHead
+    assert.deepEqual(prompts, [])
     let round3Approved = false
     for (let i = 0; i < 80 && !round3Approved; i++) {
       const result = await callReviewerTool('pr_reviewers_wait', { wait_seconds: 3 })
       const parsed = JSON.parse(result.content[0].text)
       round3Approved = parsed.group.round === 3 && parsed.allApprovedCurrentHead
     }
-    assert.equal(round3Approved, true, 'both seats can approve the configuration revision after consent')
+    assert.equal(round3Approved, true, 'both seats approve the corrected revision')
 
     // 3d. Finish review group as 'approved' (passes live Gitea verification) and verify hidden tabs + detached worktree are cleaned up!
     const finishRes = await mcpPost(
@@ -788,6 +838,7 @@ class AgyStub {
       'all hidden temporary reviewer tabs closed after pr_reviewers_finish',
     )
     await assert.rejects(stat(worktreePath1), { code: 'ENOENT' }, `detached reviewer worktree ${worktreePath1} removed cleanly`)
+    git('worktree', 'remove', linked)
     const worktreeList = git('worktree', 'list', '--porcelain')
     assert.equal(
       worktreeList.split(/\r?\n/).filter((line) => line.startsWith('worktree ')).length,

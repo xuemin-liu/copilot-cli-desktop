@@ -25,8 +25,8 @@ const resourcesRoot = macApp ? join(unpackedRoot, 'Contents', 'Resources') : joi
 const asarPath = join(resourcesRoot, 'app.asar')
 const unpackedAsarRoot = join(resourcesRoot, 'app.asar.unpacked')
 
-const prTools = ['pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-approve.mjs']
-const skills = ['fix-pr', 'review-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue']
+const prTools = ['local-review.mjs', 'local-review-snapshot.mjs', 'pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-verify.mjs']
+const skills = ['fix-pr', 'review-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']
 for (const file of [...prTools, ...skills.map(name => `skills/${name}/SKILL.md`)]) {
   if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged workflow resource missing: ' + file)
 }
@@ -75,6 +75,23 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
+for (const name of ['background-exec-host', 'background-exec-worker']) {
+  if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/main/${name}.js`)) {
+    throw new Error('Packaged application is missing ' + name)
+  }
+}
+if (process.platform === 'linux') {
+  for (const name of ['display.py', 'desktop.py']) {
+    if (!archiveEntries.some(entry => entry === `/dist/src/main/linux-gui/${name}`)) {
+      throw new Error('Packaged application is missing the Linux display helper ' + name)
+    }
+  }
+}
+for (const name of ['wsl-worker', 'wsl-tool-helper']) {
+  if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/main/${name}.bundle.mjs`)) {
+    throw new Error('Packaged application is missing ' + name)
+  }
+}
 if (!archiveEntries.some(entry => entry.replaceAll('\\', '/').endsWith('/@xterm/headless/lib-headless/xterm-headless.js'))) {
   throw new Error('Packaged application is missing the main process terminal parser')
 }

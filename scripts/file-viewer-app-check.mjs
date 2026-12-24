@@ -9,7 +9,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import fileSystem from 'node:fs/promises'
 import { mkdir, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { makePdf } from './pdf-fixture.mjs'
 
@@ -21,15 +21,33 @@ if (!process.versions.electron) {
   await mkdir(out, { recursive: true })
   const directory = join(out, `run-${Date.now()}`)
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
-  for (const pass of ['1', '2']) {
-    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter(arg => arg.startsWith('--asar=')), directory, pass], { env, stdio: 'inherit', windowsHide: true })
+  const clipboardOnly = process.argv.includes('--clipboard-only')
+  for (const pass of clipboardOnly ? ['clipboard'] : process.argv.includes('--quote-only') ? ['quote'] : ['1', '2', 'quote']) {
+    if (pass === 'quote') {
+      const bin = join(directory, 'bin')
+      await mkdir(bin, { recursive: true })
+      if (process.platform === 'win32') await fileSystem.copyFile(process.execPath, join(bin, 'agy.exe'))
+      else await symlink(process.execPath, join(bin, 'agy'))
+      const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
+      env[key] = bin + delimiter + env[key]
+      env.ANTIGRAVITY_GEMINI_DIR = join(directory, 'gemini')
+      delete env.SHELL
+      // A real PTY with a predictable idle screen. Record every input byte, including any accidental Enter.
+      await writeFile(join(directory, 'prompt.cjs'), String.raw`
+const fs = require('node:fs')
+process.stdin.setRawMode(true)
+process.stdin.on('data', data => fs.appendFileSync(__dirname + '/' + process.pid + '.log', data))
+process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\r\n? for shortcuts')
+`)
+    }
+    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter(arg => arg.startsWith('--asar=')), pass === 'quote' ? join(directory, 'quote') : directory, pass], { env, stdio: 'inherit', windowsHide: true })
     const timer = setTimeout(() => child.kill(), 240_000)
     try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, `pass ${pass} failed`) }
     finally { clearTimeout(timer) }
   }
-  console.log(`PASS: File tabs in the real app, across a restart${process.argv.some(arg => arg.startsWith('--asar=')) ? ' (packaged archive)' : ''}`)
+  if (!clipboardOnly && !process.argv.includes('--quote-only')) console.log(`PASS: File tabs in the real app, across a restart${process.argv.some(arg => arg.startsWith('--asar=')) ? ' (packaged archive)' : ''}`)
 } else {
-  const { app, BrowserWindow, shell, clipboard } = await import('electron')
+  const { app, BrowserWindow, shell, clipboard, dialog } = await import('electron')
   const [directory, pass] = process.argv.slice(-2)
   const asar = process.argv.find(arg => arg.startsWith('--asar='))?.slice('--asar='.length)
   const built = path => asar ? pathToFileURL(join(resolve(asar), 'dist', 'src', 'main', path)).href : `../dist/src/main/${path}`
@@ -44,7 +62,7 @@ if (!process.versions.electron) {
     shell.showItemInFolder = path => { revealed.push(path) }
     const openedWithApp = []
     shell.openPath = async path => { openedWithApp.push(path); return '' }
-    if (pass === '1') {
+    if (pass !== '2') {
       await mkdir(join(directory, 'userdata'), { recursive: true })
       await mkdir(join(directory, 'copilot-home'), { recursive: true })
       await mkdir(join(workspace, 'src'), { recursive: true })
@@ -81,6 +99,7 @@ if (!process.versions.electron) {
       const profile = createWorkspaceProfile(workspace)
       const alternateProfile = { ...createWorkspaceProfile(outside), manualSessionStart: true }
       await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, alternateProfile], activeProfileId: profile.id,
+        openFilesOutsideWorkspace: pass === 'clipboard',
         closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     }
     await import(built('main.js'))
@@ -228,7 +247,207 @@ if (!process.versions.electron) {
 
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const session = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
-    const open = (path, location, source = { tabId: session }) => ui(`window.copilotDesktop.openFile(${JSON.stringify(source)}, ${JSON.stringify(path)}, ${JSON.stringify(location ?? null)})`)
+    // An unloaded terminal can leave activeTabId null on a host without a CLI. Use the workspace
+    // folder as the clipboard fixture's source so it does not depend on a running session.
+    const source = pass === 'clipboard' ? { profileId, folder: workspace } : { tabId: session }
+    const open = (path, location, from = source) => ui(`window.copilotDesktop.openFile(${JSON.stringify(from)}, ${JSON.stringify(path)}, ${JSON.stringify(location ?? null)})`)
+
+    if (pass === 'clipboard') {
+      const button = `[...document.querySelectorAll('${panel} button')].find(b => b.textContent === 'Copy file')`
+      const notice = text => `document.querySelector('${panel} .file-panel-notice')?.textContent.includes(${JSON.stringify(text)})`
+      // Paste into a separate file-accepting document. Only read the File delivered by Chromium's paste event.
+      const receiver = new BrowserWindow({ show: false, webPreferences: { sandbox: true, backgroundThrottling: false } })
+      await receiver.loadURL('data:text/html,<div contenteditable autofocus>Paste here</div>')
+      for (const [name, bytes] of [['test image.png', PNG], ['notes #100%.txt', Buffer.from('Synthetic text file\n')]]) {
+        const path = join(workspace, name)
+        await writeFile(path, bytes)
+        await fileSystem.chmod(path, 0o444)
+        try {
+          await clipboard.writeText('before copy')
+          assert.deepEqual(await open(name), { ok: true })
+          await until(`${button}?.disabled === false && document.querySelector('${panel} .file-panel-title strong')?.textContent === ${JSON.stringify(name)}`, 'copyable file')
+          assert.equal(await clipboard.readText(), 'before copy')
+          if (name.endsWith('.txt')) {
+            await until(`document.querySelector('${panel} .file-lc')`, 'text to select')
+            await q('.file-lc', 'getSelection().selectAllChildren(element)')
+          }
+          const selection = await ui('getSelection().toString()')
+          if (name.endsWith('.txt')) assert.match(selection, /Synthetic text/)
+          const point = await ui(`(() => { const r = ${button}.getBoundingClientRect(); return { x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) } })()`)
+          for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 })
+          await until(notice('File copied'), 'native file write')
+          assert.equal(await ui('getSelection().toString()'), selection)
+          assert.equal(await ui('window.copilotDesktop.getState().then(s => s.activeTabId)'), session)
+          assert.equal(await clipboard.has('text/uri-list'), true)
+          await receiver.webContents.executeJavaScript(`
+            document.querySelector('div').focus()
+            window.result = new Promise(resolve => {
+              addEventListener('paste', async event => {
+                event.preventDefault()
+                const files = event.clipboardData.files
+                if (files.length !== 1) return resolve({ count: files.length })
+                const file = files[0]
+                resolve({ name: file.name, size: file.size, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) })
+              }, { once: true })
+              setTimeout(() => resolve('Paste timed out'), 5000)
+            })
+            true`)
+          receiver.webContents.paste()
+          assert.deepEqual(await receiver.webContents.executeJavaScript('window.result'), { name, size: bytes.length, bytes: [...bytes] })
+          await click('Copy path')
+          await until(notice('Path copied'), 'path text')
+          assert.equal(await clipboard.readText(), path)
+          const id = (await tools()).activeId
+          await assert.rejects(ui(`window.copilotDesktop.fileCommand(${JSON.stringify(profileId)}, ${JSON.stringify(id)}, 'copy-file', '0'.repeat(64))`), /changed/)
+          assert.equal(await clipboard.readText(), path)
+          assert.deepEqual(await readFile(path), bytes)
+        } finally { await fileSystem.chmod(path, 0o644) }
+      }
+      receiver.destroy()
+      const pendingPath = join(workspace, 'pending.txt')
+      await writeFile(pendingPath, 'initial')
+      assert.deepEqual(await open('pending.txt'), { ok: true })
+      await until(`document.querySelector('${panel} .file-lc')?.textContent.includes('initial')`, 'pending copy fixture')
+      const tab = (await tools()).activeId
+      const args = `${JSON.stringify(profileId)}, ${JSON.stringify(tab)}`
+      const revision = await ui(`window.copilotDesktop.fileRead(${args}, null).then(file => file.revision)`)
+      const copy = command => ui(`window.copilotDesktop.fileCommand(${args}, '${command}', '${revision}')`)
+      const realWorkspace = await fileSystem.realpath(workspace)
+      // Hold only the first request. The second command must finish before the first resumes.
+      const whileChecking = async (command, during, expected) => {
+        const operation = command === 'copy-file' ? 'lstat' : 'realpath'
+        const original = fileSystem[operation]
+        const paused = Promise.withResolvers()
+        const resume = Promise.withResolvers()
+        fileSystem[operation] = async (path, ...rest) => {
+          if (path === (operation === 'lstat' ? realWorkspace : pendingPath)) {
+            fileSystem[operation] = original
+            syncBuiltinESMExports()
+            paused.resolve()
+            await resume.promise
+          }
+          return original(path, ...rest)
+        }
+        syncBuiltinESMExports()
+        const first = copy(command).then(() => 'unexpected success', error => error.message)
+        try {
+          await Promise.race([paused.promise, first.then(result => assert.fail(result))])
+          await during()
+        } finally {
+          fileSystem[operation] = original
+          syncBuiltinESMExports()
+          resume.resolve()
+        }
+        assert.match(await first, expected)
+      }
+      await whileChecking('copy-file', () => copy('copy-path'), /newer copy/)
+      assert.equal(await clipboard.readText(), pendingPath)
+      await whileChecking('copy-path', () => copy('copy-file'), /newer copy/)
+      assert.equal(await clipboard.has('text/uri-list'), true)
+      await clipboard.writeText('before edit')
+      await whileChecking('copy-file', () => writeFile(pendingPath, 'changed in place'), /changed/)
+      assert.equal(await clipboard.readText(), 'before edit')
+      // Rechecking permission when a tab returns must not reset a cached PDF to fit width.
+      const outsidePdf = join(outside, 'outside.pdf')
+      await writeFile(outsidePdf, makePdf([['Outside report']]))
+      assert.deepEqual(await open(outsidePdf), { ok: true })
+      const pdfId = (await tools()).activeId
+      const page = `document.querySelector('${panel} .file-pdf .page')`
+      await until(`${page}?.querySelector('.textLayer')?.textContent.includes('Outside report')`, 'outside PDF')
+      assert.equal(await ui(button + '.disabled'), true)
+      const width = `${page}?.getBoundingClientRect().width`
+      const fitted = await ui(width)
+      await click('+')
+      await until(`${width} > ${fitted + 20}`, 'outside PDF zoom')
+      const zoomed = await ui(width)
+      await action({ type: 'select', id: tab })
+      await until(`document.querySelector('${panel} .file-lc')`, 'return to text')
+      await action({ type: 'select', id: pdfId })
+      await until(page, 'return to outside PDF')
+      const readPdf = known => ui(`window.copilotDesktop.fileRead(${JSON.stringify(profileId)}, ${JSON.stringify(pdfId)}, ${JSON.stringify(known)})`)
+      assert.deepEqual(await readPdf((await readPdf(null)).revision), { status: 'unchanged', copyable: false })
+      assert.equal(await ui(width), zoomed)
+      assert.equal(await ui(button + '.disabled'), true)
+      console.log('PASS: File tab native paste, read-only PNG and text bytes, selection, Copy path and stale revision')
+      app.exit(0)
+      return
+    }
+
+    if (pass === 'quote') {
+      process.env.NODE_REPL_EXTERNAL_MODULE = resolve(directory, '..', 'prompt.cjs')
+      const tabs = () => ui('window.copilotDesktop.getState().then(state => state.tabs)')
+      const start = async title => {
+        await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profileId)}, ${JSON.stringify(title)}, { cli: 'antigravity' })`)
+        for (let count = 0; count < 150; count++) {
+          const tab = (await tabs()).find(tab => tab.title === title)
+          if (tab?.screenActivity === 'idle') return tab
+          await delay(100)
+        }
+        throw new Error('No fixture prompt: ' + JSON.stringify(await tabs()))
+      }
+      const other = await start('Other')
+      const target = await start('Quote')
+      const log = tab => readFile(resolve(directory, '..', tab.processId + '.log'), 'utf8').catch(() => '')
+      const quoteButton = `[...document.querySelectorAll('${panel} button')].find(b => b.textContent === 'Quote in prompt')`
+      const select = async () => {
+        await q('.file-code', `(() => {
+          const cells = element.querySelectorAll('.file-lc')
+          const range = document.createRange()
+          range.setStart(cells[5].querySelector('span').firstChild, 3)
+          range.setEnd(cells[7].querySelector('span').firstChild, 10)
+          getSelection().removeAllRanges()
+          getSelection().addRange(range)
+        })()`)
+        await until(`${quoteButton}?.disabled === false`, 'source selection can be quoted')
+      }
+      const notice = text => `document.querySelector('${panel} .file-panel-notice')?.textContent.includes(${JSON.stringify(text)})`
+      const show = async path => {
+        assert.deepEqual(await open(path, null, { tabId: target.id }), { ok: true })
+        await until(`document.querySelector('${panel} .file-code .hljs-comment')`, 'highlighted source')
+        await delay(500)
+      }
+      await show('src/app.ts')
+      await click('Wrap')
+      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(target.id)}, 'Explain')`)
+      let confirm = async () => ({ response: 1 })
+      dialog.showMessageBox = (window, options) => options.title === 'Quote in prompt' ? confirm() : Promise.resolve({ response: 0 })
+      await select()
+      await click('Copy file')
+      await until(notice('File copied'), 'copied source file while editing a draft')
+      assert.equal(await log(target), 'Explain')
+      assert.equal(await ui(quoteButton + '.disabled'), false)
+      await click('Quote in prompt')
+      await until(notice('Quote added'), 'quote appended to draft')
+      const fence = '```'
+      const expected = 'Explain\x1b[200~\n\nFrom src/app.ts:6–8\n' + fence + '\na block\n\n   comment\n' + fence + '\x1b[201~'
+      await delay(150)
+      assert.equal(await log(target), expected)
+      await writeFile(join(workspace, 'src', 'app.ts'), (await readFile(join(workspace, 'src', 'app.ts'), 'utf8')) + '// changed\n')
+      await until(notice('Select the text again'), 'refresh drops the selection')
+      assert.equal(await ui(quoteButton + '.disabled'), true)
+      await select()
+      let switched
+      const switchDone = new Promise(resolve => { switched = resolve })
+      confirm = async () => { await activateSession(other.id); switched(); return { response: 1 } }
+      await click('Quote in prompt')
+      await switchDone
+      await delay(300)
+      assert.equal((await ui('window.copilotDesktop.getState()')).activeTabId, other.id)
+      assert.equal(await log(target), expected)
+      assert.equal(await log(other), '')
+      await activateSession(target.id)
+      confirm = async () => ({ response: 1 })
+      await show('worktrees/linked-worktree/src/app.ts')
+      await q('.file-code', "getSelection().selectAllChildren(element.querySelector('.file-source-rows'))")
+      await until(quoteButton + '?.disabled === false', 'select all')
+      await click('Quote in prompt')
+      await until(notice('worktree'), 'a nested worktree cannot be quoted into the parent')
+      assert.equal(await log(target), expected)
+      assert.equal(await log(other), '')
+      console.log('PASS: File quote preserves the draft, checks the file, and never submits or changes sessions')
+      app.exit(0)
+      return
+    }
 
     // --- Nothing is loaded or shown before the first file. ---
     assert.equal(await ui('typeof window.copilotFileViewers'), 'undefined', 'no viewer code is loaded at start-up')
@@ -512,7 +731,7 @@ if (!process.versions.electron) {
     assert.ok((await buttons()).includes('Open with default app'))
     assert.deepEqual(await open('tool.exe'), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-card`)})`, 'card for a program')
-    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Reveal in folder', 'Reveal in folder'], 'a program is never offered Open with default app')
+    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Copy file', 'Reveal in folder', 'Reveal in folder'], 'a program is never offered Open with default app')
     const exe = (await fileTabs()).find(tab => tab.file.path === 'tool.exe')
     await assert.rejects(ui(`window.copilotDesktop.fileCommand(${JSON.stringify(profileId)}, ${JSON.stringify(exe.id)}, 'open')`), /not opened from here/)
     assert.deepEqual(openedWithApp, [], 'the main process refuses to start a program even when asked directly')
@@ -524,7 +743,7 @@ if (!process.versions.electron) {
     assert.equal(await clipboard.readText(), join(workspace, 'tool.exe'))
     assert.deepEqual(await open('archive.zip'), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-card`)})?.textContent.includes('archive.zip')`, 'card for an archive')
-    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Reveal in folder', 'Reveal in folder'], 'a file with no viewer is only revealed')
+    assert.deepEqual(await buttons(), ['Reload', 'Copy path', 'Copy file', 'Reveal in folder', 'Reveal in folder'], 'a file with no viewer can be copied or revealed')
     const zip = (await fileTabs()).find(tab => tab.file.path === 'archive.zip')
     await assert.rejects(ui(`window.copilotDesktop.fileCommand(${JSON.stringify(profileId)}, ${JSON.stringify(zip.id)}, 'open')`), /not opened from here/)
     assert.deepEqual(openedWithApp, [])
@@ -608,7 +827,8 @@ if (!process.versions.electron) {
     await until(`(${pdfText}).includes('Second page delta')`, 'reloaded at the stamped time')
     await writeFile(report, same)
     await utimes(report, stamp, stamp)
-    assert.equal(await revisionOf(), stamped, 'new bytes, same size and time: the same revision')
+    assert.equal((await statFile(report)).mtimeMs, stamp.getTime())
+    assert.notEqual(await revisionOf(), stamped, 'the change time distinguishes new bytes with the same size and mtime')
     // An open find is run again in the reloaded document: "delta" is gone from it.
     await click('Find')
     await findFor('delta')

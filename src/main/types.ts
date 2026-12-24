@@ -1,4 +1,4 @@
-import type { WorkspaceField } from './workspace-defaults.js'
+import type { WorkspaceField, WorkspacePins } from './workspace-defaults.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { SessionPermissionMode } from './permission-modes.js'
 import type { ResumeMode } from './resume-args.js'
@@ -31,6 +31,10 @@ export type SessionLifecycleStatus =
 export type ScreenActivity = SessionActivity | 'approval-needed'
 
 export interface RestoredTab {
+  /** Resuming a transferred conversation can redraw the original text. Keep it out of terminal log files. */
+  switched?: true
+  /** A folder-based discovery did not prove ownership before exit. */
+  unverifiedDiscovery?: true
   title: string
   lastSessionId: string | null
   catalogId?: string
@@ -52,8 +56,18 @@ export interface RestoredTab {
   sideForkSourceId?: string
   /** Whether the session was started in its own Git worktree. Absent in config files written by older releases. */
   launchWorktree?: boolean
-  /** The existing linked worktree the session was started in, when it was. Checked again before every launch. */
+  /** The linked worktree the session was started in, when it was. Checked again before every launch. */
   launchWorktreePath?: string
+  /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
+  ownsLaunchWorktree?: true
+  /** False identifies a known ordinary checkout. Legacy tabs have no marker. */
+  issueDelivery?: boolean
+  /**
+   * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
+   * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
+   * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
+   */
+  wslWorktree?: SessionWorktreeInfo
   /** The session's browser keeps DevTools settings and Local Overrides to itself. */
   privateOverrides?: true
   /** The title follows Copilot's name for the session. Absent in config files written by older releases. */
@@ -68,12 +82,15 @@ export interface RestoredTab {
   active?: true
 }
 
-export interface WorkspaceProfile {
+export type WorkspaceProfile = import('./wsl-location.js').WorkspaceLocation & {
   /** Concrete launch values remain readable by older clients. Only these fields override Desktop. */
   overriddenFields?: WorkspaceField[]
+  /** Older profiles infer this from the absence of pins. An individual profile can also have zero pins. */
+  useDesktopDefaults?: boolean
+  /** Only saved pins, never read by launch consumers. An empty map differs from never having customized. */
+  inactiveLaunchPins?: WorkspacePins
   id: string
   name: string
-  path: string
   permissionPreset: PermissionPreset
   defaultResumeMode: ResumeMode
   launch: SessionLaunchConfig
@@ -89,6 +106,8 @@ export interface WorkspaceProfile {
   reviewerEntries?: ReviewerEntry[]
   /** The workspace's own reviewer list kept while the override is off. Absent: it never had one. */
   inactiveReviewerEntries?: ReviewerEntry[]
+  /** Omit to follow the Desktop verification depth independently of the reviewer list. */
+  prVerificationMode?: import('./pr-verification.js').PrVerificationMode
   tieredReview?: TieredReviewSettings
   tabs: RestoredTab[]
   /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
@@ -97,7 +116,23 @@ export interface WorkspaceProfile {
   general?: true
 }
 
+export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'restart' | 'ineligible'
+
 export interface DesktopSessionTab {
+  /** Set from the owning profile, never from a saved session or renderer. */
+  wslDistro?: string
+  /** Derived for renderer snapshots from the current Linux launch only. */
+  wslSessionTools?: 'ready' | 'restart' | 'restricted'
+  /** Derived for renderer snapshots only: whether this session has a live git-notes tool bridge. */
+  gitNotesReady?: boolean
+  /** Only the skills verified in the Linux CLI's own home for this launch. */
+  wslSkills?: import('./bundled-skills.js').PrWorkflowSkillName[]
+  /** Last failed WSL launch. Never persisted with the saved session. */
+  wslLaunchProblem?: string
+  /** Derived for renderer snapshots only. */
+  terminalAccess?: CodexTerminalAccess
+  /** The Windows Codex launch could not register the session terminal tool. */
+  terminalShellOnly?: boolean
   id: string
   title: string
   catalogId?: string
@@ -153,9 +188,19 @@ export interface DesktopSessionTab {
   /** Whether the session was started in its own Git worktree: the choice made in the new-session dialog, or the project
    * setting at the time. A fresh restart (a session Copilot has not stored yet) and a restore keep it. Saved. */
   launchWorktree?: boolean
-  /** The existing linked worktree of the project's repository the session was started in, chosen in the new-session
+  /** The linked worktree of the project's repository the session was started in, selected or created from the new-session
    * dialog. Restarts and restores launch there again while it is still one of the project's worktrees. Saved. */
   launchWorktreePath?: string
+  /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
+  ownsLaunchWorktree?: true
+  /** Interactive issue delivery consumes a project slot while its process is live. */
+  issueDelivery?: boolean
+  /**
+   * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
+   * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
+   * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
+   */
+  wslWorktree?: SessionWorktreeInfo
   /** The session's browser keeps DevTools settings and Local Overrides (its folder and its on/off switch) to itself instead
    * of using the ones every session shares. Chosen when the session starts; saved. */
   privateOverrides?: true
@@ -216,6 +261,12 @@ export type TempReviewerSeatVerdict =
   | 'stopped'
 
 export interface TempReviewerSeatView {
+  verification?: {
+    startedAt: number
+    endedAt?: number
+    report?: import('./pr-verification-session.js').VerificationReport
+    warning?: string
+  }
   id: string
   label: string
   tag?: string
@@ -229,6 +280,8 @@ export interface TempReviewerSeatView {
 }
 
 export interface TempReviewerGroupView {
+  verificationMode?: import('./pr-verification.js').PrVerificationMode
+  hasTestEvidenceSource?: boolean
   id: string
   hostTabId: string | null
   profileId: string
@@ -312,6 +365,10 @@ export interface CopilotResolution {
 }
 
 export interface DesktopControlTabView {
+  queue?: import('./desktop-control.js').GuiQueueView
+  virtual?: boolean
+  /** Only metadata is broadcast. Each image is fetched from the owning session. */
+  preview?: { id: string; at: string }
   enabled: boolean
   promptsBlocked: boolean
   paused: boolean
@@ -332,10 +389,13 @@ export interface DesktopState {
   keepGoing?: import('./keep-going.js').KeepGoingView[]
   desktopSendAvailability?: Record<string, DesktopSendAvailability>
   /** Scheduled prompts and their pending occurrences (workflow-schedules.ts). */
+  projectSchedules?: (Omit<import('./project-schedules.js').ProjectSchedule, 'snapshot' | 'text'> & { preview: string })[]
+  projectScheduleError?: string | null
   schedules?: import('./workflow-schedules.js').ScheduleView[]
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
+  taskWarnings?: { tabId: string; message: string }[]
   workflowTasks?: import('./workflow-types.js').WorkflowTask[]
   workflowFollowupDefaults?: import('./workflow-followups.js').FollowupDefault[]
   workflowFollowups?: import('./workflow-followups.js').FollowupGrant[]
@@ -348,9 +408,12 @@ export interface DesktopState {
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null
   workflowError?: string | null
+  workflowNotice?: string | null
   /** Runtime window placement, never persisted as session configuration. */
   poppedOutTabIds?: string[]
   windowSessionId?: string
+  /** Multiple documents: the visible reviewer in this window, including when its page is still loading. */
+  windowPeek?: { tabId: string; focused: boolean; request: number } | null
   desktopVersion: string
   resolution: CopilotResolution | null
   profiles: WorkspaceProfile[]
@@ -358,6 +421,7 @@ export interface DesktopState {
   tabs: DesktopSessionTab[]
   activeTabId: string | null
   sessionNavigation?: { back: boolean; forward: boolean }
+  multipleDocuments?: boolean
   maxSessionTabs: number
   recentLogs: string[]
   error: string | null

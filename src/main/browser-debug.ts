@@ -13,6 +13,7 @@ import { parseSafeHttpUrl } from './external-targets.js'
 import { parseBrowserAddress } from './browser-url.js'
 import type { BrowserBounds, BrowserDebugState, BrowserNetworkEntry, BrowserViewMode } from './browser-debug-types.js'
 import { restorableUrl, sanitizedHeaders, sanitizedText, sanitizedUrl } from './browser-privacy.js'
+import { readableUrl } from './browser-read-privacy.js'
 import { BrowserReader, type BrowserCursor } from './browser-reader.js'
 import { BROWSER_READ_COMMANDS, browserReadMethod, validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES, MAX_TEST_IMAGES, MAX_TEST_REQUEST_BYTES } from './browser-test-plan.js'
@@ -221,7 +222,7 @@ export class BrowserDebug {
   private readonly tabId: string
   private readonly notifyShortcut: (name: 'find' | 'find-close') => void
   /** Returns whether the app took the shortcut; one it leaves goes on to the window (its menu, if it has one). */
-  private readonly appShortcut: ((name: 'git-toggle' | 'close-window') => boolean) | undefined
+  private readonly appShortcut: ((name: 'git-toggle' | 'close-window', pageId: number) => boolean) | undefined
   private readonly showMenu: (menu: Menu, window: BaseWindow) => void
   /** Asks whether to leave a popup window whose page holds unsaved changes (its beforeunload guard). */
   private readonly confirmLeave: (window: BaseWindow) => Promise<boolean>
@@ -247,7 +248,7 @@ export class BrowserDebug {
   }
 
   constructor(private owner: BrowserWindow, private readonly settingsPath: string,
-    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
+    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window', pageId: number) => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
     this.projectMode = options.projectMode === true
     this.changed = () => {
       if (!this.disposed) queueMicrotask(() => {
@@ -405,6 +406,31 @@ export class BrowserDebug {
       title: page.contents.getTitle().slice(0, 160) || 'New browser', url: shownUrl(page),
       ...(page.window ? { window: true } : {}), ...(page.error ? { error: page.error } : {}) }))
   }
+  /** Live navigable URL of a page (retaining query parameters and fragments) for same-session moves. */
+  liveUrl(id: number): string {
+    const page = this.pages.get(id)
+    return page ? shownUrl(page) : ''
+  }
+  /** CLI status page entries for merging across project and global browser groups. */
+  statusPages(allowsPage?: (id: number) => boolean): Array<{ id: number; url: string; window?: true }> {
+    return this.pageList()
+      .filter(page => allowsPage?.(page.id) !== false)
+      .map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) }))
+  }
+  /** CLI `tabs` entries for merging across project and global browser groups. */
+  readableTabs(cursor: BrowserCursor): Array<{ id: number; url: string; active: boolean; loading: boolean; openerId?: number }> {
+    cursor.validate()
+    if (this.disposed) throw new Error('Browser session has closed.')
+    const activeId = cursor.active()
+    const pages = [...this.pages.values()]
+      .map(page => page.contents)
+      .filter(contents => !contents.isDestroyed() && cursor.allowsPage?.(contents.id) !== false)
+    return pages.map(contents => {
+      const opener = this.openerOf(contents.id)
+      return { id: contents.id, url: readableUrl(contents.getURL()), active: contents.id === activeId, loading: contents.isLoading(),
+        ...(opener && pages.some(page => page.id === opener) ? { openerId: opener } : {}) }
+    })
+  }
   openerOf(id: number): number | null { return this.pages.get(id)?.opener ?? null }
   hasPage(id: number): boolean { return this.pages.has(id) && !this.pages.get(id)!.contents.isDestroyed() }
   /** Read UI selection without refreshing reader state or validating a command cursor. */
@@ -433,6 +459,8 @@ export class BrowserDebug {
     const host = page.window ?? this.owner
     return { window: page.window !== null, ready: this.pageVisible(id) && host.isVisible() && !host.isMinimized() }
   }
+
+  get readerBusy(): boolean { return this.reader.isBusy }
 
   get windowMoveBusy(): boolean {
     return this.recording !== null || this.pendingClose.size > 0 || this.reader.windowMoveBusy
@@ -576,9 +604,9 @@ export class BrowserDebug {
         if (command && !input.shift && key === 'f') { this.notifyShortcut('find'); return true }
         if (key === 'escape' && this.findQuery) { this.stopFind(); this.notifyShortcut('find-close'); return true }
         // Ctrl+Shift+G belongs to the app (the Git panel). Find-next is Ctrl+G and F3; find-previous is Shift+F3.
-        if (command && input.shift && key === 'g' && this.appShortcut) { this.appShortcut('git-toggle'); return true }
+        if (command && input.shift && key === 'g' && this.appShortcut) { this.appShortcut('git-toggle', contents.id); return true }
         // In the browser's own window, Ctrl/Cmd+W returns the browser to its session, as from the window's header.
-        if (command && !input.shift && key === 'w' && this.appShortcut?.('close-window')) return true
+        if (command && !input.shift && key === 'w' && this.appShortcut?.('close-window', contents.id)) return true
         if (this.findQuery && (key === 'f3' || (command && !input.shift && key === 'g'))) { this.find(this.findQuery, !input.shift, true); return true }
         if (key === 'f12' || (command && input.shift && key === 'i')) { this.action('devtools'); return true }
         return false
@@ -957,6 +985,7 @@ export class BrowserDebug {
     if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !page.window) return false
     const key = input.key.toLowerCase()
     const command = input.control || input.meta
+    if (command && input.shift && key === 'g') return this.appShortcut?.('git-toggle', page.contents.id) ?? false
     if (key === 'f12' || (command && input.shift && key === 'i')) { this.toggleWindowDevtools(page); return true }
     if (command && !input.shift && key === 'l' && !fromDevtools) { page.chrome?.toolbar.focusAddress(); return true }
     if (command && !fromDevtools) {
@@ -1906,10 +1935,13 @@ export class BrowserDebug {
     })
   }
 
+  get hasDockedBounds(): boolean { return this.bounds !== null }
+
   setBounds(bounds: BrowserBounds | null): void {
-    if (!bounds) { this.reader.pageHidden(); this.reader.cancelPick() }
+    const hadBounds = this.bounds !== null
     this.bounds = bounds
     this.layout()
+    if (!bounds && hadBounds) { this.reader.pageHidden(true); this.reader.cancelPick() }
   }
 
   /** Move the same page and DevTools when its terminal is popped out or docked. */
@@ -2021,7 +2053,7 @@ export class BrowserDebug {
   }
 
   /** The session bridge owns its transport and token; it supplies a private page cursor. */
-  serveControl(request: IncomingMessage, response: ServerResponse, context: { port: number; token: string; cursor?: BrowserCursor }): void {
+  serveControl(request: IncomingMessage, response: ServerResponse, context: { port: number; token: string; cursor?: BrowserCursor; extraPages?: () => Array<{ id: number; url: string; window?: true }> }): void {
     const dispatch = (): void => {
       const send = (status: number, body: unknown): void => {
         response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -2100,25 +2132,62 @@ export class BrowserDebug {
       const pageId = cursor ? cursor.active() : this.activePageId
       if (cursor && (!this.pages.has(pageId) || cursor.allowsPage?.(pageId) === false)) { send(409, { message: 'Page closed; run tabs, then select a page ID.' }); return }
       if (request.method !== 'GET') { send(405, { message: 'Read-only browser API' }); return }
-      if (request.url === '/status') {
-        this.refreshState()
-        const scoped = cursor ? this.controlState(pageId) : this.snapshot
-        const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
-        send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
-          // Chromium can synthesize titles from URLs without a scheme. Omit titles
-          // from CLI metadata rather than exposing credentials in those strings.
-          pages: pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) })),
-          consoleCount: console.filter(entry => entry.pageId === pageId).length,
-          networkCount: network.filter(entry => entry.pageId === pageId).length })
-      } else if (request.url === '/console') send(200, this.state.console.filter(entry => entry.pageId === pageId))
-      else if (request.url === '/network') send(200, this.state.network.filter(entry => entry.pageId === pageId))
-      else if (/^\/request\/\d+$/.test(request.url ?? '')) {
-        const entry = this.state.network.find(entry => entry.id === request.url!.slice(9) && (!cursor || entry.pageId === pageId))
-        send(entry ? 200 : 404, entry ?? { message: 'Request not found; activity retains the latest 300 requests.' })
-      } else send(404, { message: 'Unknown browser route' })
+      this.sendActivity(request.url, pageId, cursor, send, context.extraPages)
     }
     if (context.cursor) this.reader.withCursor(context.cursor, dispatch)
     else dispatch()
+  }
+
+  /** The guest can supply a parsed test or a validated command, never a host file or HTTP route. */
+  async wslCommand(cursor: BrowserCursor, command: string, args: string[], plan: unknown, signal: AbortSignal,
+    extraPages?: () => Array<{ id: number; url: string; window?: true }>): Promise<unknown> {
+    return this.reader.withCursor(cursor, async () => {
+      if (command === 'test') {
+        try {
+          cursor.validate()
+          signal.throwIfAborted()
+          return await this.reader.test(plan, signal, 'linux')
+        } catch (error) { return { testFailure: this.testFailure(error) } }
+      }
+      cursor.validate()
+      signal.throwIfAborted()
+      if (BROWSER_READ_COMMANDS.some(value => value === command)) {
+        validateBrowserReadCommand(command, args)
+        try { return await this.reader.read(command, args, signal) }
+        catch (error) { throw new Error(sanitizedText(error instanceof Error ? error.message : 'Browser content unavailable')) }
+      }
+      const pageId = cursor.active()
+      if (!this.pages.has(pageId) || cursor.allowsPage?.(pageId) === false) throw new Error('Page closed. Run tabs and select a page ID.')
+      let result: unknown
+      this.sendActivity('/' + [command, ...args].join('/'), pageId, cursor, (status, body) => {
+        if (status !== 200) throw new Error('Browser activity unavailable. Check the command and request ID.')
+        result = body
+      }, extraPages)
+      return result
+    })
+  }
+
+  private sendActivity(url: string | undefined, pageId: number, cursor: BrowserCursor | undefined,
+    send: (status: number, value: unknown) => void, extraPages?: () => Array<{ id: number; url: string; window?: true }>): void {
+    if (url === '/status') {
+      this.refreshState()
+      const scoped = cursor ? this.controlState(pageId) : this.snapshot
+      const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
+      const ownPages = pages.filter(page => cursor?.allowsPage?.(page.id) !== false).map(page => ({ id: page.id, url: sanitizedUrl(page.url), ...(page.window ? { window: true } : {}) }))
+      const mergedPages = [...ownPages]
+      for (const entry of extraPages?.() ?? []) if (!mergedPages.some(page => page.id === entry.id)) mergedPages.push(entry)
+      send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
+        // Chromium can synthesize titles from URLs without a scheme. Omit titles
+        // from CLI metadata rather than exposing credentials in those strings.
+        pages: mergedPages,
+        consoleCount: console.filter(entry => entry.pageId === pageId).length,
+        networkCount: network.filter(entry => entry.pageId === pageId).length })
+    } else if (url === '/console') send(200, this.state.console.filter(entry => entry.pageId === pageId))
+    else if (url === '/network') send(200, this.state.network.filter(entry => entry.pageId === pageId))
+    else if (/^\/request\/\d+$/.test(url ?? '')) {
+      const entry = this.state.network.find(entry => entry.id === url!.slice(9) && (!cursor || entry.pageId === pageId))
+      send(entry ? 200 : 404, entry ?? { message: 'Request not found; activity retains the latest 300 requests.' })
+    } else send(404, { message: 'Unknown browser route' })
   }
 
   private async listen(): Promise<void> {

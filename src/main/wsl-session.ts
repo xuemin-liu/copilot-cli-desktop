@@ -1,0 +1,266 @@
+import { readFile } from 'node:fs/promises'
+import { browserInstructions } from './browser-session.js'
+import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
+import { randomUUID } from 'node:crypto'
+// The global timer, so tests can drive the polling with mocked timers.
+const delay = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms).unref() })
+import type { SessionIdDiscovery } from './agent-cli.js'
+import { spawnNodePty } from './node-pty-backend.js'
+import { PtySession } from './pty-session.js'
+import { sessionCliLabel } from './session-cli.js'
+import { WslClient, WslReadTimeout, type WslRelayEndpoint } from './wsl-client.js'
+import { isForkSessionId } from './copilot-rpc.js'
+import { validLinuxRoot } from './wsl-location.js'
+import { checkDistribution, wslLaunch } from './wsl-process.js'
+import { validSnapshot, type WslSession } from './wsl-protocol.js'
+import { readWslSkillBundle } from './wsl-skills.js'
+import { PR_WORKFLOW_SKILL_NAMES } from './bundled-skills.js'
+
+/** Where a discovery finds its workspace connection. Only `current` may start one. */
+export interface WslDiscoverySource {
+  /** The workspace's client, created if the last one closed. Throws once the workspace is gone. */
+  current(): WslClient
+  /** The workspace's client only if one is already open. Never creates or starts one. */
+  existing(): WslClient | undefined
+  /** Conversation IDs the workspace's tabs hold now. */
+  taken(): string[]
+  /** IDs claimed by any discovery in this workspace. Shared, and never released while the app runs. */
+  claims: Set<string>
+}
+
+/** The scan's worker is gone and this discovery has no copy of its snapshot to restore it elsewhere. */
+class DiscoveryLost extends Error {}
+/** The connection carrying a check closed. Another client may carry the next one. */
+class ConnectionLost extends Error {}
+
+const MAX_CONNECTION_FAILURES = 10
+
+/**
+ * Snapshot the guest store before the PTY starts, and keep a copy here so the scan survives a dropped connection: a
+ * replacement worker restores it from that copy and never takes a new snapshot after the launch.
+ */
+export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | 'antigravity', launchId?: string): SessionIdDiscovery {
+  const base = { op: 'discovery', key: randomUUID(), cli, ...(launchId ? { launchId } : {}) } as const
+  // The client whose worker holds (or may hold) the scan, and whether a reply has confirmed it does.
+  let holder: WslClient | undefined
+  let confirmed = false
+  let snapshot: string[] | null = null
+  let reject: string | undefined
+  const refused = new Set<string>()
+  let cancelled = false
+  // The client already told to drop the scan. Its worker no longer has it.
+  let released: WslClient | undefined
+  let found: string | null = null
+  let checking: Promise<string | null> | undefined
+  let starting = false
+  const taken = () => [...new Set([...source.claims, ...refused, ...source.taken().map(id => id.toLowerCase())])]
+
+  // Once cancelled, drop the scan wherever it is held now. Called again whenever a start or check settles, because a scan
+  // can reach a worker after cancel(): a start still under way, or the final check restoring it on a new connection.
+  const release = () => {
+    const client = holder
+    // The RPC handler can still be verifying the folder. Never let cancel overtake a start or check.
+    if (!cancelled || starting || checking || !client || client.closed || released === client) return
+    released = client
+    void client.discovery({ ...base, action: 'cancel' }).catch(() => {})
+  }
+
+  const cancel = () => {
+    if (cancelled) return
+    cancelled = true
+    // stop() calls check() synchronously after cancel() for one final chance to identify a fast conversation.
+    queueMicrotask(release)
+  }
+
+  const checkOn = async (client: WslClient): Promise<string | null> => {
+    if (client !== holder) confirmed = false
+    // Keep offering the snapshot until a reply confirms the restore: the worker may run two checks out of order.
+    const restore = !confirmed
+    if (restore && !snapshot) throw new DiscoveryLost('Linux session discovery disconnected.')
+    const sent = reject
+    let id
+    try {
+      id = await client.discovery({ ...base, action: 'check', taken: taken(), ...(sent ? { reject: sent } : {}), ...(restore && snapshot ? { snapshot } : {}) })
+    } catch (error) {
+      if (client.closed && !(error instanceof WslReadTimeout)) throw new ConnectionLost(error instanceof Error ? error.message : String(error))
+      // Remember the client either way: cancel must release the key the restore added there.
+      holder = client
+      throw error
+    }
+    holder = client
+    confirmed = true
+    // Keep a rejection until a check has delivered it: a timed-out check never reached the scan.
+    if (reject === sent) reject = undefined
+    if (id === null) return null
+    if (typeof id !== 'string' || !isForkSessionId(id)) throw new Error('Invalid Linux conversation ID.')
+    const claimed = id.toLowerCase()
+    // Claim before cancelling. An ID another tab holds goes back to the scan, which forgets it and keeps looking.
+    if (source.claims.has(claimed) || source.taken().some(other => other.toLowerCase() === claimed)) {
+      refused.add(claimed)
+      reject = id
+      return null
+    }
+    source.claims.add(claimed)
+    found = id
+    cancel()
+    return found
+  }
+
+  const run = (client: () => WslClient | undefined) => {
+    if (found) return Promise.resolve(found)
+    // Not started yet, or the start failed: the PTY has not spawned, so there is nothing to find.
+    if (!holder) return Promise.resolve(null)
+    return checking ??= (async () => {
+      const target = holder && !holder.closed ? holder : client()
+      // That worker already dropped the scan. Only another connection can still restore it.
+      return target && target !== released ? checkOn(target) : null
+    })().finally(() => {
+      checking = undefined
+      release()
+    })
+  }
+  // PtySession's last check before stopping. It may use a connection the workspace already has open (a restart opens
+  // one before it stops the old process), but never starts one, so a PTY exit after `wsl --shutdown` boots nothing.
+  const check = () => run(() => source.existing())
+  // A live PTY does not guarantee the distro is still running. Only an independent launch can replace a lost worker.
+  const poll = () => run(() => {
+    const client = source.existing()
+    if (!client) throw new DiscoveryLost('Linux session discovery disconnected.')
+    return client
+  })
+
+  return {
+    async ready() {
+      starting = true
+      try {
+        const client = source.current()
+        const result = await client.discovery({ ...base, action: 'start', taken: taken() })
+        holder = client
+        confirmed = true
+        const copy = result && typeof result === 'object' && 'snapshot' in result ? result.snapshot : null
+        snapshot = validSnapshot(copy) ? copy : null
+      } catch (error) { cancel(); throw error }
+      finally {
+        starting = false
+        // A tab stopped while the start was under way: its scan has now reached the worker.
+        release()
+      }
+    },
+    async find() {
+      const started = Date.now()
+      let failures = 0
+      try {
+        while (!cancelled) {
+          const wait = failures ? Math.min(60_000, 2_000 * 2 ** (failures - 1)) : Date.now() - started > 120_000 ? 10_000 : 2_000
+          await delay(wait)
+          if (cancelled) break
+          try {
+            await poll()
+            failures = 0
+          } catch (error) {
+            // A read that timed out alone leaves the scan and the connection in place: ask again there.
+            if (error instanceof WslReadTimeout) { failures = 0; continue }
+            // A dropped or failed connection: the next poll may reuse an independently opened one. Anything else ends the search, as before.
+            if (!(error instanceof ConnectionLost) || ++failures >= MAX_CONNECTION_FAILURES) throw error
+          }
+        }
+        return found
+      } finally { cancel() }
+    },
+    check, cancel,
+  }
+}
+
+export const wslLaunchIds = new WeakMap<PtySession, string>()
+
+export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
+  meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
+  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined) {
+  const { cli } = request
+  const restricted = cli === 'copilot' && request.preset === 'read-only'
+  const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
+  const command = await client.call({ op: 'launch', session: request, ...(skills ? { skills } : {}) })
+  // The PTY backend intercepts Desktop worktree flags on the host. A guest must never request one.
+  if (!validLinuxRoot(command.program) || !Array.isArray(command.args)
+    || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
+    || (command.sessionId !== null && !isForkSessionId(command.sessionId))
+    || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
+  if (checkSwitch) {
+    const flag = cli === 'codex' ? 'resume' : cli === 'claude' ? '--resume' : '--conversation'
+    const resumes = cli === 'copilot' ? command.args.includes('--resume=' + request.id)
+      : command.args.some((arg, i) => arg === flag && command.args[i + 1] === request.id)
+    if (!request.id || !resumes) throw new Error('The Linux CLI could not resume the transferred conversation.')
+  }
+  const workflows = skills && command.workflows
+  const tools = workflows?.tools
+  const wslSkills = tools && Array.isArray(workflows.installed)
+    ? PR_WORKFLOW_SKILL_NAMES.filter(name => workflows.installed.includes(name)) : []
+  const launchId = randomUUID()
+  const launch = wslLaunch(client.target, command.program, command.args, undefined, tools, undefined, launchId)
+  await checkDistribution(client.target)
+  const session: PtySession = new PtySession({
+    file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
+    sessionId: command.sessionId,
+    ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
+      ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
+    screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',
+    monitorSessionPermissions: false,
+    // Replace the merged host env at the final boundary, including for restarts.
+    spawnPty: async (file, args, options) => {
+      const isolated = { ...options, env: launch.env }
+      if (restricted || (cli === 'copilot' && !command.sessionId)) {
+        await checkSwitch?.(client.target.root)
+        return spawnNodePty(file, args, isolated)
+      }
+      // Restart prepares twice. Only here has the previous process finished flushing its session log.
+      const relays: WslClient[] = []
+      let stopping = false
+      const stop = () => { stopping = true; for (const relay of relays) relay.close() }
+      options.signal?.addEventListener('abort', stop, { once: true })
+      const connect = async (kind: 'meeting' | 'tools', endpoint?: WslRelayEndpoint) => {
+        if (!endpoint) return
+        const label = kind === 'meeting' ? 'meetings' : 'browser and terminal helpers'
+        const relay = new WslClient(kind, client.target, { relay: endpoint, disconnected: () => {
+          if (!stopping) session.emit('log', '\r\nWSL ' + label + ' are unavailable. Restart this tab to reconnect.\r\n')
+        } })
+        relays.push(relay)
+        const timeout = setTimeout(() => relay.close(), 15_000)
+        try {
+          options.signal?.throwIfAborted()
+          return kind === 'meeting'
+            ? await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
+            : await relay.call({ op: 'tools', sessionId: command.sessionId!, bundle: {
+              program: await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8'),
+              browserGuide: 'Use absolute paths on Linux storage. Recording sharing is unavailable in WSL.\n\n'
+                + browserInstructions('linux').split('## Workflow recordings')[0],
+              gitNotesGuide: WSL_GIT_NOTES_GUIDE,
+            } })
+        } catch {
+          relay.close()
+          options.signal?.throwIfAborted()
+          await checkDistribution(client.target)
+        } finally { clearTimeout(timeout) }
+      }
+      try {
+        options.signal?.throwIfAborted()
+        const dir = await connect('meeting', meeting?.(session))
+        options.signal?.throwIfAborted()
+        const sessionDir = cli === 'copilot' ? await connect('tools', sessionTools?.(session)) : undefined
+        options.signal?.throwIfAborted()
+        args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir, launchId).args
+        await checkSwitch?.(client.target.root)
+        const pty = await spawnNodePty(file, args, isolated)
+        pty.onExit(stop)
+        return pty
+      } catch (error) { stop(); throw error }
+    },
+  })
+  wslLaunchIds.set(session, launchId)
+  return {
+    session,
+    config: {
+      cliVersion: command.version, sessionPermissionPreset: cli === 'copilot' ? request.preset : null,
+      sessionPermissionMode: null, permissionWarning: command.warning, canFork: false, wslSkills,
+    },
+  }
+}

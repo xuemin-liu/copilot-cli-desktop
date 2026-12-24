@@ -1,10 +1,10 @@
 // Paths of a hidden Copilot reviewer that the first check (review-meeting-copilot-check.mjs) does not reach, in the real
 // Electron app with the real Copilot CLI and a loopback mock model (no paid request). Agreed in review meeting 3N9F.
 //
-// Covered: a Copilot session hosts with `start -Reviewers` on the meeting helper (consent, the hidden seat, its review
+// Covered: a Copilot session hosts with `start -Reviewers` on the meeting helper (the hidden seat, its review
 // delivered to the host, the helper's `status` listing the seats, `end`); a joined seat whose tab changes to another
 // conversation leaves the meeting with that reason; a seat that takes a message and never answers is taken out after
-// two rounds without a reply. With E2E_NO_PROMPT=1, "Ask before starting hidden reviewers" is left at its default (off) and case 4 checks
+// two rounds without a reply. With E2E_NO_PROMPT=1, case 4 checks
 // that the seat starts and joins without the question. Not covered: a conversation change while the first prompt's recipient is being verified.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
@@ -187,7 +187,7 @@ if (!process.versions.electron) {
       provider: { type: 'openai', baseUrl: process.env.E2E_MODEL_URL, model: 'ui-check-model', offline: true },
     })
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
     let main
     for (let attempt = 0; attempt < 150 && !main; attempt++) {
@@ -203,8 +203,15 @@ if (!process.versions.electron) {
     const mcpUrl = state.meetingToolsUrl
     assert.match(mcpUrl ?? '', /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
 
-    const client = async (name) => {
-      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+    const client = async (name, profile = project) => {
+      let url = mcpUrl
+      if (name === 'claude-code') {
+        const title = 'Fixture host ' + profile.id
+        const lookup = async () => (await getState()).tabs.find(t => t.title === title && t.status === 'running')
+        if (!await lookup()) await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profile.id)}, ${JSON.stringify(title)})`)
+        url = tagged(url, (await until('running host', lookup)).id)
+      }
+      const init = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
       let id = 2
       return async (tool, args = {}) => {
         const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
@@ -275,8 +282,7 @@ if (!process.versions.electron) {
     assert.equal(hostRun.seats[0].cli, 'copilot')
     const startAnswer = await until('the helper\'s answer to the start', async () => modelSaw(/Hidden reviewer sessions for meeting [0-9A-Z]{4}: Copilot CLI\./), 60_000)
     assert.match(startAnswer, /the helper's status command shows the seats/, 'a Copilot host is pointed at the helper, not at a tool it does not have')
-    // The start answers before the question is put: the run asks once its commit is known.
-    await until('the person to be asked', async () => consents === 1, 30_000)
+    assert.equal(consents, 0)
     // The seat reviews, its review is typed into the host, and the host's model asks for the status and ends the meeting.
     const digest = await until('the seat\'s review delivered to the host', async () => modelSaw(new RegExp(`round 1 · replies[\\s\\S]*${REVIEW_MARK}`)), 240_000)
     assert.match(digest, new RegExp(REVIEW_MARK))
@@ -285,12 +291,12 @@ if (!process.versions.electron) {
     const hostEnded = await until('the host\'s run to end', async () => { const group = await groupOf(hosted.id); return group?.stage === 'ended' ? group : null }, 90_000)
     assert.equal(hostEnded.outcome, 'closed')
     await allClosed('the host\'s hidden tab and checkout to go')
-    assert.equal(consents, 1, 'the person was asked once for the whole run, start to teardown')
+    assert.equal(consents, 0, 'no prompts from start to teardown')
     meetings.push(hosted.id)
     }
 
     async function withoutQuestion() {
-    // 4. The question is turned off in Settings: the seat starts and joins, and nobody is asked.
+    // 4. The seat starts and joins without setup.
     const hostD = await client('claude-code')
     const answerD = (await start(hostD, 'no question')).text
     assert.doesNotMatch(answerD, /being asked to allow them/, 'the host is not told the person is being asked')

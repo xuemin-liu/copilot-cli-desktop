@@ -113,6 +113,23 @@ test('resolveToolPanelPromptTarget preserves sideChat targeting, excludes tempRe
   )
 })
 
+test('Linux prompt routing requires an active regular tab in the requested workspace and distribution', () => {
+  const tab = makeTab('linux', 'ws', { wslDistro: 'Ubuntu' })
+  const target = (extra: Partial<DesktopSessionTab> = {}, poppedOutTabIds: string[] = []) => resolveToolPanelPromptTarget({
+    projectProfileId: 'ws', activeProfileId: 'ws', activeTabId: tab.id, wslDistro: 'Ubuntu',
+    sessions: [{ ...tab, ...extra }], visibleMain: tab, poppedOutTabIds,
+  })
+  assert.equal(target()?.id, tab.id)
+  assert.equal(target({ cli: 'codex' })?.id, tab.id, 'explicit Git pastes are available on other Linux CLIs')
+  for (const invalid of [
+    { workspaceProfileId: 'other' }, { wslDistro: 'Rocky10' }, { remote: true }, { sideChat: true },
+    { reviewer: true }, { status: 'starting' }, { status: 'approval-needed' }, { screenActivity: 'approval-needed' },
+  ] as const) assert.equal(target(invalid), undefined)
+  assert.equal(target({}, [tab.id]), undefined)
+  assert.equal(resolveToolPanelPromptTarget({ projectProfileId: 'ws', activeProfileId: 'ws',
+    activeTabId: tab.id, sessions: [tab], visibleMain: tab }), undefined)
+})
+
 test('reselecting a side chat during a reviewer peek clears the host peek so compact layout shows the side chat and closes it', () => {
   const host = makeTab('tab-host', 'ws-1')
   const side = makeTab('tab-side', 'ws-1', { sideChat: true, sideParentTabId: 'tab-host' })

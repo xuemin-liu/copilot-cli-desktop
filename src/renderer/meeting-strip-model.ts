@@ -1,5 +1,7 @@
+import { meetingHasTab, meetingInWindow, outsideHostedWithoutTabs, runInWindow } from '../main/meeting-windows.js'
 import { guestStalled } from '../main/meeting-contact.js'
 import type { MeetingView } from '../main/meeting.js'
+import { canCopyWslSkills, type SessionToolsPolicy } from '../main/session-tools-policy.js'
 import type { DesktopSessionTab, TempReviewerGroupView } from '../main/types.js'
 
 /**
@@ -8,19 +10,21 @@ import type { DesktopSessionTab, TempReviewerGroupView } from '../main/types.js'
  * person, and the short label each chip carries.
  */
 
+const MAX_JOIN_ROLE_CHARS = 60
+
 /**
- * A meeting an outside agent hosts, with no foreground Desktop tab in it yet: it belongs to no foreground tab, so it
- * shows above every tab until the person adds a session (or hosts/joins from a Desktop tab) or removes it.
+ * A WSL Copilot tab that can run the Linux meeting helper: the WSL session tools' own rule, so the two cannot drift
+ * apart. The person pastes the join request there; the desktop never joins or types for a WSL tab.
  */
-export function outsideHostedWithoutTabs(meeting: MeetingView, tabs: readonly DesktopSessionTab[] = []): boolean {
-  if (!meeting.hostTabId.startsWith('guest:')) return false
-  const isForegroundTab = (tabId: string | undefined): boolean => (
-    Boolean(tabId && tabs.some((tab) => tab.id === tabId && !tab.tempReviewer && !tab.reviewer))
-  )
-  if (isForegroundTab(meeting.hostDesktopTabId)) return false
-  if (meeting.participants.some((participant) => !participant.guest && (tabs.length === 0 || isForegroundTab(participant.tabId)))) return false
-  if (meeting.participants.some((participant) => isForegroundTab(participant.desktopTabId))) return false
-  return true
+export function wslJoinEligible(tab: SessionToolsPolicy & Pick<DesktopSessionTab, 'status'>): boolean {
+  return canCopyWslSkills(tab)
+}
+
+/** The one-line request a person sends in a WSL Copilot tab to join: "join meeting K7QF", or "... as tester" with a role. */
+export function wslJoinRequest(meetingId: string, role?: string): string {
+  // A role is part of a prompt: no control or format characters, one line, and no longer than a meeting role may be.
+  const clean = (role ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, MAX_JOIN_ROLE_CHARS).trim()
+  return `join meeting ${meetingId}${clean ? ` as ${clean}` : ''}`
 }
 
 /** The command that gives Claude Code the meeting tools, once; other agents take the same URL in their settings. */
@@ -103,6 +107,8 @@ export interface StripModel {
 }
 
 export interface StripContext {
+  /** Multiple documents only. The launcher has no session of its own. */
+  documentId?: string | null
   meetings: readonly MeetingView[]
   groups: readonly TempReviewerGroupView[]
   tabs: readonly DesktopSessionTab[]
@@ -116,17 +122,14 @@ export interface StripContext {
   now: number
 }
 
-const isHostTab = (meeting: MeetingView, tabId: string): boolean => meeting.hostTabId === tabId || meeting.hostDesktopTabId === tabId
-const isParticipantTab = (meeting: MeetingView, tabId: string): boolean => (
-  meeting.participants.some((participant) => participant.tabId === tabId || participant.desktopTabId === tabId)
-)
-
 /** The meetings the visible session hosts or takes part in, and those an outside agent hosts with no tab in them. */
-export function visibleMeetings(context: Pick<StripContext, 'meetings' | 'tabs' | 'activeTabId' | 'focusedPeekTabId'>): MeetingView[] {
+export function visibleMeetings(context: StripContext): MeetingView[] {
+  const { documentId, tabs, groups, activeProfileId } = context
+  if (documentId !== undefined) return context.meetings.filter(meeting => meetingInWindow(meeting, tabs, groups, documentId, activeProfileId))
   const contextTabIds = [context.focusedPeekTabId, context.activeTabId].filter((id): id is string => Boolean(id))
   if (contextTabIds.length === 0) return []
   return context.meetings.filter((meeting) => (
-    contextTabIds.some((id) => isHostTab(meeting, id) || isParticipantTab(meeting, id)) || outsideHostedWithoutTabs(meeting, context.tabs)
+    contextTabIds.some((id) => meetingHasTab(meeting, id)) || outsideHostedWithoutTabs(meeting, context.tabs)
   ))
 }
 
@@ -134,8 +137,9 @@ export function visibleMeetings(context: Pick<StripContext, 'meetings' | 'tabs' 
  * The runs the visible session hosts or reviews in, the workspace's untagged runs, and, in history only, finished runs
  * whose host tab has closed (they belong to no tab any more).
  */
-export function visibleRuns(context: Pick<StripContext, 'groups' | 'peekHostTabId' | 'activeProfileId'>): TempReviewerGroupView[] {
-  const { peekHostTabId, activeProfileId } = context
+export function visibleRuns(context: StripContext): TempReviewerGroupView[] {
+  const { documentId, peekHostTabId, activeProfileId } = context
+  if (documentId !== undefined) return context.groups.filter(group => runInWindow(context.tabs, group, documentId, activeProfileId))
   return context.groups.filter((group) => (
     (peekHostTabId !== null && (group.hostTabId === peekHostTabId || group.seats.some((seat) => seat.tabId === peekHostTabId)))
     || (activeProfileId !== null && group.profileId === activeProfileId

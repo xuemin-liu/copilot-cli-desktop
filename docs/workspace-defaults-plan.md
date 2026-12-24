@@ -9,22 +9,31 @@ apply the preview. If a workspace or saved tab changed, preview again.
 
 ## Change one workspace
 
+**Use Desktop defaults for this workspace** is checked when you add a workspace.
+Checking it hides launch fields and follows Desktop changes. Choose **Save profile** to apply the
+switch. Desktop keeps your last saved overrides. Unsaved launch edits survive
+toggling back before saving, but saving with the box checked discards those edits.
+
+Uncheck the box to restore saved overrides. Fields you left unpinned follow the
+latest defaults. If you have never saved individual settings, you start with
+a copy of all current defaults. Saving that copy pins every field, including
+permissions and omitted CLI flags. Review access changes before saving.
+
 - Edit a field to override it. **Pin here** keeps the displayed value even if it
   currently matches Desktop. Click **Save profile** to commit these changes.
-- Choose **Use Desktop default** to follow that field again. **Reset all launch
-  overrides** previews a return to Desktop defaults. Neither action changes
-  the workspace name, folder, reviewer list, or saved tabs.
+- Choose **Use Desktop default** to follow that field again. You can keep
+  individual settings open even when every field follows Desktop.
 - To bypass a Desktop choice and let a CLI decide, choose **Use CLI settings**
   or **Use CLI default** in that workspace. Pin the value if already selected.
   This omits the corresponding launch flag. Check the CLI's own configuration
   before relying on its permission behavior.
 
 For example, set a default Codex model and approval policy. Override the model
-in one project and leave approval inherited. The project follows later approval
+in one project and choose **Use Desktop default** for approval. The project follows later approval
 changes while continuing to use its own model. Desktop rejects an inherited
 Codex **Allow all** that would bypass an explicit workspace sandbox choice.
 
-**Copy from workspace** starts with only models and reasoning efforts selected.
+**Copy from workspace** lists workspaces using individual settings. It starts with only models and reasoning efforts selected.
 Choose which saved fields to bring into the Desktop draft. **Copy selected
 values** keeps the source project's overrides. **Copy and let this workspace
 follow** removes the source overrides for those fields in the same save.
@@ -69,6 +78,8 @@ backup to `desktop.json` in the same directory, then relaunch. This restores
 the saved tab list and other settings from the backup too. Desktop keeps
 distinct backups until you remove them. An older release can read the
 effective values but can discard inheritance information when it writes.
+Even older builds supporting version 1 defaults can drop the checkbox state
+and saved inactive launch overrides. Back up the file before downgrading.
 Upgrading again preserves the resulting settings and reapplies the legacy
 comparison.
 

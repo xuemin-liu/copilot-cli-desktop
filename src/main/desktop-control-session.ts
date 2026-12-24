@@ -16,7 +16,7 @@ export function desktopControlHelperPath(folder: string): string {
 // it is not printed, not put on a command line and not put in a URL.
 export const DESKTOP_CONTROL_HELPER = String.raw`[CmdletBinding(PositionalBinding=$false)]
 param(
-  [Parameter(Position=0)][ValidateSet('status', 'windows', 'screenshot', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'focus')][string]$Command = 'status',
+  [Parameter(Position=0)][ValidateSet('status', 'acquire', 'release', 'cancel', 'windows', 'screenshot', 'click', 'move', 'drag', 'scroll', 'type', 'key', 'focus')][string]$Command = 'status',
   [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Arguments,
   [string]$OutputPath,
   [string]$File
@@ -40,7 +40,11 @@ try {
   if ($PSBoundParameters.ContainsKey('File') -and $Command -ne 'type') { throw 'File is only used by type.' }
   $body = @{}
   switch ($Command) {
-    'status' { if ($Arguments.Count -ne 0) { Use 'status' } }
+    { $_ -in 'status','cancel' } { if ($Arguments.Count -ne 0) { Use $Command } }
+    { $_ -in 'acquire','release' } {
+      if ($Arguments.Count -gt 1) { Use ($Command + ' [ticket]') }
+      if ($Arguments.Count) { $body.ticket = $Arguments[0] }
+    }
     'windows' { if ($Arguments.Count -ne 0) { Use 'windows' } }
     'screenshot' {
       if ($Arguments.Count -gt 1) { Use 'screenshot [window-id|screen|screen:N] [-OutputPath new.png]' }
@@ -77,34 +81,48 @@ try {
       $body.text = [System.IO.File]::ReadAllText($item.FullName, [System.Text.Encoding]::UTF8)
     }
   }
-  if (!$env:COPILOT_DESKTOP_CONTROL_STATE -or !(Test-Path -LiteralPath $env:COPILOT_DESKTOP_CONTROL_STATE)) {
-    throw 'Desktop control is unavailable for this session. Check Settings > Desktop control and restart a local session with shell access.'
-  }
-  $desktopControl = Get-Content -LiteralPath $env:COPILOT_DESKTOP_CONTROL_STATE -Raw | ConvertFrom-Json
-  if ($desktopControl.pid -notmatch '^\d+$' -or [long]$desktopControl.pid -lt 1 -or [long]$desktopControl.pid -gt 2147483647 -or
-      !(Get-Process -Id ([int]$desktopControl.pid) -ErrorAction SilentlyContinue) -or
-      $desktopControl.port -notmatch '^\d+$' -or [long]$desktopControl.port -lt 1 -or [long]$desktopControl.port -gt 65535 -or
-      $desktopControl.token -notmatch '^[a-f0-9]{64}$') {
-    throw 'Desktop control state is stale. Restart this session to reconnect the helper.'
-  }
-  $desktopHeaders = @{ Authorization = 'Bearer ' + $desktopControl.token }
-  $desktopBody = [System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress -Depth 4))
-  try {
-    # Approval prompts wait for the user, so allow a long time.
-    $desktopResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $desktopControl.port + '/desktop/' + $Command) -Headers $desktopHeaders -ContentType 'application/json; charset=utf-8' -Body $desktopBody -TimeoutSec 600 -MaximumRedirection 0
-    [Console]::Out.WriteLine($desktopResponse.Content)
-  } catch [System.Net.WebException] {
-    $detail = $null
-    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { try { $detail = ($_.ErrorDetails.Message | ConvertFrom-Json).message } catch { $detail = $null } }
-    if (!$detail -and $_.Exception.Response) {
-      try {
-        $reader = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream())
-        $detail = ($reader.ReadToEnd() | ConvertFrom-Json).message
-      } catch { $detail = $null }
+  function Send-DesktopRequest {
+    if (!$env:COPILOT_DESKTOP_CONTROL_STATE -or !(Test-Path -LiteralPath $env:COPILOT_DESKTOP_CONTROL_STATE)) {
+      throw 'Desktop control is unavailable for this session. Check Settings > Desktop control and restart a local session with shell access.'
     }
-    if (!$detail) { $detail = 'The desktop did not answer. Is Copilot CLI Desktop still running?' }
-    throw $detail
+    $desktopControl = Get-Content -LiteralPath $env:COPILOT_DESKTOP_CONTROL_STATE -Raw | ConvertFrom-Json
+    if ($desktopControl.pid -notmatch '^\d+$' -or [long]$desktopControl.pid -lt 1 -or [long]$desktopControl.pid -gt 2147483647 -or
+        !(Get-Process -Id ([int]$desktopControl.pid) -ErrorAction SilentlyContinue) -or
+        $desktopControl.port -notmatch '^\d+$' -or [long]$desktopControl.port -lt 1 -or [long]$desktopControl.port -gt 65535 -or
+        $desktopControl.token -notmatch '^[a-f0-9]{64}$') {
+      throw 'Desktop control state is stale. Restart this session to reconnect the helper.'
+    }
+    $desktopHeaders = @{ Authorization = 'Bearer ' + $desktopControl.token }
+    $desktopBody = [System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress -Depth 4))
+    try {
+      # Approval prompts wait for the user, so allow a long time.
+      $desktopResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $desktopControl.port + '/desktop/' + $Command) -Headers $desktopHeaders -ContentType 'application/json; charset=utf-8' -Body $desktopBody -TimeoutSec 600 -MaximumRedirection 0
+      return $desktopResponse.Content
+    } catch [System.Net.WebException] {
+      $detail = $null
+      if ($_.ErrorDetails -and $_.ErrorDetails.Message) { try { $detail = ($_.ErrorDetails.Message | ConvertFrom-Json).message } catch { $detail = $null } }
+      if (!$detail -and $_.Exception.Response) {
+        try {
+          $reader = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream())
+          $detail = ($reader.ReadToEnd() | ConvertFrom-Json).message
+        } catch { $detail = $null }
+      }
+      if (!$detail) { $detail = 'The desktop did not answer. Is Copilot CLI Desktop still running?' }
+      throw $detail
+    }
   }
+  $result = Send-DesktopRequest
+  if ($Command -eq 'acquire') {
+    $turn = $result | ConvertFrom-Json
+    $body.ticket = $turn.ticket
+    while ($turn.state -eq 'waiting') {
+      Start-Sleep -Milliseconds 750
+      $result = Send-DesktopRequest
+      $turn = $result | ConvertFrom-Json
+    }
+    if ($turn.state -ne 'active') { throw 'Did not acquire the Windows desktop.' }
+  }
+  [Console]::Out.WriteLine($result)
 } catch {
   [Console]::Error.WriteLine('Desktop control refused: ' + $_.Exception.Message)
   exit 1
@@ -121,6 +139,33 @@ The user can let this session see the screen and use the mouse and keyboard in o
 The desktop asks for approval on the first action. The user can also turn it on from this session's toolbar. Use it only when the user asks you
 to do something in another app, or when a task can't be done with files and shell commands. Prefer the shell, file
 tools and this session's Debug browser (browser helper) whenever they can do the job.
+
+Before launching ANY visible Windows GUI test, including an app launched from the shell, wait in the shared
+GUI queue across all workspaces. Keep builds and headless tests parallel. Use a shell timeout long enough for
+the wait and test. Never launch after a failed or canceled acquire. Use this pattern in the original shell:
+
+\`\`\`powershell
+function Invoke-DesktopQueue {
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_CONTROL_HELPER" @args
+  if ($LASTEXITCODE -ne 0) { throw 'Desktop queue request failed' }
+}
+$turn = Invoke-DesktopQueue acquire | ConvertFrom-Json
+if ($turn.state -ne 'active') { throw 'Do not launch the GUI' }
+try {
+  # Launch the test here. Keep a blocking run under 30 minutes or renew while waiting:
+  # while (-not $process.WaitForExit(60000)) { Invoke-DesktopQueue acquire $turn.ticket | Out-Null }
+} finally {
+  # Close only your test windows and wait for them to exit BEFORE releasing.
+  Invoke-DesktopQueue release $turn.ticket
+}
+\`\`\`
+
+For interactive testing keep the same turn through screenshots and cleanup. Use status to check queue state,
+cancel to leave a wait and release after cleanup even on failure. A turn expires after 30 minutes without
+desktop actions. Renew with the original ticket. If renewal fails, the screen locks or the user stops
+the session, stop testing and clean up immediately. A reservation grants no screen or input permissions.
+If a harness already queues its own Desktop controller, let it acquire its turn. Holding an outer turn
+while waiting for that separate controller will deadlock the test.
 
 Run the helper with the existing shell tool:
 
@@ -146,9 +191,13 @@ How it works:
   Allow once covers one command. If canRequest is false, the user must turn on desktop control in the panel or restart
   the session. If the user denies or stops control, stop the task until they ask to continue.
 - windows lists visible windows with an id, the app, its title and whether it is approved, needs approval or is blocked.
+  For eligible windows, match the launched instance using pid, processCreated, owner and bounds. Do not guess from a title.
 - screenshot saves a PNG and answers with its path, a frameId and its size. View the PNG to see the screen.
   With no argument it captures the window in front. screen (or screen:N) captures a whole display; the user approves
   that separately.
+  For window captures check coverage (clear, partial, full) and maskedPixels. Hidden pixels are unavailable, even
+  behind another instance of the same program. For partial or full coverage, focus the intended window id, check
+  that focus succeeded and take a fresh shot before using the covered area. Target separate dialogs by their own id.
 - Every click, move, drag, scroll, key and type names the frameId of the screenshot it was planned from, with x and y
   in that screenshot's pixels. A frame is used for 30 seconds. If the answer says the screen changed, take a new
   screenshot and plan again; never retry the same coordinates blindly.

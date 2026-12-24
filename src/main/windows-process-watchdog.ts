@@ -6,7 +6,6 @@ export interface ProcessWatchdogLease {
   terminate?(): boolean
 }
 
-const require = createRequire(import.meta.url)
 let failureReported = false
 let failureReporter: (message: string) => void = message => console.error(message)
 
@@ -21,7 +20,7 @@ function reportFailure(error: unknown): void {
 }
 
 function loadJobApi() {
-  const koffi = require('koffi') as typeof import('koffi').default
+  const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
   const kernel = koffi.load('kernel32.dll')
   const basic = koffi.struct({
     PerProcessUserTimeLimit: 'int64', PerJobUserTimeLimit: 'int64', LimitFlags: 'uint32',
@@ -132,7 +131,12 @@ function loadJobApi() {
 
 let jobApi: ReturnType<typeof loadJobApi> | undefined
 
-interface ProcessIdentity { pid: number; created: bigint }
+export interface ProcessIdentity { pid: number; created: bigint }
+
+/** Snapshot with creation times so a recycled parent PID cannot adopt an older process. */
+export function windowsProcessInventory(): Map<number, ProcessIdentity[]> {
+  return (jobApi ??= loadJobApi()).processes()
+}
 
 /** Each inventory covers every descendant visible at that instant. Only newly
  * assigned parents need another pass for processes born before their assignment. */

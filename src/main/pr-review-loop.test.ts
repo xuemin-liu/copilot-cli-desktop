@@ -86,6 +86,18 @@ test('a review loop refuses a PR from a fork', () => fixture(async (h) => {
   assert.equal(h.controller.list().length, 0)
 }))
 
+test('the publishing review loop keeps its initial verification depth on later turns', () => fixture(async (h) => {
+  const grant = await h.controller.enroll(h.reviewerTask.id, URL, [], false, false, { role: 'reviewer', prVerificationMode: 'deep' })
+  h.controller.markReviewed(grant.id, first, base)
+  h.push(); h.advance(); await h.controller.tick()
+  assert.equal(h.controller.grant(grant.id)?.prVerificationMode, 'deep')
+  const prompt = h.journal.get(h.injected[0]!)!.text
+  assert.match(prompt, /Deep Review/)
+  assert.match(prompt, /runtime, functional and integration/)
+  assert.match(prompt, /allowed OS temp folder/)
+  assert.match(prompt, /never with gh/)
+}))
+
 test('a push wakes the reviewer once, with the reviewed head; its own comments never do', () => fixture(async (h) => {
   const grant = await enrollReview(h)
   assert.equal(grant.role, 'reviewer'); assert.equal(grant.authorId, ME); assert.equal(grant.checkedOut, first)

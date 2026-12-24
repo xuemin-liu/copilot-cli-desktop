@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { GRANT_DENIAL_MS, MeetingGrants, type GrantAnswer, type GrantQuestion } from './meeting-grants.js'
 
-async function setup(t: test.TestContext) {
+async function setup(t: test.TestContext, onAsk?: () => void) {
   const directory = await mkdtemp(join(tmpdir(), 'meeting-grants-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const file = join(directory, 'grants.json')
@@ -18,6 +18,7 @@ async function setup(t: test.TestContext) {
     canonical: async (folder) => { if (folder.includes('missing')) throw new Error('ENOENT'); return resolve(folder.replace(/[\\/]+$/, '')) },
     ask: async (question) => {
       asked.push(question)
+      onAsk?.()
       const answer = answers.shift() ?? 'deny'
       if (answer instanceof Error) throw answer
       return answer
@@ -27,6 +28,14 @@ async function setup(t: test.TestContext) {
 }
 
 const PROJECT = resolve('/work/project')
+
+test('legacy WSL choices are ignored and only manual folder grants survive', async t => {
+  const { file, grants } = await setup(t)
+  await writeFile(file, JSON.stringify({ version: 3, folders: [PROJECT], wslFolders: ['linux'], unattended: [{}], checkouts: [{}] }))
+  assert.deepEqual(await grants.rememberedFolders(), [PROJECT])
+  await grants.clear()
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { version: 3, folders: [] })
+})
 
 test('attaching a folder\'s changes is asked of the person, and "always" is remembered for that folder only', async (t) => {
   const h = await setup(t)
@@ -48,6 +57,15 @@ test('attaching a folder\'s changes is asked of the person, and "always" is reme
   assert.equal(h.asked[2]?.folder, resolve('/work/other'))
 })
 
+test('a native seat keeps its grant when the helper times out after asking', async t => {
+  let waiting = true
+  const h = await setup(t, () => { waiting = false })
+  h.answers.push('always')
+  assert.equal(await h.grants.attachChanges('Agent', PROJECT, () => waiting), 'allowed')
+  assert.equal(await h.make().attachChanges('Agent', PROJECT), 'allowed')
+  assert.equal(h.asked.length, 1)
+})
+
 test('a "no" stands for a while without asking again, then the person can be asked again', async (t) => {
   const h = await setup(t)
   h.answers.push('deny', 'once')
@@ -60,12 +78,14 @@ test('a "no" stands for a while without asking again, then the person can be ask
   assert.equal(h.asked.length, 2)
 })
 
-test('only one question is on screen at a time; a second request is told the person is busy, neither refused nor queued', async (t) => {
-  const h = await setup(t)
+test('only one question is on screen at a time; a second request is told the person is busy, neither refused nor queued', { timeout: 10_000 }, async (t) => {
+  let show!: () => void
+  const shown = new Promise<void>(resolveShown => { show = resolveShown })
+  const h = await setup(t, show)
   let answer!: (value: GrantAnswer) => void
   h.answers.push(new Promise<GrantAnswer>((resolveAnswer) => { answer = resolveAnswer }))
   const first = h.grants.attachChanges('Agent', PROJECT)
-  await new Promise((resolveTurn) => setImmediate(resolveTurn))
+  await shown
   assert.equal(await h.grants.attachChanges('Other agent', resolve('/work/other')), 'busy')
   assert.equal(await h.grants.readChanges('Reviewer', 'K7QF'), 'busy')
   assert.equal(h.asked.length, 1)
@@ -74,6 +94,33 @@ test('only one question is on screen at a time; a second request is told the per
   // The one that was turned away while the dialog was open was not answered "no" by the person, so it can ask now.
   h.answers.push('once')
   assert.equal(await h.grants.readChanges('Reviewer', 'K7QF'), 'allowed')
+})
+
+test('simultaneous first folder requests preserve the remembered choice in memory and on the next save', { timeout: 10_000 }, async (t) => {
+  const h = await setup(t)
+  let answer!: (value: GrantAnswer) => void
+  h.answers.push(new Promise<GrantAnswer>(resolveAnswer => { answer = resolveAnswer }))
+  const requests = [
+    h.grants.attachChanges('One', PROJECT),
+    h.grants.attachChanges('Two', resolve('/work/other')),
+  ]
+  assert.equal(await Promise.race(requests), 'busy')
+  assert.equal(h.asked.length, 1)
+  const alias = h.asked[0]!.folder! + '/'
+  assert.equal(await h.grants.attachChanges('Same folder', alias), 'busy')
+  answer('always')
+  assert.deepEqual((await Promise.all(requests)).sort(), ['allowed', 'busy'])
+  const saved = await h.make().rememberedFolders()
+  assert.equal(saved.length, 1)
+  assert.deepEqual(await h.grants.rememberedFolders(), saved)
+  assert.equal(await h.grants.attachChanges('Same folder', alias), 'allowed')
+  assert.equal(await h.make().attachChanges('Reopened', alias), 'allowed')
+  assert.equal(h.asked.length, 1)
+  h.answers.push('always')
+  assert.equal(await h.grants.attachChanges('Three', resolve('/work/later')), 'allowed')
+  const reopened = await h.make().rememberedFolders()
+  assert.equal(reopened.length, 2)
+  assert.ok(reopened.includes(saved[0]!))
 })
 
 test('nobody to ask, a dialog that fails, a folder that is gone and a damaged file are all "no"', async (t) => {

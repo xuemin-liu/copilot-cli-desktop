@@ -1,0 +1,115 @@
+import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
+import { fullCommit, type WslRevision } from './wsl-review-repo.js'
+import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import type { LinuxReviewPin, LinuxReviewTurn } from './wsl-protocol.js'
+import type { GuestDeps, GuestMailbox, GuestSeat } from './meeting-guests.js'
+import { validLocalReview } from './local-review-delivery.js'
+
+/** Called inside the dialog queue. Only a waiting request can open the dialog. Once shown,
+ * consent belongs to the same pending seat, even between the helper timeout and its retry. */
+export async function askLocalSharing(wanted: () => boolean, current: () => boolean,
+  show: () => Promise<boolean>): Promise<boolean | 'busy'> {
+  if (!wanted()) return 'busy'
+  return current() && await show() && current()
+}
+
+export function validWslLocalReview(value: unknown): value is LocalReview {
+  if (!validLocalReview(value) || Object.keys(value).length !== 2) return false
+  return new Set(value.untracked).size === value.untracked.length
+    && value.untracked.every(path => !/[\p{Cc}\p{Cf}\\:\uFFFD]/u.test(path)
+      && !path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))
+    && JSON.stringify(value).length <= 256 * 1024
+}
+
+/** A Copilot reviewer reads a verified snapshot through its own helper. Every other reviewer needs the meeting tools. */
+export function localReviewNeedsTools(reviewers: readonly { cli: string }[]): boolean {
+  return reviewers.some(reviewer => reviewer.cli !== 'copilot')
+}
+
+export function selectionKey(local: LocalReview): string {
+  return JSON.stringify([...local.untracked].sort())
+}
+
+export function matchesLocalRevision(live: WslRevision | string, approved: WslRevision): boolean {
+  return typeof live !== 'string' && live.head === approved.head && live.repository === approved.repository
+}
+
+export function checkLocalAttachment(patch: string, head: string, selection: string, index?: string): void {
+  if (patch.length > MAX_MEETING_PATCH_CHARS || Buffer.byteLength(JSON.stringify(patch)) > 12 * 1024 * 1024
+    || shareablePatch(patch) !== patch) throw new Error('The Linux snapshot cannot be shared intact.')
+  // hostChanges checks the digest before handing us the worker response.
+  const manifest = JSON.parse(patch.split('\n', 2)[1]!)
+  const layer = manifest?.layers?.[3]
+  if (manifest?.head !== head || (index && manifest.index !== index) || layer?.name !== 'selected' || JSON.stringify(layer.paths) !== selection) {
+    throw new Error('The Linux snapshot does not match the approved commit or selected files.')
+  }
+}
+
+export class LinuxReview {
+  host?: GuestSeat
+  readonly selection: string
+  constructor(readonly pin: LinuxReviewPin, private readonly opening: LocalReview,
+    readonly current: () => boolean, private readonly read: (local: LocalReview) => Promise<LinuxReviewPin>) {
+    if (!fullCommit(pin?.head) || !/^[a-f0-9]{64}$/.test(pin.identity) || !/^[a-f0-9]{64}$/.test(pin.index)) {
+      throw new Error('Cannot verify the Linux repository and index. Reopen the WSL workspace.')
+    }
+    this.selection = selectionKey(opening)
+  }
+
+  async validate(local: LocalReview, changes?: string) {
+    if (!this.current() || selectionKey(local) !== this.selection) throw new Error('Review permission or selection changed. Start again.')
+    if (changes !== undefined) {
+      if (localSnapshotId(changes) !== local.snapshot) throw new Error('The verified snapshot is incomplete or stale.')
+      checkLocalAttachment(changes, this.pin.head, this.selection, this.pin.index)
+    }
+    const live = await this.read(local)
+    if (!this.current() || live.identity !== this.pin.identity || live.head !== this.pin.head || live.index !== this.pin.index) {
+      throw new Error('The Linux repository, HEAD, index or review permission changed. Start a new review.')
+    }
+  }
+
+  attached(mailbox: GuestMailbox): LocalReview {
+    const snapshot = this.host && mailbox.localReview.snapshot(this.host)
+    if (!snapshot || !this.current() || this.host?.closed !== null) throw new Error('The Linux review is no longer active.')
+    return { snapshot, untracked: this.opening.untracked }
+  }
+}
+
+/** Only Desktop holds this guest seat. No helper or MCP token is issued to the CLI.
+ * The worker consumes one complete attachment, so it earns a single full-range page
+ * only after stdin, completion, freshness and the outstanding delivery all agree. */
+export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps, guest: GuestSeat, review: LinuxReview,
+  signal: AbortSignal, current: () => boolean, run: (turn: LinuxReviewTurn) => Promise<string>) {
+  const active = () => !signal.aborted && guest.closed === null && current()
+  let changes = '', previous = ''
+  while (active()) {
+    if (!await mailbox.wait(guest.id, 30_000, signal) || !active()) continue
+    const delivery = mailbox.take(guest.id)
+    if (!delivery) continue
+    const { kind, round, meetingId } = delivery
+    if (kind !== 'post' && kind !== 'discussion' && kind !== 'vote') throw new Error('Unexpected reviewer delivery.')
+    const local = review.attached(mailbox)
+    const post = await deps.material(meetingId, 'post', round)
+    if (!post) throw new Error('The review post is missing.')
+    if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
+    const replies = kind === 'post' ? previous : await deps.material(meetingId, 'replies', kind === 'vote' ? round - 1 : round)
+    if (replies === null) throw new Error('Missing review replies. Start a fresh round.')
+    await review.validate(local, changes)
+    const pending = () => active() && mailbox.given(guest.id) === delivery && review.attached(mailbox).snapshot === local.snapshot
+    if (!pending()) continue
+    const reply = await run({ kind, round, post, replies, changes, snapshot: local.snapshot })
+    if (!pending()) continue
+    await review.validate(local, changes)
+    if (!pending() || mailbox.answer(guest.id) !== delivery) continue
+    if (kind === 'post') {
+      mailbox.localReview.page(guest, round, changes, 0, changes.length)
+      mailbox.localReview.reply(guest, round)
+    }
+    previous = reply
+    deps.turnCompleted(guest, delivery, reply)
+  }
+}
+
+export function validVerification(name: string, offset: number, id: unknown): boolean {
+  return name === 'changes' && offset === 0 && typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+}

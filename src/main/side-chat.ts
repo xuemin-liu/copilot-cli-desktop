@@ -7,7 +7,7 @@ import type { WorkspaceProfile } from './types.js'
  * including on restart and app relaunch. This is a model-tool restriction,
  * not an OS sandbox: both processes still share the workspace filesystem.
  */
-export function sideChatProfile(profile: WorkspaceProfile, capabilities: CopilotCapabilities): WorkspaceProfile {
+export function sideChatProfile<T extends WorkspaceProfile>(profile: T, capabilities: CopilotCapabilities): T {
   if (!capabilities.toolAllowlist) throw new Error('Side chat requires Copilot CLI tool allowlists. Update Copilot CLI from Settings.')
   return {
     ...profile,

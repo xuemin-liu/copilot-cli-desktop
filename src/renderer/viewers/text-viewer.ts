@@ -1,3 +1,4 @@
+import { sourceLines as splitLines } from '../../main/source-selection.js'
 // Loaded only when a text or Markdown file is first opened (see ../file-viewers.ts), so the libraries below cost nothing
 // at start-up. Everything here turns untrusted file text into HTML that is safe to put in the main window.
 import MarkdownIt from 'markdown-it'
@@ -17,7 +18,6 @@ const HIGHLIGHT_LIMIT = 400_000
 const HIGHLIGHT_LINE_LIMIT = 10_000
 
 const escapeHtml = (text: string): string => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
-const splitLines = (text: string): string[] => text.replace(/\r\n?/g, '\n').split('\n')
 
 /** Cut highlighted HTML at line ends. A span that is open across a line end (a block comment) is closed and opened again,
  * so every line is well-formed on its own. */

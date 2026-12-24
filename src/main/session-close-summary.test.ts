@@ -2,14 +2,22 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
-import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
+import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
+import { codexOwnerIds } from './codex-rollout.js'
+import { checkSourceOwner } from './switch-history.js'
+import {
+  runWindowsStoreProbeWithRetry,
+  WindowsProbeError,
+  type WindowsProbeErrorReason,
+} from './session-close-summary-windows-retry.js'
 
 const id = '12345678-1234-4234-8234-123456789012'
 const jsonl = (...entries: unknown[]): string => entries.map(entry => JSON.stringify(entry)).join('\n') + '\n'
@@ -227,8 +235,59 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
   assert.equal(await generateCloseSummary('antigravity', id, launch, signal), null)
 })
 
+const guardianId = '42345678-1234-4234-8234-123456789012'
+const userMeta = { id, session_id: id, source: 'cli', thread_source: 'user' }
+const guardianMeta = {
+  id: guardianId, session_id: id, parent_thread_id: id,
+  source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review',
+}
+
+test('Codex owner proof rejects ambiguous, incomplete and unrelated writable rollouts', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'summary-guardian-'))
+  t.after(() => rm(cwd, { recursive: true, force: true }))
+  const root = join(cwd, 'user.jsonl')
+  const child = join(cwd, 'guardian.jsonl')
+  const files = new Map([[child, guardianId], [root, id]])
+  const header = (meta: object) => jsonl({ type: 'session_meta', payload: { cwd, ...meta } })
+  await writeFile(root, header(userMeta))
+  const guardian = header(guardianMeta)
+  await writeFile(child, guardian)
+  assert.deepEqual(await codexOwnerIds(files), [id])
+  if (process.platform === 'win32') {
+    await writeFile(child, header({ ...guardianMeta, cwd: '\\\\?\\' + cwd }))
+    assert.deepEqual(await codexOwnerIds(files), [id])
+    await writeFile(child, header({ ...guardianMeta, cwd: cwd.slice(2) }))
+    assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+    await writeFile(child, guardian)
+  }
+  const duplicate = join(cwd, 'duplicate.jsonl')
+  await writeFile(duplicate, guardian)
+  assert.equal((await codexOwnerIds(new Map([...files, [duplicate, guardianId]]))).length, 3)
+  assert.equal((await codexOwnerIds(new Map([[child, guardianId], [duplicate, guardianId]]))).length, 2)
+  for (const invalid of [
+    guardian.trimEnd(), '{broken}\n' + guardian, header({ ...guardianMeta, instructions: 'x'.repeat(256 * 1024) }),
+    header({ ...userMeta, id: guardianId, session_id: guardianId }),
+    ...[
+      { id }, { session_id: guardianId }, { parent_thread_id: guardianId }, { parent_thread_id: null },
+      { source: { subagent: { other: 'worker' } } }, { thread_source: 'user' },
+      { cwd: join(cwd, 'elsewhere') }, { forked_from_id: id },
+    ].map(change => header({ ...guardianMeta, ...change })),
+  ]) {
+    await writeFile(child, invalid)
+    assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+  }
+  await writeFile(child, guardian)
+  for (const change of [{ source: 'exec' }, { thread_source: 'guardian_review' }, { parent_thread_id: guardianId }, { session_id: null }]) {
+    await writeFile(root, header({ ...userMeta, ...change }))
+    assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+  }
+  await writeFile(root, header({ ...userMeta, cwd: '.' }))
+  await writeFile(child, header({ ...guardianMeta, cwd: '.' }))
+  assert.deepEqual(await codexOwnerIds(files), [guardianId, id])
+})
+
 test('fresh close summaries verify the writable native store of the PTY process', {
-  skip: process.platform !== 'linux' && process.platform !== 'darwin',
+  skip: !['linux', 'darwin', 'win32'].includes(process.platform),
 }, async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-process-owner-'))
   const day = join(home, 'sessions', '2026', '12', '10')
@@ -236,9 +295,10 @@ test('fresh close summaries verify the writable native store of the PTY process'
   const codex = join(day, 'rollout-fixture-' + id + '.jsonl')
   const agy = join(conversations, id + '.db')
   const another = join(day, 'rollout-fixture-32345678-1234-4234-8234-123456789012.jsonl')
+  const outside = join(home, 'rollout-fixture-' + id + '.jsonl')
   await mkdir(day, { recursive: true })
   await mkdir(conversations, { recursive: true })
-  for (const file of [codex, agy, another]) await writeFile(file, 'fixture')
+  for (const file of [codex, agy, another, outside]) await writeFile(file, 'fixture')
   const children: ReturnType<typeof spawn>[] = []
   t.after(async () => {
     await Promise.all(children.map(async child => {
@@ -249,14 +309,17 @@ test('fresh close summaries verify the writable native store of the PTY process'
     }))
     await rm(home, { recursive: true, force: true })
   })
+  const holder = [
+    'const fs = require("node:fs")',
+    'const [mode, ...files] = process.argv.slice(1)',
+    'for (const file of files) fs.openSync(file, mode)',
+    'process.stdin.resume()',
+    'process.stdin.on("end", () => process.exit())',
+    'process.stdout.write("ready")',
+    'setInterval(() => {}, 1000)',
+  ].join('\n')
   const start = async (mode: string, ...files: string[]): Promise<number> => {
-    const child = spawn(process.execPath, ['-e', [
-      'const fs = require("node:fs")',
-      'const [mode, ...files] = process.argv.slice(1)',
-      'for (const file of files) fs.openSync(file, mode)',
-      'process.stdout.write("ready")',
-      'setInterval(() => {}, 1000)',
-    ].join('\n'), mode, ...files], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const child = spawn(process.execPath, ['-e', holder, mode, ...files], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
     children.push(child)
     await Promise.race([
       once(child.stdout!, 'data'),
@@ -264,8 +327,8 @@ test('fresh close summaries verify the writable native store of the PTY process'
     ])
     return child.pid!
   }
-  const [codexPid, agyPid, readerPid, ambiguousPid] = await Promise.all([
-    start('r+', codex), start('r+', agy), start('r', codex), start('r+', codex, another),
+  const [codexPid, agyPid, readerPid, ambiguousPid, appendPid, outsidePid] = await Promise.all([
+    start('r+', codex), start('r+', agy), start('r', codex), start('r+', codex, another), start('a', codex), start('r+', outside),
   ])
   const env = { CODEX_HOME: home, ANTIGRAVITY_GEMINI_DIR: home }
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env), true)
@@ -273,6 +336,267 @@ test('fresh close summaries verify the writable native store of the PTY process'
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, agyPid, env), false)
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, readerPid, env), false)
   assert.equal(await ownsDiscoveredCloseSummary('codex', id, ambiguousPid, env), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, appendPid, env), true)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, outsidePid, env), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, { CODEX_HOME: join(home, 'missing') }), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env, AbortSignal.abort()), false)
+
+  const guardian = join(day, 'rollout-fixture-' + guardianId + '.jsonl')
+  await writeFile(codex, jsonl(
+    { type: 'session_meta', payload: { cwd: home, ...userMeta } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Check this task.' } },
+  ))
+  await writeFile(guardian, jsonl(
+    { type: 'session_meta', payload: { cwd: home, base_instructions: 'x'.repeat(20_000), ...guardianMeta } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Wrong thread.' } },
+  ))
+  const pid = await start('a', guardian, codex, codex)
+  const reasons: string[] = []
+  const verifyStore = (candidate: string) => ownsDiscoveredCloseSummary('codex', candidate, pid, env, undefined, reason => reasons.push(reason))
+  assert.equal(await verifyStore(id), true)
+  assert.equal(await verifyStore(guardianId), false)
+  assert.deepEqual(reasons, ['store-id-mismatch'])
+  const program = { command: 'unused', prefixArgs: [], version: null, cwd: home, env }
+  await checkSourceOwner({ cli: 'codex', id, pid }, program)
+  await assert.rejects(checkSourceOwner({ cli: 'codex', id: guardianId, pid }, program), /verify/)
+  assert.deepEqual(await generateCloseSummary('codex', id, program, new AbortController().signal),
+    { source: 'local', text: 'Check this task.' })
+
+  if (process.platform === 'win32') {
+    // The npm launcher has no store handles itself. Its child has an append
+    // handle and pending stdin pipe read; inspecting the pipe must not hang.
+    const launcher = spawn(process.execPath, ['-e', `
+      const child = require('node:child_process').spawn(process.execPath,
+        ['-e', ${JSON.stringify(holder)}, 'a', process.argv[1]], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
+      child.stdout.once('data', () => process.send(child.pid))
+      process.once('message', () => child.stdin.end())
+      child.once('exit', () => process.exit())
+    `, codex], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true })
+    children.push(launcher)
+    await Promise.race([
+      once(launcher, 'message'),
+      once(launcher, 'exit').then(() => { throw new Error('Launcher fixture exited before its child held the store') }),
+    ])
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, launcher.pid!, env), true)
+    // Run different requests concurrently to ensure one probe cannot receive another's proof.
+    assert.deepEqual(await Promise.all([
+      ownsDiscoveredCloseSummary('codex', id, launcher.pid!, env),
+      ownsDiscoveredCloseSummary('codex', id, readerPid, env),
+      ownsDiscoveredCloseSummary('antigravity', id, agyPid, env),
+    ]), [true, false, true])
+    const childExit = once(launcher, 'exit')
+    launcher.send('exit')
+    await childExit
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, launcher.pid!, env), false)
+
+    // Directory add-file rights share the FILE_WRITE_DATA bit. A directory
+    // named like a rollout must never provide proof.
+    const directoryId = '32345678-1234-4234-8234-123456789012'
+    const directory = join(day, 'rollout-directory-' + directoryId + '.jsonl')
+    await mkdir(directory)
+    const directoryHolder = spawn(process.execPath, ['-e', `
+      const koffi = require('koffi')
+      const kernel = koffi.load('kernel32.dll')
+      const open = kernel.func('void * __stdcall CreateFileW(str16 path, uint32 access, uint32 share, void *security, uint32 disposition, uint32 flags, void *templateFile)')
+      const handle = open(process.argv[1], 0x82, 7, null, 3, 0x02000000, null)
+      if (!handle || BigInt.asIntN(64, koffi.address(handle)) === -1n) process.exit(1)
+      process.stdout.write('ready')
+      setInterval(() => {}, 1000)
+    `, directory], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+    children.push(directoryHolder)
+    await Promise.race([
+      once(directoryHolder.stdout!, 'data'),
+      once(directoryHolder, 'exit').then(() => { throw new Error('Directory fixture exited before opening its handle') }),
+    ])
+    assert.equal(await ownsDiscoveredCloseSummary('codex', directoryId, directoryHolder.pid!, env), false)
+
+    const controller = new AbortController()
+    const canceled = ownsDiscoveredCloseSummary('codex', id, codexPid, env, controller.signal)
+    // Let the queue dispatch before canceling, without yielding to a worker
+    // message. A new preview must get its own proof once that probe finishes.
+    await new Promise<void>(resolve => queueMicrotask(() => queueMicrotask(resolve)))
+    controller.abort()
+    assert.equal(await canceled, false)
+    assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env), true)
+
+    // Exercise the actual Electron utility-process route (the Node fixtures
+    // above use child_process.fork). Quit while native initialization may
+    // still be under way, as well as after an ordinary proof and cancellation.
+    const electronMain = join(home, 'ownership-electron.mjs')
+    await writeFile(electronMain, `
+      import { app } from 'electron'
+      import { ownsDiscoveredCloseSummary } from ${JSON.stringify(new URL('./session-close-summary-owner.js', import.meta.url).href)}
+      import { stopWindowsCloseSummaryProbes } from ${JSON.stringify(new URL('./session-close-summary-windows.js', import.meta.url).href)}
+      app.setPath('userData', ${JSON.stringify(join(home, 'electron-data'))})
+      app.disableHardwareAcceleration()
+      app.on('will-quit', stopWindowsCloseSummaryProbes)
+      const verify = signal => ownsDiscoveredCloseSummary('codex', ${JSON.stringify(id)}, ${codexPid}, ${JSON.stringify(env)}, signal)
+      app.whenReady().then(async () => {
+        if (process.argv.includes('quit-during-probe')) {
+          void verify()
+          setTimeout(() => app.quit(), 50)
+          return
+        }
+        if (!await verify()) throw new Error('Electron did not verify the store')
+        const cancel = new AbortController()
+        const pending = verify(cancel.signal)
+        await new Promise(resolve => queueMicrotask(() => queueMicrotask(resolve)))
+        cancel.abort()
+        if (await pending || !await verify()) throw new Error('Electron did not recover after cancellation')
+        app.quit()
+      }).catch(error => { console.error(error); stopWindowsCloseSummaryProbes(); app.exit(1) })
+    `)
+    const electron = createRequire(import.meta.url)('electron') as string
+    for (const mode of ['verify', 'quit-during-probe']) {
+      const child = spawn(electron, [electronMain, mode], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, timeout: 30_000 })
+      children.push(child)
+      let stderr = ''
+      child.stderr!.on('data', chunk => { stderr += String(chunk) })
+      const [code, signal] = await once(child, 'exit')
+      assert.equal(code, 0, `Electron ${mode} failed (${signal}): ${stderr}`)
+    }
+  }
+})
+
+test('Windows ownership paths accept canonical DOS and UNC stores but reject unrelated stores', () => {
+  const rollout = '2026\\12\\10\\rollout-fixture-' + id + '.jsonl'
+  const root = 'C:\\Users\\Example\\sessions'
+  assert.equal(storedId('codex', root, '\\\\?\\c:\\users\\example\\sessions\\' + rollout.toUpperCase(), 'win32'), id)
+  assert.equal(storedId('codex', root, 'D:\\Users\\Example\\sessions\\' + rollout, 'win32'), null)
+  assert.equal(storedId('codex', root, 'C:\\Users\\Example\\other\\' + rollout, 'win32'), null)
+  assert.equal(storedId('codex', '\\\\server\\share\\sessions', '\\\\?\\UNC\\server\\share\\sessions\\' + rollout, 'win32'), id)
+  assert.equal(storedId('antigravity', root, '\\\\?\\C:\\Users\\Example\\sessions\\' + id + '.DB', 'win32'), id)
+  assert.equal(storedId('antigravity', root, root + '\\' + id + '.db-wal', 'win32'), null)
+})
+
+test('Antigravity presence locks are identified only directly inside their own folder', () => {
+  const root = 'C:\\Users\\Example\\.gemini\\antigravity-cli\\presence'
+  assert.equal(storedId('antigravity-presence', root, '\\\\?\\c:\\users\\example\\.gemini\\antigravity-cli\\PRESENCE\\' + id.toUpperCase() + '.LOCK', 'win32'), id)
+  assert.equal(storedId('antigravity-presence', '\\\\server\\share\\presence', '\\\\?\\UNC\\server\\share\\presence\\' + id + '.lock', 'win32'), id)
+  for (const file of [root + '\\' + id + '.db', root + '\\nested\\' + id + '.lock', root + '\\' + id + '.lock-journal',
+    root + '\\not-a-session.lock', 'C:\\Users\\Example\\.gemini\\antigravity-cli\\' + id + '.lock']) {
+    assert.equal(storedId('antigravity-presence', root, file, 'win32'), null, file)
+  }
+  // Conversation stores never accept a lock, and locks never a store.
+  assert.equal(storedId('antigravity', root, root + '\\' + id + '.lock', 'win32'), null)
+  // POSIX names are case-sensitive and use POSIX path rules on every host.
+  assert.equal(storedId('antigravity-presence', '/home/u/ag/presence', '/home/u/ag/presence/' + id + '.lock', 'linux'), id)
+  assert.equal(storedId('antigravity-presence', '/Home/u/ag/presence', '/home/u/ag/presence/' + id + '.lock', 'linux'), null)
+  assert.equal(storedId('antigravity-presence', '/home/u/ag/presence', '/home/u/ag/presence/' + id + '.LOCK', 'darwin'), null)
+  assert.equal(storedId('antigravity', '/home/u/ag/conversations', '/home/u/ag/conversations/' + id + '.pb', 'linux'), id)
+  assert.equal(storedId('antigravity', '/home/u/ag/conversations', '/home/u/ag/conversations/' + id + '.db-shm', 'linux'), null)
+})
+
+test('Antigravity ownership uses the presence lock of the session each process is in', {
+  skip: !['linux', 'darwin', 'win32'].includes(process.platform),
+}, async t => {
+  const other = '22345678-1234-4234-8234-123456789012'
+  const base = await mkdtemp(join(tmpdir(), 'summary-presence-owner-'))
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const done = once(child, 'exit')
+      child.kill()
+      await done
+    }))
+    await rm(base, { recursive: true, force: true })
+  })
+  // Holds each `mode path` pair open; with `spawn`, starts one such holder per remaining group instead.
+  const holder = [
+    'const fs = require("node:fs")',
+    'const cp = require("node:child_process")',
+    'const args = process.argv.slice(1)',
+    'if (args[0] === "spawn") {',
+    '  let ready = 0',
+    '  const groups = args.slice(1).map(group => JSON.parse(group))',
+    '  for (const group of groups) {',
+    '    const child = cp.spawn(process.execPath, ["-e", process.env.HOLDER, ...group], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })',
+    '    child.stdout.once("data", () => { if (++ready === groups.length) process.stdout.write("ready") })',
+    '    process.on("exit", () => child.kill())',
+    '  }',
+    '} else {',
+    '  for (let i = 0; i < args.length; i += 2) fs.openSync(args[i + 1], args[i])',
+    '  process.stdout.write("ready")',
+    '}',
+    'process.stdin.on("end", () => process.exit())',
+    'process.stdin.resume()',
+    'setInterval(() => {}, 1000)',
+  ].join('\n')
+  const start = async (...args: string[]): Promise<number> => {
+    const child = spawn(process.execPath, ['-e', holder, ...args], {
+      stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, env: { ...process.env, HOLDER: holder },
+    })
+    children.push(child)
+    await Promise.race([
+      once(child.stdout!, 'data'),
+      once(child, 'exit').then(() => { throw new Error('Ownership fixture exited before holding its files') }),
+    ])
+    return child.pid!
+  }
+  const store = async (name: string, folders: { conversations?: boolean; presence?: boolean } = { conversations: true, presence: true }) => {
+    const home = join(base, name)
+    const root = join(home, 'antigravity-cli')
+    const db = (session: string) => join(root, 'conversations', session + '.db')
+    const lock = (session: string) => join(root, 'presence', session + '.lock')
+    if (folders.conversations) await mkdir(join(root, 'conversations'), { recursive: true })
+    if (folders.presence) await mkdir(join(root, 'presence'), { recursive: true })
+    for (const session of [id, other]) {
+      if (folders.conversations) await writeFile(db(session), '')
+      if (folders.presence) await writeFile(lock(session), '')
+    }
+    return { env: { ANTIGRAVITY_GEMINI_DIR: home }, root, db, lock }
+  }
+  const verify = async (env: NodeJS.ProcessEnv, pid: number, session = id): Promise<[boolean, string | undefined]> => {
+    const reasons: string[] = []
+    const owns = await ownsDiscoveredCloseSummary('antigravity', session, pid, env, undefined, reason => reasons.push(reason))
+    return [owns, reasons[0]]
+  }
+
+  const { env, db, lock } = await store('both')
+  // The conversation store closes for a moment at each turn; the presence lock alone still proves the session.
+  assert.deepEqual(await verify(env, await start('r+', lock(id))), [true, undefined])
+  assert.deepEqual(await verify(env, await start('r', lock(id))), [false, 'no-store-handle'])
+  assert.deepEqual(await verify(env, await start('r+', db(id), 'r+', lock(id))), [true, undefined])
+  // An in-process subagent keeps its own store open but has no presence lock.
+  const subagent = await start('r+', db(id), 'r+', lock(id), 'r+', db(other))
+  assert.deepEqual(await verify(env, subagent), [true, undefined])
+  assert.deepEqual(await verify(env, subagent, other), [false, 'store-id-mismatch'])
+  assert.deepEqual(await verify(env, await start('r+', lock(id), 'r+', lock(other))), [false, 'multiple-store-handles'])
+  assert.deepEqual(await verify(env, await start('r+', lock(other))), [false, 'store-id-mismatch'])
+  assert.deepEqual(await verify(env, await start('r+', db(id), 'r', lock(other))), [true, undefined])
+  // A lock in one child cannot hide another child's store from a handle-free launcher.
+  const split = await start('spawn', JSON.stringify(['r+', lock(id)]), JSON.stringify(['r+', db(other)]))
+  assert.deepEqual(await verify(env, split), [false, 'multiple-store-handles'])
+  assert.deepEqual(await verify(env, await start('spawn', JSON.stringify(['r+', lock(id)]))), [true, undefined])
+
+  const locked = await start('r+', lock(id))
+  const program = { command: 'unused', prefixArgs: [], version: null, cwd: base, env }
+  await checkSourceOwner({ cli: 'antigravity', id, pid: locked }, program)
+  await assert.rejects(checkSourceOwner({ cli: 'antigravity', id: other, pid: locked }, program), /verify/)
+
+  // Older CLIs have no presence folder; a fresh store can have no conversations folder yet.
+  const old = await store('no-presence', { conversations: true })
+  assert.deepEqual(await verify(old.env, await start('r+', old.db(id))), [true, undefined])
+  const fresh = await store('no-conversations', { presence: true })
+  assert.deepEqual(await verify(fresh.env, await start('r+', fresh.lock(id))), [true, undefined])
+  const empty = await store('neither', {})
+  assert.deepEqual(await verify(empty.env, await start('r+', db(id))), [false, 'root-resolve-failed'])
+
+  // A linked conversations folder still matches its stores.
+  const linked = await store('linked', { presence: true })
+  const target = join(base, 'linked-target')
+  await mkdir(target)
+  await writeFile(join(target, id + '.db'), '')
+  await symlink(target, join(linked.root, 'conversations'), process.platform === 'win32' ? 'junction' : 'dir')
+  assert.deepEqual(await verify(linked.env, await start('r+', linked.db(id))), [true, undefined])
+
+  if (process.platform !== 'win32') {
+    // A presence folder that exists but cannot be resolved must not fall back to stores alone.
+    const loop = await store('unresolvable', { conversations: true })
+    await symlink(join(loop.root, 'presence'), join(loop.root, 'presence'))
+    assert.deepEqual(await verify(loop.env, await start('r+', loop.db(id))), [false, 'root-resolve-failed'])
+  }
 })
 
 test('Copilot sends conversation only to the worker with the verified account, policy, tools and model', async t => {
@@ -446,4 +770,349 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+})
+
+test('Antigravity supports substantive slash tasks, ignores control commands, and separates goal usability from reply freshness', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-slash-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'antigravity-cli')
+  await mkdir(root)
+  const file = join(root, 'conversation_summaries.db')
+  const history = join(root, 'history.jsonl')
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
+  const signal = new AbortController().signal
+  const tokenOnly = '0123456789abcdef'.repeat(4)
+
+  // Substantive slash tasks fall back when the SQLite index is absent.
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/deliver-pr add close button', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/deliver-pr add close button' })
+
+  // One-shot prompt-bearing `/model <model-id> <prompt>` is substantive, including prompts ending in a tier word.
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high fix tests', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high fix tests' })
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high set priority (high)', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high set priority (high)' })
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/model gemini-4-neon-high run checks (fast)', timestamp: 20 },
+  ))
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+    { source: 'local', text: '/model gemini-4-neon-high run checks (fast)' })
+
+  // Bare slash, model-selection-only, and non-task control commands produce no fallback summary.
+  await writeFile(history, jsonl(
+    { conversationId: id, display: '/compact', timestamp: 10 },
+    { conversationId: id, display: '/model', timestamp: 11 },
+    { conversationId: id, display: '/model gemini-4-neon-high', timestamp: 12 },
+    { conversationId: id, display: '/model Gemini Neon (High)', timestamp: 13 },
+    { conversationId: id, display: '/add-dir /tmp/extra', timestamp: 14 },
+    { conversationId: id, display: '/open notes.md', timestamp: 15 },
+    { conversationId: id, display: '/credentials list', timestamp: 16 },
+    { conversationId: id, display: '/creds status', timestamp: 17 },
+    { conversationId: id, display: '/plugin install demo', timestamp: 18 },
+    { conversationId: id, display: '/plugins list', timestamp: 19 },
+    { conversationId: id, display: '/skills list', timestamp: 20 },
+  ))
+  assert.equal(await generateCloseSummary('antigravity', id, launch, signal), null)
+
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`
+      CREATE TABLE conversation_summaries(conversation_id TEXT, last_user_input_time TEXT, last_user_input_step_index INTEGER);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
+        user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
+    `)
+    const setSummary = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)')
+    const clearFts = db.prepare('DELETE FROM conversations_fts')
+    const put = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)')
+    const chunk = (index: number, user: string, agent: string, userOffsets: number[][], agentOffsets: number[][]) =>
+      put.run(id, index, user, agent, Buffer.from(JSON.stringify(userOffsets)), Buffer.from(JSON.stringify(agentOffsets)))
+
+    // Control commands after an indexed turn do not invalidate a fresh reply.
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.025Z', -1)
+    chunk(0, 'Fix login.\n', 'Login is fixed.\n', [[0, 0]], [[1, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high', timestamp: 40 },
+      { conversationId: id, display: '/model Gemini Neon (High)', timestamp: 41 },
+      { conversationId: id, display: '/add-dir /tmp', timestamp: 42 },
+      { conversationId: id, display: '/open src/main.ts', timestamp: 43 },
+      { conversationId: id, display: '/credentials list', timestamp: 44 },
+      { conversationId: id, display: '/creds status', timestamp: 45 },
+      { conversationId: id, display: '/plugin list', timestamp: 46 },
+      { conversationId: id, display: '/plugins', timestamp: 47 },
+      { conversationId: id, display: '/skills list', timestamp: 48 },
+      { conversationId: id, display: '/compact', timestamp: 49 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login. · Latest reply — Login is fixed.' })
+
+    // Plain-then-slash follow-up vetoes a stale indexed reply while preserving firstGoal.
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/review-pr 42', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high set priority (high)', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Fix login.', timestamp: 20 },
+      { conversationId: id, display: '/model gemini-4-neon-high run checks (fast)', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Fix login.' })
+
+    // Sole slash turn with -1 sentinel keeps the indexed reply, while slash-then-slash follow-up vetoes it.
+    clearFts.run()
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.025Z', -1)
+    chunk(0, 'Expanded skill prompt for PR delivery.\n', 'Opened PR 675.\n', [[0, 0]], [[1, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: '/deliver-pr add close button', timestamp: 20 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Expanded skill prompt for PR delivery. · Latest reply — Opened PR 675.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: '/deliver-pr add close button', timestamp: 20 },
+      { conversationId: id, display: '/deliver-pr implement suggested fixes', timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: '/deliver-pr add close button' })
+
+    // Order (a): token-only first prompt followed by a valid prompt skips [REDACTED] and returns the valid goal.
+    clearFts.run()
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.050Z', 1)
+    const firstStep = tokenOnly + '\n'
+    const secondStep = 'Repair the login flow.\n'
+    chunk(0, firstStep + secondStep, 'Login flow repaired.\n',
+      [[0, 0], [1, Buffer.byteLength(firstStep)]], [[2, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: tokenOnly, timestamp: 20 },
+      { conversationId: id, display: 'Repair the login flow.', timestamp: 30 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Repair the login flow. · Latest reply — Login flow repaired.' })
+
+    // Order (b): valid indexed turn followed by a newer token-only prompt vetoes the stale reply while keeping the valid goal.
+    clearFts.run()
+    db.exec('DELETE FROM conversation_summaries')
+    setSummary.run(id, '1970-01-01T00:00:00.025Z', -1)
+    chunk(0, 'Repair the login flow.\n', 'Initial fix ready.\n', [[0, 0]], [[1, 0]])
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Repair the login flow.', timestamp: 20 },
+      { conversationId: id, display: tokenOnly, timestamp: 50 },
+    ))
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Repair the login flow.' })
+  } finally { db.close() }
+})
+
+test('Antigravity keeps disjoint head and tail reads on a 2.1 MiB history file without double-counting the sole prompt', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-overlap-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'antigravity-cli')
+  await mkdir(root)
+  const file = join(root, 'conversation_summaries.db')
+  const history = join(root, 'history.jsonl')
+  const other = '32345678-1234-4234-8234-123456789012'
+  const prompt = 'Prompt in overlap band.'
+  // Total file size ~2.1 MiB so start (~100 KiB) < prompt offset (~160 KiB) < MAX_HEAD (256 KiB).
+  const prefix = jsonl({ conversationId: other, display: 'x'.repeat(160 * 1024), timestamp: 1 })
+  const target = jsonl({ conversationId: id, display: prompt, timestamp: 20 })
+  const suffix = jsonl({ conversationId: other, display: 'y'.repeat(1980 * 1024), timestamp: 30 })
+  await writeFile(history, prefix + target + suffix)
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`
+      CREATE TABLE conversation_summaries(conversation_id TEXT, last_user_input_time TEXT, last_user_input_step_index INTEGER);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
+        user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
+    `)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(id, '1970-01-01T00:00:00.025Z', -1)
+    db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)').run(
+      id, 0, prompt + '\n', 'Overlap reply.\n', Buffer.from(JSON.stringify([[0, 0]])), Buffer.from(JSON.stringify([[1, 0]])),
+    )
+  } finally { db.close() }
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, new AbortController().signal),
+    { source: 'local', text: 'Prompt in overlap band. · Latest reply — Overlap reply.' })
+
+  // Truncated >2.25 MiB history where the original goal is in the unread middle and the tail has only an unusable follow-up
+  // still preserves the usable indexed goal while suppressing the stale reply.
+  const headFiller = jsonl({ conversationId: other, display: 'h'.repeat(300 * 1024), timestamp: 1 })
+  const middleGoal = jsonl({ conversationId: id, display: prompt, timestamp: 20 })
+  const tailFiller = jsonl({ conversationId: other, display: 't'.repeat(2100 * 1024), timestamp: 30 })
+  for (const unusableFollowUp of ['```ts\nconst x = 1\n```', '0123456789abcdef'.repeat(4)]) {
+    const tailFollowUp = jsonl({ conversationId: id, display: unusableFollowUp, timestamp: 50 })
+    await writeFile(history, headFiller + middleGoal + tailFiller + tailFollowUp)
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, new AbortController().signal),
+      { source: 'local', text: prompt })
+  }
+})
+
+test('Antigravity retries transient SQLite busy locks within budget and aborts promptly during backoff', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-lock-'))
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill()
+      await exited
+    }))
+    await rm(home, { recursive: true, force: true })
+  })
+  const root = join(home, 'antigravity-cli')
+  await mkdir(root)
+  const file = join(root, 'conversation_summaries.db')
+  const history = join(root, 'history.jsonl')
+  await writeFile(history, jsonl({ conversationId: id, display: 'Lock test goal.', timestamp: 20 }))
+  const db = new DatabaseSync(file)
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE conversation_summaries(conversation_id TEXT, last_user_input_time TEXT, last_user_input_step_index INTEGER);
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
+        user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
+    `)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(id, '1970-01-01T00:00:00.025Z', -1)
+    db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)').run(
+      id, 0, 'Lock test goal.\n', 'Lock test reply.\n', Buffer.from(JSON.stringify([[0, 0]])), Buffer.from(JSON.stringify([[1, 0]])),
+    )
+  } finally { db.close() }
+
+  const lockerScript = [
+    'const { DatabaseSync } = require("node:sqlite")',
+    'const db = new DatabaseSync(process.argv[1])',
+    'db.exec("PRAGMA journal_mode = WAL; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")',
+    'process.stdout.write("locked\\n")',
+    'process.stdin.setEncoding("utf8")',
+    'process.stdin.on("data", chunk => {',
+    '  const ms = Number(chunk.trim())',
+    '  if (Number.isFinite(ms)) setTimeout(() => { db.exec("COMMIT"); db.close(); process.exit(0) }, ms)',
+    '})',
+    'setInterval(() => {}, 1000)',
+  ].join('\n')
+  const spawnLocker = async () => {
+    const child = spawn(process.execPath, ['-e', lockerScript, file], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
+    children.push(child)
+    await Promise.race([
+      once(child.stdout!, 'data'),
+      once(child, 'exit').then(() => { throw new Error('SQLite locker exited early') }),
+    ])
+    return child
+  }
+
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
+  const locker = await spawnLocker()
+  // Confirm a single 50 ms read attempt fails with SQLITE_BUSY while locked.
+  let singleAttemptErrcode: number | undefined
+  const probeDb = new DatabaseSync(file, { readOnly: true, timeout: 50 })
+  try {
+    probeDb.prepare('SELECT 1 FROM conversation_summaries LIMIT 1').get()
+  } catch (error) {
+    singleAttemptErrcode = (error as { errcode?: number }).errcode
+  } finally { probeDb.close() }
+  assert.equal((singleAttemptErrcode ?? 0) & 0xff, 5)
+
+  // Release after 140 ms (> 50 ms single timeout, < 500 ms retry budget) and verify full indexed summary succeeds.
+  const lockerExited = once(locker, 'exit')
+  locker.stdin!.write('140\n')
+  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, AbortSignal.timeout(5_000)),
+    { source: 'local', text: 'Lock test goal. · Latest reply — Lock test reply.' })
+  await lockerExited
+
+  // Hold lock indefinitely and verify aborting cancels promptly instead of waiting out the full retry budget.
+  const longLocker = await spawnLocker()
+  const controller = new AbortController()
+  const started = Date.now()
+  setTimeout(() => controller.abort(), 70)
+  await assert.rejects(generateCloseSummary('antigravity', id, launch, controller.signal), { name: 'AbortError' })
+  assert.ok(Date.now() - started < 400, 'abort during SQLite busy retry should cancel promptly')
+  longLocker.kill()
+})
+
+test('Windows ownership probe retry discards partial IDs on transient churn and never retries deterministic failures', () => {
+  // Transient failure on a descendant after an earlier match discards attempt-1 IDs and succeeds on attempt 2.
+  let attempts = 0
+  const recovered = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => true,
+    runAttempt: attempt => {
+      attempts++
+      const partial = new Set(['stale-partial-id'])
+      if (attempt === 0) throw new WindowsProbeError('handle-query-failed', 'transient handle churn')
+      partial.clear()
+      return ['verified-id']
+    },
+  })
+  assert.equal(attempts, 2)
+  assert.deepEqual(recovered, { ids: ['verified-id'] })
+
+  // Ambiguous second pass returns both IDs (preserving fail-closed ownership rejection).
+  const ambiguous = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => true,
+    runAttempt: attempt => {
+      if (attempt === 0) throw new WindowsProbeError('handle-query-failed', 'transient handle churn')
+      return ['id-a', 'id-b']
+    },
+  })
+  assert.deepEqual(ambiguous, { ids: ['id-a', 'id-b'] })
+
+  // Owner exit before retry returns empty immediately without retrying.
+  let alive = true
+  let exitedAttempts = 0
+  const exited = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => alive,
+    runAttempt: () => {
+      exitedAttempts++
+      alive = false
+      throw new WindowsProbeError('handle-query-failed', 'handle churn as owner exited')
+    },
+  })
+  assert.equal(exitedAttempts, 1)
+  assert.deepEqual(exited, { ids: [], reason: 'owner-exited' })
+
+  // Deterministic limits never retry.
+  const deterministic: WindowsProbeErrorReason[] = [
+    'too-many-handles', 'too-many-descendants', 'process-open-failed', 'root-resolve-failed',
+  ]
+  for (const reason of deterministic) {
+    let tries = 0
+    const result = runWindowsStoreProbeWithRetry({
+      isOwnerAlive: () => true,
+      runAttempt: () => {
+        tries++
+        throw new WindowsProbeError(reason, 'deterministic limit')
+      },
+    })
+    assert.equal(tries, 1, `${reason} should not retry`)
+    assert.deepEqual(result, { ids: null, reason })
+  }
+
+  // Repeated transient failures stop after one retry.
+  let exhaustedTries = 0
+  const exhausted = runWindowsStoreProbeWithRetry({
+    isOwnerAlive: () => true,
+    runAttempt: () => {
+      exhaustedTries++
+      throw new WindowsProbeError('handle-query-failed', 'persistent churn')
+    },
+  })
+  assert.equal(exhaustedTries, 2)
+  assert.deepEqual(exhausted, { ids: null, reason: 'handle-query-failed' })
 })

@@ -1,4 +1,5 @@
 /** Persistent panel IDs are independent of Chromium page IDs and CLI session IDs. */
+export const GLOBAL_TOOLS_KEY = '__global__'
 export type TerminalKind = 'local' | 'wsl' | 'ssh'
 export type ToolTabKind = 'new' | 'browser' | 'git' | 'file' | 'folder' | 'sessions' | TerminalKind
 /** The file a File tab shows. `root` is the workspace folder or one worktree, chosen by the main process; `path` is under it.
@@ -122,18 +123,33 @@ export interface ToolTab {
   detached?: boolean
   loading?: boolean
   error?: string
-  /** Persistent desktop session identity. Absent on shared workspace tabs. */
+  /** Persistent desktop session identity. Absent on shared workspace and global tabs. */
   ownerId?: string | undefined
+  /** Available across all workspaces in the main window. */
+  global?: true
   gitSelectionKey?: string
   localCwd?: string
+  /** The worktree a WSL shell of a WSL workspace started in. Kept when the tab moves to the workspace; confirmed before each launch. */
+  wslCwd?: string
   terminal?: TerminalConfig
   file?: ToolFile
   /** The current File tab's live folder opener. This is never saved to the workspace manifest. */
   originFolderId?: string
 }
-export interface PanelLayout { activeId: string | null; visible: boolean }
+export interface PanelLayout { activeId: string | null; visible: boolean; width?: number }
+/** Key of the shared workspace layout, used when no session owns the panel. */
+export const WORKSPACE_LAYOUT_KEY = 'workspace'
+/** Save the outgoing panel owner's selection stamp and return the incoming owner's (0 when it has none), so a dock
+ * selection made in one session does not change the selection another session sees when it comes back. */
+export function swapSelectionRevision(revisions: Record<string, number>, current: number | undefined, from: string, to: string): number {
+  revisions[from] = current ?? 0
+  return revisions[to] ?? 0
+}
 export interface ProjectTools extends PanelLayout {
-  /** In-memory revision of explicit dock selections, including reselecting the current tab. */
+  /** A session document has its own strip. Shared tabs live in the launcher. */
+  documentPanel?: boolean
+  /** In-memory stamp of the panel owner's last explicit dock selection, including reselecting the current tab. Stamps are
+   * unique across owners and are kept per owner, so selecting a tool in one session leaves the others' stamps alone. */
   selectionRevision?: number
   ownerId?: string | undefined
   profileId: string
@@ -143,11 +159,16 @@ export interface ProjectTools extends PanelLayout {
   width: number
   broadcast?: boolean
 }
+export interface GlobalTools {
+  browserProfileId: string
+  overrides: 'shared' | 'private'
+  tabs: ToolTab[]
+}
 export interface BrowserConnection { sessionId: string; profileId: string; pageId: number | null }
-export interface ToolsState { projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[] }
+export interface ToolsState { global: GlobalTools; projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[] }
 export type ToolsAction = { expectedOwnerId?: string | null } & (
-  | { type: 'add'; kind: ToolTabKind; replaceId?: string; url?: string; terminal?: TerminalConfig }
-  | { type: 'select' | 'close' | 'promote' | 'return'; id: string }
+  | { type: 'add'; kind: ToolTabKind; scope?: 'global'; replaceId?: string; url?: string; terminal?: TerminalConfig }
+  | { type: 'select' | 'close' | 'promote' | 'promote-global' | 'return'; id: string }
   | { type: 'cancel-folder-open'; id: string }
   | { type: 'pop-out'; id: string; atCursor?: boolean }
   | { type: 'visible'; visible: boolean }
@@ -157,12 +178,15 @@ export type ToolsAction = { expectedOwnerId?: string | null } & (
   | { type: 'broadcast'; enabled: boolean }
   | { type: 'save-connection'; id: string }
   | { type: 'overrides'; mode: 'shared' | 'private' }
+  | { type: 'global-overrides'; mode: 'shared' | 'private' }
 )
 
-/** Workspace tabs precede the selected main session's tabs in the strip. */
-export function panelTabs(project: ProjectTools): ToolTab[] {
+/** Global tabs precede workspace tabs, which precede the selected main session's tabs in the strip. */
+export function panelTabs(project: ProjectTools, globalTabs: readonly ToolTab[] = []): ToolTab[] {
+  if (project.documentPanel) return project.tabs.filter(tab => tab.ownerId === project.ownerId)
   const shared = project.tabs.filter(tab => !tab.ownerId)
-  return project.ownerId ? shared.concat(project.tabs.filter(tab => tab.ownerId === project.ownerId)) : shared
+  const local = project.ownerId ? shared.concat(project.tabs.filter(tab => tab.ownerId === project.ownerId)) : shared
+  return globalTabs.length ? [...globalTabs, ...local] : local
 }
 
 /** The tab the panel shows in place of tabs[index]: the nearest docked tab to the right, then to the left.
@@ -181,14 +205,15 @@ export function dockedReorder(tabs: readonly ToolTab[], from: number, to: number
   return first && last ? { id: first.id, beforeId: last.id } : null
 }
 
-export function removeToolTab(project: ProjectTools, id: string): void {
+export function removeToolTab(project: ProjectTools, id: string, globalTabs: readonly ToolTab[] = []): void {
   const index = project.tabs.findIndex(tab => tab.id === id)
   if (index < 0) return
-  const visibleIndex = panelTabs(project).findIndex(tab => tab.id === id)
+  const visibleIndex = panelTabs(project, globalTabs).findIndex(tab => tab.id === id)
   const [removed] = project.tabs.splice(index, 1)
-  if (project.activeId === id) project.activeId = dockedNeighbor(panelTabs(project), visibleIndex)
+  const nextTabs = panelTabs(project, globalTabs)
+  if (project.activeId === id) project.activeId = dockedNeighbor(nextTabs, visibleIndex)
   // Closing the last docked tab hides the panel; a page closing in its own window leaves the panel as it is.
-  if (visibleIndex >= 0 && !removed!.detached && !panelTabs(project).some(tab => !tab.detached)) project.visible = false
+  if (visibleIndex >= 0 && !removed!.detached && !nextTabs.some(tab => !tab.detached)) project.visible = false
 }
 
 export function panelButtonLabel(project: Pick<ProjectTools, 'tabs' | 'visible'> | undefined): string {

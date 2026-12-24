@@ -26,6 +26,17 @@ export function findGitForTests(): Promise<GitExecutable | null> {
   return cachedGit
 }
 
+/** Older Git installations reject -z for worktree list. Do not hide other fixture failures. */
+export function supportsNulWorktreeList(plain: GitFixture['plain'], cwd: string): boolean {
+  try {
+    plain(cwd, 'worktree', 'list', '--porcelain', '-z')
+    return true
+  } catch (error) {
+    if ((error as { status?: number }).status === 129) return false
+    throw error
+  }
+}
+
 export async function createGitFixture(): Promise<GitFixture | null> {
   const git = await findGitForTests()
   if (!git) return null
@@ -35,7 +46,7 @@ export async function createGitFixture(): Promise<GitFixture | null> {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' }
   const plain = (cwd: string, ...args: string[]): string =>
     execFileSync(git.path, args, { cwd, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
-  const runner = new GitRunner({ gitPath: git.path, hooksDirectory: join(root, 'no-hooks'), baseEnvironment: env, trackProcess: null })
+  const runner = new GitRunner({ gitPath: git.path, gitVersion: git.version, hooksDirectory: join(root, 'no-hooks'), baseEnvironment: env, trackProcess: null })
   return {
     git, root, env, runner, plain,
     repo(name, configure) {

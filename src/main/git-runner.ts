@@ -5,8 +5,9 @@ import { mkdir } from 'node:fs/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { posix, win32 } from 'node:path'
 import { hostPath } from './host-path.js'
+import { runProbe } from './background-exec.js'
 import { POSIX_PROBE_DIRECTORY, findPosixExecutable } from './posix-executables.js'
-import { assertGitArgument, buildGitEnvironment, gitArgsPrefix } from './git-env.js'
+import { assertGitArgument, buildGitEnvironment, DISABLE_HOOK_EVENTS, gitArgsPrefix, gitCommandIndex } from './git-env.js'
 import type { GitCommandKind, GitEnvironmentOptions } from './git-env.js'
 import { isSupportedGitVersion, parseGitVersion } from './git-parse.js'
 import type { GitVersion } from './git-parse.js'
@@ -31,14 +32,13 @@ export interface GitExecutable {
 
 const VERSION_PROBE_TIMEOUT_MS = 8_000
 
-function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<GitVersion | null> {
-  return new Promise(resolve => {
-    // The working directory is System32 (or the root folder), never a workspace, so a planted `git.exe` cannot win a lookup.
-    const cwd = process.platform === 'win32' ? windowsSystemDirectory(env) : POSIX_PROBE_DIRECTORY
-    execFile(path, ['--version'], { cwd, env: buildGitEnvironment(env), timeout: VERSION_PROBE_TIMEOUT_MS, windowsHide: true }, (error, stdout) => {
-      resolve(error ? null : parseGitVersion(String(stdout)))
-    })
-  })
+async function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<GitVersion | null> {
+  // The working directory is System32 (or the root folder), never a workspace, so a planted `git.exe` cannot win a lookup.
+  const cwd = process.platform === 'win32' ? windowsSystemDirectory(env) : POSIX_PROBE_DIRECTORY
+  const result = await runProbe(path, ['--version'], {
+    cwd, env: buildGitEnvironment(env), timeout: VERSION_PROBE_TIMEOUT_MS, windowsHide: true,
+  }).catch(() => null)
+  return result ? parseGitVersion(result.stdout) : null
 }
 
 export interface ResolveGitOptions {
@@ -108,6 +108,7 @@ export const killGitProcessTree: KillProcessTree = (pid) => killProcessTree(pid)
 
 export interface GitRunnerOptions {
   gitPath: string
+  gitVersion: Pick<GitVersion, 'major' | 'minor'>
   /** An empty directory. Reads point `core.hooksPath` here so no repository hook can run. */
   hooksDirectory: string
   baseEnvironment?: NodeJS.ProcessEnv
@@ -153,6 +154,8 @@ const DEFAULT_MAX_STDOUT_BYTES = 4 * 1024 * 1024
 const MAX_STDERR_BYTES = 64 * 1024
 /** Upper bound on waiting for a killed tree: taskkill's own 5 s limit plus a second for the pipes to close. */
 const KILL_GRACE_MS = 6_000
+/** Drain the commit summary and hook diagnostics without waiting for background jobs to close inherited pipes. */
+const COMMIT_DRAIN_MS = 250
 
 function isDirectory(path: string): boolean {
   try { return statSync(path).isDirectory() } catch { return false }
@@ -188,7 +191,23 @@ export class GitRunner {
     if (kind === 'read' || options.disableHooks) await this.ensureHooksDirectory()
     // An abort during the await above fires before any listener exists, so check again before spawning.
     if (options.signal?.aborted) return emptyResult({ cancelled: true })
-    const args = [...gitArgsPrefix(kind, this.options.hooksDirectory, options.disableHooks === true), ...options.args]
+    const args = gitArgsPrefix(kind, this.options.hooksDirectory, options.disableHooks === true)
+    const index = gitCommandIndex(options.args)
+    const command = options.args[index]
+    const hookCommit = kind === 'write' && command === 'commit' && !options.disableHooks
+    args.push(...options.args.slice(0, index))
+    // Config itself never invokes hooks. Keep its output free of synthetic hook settings and
+    // never query the repository ahead of the trust gate's --file --no-includes scan.
+    if ((kind === 'read' || options.disableHooks) && command && command !== 'config' && command !== '--version') {
+      const { major, minor } = this.options.gitVersion
+      if (major > 2 || (major === 2 && minor >= 55)) args.push(...DISABLE_HOOK_EVENTS)
+      else if (major === 2 && minor === 54) {
+        const switches = await this.hookSwitches254(options, index)
+        if (options.signal?.aborted) return emptyResult({ cancelled: true })
+        args.push(...switches)
+      }
+    }
+    args.push(...options.args.slice(index))
     const env = buildGitEnvironment(this.options.baseEnvironment ?? process.env, options.environment)
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS[kind]
     const maxStdout = options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES
@@ -236,8 +255,11 @@ export class GitRunner {
           const tailErr = decoders.stderr.end()
           if (tailErr) try { options.onOutput('stderr', tailErr) } catch { /* ignored */ }
         }
-        child.stdout?.destroy()
-        child.stderr?.destroy()
+        child.stdin?.destroy()
+        if (!hookCommit || !exited || killing) {
+          child.stdout?.destroy()
+          child.stderr?.destroy()
+        }
         resolve({
           exitCode, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8'),
           stdoutTruncated: truncated, timedOut, cancelled, durationMs: Date.now() - started,
@@ -253,7 +275,7 @@ export class GitRunner {
       const timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
       options.signal?.addEventListener('abort', onAbort, { once: true })
 
-      child.once('error', error => {
+      const onError = (error: Error): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
@@ -261,7 +283,8 @@ export class GitRunner {
         options.signal?.removeEventListener('abort', onAbort)
         lease?.release()
         reject(spawnFailure(error, options.cwd))
-      })
+      }
+      child.once('error', onError)
       const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
       const emit = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
         if (!options.onOutput) return
@@ -269,32 +292,99 @@ export class GitRunner {
         // A listener that throws must never break the command it is watching.
         if (text) try { options.onOutput(stream, text) } catch { /* ignored */ }
       }
-      child.stdout?.on('data', (chunk: Buffer) => {
+      const onStdout = (chunk: Buffer): void => {
+        if (settled) return
         emit('stdout', chunk)
         if (options.captureStdout === false || truncated) return
         const room = maxStdout - stdoutBytes
         if (chunk.length > room) {
           if (room > 0) stdout.push(chunk.subarray(0, room))
           stdoutBytes = maxStdout
+          // Late hook output cannot stop a finished commit or change its result.
+          if (hookCommit && exited) return
           truncated = true
           stop()
         } else {
           stdout.push(chunk)
           stdoutBytes += chunk.length
         }
-      })
-      child.stderr?.on('data', (chunk: Buffer) => {
+      }
+      const onStderr = (chunk: Buffer): void => {
+        if (settled) return
         emit('stderr', chunk)
         const room = MAX_STDERR_BYTES - stderrBytes
         if (room > 0) { stderr.push(chunk.subarray(0, room)); stderrBytes += Math.min(room, chunk.length) }
+      }
+      child.stdout?.on('data', onStdout)
+      child.stderr?.on('data', onStderr)
+      const onClose = (code: number | null): void => {
+        if (!exited) exitCode = code
+        if (killing) finishAfterKill()
+        else finish()
+      }
+      child.once('close', onClose)
+      child.once('exit', code => {
+        if (settled) return
+        exited = true
+        exitCode = code
+        if (timedOut || cancelled || truncated) finishAfterKill()
+        else if (hookCommit) {
+          clearTimeout(timer)
+          options.signal?.removeEventListener('abort', onAbort)
+          graceTimer = setTimeout(() => {
+            // Closing an inherited pipe can break a background job's next write. Discard output
+            // until EOF without retaining this run's buffers or keeping Desktop alive.
+            child.off('close', onClose)
+            child.off('error', onError)
+            child.stdout?.off('data', onStdout)
+            child.stderr?.off('data', onStderr)
+            for (const pipe of [child.stdout, child.stderr]) {
+              if (!pipe) continue
+              pipe.resume()
+              if ('unref' in pipe && typeof pipe.unref === 'function') pipe.unref()
+            }
+            finish()
+          }, COMMIT_DRAIN_MS)
+        }
       })
-      child.once('exit', code => { exited = true; exitCode = code; if (timedOut || cancelled || truncated) finishAfterKill() })
-      child.once('close', code => { if (!exited) exitCode = code; if (killing) finishAfterKill(); else finish() })
       if (hasInput && child.stdin) {
         child.stdin.on('error', () => undefined)
         child.stdin.end(options.stdin)
       }
     })
+  }
+
+  /** Git 2.54 only has per-name switches. Query keys only, using the same repository and
+   * global options. Never forward the caller's stdin, output stream or capture settings. */
+  private async hookSwitches254(options: GitRunOptions, index: number): Promise<string[]> {
+    const result = await this.run({
+      cwd: options.cwd, environment: options.environment, signal: options.signal,
+      args: [...options.args.slice(0, index), 'config', '--includes', '-z', '--name-only', '--get-regexp', '^(hook\\..*\\.event|includeif\\..+)$'],
+      timeoutMs: Math.min(options.timeoutMs ?? 15_000, 15_000), maxStdoutBytes: 64 * 1024,
+    })
+    if (result.cancelled && options.signal?.aborted) return []
+    if (result.timedOut || result.cancelled || result.stdoutTruncated || (result.exitCode !== 0 && result.exitCode !== 1)) {
+      throw new Error('Git could not check configured hooks')
+    }
+    const command = options.args[index]!
+    const changesContext = ['checkout', 'switch', 'init', 'clone'].includes(command)
+      || (command === 'worktree' && options.args[index + 1] === 'add')
+    const keys = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout)
+    const switches: string[] = []
+    let length = 0
+    for (const key of new Set(keys.split('\0'))) {
+      if (!key) continue
+      if (key.startsWith('includeif.')) {
+        if (changesContext) throw new Error('Use Git 2.55 or later for this operation with conditional includes')
+        continue
+      }
+      // -c splits at the first equals sign. Refuse ambiguous keys and oversized command lines.
+      if (!/^hook\.[^=\r\n]+\.event$/.test(key) || (length += key.length + 16) > 12_000) {
+        throw new Error('Use Git 2.55 or later to disable these configured hooks safely')
+      }
+      switches.push('-c', key.slice(0, -5) + 'enabled=false')
+    }
+    return switches
   }
 
   private ensureHooksDirectory(): Promise<void> {

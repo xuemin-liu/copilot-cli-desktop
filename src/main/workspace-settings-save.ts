@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DesktopConfig } from './desktop-config.js'
 import {
   assertWorkspaceChanges, changedWorkspaceFields, editDefaults, launchSettings, replaceLaunchSettings,
-  resolveWorkspace, validWorkspaceFields, validateLaunchSettings, workspaceValue,
+  resolveWorkspace, usesDesktopDefaults, validWorkspaceFields, validateLaunchSettings, workspaceValue,
   type DefaultsEdit, type LaunchSettings, type WorkspaceDefaults,
 } from './workspace-defaults.js'
 import {
@@ -15,16 +15,22 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli } from './session-cli.js
  * Exclude turn activity, window focus and other frequent, unrelated writes. */
 export function workspaceRevision(config: DesktopConfig): string {
   const scopes = config.profiles.map(profile => [
-    profile.id, profile.name, profile.general, profile.path, launchSettings(profile), profile.overriddenFields,
+    profile.id, profile.name, profile.general, profile.wsl ?? profile.path, launchSettings(profile), profile.overriddenFields,
+    profile.useDesktopDefaults, profile.inactiveLaunchPins,
     profile.tabs.map(tab => [tab.title, tab.cli, tab.sideChat, tab.lastSessionId, tab.sessionPermissionPreset, tab.launchWorktree]),
   ])
   return createHash('sha256').update(JSON.stringify([config.workspaceDefaults, scopes])).digest('hex')
 }
 
-export function launchChecks(previous: WorkspaceDefaults, next: LaunchSettings, reviewers: ReturnType<typeof reviewersCheckedOnSave>) {
+export function launchChecks(
+  previous: WorkspaceDefaults, next: LaunchSettings, reviewers: ReturnType<typeof reviewersCheckedOnSave>,
+  savedSelectors = previous,
+) {
   // Validate before inspecting model strings or asking a CLI for its catalog.
   // The write queue calls this again with the latest effective settings.
-  validateLaunchSettings(next, previous)
+  validateLaunchSettings(next, savedSelectors)
+  // Host catalogs and reviewers have no bearing on models installed in a Linux distribution.
+  if ('wsl' in previous && previous.wsl) return { required: [] as SessionCli[], validate() {} }
   const draft = (cli: SessionCli) => cli === 'copilot' ? next.launch : next.otherCli?.[cli]
   const saved = (cli: SessionCli) => cli === 'copilot' ? previous.launch : previous.otherCli?.[cli]
   const models = reviewerWorkspaceModels(next.launch, next.otherCli)
@@ -65,7 +71,7 @@ export function prepareDefaultsEdit(config: DesktopConfig, edit: DefaultsEdit) {
   const { follow } = edit
   if (follow !== undefined) {
     const source = config.profiles.find(p => p.id === follow?.id)
-    if (!source || !validWorkspaceFields(follow.fields) || follow.fields.some(field =>
+    if (!source || usesDesktopDefaults(source) || !validWorkspaceFields(follow.fields) || follow.fields.some(field =>
       !edit.changes[field] || workspaceValue(source, field) !== workspaceValue(next, field))) {
       throw new Error('Choose the workspace and fields to copy again.')
     }
@@ -73,7 +79,11 @@ export function prepareDefaultsEdit(config: DesktopConfig, edit: DefaultsEdit) {
   const originalProfiles = new Set(config.profiles)
   const updates = config.profiles.map(profile => {
     const resets = profile.id === follow?.id ? Object.fromEntries(follow.fields.map(key => [key, 'reset'])) : {}
-    return { profile, before: { ...profile }, after: resolveWorkspace(next, profile, resets) }
+    const after: LaunchSettings = resolveWorkspace(next, profile, resets)
+    if (profile.useDesktopDefaults !== undefined) after.useDesktopDefaults = profile.useDesktopDefaults
+    if (profile.inactiveLaunchPins) after.inactiveLaunchPins = profile.inactiveLaunchPins
+    if (profile.id === follow?.id) after.useDesktopDefaults = false
+    return { profile, before: { ...profile }, after }
   }).filter(({ profile, after }) => changedWorkspaceFields(profile, after).length || profile.id === follow?.id)
 
   // The Desktop pair must work even before the first workspace is created.
@@ -95,7 +105,11 @@ export function prepareDefaultsEdit(config: DesktopConfig, edit: DefaultsEdit) {
         // A project added while the file was flushing may already have inherited
         // the provisional defaults. A later tab save must not publish them.
         for (const profile of config.profiles) {
-          if (!originalProfiles.has(profile)) replaceLaunchSettings(profile, resolveWorkspace(previous, profile))
+          if (originalProfiles.has(profile)) continue
+          const after: LaunchSettings = resolveWorkspace(previous, profile)
+          if (profile.useDesktopDefaults !== undefined) after.useDesktopDefaults = profile.useDesktopDefaults
+          if (profile.inactiveLaunchPins) after.inactiveLaunchPins = profile.inactiveLaunchPins
+          replaceLaunchSettings(profile, after)
         }
       }
     },

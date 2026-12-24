@@ -3,7 +3,7 @@ import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
 /** The bundled skills the desktop installs for every CLI. The picker and the installer share this list. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue'] as const
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -35,6 +35,10 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
     summary: 'Host a review meeting and have Desktop start your configured hidden reviewers.',
     argument: { hint: 'what to review (a plan, or "my uncommitted changes")', example: 'review my plan for the settings migration' },
   },
+  'review-and-fix-local': {
+    summary: 'Review local staged and unstaged changes privately. Apply only the working-tree fixes you authorize.',
+    argument: { hint: 'scope, selected new files and allowed fixes', example: 'review my changes and fix confirmed bugs in src/login.ts' },
+  },
   'host-meeting': {
     summary: 'Start a meeting and share its ID so attendees can join from their own sessions.',
     argument: { hint: 'the topic or material to discuss', example: 'discuss my plan for the settings migration' },
@@ -47,9 +51,17 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
     summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',
     argument: { hint: 'the task to deliver', example: 'add a dark mode toggle to the settings page' },
   },
+  'work-issue': {
+    summary: 'Claim an open repository issue atomically before coding, mark it in progress and open a linked fix PR.',
+    argument: { hint: 'an issue number, URL or request to pick an open issue', example: 'work on issue #42' },
+  },
+  'create-desktop-skill-pack': {
+    summary: 'Bundle standalone project skills into a Desktop skill pack to share with teammates.',
+    argument: { hint: 'the project and skills to include', example: 'package exa-search and exa-review for my team' },
+  },
   'report-desktop-issue': {
-    summary: 'Draft a Copilot CLI Desktop bug report or feature request and file it on GitHub after you approve it.',
-    argument: { hint: 'what happened or what you would like Desktop to do', example: 'the Skills menu closes when I switch sessions' },
+    summary: 'Draft a Desktop bug report or feature request, or file it publicly on GitHub when you ask.',
+    argument: { hint: 'whether to file or draft, and what to report', example: 'file an issue about the Skills menu closing when I switch sessions' },
   },
 }
 
@@ -67,8 +79,22 @@ export function skillUsageExample(cli: SessionCli | undefined, name: PrWorkflowS
 }
 
 /** Where the picker shows for a tab: not at all for sessions that never run these skills here. */
-export function bundledSkillsPickerShown(tab: { remote: boolean; sideChat?: boolean | undefined; tempReviewer?: unknown; reviewer?: unknown }): boolean {
+export function bundledSkillsPickerShown(tab: { wslDistro?: string; remote: boolean; sideChat?: boolean | undefined; tempReviewer?: unknown; reviewer?: unknown }): boolean {
   return !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+}
+
+/**
+ * `windows`: whether Desktop runs on Windows. The renderer has no `process`, so each caller says. A Copilot session
+ * hosts a verified local review through its meeting helper, which has those commands on Windows only.
+ */
+export function bundledSkillProblem(tab: { cli?: SessionCli | undefined; wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName, windows: boolean): string | null {
+  if (name === 'review-and-fix-local' && !tab.wslDistro && (!tab.cli || tab.cli === 'copilot') && !windows) {
+    return 'On this system, verified local review needs a local Claude Code, Codex or Antigravity session with Desktop meeting tools.'
+  }
+  if (!tab.wslDistro || tab.wslSkills?.includes(name)) return null
+  return tab.wslSkills?.length
+    ? 'Desktop left an existing or unwritable Linux skill untouched. Check this skill in your Linux CLI home and restart the tab.'
+    : 'Desktop could not install the Linux skills. Check that your Linux CLI home is writable and uses Linux storage without links, then restart the tab.'
 }
 
 /** Why the picker's items are disabled, from what the renderer knows, or null. Main checks everything again on insert. */

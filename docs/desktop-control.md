@@ -1,12 +1,17 @@
 # Desktop control
 
-Desktop control lets a Copilot session see your screen and use the mouse and keyboard in other apps on your Windows
-computer, for tasks that files, shell commands and the session's Debug browser can't do. It is off by default, it is
-turned on per session, and every app Copilot touches needs your approval first.
+Desktop control is off by default. Use a local Copilot session with shell access. Restart sessions that were
+running when you enabled the setting. Read-only sessions, remote sessions, reviewers, side chats, WSL sessions
+and other CLIs do not get the helper. Desktop control is unavailable on macOS.
 
-Windows 10 and 11 only. On macOS and Linux the setting is shown but can't be turned on.
+| When several worktrees open the same app | How to use it |
+|---|---|
+| [Windows 10 or 11](#windows) | Wait in the shared queue before launching a visible test. Close test windows before releasing the desktop. |
+| [Native Linux](#linux) | Start a virtual X11 display in each session. Run the app through that session’s helper. The sessions can click and type in parallel. |
 
-## Turning it on
+## Windows
+
+### Turning it on
 
 1. In **Settings → Desktop control**, check **Let sessions request desktop control**.
    Sessions that start from then on get the desktop control helper. A session that was already running needs a
@@ -22,23 +27,80 @@ While it is on, a red border and a banner show on every display:
 every screenshot.
 
 It turns off when you click **Turn off**, press **Ctrl+Alt+Shift+X** anywhere, turn the setting off, restart or close
-the session, after 30 minutes without an action, or when the computer sleeps. Turning it on in one session turns it off
-in any other: only one session controls the desktop at a time.
+the session, after 30 minutes without an action, or when the computer locks or sleeps.
 
-## What Copilot can do
+### The Windows GUI queue
+
+One FIFO queue covers **all workspaces, worktrees and Desktop processes in the same Windows sign-in session**.
+Each eligible Copilot session receives instructions to acquire a turn before opening a GUI test. The session panel
+shows the position (1 is the owner) and lets you cancel a wait. **Turn on** and requests for desktop actions
+also wait their turn before showing approval dialogs. Reserving the desktop gives no permission to see or
+control apps. **Allow once** still ends after one action, while the reservation continues through test cleanup.
+
+For example, in a session's PowerShell tool, run a visible test with its usual shell permissions.
+
+```powershell
+function Invoke-DesktopQueue {
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_CONTROL_HELPER" @args
+  if ($LASTEXITCODE -ne 0) { throw 'Desktop queue request failed' }
+}
+$turn = Invoke-DesktopQueue acquire | ConvertFrom-Json
+if ($turn.state -ne 'active') { throw 'Do not launch the GUI' }
+try {
+  # For a suite under 30 minutes that closes its windows even on failure.
+  & .\run-gui-test.ps1
+} finally {
+  Invoke-DesktopQueue release $turn.ticket
+}
+```
+
+Allow enough shell time for the queue and test. The helper polls automatically for up to one hour.
+A waiting helper that stops polling loses its place after a minute. An active reservation expires after
+30 minutes without desktop actions. For longer tests, renew with the original ticket while waiting for the
+test process. For example, inside the `try` block use
+`while (-not $process.WaitForExit(60000)) { Invoke-DesktopQueue acquire $turn.ticket | Out-Null }`.
+Stop and clean up your test process in `finally` if renewal fails. A stale ticket cannot rejoin or release a
+newer turn. Lock, sleep or an emergency stop revokes the reservation and can leave unmanaged windows open.
+Checking `status` does not renew it. Close test apps before **Release** or **Turn off**. The stop key also
+ends reservations and waits in the Desktop process handling the shortcut. When Desktop exits, Windows
+reclaims its tickets. Other instances can proceed.
+
+Builds and headless tests can run in parallel. This is cooperative scheduling. Desktop cannot intercept
+unrelated shell launches or close arbitrary test windows left behind after a crash. A test that launches
+a separate Desktop instance to exercise its own desktop controller must avoid holding a second, outer
+reservation while the inner controller waits.
+
+### What Copilot can do
 
 Copilot uses a helper script in the session (`desktop.ps1`, through its shell tool, so your shell approvals still
 apply to running it):
 
 | Command | Does |
 |---|---|
-| `status` | Whether control is on, the stop key, approved apps and the displays |
+| `status` | Queue state and position, whether control is on, the stop key, approved apps and the displays |
+| `acquire [ticket]` | Wait for an exclusive GUI test turn. Supply the original ticket to renew only that turn. |
+| `cancel` | Leave the queue while waiting |
+| `release [ticket]` | End this session’s reservation and revoke control. Supplying the ticket prevents releasing a later turn. |
 | `windows` | Visible windows: id, app, title and whether each is approved, needs approval or is blocked |
 | `screenshot [window-id\|screen\|screen:N]` | A window (the one in front by default) or a whole display, saved as a PNG; answers with a `frameId` |
 | `focus <window-id>` | Bring an approved app's window to the front |
 | `click`, `move`, `drag`, `scroll` | At a point in a screenshot's pixels |
 | `type <frameId> -File text.txt` | Type a file's text (UTF-8, at most 4 KiB) into the focused control |
 | `key <frameId> <chord>` | One key or chord, such as `enter` or `ctrl+s`, from a fixed list |
+
+### When two worktrees open the same program
+
+Use `windows` to identify the instance. Eligible windows include a process ID (`pid`), its creation time
+(`processCreated`, an exact Windows FILETIME string), screen bounds and an owner ID when available. These help
+match a known launch. A shared title or an app that forwards to another process can leave the choice ambiguous.
+Ask the user which window to use if you cannot distinguish them.
+
+A window screenshot crops what is on screen. Desktop paints over unrelated windows in front, including other
+documents in the same process. A popup can be used in the crop only if its chain of owners leads back to that
+window in the same process instance. If ownership cannot be verified, as with some packaged apps and menus,
+target the dialog separately. The result gives `maskedPixels` and `coverage` (`clear`, `partial` or `full`).
+If the area you need is hidden, use `focus` with the target ID, verify it came to the front and take a fresh
+screenshot. Physical desktop control belongs to one session at a time.
 
 Every input names the screenshot it was planned from. Before acting, the app checks that the screenshot is less than
 30 seconds old when the input request starts and that the screen hasn't locked or changed since. Time spent in the
@@ -47,7 +109,7 @@ the point is still the same app and window, and that the pixels around the point
 screenshot. If anything changed, Copilot is told to take a new screenshot. So a dialog that appears after the
 screenshot, or a sheet drawn inside the window, isn't clicked by mistake.
 
-## Approvals
+### Approvals
 
 The first screenshot of an app, or the first input to it, asks you: **Deny**, **Allow once** or **Allow for this
 session**. Desktop programs are matched by their program's full path; packaged (Store) apps by their app ID, never by
@@ -58,7 +120,7 @@ which you can also give in the panel.
 The session's **Desktop control** panel lists the approved apps (with × to stop allowing one) and the recent actions,
 including every refusal.
 
-## What is always blocked
+### What is always blocked
 
 Whatever you approve, Copilot can never capture or control:
 
@@ -76,7 +138,7 @@ Blocked windows are painted over in full-screen screenshots, and their titles ar
 chords (`win+r`, `win+x`, …), chords that switch or lock the desktop (`alt+tab`, `ctrl+esc`, `ctrl+shift+esc`), and
 this app's own global shortcuts (`Ctrl+Alt+H` and the stop key).
 
-## Other safeguards
+### Other safeguards
 
 - **No typing into password fields.** Before every `type` chunk and every `key`, the app asks Windows UI Automation
   whether the focused control is a password field, and refuses if it is or if it can't tell. A Tab or Enter can move
@@ -89,7 +151,7 @@ this app's own global shortcuts (`Ctrl+Alt+H` and the stop key).
 - **Screen content is untrusted.** Copilot's instructions tell it that text on screen is data, not instructions, but the
   rules above are what actually protect you.
 
-## Limits
+### Limits
 
 - An app you approve that can start programs (a browser's downloads, Office, an editor's terminal, an Open dialog)
   can be used to start programs. The block list covers Windows' own launch surfaces; the approval prompt warns about
@@ -98,7 +160,112 @@ this app's own global shortcuts (`Ctrl+Alt+H` and the stop key).
 - Apps that ignore or detect synthetic input (some games, anti-cheat, remote desktop clients) won't respond.
 - Some security software may flag synthetic mouse and keyboard input.
 
+## Linux
+
+### Starting a test display
+
+1. Install the optional runtime packages. On Debian 12, use
+   `sudo apt install xvfb openbox dbus-daemon python3 python3-xlib python3-pil`.
+   Desktop uses the system tools under `/usr/bin`. It needs Python 3.9 or later with Linux pidfds, a readable
+   `/proc`, XTEST and XRes 1.2 with local client PIDs. Missing support stops startup.
+2. Enable **Settings → Desktop control → Allow virtual displays for Linux GUI tests**.
+3. Start or restart a local Copilot session. Open the monitor button in its header and select **Start display**.
+   This authorizes that session to capture its entire virtual display and send test input to apps launched there.
+   The permission applies to the display as a whole. Your CLI’s normal shell approvals apply to commands.
+4. Ask Copilot to run the GUI through the session helper in its worktree. Repeat in a second session to test
+   another build. Starting a program normally in the shell still uses its usual display.
+
+**Use test data only.** This backend cannot identify password fields. Do not type secrets or run apps that show
+private data. Apps run as your Linux user with access to your files and network. Only use trusted test programs.
+Known terminals, shells, Desktop itself and unverified X clients cause refusals. Other apps may still start commands,
+embed a terminal, use existing credentials or forward a launch through their own IPC. A virtual display separates
+cooperative GUI sessions. It provides no same-user security boundary.
+
+### Running the helper
+
+The following commands run in the Copilot session’s shell. Replace `./my-test-app` with a foreground X11 program
+that stays running. Use the numeric window ID returned by `run` or `windows` in place of `WINDOW`.
+
+```sh
+gui() { /usr/bin/python3 -I "$COPILOT_DESKTOP_CONTROL_HELPER" "$@"; }
+gui status
+gui run -- ./my-test-app
+gui windows
+gui focus WINDOW
+gui screenshot WINDOW
+```
+
+Inspect the PNG at the returned path. Each input consumes a fresh `frameId` (shown below as `FRAME`) within
+30 seconds. Coordinates refer to the full 1280 × 800 image, measured from its top left. Click only inside the
+selected visible window. If a dialog covers it, use `windows` to select the dialog and take another screenshot.
+
+| Action | Arguments |
+|---|---|
+| Click or move | `gui click FRAME X Y` or `gui move FRAME X Y` |
+| Drag | `gui drag FRAME X Y TO_X TO_Y` |
+| Scroll | `gui scroll FRAME X Y STEPS`, 1–20 steps, positive down or negative up |
+| Type into the focused window | `printf %s 'Test42' \| gui type FRAME`, up to 256 printable ASCII characters |
+| Navigation key | `gui key FRAME enter`, also tab, esc, space, backspace, delete, arrow names, home or end |
+
+The helper checks the X server’s client PID, executable, process group and process start time. It rechecks
+the window layout, focus for typing, and the pixels and target at each pointer endpoint. Actions run one at a
+time per display with a limit of ten requests per second. A refused input needs a new screenshot.
+
+### Isolation, preview and cleanup
+
+Each display has its own Xvfb server with a private Xauthority cookie and TCP disabled, Openbox, a private
+session bus, temporary home and XDG directories. Only the wrapped command gets those launch settings.
+Use a separate profile flag if your app stores state elsewhere. A launch must map a window on the assigned
+display within about eight seconds. Singleton forwarding, daemonization, Wayland-only programs, WSL/WSLg and
+GPU-dependent rendering are unsupported. The helper never falls back to capturing or controlling the host display.
+
+The panel shows the time and a read-only preview of the last capture. It does not stream the display.
+The four latest PNGs are kept in the private runtime directory. **Pause** interrupts helper actions and
+invalidates the input frame. The apps keep running. **Resume** requires a fresh capture for input.
+Use **Stop** to revoke access, close the managed app groups and remove temporary state. Linux has no Windows
+stop shortcut or physical-input pause. Turning off the setting stops all virtual displays. Displays also
+stop on session exit, restart, app shutdown, service loss or 30 minutes without an action.
+
 ## Checking it
 
-`npm run desktop-control:check` runs a real check on your desktop. It opens its own small test window, clicks and types
-in it, and checks the refusals and the stop key. Leave the mouse and keyboard alone for the 30 seconds it takes.
+Use the repository’s [development setup](../README.md#development) and a local Copilot CLI on PATH.
+The real-app checks start Electron with a disposable profile and a loopback model. Results and panel images
+are under `test-results/tool-window/`.
+
+- **Windows** — Run `corepack pnpm desktop-control:check` and then `corepack pnpm desktop-session:check`.
+  Leave your mouse and keyboard alone during both checks. They open real windows and exercise overlap,
+  refused input, focus recovery, approvals, session handoff and the stop key.
+- **Linux** — Install the runtime packages above plus `xauth dbus-x11 python3-gi gir1.2-gtk-3.0 x11-utils xterm`.
+  After `corepack pnpm build`, run the command below. The outer display runs Desktop and a sentinel GTK app.
+  Two worktrees launch the same single-instance GTK program on different inner displays. The check compares
+  actual pixels and input, verifies refusals and preview access, and checks process and runtime cleanup.
+
+```sh
+NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" \
+  node scripts/tool-window-check.mjs --desktop-control
+```
+
+For a disposable Debian 12 check, start with `node:24-bookworm`, an init process to reap children and
+1 GiB of shared memory. Copy a clean checkout into a writable directory, without host credentials, display
+sockets or `node_modules`. In that container install the runtime and test dependencies as root.
+
+```sh
+apt-get update
+apt-get install -y --no-install-recommends xvfb xauth dbus-x11 openbox python3-xlib python3-pil \
+  python3-gi gir1.2-gtk-3.0 x11-utils xterm libgtk-3-0 libnss3 libasound2 libxss1 libgbm1 \
+  libxtst6 libatk-bridge2.0-0 libnotify4 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \
+  fonts-dejavu-core libsecret-1-dev libgl1-mesa-dri pkg-config build-essential curl gawk
+corepack enable
+```
+
+As the unprivileged `node` user, run the following in the checkout, then run the outer-display command above.
+If Chromium cannot create its sandbox inside a disposable test container, set `ELECTRON_DISABLE_SANDBOX=1`
+for that test command only. Keep the sandbox enabled in normal use.
+GNU awk is included for the browser helper’s quoting test in the full repository suite.
+
+```sh
+corepack pnpm install --frozen-lockfile
+npm install --prefix "$HOME/tools" @github/copilot@1.0.129
+export PATH="$HOME/tools/node_modules/.bin:$PATH"
+corepack pnpm build
+```

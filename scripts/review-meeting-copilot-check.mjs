@@ -12,6 +12,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parse } from 'jsonc-parser'
 
 const artifacts = resolve('test-results/review-meeting-copilot')
 const delay = (ms) => new Promise((accept) => setTimeout(accept, ms))
@@ -67,8 +68,8 @@ if (!process.versions.electron) {
     for (const name of ['copilot-home', 'desktop']) await mkdir(join(directory, name), { recursive: true })
     await new Promise((resolveListen) => modelServer.listen(0, '127.0.0.1', resolveListen))
     const baseUrl = `http://127.0.0.1:${modelServer.address().port}/v1`
-    // Trust only this disposable folder: the project and the reviewer checkouts are both inside it.
-    await writeFile(join(directory, 'copilot-home', 'config.json'), JSON.stringify({ trustedFolders: [directory] }))
+    // A trusted host repository can also trust its linked worktrees. Start without any grants.
+    await writeFile(join(directory, 'copilot-home', 'config.json'), JSON.stringify({ trustedFolders: [] }))
     const env = {
       ...process.env,
       E2E_DIR: directory,
@@ -82,9 +83,9 @@ if (!process.versions.electron) {
       OPENAI_API_KEY: 'local-ui-check-only',
       COPILOT_OFFLINE: 'true',
       COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
-      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: '150000',
+      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: '30000',
       // Short, so the case of a message that cannot be typed does not take minutes.
-      COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS: '6000',
+      COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS: '18000',
     }
     delete env.ELECTRON_RUN_AS_NODE
     const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
@@ -105,7 +106,11 @@ if (!process.versions.electron) {
   const out = process.env.E2E_ARTIFACTS
   const userData = join(directory, 'desktop')
   app.setPath('userData', userData)
-  dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false })
+  const prompts = []
+  dialog.showMessageBox = async (_owner, options) => {
+    prompts.push(options.title)
+    return { response: 0, checkboxChecked: false }
+  }
 
   void run().catch(async (error) => {
     console.error(error)
@@ -127,15 +132,19 @@ if (!process.versions.electron) {
     await writeFile(join(repo, 'service.ts'), 'export const version = 2 // not committed\n')
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo, 'read-only', 'new')
+    const project = { ...createWorkspaceProfile(repo, 'read-only', 'new'), manualSessionStart: true }
+    const empty = join(directory, 'posts')
+    await mkdir(empty)
+    const posts = { ...createWorkspaceProfile(empty, 'read-only', 'new'), manualSessionStart: true,
+      reviewerOverride: true, reviewerEntries: [{ id: 'left', cli: 'copilot' }, { id: 'right', cli: 'copilot' }] }
     await writeDesktopConfig(join(userData, 'desktop.json'), {
-      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerAllowAll: true, reviewerStartPrompt: true,
+      ...DEFAULT_DESKTOP_CONFIG, profiles: [project, posts], activeProfileId: project.id, reviewerAllowAll: true, reviewerStartPrompt: true,
       reviewerEntries: [{ id: 'copilot-high', cli: 'copilot', reasoningEffort: 'high' }],
       meetingRoundTimeoutMinutes: 2, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
       provider: { type: 'openai', baseUrl: process.env.E2E_MODEL_URL, model: 'ui-check-model', offline: true },
     })
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
     let main
     for (let attempt = 0; attempt < 150 && !main; attempt++) {
@@ -151,8 +160,15 @@ if (!process.versions.electron) {
     const mcpUrl = state.meetingToolsUrl
     assert.match(mcpUrl ?? '', /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
 
-    const client = async (name) => {
-      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+    const client = async (name, profile = project) => {
+      let url = mcpUrl
+      if (name === 'claude-code') {
+        const title = 'Fixture host ' + profile.id
+        const lookup = async () => (await getState()).tabs.find(t => t.title === title && t.status === 'running')
+        if (!await lookup()) await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profile.id)}, ${JSON.stringify(title)})`)
+        url = tagged(url, (await until('running host', lookup)).id)
+      }
+      const init = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
       let id = 2
       return async (tool, args = {}) => {
         const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
@@ -174,8 +190,8 @@ if (!process.versions.electron) {
     const leftovers = async () => (await readdir(reviewerBase).catch(() => [])).length
     const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith('worktree ')).length
     const nextMessage = async (call, ms = 60_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
-    const start = async (call, topic) => until('the desktop to answer a start', async () => {
-      const answer = await call('meeting_start', { topic, post: `Plan for ${topic}.`, folder: repo, reviewers: true })
+    const start = async (call, topic, folder = repo) => until('the desktop to answer a start', async () => {
+      const answer = await call('meeting_start', { topic, post: `Plan for ${topic}.`, folder, reviewers: true })
       return /The desktop is starting/.test(answer.text) ? null : answer
     }, 60_000)
 
@@ -197,6 +213,7 @@ if (!process.versions.electron) {
     assert.ok(resolve(seatTab.sessionCwd ?? '').startsWith(resolve(reviewerBase)), `the seat works in its own checkout, not ${seatTab.sessionCwd}`)
     assert.equal(await readFile(join(seatTab.sessionCwd, 'service.ts'), 'utf8'), 'export const version = 1\n', 'the checkout is the commit, without the uncommitted work')
     assert.equal(worktrees(), 2)
+    assert.deepEqual(prompts, [])
     assert.match(await nextMessage(outsider), /round 1/)
     await outsider('meeting_reply', { text: 'Outside review: fine.' })
     const digest = await nextMessage(host, 120_000)
@@ -239,7 +256,38 @@ if (!process.versions.electron) {
     await hostB('meeting_end')
     await until('everything to be closed', async () => (await groupOf(meetingB))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 60_000)
 
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB] }, null, 2))
+    assert.deepEqual(prompts, [])
+    for (const mode of ['review', 'close']) {
+      const pair = await client('claude-code', posts)
+      const id = meetingIdOf((await start(pair, 'two reviewers ' + mode, empty)).text)
+      assert.ok(id)
+      if (mode === 'close') {
+        await pair('meeting_end')
+      } else {
+        const group = await until('both trust decisions', async () => {
+          const value = await groupOf(id)
+          return value?.stage === 'active' && value
+        }, 90_000)
+        assert.equal(group.seats.length, 2)
+        {
+          assert.ok(group.seats.every(s => s.verdict === 'reviewing'))
+          for (const round of [1, 2]) {
+            if (round === 2) await pair('meeting_round', { post: 'Second review.' })
+            const replies = await nextMessage(pair)
+            assert.equal(replies.split(REVIEW_MARK).length, 3, replies)
+          }
+        }
+        await pair('meeting_end')
+      }
+      await until('posts-only cleanup', async () => !(await getState()).tabs.some(t => t.tempReviewer) && await leftovers() === 0, 60_000)
+      assert.deepEqual(prompts, [])
+      console.log('Verified two fresh posts-only seats:', mode)
+    }
+    const errors = []
+    const config = parse(await readFile(join(directory, 'copilot-home', 'config.json'), 'utf8'), errors, { allowTrailingComma: true })
+    assert.deepEqual(errors, [])
+    assert.deepEqual(config.trustedFolders ?? [], [])
+    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB], trustDecisions: prompts.length }, null, 2))
     app.exit(0)
   }
 }

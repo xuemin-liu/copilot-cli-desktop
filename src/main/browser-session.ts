@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { writeFileAtomic } from './atomic-file.js'
 import { isSessionTabId } from './external-targets.js'
+import { BROWSER_TEST_ROLLBACK } from './browser-test-rollback.js'
 import { BROWSER_TEST_HELPER } from './browser-test-helper.js'
 import { TERMINAL_HELPER_PS, TERMINAL_HELPER_SH, TERMINAL_HELPER_WSL, terminalInstructions } from './terminal-helper.js'
+import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions } from './git-notes-helper.js'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 export function browserSessionPaths(root: string, tabId: string): { directory: string; endpoint: string; settings: string; helper: string } {
@@ -304,7 +306,7 @@ For exception requests, examine console entries with level "error" and messages
 containing Error, Exception, Uncaught, or unhandled rejection. Report the actual
 message, source, and line, with any applicable capture limitations. For network requests,
 report failed HTTP statuses and error fields. Do not fabricate browser observations.
-Your session can use its own pages while another session is active. To use a shared workspace page, ask the user to activate your session. Open a Browser tab if none exists. Resume reconnects automatically. After a CLI-selected page closes, run tabs and select a page explicitly; user page selection or reopening a Browser tab updates the target automatically. Use eligible background test plans directly. Ask the user to show the target for visible-only operations. Never change the panel selection implicitly. Permissions still apply: do not bypass a disabled shell tool;
+Your session can use its own pages while another session is active. To use a shared workspace page or an all-workspaces (global) browser page, ask the user to activate your workspace and session in the main window (in Multiple documents mode, shared and all-workspaces pages stay in the launcher window without session CLI access). Open a Browser tab if none exists. Resume reconnects automatically. After a CLI-selected page closes, run tabs and select a page explicitly; user page selection or reopening a Browser tab updates the target automatically. Use eligible background test plans directly. Ask the user to show the target for visible-only operations. Never change the panel selection implicitly. Permissions still apply: do not bypass a disabled shell tool;
 restricted read/search-only sessions cannot run these commands. A remote connected
 session may run tools on a different computer and cannot use this local endpoint.
 No browser automation extension, third-party MCP, Node installation, or globally
@@ -370,6 +372,8 @@ oversized bodies are withheld. Native DevTools may
 temporarily interrupt capture; report unavailable bodies and retry page reading.
 
 ## General web-app automation tests
+
+${BROWSER_TEST_ROLLBACK}
 
 When testing.backgroundReady is true, run functional plans directly even while hidden or minimized.
 Eligible steps include navigate, reload, discover, capture, simple click/doubleClick, hover, fill, select,
@@ -901,6 +905,10 @@ export async function prepareBrowserSessionEnvironment(root: string, tabId: stri
     } else await writeFileAtomic(paths.helper, BROWSER_HELPER_SH)
     const guide = join(paths.directory, '.github', 'instructions', 'browser.instructions.md')
     await writeFileAtomic(guide, BROWSER_INSTRUCTIONS)
+    const gitNotesHelper = join(paths.directory, process.platform === 'win32' ? 'git-notes.ps1' : 'git-notes.sh')
+    await writeFileAtomic(gitNotesHelper, process.platform === 'win32' ? GIT_NOTES_HELPER_PS : GIT_NOTES_HELPER_SH)
+    const gitNotesGuide = join(paths.directory, '.github', 'instructions', 'git-notes.instructions.md')
+    await writeFileAtomic(gitNotesGuide, gitNotesInstructions())
     let terminal: NodeJS.ProcessEnv = {}
     if (options.terminal !== false) {
       terminal = await writeTerminalHelpers(paths.directory, paths.endpoint)
@@ -914,6 +922,9 @@ export async function prepareBrowserSessionEnvironment(root: string, tabId: stri
       COPILOT_DESKTOP_BROWSER_STATE: paths.endpoint,
       COPILOT_DESKTOP_BROWSER_HELPER: paths.helper,
       COPILOT_DESKTOP_BROWSER_GUIDE: guide,
+      COPILOT_DESKTOP_GIT_NOTES_STATE: paths.endpoint,
+      COPILOT_DESKTOP_GIT_NOTES_HELPER: gitNotesHelper,
+      COPILOT_DESKTOP_GIT_NOTES_GUIDE: gitNotesGuide,
       ...terminal,
       ...(options.copilotInstructions !== false
         ? { COPILOT_CUSTOM_INSTRUCTIONS_DIRS: [...new Set([...existing, paths.directory])].join(',') } : {}),

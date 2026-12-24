@@ -10,6 +10,39 @@ const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|c
 const shortcuts = /\? for shortcuts/i
 const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
 const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
+const copilotModelSlug = /(?:^| )(?:auto|[a-z0-9]+(?:[-./:][a-z0-9._:/-]*[a-z0-9]|\d(?:[a-z0-9._:/-]*[a-z0-9])?))(?: \((?:none|minimal|low|medium|high|xhigh|max|fast)\))?(?: \(\d+(?:\.\d+)?x\))?$/i
+const copilotApprovalLabels = ['manual approval', 'assisted approval', 'allow all'] as const
+const copilotClippedHintTargets = [
+  '/ commands · ? help · tab next tab',
+  '/ commands · tab next tab',
+  '/ commands · ctrl+y view/edit plan',
+  '@ files · # issues · ctrl+y view/edit plan',
+  '@ files/sessions · # issues · ctrl+y view/edit plan',
+] as const
+
+function isCopilotModelOnly(value: string): boolean {
+  const lower = value.trim().toLowerCase()
+  return lower !== '' && lower.replace(copilotModelSlug, '') === ''
+}
+
+function isCopilotKnownApproval(value: string, allowClipped: boolean): boolean {
+  const lower = value.trim().toLowerCase()
+  return copilotApprovalLabels.some(label => label === lower || (allowClipped && lower.length >= 5 && label.startsWith(lower)))
+}
+
+function isCopilotClippedHint(value: string): boolean {
+  const cleaned = value.replace(/\s*…$/, '').trim()
+  if (cleaned === '') return true
+  if (cleaned.startsWith('ctrl+y') && 'ctrl+y view/edit plan'.startsWith(cleaned)) return true
+  return copilotClippedHintTargets.some(target => target.startsWith(cleaned))
+}
+
+function matchesCopilotClippedIdle(rest: string): boolean {
+  const lower = rest.trim().toLowerCase()
+  if (isCopilotClippedHint(lower)) return true
+  const withoutModel = lower.replace(copilotModelSlug, '').trim()
+  return withoutModel !== lower && isCopilotClippedHint(withoutModel)
+}
 
 // A split redraw or narrow pane can cut off the interrupt hint. It is
 // neither an indented tool continuation nor evidence of an idle prompt.
@@ -86,8 +119,27 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) ? 'idle' : null
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
-    case 'copilot':
-      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer) ? 'idle' : null
+    case 'copilot': {
+      // Beside the Git panel Copilot drops `open sidebar`, clips hints (with `…` in 1.0.129+),
+      // omits hints in Plan/Autopilot drafts, drops approval at <=42 cols, and cycles ○/◎/◉/● while working.
+      if (/^[○◎◉●◯◌◦•⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
+      if (/\b(?:thinking|working|esc to cancel|ctrl\+c again to exit)\b/i.test(footer)) return null
+      if (/^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
+        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · (?:\/ commands|@ files(?:\/sessions)? · # issues)(?: |$)/i.test(footer)) {
+        return 'idle'
+      }
+      const withSep = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · ([\w -]+) ·(?: (.*))?$/i.exec(footer)
+      if (withSep) {
+        return isCopilotKnownApproval(withSep[1]!, true) && matchesCopilotClippedIdle(withSep[2] ?? '') ? 'idle' : null
+      }
+      const noSepApproval = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · (Manual Approval|Assisted Approval|Allow All)(?: (.*))?$/i.exec(footer)
+      if (noSepApproval) {
+        const rest = noSepApproval[2] ?? ''
+        return rest === '' || isCopilotModelOnly(rest) ? 'idle' : null
+      }
+      const modeModelOnly = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) (.+)$/i.exec(footer)
+      return modeModelOnly && isCopilotModelOnly(modeModelOnly[1]!) ? 'idle' : null
+    }
   }
 }
 
@@ -115,6 +167,23 @@ export class TerminalActivity {
   }
 
   get activity(): ScreenActivity | null { return this.value }
+
+  /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
+  get idleCopilotPrompt(): 'empty' | 'draft' | null {
+    if (this.cli !== 'copilot' || this.value !== 'idle' || this.disposed || this.writing || this.queue.length
+      || this.term.modes.synchronizedOutputMode) return null
+    const lines = this.logicalTail().map(row => row.trim())
+    if (classifyScreen('copilot', lines) !== 'idle') return null
+    const bottom = lines.findLastIndex(line => divider.test(line))
+    return lines[bottom - 1] === '❯' && divider.test(lines[bottom - 2] ?? '') ? 'empty' : 'draft'
+  }
+
+  /** Only a complete, current frame can identify the selected option in a startup dialog. */
+  currentRows(): string[] | null {
+    if (this.disposed || this.writing || this.queue.length || this.term.modes.synchronizedOutputMode) return null
+    const screen = this.term.buffer.active
+    return Array.from({ length: this.term.rows }, (_, i) => screen.getLine(screen.baseY + i)?.translateToString(true) ?? '')
+  }
 
   private publish(value: ScreenActivity | null): void {
     if (this.value === value) return
@@ -184,6 +253,21 @@ export class TerminalActivity {
     } catch { this.dispose() }
   }
 
+  private logicalTail(): string[] {
+    const screen = this.term.buffer.active
+    const rows: string[] = []
+    for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
+      const line = screen.getLine(i)
+      if (!line) break
+      let text = line.translateToString(true)
+      while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
+        text = (screen.getLine(--i)?.translateToString(false) ?? '') + text
+      }
+      if (text.trim()) rows.unshift(text)
+    }
+    return rows
+  }
+
   private schedule(): void {
     if (this.timer) return
     this.timer = setTimeout(() => {
@@ -191,18 +275,7 @@ export class TerminalActivity {
       if (this.disposed) return
       try {
         if (this.term.modes.synchronizedOutputMode) return this.publish(null)
-        const screen = this.term.buffer.active
-        const rows: string[] = []
-        for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
-          const line = screen.getLine(i)
-          if (!line) break
-          let text = line.translateToString(true)
-          while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-            text = (screen.getLine(--i)?.translateToString(false) ?? '') + text
-          }
-          if (text.trim()) rows.unshift(text)
-        }
-        const result = classifyScreen(this.cli, rows)
+        const result = classifyScreen(this.cli, this.logicalTail())
         if (result === 'working' || result === 'approval-needed') this.submitted = false
         this.publish(this.submitted && result === 'idle' ? null : result)
       } catch { this.dispose() }

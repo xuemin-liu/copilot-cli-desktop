@@ -66,6 +66,64 @@ if (!process.versions.electron) {
       assert.equal(kills, 0)
       releaseSpawn({ pid: 0, onData() {}, onExit() {}, write() {}, resize() {}, kill() { kills++ }, dispose() {} })
       assert.equal((await creatingSlow).status, 'running'); await starting.dispose()
+      if (process.platform === 'linux') {
+        const previous = process.env.SHELL
+        const home = join(app.getPath('userData'), 'update')
+        await mkdir(home)
+        let installing = false
+        const update = new ProjectToolService({ ...options, userData: home, shuttingDown: () => installing })
+        update.terminalEnvironment = async () => ({ HOME: home, PATH: '/bin:/usr/bin', HISTFILE: '/dev/null' })
+        const action = request => update.terminalAction('p1', request)
+        const ready = () => until(() => {
+          try { return update.terminalsForUpdate().count === 2 } catch { return false }
+        }, 'two empty Bash prompts')
+        try {
+          process.env.SHELL = '/bin/bash'
+          update.showProject('p1')
+          const { id } = await action({ action: 'create', kind: 'local' })
+          const split = await action({ action: 'split', id })
+          await ready()
+          installing = true
+          for (const request of [{ action: 'create', kind: 'local' }, { action: 'restart', id }, { action: 'split', id }]) {
+            await assert.rejects(action(request), /closing/)
+          }
+          const batch = update.terminalsForUpdate()
+          await batch.verify()
+          const finalProbe = batch.verify()
+          await action({ action: 'write', id: split.id, text: 'unsaved' })
+          await finalProbe
+          assert.throws(() => batch.close(() => assert.fail('closed a stale batch')), /activity changed/)
+          assert.throws(() => update.terminalsForUpdate(), /could not verify/)
+          await action({ action: 'interrupt', id: split.id })
+          await ready()
+          const fresh = update.terminalsForUpdate()
+          await fresh.verify()
+          let closed = 0
+          await fresh.close(() => closed++)
+          assert.equal(closed, 2)
+          assert.equal(update.hasActiveTerminals(), false)
+          const remaining = await action({ action: 'list' })
+          assert.deepEqual(remaining.map(tab => [tab.id, tab.status]), [[id, 'disconnected']])
+          installing = false
+          assert.equal((await action({ action: 'start', id })).status, 'running')
+          assert.equal((await action({ action: 'read', id })).splitId, undefined)
+          const ended = await action({ action: 'split', id })
+          await ready()
+          await action({ action: 'write', id: ended.id, text: 'exit\r' })
+          await until(async () => (await action({ action: 'read', id: ended.id })).status === 'exited', 'split exited')
+          const parent = update.terminalsForUpdate()
+          assert.equal(parent.count, 1)
+          await parent.verify()
+          await parent.close(() => closed++)
+          assert.equal(closed, 3)
+          assert.equal(update.terminalBridges.size, 0)
+          assert.deepEqual((await action({ action: 'list' })).map(tab => tab.id), [id])
+        } finally {
+          if (previous === undefined) delete process.env.SHELL
+          else process.env.SHELL = previous
+          await update.dispose()
+        }
+      }
       // A session's tab in its own window goes back to that session's panel, which only the main window shows: while the
       // session is in its own window too, Return refuses and leaves the tab's window where it is.
       {

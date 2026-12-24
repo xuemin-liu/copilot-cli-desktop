@@ -217,7 +217,7 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(one.id)})`)
     await until(`[...document.querySelectorAll('.bundled-skills-toggle')].some(button => button.getClientRects().length > 0)`, 'Skills button visible')
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue']
+    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']
     const menuListed = `document.querySelectorAll('.bundled-skills-item').length === ${skillNames.length}`
     await until(menuListed, 'all bundled skills listed')
     const listed = await ui(`[...document.querySelectorAll('.bundled-skills-item')].map(item => item.innerText)`)
@@ -226,7 +226,13 @@ function startRepl() {
     }
     assert.match(listed.find(text => text.startsWith('host-meeting')), /attendees can join from their own sessions/)
     assert.match(listed.find(text => text.startsWith('review-meeting')), /configured hidden reviewers/)
-    assert.match(listed.find(text => text.startsWith('report-desktop-issue')), /after you approve it/)
+    const report = listed.find(text => text.startsWith('report-desktop-issue'))
+    assert.match(report, /file it publicly on GitHub when you ask/)
+    assert.match(report, /whether to file or draft/)
+    assert.match(report, /report-desktop-issue file an issue about the Skills menu/)
+    const workIssue = listed.find(text => text.startsWith('work-issue'))
+    assert.match(workIssue, /Claim an open repository issue atomically/)
+    assert.match(workIssue, /work-issue work on issue #42/)
     await writeFile(join(out, 'menu.png'), (await main.webContents.capturePage()).toPNG())
     // The keyboard, as a person uses it: focus moves into the menu once it shows, and real key presses go to whatever has it.
     const press = keyCode => {
@@ -285,6 +291,11 @@ function startRepl() {
     assert.deepEqual(await insert(one.id, 'report-desktop-issue', true), { ok: true, text: '/report-desktop-issue ' })
     await delay(600)
     assert.match(await promptLine(one.id), /^\/report-desktop-issue\s*$/)
+    await write(one.id, '\x03')
+    await delay(600)
+    assert.deepEqual(await insert(one.id, 'work-issue', true), { ok: true, text: '/work-issue ' })
+    await delay(600)
+    assert.match(await promptLine(one.id), /^\/work-issue\s*$/)
     await write(one.id, '\x03')
     await delay(600)
 
@@ -361,6 +372,68 @@ function startRepl() {
     main.webContents.setZoomFactor(1)
     await writeFile(join(out, 'menu-narrow.png'), (await main.webContents.capturePage()).toPNG())
     results.narrowMenu = bounds
+    // Exercise the real manager and IPC in a narrow window with isolated CLI homes. Only native dialogs are stubbed.
+    const { dialog } = await import('electron')
+    const source = join(directory, 'exa.skill-pack.json')
+    const installed = join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'skills', 'exa-review', 'SKILL.md')
+    const original = { schemaVersion: 1, id: 'exa', version: '1.0.0',
+      skills: [{ name: 'exa-review', description: 'Review Exa.', instructions: 'Look for untested code.' }] }
+    await writeFile(source, JSON.stringify(original))
+    const open = dialog.showOpenDialog
+    const confirm = dialog.showMessageBox
+    const confirmations = []
+    let answer = 0
+    try {
+      dialog.showOpenDialog = async window => {
+        assert.equal(window, main)
+        return { canceled: false, filePaths: [source] }
+      }
+      dialog.showMessageBox = async (window, options) => {
+        assert.equal(window, main)
+        assert.equal(options.defaultId, 0)
+        confirmations.push(options)
+        return { response: answer }
+      }
+      const clickPack = async text => {
+        const button = `[...document.querySelectorAll('.skill-packs button:enabled')].find(b => b.textContent.startsWith(${JSON.stringify(text)}))`
+        await until(`!!${button}`, text)
+        await ui(button + '.click()')
+      }
+      await ui("document.querySelector('.manage-skill-packs').click()")
+      await until("!!document.querySelector('.skill-packs[open]')", 'pack manager open')
+      const modifier = process.platform === 'darwin' ? 'metaKey' : 'ctrlKey'
+      for (const key of ['t', 'w']) {
+        await ui(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+          key: '${key}', ${modifier}: true, bubbles: true, cancelable: true
+        }))`)
+        await delay(250)
+        assert.ok(await ui("!!document.querySelector('.skill-packs[open]') && !document.querySelector('.dialog-backdrop')"),
+          'session shortcuts stay blocked behind the pack manager')
+        assert.ok((await tabs()).some(tab => tab.id === two.id && tab.status === 'running'))
+      }
+      await clickPack('Choose pack')
+      await until("document.querySelector('.skill-packs pre')?.textContent.includes('Look for untested code.')", 'full preview')
+      await writeFile(join(out, 'pack.png'), (await main.webContents.capturePage()).toPNG())
+      await writeFile(source, '{}')
+      await clickPack('Install pack')
+      await until("!!document.querySelector('.skill-packs .primary-button:enabled')", 'cancelled')
+      await assert.rejects(readFile(installed), { code: 'ENOENT' })
+      assert.match(confirmations[0].detail, /\/exa-review/)
+      assert.ok(confirmations[0].detail.includes(source))
+      answer = 1
+      await clickPack('Install pack')
+      await until("document.querySelector('.skill-packs section code')?.textContent === '/exa-review'", 'installed pack')
+      assert.match(await readFile(installed, 'utf8'), /Look for untested code/)
+      await clickPack('Remove')
+      await until("document.querySelector('.skill-packs')?.innerText.includes('No packs installed')", 'removed pack')
+      await assert.rejects(readFile(installed), { code: 'ENOENT' })
+      await clickPack('Close')
+      await until("!document.querySelector('.skill-packs')", 'pack manager closed')
+      results.skillPacks = 'preview, cancel, install exact preview and remove'
+    } finally {
+      dialog.showOpenDialog = open
+      dialog.showMessageBox = confirm
+    }
 
     // A stopped session gets nothing; its menu says why.
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(one.id)})`)

@@ -16,7 +16,7 @@ function object(value: unknown): value is Record<string, unknown> {
 export async function configureAntigravityMeetingMcp(
   endpoint: string,
   geminiDirectory = process.env.ANTIGRAVITY_GEMINI_DIR || join(homedir(), '.gemini'),
-): Promise<void> {
+): Promise<boolean> {
   const configPath = join(geminiDirectory, 'config', 'mcp_config.json')
   const path = await realpath(configPath).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return configPath
@@ -35,12 +35,16 @@ export async function configureAntigravityMeetingMcp(
   const current = object(config.mcpServers) ? config.mcpServers[GUEST_MCP_SERVER_NAME] : undefined
   const serverUrl = endpoint + DESKTOP_QUERY
   if (current !== undefined) {
+    // The plain address documented for manual setup works too. Never rewrite that entry.
+    if (object(current) && current.serverUrl === endpoint && Object.keys(current).length === 1) return true
     // Only replace a URL provisioned by Desktop. Additional fields indicate a user's customization.
     if (!object(current) || typeof current.serverUrl !== 'string' || !MANAGED_URL.test(current.serverUrl)
-      || current.serverUrl === serverUrl || Object.keys(current).length !== 1) return
+      || Object.keys(current).length !== 1) return false
+    if (current.serverUrl === serverUrl) return true
   }
   const edits = modify(contents, ['mcpServers', GUEST_MCP_SERVER_NAME], { serverUrl }, {
     formattingOptions: { insertSpaces: true, tabSize: 2 },
   })
   await writeFileAtomic(path, applyEdits(contents, edits))
+  return true
 }

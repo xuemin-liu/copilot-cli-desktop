@@ -9,6 +9,22 @@ test('invalid process IDs are rejected before opening a process', () => {
   for (const pid of [0, -1, 1.5, 2 ** 32]) assert.throws(() => startWindowsProcessWatchdog(pid), /Invalid watchdog process ID/)
 })
 
+test('a recycled parent PID does not adopt older orphaned processes', () => {
+  const root = { pid: 1, created: 10n }
+  const inventory = new Map([
+    [1, [{ pid: 2, created: 5n }, { pid: 3, created: 11n }]],
+    [2, [{ pid: 4, created: 6n }]],
+    [3, [{ pid: 5, created: 12n }]],
+  ])
+  const visited = new Set<number>()
+  enrollDescendants(root, () => true, () => inventory, child => {
+    if (visited.has(child.pid)) return false
+    visited.add(child.pid)
+    return true
+  })
+  assert.deepEqual([...visited], [3, 5])
+})
+
 test('a childless root needs no full inventory and a whole existing chain needs only one catch-up scan', () => {
   const root = { pid: 1, created: 1n }
   enrollDescendants(root, () => false, () => assert.fail('unexpected full inventory'), () => assert.fail('unexpected child'))

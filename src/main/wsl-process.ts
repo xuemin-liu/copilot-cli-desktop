@@ -1,0 +1,151 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
+import { validDistribution, validDistroName, validLinuxRoot, type WslDistribution, type WslLocation } from './wsl-location.js'
+import { encodeFrame } from './wsl-protocol.js'
+
+const run = promisify(execFile)
+const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
+
+/** In particular, never inherit WSLENV, a Windows PATH, provider credentials or Desktop's own session helpers. */
+export function wslEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PATH: windowsSystemDirectory(source) }
+  for (const key of ['SystemRoot', 'windir', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'ProgramData', 'LOCALAPPDATA', 'TEMP', 'TMP']) {
+    if (source[key]) env[key] = source[key]
+  }
+  return env
+}
+
+function distributionNames(list: Buffer): string[] {
+  return list.toString(list.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').replaceAll('\0', '').split(/\r?\n/)
+}
+
+export function registeredDistributions(list: Buffer, registry: string): WslDistribution[] {
+  const names = distributionNames(list)
+  const ids = new Map<string, string>()
+  for (const match of registry.matchAll(/\\Lxss\\\{([a-f0-9-]+)\}\r?\n[ \t]+DistributionName[ \t]+REG_SZ[ \t]+([^\r\n]+)/gi)) {
+    const guid = match[1]!.toLowerCase(), name = match[2]!
+    if (validDistribution({ name, guid })) ids.set(name, ids.has(name) ? '' : guid)
+  }
+  return [...new Set(names)].flatMap(name => {
+    const guid = ids.get(name)
+    return guid && validDistroName(name) ? [{ name, guid }] : []
+  })
+}
+
+export async function listWslDistributions(): Promise<WslDistribution[]> {
+  if (process.platform !== 'win32') throw new Error('WSL workspaces require Windows.')
+  const options = { cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true }
+  const [list, registry] = await Promise.all([
+    run(windowsSystemExecutable('wsl.exe'), ['--list', '--quiet'], { ...options, encoding: 'buffer' }),
+    run(windowsSystemExecutable('reg.exe'), ['query', registrations, '/s', '/v', 'DistributionName'], options),
+  ]).catch(() => { throw new Error('Could not list WSL distributions. Check that WSL and a Linux distribution are installed for your account.') })
+  return registeredDistributions(list.stdout, registry.stdout)
+}
+
+export async function checkDistribution(target: WslDistribution): Promise<void> {
+  if (!validDistribution(target)) throw new Error('Invalid WSL distribution.')
+  const installed = await listWslDistributions()
+  if (!installed.some(d => d.name === target.name && d.guid === target.guid)) {
+    throw new Error('The saved WSL distribution is missing or was replaced. Use Add workspace > WSL to choose it again.')
+  }
+}
+
+async function runningDistributions(): Promise<Buffer> {
+  const { stdout } = await run(windowsSystemExecutable('wsl.exe'), ['--list', '--running', '--quiet'], {
+    cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true, encoding: 'buffer',
+  })
+  return stdout
+}
+
+/** Diagnostics only. Even a positive listing cannot authorize a launch: the distro may stop immediately afterwards. */
+export async function disconnectedWorkspace(target: WslDistribution, check = checkDistribution, running = runningDistributions): Promise<never> {
+  await check(target)
+  const list = await running().catch(() => null)
+  const names = list && distributionNames(list).filter(Boolean)
+  if (names && names.every(validDistroName) && !names.includes(target.name)) {
+    throw new Error(target.name + ' is asleep. Open the WSL workspace or refresh to reconnect. Cached data may be stale.')
+  }
+  throw new Error('WSL disconnected. Open the workspace or refresh to reconnect. Cached data may be stale.')
+}
+
+// The shell needs to report lookup failures even if Node cannot run. POSIX printf can emit the
+// same binary frames as the worker, including the zero bytes in the length prefix.
+function shellSignal(event: 'node-missing' | 'node-found'): string {
+  const bytes = Array.from(encodeFrame({ event }), byte => '\\' + byte.toString(8).padStart(3, '0'))
+  return "printf '" + bytes.join('') + "'"
+}
+
+// A fixed script, never a command line assembled from a folder, CLI setting or IPC argument. Use the
+// physical directory so a replaced symlink or a failed --cd cannot silently start a session elsewhere.
+const launch = `
+set -eu
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+unset WSLENV NODE_OPTIONS NODE_PATH
+cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
+shift
+if [ "$1" = launch-id ]; then
+  export COPILOT_DESKTOP_LAUNCH="$2:$$"
+  shift 2
+fi
+if [ "$1" = workflows ]; then
+  export COPILOT_DESKTOP_PR_TOOLS="$2"
+  export COPILOT_DESKTOP_PR_STATE="\${2%/*}/state"
+  shift 2
+fi
+if [ "$1" = meeting ]; then
+  # exec below preserves this Linux PID. The relay checks the CLI's in-use lock against its process tree.
+  if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
+    export COPILOT_DESKTOP_MEETING_HELPER="$2/meeting.sh"
+    export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
+  fi
+  shift 2
+fi
+if [ "$1" = session-tools ]; then
+  if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
+    export COPILOT_DESKTOP_BROWSER_HELPER="$2/browser.sh" COPILOT_DESKTOP_TERMINAL_HELPER="$2/terminal.sh" COPILOT_DESKTOP_GIT_NOTES_HELPER="$2/git-notes.sh"
+    export COPILOT_DESKTOP_BROWSER_GUIDE="$2/browser.md" COPILOT_DESKTOP_TERMINAL_GUIDE="$2/terminal.md" COPILOT_DESKTOP_GIT_NOTES_GUIDE="$2/git-notes.md"
+    export COPILOT_DESKTOP_BROWSER_STATE="$2/state.json" COPILOT_DESKTOP_TERMINAL_STATE="$2/state.json" COPILOT_DESKTOP_GIT_NOTES_STATE="$2/state.json"
+    export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
+  else
+    echo 'WSL session tools unavailable. Restart this session.' >&2
+  fi
+  shift 2
+fi
+if [ "$1" = worker ]; then
+  program=$(command -v node) || { ${shellSignal('node-missing')}; exit 1; }
+  ${shellSignal('node-found')}
+else
+  if [ "$1" = shell ]; then
+    set -- "\${SHELL:-/bin/sh}" -i
+  fi
+  program=$(command -v "$1") || { echo "Install Linux $1 in ~/.local/bin, /usr/local/bin, /usr/bin or /bin in this distribution." >&2; exit 1; }
+fi
+physical=$(PATH=/usr/bin:/bin readlink -f -- "$program")
+case "$physical" in /*) ;; *) exit 1 ;; esac
+case "$physical" in /mnt/[a-zA-Z]/*|*.exe|*.cmd|*.bat) echo 'A native Linux executable is required.' >&2; exit 1 ;; esac
+filesystem=$(PATH=/usr/bin:/bin stat -f -c %T -- "$physical")
+case "$filesystem" in v9fs|9p|drvfs) echo 'Install the program in Linux storage.' >&2; exit 1 ;; esac
+shift
+exec "$program" "$@"
+`
+
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string, launchId?: string) {
+  if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
+  if (tools !== undefined && (!validLinuxRoot(tools) || !/\/\.copilot-desktop-workflows\/[a-f0-9]{64}$/.test(tools) || /^\/mnt\/[a-z]\//i.test(tools))) {
+    throw new Error('Invalid Linux workflow directory.')
+  }
+  if (sessionDir !== undefined && (typeof sessionDir !== 'string' || !/^\/tmp\/copilot-tools-[a-zA-Z0-9]{6}$/.test(sessionDir))) {
+    throw new Error('Invalid Linux session tools directory.')
+  }
+  if (meetingDir !== undefined && (typeof meetingDir !== 'string' || !/^\/tmp\/copilot-meeting-[a-zA-Z0-9]{6}$/.test(meetingDir))) {
+    throw new Error('Invalid Linux meeting directory.')
+  }
+  return {
+    file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
+    args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
+      ...(launchId ? ['launch-id', launchId] : []),
+      ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []),
+      ...(sessionDir ? ['session-tools', sessionDir] : []), program, ...args],
+  }
+}

@@ -364,7 +364,7 @@ export function expectedInventory(version, build) {
 
 /**
  * Checks that a release holds exactly one complete, consistent build per platform. `assets` are the release's assets as
- * the API lists them ({ name, size, digest: 'sha256:<hex>' }); `texts` maps the name of each update-metadata and checksum
+ * the API lists them ({ name, size, state, digest: 'sha256:<hex>' }); `texts` maps the name of each update-metadata and checksum
  * file to its downloaded contents. Returns a list of problems.
  */
 export function verifyReleaseAssets({ version, build, assets, texts }) {
@@ -374,6 +374,9 @@ export function verifyReleaseAssets({ version, build, assets, texts }) {
   const listed = new Map()
   for (const platform of PLATFORMS) {
     const { metadata, sums } = platformFiles(platform)
+    if (platformState(assets, platform, inventory[platform]) !== 'complete') {
+      problems.push(`${platform}: expected exactly one fully uploaded set of files`)
+    }
     for (const name of inventory[platform]) {
       if (!byName.has(name)) problems.push(`${platform}: ${name} is missing`)
     }
@@ -441,8 +444,8 @@ export function shouldBeLatest(tag, publishedStableTags) {
   return others.every((name) => compareVersionTags(tag, name) > 0)
 }
 
-export function latestFlag(latest) {
-  return latest ? '--latest' : '--latest=false'
+export function publishedStable(releases) {
+  return releases.filter((release) => !release.draft && !release.prerelease && isVersionTag(release.tag_name)).map((release) => release.tag_name)
 }
 
 /**
@@ -460,4 +463,37 @@ export function pickRun(runs, { event, headSha }) {
 const ACTIVE = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested'])
 export function isActiveRun(run) {
   return ACTIVE.has(run.status)
+}
+
+/** A local recovery may tolerate a failed final publication, never a failed draft, order check or build. */
+export function onlyFinalizeFailed(jobs, run) {
+  if (!['failure', 'cancelled'].includes(run.conclusion) || jobs.length !== 4) return false
+  if (jobs.some((job) => job.run_id !== run.databaseId || job.run_attempt !== run.attempt || job.status !== 'completed')) return false
+  const conclusions = new Map(jobs.map((job) => [job.name, job.conclusion]))
+  return ['order', 'build', 'publish'].every((name) => conclusions.get(name) === 'success') &&
+    ['failure', 'cancelled'].includes(conclusions.get('finalize'))
+}
+
+/** Bind the final job to the exact tag and the run ID returned by its own dispatch. */
+export function workflowRelease(env, head, pkg) {
+  const tag = env.GITHUB_REF_NAME
+  const commit = env.GITHUB_SHA
+  const repo = env.GITHUB_REPOSITORY
+  const event = env.GITHUB_EVENT_NAME
+  const fromMain = event === 'workflow_dispatch' && env.GITHUB_ACTOR === 'github-actions[bot]' &&
+    env.RELEASE_ON_MAIN === 'true' && env.RELEASE_COMMIT === commit
+  if (
+    env.GITHUB_ACTIONS !== 'true' || env.GITHUB_JOB !== 'finalize' || env.RELEASE_AUTO_PUBLISH !== 'true' ||
+    (event !== 'push' && !fromMain) || env.GITHUB_REF_TYPE !== 'tag' || !isVersionTag(tag) ||
+    env.GITHUB_REF !== `refs/tags/${tag}` || !/^[\w.-]+\/[\w.-]+$/.test(repo)
+  ) throw new Error('Automatic publication requires an opted-in release tag')
+  if (!/^[a-f0-9]{40}$/.test(commit) || head !== commit || `v${pkg.version}` !== tag) {
+    throw new Error('Checkout, package version and pushed release tag must match')
+  }
+  const id = (name) => {
+    if (!/^[1-9]\d*$/.test(env[name]) || !Number.isSafeInteger(Number(env[name]))) throw new Error(`Invalid ${name}`)
+    return Number(env[name])
+  }
+  const workflow = { event, runId: id('GITHUB_RUN_ID'), attempt: id('GITHUB_RUN_ATTEMPT'), unixId: id('UNIX_RUN_ID') }
+  return { repo, tag, commit, build: pkg.build, workflow }
 }

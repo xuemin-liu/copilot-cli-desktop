@@ -156,6 +156,15 @@ test('the first review prompt names the head, the helper and the rules', () => {
   assert.match(text, /pr-read/); assert.match(text, /pr-review/); assert.match(text, process.platform === 'win32' ? /ExecutionPolicy Bypass/ : /sh "\$COPILOT_DESKTOP_MEETING_HELPER"/)
   assert.match(text, new RegExp(`Approved at ${'a'.repeat(40)}`))
   assert.match(text, /never approve/i); assert.match(text, /never fix the code/)
+  assert.match(text, /Verified Review/)
+  assert.match(text, /allowed OS temp folder/)
+  assert.match(text, /material uncertainty or failed required checks.*approve set to false/)
+  assert.match(text, /approve anyway/)
+  assert.match(text, /try to disprove/)
+  const quick = firstReviewPrompt('owner/repo', 7, 'a'.repeat(40), '🤖 ', 'quick')
+  assert.match(quick, /Quick Review/)
+  assert.match(quick, /required type-check, build and relevant tests/)
+  assert.doesNotMatch(quick, /write a temporary reproduction/)
 })
 
 test('a new PR is reviewed only if it is your own, from the same repository, and not already in review', () => {
