@@ -26,7 +26,7 @@ function breakdownParts(repo: GitRepoSummary, includeConflicts: boolean): string
   const parts: string[] = []
   const conflicts = repo.conflictCount ?? 0
   if (includeConflicts && conflicts > 0) parts.push(`${conflicts} conflict${conflicts === 1 ? '' : 's'}`)
-  if (repo.merging && conflicts > 0) parts.push('merge in progress')
+  if (repo.merging) parts.push('merge in progress')
   const staged = repo.stagedCount ?? 0
   const unstaged = repo.unstagedCount ?? 0
   const untracked = repo.untrackedCount ?? 0
@@ -48,7 +48,7 @@ function lastKnownDetail(repo: GitRepoSummary): string | null {
     const count = `${repo.changeCount.toLocaleString()} change${repo.changeCount === 1 ? '' : 's'}`
     return breakdown ? `Last known: ${count} (${breakdown})` : `Last known: ${count}`
   }
-  return 'Last known status may be out of date.'
+  return repo.merging ? 'Last known: merge in progress' : 'Last known status may be out of date.'
 }
 
 /**
@@ -79,7 +79,7 @@ export function overviewStatus(
     return {
       kind: 'conflicts',
       label: `${conflicts} conflict${conflicts === 1 ? '' : 's'}`,
-      detail: breakdownParts(repo, false) ?? (repo.merging ? 'merge in progress' : null),
+      detail: breakdownParts(repo, false),
     }
   }
   if (repo.changeCount > 0) {
@@ -89,6 +89,7 @@ export function overviewStatus(
       detail: breakdownParts(repo, false),
     }
   }
+  if (repo.merging) return { kind: 'changes', label: 'Merge in progress', detail: null }
   return {
     kind: 'clean',
     label: repo.kind === 'parent' ? 'Clean (tracked)' : 'Clean',

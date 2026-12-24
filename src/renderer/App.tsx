@@ -11,6 +11,7 @@ import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
+import { TERMINAL_PULL_PREVIEW_MODAL } from './terminal-pr-preview-events.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
 import { SkillPacksDialog } from './components/SkillPacksDialog.js'
@@ -57,19 +58,19 @@ function cancelCloseSummary(requestId: string | null): void {
 }
 
 function restoreCloseDialogFocus(target: { tabId: string; source: SessionCloseSource }): void {
-  requestAnimationFrame(() => {
-    const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(target.tabId)
-      : target.tabId.replace(/["\\]/g, '\\$&')
-    const primary = target.source === 'header'
-      ? document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
-      : document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
-    const fallback = document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)
-    const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
-      ? primary
-      : fallback
-    element?.focus()
-  })
+  const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(target.tabId)
+    : target.tabId.replace(/["\\]/g, '\\$&')
+  const primary = target.source === 'sidebar'
+    ? document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
+    : target.source === 'window'
+      ? document.querySelector<HTMLElement>(`:is(.session-pane-visible, .session-window) button[data-close-session-id="${escapedId}"]`)
+      : document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
+  const fallback = document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)
+  const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
+    ? primary
+    : fallback
+  element?.focus()
 }
 
 const EMPTY_STATE: DesktopState = {
@@ -139,10 +140,12 @@ export function App(): JSX.Element {
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmDialogState | null>(null)
   const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
   closeConfirmRef.current = closeConfirm
+  const pendingCloseFocusRef = useRef<{ tabId: string; source: SessionCloseSource } | null>(null)
   const nextCloseRequestId = useRef(1)
-  const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
+  const [tools, setTools] = useState<ToolsState>({ global: { browserProfileId: '', overrides: 'shared', tabs: [] }, projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
-  const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
+  const globalToolTabs = state.windowSessionId || toolsProject?.documentPanel ? [] : tools.global.tabs
+  const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject, globalToolTabs) }
   const toolSelection = toolsProject?.selectionRevision ?? 0
   // Each main session keeps its own Chat tab while another session is in front.
   const [chatTabs, setChatTabs] = useState<ChatTabs>({})
@@ -241,7 +244,17 @@ export function App(): JSX.Element {
   useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
   const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />
   const anyModalOpenRef = useRef(false)
-  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
+  const [pullPreviewTab, setPullPreviewTab] = useState<string | null>(null)
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const { tabId, open } = (event as CustomEvent<{ tabId: string; open: boolean }>).detail
+      if (open) anyModalOpenRef.current = true
+      setPullPreviewTab(current => open ? tabId : current === tabId ? null : current)
+    }
+    window.addEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
+    return () => window.removeEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
+  }, [])
+  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null || pullPreviewTab !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
@@ -259,8 +272,8 @@ export function App(): JSX.Element {
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [state.activeProfileId, state.windowSessionId, state.multipleDocuments, documentTools])
   useEffect(() => {
-    if (documentTools) return window.copilotDesktop.onToolWindowNotice(setOperationError)
-  }, [documentTools])
+    if (documentTools || !state.windowSessionId) return window.copilotDesktop.onToolWindowNotice(setOperationError)
+  }, [documentTools, state.windowSessionId])
   useEffect(() => window.copilotDesktop.onToolWindowFlush(id => {
     const transfers = tools.projects.flatMap(project => project.tabs.filter(tab => tab.ownerId && !tab.detached)
       .map(tab => tab.kind === 'git' ? flushGitDrafts(tab.id) : flushTerminalHandoff(tab.id)))
@@ -562,8 +575,8 @@ export function App(): JSX.Element {
     const target = { tabId: current.tabId, source: current.source }
     cancelCloseSummary(current.summaryRequestId)
     closeConfirmRef.current = null
+    pendingCloseFocusRef.current = target
     setCloseConfirm(null)
-    restoreCloseDialogFocus(target)
   }, [])
   const confirmCloseTab = useCallback((): void => {
     const current = closeConfirmRef.current
@@ -577,8 +590,8 @@ export function App(): JSX.Element {
       () => {
         if (closeConfirmRef.current?.requestId !== requestId) return
         closeConfirmRef.current = null
+        pendingCloseFocusRef.current = { tabId, source }
         setCloseConfirm(null)
-        restoreCloseDialogFocus({ tabId, source })
       },
       (error: unknown) => {
         if (closeConfirmRef.current?.requestId !== requestId || !tabsRef.current.some(tab => tab.id === tabId)) {
@@ -811,9 +824,17 @@ export function App(): JSX.Element {
     if (closeConfirm.error) setOperationError(closeConfirm.error)
     cancelCloseSummary(closeConfirm.summaryRequestId)
     closeConfirmRef.current = null
+    pendingCloseFocusRef.current = target
     setCloseConfirm(null)
-    restoreCloseDialogFocus(target)
   }, [closeConfirm, state.tabs])
+
+  useEffect(() => {
+    if (closeConfirm !== null || switchSourceId !== null || !pendingCloseFocusRef.current) return
+    const target = pendingCloseFocusRef.current
+    pendingCloseFocusRef.current = null
+    if (anyModalOpenRef.current) return
+    restoreCloseDialogFocus(target)
+  }, [closeConfirm, switchSourceId])
 
   const sessionShortcut = useCallback((key: 'w' | 't'): void => {
     if (shortcutsBlocked()) return
@@ -904,7 +925,7 @@ export function App(): JSX.Element {
   const generalActive = activeProfile?.general === true
   const closeConfirmTab = closeConfirm && state.tabs.find(tab => tab.id === closeConfirm.tabId)
   const closeDialog = closeConfirm && closeConfirmTab && (
-    <CloseSessionDialog tab={closeConfirmTab} context={buildSessionClosePromptContext(closeConfirmTab, state)}
+    <CloseSessionDialog tab={closeConfirmTab} context={{ ...buildSessionClosePromptContext(closeConfirmTab, state), source: closeConfirm.source }}
       pending={closeConfirm.pending} error={closeConfirm.error} showSummary={closeConfirm.summaryRequestId !== null}
       summary={closeConfirm.summary} onCancel={cancelCloseConfirm} onConfirm={confirmCloseTab} />
   )
@@ -952,12 +973,13 @@ export function App(): JSX.Element {
     const renderSession = (active: boolean, focused: boolean) => <SessionWindow active={active} focused={focused} multipleDocuments={Boolean(state.multipleDocuments)}
       toolsControl={documentTools && <>{toolsControl}{!activeProfile?.general &&
         <button type="button" aria-pressed={gitOpen} title="Git (Ctrl+Shift+G)" onClick={toggleGit}>Git</button>}</>}
-      onManageSkillPacks={setPackSource} tab={tab} error={operationError} chatControl={chatControl}
+      onManageSkillPacks={setPackSource} tab={tab} tabs={state.tabs} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
       onDismissError={() => setOperationError(null)}
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
+      {...(state.multipleDocuments ? { onClose: (options?: SessionCloseOptions) => requestCloseTab(tab.id, options) } : {})}
       onRestart={() => handleOperation(window.copilotDesktop.restartTab(tab.id))}
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
       onShowLog={() => showLog(tab.id)} />
@@ -1005,6 +1027,7 @@ export function App(): JSX.Element {
         profiles={state.profiles}
         tabs={state.tabs}
         meetings={state.meetings ?? []}
+        taskWarnings={state.taskWarnings ?? []}
         workflowTasks={state.workflowTasks ?? []}
         tieredReviewDefault={state.tieredReviewDefault}
         tieredReviews={state.tieredReviews}
@@ -1021,6 +1044,7 @@ export function App(): JSX.Element {
         workflowPausedProjects={state.workflowPausedProjects??[]}
         workflowAutomationError={state.workflowAutomationError??null}
         workflowError={state.workflowError ?? null}
+        workflowNotice={state.workflowNotice ?? null}
         workflowDeliveries={state.workflowDeliveries ?? []}
         workflowDeliveryError={state.workflowDeliveryError ?? null}
         installedCliVersion={state.resolution?.version ?? null}
@@ -1053,7 +1077,7 @@ export function App(): JSX.Element {
         onSelectWorkspace={openAddWorkspace}
         onActivateProfile={(profileId) => {
           setFocusedPeekTabId(null)
-          void window.copilotDesktop.activateProfile(profileId)
+          void window.copilotDesktop.activateProfile(profileId).catch(error => setOperationError(errorMessage(error)))
         }}
         onRemoveProfile={(profile) => {
           if (!window.confirm(`Remove the workspace "${profile.name}" from Copilot CLI Desktop?\n\nIts project folder and files are not changed. Saved SSH connections, terminal preferences and default terminal logs for this workspace will be deleted. Logs in a custom folder are kept. Add the workspace again any time.`)) return
@@ -1109,10 +1133,7 @@ export function App(): JSX.Element {
             <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>
           </div>}
           {agentSwitch && activeWorkspaceTabId === agentSwitch.tabId && <div className="agent-switch-notice" role="status">
-            <span>{agentSwitch.copy === 'copied' ? 'Context copied. Paste at the new prompt and review before sending.'
-              : agentSwitch.copy === 'stale' ? 'New session opened. Something changed during launch, so no text was copied.'
-              : agentSwitch.copy === 'failed' ? 'New session opened. Desktop couldn’t copy the context to the clipboard.'
-              : 'Started a fresh session without copying text.'}</span>
+            <span>Conversation transferred. Continue here.</span>
             {returnTab && <button type="button" title={returnTab.title} onClick={() => {
               handleActivateTab(returnTab.id)
               setAgentSwitch(null)
@@ -1137,11 +1158,9 @@ export function App(): JSX.Element {
       {packDialog}
       {switchSourceId && <SwitchAgentDialog key={switchSourceId} tabId={switchSourceId}
         atLimit={openRegularTabCount >= state.maxSessionTabs} onClose={result => {
+          if (!result) pendingCloseFocusRef.current = { tabId: switchSourceId, source: 'sidebar' }
           setSwitchSourceId(null)
-          if (!result) {
-            restoreCloseDialogFocus({ tabId: switchSourceId, source: 'sidebar' })
-            return
-          }
+          if (!result) return
           setFocusedPeekTabId(null)
           setAgentSwitch({ ...result, sourceId: switchSourceId })
           requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())

@@ -15,8 +15,29 @@ import type { WslSkillBundle } from './wsl-skills.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
+import type { SwitchDestination } from './switch-destination.js'
+import type { SessionTransfer } from './session-transfer-format.js'
+import type { ReviewerEntry } from './reviewer-settings.js'
+
+export interface LinuxReviewPin {
+  identity: string
+  head: string
+  index: string
+}
+
+export interface LinuxReviewTurn {
+  kind: 'post' | 'discussion' | 'vote'
+  round: number
+  post: string
+  replies: string
+  changes: string
+  snapshot: string
+}
+
+export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  imported?: boolean
   cli: SessionCli
   title: string | null
   preset: PermissionPreset
@@ -60,7 +81,7 @@ export type WslMeetingRequest =
   | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
-export interface WslToolBundle { program: string; browserGuide: string }
+export interface WslToolBundle { program: string; browserGuide: string; gitNotesGuide?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
@@ -78,8 +99,14 @@ export type WslRequest =
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
+  | { op: 'local-pin'; local: LocalReview }
+  | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
+  | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
+  | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'switch-read'; source: LinuxSwitchSource }
+  | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. A session of the workspace then starts there. */
@@ -87,9 +114,10 @@ export type WslRequest =
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
   | { op: 'worktrees'; path?: string }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
-  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[] }
+  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[]; launchId?: string }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }
+  | { op: 'file-proof'; path: string; revision: string }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
   | { op: 'pause'; paused: boolean }
   /**
@@ -104,8 +132,14 @@ interface Responses {
   tools: string
   meeting: string
   'meeting-changes': string
+  'local-pin': LinuxReviewPin
+  'reviewer-open': string
+  'reviewer-turn': string
+  'reviewer-close': null
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  'switch-read': { revision: string; transfer: SessionTransfer }
+  'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
   launch: LinuxCommand
   worktree: { path: string }
@@ -115,6 +149,7 @@ interface Responses {
   list: WorkspaceFolderListing
   open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
   read: FileViewResult
+  'file-proof': import('./wsl-file-copy.js').WslFileProof
   git: unknown
   pause: void
   'session-worktrees': null

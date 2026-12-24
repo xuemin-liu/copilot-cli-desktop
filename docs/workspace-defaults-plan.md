@@ -9,8 +9,8 @@ apply the preview. If a workspace or saved tab changed, preview again.
 
 ## Change one workspace
 
-Check **Override default — use Desktop defaults for this workspace** to hide
-launch fields and follow Desktop changes. Choose **Save profile** to apply the
+**Use Desktop defaults for this workspace** is checked when you add a workspace.
+Checking it hides launch fields and follows Desktop changes. Choose **Save profile** to apply the
 switch. Desktop keeps your last saved overrides. Unsaved launch edits survive
 toggling back before saving, but saving with the box checked discards those edits.
 

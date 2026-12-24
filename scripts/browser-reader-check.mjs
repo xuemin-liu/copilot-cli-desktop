@@ -21,6 +21,152 @@ const until = async (read, name) => {
   while (Date.now() < end) { const value = await read(); if (value) return value; await delay(100) }
   throw new Error(`Timed out: ${name}`)
 }
+
+// Exercise the exported bitmap, including content painted beyond the private wrapper's own box.
+async function checkPrivateLayout(contents, screenshot, nativeImage) {
+  const capture = contents.capturePage.bind(contents)
+  const divCount = () => contents.executeJavaScript('document.querySelectorAll("div").length')
+  const before = await divCount()
+  const viewport = await contents.executeJavaScript(`(() => {
+    const root = document.createElement('article')
+    root.id = 'layout'
+    root.innerHTML = \`
+      <style>
+        body > :not(#layout) { display:none }
+        #layout { position:fixed; inset:0; background:white; color:red; font:bold 22px/30px monospace }
+        #layout aside { height:40px }
+        #layout .narrow { width:6px; height:6px; white-space:nowrap }
+        #layout .empty::after { content:""; clear:both; display:table }
+        #layout .generated::after { position:fixed; left:400px; top:10px; content:attr(data-label) }
+      </style>
+      <aside><div data-private class="empty"><b style="float:left">FLOAT</b></div></aside>
+      <aside><div data-private style="display:contents;content-visibility:hidden">UNBOXED <span>CHILD</span></div></aside>
+      <aside><div data-private class="narrow">OVERFLOW</div></aside>
+      <aside><div data-private class="narrow" id="sized" data-label="GENERATED">
+        <span style="position:absolute;left:80px;top:120px">ABSOLUTE</span>
+        <span style="position:fixed;left:250px;top:120px">FIXED</span>
+      </div></aside>
+      <aside id="projected">SLOTTED <span class="narrow" style="display:inline-block">PROJECTED</span></aside>
+      <aside><div data-private style="display:contents"><input style="color:red;font:inherit" value="INPUT"></div></aside>
+      <aside data-private style="display:none"><b class="generated" data-label="HIDDEN"></b></aside>
+      <aside style="background:lime;width:60px"></aside>
+      <canvas width="40" height="20" style="position:fixed;left:20px;top:300px"></canvas>
+      <div data-private style="display:contents"><canvas width="40" height="20" style="position:fixed;left:90px;top:300px"></canvas></div>
+    \`
+    document.body.append(root)
+    document.querySelector('#projected').attachShadow({mode:'open'}).innerHTML = '<div data-private style="display:contents"><slot></slot></div>'
+    return { width:innerWidth, height:innerHeight }
+  })()`)
+  try {
+    const count = await divCount()
+    await until(async () => {
+      const control = await capture()
+      const scale = control.getSize().height / viewport.height
+      return Array.from({ length: 6 }, (_, i) => redPixels(control.crop({
+        x: 0, y: Math.round(i * 40 * scale), width: control.getSize().width, height: Math.floor(40 * scale),
+      }))).every(n => n > 20)
+    }, 'all private layouts visibly painted in unmasked control')
+    const masked = await screenshot()
+    assert.equal(masked.state, 'available', masked.reason)
+    const png = nativeImage.createFromBuffer(Buffer.from(masked.imageBase64, 'base64'))
+    assert.equal(redPixels(png), 0, 'private content must be absent from the exported PNG')
+    const { width, height } = png.getSize()
+    const index = (Math.floor(260 * height / viewport.height) * width + Math.floor(30 * width / viewport.width)) * 4
+    assert.deepEqual([...png.toBitmap().subarray(index, index + 3)], [0, 255, 0], 'public pixels survive')
+    assert.equal(await divCount(), count)
+
+    const { browserPrivateElements, browserReadScript } = await import('../dist/src/main/browser-read-script.js')
+    const layout = await contents.executeJavaScript(`(${browserReadScript})('mask-state',{includeCanvas:true},(${browserPrivateElements})('(?!)'))`)
+    const covered = x => layout.rectangles.some(r => x >= r.x && x < r.x + r.width && 310 >= r.y && 310 < r.y + r.height)
+    assert.equal(covered(35), false, 'authorized public canvas')
+    assert.equal(covered(105), true, 'canvas inside a private wrapper')
+
+    // Unrendered fallback and unslotted children neither paint nor spend the rendered-node budget.
+    await contents.executeJavaScript(`(() => {
+      const host = document.createElement('aside')
+      document.querySelector('#layout').append(host)
+      host.attachShadow({mode:'open'}).innerHTML = '<span>Public</span>'
+      for (let i = 0; i < 20005; i++) host.append(document.createTextNode('x'))
+    })()`)
+    assert.equal((await screenshot()).state, 'available', 'unassigned light children')
+    await contents.executeJavaScript(`document.querySelector('canvas').innerHTML = '<span class="generated" data-label="FALLBACK"></span>'`)
+    assert.equal((await screenshot()).state, 'available', 'unpainted canvas fallback')
+
+    const generate = () => contents.executeJavaScript('document.querySelector("#sized").classList.add("generated")')
+    contents.capturePage = async (...args) => { const image = await capture(...args); await generate(); return image }
+    const changed = await screenshot()
+    assert.equal(changed.state, 'unavailable')
+    assert.match(changed.reason, /layout changed/)
+    assert.equal(changed.imageBase64, undefined)
+    contents.capturePage = capture
+    const generated = await screenshot()
+    assert.equal(generated.state, 'unavailable')
+    assert.match(generated.reason, /generated content/)
+    assert.equal(generated.imageBase64, undefined)
+    assert.equal(await divCount(), count)
+
+    await contents.executeJavaScript(`document.querySelector('#sized').classList.remove('generated')
+      document.querySelector('#sized').style.whiteSpace = 'pre'
+      document.querySelector('#sized').textContent = 'X\\n'.repeat(21000); void 0`)
+    const large = await screenshot()
+    assert.equal(large.state, 'unavailable')
+    assert.equal(large.imageBase64, undefined)
+    assert.equal(await divCount(), count)
+
+    // A native disclosure triangle carries no private text. Chromium also computes pseudo styles
+    // on replaced controls and canvases that never paint those labels.
+    await contents.executeJavaScript(`(() => {
+      const root = document.querySelector('#layout')
+      root.replaceChildren(root.firstElementChild)
+      root.insertAdjacentHTML('beforeend', '<style>#layout { color:black } .label::before { content:"LABEL"; position:fixed; top:90px; left:80px; color:red; font:bold 32px monospace }</style>'
+        + '<details data-private><summary>Closed</summary>Body</details><details open><summary data-private>Open</summary>Body</details>'
+        + '<textarea class="label"></textarea><canvas class="label"></canvas>')
+      for (const type of ['text', 'email', 'password', 'search', 'tel', 'url', 'number', 'submit', 'reset', 'button']) {
+        for (const appearance of ['auto', 'none']) {
+          const input = document.createElement('input')
+          input.className = 'label'
+          input.type = type
+          input.style.appearance = appearance
+          root.append(input)
+        }
+      }
+    })()`)
+    await until(async () => redPixels(await capture()) === 0, 'unpainted labels on replaced elements')
+    const controls = await screenshot()
+    assert.equal(controls.state, 'available', controls.reason)
+    assert.equal(controls.redacted, true)
+    for (const type of ['checkbox', 'radio', 'date']) {
+      await contents.executeJavaScript(`document.querySelector("#layout input").type = "${type}"`)
+      await until(async () => redPixels(await capture()) > 30, type + ' label is painted')
+      const blocked = await screenshot()
+      assert.equal(blocked.state, 'unavailable', type)
+      assert.equal(blocked.imageBase64, undefined)
+    }
+
+    // These labels have no text range, and a boxless pseudo can still paint with computed opacity zero.
+    for (const rule of [
+      'span { display:contents } span::before { content:attr(data-label); display:contents; opacity:0 }',
+      'span { display:list-item } span::marker { content:attr(data-label) }',
+      'span { display:list-item; list-style-type:"LABEL" }',
+    ]) {
+      await contents.executeJavaScript(`(() => {
+        const root = document.querySelector('#layout')
+        root.replaceChildren(root.firstElementChild)
+        root.insertAdjacentHTML('beforeend', '<style>' + ${JSON.stringify(rule)} + '</style><span data-private data-label="LABEL" style="margin-left:240px"><b style="color:black">row</b></span>')
+      })()`)
+      await until(async () => redPixels(await capture()) > 30, 'visible generated label ' + rule)
+      const result = await screenshot()
+      assert.equal(result.state, 'unavailable', rule)
+      assert.match(result.reason, /generated content/)
+      assert.equal(result.imageBase64, undefined)
+    }
+  } finally {
+    contents.capturePage = capture
+    await contents.executeJavaScript('document.querySelector("#layout").remove()')
+  }
+  assert.equal(await divCount(), before)
+}
+
 if (!process.versions.electron) {
   await mkdir(artifacts, { recursive: true })
   await writeFile(join(artifacts, 'result.json'), '{"passed":false}')
@@ -75,7 +221,7 @@ if (!process.versions.electron) {
         <section>Scroll to more fields</section><p>Last field: priority high</p>
         <script>localStorage.setItem('token','private-storage');fetch('/ticket.json');setTimeout(()=>document.getElementById('dynamic').textContent='Dynamic linked issue APP-789',80)</script>`)
     }
-    await new Promise(accept => site.listen(0, accept))
+    await new Promise(accept => site.listen(0, '127.0.0.1', accept))
     const window = new BrowserWindow({ show: false, width: 1000, height: 900 })
     await window.loadURL('data:text/html,<title>Browser reader fixture</title>')
     const endpoint = join(artifacts, 'control.json')
@@ -270,6 +416,7 @@ if (!process.versions.electron) {
         assert.equal(changed.state, 'unavailable'); assert.match(changed.reason, /layout changed/)
         assert.equal(changed.imageBase64, undefined, 'layout-changed pixels are discarded')
       } finally { contents.capturePage = originalCapture; await contents.executeJavaScript('document.body.style.paddingTop=""') }
+      await checkPrivateLayout(contents, () => browserCommand(['screenshot', page]), nativeImage)
       // Approval cannot be reused for a stale snapshot or a control changed during the dialog.
       current = await browserCommand(['snapshot', page])
       duringApproval = () => browser.view.webContents.executeJavaScript('document.getElementById("comments").textContent="Changed control"')

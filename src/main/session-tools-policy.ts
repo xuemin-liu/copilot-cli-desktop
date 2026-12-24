@@ -33,7 +33,7 @@ export function sessionTerminalAllowed(session: SessionToolsPolicy | undefined):
 }
 
 const INSTRUCTIONS = 'COPILOT_CUSTOM_INSTRUCTIONS_DIRS'
-const TOOL_VARIABLE = /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL)_/
+const TOOL_VARIABLE = /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES)_/
 const GENERATED_INSTRUCTIONS = /(?:^|[\\/])browser-sessions[\\/][0-9a-f-]{36}[\\/]tab-\d+(?:[\\/]process-[^\\/]+)?[\\/]?$/i
 const envKey = (key: string): string => process.platform === 'win32' ? key.toUpperCase() : key
 

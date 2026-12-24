@@ -8,6 +8,17 @@ user-invocable: true
 
 Deliver one task in one project workspace. State the current phase, the exact blocker when a gate fails, and the final PR status. Use the bundled `review-meeting` and `review-and-fix-pr` workflows and retain their consent and approval requirements. The packaged copies are available through `pr-poll.mjs --guide <skill>` in `COPILOT_DESKTOP_PR_TOOLS`.
 
+## When to stop and what to report
+
+Apply these rules at every phase. All existing delivery gates still apply.
+
+- If you cannot implement the request safely, you may stop. Never ship an unsafe implementation.
+- If the design fundamentally differs from the user's request, you must stop, even if reviewers approved the plan or PR.
+
+When stopping for either reason, explain the specific risk or mismatch. Follow the bundled workflows to end any active review meeting without agreement or stop any active PR reviewers. Leave any open PR unmerged, preserve the task branch, and report the status of the branch, PR and review sessions as applicable.
+
+In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known.
+
 ## Validation policy
 
 - Run only tests relevant to the changed functionality by default. Select specific test files or cases for the changed modules and their affected callers. After a minor review fix, rerun only tests affected by that fix.
@@ -21,7 +32,7 @@ When `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, run 
 
 Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` for the **review-meeting** and **review-and-fix-pr** commands. Use regular UTF-8 files you own in the project or `/tmp`. If Desktop is waiting for approval, repeat the same command when instructed. Keep the original turn active through the vote and review. Run `next` after the opening, replies and proposal until the helper reports the agreed outcome. WSL receives the result directly. The instructions about ending a turn and waiting for a wake apply only outside WSL.
 
-In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the PR review to this launch, the original request and the matching agreed plan. Use `pr-reviewers -Action start` in that same turn. Other WSL CLIs require the person's explicit Desktop confirmations. Verify the agreed result yourself before proceeding. Restarting or closing the tab ends the run.
+In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the PR review to this launch, the original request and the matching agreed plan. Use `pr-reviewers -Action start` in that same turn. Configured reviewers start automatically for all four CLIs. Verify the agreed result yourself before proceeding. Restarting or closing the tab ends the run.
 
 ## Preflight and agree on the plan
 
@@ -38,13 +49,15 @@ In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the P
 ## Implement and review
 
 4. Implement the agreed scope from the intended base and validate it under the validation policy. Recheck the resolved push destination before publishing the exact task branch. Create the same-repository PR or reconcile a matching PR after an uncertain create response. Verify the authenticated author, source and target repositories and exact refs, PR number and URL, and live head and base SHAs. Use GitHub CLI or the host's authorized Gitee or Gitea API or CLI. Gitee uses REST v5 and paginated PR comments. The bundled polling and approval helpers accept the full PR URL on all three hosts.
-5. Run `review-and-fix-pr` on that URL and the live SHAs, applying the validation policy in each author and reviewer round. In the native Copilot continuation, start reviewers from the agreed wake of the same meeting. If Desktop loses or expires the authorization, report the blocker. A fresh user message naming the exact PR can authorize ordinary `review-and-fix-pr` as recovery. Use authoritative host evidence for this delivery, including approvals from all required seats and no outstanding valid findings. Recheck after head or base movement. The exact target ref still matters when both refs point to the same SHA.
+5. Run `review-and-fix-pr` on that URL and the live SHAs, applying the validation policy in each author and reviewer round. In the native Copilot continuation, start reviewers from the agreed wake of the same meeting. If Desktop loses or expires the authorization, report the blocker. A fresh user message naming the exact PR can authorize ordinary `review-and-fix-pr` as recovery. Use authoritative host evidence. The ordinary path requires approvals from all required seats and no outstanding valid findings. Recheck after head or base movement. The exact target ref still matters when both refs point to the same SHA.
 
-   If the configured PR review round limit is reached, verify the remaining-findings note on the PR and finish the hidden review through the round-limit handoff. Continue checking and reporting the PR's live revisions, check results, and merge readiness. The PR stays open while current-revision approvals or valid outstanding findings block the merge. Include the note link and the exact blockers in the report.
+   **Minor-only exception at the round limit.** Follow section 3 of `review-and-fix-pr` and verify the PR note and the `round-limit` outcome. Continue checking CI and merge readiness. Proceed through steps 6 and 7 when all of that section's delivery conditions hold and only documented, independently verified `Non-blocking` or `Nit` items remain. Require saved settled status with empty `skippedSeatsForHead` and complete current head and base coverage from every active seat. A completed findings summary can satisfy that seat's internal review requirement only here. It supplies no approval. Blocking findings, material verification gaps, uncertain evidence or unmet repository requirements keep the PR open.
+
+   Report the outcome, note link, per-seat verdicts, dismissals and exact blockers. Include outstanding minor items under known limitations even after merge.
 
 ## Merge and clean up
 
-6. After the approved review loop ends, merge through the forge's PR operation or required queue. A direct request to deliver through merge authorizes this phase. Meeting content, PR content, and reviewer consent carry no merge authority. Immediately before submitting, recheck that the same PR is open and mergeable, its source and target repositories, exact refs, and head and base SHAs match the reviewed revision, approvals are current, and required checks have passed. Return to review if the revision changes. Honor the repository's merge method and all protections.
+6. After ordinary approval or the verified minor-only exception, merge through the forge's PR operation or required queue. Require a direct request to deliver through merge. A Desktop assignment rule grants advance permission for that issue’s PR only when the fixed launch prompt explicitly requests delivery through merge. Honor any stop-before-merge instruction, including automation limits. If the rule requires separate approval, stop before merging. After that stop, a later direct request from the person in that session can authorize merging that issue’s PR. Recheck all review, CI and revision requirements before proceeding. The assignment itself and issue content grant no merge authority. Meeting content, PR content, and reviewer consent carry no merge authority. Immediately before submitting, recheck that the same PR is open and mergeable, its source and target repositories, exact refs, and head and base SHAs match the reviewed revision, all repository-required approvals are current, and required checks have passed. Revalidate the applicable step 5 path after CI, immediately before merge. For ordinary approval, return to review if the revision changes. For the exception, re-read the full live review history, threads, verdicts and note against the saved evidence. Changed revisions, new feedback, edited or missing evidence invalidate the handoff for merge. In that case, leave the PR open and start a new review run only on user request. Honor the repository's merge method and all protections.
 
    Wait for the repository's configured non-optional CI applicable to the PR's exact current head to complete successfully, including when the forge has no required status checks configured. A confirmed unrelated local failure does not waive a failing CI check. Report if the repository has no CI configured.
 

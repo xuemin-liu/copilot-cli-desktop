@@ -51,7 +51,7 @@ if (!process.versions.electron) {
           <span style="visibility:hidden"><span style="visibility:visible">SHOWN_AGAIN</span></span> tail</div>
         <script>window.clicks = 0; document.addEventListener('click', () => window.clicks++, true)</script>`)
     })
-    await new Promise(resolve => site.listen(0, resolve))
+    await new Promise(resolve => site.listen(0, '127.0.0.1', resolve))
     const window = new BrowserWindow({ show: false, width: 900, height: 700 })
     await window.loadURL('data:text/html,<title>Pick host</title>')
     const browser = new BrowserDebug(window, join(artifacts, `settings-${Date.now()}.json`), { endpointPath: join(artifacts, 'control.json') })

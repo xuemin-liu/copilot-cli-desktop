@@ -99,7 +99,7 @@ export const GUEST_MCP_TOOLS = [
         local_review: LOCAL_REVIEW_PROPERTY,
         changes: { type: 'boolean', description: 'Attach the uncommitted changes of the project folder.' },
         coWork: { type: 'boolean', description: 'Start a co-work meeting directly with manual invitations. Review meetings are the default.' },
-        reviewers: { type: 'boolean', description: 'Have the desktop start hidden reviewer sessions for this meeting, one per reviewer entry chosen in its settings; needs folder. The person is asked first only when the desktop\'s "Ask before starting hidden reviewers" setting is on. Round 1 opens once each has joined or failed.' },
+        reviewers: { type: 'boolean', description: 'Have the desktop start hidden reviewer sessions for this meeting, one per reviewer entry chosen in its settings; needs folder. Configured reviewers receive requested source and patches automatically from a running Desktop project tab. Round 1 opens once each has joined or failed.' },
         name: NAME_PROPERTY,
         invitation: { type: 'string', description: 'A 64-character host invitation token, if the person gave you one: its folder is the one the person picked.' },
       },
@@ -177,7 +177,7 @@ export const GUEST_MCP_TOOLS = [
   },
   {
     name: 'pr_reviewers_finish',
-    description: 'Close hidden reviewers and clean worktrees after verified approval, after recording outstanding findings on the PR at the configured round limit, or when cancelled.',
+    description: 'Close hidden reviewers and clean worktrees after verified approval, after recording outstanding findings on the PR at the configured round limit, or when cancelled. Save settled status before round-limit finish and continue authorized steps under the bundled delivery rules. This outcome grants no approval.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -579,8 +579,11 @@ async function startOpen(session: Session, mailbox: GuestMailbox, deps: GuestDep
     }
     pending.stage = null
   }
-  // The agent named this folder, not the person: its changes are attached only once the person allows it.
+  const binding = args.reviewers === true && deps.prepareReview
+    ? await deps.prepareReview(session.desktopTag, folder, args.local_review !== undefined) : undefined
+  if (typeof binding === 'string') return toolText(binding, true)
   const { seat, token } = mailbox.invite('', agentName(args.name, session.client), null, { kind: 'host', folder, granted: false })
+  if (binding) seat.configuredHost = binding
   session.seatId = seat.id
   session.seatKey = null
   pending.seatId = seat.id
@@ -849,6 +852,12 @@ async function callTool(
   sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, deps: GuestDeps, name: string, args: Record<string, unknown>,
   signal: AbortSignal | undefined, call: CallContext, antigravityTabTag?: () => Promise<string | null>,
 ): Promise<unknown> {
+  // Antigravity uses a shared URL. Resolve its OS peer before any configured review reads a folder.
+  if (session.desktopTag === null && antigravityTabTag &&
+      (name === 'pr_reviewers_start' || (name === 'meeting_start' && args.reviewers === true) || name === 'meeting_round')) {
+    session.desktopTag = await antigravityTabTag().catch(() => null)
+    if (signal?.aborted) return toolText('The call was cancelled.', true)
+  }
   if (name === 'pr_reviewers_start') {
     if (!deps.prReviewersStart) return toolText('Temporary PR reviewers are unavailable in this desktop build.', true)
     if (session.prStarting) return toolText('Your pr_reviewers_start is still under way: wait for its answer.', true)
@@ -1009,11 +1018,23 @@ async function callTool(
     if (name === 'meeting_start') {
       const started = beginStart(session, mailbox, args, true, async (current) => {
         current.seatId = seat.id
-        // No signal: the start goes on when its client gives up. A refusal leaves the invitation bound, to try again.
-        const answer = await handleGuestRequest(mailbox, deps, seat, 'start', { topic: args.topic, text: args.post, changes: args.changes }, undefined, 'mcp')
-        if (!answer.ok) return toolText(answer.message, true)
-        current.openText = answer.message
-        return toolText(answer.message + await startedReviewers(session, deps, seat, args, current))
+        const binding = args.reviewers === true && deps.prepareReview
+          ? await deps.prepareReview(session.desktopTag, seat.folder, false) : undefined
+        if (typeof binding === 'string') return toolText(binding, true)
+        // Another session can claim this invitation while its host is being checked.
+        if (seat.meetingId || seat.closed !== null || mailbox.startRunning(seat.id)) {
+          return toolText('This invitation changed during startup. Check the meeting status.', true)
+        }
+        if (binding) seat.configuredHost = binding
+        else delete seat.configuredHost
+        try {
+          const answer = await handleGuestRequest(mailbox, deps, seat, 'start', { topic: args.topic, text: args.post, changes: args.changes }, undefined, 'mcp')
+          if (!answer.ok) return toolText(answer.message, true)
+          current.openText = answer.message
+          return toolText(answer.message + await startedReviewers(session, deps, seat, args, current))
+        } finally {
+          if (!seat.meetingId && seat.configuredHost === binding) delete seat.configuredHost
+        }
       })
       return answerStart(sessions, session, mailbox, started, call, signal)
     }
@@ -1077,6 +1098,9 @@ async function callTool(
     : command === 'propose-close' ? { text: args.items }
     : command === 'retry-reviewer' ? { seatId: args.seat_id }
     : {}
+  if (command === 'round' && seat.configuredHost && seat.configuredHost.tag !== session.desktopTag) {
+    return toolText('Use the Desktop session that started this review.', true)
+  }
   const answer = await handleGuestRequest(mailbox, deps, seat, command, fields, signal, 'mcp')
   // The meeting a start opened is over for this session: its answer, delivered or not, says nothing true any more.
   if ((command === 'end' || command === 'leave') && session.start?.settled) replaceStart(session, null, closedStartWake(mailbox, session.start))

@@ -3,7 +3,7 @@ import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
 /** The bundled skills the desktop installs for every CLI. The picker and the installer share this list. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue', 'create-desktop-skill-pack'] as const
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -51,6 +51,10 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
     summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',
     argument: { hint: 'the task to deliver', example: 'add a dark mode toggle to the settings page' },
   },
+  'work-issue': {
+    summary: 'Claim an open repository issue atomically before coding, mark it in progress and open a linked fix PR.',
+    argument: { hint: 'an issue number, URL or request to pick an open issue', example: 'work on issue #42' },
+  },
   'create-desktop-skill-pack': {
     summary: 'Bundle standalone project skills into a Desktop skill pack to share with teammates.',
     argument: { hint: 'the project and skills to include', example: 'package exa-search and exa-review for my team' },
@@ -79,9 +83,13 @@ export function bundledSkillsPickerShown(tab: { wslDistro?: string; remote: bool
   return !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
 }
 
-export function bundledSkillProblem(tab: { cli?: SessionCli | undefined; wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName): string | null {
-  if (name === 'review-and-fix-local' && !tab.wslDistro && (!tab.cli || tab.cli === 'copilot')) {
-    return 'Verified local review needs a local Claude Code, Codex or Antigravity session with Desktop meeting tools.'
+/**
+ * `windows`: whether Desktop runs on Windows. The renderer has no `process`, so each caller says. A Copilot session
+ * hosts a verified local review through its meeting helper, which has those commands on Windows only.
+ */
+export function bundledSkillProblem(tab: { cli?: SessionCli | undefined; wslDistro?: string; wslSkills?: PrWorkflowSkillName[] }, name: PrWorkflowSkillName, windows: boolean): string | null {
+  if (name === 'review-and-fix-local' && !tab.wslDistro && (!tab.cli || tab.cli === 'copilot') && !windows) {
+    return 'On this system, verified local review needs a local Claude Code, Codex or Antigravity session with Desktop meeting tools.'
   }
   if (!tab.wslDistro || tab.wslSkills?.includes(name)) return null
   return tab.wslSkills?.length

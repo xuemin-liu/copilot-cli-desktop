@@ -287,6 +287,7 @@ if (!process.versions.electron) {
       return (await readDesktopConfig(configPath)).profiles[0]
     }
     assert.equal(await sui(`${toggle}.checked`), false)
+    assert.equal(await sui(`${toggle}.closest('label').textContent.trim()`), 'Use Desktop defaults for this workspace')
     await setInput(workspaceAgent, 'saved-agent')
     const individual = await saveProfile()
     await setInput(workspaceAgent, 'draft-agent')

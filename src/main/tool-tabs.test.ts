@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { dockedNeighbor, dockedReorder, panelButtonLabel, removeToolTab, type ProjectTools, type ToolTab } from './tool-tabs.js'
+import { dockedNeighbor, dockedReorder, panelButtonLabel, panelTabs, removeToolTab, type ProjectTools, type ToolTab } from './tool-tabs.js'
 
-const tab = (id: string, detached = false): ToolTab => ({ id, kind: 'browser', title: id, ...(detached ? { detached } : {}) })
-const project = (tabs: ToolTab[], activeId: string | null): ProjectTools =>
-  ({ profileId: 'p', browserProfileId: 'b', overrides: 'shared', tabs, activeId, visible: true, width: 420 })
+const tab = (id: string, detached = false, extra: Partial<ToolTab> = {}): ToolTab => ({ id, kind: 'browser', title: id, ...(detached ? { detached } : {}), ...extra })
+const project = (tabs: ToolTab[], activeId: string | null, extra: Partial<ProjectTools> = {}): ProjectTools =>
+  ({ profileId: 'p', browserProfileId: 'b', overrides: 'shared', tabs, activeId, visible: true, width: 420, ...extra })
 
 test('a popped-out tab hands the panel to its right neighbour, then its left, skipping windowed tabs', () => {
   const tabs = [tab('a'), tab('b'), tab('c', true), tab('d')]
@@ -44,4 +44,29 @@ test('strip reorder indexes count docked tabs only', () => {
 test('the panel button offers Show tabs while every tab is in its own window', () => {
   assert.equal(panelButtonLabel({ tabs: [tab('a', true)], visible: false }), 'Show tabs')
   assert.equal(panelButtonLabel({ tabs: [], visible: false }), 'New tab')
+})
+
+test('panelTabs orders global, workspace, and session tabs and omits global tabs in document panels', () => {
+  const globalTabs = [tab('g1', false, { global: true }), tab('g2', false, { global: true })]
+  const state = project([
+    tab('s1', false, { ownerId: 'owner-1' }),
+    tab('w1'),
+    tab('s2', false, { ownerId: 'owner-2' }),
+  ], 'w1', { ownerId: 'owner-1' })
+  assert.deepEqual(panelTabs(state, globalTabs).map(t => t.id), ['g1', 'g2', 'w1', 's1'])
+  const doc = project([tab('s1', false, { ownerId: 'owner-1' }), tab('w1')], 's1', { ownerId: 'owner-1', documentPanel: true })
+  assert.deepEqual(panelTabs(doc, globalTabs).map(t => t.id), ['s1'])
+})
+
+test('closing the last local tab keeps the panel open and selects a remaining docked global tab', () => {
+  const globalTabs = [tab('g1', false, { global: true })]
+  const state = project([tab('w1')], 'w1')
+  removeToolTab(state, 'w1', globalTabs)
+  assert.equal(state.activeId, 'g1')
+  assert.equal(state.visible, true)
+  const detachedGlobal = [tab('g2', true, { global: true })]
+  const onlyLocal = project([tab('w2')], 'w2')
+  removeToolTab(onlyLocal, 'w2', detachedGlobal)
+  assert.equal(onlyLocal.activeId, null)
+  assert.equal(onlyLocal.visible, false)
 })

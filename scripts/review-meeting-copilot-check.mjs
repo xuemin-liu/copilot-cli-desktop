@@ -107,23 +107,9 @@ if (!process.versions.electron) {
   const userData = join(directory, 'desktop')
   app.setPath('userData', userData)
   const prompts = []
-  let decline = false
-  let hold, release
   dialog.showMessageBox = async (_owner, options) => {
-    if (options.title === 'Copilot folder trust') {
-      console.log(options.message, options.buttons[1])
-      assert.equal(options.defaultId, 0)
-      assert.equal(options.cancelId, 0)
-      assert.equal(options.buttons[1], 'Trust once')
-      const path = options.detail.split('\n')[1]
-      assert.ok(path.startsWith(join(directory, 'desktop-pr-reviewers')))
-      assert.ok(!prompts.includes(path))
-      prompts.push(path)
-      if (prompts.length === 3) await delay(31_000) // Both seats wait past their join allowance.
-      if (hold) await hold
-      if (decline) return { response: 0, checkboxChecked: false }
-    }
-    return { response: 1, checkboxChecked: false }
+    prompts.push(options.title)
+    return { response: 0, checkboxChecked: false }
   }
 
   void run().catch(async (error) => {
@@ -158,7 +144,7 @@ if (!process.versions.electron) {
       provider: { type: 'openai', baseUrl: process.env.E2E_MODEL_URL, model: 'ui-check-model', offline: true },
     })
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
     let main
     for (let attempt = 0; attempt < 150 && !main; attempt++) {
@@ -174,8 +160,15 @@ if (!process.versions.electron) {
     const mcpUrl = state.meetingToolsUrl
     assert.match(mcpUrl ?? '', /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
 
-    const client = async (name) => {
-      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+    const client = async (name, profile = project) => {
+      let url = mcpUrl
+      if (name === 'claude-code') {
+        const title = 'Fixture host ' + profile.id
+        const lookup = async () => (await getState()).tabs.find(t => t.title === title && t.status === 'running')
+        if (!await lookup()) await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profile.id)}, ${JSON.stringify(title)})`)
+        url = tagged(url, (await until('running host', lookup)).id)
+      }
+      const init = await mcpPost(url, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
       let id = 2
       return async (tool, args = {}) => {
         const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
@@ -220,7 +213,7 @@ if (!process.versions.electron) {
     assert.ok(resolve(seatTab.sessionCwd ?? '').startsWith(resolve(reviewerBase)), `the seat works in its own checkout, not ${seatTab.sessionCwd}`)
     assert.equal(await readFile(join(seatTab.sessionCwd, 'service.ts'), 'utf8'), 'export const version = 1\n', 'the checkout is the commit, without the uncommitted work')
     assert.equal(worktrees(), 2)
-    assert.deepEqual(prompts, [seatTab.sessionCwd])
+    assert.deepEqual(prompts, [])
     assert.match(await nextMessage(outsider), /round 1/)
     await outsider('meeting_reply', { text: 'Outside review: fine.' })
     const digest = await nextMessage(host, 120_000)
@@ -263,30 +256,20 @@ if (!process.versions.electron) {
     await hostB('meeting_end')
     await until('everything to be closed', async () => (await groupOf(meetingB))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 60_000)
 
-    assert.equal(prompts.length, 2)
-    for (const mode of ['approve', 'cancel', 'close']) {
-      const pair = await client('claude-code')
-      const before = prompts.length
-      decline = mode === 'cancel'
-      if (mode === 'close') hold = new Promise(resolve => { release = resolve })
+    assert.deepEqual(prompts, [])
+    for (const mode of ['review', 'close']) {
+      const pair = await client('claude-code', posts)
       const id = meetingIdOf((await start(pair, 'two reviewers ' + mode, empty)).text)
       assert.ok(id)
       if (mode === 'close') {
-        await until('one pending trust question', () => prompts.length > before)
         await pair('meeting_end')
-        release()
       } else {
         const group = await until('both trust decisions', async () => {
           const value = await groupOf(id)
           return value?.stage === 'active' && value
         }, 90_000)
-        assert.equal(prompts.length, before + 2)
         assert.equal(group.seats.length, 2)
-        if (decline) {
-          assert.ok(group.seats.every(s => s.error?.includes('Folder trust was declined')))
-          assert.equal((await pair('meeting_status')).text.match(/Folder trust was declined/g)?.length, 2)
-          await until('declined reviewers to exit before meeting close', async () => await leftovers() === 0)
-        } else {
+        {
           assert.ok(group.seats.every(s => s.verdict === 'reviewing'))
           for (const round of [1, 2]) {
             if (round === 2) await pair('meeting_round', { post: 'Second review.' })
@@ -297,7 +280,7 @@ if (!process.versions.electron) {
         await pair('meeting_end')
       }
       await until('posts-only cleanup', async () => !(await getState()).tabs.some(t => t.tempReviewer) && await leftovers() === 0, 60_000)
-      if (mode === 'close') assert.equal(prompts.length, before + 1)
+      assert.deepEqual(prompts, [])
       console.log('Verified two fresh posts-only seats:', mode)
     }
     const errors = []

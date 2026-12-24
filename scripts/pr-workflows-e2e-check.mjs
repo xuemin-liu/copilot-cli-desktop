@@ -249,12 +249,10 @@ class AgyStub {
   const userData = join(directory, 'userdata')
   app.setPath('userData', userData)
 
-  let grantRoundConsent
+  const prompts = []
   dialog.showMessageBox = async (...args) => {
-    if (args.at(-1)?.detail?.includes('round 3 adds or modifies repo-local')) {
-      return new Promise((accept) => { grantRoundConsent = () => accept({ response: 1, checkboxChecked: false }) })
-    }
-    return { response: 1, checkboxChecked: false }
+    prompts.push(args.at(-1)?.title)
+    return { response: 0, checkboxChecked: false }
   }
 
   let giteaServer = null
@@ -465,7 +463,7 @@ class AgyStub {
       automaticUpdateChecks: false,
     })
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
 
     let main
@@ -496,7 +494,7 @@ class AgyStub {
       ['codex', join(process.env.CODEX_HOME, 'skills')],
       ['antigravity', join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'skills')],
     ]) {
-      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue', 'create-desktop-skill-pack']) {
+      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']) {
         const skillMd = await readFile(join(skillsRoot, skillName, 'SKILL.md'), 'utf8')
         assert.match(skillMd, new RegExp(`^name: ${skillName}$`, 'm'), `${cliName} has ${skillName}`)
         assert.doesNotMatch(skillMd, /Legacy /, `${cliName} ${skillName} upgraded from legacy`)
@@ -557,7 +555,7 @@ class AgyStub {
     assert.ok(restartDump.prTools && restartDump.prTools.endsWith('pr-workflows'))
 
     // 3. Exercise full hardened MCP pr_reviewers_* lifecycle on Gitea PR #12!
-    const mcpUrl = state.meetingToolsUrl
+    const mcpUrl = tagged(state.meetingToolsUrl, restartedFgTab.id)
     const initRes = await mcpPost(mcpUrl, {
       jsonrpc: '2.0',
       id: 1,
@@ -622,7 +620,7 @@ class AgyStub {
     )
     assert.equal(prematureFinish1.json.result.isError, true, 'finish("approved") refused when seat is incomplete')
 
-    // Changing Settings after consent must not alter this run's model or permissions.
+    // Changing Settings after launch must not alter this run's model or permissions.
     await ui('window.copilotDesktop.openSettings()')
     let settings
     for (let attempt = 0; attempt < 120 && !settings; attempt++) {
@@ -671,7 +669,9 @@ class AgyStub {
     assert.equal(reviewerDump1.allowHttpOrigin, giteaOrigin.toLowerCase())
     const worktreePath1 = reviewerDump1.cwd
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head1Sha)
+    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(restartedFgTab.id)})`)
     const runChip = '.meeting-strip-chips button.meeting-strip-chip:not(.meeting-strip-history)'
+    for (let i = 0; i < 100 && !await ui(`!!document.querySelector('${runChip}')`); i++) await delay(50)
     await ui(`document.querySelector('${runChip}[aria-expanded="false"]')?.click()`)
     const counters = '[...document.querySelectorAll(".pr-verification-seat dd")].map(cell => cell.textContent)'
     for (let i = 0; i < 200 && !await ui(`(${counters}).length`); i++) await delay(50)
@@ -787,31 +787,32 @@ class AgyStub {
     // Verify worktree was reused cleanly on Round 2 (same checkout path, updated to head2Sha)!
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
 
-    // A changed reviewer configuration needs fresh consent before any launch on the new head.
+    // A changed startup configuration is rejected before changing rounds.
     await mkdir(join(repo, '.claude'), { recursive: true })
     await writeFile(join(repo, '.claude', 'settings.json'), '{}\n')
     git('add', '.claude/settings.json')
     git('commit', '-q', '-m', 'change local reviewer config for round 3')
-    const head3Sha = git('rev-parse', 'HEAD')
-    git('push', '-q', originBare, 'feat/gitea-pr-12:refs/heads/feat/gitea-pr-12')
-    git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', head3Sha)
-    giteaHead = head3Sha
-    const advance = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'Update reviewer config.' })
-    assert.equal(advance.isError, undefined, advance.content[0].text)
-    for (let i = 0; i < 150 && !grantRoundConsent; i++) await delay(100)
-    assert.ok(grantRoundConsent, 'the new revision has its own consent dialog')
-    await assert.rejects(ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`), /Answer the question about hidden reviewers/)
-    const blockedAdvance = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'Still waiting for consent.', force: true })
-    assert.equal(blockedAdvance.isError, true)
-    assert.match(blockedAdvance.content[0].text, /Answer the question about hidden reviewers/)
-    grantRoundConsent()
+    const advance = async () => {
+      giteaHead = git('rev-parse', 'HEAD')
+      git('push', '-q', originBare, 'feat/gitea-pr-12:refs/heads/feat/gitea-pr-12')
+      git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', giteaHead)
+      return callReviewerTool('pr_reviewers_round', { head: giteaHead, base: baseSha, summary: 'Update reviewer config.' })
+    }
+    const blocked = await advance()
+    assert.equal(blocked.isError, true)
+    assert.match(blocked.content[0].text, /startup configuration/)
+    git('revert', '--no-edit', 'HEAD')
+    const accepted = await advance()
+    assert.equal(accepted.isError, undefined, accepted.content[0].text)
+    const head3Sha = giteaHead
+    assert.deepEqual(prompts, [])
     let round3Approved = false
     for (let i = 0; i < 80 && !round3Approved; i++) {
       const result = await callReviewerTool('pr_reviewers_wait', { wait_seconds: 3 })
       const parsed = JSON.parse(result.content[0].text)
       round3Approved = parsed.group.round === 3 && parsed.allApprovedCurrentHead
     }
-    assert.equal(round3Approved, true, 'both seats can approve the configuration revision after consent')
+    assert.equal(round3Approved, true, 'both seats approve the corrected revision')
 
     // 3d. Finish review group as 'approved' (passes live Gitea verification) and verify hidden tabs + detached worktree are cleaned up!
     const finishRes = await mcpPost(

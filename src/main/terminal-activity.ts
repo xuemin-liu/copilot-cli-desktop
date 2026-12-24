@@ -10,6 +10,39 @@ const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|c
 const shortcuts = /\? for shortcuts/i
 const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
 const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
+const copilotModelSlug = /(?:^| )(?:auto|[a-z0-9]+(?:[-./:][a-z0-9._:/-]*[a-z0-9]|\d(?:[a-z0-9._:/-]*[a-z0-9])?))(?: \((?:none|minimal|low|medium|high|xhigh|max|fast)\))?(?: \(\d+(?:\.\d+)?x\))?$/i
+const copilotApprovalLabels = ['manual approval', 'assisted approval', 'allow all'] as const
+const copilotClippedHintTargets = [
+  '/ commands · ? help · tab next tab',
+  '/ commands · tab next tab',
+  '/ commands · ctrl+y view/edit plan',
+  '@ files · # issues · ctrl+y view/edit plan',
+  '@ files/sessions · # issues · ctrl+y view/edit plan',
+] as const
+
+function isCopilotModelOnly(value: string): boolean {
+  const lower = value.trim().toLowerCase()
+  return lower !== '' && lower.replace(copilotModelSlug, '') === ''
+}
+
+function isCopilotKnownApproval(value: string, allowClipped: boolean): boolean {
+  const lower = value.trim().toLowerCase()
+  return copilotApprovalLabels.some(label => label === lower || (allowClipped && lower.length >= 5 && label.startsWith(lower)))
+}
+
+function isCopilotClippedHint(value: string): boolean {
+  const cleaned = value.replace(/\s*…$/, '').trim()
+  if (cleaned === '') return true
+  if (cleaned.startsWith('ctrl+y') && 'ctrl+y view/edit plan'.startsWith(cleaned)) return true
+  return copilotClippedHintTargets.some(target => target.startsWith(cleaned))
+}
+
+function matchesCopilotClippedIdle(rest: string): boolean {
+  const lower = rest.trim().toLowerCase()
+  if (isCopilotClippedHint(lower)) return true
+  const withoutModel = lower.replace(copilotModelSlug, '').trim()
+  return withoutModel !== lower && isCopilotClippedHint(withoutModel)
+}
 
 // A split redraw or narrow pane can cut off the interrupt hint. It is
 // neither an indented tool continuation nor evidence of an idle prompt.
@@ -86,13 +119,27 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) ? 'idle' : null
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
-    case 'copilot':
-      // Beside the Git panel Copilot shortens its footer, then swaps the command hints for file hints while typing.
-      if (/^[●◉⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
-      if (/\b(?:thinking|working|esc to cancel)\b/i.test(footer)) return null
-      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
-        || /^(?:← )?open sidebar · (?:Interactive|Plan|Autopilot) · [\w -]+ · \/ commands(?: |$)/i.test(footer)
-        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · @ files · # issues(?: |$)/i.test(footer) ? 'idle' : null
+    case 'copilot': {
+      // Beside the Git panel Copilot drops `open sidebar`, clips hints (with `…` in 1.0.129+),
+      // omits hints in Plan/Autopilot drafts, drops approval at <=42 cols, and cycles ○/◎/◉/● while working.
+      if (/^[○◎◉●◯◌◦•⠁-⣿] Working\b.*\besc esc edit prompt\b/i.test(footer)) return 'working'
+      if (/\b(?:thinking|working|esc to cancel|ctrl\+c again to exit)\b/i.test(footer)) return null
+      if (/^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
+        || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · (?:\/ commands|@ files(?:\/sessions)? · # issues)(?: |$)/i.test(footer)) {
+        return 'idle'
+      }
+      const withSep = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · ([\w -]+) ·(?: (.*))?$/i.exec(footer)
+      if (withSep) {
+        return isCopilotKnownApproval(withSep[1]!, true) && matchesCopilotClippedIdle(withSep[2] ?? '') ? 'idle' : null
+      }
+      const noSepApproval = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · (Manual Approval|Assisted Approval|Allow All)(?: (.*))?$/i.exec(footer)
+      if (noSepApproval) {
+        const rest = noSepApproval[2] ?? ''
+        return rest === '' || isCopilotModelOnly(rest) ? 'idle' : null
+      }
+      const modeModelOnly = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) (.+)$/i.exec(footer)
+      return modeModelOnly && isCopilotModelOnly(modeModelOnly[1]!) ? 'idle' : null
+    }
   }
 }
 

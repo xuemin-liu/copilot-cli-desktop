@@ -17,6 +17,7 @@ export interface AmendState {
 
 export interface GitCommitBoxProps {
   stagedCount: number
+  merging?: boolean
   conflictCount: number
   message: string
   onMessageChange(value: string): void
@@ -48,7 +49,7 @@ export interface GitCommitBoxProps {
 }
 
 /** Why Commit is unavailable, or null when it is available. */
-export function commitBlocker(stagedCount: number, conflictCount: number, message: string, amend?: AmendState | null): string | null {
+export function commitBlocker(stagedCount: number, conflictCount: number, message: string, amend?: AmendState | null, merging = false): string | null {
   if (conflictCount > 0) return 'Resolve the conflicts and stage the result first.'
   if (amend?.on) {
     if (amend.loading || amend.lastMessage === null) return 'Loading the last commit…'
@@ -58,19 +59,20 @@ export function commitBlocker(stagedCount: number, conflictCount: number, messag
     if (stagedCount === 0 && message.trim() === amend.lastMessage.trim()) return 'Stage files, or change the message.'
     return null
   }
-  if (stagedCount === 0) return 'Stage the files you want to commit.'
+  if (!merging && stagedCount === 0) return 'Stage the files you want to commit.'
   if (message.trim() === '') return 'Write a commit message.'
   return null
 }
 
 /** The message box and Commit button, with the hook approval and live progress a commit can need. */
 export function GitCommitBox(props: GitCommitBoxProps): JSX.Element {
-  const { stagedCount, conflictCount, message, busy, hooks, amend } = props
+  const { stagedCount, conflictCount, message, busy, hooks, merging } = props
+  const amend = merging ? null : props.amend
   const amending = amend?.on === true
-  const blocker = props.lockedReason ?? commitBlocker(stagedCount, conflictCount, message, amend)
+  const blocker = props.lockedReason ?? commitBlocker(stagedCount, conflictCount, message, amend, merging)
   const canCommit = blocker === null && busy === null && hooks === null
   const writing = busy === 'commit'
-  const selected = props.selected
+  const selected = merging ? undefined : props.selected
   return (
     <section className="git-commit" aria-label="Commit">
       {amend && (
@@ -88,7 +90,7 @@ export function GitCommitBox(props: GitCommitBoxProps): JSX.Element {
       {hooks && (
         <div className="git-hooks" role="alertdialog" aria-label="Approve repository hooks">
           <p><strong>This repository has hooks that {amending ? 'an amend' : 'a commit'} would run:</strong> {hooks.map(name => formatReviewText(name)).join(', ')}.</p>
-          <p>Hooks are programs in the repository&rsquo;s hooks folder, and a commit runs them with your permissions. Allow them only if you recognise them. You will be asked again if any of them changes.</p>
+          <p>Hooks run with your permissions. Allow only hooks you recognise. Changes to hook files or Git hook settings require approval again. For configured hooks, approval covers the command text. Git can run an updated external program without asking again.</p>
           <div className="git-hooks-actions">
             <button type="button" className="primary-button" onClick={props.onApproveHooks}>{amending ? 'Allow these hooks and amend' : 'Allow these hooks and commit'}</button>
             <button type="button" onClick={props.onDismissHooks}>{amending ? 'Don\u2019t amend' : 'Don\u2019t commit'}</button>
@@ -111,7 +113,8 @@ export function GitCommitBox(props: GitCommitBoxProps): JSX.Element {
         {writing && <button type="button" onClick={props.onCancel} title="Stop what Git is doing now">Cancel</button>}
         {selected && !selected.confirming && <button type="button" disabled={!canCommit || amending} onClick={selected.onRequest}>Commit selected staged files…</button>}
         <button type="button" className="primary-button git-commit-button" disabled={!canCommit} onClick={props.onCommit}>
-          {busy === 'commit' ? (amending ? 'Amending…' : 'Committing…') : amending ? `Amend commit${stagedCount > 0 ? ` (+${stagedCount} file${stagedCount === 1 ? '' : 's'})` : ''}` : `Commit ${stagedCount} file${stagedCount === 1 ? '' : 's'}`}
+          {writing ? (amending ? 'Amending…' : 'Committing…') : merging ? 'Finish merge'
+            : amending ? `Amend commit${stagedCount > 0 ? ` (+${stagedCount} file${stagedCount === 1 ? '' : 's'})` : ''}` : `Commit ${stagedCount} file${stagedCount === 1 ? '' : 's'}`}
         </button>
       </div>
       {blocker && busy === null && hooks === null && <p className="git-note">{blocker}</p>}

@@ -271,6 +271,36 @@ test('run evidence filters supplied inputs and explicitly reports capture trunca
   assert.equal(evidence.truncated, true)
 })
 
+test('run report and evidence redact URL-encoded, form-encoded, and JSON-escaped supplied inputs', async () => {
+  const secret = 'p@ss word!"x'
+  const value = plan([{ action: 'fill', label: 'Fill secret', selector: '#secret', value: secret }, assertion])
+  const encodedUrl = `https://example.test/api?raw=${encodeURIComponent(secret)}&${new URLSearchParams([['form', secret]]).toString()}`
+  const jsonLog = JSON.stringify({ entered: secret })
+
+  const evidence = redactTestEvidence(value, {
+    network: [{ url: encodedUrl }],
+    console: [{ message: jsonLog }],
+  })
+  const evidenceJson = JSON.stringify(evidence)
+  assert.ok(!evidenceJson.includes('p%40ss'))
+  assert.ok(!evidenceJson.includes('word!'))
+  assert.equal(evidence.redacted, true)
+
+  const report = await runBrowserTest(value, 12, {
+    active: () => true,
+    progress: () => {},
+    execute: async step => ({
+      passed: step.action !== 'assert',
+      detail: `fetched ${encodedUrl}`,
+      ...(step.action === 'assert' ? { reason: `console logged ${jsonLog}` } : {}),
+    }),
+  }, new AbortController().signal)
+  const reportJson = JSON.stringify(report)
+  assert.ok(!reportJson.includes('p%40ss'))
+  assert.ok(!reportJson.includes('word!'))
+  assert.ok(reportJson.includes('[redacted]'))
+})
+
 test('cancellation interrupts waits and prevents any subsequent action', async () => {
   const cancelled = new AbortController(); let calls = 0
   const report = await runBrowserTest(plan([{ action: 'waitFor', label: 'Waiting', selector: '#later', condition: 'visible' }, assertion]), 12, {

@@ -1,3 +1,4 @@
+import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { redactBrowserValue } from './browser-read-privacy.js'
 import { randomUUID } from 'node:crypto'
 import { testStopMessage, type BrowserTestPlan, type BrowserTestReport, type BrowserTestStep, type TestDelivery, type TestStepConsole, type TestStop } from './browser-test-plan.js'
@@ -48,25 +49,355 @@ export function popupStep(step: BrowserTestStep): boolean {
 }
 /** Steps that only read the page: they never deliver input. */
 export const OBSERVATION_ACTIONS: readonly string[] = ['discover', 'inspect', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics']
+interface RedactionIndex {
+  readonly shortTerms: readonly string[]
+  readonly byHead4: ReadonlyMap<string, readonly string[]>
+}
+const preexpandedIndex = new WeakMap<readonly string[], RedactionIndex>()
+const URL_QUERY_DUMMY = 'https://example.test/?q='
+const JSON_ESCAPABLE = /[\\"\u0000-\u001f\uD800-\uDFFF]/
+
+function percentHex(byte: number): string {
+  return `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
+}
+
+function whatwgSpecialQueryEncode(value: string): string {
+  const bytes = Buffer.from(value, 'utf8')
+  let out = ''
+  for (const byte of bytes) {
+    if (byte <= 0x20 || byte >= 0x7f || byte === 0x22 || byte === 0x23 || byte === 0x27 || byte === 0x3c || byte === 0x3e) {
+      out += percentHex(byte)
+    } else {
+      out += String.fromCharCode(byte)
+    }
+  }
+  return out
+}
+
+function whatwgPathEncode(value: string): string {
+  const bytes = Buffer.from(value, 'utf8')
+  let out = ''
+  for (const byte of bytes) {
+    if (byte <= 0x20 || byte >= 0x7f || byte === 0x22 || byte === 0x23 || byte === 0x3c || byte === 0x3e
+      || byte === 0x3f || byte === 0x5e || byte === 0x60 || byte === 0x7b || byte === 0x7d) {
+      out += percentHex(byte)
+    } else {
+      out += String.fromCharCode(byte)
+    }
+  }
+  return out
+}
+
+export function inputRedactionVariants(value: string): string[] {
+  if (!value) return []
+  if (!/[^A-Za-z0-9\-_.]/.test(value)) return [value]
+  const variants = new Set<string>()
+  const addVariant = (candidate: string): void => {
+    if (!candidate) return
+    variants.add(candidate)
+    if (JSON_ESCAPABLE.test(candidate)) {
+      const escaped = JSON.stringify(candidate).slice(1, -1)
+      if (escaped) variants.add(escaped)
+    }
+  }
+  const addPercent = (encoded: string): void => {
+    if (!encoded) return
+    addVariant(encoded)
+    const lower = encoded.replace(/%[0-9A-F]{2}/g, match => match.toLowerCase())
+    if (lower !== encoded) addVariant(lower)
+  }
+  const addForm = (raw: string): void => {
+    const form = new URLSearchParams([['', raw]]).toString().slice(1)
+    if (!form) return
+    if (!/^\++$/.test(form)) addPercent(form)
+    addPercent(form.replaceAll('+', '%20'))
+  }
+  const addPathVariants = (raw: string): void => {
+    addPercent(whatwgPathEncode(raw))
+    if (raw.includes('\\')) {
+      const slashPath = raw.replaceAll('\\', '/')
+      if (!/^\/+$/.test(slashPath)) addPercent(whatwgPathEncode(slashPath))
+    }
+  }
+  const addVariantsFor = (raw: string): void => {
+    if (!raw) return
+    addVariant(raw)
+    try {
+      const comp = encodeURIComponent(raw)
+      addPercent(comp)
+      if (comp.includes("'")) addPercent(comp.replaceAll("'", '%27'))
+      const compPlus = comp.replaceAll('%20', '+')
+      if (!/^\++$/.test(compPlus)) {
+        addPercent(compPlus)
+        if (compPlus.includes("'")) addPercent(compPlus.replaceAll("'", '%27'))
+      }
+      addPercent(comp.replace(/[!'()*]/g, ch => percentHex(ch.charCodeAt(0))))
+    } catch { /* lone UTF-16 surrogates */ }
+    addForm(raw)
+    try {
+      const uri = encodeURI(raw)
+      addPercent(uri)
+      if (uri.includes("'")) addPercent(uri.replaceAll("'", '%27'))
+      if (/[#?]/.test(uri)) addPercent(whatwgPathEncode(uri))
+    } catch { /* lone UTF-16 surrogates */ }
+    addPercent(whatwgSpecialQueryEncode(raw))
+    addPathVariants(raw)
+    // WHATWG URL setters strip ASCII tabs, CR, and LF before path/query encoding.
+    const urlStripped = raw.replace(/[\t\r\n]/g, '')
+    if (urlStripped !== raw && urlStripped.length >= Math.min(4, raw.length) && !/^\s+$/.test(urlStripped)) {
+      addPathVariants(urlStripped)
+      addPercent(whatwgSpecialQueryEncode(urlStripped))
+      addForm(urlStripped)
+    }
+    const minLen = Math.min(4, raw.length)
+    const addParsedQueryVariants = (queryText: string): string | null => {
+      try {
+        const parsedUrl = new URL(`${URL_QUERY_DUMMY}${queryText}`)
+        const serialized = parsedUrl.href.slice(URL_QUERY_DUMMY.length)
+        if (serialized.length >= minLen) addPercent(serialized)
+        // When sanitizedUrl rewrites a sensitive sibling query parameter via searchParams.set(),
+        // the browser reserializes all parsed query parameters as application/x-www-form-urlencoded
+        // (treating raw `+` as space -> `+`, stripping tabs/newlines, etc.).
+        const reserialized = new URLSearchParams(parsedUrl.search).toString().slice(2)
+        if (reserialized.length >= minLen && !/^\++$/.test(reserialized) && reserialized.trim().length > 0) {
+          if (parsedUrl.hash) {
+            addPercent(`${reserialized}#[redacted]`)
+            addPercent(`${reserialized.replaceAll('+', '%20')}#[redacted]`)
+          } else {
+            addPercent(reserialized)
+            addPercent(reserialized.replaceAll('+', '%20'))
+          }
+        }
+        return serialized
+      } catch { return null }
+    }
+    const serialized = addParsedQueryVariants(raw)
+    // Capture-time sanitizedText runs sanitizedUrl AFTER JSON.stringify has escaped backslashes
+    // in a JSON-logged URL (e.g. `ACME\Alice%20Smith` -> `ACME\\Alice%20Smith`), so a sensitive
+    // sibling query param reserializes both backslashes as `%5C%5C`.
+    if (serialized && JSON_ESCAPABLE.test(serialized)) {
+      const jsonSerialized = JSON.stringify(serialized).slice(1, -1)
+      if (jsonSerialized && jsonSerialized !== serialized) addParsedQueryVariants(jsonSerialized)
+    }
+    if (JSON_ESCAPABLE.test(raw)) {
+      const jsonRaw = JSON.stringify(raw).slice(1, -1)
+      if (jsonRaw && jsonRaw !== raw && jsonRaw !== serialized) addParsedQueryVariants(jsonRaw)
+    }
+    // Capture-time URL sanitization rewrites `#...` to `#[redacted]`, which breaks a full match
+    // and sits after the prefix so prefixAtEnd cannot see it. Match `<encodedBeforeHash>#[redacted]`.
+    const hashIndex = raw.indexOf('#')
+    if (hashIndex > 0) {
+      const beforeHash = raw.slice(0, hashIndex)
+      const minPrefix = Math.min(4, raw.length)
+      const addHashBoundary = (encoded: string): void => {
+        if (!encoded || !encoded.trim() || /^\++$/.test(encoded) || /^\/+$/.test(encoded)) return
+        if (encoded.length >= minPrefix) addPercent(`${encoded}#[redacted]`)
+      }
+      const addHashPath = (text: string): void => {
+        addHashBoundary(whatwgPathEncode(text))
+        if (text.includes('\\')) {
+          const slashBefore = text.replaceAll('\\', '/')
+          if (!/^\/+$/.test(slashBefore)) addHashBoundary(whatwgPathEncode(slashBefore))
+        }
+      }
+      addHashBoundary(beforeHash)
+      addHashBoundary(whatwgSpecialQueryEncode(beforeHash))
+      addHashPath(beforeHash)
+      const strippedBefore = beforeHash.replace(/[\t\r\n]/g, '')
+      if (strippedBefore !== beforeHash && strippedBefore.length >= minPrefix && !/^\s+$/.test(strippedBefore)) {
+        addHashPath(strippedBefore)
+        addHashBoundary(whatwgSpecialQueryEncode(strippedBefore))
+      }
+      try {
+        const uriBefore = encodeURI(beforeHash)
+        addHashBoundary(uriBefore)
+        if (uriBefore.includes("'")) addHashBoundary(uriBefore.replaceAll("'", '%27'))
+      } catch { /* lone UTF-16 surrogates */ }
+      const formBefore = new URLSearchParams([['', beforeHash]]).toString().slice(1)
+      if (formBefore) {
+        addHashBoundary(formBefore)
+        addHashBoundary(formBefore.replaceAll('+', '%20'))
+      }
+      try {
+        const serializedBefore = new URL(`${URL_QUERY_DUMMY}${beforeHash}`).href.slice(URL_QUERY_DUMMY.length)
+        addHashBoundary(serializedBefore)
+      } catch { /* ignore invalid URL construction */ }
+    }
+  }
+  addVariantsFor(value)
+  const lf = value.replace(/\r\n?/g, '\n')
+  if (lf !== value && !/^\s+$/.test(lf)) addVariantsFor(lf)
+  const crlf = value.replace(/\r\n?|\n/g, '\r\n')
+  if (crlf !== value) addForm(crlf)
+  return [...variants]
+}
+
+export function expandRedactionInputs(inputs: readonly string[]): readonly string[] {
+  const unique = new Set<string>()
+  for (const input of inputs) {
+    for (const variant of inputRedactionVariants(input)) unique.add(variant)
+  }
+  const expanded = Object.freeze([...unique].sort((a, b) => b.length - a.length))
+  const shortTerms: string[] = []
+  const byHead4 = new Map<string, string[]>()
+  for (const term of expanded) {
+    if (term.length < 4) {
+      shortTerms.push(term)
+    } else {
+      const head4 = term.slice(0, 4)
+      let bucket = byHead4.get(head4)
+      if (!bucket) { bucket = []; byHead4.set(head4, bucket) }
+      bucket.push(term)
+    }
+  }
+  preexpandedIndex.set(expanded, { shortTerms, byHead4 })
+  return expanded
+}
+
 export function testInputs(plan: BrowserTestPlan): string[] {
   return plan.steps.filter(step => step.action === 'fill' || step.action === 'select').map(step => step.value!).filter(Boolean).sort((a, b) => b.length - a.length)
 }
-/** Replaces every supplied input value in text, and the start of one (4 characters or more) left at
- * the end by an earlier cut, such as the capture limit. Run it before any further cutting. */
-export function redactInputs(text: string, inputs: string[]): string {
-  for (const input of inputs) if (text.includes(input)) text = text.split(input).join('[redacted]')
-  for (const input of inputs) {
-    const length = prefixAtEnd(input, text)
-    if (length >= Math.min(4, input.length)) text = `${text.slice(0, text.length - length)}[redacted]`
+function mergeOverlapping(ranges: Array<[number, number]>): Array<[number, number]> {
+  if (ranges.length <= 1) return ranges
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: Array<[number, number]> = [ranges[0]!]
+  for (let i = 1; i < ranges.length; i++) {
+    const [start, end] = ranges[i]!
+    const prev = merged[merged.length - 1]!
+    if (start < prev[1]) {
+      if (end > prev[1]) prev[1] = end
+    } else {
+      merged.push([start, end])
+    }
   }
-  return text
+  return merged
+}
+
+/** Replaces every supplied input value (raw, URL/form-encoded, and JSON-escaped) in text, and the
+ * longest start of one (4 characters or more) left at the end by an earlier cut, such as the capture
+ * limit. Run it before any further cutting. */
+export function redactInputs(text: string, inputs: readonly string[]): string {
+  if (!text || inputs.length === 0) return text
+  const index = preexpandedIndex.get(inputs) ?? preexpandedIndex.get(expandRedactionInputs(inputs))!
+  // Compute full matches and trailing prefixes against the original text before mutating so a shorter
+  // overlapping encoded match (e.g. "alice+smith") cannot mask a longer truncated prefix ("alice+smith@private").
+  const ranges: Array<[number, number]> = []
+  const lastEndByTerm = new Map<string, number>()
+  const prefixCandidates: Array<{ term: string; firstHead: number }> = []
+
+  for (const input of index.shortTerms) {
+    let from = 0
+    for (;;) {
+      const idx = text.indexOf(input, from)
+      if (idx < 0) break
+      const end = idx + input.length
+      ranges.push([idx, end])
+      from = end
+    }
+  }
+
+  for (const [head4, bucket] of index.byHead4) {
+    const firstHead = text.indexOf(head4)
+    if (firstHead < 0) continue
+    for (const input of bucket) {
+      let from = firstHead
+      let matched = false
+      for (;;) {
+        const idx = text.indexOf(input, from)
+        if (idx < 0) break
+        const end = idx + input.length
+        ranges.push([idx, end])
+        from = end
+        matched = true
+      }
+      if (matched) lastEndByTerm.set(input, from)
+      if (input.length >= 5) prefixCandidates.push({ term: input, firstHead })
+    }
+  }
+
+  const merged = mergeOverlapping(ranges)
+  let longest = 0
+  for (const { term: input, firstHead } of prefixCandidates) {
+    const needed = Math.max(longest + 1, 4)
+    const afterSelf = lastEndByTerm.get(input) ?? 0
+    const startBound = Math.max(firstHead, afterSelf, text.length - (input.length - 1))
+    const length = findTrailingPrefix(input, text, startBound, needed)
+    if (length >= needed) longest = length
+  }
+  if (longest > 0) merged.push([text.length - longest, text.length])
+  if (merged.length === 0) return text
+  // Merge any recognized credential span on the original text that overlaps an input match so
+  // replacing an input (e.g. `o+Z` inside a Basic token) never splits a credential and leaves its tail visible.
+  const inputRanges = mergeOverlapping(merged)
+  const credentialRegex = new RegExp(CREDENTIAL_PATTERN_SOURCE, 'gi')
+  let match: RegExpExecArray | null
+  while ((match = credentialRegex.exec(text))) {
+    const cStart = match.index
+    const cEnd = cStart + match[0].length
+    if (cEnd === cStart) { credentialRegex.lastIndex++; continue }
+    if (inputRanges.some(([start, end]) => cStart < end && start < cEnd)) {
+      inputRanges.push([cStart, cEnd])
+    }
+  }
+  const finalRanges = mergeOverlapping(inputRanges)
+  let out = ''
+  let cursor = 0
+  for (const [start, end] of finalRanges) {
+    out += `${text.slice(cursor, start)}[redacted]`
+    cursor = end
+  }
+  return out + text.slice(cursor)
+}
+
+function matchesTail(input: string, text: string, pos: number, alreadyMatched: number): boolean {
+  const len = text.length - pos
+  if (len <= alreadyMatched) return true
+  if (text.charCodeAt(text.length - 1) !== input.charCodeAt(len - 1)) return false
+  if (text.charCodeAt(pos + alreadyMatched) !== input.charCodeAt(alreadyMatched)) return false
+  return input.startsWith(text.slice(pos))
+}
+
+/** Finds the longest trailing proper prefix of `input` at the end of `text.slice(startBound)` with
+ * length >= `needed`, skipping KMP table allocation via doubling prefix probes and unique-hit checks. */
+function findTrailingPrefix(input: string, text: string, startBound: number, needed: number): number {
+  const n = text.length
+  let upper = n - startBound
+  if (upper < needed) return 0
+  let p = needed
+  for (;;) {
+    const prefix = input.slice(0, p)
+    const pos = text.indexOf(prefix, n - upper)
+    if (pos < 0 || n - pos < p) {
+      upper = p - 1
+      break
+    }
+    const nextPos = text.indexOf(prefix, pos + 1)
+    if (nextPos < 0 || n - nextPos < p) {
+      if (matchesTail(input, text, pos, p)) return n - pos
+      upper = p - 1
+      break
+    }
+    upper = n - pos
+    p = Math.min(upper, p * 2)
+  }
+  if (upper < needed) return 0
+  const prefix = input.slice(0, needed)
+  const candPos = text.indexOf(prefix, n - upper)
+  if (candPos < 0 || n - candPos < needed) return 0
+  const nextPos = text.indexOf(prefix, candPos + 1)
+  if (nextPos < 0 || n - nextPos < needed) {
+    return matchesTail(input, text, candPos, needed) ? n - candPos : 0
+  }
+  const len = prefixAtEnd(input, text.slice(candPos))
+  return len >= needed ? len : 0
 }
 /** The longest proper prefix of `input` that `text` ends with, in linear time: the page controls the
  * text, so a quadratic search could stall the main process. One prefix-function (KMP) pass over
- * input, a separator plan values never contain, and the end of the text. */
+ * bounded input, a separator plan values never contain, and the end of the text. */
 function prefixAtEnd(input: string, text: string): number {
-  if (input.length < 2 || !text) return 0
-  const s = `${input}\u0000${text.slice(-(input.length - 1))}`
+  const max = Math.min(input.length - 1, text.length)
+  if (max < 1) return 0
+  const s = `${input.slice(0, max)}\u0000${text.slice(-max)}`
   const pi = new Int32Array(s.length)
   for (let i = 1; i < s.length; i++) {
     let k = pi[i - 1]!
@@ -77,7 +408,7 @@ function prefixAtEnd(input: string, text: string): number {
   return pi[s.length - 1]!
 }
 export function redactTestEvidence(plan: BrowserTestPlan, value: unknown): any {
-  const inputs = testInputs(plan)
+  const inputs = expandRedactionInputs(testInputs(plan))
   let inputRedacted = false
   // Inputs first: the credential filter below may cut text, and a cut value is no longer recognizable.
   const walk = (value: any): any => {
@@ -107,7 +438,7 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
   const timer = setTimeout(() => expired.abort(), plan.timeoutMs ?? 120000)
   const signal = AbortSignal.any([cancelled, expired.signal])
   // Input values never appear in reports, including a value copied into a label.
-  const inputs = testInputs(plan)
+  const inputs = expandRedactionInputs(testInputs(plan))
   const safe = (text: string): string => String(redactBrowserValue(redactInputs(text, inputs)).value)
   const clean = (value: unknown): any => typeof value === 'string' ? safe(value) : Array.isArray(value) ? value.map(clean)
     : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, value]) => [key, clean(value)])) : value

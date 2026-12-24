@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { BracketedPasteTracker, isTerminalReply, sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, dialogOnScreen } from './session-task.js'
-import type { SessionTaskState } from './session-task.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import {
+  BracketedPasteTracker,
+  isTerminalReply,
+  sessionTaskBlocker,
+  sessionTaskDecision,
+  taskPasteSequence,
+  dialogOnScreen,
+  wslNoteAskAutoSendReady,
+  wslNoteAskEnterDecision,
+  runWslNoteAskSubmit,
+} from './session-task.js'
+import type { SessionTaskState, WslNoteAskAutoSendState, WslNoteAskEnterState } from './session-task.js'
+import { TerminalActivity } from './terminal-activity.js'
 
 const ready: SessionTaskState = {
   status: 'running', activity: 'idle', promptVisible: true, preset: 'default', sideChat: false, remote: false,
@@ -81,4 +93,481 @@ test('a dialog is told by its key hints since the footer, and a missing footer a
   // Real output of /add-dir: it prints above the prompt and does not draw the footer again.
   assert.equal(dialogOnScreen(`${footer}\r\n ● Added directory to allowed list: C:\\m\\9XHV\r\n${'more printed text '.repeat(40)}\r\n❯`), false, 'a command that only prints')
   assert.equal(dialogOnScreen(`/model · ↑/↓ to navigate\r\n${footer}\r\n❯`), false, 'a dialog closed: the footer came after it')
+})
+
+const wslAskReady: WslNoteAskAutoSendState = {
+  wsl: true,
+  sideChat: false,
+  remote: false,
+  detached: false,
+  reviewer: false,
+  tempReviewer: false,
+  activeOwner: true,
+  tabStatus: 'running',
+  sessionStatus: 'running',
+  acceptsInput: true,
+  bracketedPaste: true,
+  hasRecipient: true,
+  sameRecipient: true,
+  idleCopilotPrompt: 'empty',
+  trustBlocked: false,
+  draftEmpty: true,
+  draftQuiet: true,
+  beforeFirstEnter: false,
+  panelMayBeOpen: false,
+  approvalPending: false,
+  awaitingConversation: false,
+  dialogOpen: false,
+  inputTransitionPending: false,
+  heldInput: false,
+  reservedTurn: false,
+  bridgeReady: true,
+}
+
+const wslEnterReady: WslNoteAskEnterState = {
+  holding: true,
+  hasRecipient: true,
+  sameRecipient: true,
+  activeOwner: true,
+  tabStatus: 'running',
+  sessionStatus: 'running',
+  acceptsInput: true,
+  bracketedPaste: true,
+  inputTransitionPending: false,
+  trustBlocked: false,
+  dialogOpen: false,
+  screenActivity: 'idle',
+  idleCopilotPrompt: 'draft',
+  canEnter: true,
+}
+
+test('wslNoteAskAutoSendReady requires every idle, ownership, and bridge invariant', () => {
+  assert.equal(wslNoteAskAutoSendReady(wslAskReady), true)
+  const blockers: Array<Partial<WslNoteAskAutoSendState>> = [
+    { wsl: false },
+    { cli: 'codex' },
+    { sideChat: true },
+    { remote: true },
+    { detached: true },
+    { reviewer: true },
+    { tempReviewer: true },
+    { activeOwner: false },
+    { tabStatus: 'approval-needed' },
+    { tabStatus: null },
+    { sessionStatus: 'completed' },
+    { acceptsInput: false },
+    { bracketedPaste: false },
+    { hasRecipient: false },
+    { sameRecipient: false },
+    { idleCopilotPrompt: 'draft' },
+    { idleCopilotPrompt: null },
+    { trustBlocked: true },
+    { draftEmpty: false },
+    { draftQuiet: false },
+    { beforeFirstEnter: true },
+    { panelMayBeOpen: true },
+    { approvalPending: true },
+    { awaitingConversation: true },
+    { dialogOpen: true },
+    { inputTransitionPending: true },
+    { heldInput: true },
+    { reservedTurn: true },
+    { bridgeReady: false },
+  ]
+  for (const patch of blockers) {
+    assert.equal(wslNoteAskAutoSendReady({ ...wslAskReady, ...patch }), false, JSON.stringify(patch))
+  }
+})
+
+test('wslNoteAskEnterDecision exhaustively classifies enter, manual, abort-clear, and abort-no-clear', () => {
+  assert.equal(wslNoteAskEnterDecision(wslEnterReady), 'enter')
+  assert.equal(wslNoteAskEnterDecision({ ...wslEnterReady, canEnter: false }), 'abort-clear')
+  assert.equal(wslNoteAskEnterDecision({ ...wslEnterReady, idleCopilotPrompt: null }), 'manual')
+  assert.equal(wslNoteAskEnterDecision({ ...wslEnterReady, idleCopilotPrompt: null, canEnter: false }), 'abort-no-clear')
+  assert.equal(wslNoteAskEnterDecision({ ...wslEnterReady, idleCopilotPrompt: 'empty' }), 'abort-no-clear')
+  assert.equal(wslNoteAskEnterDecision({ ...wslEnterReady, idleCopilotPrompt: 'empty', canEnter: false }), 'abort-no-clear')
+  for (const unsafe of [
+    { holding: false },
+    { hasRecipient: false },
+    { sameRecipient: false },
+    { activeOwner: false },
+    { tabStatus: null },
+    { tabStatus: 'completed' as const },
+    { sessionStatus: 'crashed' as const },
+    { acceptsInput: false },
+    { bracketedPaste: false },
+    { inputTransitionPending: true },
+    { trustBlocked: true },
+    { dialogOpen: true },
+    { screenActivity: 'working' as const },
+    { screenActivity: 'approval-needed' as const },
+  ]) {
+    assert.equal(wslNoteAskEnterDecision({ ...wslEnterReady, ...unsafe }), 'abort-no-clear', JSON.stringify(unsafe))
+  }
+})
+
+function makeWslSubmitHarness(overrides?: {
+  ready?: Partial<WslNoteAskAutoSendState>
+  enter?: Partial<WslNoteAskEnterState>
+  canPaste?: () => boolean
+}) {
+  let clock = 0
+  let held = false
+  let queuedKeys: string[] = []
+  let activeStage: { fire: () => void; delayMs: number } | null = null
+  const writes: string[] = []
+  const events: string[] = []
+  const replayed: string[] = []
+  let submittedCount = 0
+  let abortedCount = 0
+  let intentInvalidations = 0
+  let readyState: WslNoteAskAutoSendState = { ...wslAskReady, ...overrides?.ready }
+  let enterState: WslNoteAskEnterState = { ...wslEnterReady, ...overrides?.enter }
+
+  const controller = {
+    readReady: () => readyState,
+    canPaste: () => (overrides?.canPaste ? overrides.canPaste() : true),
+    invalidateIntent: () => { intentInvalidations++; events.push('invalidate-intent') },
+    beginHold: () => { held = true; events.push('begin-hold') },
+    holding: () => held,
+    scheduleStage: (action: () => void, delayMs: number) => {
+      const stage = {
+        delayMs,
+        fire: () => {
+          if (activeStage !== stage) return
+          activeStage = null
+          action()
+        },
+      }
+      activeStage = stage
+      events.push(`schedule:${delayMs}`)
+    },
+    writePaste: (seq: string) => { writes.push(seq); events.push('write-paste') },
+    readEnterState: () => ({ ...enterState, holding: held }),
+    onSubmitted: () => { submittedCount++; events.push('submitted') },
+    writeEnter: () => { writes.push('\r'); events.push('write-enter') },
+    releaseHeld: () => {
+      held = false
+      replayed.push(...queuedKeys)
+      queuedKeys = []
+      events.push('release-held')
+    },
+    writeCtrlC: () => { writes.push('\x03'); events.push('write-ctrl-c') },
+    discardHeld: () => {
+      held = false
+      queuedKeys = []
+      events.push('discard-held')
+    },
+    onAborted: () => { abortedCount++; events.push('aborted') },
+    now: () => clock,
+  }
+
+  return {
+    controller,
+    writes,
+    events,
+    replayed,
+    get submittedCount() { return submittedCount },
+    get abortedCount() { return abortedCount },
+    get intentInvalidations() { return intentInvalidations },
+    get held() { return held },
+    get activeStage() { return activeStage },
+    setReady(patch: Partial<WslNoteAskAutoSendState>) { readyState = { ...readyState, ...patch } },
+    setEnter(patch: Partial<WslNoteAskEnterState>) { enterState = { ...enterState, ...patch } },
+    queueUserKey(key: string) { if (held) queuedKeys.push(key) },
+    fireNext(advanceMs?: number) {
+      const stage = activeStage
+      assert.ok(stage, 'expected a scheduled stage')
+      clock += advanceMs ?? stage.delayMs
+      stage.fire()
+    },
+    cancelHold() {
+      const stage = activeStage
+      held = false
+      queuedKeys = []
+      events.push('cancel-hold')
+      if (stage) stage.fire()
+    },
+  }
+}
+
+test('runWslNoteAskSubmit happy path settles from empty -> draft, sends Enter once, and replays queued keys', async () => {
+  const h = makeWslSubmitHarness({ enter: { idleCopilotPrompt: 'empty' } })
+  const promise = runWslNoteAskSubmit('Why backoff?', h.controller)
+  assert.equal(h.intentInvalidations, 1)
+  assert.equal(h.writes.length, 1)
+  assert.equal(h.writes[0], '\u001b[200~Why backoff?\u001b[201~')
+  h.queueUserKey('next')
+
+  // Tick 1 (300ms): still 'empty', schedules 50ms settle retry via scheduleStage
+  h.fireNext(300)
+  assert.equal(h.writes.length, 1)
+  assert.equal(h.submittedCount, 0)
+  assert.ok(h.activeStage)
+
+  // Paste echoes before Tick 2 -> idleCopilotPrompt becomes 'draft'
+  h.setEnter({ idleCopilotPrompt: 'draft' })
+  h.fireNext(50)
+  const outcome = await promise
+  assert.deepEqual(outcome, { result: 'sent' })
+  assert.deepEqual(h.writes, ['\u001b[200~Why backoff?\u001b[201~', '\r'])
+  assert.equal(h.submittedCount, 1)
+  assert.equal(h.abortedCount, 0)
+  assert.equal(h.held, false)
+  assert.deepEqual(h.replayed, ['next'])
+})
+
+test('runWslNoteAskSubmit returns paste without invalidating intent or holding when canPaste is false', async () => {
+  const h = makeWslSubmitHarness({ canPaste: () => false })
+  const outcome = await runWslNoteAskSubmit('Question', h.controller)
+  assert.deepEqual(outcome, { result: 'paste' })
+  assert.equal(h.intentInvalidations, 0)
+  assert.equal(h.writes.length, 0)
+  assert.equal(h.held, false)
+})
+
+test('runWslNoteAskSubmit tall-paste settle timeout (null) returns pasted, never sends Enter/Ctrl+C, and discards queued CR', async () => {
+  const h = makeWslSubmitHarness({ enter: { idleCopilotPrompt: null } })
+  const promise = runWslNoteAskSubmit('Tall prompt', h.controller)
+  h.queueUserKey('\r')
+  // Exhaust 300ms initial + 300ms settle window (6x50ms)
+  h.fireNext(300)
+  for (let i = 0; i < 6; i++) h.fireNext(50)
+  const outcome = await promise
+  assert.deepEqual(outcome, { result: 'pasted' })
+  assert.deepEqual(h.writes, ['\u001b[200~Tall prompt\u001b[201~'])
+  assert.equal(h.submittedCount, 0)
+  assert.equal(h.abortedCount, 0)
+  assert.equal(h.held, false)
+  assert.deepEqual(h.replayed, [], 'queued CR must NEVER be replayed into an unverified frame')
+  assert.ok(h.events.includes('discard-held'))
+})
+
+test('runWslNoteAskSubmit empty-prompt settle timeout rolls back without Ctrl+C or pasted claim', async () => {
+  const h = makeWslSubmitHarness({ enter: { idleCopilotPrompt: 'empty' } })
+  const promise = runWslNoteAskSubmit('Never echoed', h.controller)
+  h.fireNext(300)
+  for (let i = 0; i < 6; i++) h.fireNext(50)
+  const outcome = await promise
+  assert.equal(outcome.result, 'refused')
+  assert.deepEqual(h.writes, ['\u001b[200~Never echoed\u001b[201~'])
+  assert.equal(h.submittedCount, 0)
+  assert.equal(h.abortedCount, 1)
+  assert.equal(h.held, false)
+})
+
+test('runWslNoteAskSubmit cancellation between settle ticks rolls back once and ignores stale callbacks', async () => {
+  const h = makeWslSubmitHarness({ enter: { idleCopilotPrompt: null } })
+  const promise = runWslNoteAskSubmit('Cancelled mid-settle', h.controller)
+  h.queueUserKey('x')
+  h.fireNext(300)
+  const stageBeforeCancel = h.activeStage
+  assert.ok(stageBeforeCancel)
+  // Simulate cancelHeldInput (e.g. failed WSL restart or conversation swap) between tick 1 and tick 2
+  h.cancelHold()
+  // Firing the stale stage again must be a no-op
+  stageBeforeCancel.fire()
+  const outcome = await promise
+  assert.equal(outcome.result, 'refused')
+  assert.deepEqual(h.writes, ['\u001b[200~Cancelled mid-settle\u001b[201~'])
+  assert.equal(h.abortedCount, 1)
+  assert.equal(h.submittedCount, 0)
+  assert.deepEqual(h.replayed, [])
+})
+
+test('runWslNoteAskSubmit sends Ctrl+C only on abort-clear (draft + !canEnter) and never on recipient swap or working/approval', async () => {
+  // 1. Bridge dropped on settled idle draft -> abort-clear writes Ctrl+C
+  const hClear = makeWslSubmitHarness({ enter: { idleCopilotPrompt: 'draft', canEnter: false } })
+  const pClear = runWslNoteAskSubmit('Bridge dropped', hClear.controller)
+  hClear.fireNext(300)
+  const outClear = await pClear
+  assert.equal(outClear.result, 'refused')
+  assert.deepEqual(hClear.writes, ['\u001b[200~Bridge dropped\u001b[201~', '\x03'])
+  assert.equal(hClear.abortedCount, 1)
+  assert.equal(hClear.submittedCount, 0)
+
+  // 2. Bridge dropped while screen is inconclusive (null) -> abort-no-clear (NO Ctrl+C, NO replay)
+  const hNullUnauth = makeWslSubmitHarness({ enter: { idleCopilotPrompt: null, canEnter: false } })
+  const pNullUnauth = runWslNoteAskSubmit('Bridge dropped null', hNullUnauth.controller)
+  hNullUnauth.queueUserKey('\r')
+  hNullUnauth.fireNext(300)
+  const outNullUnauth = await pNullUnauth
+  assert.equal(outNullUnauth.result, 'refused')
+  assert.deepEqual(hNullUnauth.writes, ['\u001b[200~Bridge dropped null\u001b[201~'])
+  assert.deepEqual(hNullUnauth.replayed, [])
+  assert.equal(hNullUnauth.abortedCount, 1)
+
+  // 3. Recipient swapped or approval/working popped up -> abort-no-clear (NO Ctrl+C, NO replay)
+  for (const patch of [
+    { sameRecipient: false },
+    { screenActivity: 'working' as const },
+    { screenActivity: 'approval-needed' as const },
+    { trustBlocked: true },
+    { dialogOpen: true },
+    { activeOwner: false },
+  ]) {
+    const hUnsafe = makeWslSubmitHarness({ enter: patch })
+    const pUnsafe = runWslNoteAskSubmit('Unsafe transition', hUnsafe.controller)
+    hUnsafe.queueUserKey('\r')
+    hUnsafe.fireNext(300)
+    const outUnsafe = await pUnsafe
+    assert.equal(outUnsafe.result, 'refused', JSON.stringify(patch))
+    assert.deepEqual(hUnsafe.writes, ['\u001b[200~Unsafe transition\u001b[201~'], JSON.stringify(patch))
+    assert.deepEqual(hUnsafe.replayed, [], JSON.stringify(patch))
+    assert.equal(hUnsafe.abortedCount, 1, JSON.stringify(patch))
+    assert.equal(hUnsafe.submittedCount, 0, JSON.stringify(patch))
+  }
+})
+
+test('runWslNoteAskSubmit with real TerminalActivity auto-submits two consecutive Ask actions on 1.0.104 and 1.0.129 draft footers', async t => {
+  const redraw = '\x1b[2J\x1b[H'
+  const divider = '─'.repeat(64)
+  const frame = (promptRow: string, footer: string) => `${redraw}${divider}\r\n${promptRow}\r\n${divider}\r\n${footer}`
+
+  for (const scenario of [
+    {
+      name: '1.0.104/1.0.128 @ files · # issues',
+      empty: 'Interactive · Allow All · / commands         claude-sonnet-4.5',
+      draft1: 'Interactive · Allow All · @ files · # issues claude-sonnet-4.5',
+      draft2: 'Interactive · Allow All · @ files ·  claude-sonnet-4.5',
+    },
+    {
+      name: '1.0.129 @ files/sessions · # issues and plan hint',
+      empty: 'Interactive · Allow All · / commands         claude-sonnet-4.5',
+      draft1: 'Interactive · Allow All · @ files/sessions · # issues',
+      draft2: 'Interactive · Allow All · @ files/sessions · # issues · ctrl+y view/edit plan',
+    },
+    {
+      name: '1.0.129 ellipsis-clipped docked footer',
+      empty: 'Interactive · Allow All · / com… claude-sonnet-4.5',
+      draft1: 'Interactive · Allow All · @ files/sessions … claude-sonnet-4.5',
+      draft2: 'Interactive · Allow All · @ fil… claude-sonnet-4.5',
+    },
+  ]) {
+    const screen = new TerminalActivity('copilot', { cols: 88, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    const waitForPrompt = async (expected: 'empty' | 'draft' | null) => {
+      for (let i = 0; i < 100 && screen.idleCopilotPrompt !== expected; i++) await delay(15)
+      assert.equal(screen.idleCopilotPrompt, expected, `${scenario.name}: expected prompt ${expected}`)
+    }
+    const waitForActivity = async (expected: 'idle' | 'working' | 'approval-needed' | null) => {
+      for (let i = 0; i < 100 && screen.activity !== expected; i++) await delay(15)
+      assert.equal(screen.activity, expected, `${scenario.name}: expected activity ${expected}`)
+    }
+
+    screen.output(frame('❯', scenario.empty))
+    await waitForPrompt('empty')
+
+    const runAsk = async (question: string, draftFooter: string) => {
+      const writes: string[] = []
+      let held = false
+      let submitted = 0
+      let aborted = 0
+      const timers: NodeJS.Timeout[] = []
+      const outcome = await runWslNoteAskSubmit(question, {
+        readReady: () => ({ ...wslAskReady, idleCopilotPrompt: screen.idleCopilotPrompt }),
+        canPaste: () => true,
+        invalidateIntent: () => {},
+        beginHold: () => { held = true },
+        holding: () => held,
+        scheduleStage: (action, delayMs) => {
+          const timer = setTimeout(action, delayMs)
+          timers.push(timer)
+        },
+        writePaste: (sequence) => {
+          writes.push(sequence)
+          screen.input(sequence)
+          screen.output(frame('❯ [Paste #1 - 20 lines]', draftFooter))
+        },
+        readEnterState: () => ({
+          ...wslEnterReady,
+          holding: held,
+          screenActivity: screen.activity,
+          idleCopilotPrompt: screen.idleCopilotPrompt,
+        }),
+        onSubmitted: () => { submitted++ },
+        writeEnter: () => {
+          writes.push('\r')
+          screen.input('\r')
+        },
+        releaseHeld: () => { held = false },
+        writeCtrlC: () => { writes.push('\x03') },
+        discardHeld: () => { held = false },
+        onAborted: () => { aborted++ },
+        initialDelayMs: 120,
+        settleStepMs: 30,
+        maxSettleMs: 300,
+      })
+      for (const timer of timers) clearTimeout(timer)
+      return { outcome, writes, submitted, aborted }
+    }
+
+    // Ask #1
+    const first = await runAsk('Why did this line change?', scenario.draft1)
+    assert.deepEqual(first.outcome, { result: 'sent' }, `${scenario.name}: Ask #1`)
+    assert.equal(first.submitted, 1)
+    assert.equal(first.aborted, 0)
+    assert.deepEqual(first.writes, ['\u001b[200~Why did this line change?\u001b[201~', '\r'])
+    assert.equal(screen.idleCopilotPrompt, null, 'Enter suppresses idle until working frame arrives')
+
+    // Simulated working turn clears TerminalActivity.submitted, then returns to idle empty prompt
+    screen.output(frame('❯', '○ Working esc esc edit prompt'))
+    await waitForActivity('working')
+    screen.output(frame('❯', scenario.empty))
+    await waitForPrompt('empty')
+
+    // Ask #2
+    const second = await runAsk('What about the fallback?', scenario.draft2)
+    assert.deepEqual(second.outcome, { result: 'sent' }, `${scenario.name}: Ask #2`)
+    assert.equal(second.submitted, 1)
+    assert.equal(second.aborted, 0)
+    assert.deepEqual(second.writes, ['\u001b[200~What about the fallback?\u001b[201~', '\r'])
+  }
+})
+
+test('runWslNoteAskSubmit with real TerminalActivity leaves unknown draft screens for manual Enter without double-pasting', async t => {
+  const redraw = '\x1b[2J\x1b[H'
+  const divider = '─'.repeat(64)
+  const frame = (promptRow: string, footer: string) => `${redraw}${divider}\r\n${promptRow}\r\n${divider}\r\n${footer}`
+  const screen = new TerminalActivity('copilot', { cols: 88, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+
+  screen.output(frame('❯', 'Interactive · Allow All · / commands         claude-sonnet-4.5'))
+  for (let i = 0; i < 100 && screen.idleCopilotPrompt !== 'empty'; i++) await delay(15)
+  assert.equal(screen.idleCopilotPrompt, 'empty')
+
+  const writes: string[] = []
+  let held = false
+  let submitted = 0
+  const outcome = await runWslNoteAskSubmit('Check unknown footer', {
+    readReady: () => ({ ...wslAskReady, idleCopilotPrompt: screen.idleCopilotPrompt }),
+    canPaste: () => true,
+    invalidateIntent: () => {},
+    beginHold: () => { held = true },
+    holding: () => held,
+    scheduleStage: (action, delayMs) => { setTimeout(action, delayMs) },
+    writePaste: (sequence) => {
+      writes.push(sequence)
+      screen.input(sequence)
+      screen.output(frame('❯ [Paste #1 - 20 lines]', 'Interactive · Allow All · random unknown status'))
+    },
+    readEnterState: () => ({
+      ...wslEnterReady,
+      holding: held,
+      screenActivity: screen.activity,
+      idleCopilotPrompt: screen.idleCopilotPrompt,
+    }),
+    onSubmitted: () => { submitted++ },
+    writeEnter: () => { writes.push('\r') },
+    releaseHeld: () => { held = false },
+    writeCtrlC: () => { writes.push('\x03') },
+    discardHeld: () => { held = false },
+    onAborted: () => {},
+    initialDelayMs: 120,
+    settleStepMs: 30,
+    maxSettleMs: 120,
+  })
+  assert.deepEqual(outcome, { result: 'pasted' })
+  assert.equal(submitted, 0)
+  assert.deepEqual(writes, ['\u001b[200~Check unknown footer\u001b[201~'])
 })

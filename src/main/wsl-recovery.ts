@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, realpath, rename, rm, statfs, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, mkdtemp, open, realpath, rename, rmdir, statfs, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { isSameOrInside } from './host-path.js'
@@ -7,6 +7,7 @@ import { validLinuxRoot, WSL_RECOVERY } from './wsl-location.js'
 
 const notListed = 'No session runs in this worktree any more. Nothing was moved.'
 const differentDevice = 'Untracked items must be on the same filesystem as the Linux recovery folder. They cannot be moved across filesystems.'
+const notPermitted = 'Linux did not allow moving this item. Check the owner and permissions of it and its folder in a WSL terminal'
 
 /** Linux only. No recursive creation through unverified ancestors, no pruning or delete fallback. */
 export class WslRecovery {
@@ -66,25 +67,38 @@ export class WslRecovery {
     signal.throwIfAborted()
     await this.prepare(repo, [source])
     const item = await mkdtemp(join(this.directory, 'untracked-'))
-    await this.verify(item)
-    await writeFile(join(item, 'manifest.json'), JSON.stringify({ repository: repo, path: relative(repo, source) }), { flag: 'wx', mode: 0o600 })
+    const manifest = join(item, 'manifest.json')
     const files = join(item, 'files')
-    await mkdir(files, { mode: 0o700 })
-    await this.verify(files)
+    let described = false
+    let holds = false
     try {
+      await this.verify(item)
+      const handle = await open(manifest, 'wx', 0o600)
+      described = true
+      try { await handle.writeFile(JSON.stringify({ repository: repo, path: relative(repo, source) })) } finally { await handle.close() }
+      await mkdir(files, { mode: 0o700 })
+      holds = true
+      await this.verify(files)
       await stillOwned?.()
       // Nothing is awaited from here to the rename: a cancel or a closed tab that arrived during any step above stops it.
       signal.throwIfAborted()
       if (!isSameOrInside(repo, this.workspace) && !this.sessionWorktree(repo)) throw new Error(notListed)
+      await rename(source, join(files, basename(source))).catch((error: NodeJS.ErrnoException) => {
+        throw error.code === 'EXDEV' ? new Error(differentDevice) : error.code === 'EACCES' || error.code === 'EPERM' ? new Error(notPermitted) : error
+      })
     } catch (error) {
-      await rm(item, { recursive: true, force: true }).catch(() => undefined)
+      await this.withdraw(item, holds ? files : null, described ? manifest : null).catch(() => undefined)
       throw error
     }
-    try {
-      await rename(source, join(files, basename(source)))
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'EXDEV') throw new Error(differentDevice)
-      throw error
-    }
+  }
+
+  /**
+   * Takes back an unused recovery folder. Nothing here deletes recursively, and the manifest goes only after `files` proved
+   * empty: whatever did arrive stays, together with the note of where it came from.
+   */
+  private async withdraw(item: string, files: string | null, manifest: string | null): Promise<void> {
+    if (files) await rmdir(files).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+    if (manifest) await unlink(manifest)
+    await rmdir(item)
   }
 }

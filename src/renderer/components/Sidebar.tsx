@@ -99,10 +99,12 @@ export interface SidebarProps {
   workflowFollowupError?: string | null
   workflowDeliveries?: readonly WorkflowDelivery[]
   workflowDeliveryError?: string | null
+  taskWarnings?: import('../../main/types.js').DesktopState['taskWarnings']
   workflowTasks?: readonly WorkflowTask[]
   tieredReviewDefault?: import('../../main/types.js').DesktopState['tieredReviewDefault']
   tieredReviews?: import('../../main/types.js').DesktopState['tieredReviews']
   workflowError?: string | null
+  workflowNotice?: string | null
   profiles: WorkspaceProfile[]
   tabs: DesktopSessionTab[]
   /** Open meetings show a chip on each session taking part. */
@@ -146,7 +148,7 @@ export function Sidebar({
   workflowAutomation={rules:[],previews:[]},workflowAutomaticPaused=false,workflowPausedProjects=[],workflowAutomationError,
   workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,keepGoing=[],schedules=[],
   workflowDeliveries = [], workflowDeliveryError,
-  workflowTasks = [], workflowError,
+  taskWarnings = [], workflowTasks = [], workflowError, workflowNotice,
   tieredReviewDefault, tieredReviews = [],
   profiles,
   tabs,
@@ -478,7 +480,7 @@ export function Sidebar({
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
-        {onSwitchAgent && !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
+        {onSwitchAgent && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
           <button type="button" className="icon-button session-switch-agent" aria-haspopup="dialog"
             disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
             aria-label={`Switch AI agent for ${tab.title}`} title={`Switch AI agent for ${tab.title}`}
@@ -674,11 +676,11 @@ export function Sidebar({
       </div>, document.body)}
 
       <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
-      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs.filter(tab => !tab.wslDistro)} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
+      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} warnings={taskWarnings} notice={workflowNotice ?? null} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
         profiles={profiles.filter(p => !p.wsl)} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
       {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
         paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
-      {!collapsed && <WorkflowAutomations profiles={profiles.filter(p => !p.wsl)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
+      {!collapsed && <WorkflowAutomations installedCliVersion={installedCliVersion} profiles={profiles.filter(p => !p.wsl && !p.general)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
       {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
       {searchOpen && (
         <input

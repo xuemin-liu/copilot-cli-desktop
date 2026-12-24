@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BrowserWindow, webContents } from 'electron'
+import { ProjectToolService } from '../dist/src/main/project-tools.js'
 
 export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows, p1, p2, workspace, directory }) {
   const state = () => ui('window.copilotDesktop.getState()')
@@ -195,26 +196,150 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await invoke(win, 'unloadTab', secondId)
   assert.equal(toolWindows().length, 1)
   await action(again, { type: 'close', id: terminal.id })
-  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab.
-  for (const message of ['first moved draft', 'second moved draft']) {
+  // A closed workspace Git tab retains its own draft. It must not overwrite an incoming session tab,
+  // including when tools-changed renders before the promote IPC reply resolves.
+  for (const [index, message] of ['first moved draft', 'second moved draft'].entries()) {
     const id = (await project(again)).activeId
-    await run(again.webContents, `(() => {
-      ${typeDraft(message)}
-      document.querySelector('[title="Move this tab to the shared workspace"]').click()
-    })()`)
-    await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
-    assert.equal((await project(win)).activeId, id)
-    assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
-    assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
-    await action(again, { type: 'add', kind: 'git' })
-    await until(box, 'new session Git tab', again.webContents)
-    assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
-    await action(win, { type: 'close', id })
-    await until(`!${box}`, 'workspace Git tab closed')
+    const holdReply = index === 1
+    const originalAction = ProjectToolService.prototype.action
+    let releasePromote
+    let promoteReplyHeld = false
+    if (holdReply) {
+      const holdPromise = new Promise(resolve => { releasePromote = resolve })
+      ProjectToolService.prototype.action = async function (profileId, request, actor) {
+        const result = await originalAction.call(this, profileId, request, actor)
+        if (request?.type === 'promote' && request.id === id) {
+          promoteReplyHeld = true
+          await holdPromise
+        }
+        return result
+      }
+    }
+    try {
+      await run(again.webContents, `(() => {
+        ${typeDraft(message)}
+        document.querySelector('[title="Move this tab to the shared workspace"]').click()
+      })()`)
+      await until(`${box}?.value === ${JSON.stringify(message)}`, 'latest edit transfers to workspace')
+      assert.equal((await project(win)).activeId, id)
+      assert.ok(Object.values((await invoke(win, 'gitDraftsRead', p1.id, id)).messages).includes(message))
+      assert.ok(!(await project(again)).tabs.some(tab => tab.kind === 'git'))
+      if (holdReply) {
+        await waitFor(() => promoteReplyHeld, 'promote IPC reply held after tools-changed')
+        await waitFor(async () => await run(again.webContents, `(() => {
+          const hosts = [...document.querySelectorAll('.tool-git-host')]
+          return hosts.length === 1 && hosts[0].hidden === true
+        })()`), 'departing Git host hidden while promote reply is still pending', again.webContents)
+        releasePromote()
+        await waitFor(async () => (await run(again.webContents, 'document.querySelectorAll(".tool-git-host").length')) === 0, 'moved Git view removed after held reply resolves', again.webContents)
+      }
+      await action(again, { type: 'add', kind: 'git' })
+      await until(box, 'new session Git tab', again.webContents)
+      assert.equal(await run(again.webContents, box + '.value'), '', 'a moved draft belongs only to the workspace')
+      await action(win, { type: 'close', id })
+      await until(`!${box}`, 'workspace Git tab closed')
+    } finally {
+      ProjectToolService.prototype.action = originalAction
+      releasePromote?.()
+    }
   }
   await shortcut(again, 'W')
   await waitFor(() => again.isDestroyed(), 'close shortcut closes the window')
   assert.equal((await state()).tabs.find(t => t.id === first.id).processId, pid)
+
+  // ---- Close session button in multiple-document session windows ----------------------------------------
+  const clickIn = async (window, selector, modifiers = []) => {
+    const spot = await run(window.webContents, `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)})
+      if (!el) return null
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    })()`)
+    assert.ok(spot, `element found for click: ${selector}`)
+    for (const type of ['mouseDown', 'mouseUp']) {
+      window.webContents.sendInputEvent({ type, ...spot, button: 'left', clickCount: 1, modifiers })
+    }
+  }
+  const pressIn = (window, keyCode) => {
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode })
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode })
+  }
+
+  const closeConfirmId = (await invoke(win, 'createTab', null, p1.id, 'Close confirm doc')).activeTabId
+  const closeConfirmWin = await documentFor(closeConfirmId)
+  const closeBtnSel = `.session-window button.session-close[data-close-session-id="${closeConfirmId}"]`
+  await until(`document.querySelector(${JSON.stringify(closeBtnSel)})`, 'Close session button shown in document window', closeConfirmWin.webContents)
+  assert.equal(await run(closeConfirmWin.webContents, `document.querySelector(${JSON.stringify(closeBtnSel)}).textContent`), 'Close session')
+  closeConfirmWin.focus()
+  await waitFor(() => closeConfirmWin.isFocused(), 'focus close-confirm document')
+
+  // Normal click opens confirmation dialog with window-specific Shift+click hint; Escape and Cancel restore focus.
+  await clickIn(closeConfirmWin, closeBtnSel)
+  await until('document.querySelector(".close-session-dialog")', 'Close session opens confirmation dialog', closeConfirmWin.webContents)
+  assert.match(
+    await run(closeConfirmWin.webContents, 'document.querySelector(".close-session-dialog .fork-hint").textContent'),
+    /Hold Shift while clicking Close session to skip this confirmation\./,
+  )
+  assert.equal(await run(closeConfirmWin.webContents, 'document.activeElement?.textContent'), 'Cancel')
+  pressIn(closeConfirmWin, 'Escape')
+  await until('!document.querySelector(".close-session-dialog")', 'Escape dismisses confirmation', closeConfirmWin.webContents)
+  await until(`document.activeElement?.getAttribute("data-close-session-id") === ${JSON.stringify(closeConfirmId)}`, 'Escape restores focus to Close session button', closeConfirmWin.webContents)
+
+  await clickIn(closeConfirmWin, closeBtnSel)
+  await until('document.querySelector(".close-session-dialog")', 'reopen confirmation for Cancel', closeConfirmWin.webContents)
+  await clickIn(closeConfirmWin, '.close-session-dialog .input-dialog-actions button:first-child')
+  await until('!document.querySelector(".close-session-dialog")', 'Cancel dismisses confirmation', closeConfirmWin.webContents)
+  await until(`document.activeElement?.getAttribute("data-close-session-id") === ${JSON.stringify(closeConfirmId)}`, 'Cancel restores focus to Close session button', closeConfirmWin.webContents)
+
+  // beforeunload Stay keeps the session open, dismisses the dialog, and restores focus to Close session.
+  const origReleaseSession = ProjectToolService.prototype.releaseSession
+  let vetoOnce = true
+  ProjectToolService.prototype.releaseSession = async function (sessionId, unload) {
+    if (vetoOnce && sessionId === closeConfirmId && !unload) {
+      vetoOnce = false
+      return null
+    }
+    return origReleaseSession.call(this, sessionId, unload)
+  }
+  try {
+    await clickIn(closeConfirmWin, closeBtnSel)
+    await until('document.querySelector(".close-session-dialog")', 'reopen confirmation for Stay check', closeConfirmWin.webContents)
+    await clickIn(closeConfirmWin, '.close-session-dialog button.danger-button')
+    await until('!document.querySelector(".close-session-dialog")', 'Stay clears confirmation dialog', closeConfirmWin.webContents)
+    assert.equal(closeConfirmWin.isDestroyed(), false, 'Stay keeps document window open')
+    assert.ok((await state()).tabs.some(t => t.id === closeConfirmId), 'Stay keeps session open')
+    await until(`document.activeElement?.getAttribute("data-close-session-id") === ${JSON.stringify(closeConfirmId)}`, 'Stay restores focus to Close session button', closeConfirmWin.webContents)
+  } finally {
+    ProjectToolService.prototype.releaseSession = origReleaseSession
+  }
+
+  // Confirming Close session stops the session and destroys the window.
+  await clickIn(closeConfirmWin, closeBtnSel)
+  await until('document.querySelector(".close-session-dialog")', 'reopen confirmation to close session', closeConfirmWin.webContents)
+  await clickIn(closeConfirmWin, '.close-session-dialog button.danger-button')
+  await waitFor(() => closeConfirmWin.isDestroyed(), 'confirmed close destroys document window')
+  await waitFor(async () => !(await state()).tabs.some(t => t.id === closeConfirmId), 'confirmed close removes session tab')
+
+  // Shift+pointer click closes directly without opening confirmation.
+  const closeShiftId = (await invoke(win, 'createTab', null, p1.id, 'Close shift doc')).activeTabId
+  const closeShiftWin = await documentFor(closeShiftId)
+  const shiftBtnSel = `.session-window button.session-close[data-close-session-id="${closeShiftId}"]`
+  await until(`document.querySelector(${JSON.stringify(shiftBtnSel)})`, 'Close session button shown for Shift+click tab', closeShiftWin.webContents)
+  closeShiftWin.focus()
+  await waitFor(() => closeShiftWin.isFocused(), 'focus shift-close document')
+  await clickIn(closeShiftWin, shiftBtnSel, ['shift'])
+  await waitFor(() => closeShiftWin.isDestroyed(), 'Shift+click closes document window directly')
+  await waitFor(async () => !(await state()).tabs.some(t => t.id === closeShiftId), 'Shift+click removes session tab')
+
+  // Destroyed-sender summary-save notice is visible in the launcher OperationError banner even when Tasks is closed.
+  assert.equal(await ui('Boolean(document.querySelector(".workflow-tasks[open]"))'), false, 'Tasks details starts closed')
+  win.webContents.send('desktop:tool-window-notice', 'The session closed, but its summary could not be saved.')
+  await until('document.querySelector(".session-operation-error")?.textContent.includes("summary could not be saved")', 'launcher displays visible alert for destroyed-window summary save failure')
+  await ui('document.querySelector(".session-operation-error button")?.click()')
+  await until('!document.querySelector(".session-operation-error")', 'launcher alert can be dismissed')
+  console.log('[documents] Close session button (confirm, Stay focus, Shift+click, launcher alert) verified')
+
   await mode(false)
   console.log('[documents] PASS: same CLI, tool PTY and Git draft, crash, unload and mode switches', directory)
 }
