@@ -29,6 +29,7 @@ handle, only input/output/resize events.
   and update the outcome manually. See [task diagnostics](docs/workflow-capabilities.md#task-diagnostics).
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
 - **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Existing assignments are skipped. Editing returns the rule to Preview.
+- **Automation → New pull request opened** starts one **review-pr** session for each new GitHub pull request by the authors you list, in a local or WSL project. It posts findings and never approves. That is an instruction to the CLI, so answer its permission prompts with care. See [Pull request reviews](docs/workflow-automations.md#pull-request-reviews).
   - Desktop must be running with GitHub CLI signed in. Keep the checkout clean on the current default branch with matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
   - **Require separate merge approval** is off for new delivery rules. The session may merge its PR after plan review, PR review and successful checks. Turn it on to have the session stop until you ask it to merge. Rules saved before this setting was added keep requiring approval until you uncheck it.
   - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Watch the session for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit. A live delivery tab uses a project slot and a regular session tab until stopped or closed.
@@ -1194,8 +1195,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
   `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
   need a longer **Worktree timeout (minutes)** in Settings. Submodules are not supported.
-- **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
-  project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
+- **Automation** in WSL projects is limited to rules for [new pull requests](docs/workflow-automations.md#pull-request-reviews).
+  They need Linux `gh`, signed in, and post as that account. Unavailable are issue and CI rules, automatic tasks, PR
+  follow-ups, PR automation started from chat, project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **Desktop integrations** still unavailable include attachments, turn checkpoints and usage tracking.
 

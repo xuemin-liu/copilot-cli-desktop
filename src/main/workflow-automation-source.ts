@@ -1,8 +1,13 @@
 import { createHash } from 'node:crypto'
 import { validGithubRepository, type GithubApi } from './workflow-github.js'
-export type AutomationTemplate='assigned-issue'|'default-ci'
+export const AUTOMATION_TEMPLATES=['assigned-issue','default-ci','opened-pr'] as const
+export type AutomationTemplate=(typeof AUTOMATION_TEMPLATES)[number]
+/** CI events come from GitHub apps. Everything else is done by a user or a bot user. */
+export const automationActorKind=(template:AutomationTemplate):AutomationActor['kind']=>template==='default-ci'?'app':'user'
 export interface AutomationActor {id:number;login:string;kind:'user'|'app'}
-export interface AutomationEvent {key:string;version:string;actorId:number;at:number;title:string;body:string;head:string;branch:string}
+export interface AutomationEvent {key:string;version:string;actorId:number;at:number;title:string;body:string;head:string;branch:string;
+  /** An open pull request that is not ready for review. It waits: it is neither recorded nor offered until it is ready. */
+  draft?:true}
 const hash=(v:unknown):string=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
 /** Keep preview validation and the restricted prompt on exactly the same input. */
 export const investigationText=(event:AutomationEvent):string=>event.body.slice(0,6000)
@@ -22,15 +27,26 @@ async function pages(api:GithubApi,path:string,field?:string):Promise<Record<str
 }
 export async function resolveAutomationActors(api:GithubApi,template:AutomationTemplate,names:readonly string[]):Promise<AutomationActor[]> {
   if(!Array.isArray(names)||names.length<1||names.length>10)throw new Error('Name one to ten allowed actors')
-  const actors:AutomationActor[]=[]
+  const actors:AutomationActor[]=[],kind=automationActorKind(template)
   for(const name of new Set(names)){
     if(typeof name!=='string'||!/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(name)||name.length>100)throw new Error('Use GitHub logins or app slugs')
-    const actor=object(await api(`${template==='assigned-issue'?'users':'apps'}/${encodeURIComponent(name)}`))
-    const login=str(template==='assigned-issue'?actor.login:actor.slug)
+    const actor=object(await api(`${kind==='user'?'users':'apps'}/${encodeURIComponent(name)}`))
+    const login=str(kind==='user'?actor.login:actor.slug)
     if(login.toLowerCase()!==name.toLowerCase())throw new Error('GitHub actor identity changed')
-    actors.push({id:id(actor.id),login,kind:template==='assigned-issue'?'user':'app'})
+    actors.push({id:id(actor.id),login,kind})
   }
   return actors
+}
+function openPullRequests(rows:Record<string,unknown>[],repository:string,head:string,branch:string):AutomationEvent[] {
+  const found=new Map<string,AutomationEvent>()
+  for(const pull of rows){
+    // A deleted account or fork leaves nobody to match, or nothing to review. One such row must not stop the rule.
+    if(pull.state!=='open'||!pull.user||!pull.head||!object(pull.head).repo)continue
+    const number=id(pull.number),key=`github/${repository.toLowerCase()}/pull/${number}`
+    found.set(key,{key,version:hash([id(pull.id)]),actorId:id(object(pull.user).id),at:at(pull.created_at),
+      title:`Review pull request #${number}`,body:`Pull request #${number}: ${str(pull.title).slice(0,300)}`,head,branch,...(pull.draft===true?{draft:true as const}:{})})
+  }
+  return [...found.values()]
 }
 /** Current eligible evidence only; assignment history is rechecked against the current open issue. */
 export async function readAutomationEvents(api:GithubApi,repository:string,template:AutomationTemplate):Promise<AutomationEvent[]> {
@@ -38,6 +54,8 @@ export async function readAutomationEvents(api:GithubApi,repository:string,templ
   const root=`repos/${repository}`,repo=object(await api(root)),branch=str(repo.default_branch)
   const commit=object(await api(`${root}/commits/${encodeURIComponent(branch)}`)),head=str(commit.sha)
   if(!/^[a-f0-9]{40,64}$/.test(head))throw new Error('Invalid default branch revision')
+  // A review starts from a commit checked on its own, so the default branch may move while this reads.
+  if(template==='opened-pr')return openPullRequests(await pages(api,`${root}/pulls?state=open&per_page=100`),repository,head,branch)
   const result:AutomationEvent[]=[]
   if(template==='assigned-issue') {
     const account=object(await api('user')),viewer=id(account.id),login=str(account.login)

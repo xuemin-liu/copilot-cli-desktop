@@ -7,6 +7,7 @@ import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { addSessionWorktree, sessionWorktreeGit } from './session-worktree-launch.js'
 import { DESKTOP_WORKTREE_NAME } from './session-worktree-cleanup.js'
 import { validLinuxRoot } from './wsl-location.js'
+import { fullCommit } from './wsl-review-repo.js'
 import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 export const WSL_WORKTREE_ROOT_REQUIRED = 'Open the repository root as the WSL workspace to start a worktree session.'
@@ -31,13 +32,14 @@ export interface LinuxWorktreeChecks {
 
 /**
  * Makes the worktree for a session in a WSL workspace: `<main checkout>.worktrees/<name>` on a new branch `<name>` from
- * `HEAD`, as the host does for a local project. A session of the workspace then runs in that folder, so every WSL
+ * `HEAD` or the commit `start`, as the host does for a local project. A session of the workspace then runs in that folder, so every WSL
  * tool keeps working on one fixed root.
  */
-export async function createLinuxWorktree(root: string, request: { name: unknown; timeoutMinutes: unknown }, git: LinuxWorktreeGit | null,
+export async function createLinuxWorktree(root: string, request: { name: unknown; timeoutMinutes: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
   trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>, checks: LinuxWorktreeChecks = {}): Promise<{ path: string }> {
-  const { name, timeoutMinutes } = request
+  const { name, timeoutMinutes, start } = request
   if (typeof name !== 'string' || !DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name.')
+  if (start !== undefined && !fullCommit(start)) throw new Error('Invalid session worktree commit.')
   if (!git) throw new Error('Install Git in this WSL distribution to start a worktree session.')
   if (!git.supported) throw new Error('Update Git in this WSL distribution to start a worktree session.')
   // The workspace has to be the repository itself. Approvals and the Git panel only reach inside the workspace folder, so a
@@ -78,7 +80,7 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
         + (result.timedOut ? ' A large repository may need a longer worktree timeout in Settings.' : ''))
     }
     return sessionWorktreeGit(async () => result)(options)
-  }, root, name, target, typeof timeoutMinutes === 'number' ? timeoutMinutes : undefined)
+  }, root, name, target, typeof timeoutMinutes === 'number' ? timeoutMinutes : undefined, start)
   // From here the worktree exists, so a failure says where it is.
   const made = `The worktree ${name} was created at ${target}`
   // Desktop opens exactly this folder, and a workspace root is always a physical path.

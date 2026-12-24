@@ -33,7 +33,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   removeFollowupDefault:projectId=>ipcRenderer.invoke('desktop:followup-default-remove',projectId),
   pauseFollowup: (id) => ipcRenderer.invoke('desktop:followup-pause', id),
   automationModels: (cli) => ipcRenderer.invoke('desktop:automation-models', cli),
-  configureAutomation: (projectId, repository, template, actors, id, delivery) => ipcRenderer.invoke('desktop:automation-configure', projectId, repository, template, actors, id, delivery),
+  configureAutomation: (projectId, repository, template, actors, id, delivery, pullReview) => ipcRenderer.invoke('desktop:automation-configure', projectId, repository, template, actors, id, delivery, pullReview),
   setAutomationLimits: (id, revision, version, daily, concurrency, confirmed) => ipcRenderer.invoke('desktop:automation-limits', id, revision, version, daily, concurrency, confirmed),
   automationAction: (id, action, revision, version, confirmed) => ipcRenderer.invoke('desktop:automation-action', id, action, revision, version, confirmed),
   pauseAutomatic: (paused, projectId) => ipcRenderer.invoke('desktop:automation-pause', paused, projectId),

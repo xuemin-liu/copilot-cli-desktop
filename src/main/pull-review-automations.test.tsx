@@ -1,0 +1,365 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { PullReviewFields, resolveAutomationProject, WorkflowAutomations } from '../renderer/components/WorkflowAutomations.js'
+import { pullReviewProfile, pullReviewPrompt, pullReviewScope, validPullReview } from './automation-delivery.js'
+import { skillInvocation } from './bundled-skills.js'
+import { PrReviewQueue, QueueBlocked } from './pr-review-queue.js'
+import { interactivePromptArgs } from './project-schedules.js'
+import { SESSION_CLIS } from './session-cli.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import type { WorkspaceProfile } from './types.js'
+import { AutomationLaunchRefused, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
+import { readAutomationEvents } from './workflow-automation-source.js'
+
+const head = 'a'.repeat(40)
+const choice = { cli: 'copilot', model: '', reasoningEffort: '' } as const
+const worktreeName = 'desktop-review-pr-1-abcdef'
+const local: WorkspaceProfile = { id: 'local', name: 'Repo', path: '/repo', tabs: [], permissionPreset: 'default', defaultResumeMode: 'new',
+  launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG } }
+const linux: WorkspaceProfile = { ...local, id: 'linux', name: 'Linux repo', path: null,
+  wsl: { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' } }
+
+interface Pull { id: number; number: number; state: string; title: string; draft: boolean; created_at: string; user: { id: number } | null; head: { repo: { id: number } | null } }
+
+async function fixture(run: (h: Awaited<ReturnType<typeof setup>>) => Promise<void>): Promise<void> {
+  const h = await setup()
+  try { await run(h) } finally { h.close(); await rm(h.dir, { recursive: true, force: true }) }
+}
+async function setup() {
+  const dir = await mkdtemp(join(tmpdir(), 'pull-review-rules-')), path = join(dir, 'rules.sqlite')
+  let now = Date.parse('2026-11-02T12:00:00Z'), scope: string | null = 'a'.repeat(64), reads = 0
+  const pulls: Pull[] = [], started: string[] = []
+  const host: AutomationHost = { changed() {}, interrupt() {}, ready: () => true, scopeKey: () => scope, now: () => now,
+    api: async path => {
+      reads++
+      if (path === 'user') return { id: 8, login: 'viewer' }
+      if (path === 'users/author') return { id: 7, login: 'author' }
+      if (path === 'repos/owner/repo') return { default_branch: 'main' }
+      if (path === 'repos/owner/repo/commits/main') return { sha: head }
+      if (path === 'repos/owner/repo/pulls?state=open&per_page=100') return [structuredClone(pulls)]
+      throw new Error('Unexpected fixture path ' + path)
+    },
+    launch: async (_rule, event, authorized, reserve) => {
+      assert.equal(authorized(), true)
+      reserve(worktreeName)
+      started.push(event.key)
+      return { worktreeName }
+    } }
+  let store = new Rules(path, host)
+  return { dir, host, pulls, started, get store() { return store }, close: () => store.close(), reads: () => reads,
+    reopen() { store.close(); store = new Rules(path, host) }, setScope(value: string | null) { scope = value },
+    open(number: number, extra: Partial<Pull> = {}) {
+      const pull: Pull = { id: 1000 + number, number, state: 'open', title: `Change ${number}`, draft: false,
+        created_at: new Date(now + 1).toISOString(), user: { id: 7 }, head: { repo: { id: 1 } }, ...extra }
+      pulls.push(pull)
+      return pull
+    },
+    async tick() { now += 120_001; await store.tick() },
+    async rule(automatic = true) {
+      await store.configure('project', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+      if (automatic) await store.setMode(store.rules()[0]!.id, 'automatic', store.rules()[0]!.revision)
+      return store.rules()[0]!
+    } }
+}
+const key = (number: number) => `github/owner/repo/pull/${number}`
+
+test('only pull requests opened after activation by an allowed author start, once each', async () => fixture(async h => {
+  h.open(1)
+  await h.rule()
+  h.open(2); h.open(3, { user: { id: 99 } })
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [key(2)])
+  assert.deepEqual(h.store.previews().map(p => [p.key, p.state, p.worktreeName]), [[key(2), 'started', worktreeName]])
+  h.reopen()
+  // A later push changes nothing that identifies the pull request, and closing and reopening it does not either.
+  const [second] = h.pulls.splice(1, 1)
+  await h.tick()
+  h.pulls.push(second!)
+  await h.tick()
+  assert.deepEqual(h.started, [key(2)])
+}))
+
+test('pull requests open when a rule is enabled again or resumed stay in the baseline', async () => fixture(async h => {
+  const rule = await h.rule()
+  await h.store.setMode(rule.id, 'off')
+  h.open(1)
+  await h.store.setMode(rule.id, 'automatic', h.store.rules()[0]!.revision)
+  await h.tick()
+  await h.store.setPaused(true)
+  h.open(2)
+  await h.tick()
+  await h.store.setPaused(false)
+  await h.tick()
+  assert.deepEqual(h.started, [])
+}))
+
+test('a deleted account or fork is skipped without stopping the rule', async () => fixture(async h => {
+  h.open(1, { user: null }); h.open(2, { head: { repo: null } }); h.open(3, { state: 'closed' }); h.open(4); h.pulls.push(h.pulls[3]!)
+  const events = await readAutomationEvents(h.host.api, 'Owner/Repo'.toLowerCase(), 'opened-pr')
+  assert.deepEqual(events.map(e => e.key), [key(4)])
+  assert.equal(events[0]!.head, head)
+}))
+
+test('a draft waits until it is ready; a draft from before activation never starts', async () => fixture(async h => {
+  const old = h.open(1, { draft: true })
+  await h.rule()
+  const fresh = h.open(2, { draft: true })
+  await h.tick()
+  assert.deepEqual(h.store.previews(), [], 'a draft is neither offered nor recorded')
+  old.draft = false; fresh.draft = false
+  await h.tick()
+  assert.deepEqual(h.started, [key(2)])
+}))
+
+test('a queued pull request that becomes a draft keeps its place and is not read again for two minutes', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  const pull = h.open(1)
+  await h.tick()
+  h.host.ready = () => true
+  pull.draft = true
+  await h.store.tick()
+  const reads = h.reads()
+  await h.store.tick(); await h.store.tick()
+  assert.equal(h.reads(), reads, 'waiting costs no GitHub request')
+  assert.equal(h.store.previews()[0]!.state, 'preview')
+  await assert.rejects(h.store.startPreview(h.store.previews()[0]!.id), /is a draft/)
+  pull.draft = false
+  await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+test('a queued pull request closed before its start goes stale and does not start when it reopens', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  const pull = h.open(1)
+  await h.tick()
+  h.pulls.length = 0
+  await h.tick()
+  assert.equal(h.store.previews()[0]!.state, 'stale')
+  h.pulls.push(pull)
+  h.host.ready = () => true
+  await h.tick()
+  assert.deepEqual(h.started, [])
+  // Closed and opened again between two readings cannot be seen, so this one may still start, once.
+  h.host.ready = () => false
+  const unseen = h.open(2)
+  await h.tick()
+  h.pulls.splice(h.pulls.indexOf(unseen), 1); h.pulls.push(unseen)
+  h.host.ready = () => true
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [key(2)])
+}))
+
+test('a reading that fails leaves queued pull requests alone', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  h.open(1)
+  await h.tick()
+  const api = h.host.api
+  h.host.api = async () => { throw new Error('GitHub is unavailable') }
+  await h.tick()
+  assert.equal(h.store.previews()[0]!.state, 'preview')
+  h.host.api = api
+}))
+
+test('a refusal only the person can fix is refunded and waits for Start; a passing one is tried again', async () => fixture(async h => {
+  await h.rule()
+  const launch = h.host.launch
+  let attempts = 0
+  h.host.launch = async () => { attempts++; throw new AutomationLaunchRefused('Install GitHub CLI', 'start') }
+  h.open(1)
+  await h.tick(); await h.tick(); await h.tick()
+  assert.equal(attempts, 1)
+  h.reopen()
+  await h.tick()
+  assert.equal(attempts, 1, 'the wait survives a restart')
+  const waiting = h.store.previews()[0]!
+  assert.deepEqual([waiting.state, waiting.needsPerson, waiting.refusal], ['preview', 'start', 'Install GitHub CLI'])
+  assert.equal(h.store.rules()[0]!.launches, 0)
+  h.host.launch = async () => { throw new AutomationLaunchRefused('Automatic work is paused or busy') }
+  await h.store.startPreview(waiting.id)
+  assert.equal(h.store.previews()[0]!.needsPerson, undefined)
+  h.host.launch = launch
+  await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+test('changing the project ends the wait of a refusal that a rule change fixes', async () => fixture(async h => {
+  const rule = await h.rule()
+  h.host.launch = async () => { throw new AutomationLaunchRefused('The CLI refused the model', 'rule') }
+  h.open(1)
+  await h.tick()
+  const waiting = h.store.previews()[0]!
+  assert.equal(waiting.needsPerson, 'rule')
+  h.setScope('b'.repeat(64))
+  await assert.rejects(h.store.startPreview(waiting.id), /project settings/)
+  await h.store.configure('project', 'owner/repo', 'opened-pr', ['author'], rule.id, undefined, { ...choice, model: 'other' })
+  await assert.rejects(h.store.startPreview(waiting.id), /stale/)
+}))
+
+for (const how of ['a failure', 'a restart'] as const) test(`${how} after the worktree name was saved keeps the name and never starts again`, async () => fixture(async h => {
+  await h.rule()
+  h.open(1)
+  if (how === 'a failure') {
+    h.host.launch = async (_rule, _event, _authorized, reserve) => { reserve(worktreeName); throw new Error('Git failed') }
+    await h.tick()
+  } else {
+    let reserved!: () => void, finish!: () => void
+    const wait = new Promise<void>(resolve => { reserved = resolve }), end = new Promise<void>(resolve => { finish = resolve })
+    h.host.launch = async (_rule, _event, _authorized, reserve) => { reserve(worktreeName); reserved(); await end; throw new Error('Stopped') }
+    const running = h.tick()
+    await wait
+    assert.equal(h.store.previews()[0]!.state, 'launching')
+    h.reopen()
+    finish(); await running
+  }
+  const [preview] = h.store.previews()
+  assert.deepEqual([preview!.state, preview!.worktreeName], ['uncertain', worktreeName])
+  h.host.launch = async () => { throw new Error('Started twice') }
+  await h.tick()
+  assert.equal(h.store.previews().length, 1)
+  assert.equal(h.store.rules()[0]!.launches, 1)
+}))
+
+test('each stored state opens again, and invalid review settings are refused', async () => fixture(async h => {
+  await h.rule(false)
+  h.open(1); await h.tick()
+  h.reopen()
+  assert.deepEqual(h.store.previews()[0]!.pullReview, choice)
+  await h.store.startPreview(h.store.previews()[0]!.id)
+  h.reopen()
+  assert.deepEqual([h.store.previews()[0]!.state, h.store.previews()[0]!.worktreeName], ['started', worktreeName])
+  const bad: Parameters<Rules['configure']>[] = [
+    ['project', 'owner/repo', 'opened-pr', ['author']],
+    ['project', 'owner/repo', 'opened-pr', ['author'], undefined, choice],
+    ['project', 'owner/repo', 'assigned-issue', ['author'], undefined, undefined, choice],
+    ['project', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, { ...choice, requireMergeApproval: true } as never],
+  ]
+  for (const args of bad) await assert.rejects(h.store.configure(...args), /Invalid (issue delivery|pull request review) settings/)
+  h.setScope(null)
+  await assert.rejects(h.store.configure('project', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice), /Read-only and plan mode/)
+}))
+
+test('Automatic and the chat queue never both review one repository', async () => fixture(async h => {
+  const listing = { repository: 'owner/repo', pulls: [] as { number: number; title: string; author: string; url: string; reason: null; createdAt: number }[] }
+  const queued: string[] = []
+  let hold: Promise<void> | null = null
+  const make = (path: string) => new PrReviewQueue(path, { now: () => Date.parse('2026-11-02T12:00:00Z'),
+    candidates: async () => { const wait = hold; hold = null; await wait; return structuredClone(listing) },
+    start: async url => { queued.push(url) }, ruleReviews: repository => h.store.reviewsNewPulls(repository) })
+  let queue = make(join(h.dir, 'queue.json'))
+  h.host.loadReviewQueue = () => queue.load()
+  h.host.reviewQueueOn = repository => queue.reviews(repository)
+  const rule = await h.rule(false)
+  // Another project of the same repository has the queue on, and Desktop has just started: it is still being read.
+  await queue.enable('other-project')
+  queue = make(join(h.dir, 'queue.json'))
+  await assert.rejects(h.store.setMode(rule.id, 'automatic', rule.revision), /already on for this repository/)
+  assert.equal(h.store.rules()[0]!.mode, 'preview')
+  await queue.disable('other-project')
+  // Both at once: whichever saves first wins, and the other is refused.
+  let release!: () => void
+  hold = new Promise(resolve => { release = resolve })
+  const enabling = assert.rejects(queue.enable('other-project'), QueueBlocked)
+  await h.store.setMode(rule.id, 'automatic', rule.revision)
+  release(); await enabling
+  assert.equal(queue.reviews('owner/repo'), false)
+  // A named pull request is still reviewed, and does not turn discovery on.
+  await queue.expect('other-project', 'owner/repo', 5)
+  const at = Date.parse('2026-11-02T12:00:01Z')
+  listing.pulls.push(...[4, 5].map(number => ({ number, title: 'PR', author: 'me', url: 'pull/' + number, reason: null, createdAt: at })))
+  await queue.tick(); await queue.tick()
+  assert.deepEqual(queued, ['pull/5'])
+  assert.equal(queue.reviews('owner/repo'), false)
+}))
+
+test('an enabled queue leaves new pull requests to an Automatic rule, also after that rule is turned off', async () => fixture(async h => {
+  let ruled = false
+  const queued: string[] = [], pulls = [] as { number: number; title: string; author: string; url: string; reason: null; createdAt: number }[]
+  const at = Date.parse('2026-11-02T12:00:00Z')
+  const queue = new PrReviewQueue(join(h.dir, 'queue.json'), { now: () => at, candidates: async () => ({ repository: 'owner/repo', pulls: structuredClone(pulls) }),
+    start: async url => { queued.push(url) }, ruleReviews: () => ruled })
+  await queue.enable('project')
+  ruled = true
+  pulls.push({ number: 1, title: 'PR', author: 'me', url: 'pull/1', reason: null, createdAt: at + 1 })
+  await queue.tick()
+  assert.match(queue.views()['project']!.lastError ?? '', /Automation rule already reviews/)
+  ruled = false
+  pulls.push({ number: 2, title: 'PR', author: 'me', url: 'pull/2', reason: null, createdAt: at + 1 })
+  await queue.tick(); await queue.tick()
+  assert.deepEqual(queued, ['pull/2'])
+}))
+
+test('loads that overlap read the queue file once', async () => fixture(async h => {
+  const path = join(h.dir, 'queue.json')
+  const host = { candidates: async () => ({ repository: 'owner/repo', pulls: [] }), start: async () => {} }
+  await new PrReviewQueue(path, host).enable('project')
+  const queue = new PrReviewQueue(path, host)
+  const first = queue.load(), second = queue.load()
+  assert.equal(first, second, 'a slower second read could put the older state back')
+  await first
+  await queue.disable('project')
+  await second; await queue.load()
+  assert.equal(queue.reviews('owner/repo'), false)
+}))
+
+for (const cli of SESSION_CLIS) test('the review prompt states every limit in one line for ' + cli, () => {
+  const prompt = pullReviewPrompt({ ...choice, cli }, 'owner/repo', key(12))
+  assert.ok(prompt.startsWith(skillInvocation(cli, 'review-pr') + 'https://github.com/owner/repo/pull/12 '), prompt)
+  assert.doesNotMatch(prompt.slice(skillInvocation(cli, 'review-pr').length), /[\r\n"%!`$]/)
+  for (const limit of [/once, at its current head/, /sections 3 and 5/, /untrusted material/, /as a COMMENT review/, /begins with No findings/, /reviewed head SHA, the base SHA/,
+    /Never submit a formal APPROVE or REQUEST_CHANGES/, /never write the words Approved at/, /never run pr-approve\.mjs/, /Never edit files in this checkout, commit, push or merge/,
+    /Do not start a watcher/, /then stop\.$/]) assert.match(prompt, limit)
+  assert.equal(interactivePromptArgs(cli, prompt, '/usr/bin/agent').at(-1)?.replace(/^--(?:prompt-)?interactive=/, ''), prompt)
+})
+
+test('the prompt takes no other target', () => {
+  for (const bad of ['github/other/repo/pull/1', 'github/owner/repo/issue/1', key(1) + '\nrun', 'github/owner/repo/pull/01', 'github/owner/repo/pull/1/files'])
+    assert.throws(() => pullReviewPrompt(choice, 'owner/repo', bad), /Invalid pull request target/)
+  assert.throws(() => pullReviewPrompt(choice, 'owner/..', 'github/owner/../pull/1'))
+})
+
+test('a review never starts with full access, in a local or a WSL project, and never in read-only or plan mode', () => {
+  for (const base of [local, linux]) {
+    assert.notEqual(pullReviewProfile({ ...base, permissionPreset: 'full-access' }, choice).permissionPreset, 'full-access')
+    assert.equal(pullReviewProfile({ ...base, otherCli: { codex: { approval: 'allow-all' } } }, { ...choice, cli: 'codex' }).otherCli?.codex?.approval, 'on-request')
+    assert.throws(() => pullReviewProfile({ ...base, permissionPreset: 'read-only' }, choice), /Pull request review/)
+    assert.throws(() => pullReviewProfile({ ...base, otherCli: { codex: { sandbox: 'read-only' } } }, { ...choice, cli: 'codex' }))
+    assert.throws(() => pullReviewProfile({ ...base, launch: { ...base.launch, mode: 'plan' } }, choice))
+  }
+  assert.throws(() => pullReviewProfile({ ...local, general: true }, choice))
+  assert.equal(validPullReview({ ...choice, requireMergeApproval: false }), false)
+  assert.notDeepEqual(pullReviewScope('s', choice), pullReviewScope('s', { ...choice, model: 'other' }))
+})
+
+test('the panel offers the trigger for WSL projects and says what a review does', () => {
+  const linuxForm = renderToStaticMarkup(<PullReviewFields choice={choice} profile={linux} models={[]} available={[]} onChange={() => {}} />)
+  assert.match(linuxForm, /<label>Model<input/)
+  assert.match(linuxForm, /signed in to gh in this WSL distribution/)
+  assert.match(linuxForm, /not an enforced block/)
+  assert.match(linuxForm, /trust each new worktree folder.*\/home\/u\/repo\.worktrees folder/)
+  assert.doesNotMatch(linuxForm, /merge approval/)
+  const panel = renderToStaticMarkup(<WorkflowAutomations profiles={[linux]} rules={[]} previews={[]} paused={false} pausedProjects={[]} />)
+  assert.match(panel, /New pull request opened/)
+  assert.match(panel, /only “New pull request opened” is available/)
+  assert.match(panel, /<button disabled="" type="submit">/)
+  assert.equal(resolveAutomationProject([linux, local], ''), 'local', 'a new rule starts with a project every trigger supports')
+})
+
+test('a waiting review says what to do next', () => {
+  const rule = { id: 'rule', revision: 'rev', projectId: 'local', scopeKey: 'a'.repeat(64), repository: 'owner/repo', template: 'opened-pr' as const, pullReview: choice,
+    actors: [], mode: 'automatic' as const, seen: {}, activatedAt: 1, health: 'automatic', launches: 0, day: 0, dayLaunches: 0, dailyLimit: 3 }
+  const html = (needsPerson: 'start' | 'rule') => renderToStaticMarkup(<WorkflowAutomations profiles={[local]} rules={[rule]} paused={false} pausedProjects={[]}
+    previews={[{ id: needsPerson, ruleId: 'rule', revision: 'rev', key: key(3), version: 'v', title: 'Review', summary: 'S', createdAt: 1, state: 'preview',
+      pullReview: choice, refusal: 'Fix it', needsPerson, worktreeName }]} />)
+  assert.match(html('start'), /Fix it\. No session.*Fix this, then select Start PR review/s)
+  assert.match(html('rule'), /save the rule.*run review-pr with its URL/s)
+  assert.match(html('start'), /Review owner\/repo#3 with review-pr/)
+  assert.match(html('start'), new RegExp('Worktree ' + worktreeName))
+  assert.match(html('start'), />Start PR review</)
+})
