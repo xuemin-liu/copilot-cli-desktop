@@ -48,14 +48,28 @@ function openPullRequests(rows:Record<string,unknown>[],repository:string,head:s
   }
   return [...found.values()]
 }
-/** Current eligible evidence only; assignment history is rechecked against the current open issue. */
-export async function readAutomationEvents(api:GithubApi,repository:string,template:AutomationTemplate):Promise<AutomationEvent[]> {
+/**
+ * GitHub pages by position, so one that closes while a long list is read can hide another that is still open. Each expected
+ * one that such a list lacks is therefore asked for by number. When that fails, so does the reading.
+ */
+async function listPullRequests(api:GithubApi,root:string,repository:string,expected:()=>string[]):Promise<Record<string,unknown>[]> {
+  const rows=await pages(api,`${root}/pulls?state=open&per_page=100`)
+  if(rows.length<100)return rows
+  const prefix=`github/${repository.toLowerCase()}/pull/`,listed=new Set(rows.map(row=>`${prefix}${id(row.number)}`))
+  for(const key of expected())if(!listed.has(key))rows.push(object(await api(`${root}/pulls/${id(Number(key.slice(prefix.length)))}`)))
+  return rows
+}
+/**
+ * Current eligible evidence only; assignment history is rechecked against the current open issue. `expected` gives the keys of
+ * pull requests whose absence would count as closed.
+ */
+export async function readAutomationEvents(api:GithubApi,repository:string,template:AutomationTemplate,expected:()=>string[]=()=>[]):Promise<AutomationEvent[]> {
   if(!validGithubRepository(repository))throw new Error('Use owner/repository')
   const root=`repos/${repository}`,repo=object(await api(root)),branch=str(repo.default_branch)
   const commit=object(await api(`${root}/commits/${encodeURIComponent(branch)}`)),head=str(commit.sha)
   if(!/^[a-f0-9]{40,64}$/.test(head))throw new Error('Invalid default branch revision')
   // A review starts from a commit checked on its own, so the default branch may move while this reads.
-  if(template==='opened-pr')return openPullRequests(await pages(api,`${root}/pulls?state=open&per_page=100`),repository,head,branch)
+  if(template==='opened-pr')return openPullRequests(await listPullRequests(api,root,repository,expected),repository,head,branch)
   const result:AutomationEvent[]=[]
   if(template==='assigned-issue') {
     const account=object(await api('user')),viewer=id(account.id),login=str(account.login)

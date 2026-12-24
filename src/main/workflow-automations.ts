@@ -187,7 +187,7 @@ export class WorkflowAutomations {
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     const actors=await resolveAutomationActors(this.host.api,template,names)
     const asked=this.now()
-    const events=pullReview?await this.listOpen(repository.toLowerCase(),()=>readAutomationEvents(this.host.api,repository,template))
+    const events=pullReview?await this.listOpen(repository.toLowerCase(),()=>readAutomationEvents(this.host.api,repository,template,()=>this.waitingFor(repository.toLowerCase())))
       :await readAutomationEvents(this.host.api,repository,template)
     if(this.stopped)return
     if(this.host.scopeKey(projectId,delivery,pullReview)!==scopeKey)throw new Error('Project settings changed; try again')
@@ -434,13 +434,25 @@ export class WorkflowAutomations {
    * the second the baseline was asked for: what it lists is already known, and is not new work.
    */
   private activation(asked:number,pullReview?:PullReview):number {return pullReview?Math.floor(asked/1000)*1000:this.now()}
+  private pullRules(repository:string):Map<string,AutomationRule>{
+    return new Map(this.rules().filter(r=>r.pullReview&&r.repository===repository).map(r=>[r.id,r]))
+  }
+  /** Every pull request of the repository that has not started yet, or is starting: what `settleClosed` looks for. */
+  private waitingFor(repository:string):string[]{
+    const rules=this.pullRules(repository),prefix=`github/${repository}/pull/`
+    const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
+    const keys=[...this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision).map(p=>p.key),
+      ...[...rules.keys()].flatMap(rule=>(pending.all(rule,PENDING) as {source:string}[]).map(row=>row.source)),
+      ...(this.starting?[this.starting.key]:[])]
+    return [...new Set(keys)].filter(key=>key.startsWith(prefix))
+  }
   /**
    * The listing is every open pull request, drafts included, so one that is missing was closed before it started. Every
    * successful reading settles that at once for every rule of the repository, and remembers each new one it is the first to
    * see: whichever reading sees it closed, it does not start when it reopens.
    */
   private settleClosed(repository:string,events:AutomationEvent[]):void {
-    const rules=new Map(this.rules().filter(r=>r.pullReview&&r.repository===repository).map(r=>[r.id,r]))
+    const rules=this.pullRules(repository)
     if(!rules.size)return
     const open=new Set(events.map(e=>e.key))
     if(this.starting?.key.startsWith(`github/${repository}/pull/`)&&!open.has(this.starting.key))this.starting.closed=true
@@ -463,7 +475,7 @@ export class WorkflowAutomations {
     for(const p of closed)this.nextLaunch.delete(p.id)
   }
   private async readSource(rule:AutomationRule):Promise<AutomationEvent[]>{
-    try{return await readAutomationEvents(this.host.api,rule.repository,rule.template)}
+    try{return await readAutomationEvents(this.host.api,rule.repository,rule.template,()=>this.waitingFor(rule.repository))}
     catch(error){
       if(!this.stopped){
         const current=this.rules().find(r=>r.id===rule.id)

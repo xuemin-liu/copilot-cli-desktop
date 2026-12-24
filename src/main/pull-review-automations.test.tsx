@@ -255,6 +255,42 @@ test('a pull request that opens between two readings is not taken for a closed o
   assert.deepEqual(h.started, [key(1)])
 }))
 
+for (const state of ['queued', 'a draft', 'being started']) for (const closes of [false, true]) test(`in a long list, a pull request ${state} that moved to a page already read ${closes ? 'and closed stays closed' : 'still starts'}`, async () => fixture(async h => {
+  await h.rule()
+  for (let number = 1; number <= 101; number++) h.open(number, number === 1 ? { draft: state === 'a draft' } : { user: { id: 99 } })
+  const pull = h.pulls[0]!, { api, launch } = h.host
+  let shift = false, offline = false, asked = 0
+  h.host.api = async path => {
+    if (path === 'repos/owner/repo/pulls/1') {
+      asked++
+      if (offline) throw new Error('offline')
+      return structuredClone(pull)
+    }
+    const answer = await api(path)
+    // Another one closed between the two pages, so the last one is on neither.
+    if (path.includes('/pulls?') && shift) return [(answer as Pull[][])[0]!.filter(row => row.number !== 1)]
+    return answer
+  }
+  const move = () => { shift = true; if (closes) pull.state = 'closed' }
+  const back = () => { shift = false; pull.state = 'open'; pull.draft = false }
+  if (state === 'being started') {
+    h.host.launch = async (...args) => { move(); try { return await launch(...args) } finally { back() } }
+    await h.tick()
+    h.host.launch = launch
+  } else {
+    h.host.ready = () => false
+    await h.tick()
+    assert.equal(asked, 0, 'nothing is asked for while it is listed')
+    move()
+    offline = true; await h.tick() // Not knowing is not closed.
+    offline = false; await h.tick(3_600_001)
+    back(); h.reopen(); h.host.ready = () => true
+  }
+  assert.ok(asked > 0)
+  await h.tick(3_600_001); await h.tick()
+  assert.deepEqual(h.started, closes ? [] : [key(1)])
+}))
+
 test('one failed reading does not hold up the next', async () => fixture(async h => {
   await h.rule()
   h.open(1)
