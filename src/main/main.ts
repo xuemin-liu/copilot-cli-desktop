@@ -16375,10 +16375,9 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
 function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
   const input = otherCliInput.get(tabId)
   if (!input || managedTabs.get(tabId)?.session !== input.session) return
-  // A choice or arrow in a WSL approval belongs to the menu. Keep the underlying draft
-  // intact so a single-key answer cannot become a prefix on the next /resume.
-  const menuKey = wslApproval && /^(?:[a-zA-Z0-9 \r]|\x1b(?:\[|O)[AB])$/.test(data)
-  if (!menuKey) input.draft.note(data, Date.now(), false)
+  // The approval owns its whole response, including free-form feedback and editing keys.
+  // Keep the underlying prompt intact until the CLI leaves the approval screen.
+  if (!wslApproval) input.draft.note(data, Date.now(), false)
   input.trust.noteInput(data)
 }
 

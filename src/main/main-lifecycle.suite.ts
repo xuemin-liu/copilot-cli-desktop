@@ -8357,8 +8357,14 @@ test('WSL Git context supersedes a review and tracks input held during the paste
   assert.equal(queued(), false)
 }))
 
-for (const cli of SESSION_CLIS) for (const answer of ['1', '\r']) test('WSL ' + cli + ' keeps the attachment recipient guard after approval by '
-  + (answer === '1' ? 'key' : 'Enter'), async () => fixture(async (h, directory) => {
+const approvalAnswers = {
+  key: ['1'],
+  Enter: ['\r'],
+  feedback: ['\x1b[B', '\t', ..."don't use rm!", '\x7f', '.', '\r'],
+  Escape: ['\x1b'],
+}
+for (const cli of SESSION_CLIS) for (const [label, answer] of Object.entries(approvalAnswers)) test(
+  'WSL ' + cli + ' keeps the attachment recipient guard after approval by ' + label, async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   const id = await h.createWslCli(profile.id, cli)
   const spawn = h.spawns[0]!
@@ -8387,7 +8393,9 @@ for (const cli of SESSION_CLIS) for (const answer of ['1', '\r']) test('WSL ' + 
     await write('\r')
     await redraw('working')
     await redraw('approval-needed')
-    await write(answer)
+    const before = spawn.written.length
+    for (const key of answer) await write(key)
+    assert.deepEqual(spawn.written.slice(before), answer)
     await redraw('working')
     await redraw('idle')
     await pause(2_050) // Wait out the ordinary post-submit guard.
