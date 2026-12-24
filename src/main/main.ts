@@ -16365,17 +16365,20 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     return { gitCursorContextAttached: true }
   }
   noteInput(data, sessionDialogMayBeOpen(tabId))
-  noteOtherCliInput(tabId, data)
+  noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }
 })
 
 /** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
  * nothing there. */
-function noteOtherCliInput(tabId: string, data: string): void {
+function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
   const input = otherCliInput.get(tabId)
   if (!input || managedTabs.get(tabId)?.session !== input.session) return
-  input.draft.note(data, Date.now(), false)
+  // A choice or arrow in a WSL approval belongs to the menu. Keep the underlying draft
+  // intact so a single-key answer cannot become a prefix on the next /resume.
+  const menuKey = wslApproval && /^(?:[a-zA-Z0-9 \r]|\x1b(?:\[|O)[AB])$/.test(data)
+  if (!menuKey) input.draft.note(data, Date.now(), false)
   input.trust.noteInput(data)
 }
 
