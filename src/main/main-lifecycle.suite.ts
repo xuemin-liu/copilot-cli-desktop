@@ -11278,11 +11278,35 @@ test('what Linux refuses or cannot answer is refunded and waits for Start', asyn
   }
   assert.equal(rules.rules()[0]!.launches, 0)
   assert.equal(h.spawns.length, 0)
-  // Closed while Linux was checking.
+  // A draft again while Linux was checking: it can still start later.
+  answers['rule-preflight'] = () => { github.pulls[0]!.draft = true; return { repository: 'owner/repo', start: 'b'.repeat(40) } }
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.match(rules.previews()[0]!.refusal!, /became a draft/)
+  assert.deepEqual([rules.previews()[0]!.state, rules.previews()[0]!.needsPerson], ['preview', undefined])
+  // Closed while Linux was checking: it does not come back when it reopens.
+  const [pull] = github.pulls
+  pull!.draft = false
   answers['rule-preflight'] = () => { github.pulls.length = 0; return { repository: 'owner/repo', start: 'b'.repeat(40) } }
   await rules.startPreview(rules.previews()[0]!.id)
   assert.equal(asked.some(item => item.op === 'worktree'), false)
-  assert.match(rules.previews()[0]!.refusal!, /changed while Desktop checked/)
+  assert.match(rules.previews()[0]!.refusal!, /closed while Desktop checked/)
+  assert.deepEqual([rules.previews()[0]!.state, rules.rules()[0]!.launches], ['stale', 0])
+  github.pulls.push(pull!)
+  await assert.rejects(rules.startPreview(rules.previews()[0]!.id))
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('removing a project turns off its “review new PRs”, so a rule elsewhere can be Automatic', async () => fixture(async (h, directory) => {
+  const queue = (id: string) => ({ [id]: { enabled: true, repository: 'owner/repo', activatedAt: 1, seen: [], waiting: [], expected: [], lastError: null } })
+  const file = join(directory, 'pr-review-queue.json')
+  const { active, project, rules } = await linuxReviews(h, directory)
+  await writeFile(file, JSON.stringify({ ...queue(active.id), ...queue('removed-by-an-older-version') }))
+  await assert.rejects(automaticReviews(rules, project.id, 'copilot'), /already on for this repository/)
+  await h.request('desktop:remove-profile', active.id)
+  const rule = rules.rules()[0]!
+  await rules.setMode(rule.id, 'automatic', rule.revision, rules.projectLimits(project.id).version, true)
+  assert.equal(rules.rules()[0]!.mode, 'automatic')
+  await waitFor(async () => JSON.parse(await readFile(file, 'utf8'))[active.id].enabled as boolean, enabled => !enabled, 'the removed project’s queue was not saved as off')
 }))
 
 for (const [what, change] of Object.entries({

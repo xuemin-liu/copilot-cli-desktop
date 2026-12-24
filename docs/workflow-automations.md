@@ -54,7 +54,7 @@ review waits at that question until you answer it in its tab. Desktop does not a
 remember this folder for future sessions**. That trusts every worktree inside it. For a WSL project, do this in Linux. A
 waiting WSL tab can show **Unknown** and raise no notification, so look at the tabs of running reviews.
 
-**Before a worktree is made**, Desktop checks the repository root, reviewed Git settings, one fetch and one push URL that
+**Before a worktree is made**, Desktop checks the repository root, that it can make worktrees for this kind of clone, reviewed Git settings, one fetch and one push URL that
 both match the rule, the CLI and the skill. In WSL it also checks that Linux `gh` is installed and signed in. If a check
 needs you, the preview says what to fix and waits: nothing was created, the start is refunded, and Desktop does not try
 again by itself. Fix it and select **Start PR review**. When the fix is in the rule or its project's settings, save the

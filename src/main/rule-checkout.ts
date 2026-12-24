@@ -1,5 +1,5 @@
 // Shared by Desktop and the Linux workspace worker. Nothing here may import Electron.
-import { enclosingRepository } from './git-discovery.js'
+import { enclosingRepository, projectRepository } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { githubRemoteRepository } from './workflow-github.js'
@@ -8,6 +8,7 @@ import { fullCommit } from './wsl-review-repo.js'
 /** Why a rule cannot start a review in a project. Fixed codes, so no output, path or token travels with them. */
 export const RULE_PROBLEMS = {
   root: 'Open the repository root as this project',
+  layout: 'Desktop cannot make worktrees for this repository: it is a submodule, or keeps its Git data outside its own .git folder. Choose a project with a normal clone',
   git: 'Install or update Git where this project runs',
   trust: 'Review this repository’s settings in the Git panel first',
   shared: 'Shared Git settings need separate approval in each new worktree, so a rule cannot start here. Use a project without those settings',
@@ -29,7 +30,7 @@ export class RuleRefusal extends Error {
 }
 
 /** After changing the rule or its project settings, the waiting preview belongs to an older revision and cannot start. */
-export const ruleProblemNeeds = (problem: RuleProblem): 'start' | 'rule' => problem === 'settings' ? 'rule' : 'start'
+export const ruleProblemNeeds = (problem: RuleProblem): 'start' | 'rule' => problem === 'settings' || problem === 'layout' ? 'rule' : 'start'
 
 export const isRuleProblem = (value: unknown): value is RuleProblem => typeof value === 'string' && Object.hasOwn(RULE_PROBLEMS, value)
 
@@ -90,6 +91,8 @@ export async function readRuleCheckout(folder: string, runner: Runner, trust: Tr
   base: { head: string; branch: string }, options: { exactRoot?: boolean; signal?: AbortSignal } = {}): Promise<RuleCheckout> {
   const { signal } = options
   const cwd = await reviewedRoot(folder, runner, trust, options.exactRoot === true, signal)
+  // Making the worktree asks the same, but only after the start was recorded.
+  if (!await projectRepository(folder)) throw new RuleRefusal('layout')
   // An approval covers one checkout, so in a new worktree these settings would wait for a person.
   if ((await scanRepoConfig(runner as GitRunner, cwd, signal, undefined, 'shared')).items.length) throw new RuleRefusal('shared')
   const read = reader(runner, cwd, signal)

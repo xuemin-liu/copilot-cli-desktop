@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import { scanRepoConfig } from './git-trust.js'
-import { readRuleCheckout, readRuleWorktree, RULE_PROBLEMS, RuleRefusal, type RuleProblem } from './rule-checkout.js'
+import { readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RULE_PROBLEMS, RuleRefusal, type RuleProblem } from './rule-checkout.js'
 import { addSessionWorktree } from './session-worktree-launch.js'
 import { rulePreflight, type RulePreflightSteps } from './wsl-rule-preflight.js'
 import type { WslRequest } from './wsl-protocol.js'
@@ -63,6 +63,22 @@ test('unreviewed or shared repository settings refuse before anything is made', 
     const trusted = { isTrusted: async () => true, areIncludesApproved: async () => true }
     await assert.rejects(readRuleCheckout(root, git.runner, trusted, { head, branch: 'main' }), refused('shared'))
     await assert.rejects(readRuleCheckout(join(root, '..'), git.runner, trusted, { head, branch: 'main' }), refused('root'))
+  } finally { git.cleanup() }
+})
+
+test('a repository Desktop cannot make worktrees for is refused before anything is recorded', async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  try {
+    const trusted = { isTrusted: async () => true, areIncludesApproved: async () => true }
+    const root = realpathSync.native(git.repo('project'))
+    const head = git.plain(root, 'rev-parse', 'HEAD').trim()
+    git.plain(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+    assert.equal((await readRuleCheckout(root, git.runner, trusted, { head, branch: 'main' })).start, head)
+    // Moves the Git data out of the project's own .git folder.
+    git.plain(root, 'init', '-q', '--separate-git-dir', join(root, '..', 'elsewhere.git'))
+    await assert.rejects(readRuleCheckout(root, git.runner, trusted, { head, branch: 'main' }), refused('layout'))
+    assert.equal(ruleProblemNeeds('layout'), 'rule')
   } finally { git.cleanup() }
 })
 

@@ -12,7 +12,7 @@ import { interactivePromptArgs } from './project-schedules.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
-import { AutomationLaunchRefused, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
+import { AutomationLaunchRefused, AutomationSourceClosed, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
 import { readAutomationEvents } from './workflow-automation-source.js'
 
 const head = 'a'.repeat(40)
@@ -113,6 +113,66 @@ test('a draft waits until it is ready; a draft from before activation never star
   old.draft = false; fresh.draft = false
   await h.tick()
   assert.deepEqual(h.started, [key(2)])
+}))
+
+test('a waiting draft that Desktop saw closed does not start when it reopens, also after a restart', async () => fixture(async h => {
+  await h.rule()
+  const closed = h.open(1, { draft: true }), kept = h.open(2, { draft: true })
+  await h.tick()
+  h.pulls.splice(h.pulls.indexOf(closed), 1)
+  await h.tick()
+  h.reopen()
+  closed.draft = false; h.pulls.push(closed)
+  await h.tick()
+  assert.deepEqual(h.started, [])
+  kept.draft = false
+  await h.tick()
+  assert.deepEqual(h.started, [key(2)], 'one that stayed open still starts, also after a restart')
+}))
+
+test('a draft closed while the rule is saved again does not start when it reopens', async () => fixture(async h => {
+  const rule = await h.rule()
+  const draft = h.open(1, { draft: true })
+  await h.tick()
+  h.pulls.length = 0
+  await h.store.configure('project', 'owner/repo', 'opened-pr', ['author'], rule.id, undefined, choice)
+  await h.store.setMode(rule.id, 'automatic', h.store.rules()[0]!.revision)
+  draft.draft = false; h.pulls.push(draft)
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [])
+}))
+
+test('a closure seen while another pull request is about to start counts too', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  h.open(1); h.open(2)
+  await h.tick()
+  h.host.ready = () => true
+  // Whichever starts first, the other is closed during its reading and open again right after.
+  const api = h.host.api
+  let listings = 0
+  h.host.api = async path => {
+    const answer = await api(path)
+    if (!path.includes('/pulls?') || ++listings !== 2) return answer
+    return [(answer as Pull[][])[0]!.filter(pull => pull.number === 1)]
+  }
+  await h.tick()
+  h.host.api = api
+  await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+  assert.equal(h.store.previews().find(p => p.key === key(2))!.state, 'stale')
+}))
+
+test('a pull request found closed at the last check is refunded, goes stale and is not tried again', async () => fixture(async h => {
+  await h.rule()
+  const launch = h.host.launch
+  h.host.launch = async () => { throw new AutomationSourceClosed('The pull request was closed') }
+  h.open(1)
+  await h.tick()
+  assert.deepEqual([h.store.previews()[0]!.state, h.store.rules()[0]!.launches], ['stale', 0])
+  h.host.launch = launch
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [])
 }))
 
 test('a queued pull request that becomes a draft keeps its place and is not read again for two minutes', async () => fixture(async h => {
@@ -293,6 +353,18 @@ test('an enabled queue leaves new pull requests to an Automatic rule, also after
   pulls.push({ number: 2, title: 'PR', author: 'me', url: 'pull/2', reason: null, createdAt: at + 1 })
   await queue.tick(); await queue.tick()
   assert.deepEqual(queued, ['pull/2'])
+}))
+
+test('the queue of a removed project does not keep a rule from turning on', async () => fixture(async h => {
+  const projects = new Set(['removed', 'kept'])
+  const queue = new PrReviewQueue(join(h.dir, 'queue.json'), { candidates: async () => ({ repository: 'owner/repo', pulls: [] }),
+    start: async () => {}, exists: id => projects.has(id) })
+  await queue.enable('removed')
+  assert.equal(queue.reviews('Owner/Repo'), true)
+  projects.delete('removed')
+  assert.equal(queue.reviews('owner/repo'), false)
+  await queue.enable('kept')
+  assert.equal(queue.reviews('owner/repo'), true)
 }))
 
 test('loads that overlap read the queue file once', async () => fixture(async h => {

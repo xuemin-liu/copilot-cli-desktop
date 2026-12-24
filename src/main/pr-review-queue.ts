@@ -38,6 +38,8 @@ export interface QueueHost {
   paused?(profileId: string): boolean
   /** An Automation rule set to Automatic reviews this repository's new PRs: the queue then discovers none itself. */
   ruleReviews?(repository: string): boolean
+  /** Whether Desktop still has this project. A queue whose project was removed reviews nothing. */
+  exists?(profileId: string): boolean
   now?: () => number
   /** Saves the queue file; tests hold it to reach the moment between recording a start and making it. */
   write?: (path: string, text: string) => Promise<void>
@@ -82,7 +84,7 @@ export class PrReviewQueue {
   views(): Record<string, QueueState> { return structuredClone(this.state) }
   /** Whether any project's queue reviews this repository's new PRs. Only meaningful after `load`. */
   reviews(repository: string): boolean {
-    return Object.values(this.state).some((state) => state.enabled && state.repository === repository.toLowerCase())
+    return Object.entries(this.state).some(([id, state]) => state.enabled && state.repository === repository.toLowerCase() && this.host.exists?.(id) !== false)
   }
   private ruleReviews(repository: string): boolean { return this.host.ruleReviews?.(repository) === true }
 

@@ -1,7 +1,7 @@
 // Opt in with a registered distribution name: node scripts/wsl-pr-rule-check.mjs Ubuntu [--trusted]
 // Runs the built app against real WSL and the Linux Copilot CLI found there, with a disposable Linux home and repository,
 // a pretend GitHub and a loopback model. It proves that an Automation rule on new pull requests starts one review in a
-// WSL project: refused while Linux gh is missing, started by Start PR review, in a worktree of the default branch no CLI
+// WSL project: refused while Linux gh is not signed in, started by Start PR review, in a worktree of the default branch no CLI
 // has seen before. Copilot then asks whether to trust that folder, and the prompt reaches the model after a person says
 // yes. With --trusted, the project's worktrees folder is trusted beforehand, and the prompt must arrive with no key press.
 // It does not prove that a real model posts a review: that needs Linux gh and Copilot signed in.
@@ -51,6 +51,8 @@ function fixture() {
     git('commit', '-q', '-am', 'fork')
     fs.mkdirSync(bin, { recursive: true })
     fs.symlinkSync(process.execPath, bin + '/node')
+    // Signed out until the check says otherwise, whatever gh the distribution has.
+    fs.writeFileSync(bin + '/gh', '#!/bin/sh\nexit 1\n', { mode: 0o755 })
     fs.symlinkSync(execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim(), bin + '/copilot')
     return process.stdout.write(JSON.stringify({ base, main }))
   } catch (error) { fs.rmSync(base, { recursive: true, force: true }); throw error }
@@ -207,12 +209,12 @@ if (!process.versions.electron) {
     await ipc('automationAction', rule.id, 'automatic', rule.revision, rule.capacity.version, false)
     pulls.push({ id: 1, number: 1, state: 'open', title: 'A change', draft: false, created_at: new Date(Date.now() + 1_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } })
 
-    const refused = await until(async () => (await automation()).previews.find(p => p.refusal), 'the refusal for the missing gh', 150_000)
-    assert.equal(refused.refusal, 'Install GitHub CLI (gh) in this WSL distribution')
+    const refused = await until(async () => (await automation()).previews.find(p => p.refusal), 'the refusal for the signed-out gh', 150_000)
+    assert.match(refused.refusal, /^Sign in to GitHub CLI in this WSL distribution/)
     assert.equal(refused.needsPerson, 'start')
     assert.equal(linux('worktrees', temporary).match(/^worktree /gm).length, 1, 'nothing was created')
     await capture('1-refused')
-    console.log('Verified: without Linux gh nothing is created and the panel says ' + JSON.stringify(refused.refusal))
+    console.log('Verified: while Linux gh is signed out nothing is created and the panel says ' + JSON.stringify(refused.refusal))
 
     linux('gh', temporary)
     await until(() => ui(`(() => { const b = Array.from(document.querySelectorAll('.workflow-automations button')).find(b => b.textContent === 'Start PR review'); if (!b || b.disabled) return false; b.click(); return true })()`), 'Start PR review')

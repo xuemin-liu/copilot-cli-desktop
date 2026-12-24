@@ -13,6 +13,8 @@ export class AutomationLaunchRefused extends Error {
    */
   constructor(message:string,readonly needsPerson?:'start'|'rule'){super(message)}
 }
+/** Refused because what the rule was about to work on is gone. It is refunded like any refusal, and never tried again. */
+export class AutomationSourceClosed extends AutomationLaunchRefused {}
 
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
 export interface AutomationRule {upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
@@ -36,6 +38,8 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
 export const sessionAction=(rule:Pick<AutomationRule,'delivery'|'pullReview'>):IssueDelivery|PullReview|undefined=>rule.delivery??rule.pullReview
 const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
 const DRAFT_RECHECK_MS=120_000
+/** Observed instead of a version: a new draft that may still start when it is ready, and one that was closed before it was. */
+const WAITING_DRAFT='draft',CLOSED_DRAFT='closed'
 const clean=(value:string,max:number):string=>{
   let result=redactDiagnosticText(value.replace(/[\p{Cf}\p{Cc}]/gu,' '))
   // Cutting a redaction placeholder in half can expand again on decode. Keep stored values bounded and idempotent.
@@ -268,7 +272,8 @@ export class WorkflowAutomations {
         const rule=this.rules().find(r=>r.id===preview.ruleId)
         if(!rule||rule.revision!==preview.revision||rule.mode!=='automatic')continue
         // Replacing an earlier preview may have pruned another row from this snapshot.
-        if(!this.db.prepare('SELECT 1 FROM previews WHERE id=?').get(preview.id))continue
+        // Reading for an earlier one can also have shown that this one closed.
+        if(this.previews().find(p=>p.id===preview.id)?.state!=='preview')continue
         await this.dispatch(rule,preview)
       }
     }finally{this.busy=false}
@@ -378,21 +383,47 @@ export class WorkflowAutomations {
           const current=this.rules().find(r=>r.id===rule.id)
           if(!current)throw new Error('Launch rule is missing')
           this.writeRule({...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches})
-          const {worktreeName:_unused,needsPerson:_earlier,...rest}=preview
-          this.writePreview({...rest,state:'preview',refusal:clean(error.message,300),...(rule.pullReview&&error.needsPerson?{needsPerson:error.needsPerson}:{})})
+          const {worktreeName:_unused,needsPerson:_earlier,...rest}=preview,closed=error instanceof AutomationSourceClosed
+          this.writePreview({...rest,state:closed?'stale':'preview',refusal:clean(error.message,300),...(rule.pullReview&&error.needsPerson?{needsPerson:error.needsPerson}:{})})
           this.db.exec('COMMIT')
-          this.nextLaunch.set(preview.id,this.now()+120000)
+          if(closed)this.nextLaunch.delete(preview.id)
+          else this.nextLaunch.set(preview.id,this.now()+120000)
         }catch(failure){this.db.exec('ROLLBACK');throw failure}
         this.host.changed()
       }else this.savePreview({...preview,state:'uncertain'})
     }
   }
   private async read(rule:AutomationRule):Promise<AutomationEvent[]>{
+    const events=await this.readSource(rule)
+    if(!this.stopped&&this.rules().find(r=>r.id===rule.id)?.revision===rule.revision){
+      this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)
+      if(rule.pullReview)this.settleClosed(rule,events)
+    }
+    return events
+  }
+  /**
+   * The listing is every open pull request, drafts included, so one that is missing was closed before it started. Every
+   * successful reading settles that at once: whichever reading sees it closed, it does not start when it reopens.
+   */
+  private settleClosed(rule:AutomationRule,events:AutomationEvent[]):void {
+    const open=new Set(events.map(e=>e.key))
+    const closed=this.previews().filter(p=>p.ruleId===rule.id&&p.revision===rule.revision&&p.state==='preview'&&!open.has(p.key))
+    const waiting=(this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?').all(rule.id,WAITING_DRAFT) as {source:string}[])
+    const observed:Record<string,string>=Object.fromEntries(waiting.filter(row=>!open.has(row.source)).map(row=>[row.source,CLOSED_DRAFT]))
+    const known=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')
+    for(const e of events)if(e.draft&&e.at>=rule.activatedAt&&rule.actors.some(a=>a.id===e.actorId)&&!known.get(rule.id,e.key))observed[e.key]=WAITING_DRAFT
+    if(!closed.length&&!Object.keys(observed).length)return
+    this.db.exec('BEGIN IMMEDIATE')
     try{
-      const events=await readAutomationEvents(this.host.api,rule.repository,rule.template)
-      if(!this.stopped&&this.rules().find(r=>r.id===rule.id)?.revision===rule.revision){this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)}
-      return events
-    }catch(error){
+      for(const p of closed)this.writePreview({...p,state:'stale'})
+      this.observe(rule.id,observed)
+      this.db.exec('COMMIT')
+    }catch(error){this.db.exec('ROLLBACK');throw error}
+    for(const p of closed)this.nextLaunch.delete(p.id)
+  }
+  private async readSource(rule:AutomationRule):Promise<AutomationEvent[]>{
+    try{return await readAutomationEvents(this.host.api,rule.repository,rule.template)}
+    catch(error){
       if(!this.stopped){
         const current=this.rules().find(r=>r.id===rule.id)
         // Failure is evidence about this observation, never authority to restore a captured rule revision.
@@ -407,23 +438,19 @@ export class WorkflowAutomations {
   }
   private collect(rule:AutomationRule,events:AutomationEvent[],health:string):void {
     const previous=this.db.prepare('SELECT version FROM observations WHERE rule=? AND source=?')
+    const seen=(key:string)=>{
+      const row=previous.get(rule.id,key) as {version:string}|undefined
+      return row?.version===WAITING_DRAFT?undefined:row
+    }
     const observed:Record<string,string>={}
     const hasPreview=this.db.prepare('SELECT id FROM previews WHERE rule=? AND revision=? AND source=? AND version=?')
     let reserveSpace:(()=>boolean)|undefined
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      if(rule.template==='opened-pr'){
-        // The listing is every open pull request, drafts included: one that is missing was closed before it started.
-        const open=new Set(events.map(e=>e.key))
-        for(const p of this.previews())if(p.ruleId===rule.id&&p.revision===rule.revision&&p.state==='preview'&&!open.has(p.key)){
-          this.writePreview({...p,state:'stale'})
-          this.nextLaunch.delete(p.id)
-        }
-      }
       for (const event of events) {
         if(event.draft)continue
-        const prior=previous.get(rule.id,event.key)
-        if (prior?.version===event.version) continue
+        const prior=seen(event.key)
+        if (prior?.version===event.version || prior?.version===CLOSED_DRAFT) continue
         // A changed version of a known source can also predate migration.
         const eligible=rule.upgradeCutoff!==undefined ? event.at>=rule.upgradeCutoff : prior || event.at>=rule.activatedAt
         if (eligible && rule.actors.some(a=>a.id===event.actorId)

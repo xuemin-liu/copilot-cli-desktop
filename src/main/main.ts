@@ -56,7 +56,7 @@ import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pull
 import { isRuleProblem, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
-import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
+import { WorkflowAutomations, AutomationLaunchRefused, AutomationSourceClosed, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import { AUTOMATION_TEMPLATES, investigationText, readAutomationEvents, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
@@ -1969,8 +1969,9 @@ async function launchPullReview(rule:AutomationRule, choice:PullReview, event:Au
   // The checks can take a while. The pull request must still be the one that was chosen, open and ready.
   const events = await githubCliApi(app.getPath('userData')).then(api => readAutomationEvents(api, repository, rule.template))
     .catch(() => { throw new AutomationLaunchRefused('GitHub could not be read') })
-  if (!events.some(e => e.key === event.key && e.version === event.version && e.actorId === event.actorId && !e.draft))
-    throw new AutomationLaunchRefused('The pull request changed while Desktop checked the project')
+  const latest = events.find(e => e.key === event.key && e.version === event.version && e.actorId === event.actorId)
+  if (!latest) throw new AutomationSourceClosed('The pull request was closed while Desktop checked the project')
+  if (latest.draft) throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
   free()
   const pending = beginAutomaticLaunch(projectId)
   pendingSessionCreations++
@@ -2676,11 +2677,15 @@ function ruleReviewsNewPulls(repository:string|null):boolean {
   try{return repository!==null&&automations?.reviewsNewPulls(repository)===true}catch{return true}
 }
 let reviewQueue:PrReviewQueue|null=null
+/** A removed project has no chat left to turn its queue off in. */
+async function retireReviewQueue(profileId:string):Promise<void> {
+  if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await (await openReviewQueue()).disable(profileId)
+}
 let reviewQueueTimer:NodeJS.Timeout|null=null
 async function openReviewQueue():Promise<PrReviewQueue>{
   if(!reviewQueue)reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId)=>startPrReview(url,profileId).then(()=>{}),
       paused:profileId=>workflowsPaused(profileId),
-      ruleReviews:ruleReviewsNewPulls})
+      ruleReviews:ruleReviewsNewPulls,exists:profileId=>desktopConfig.profiles.some(profile=>profile.id===profileId)})
   // Every caller waits for the one read of the file, also a second one that comes while the first still reads.
   await reviewQueue.load()
   if(!reviewQueueTimer){reviewQueueTimer=setInterval(()=>{if(shuttingDown())return;void reviewQueue?.tick().then(()=>broadcastState()).catch(()=>{})},30_000);reviewQueueTimer.unref()}
@@ -14448,6 +14453,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
   })
   wsl.remove(profileId)
   removeProjectSchedules(profileId)
+  void retireReviewQueue(profileId).catch(() => {})
   lastFocusedWorkspaceTab.delete(profileId)
   if (fallbackProfileId && desktopConfig.activeProfileId === fallbackProfileId && tabsState.activeTabId === null) {
     const tab = workspaceTabToShow(fallbackProfileId)
