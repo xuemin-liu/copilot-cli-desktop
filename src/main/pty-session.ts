@@ -49,6 +49,8 @@ export interface PtySessionOptions {
   rows?: number
   spawnPty: SpawnPtyFn
   worktreeTimeoutMinutes?: number
+  /** The full commit a new worktree starts from, for a rule. Without it, that is the project's own `HEAD`. */
+  worktreeStart?: string
   forceKillTimeoutMs?: number
   sessionId?: string | null
   discoverSessionIdFromOutput?: boolean
@@ -607,6 +609,7 @@ export class PtySession extends EventEmitter {
         rows: spawnRows,
         signal: this.startupAbort.signal,
         worktreeTimeoutMinutes: this.options.worktreeTimeoutMinutes,
+        ...(this.options.worktreeStart ? { worktreeStart: this.options.worktreeStart } : {}),
       })
       if (this.stopping || this.startupAbort.signal.aborted) {
         pty.kill()

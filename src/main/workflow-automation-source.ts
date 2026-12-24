@@ -64,6 +64,33 @@ async function listPullRequests(api:GithubApi,root:string,repository:string,expe
   }
   return rows
 }
+async function readViewer(api:GithubApi):Promise<{viewer:number;login:string}> {
+  const account=object(await api('user')),viewer=id(account.id),login=str(account.login)
+  if(!/^[a-zA-Z0-9-]+$/.test(login)||login.length>100)throw new Error('Invalid authenticated GitHub login')
+  return {viewer,login}
+}
+/** The newest assignment of one issue to the viewer, or null unless the issue is open and still assigned to them. */
+async function readAssignment(api:GithubApi,root:string,number:number,viewer:number):Promise<Pick<AutomationEvent,'version'|'actorId'|'at'>&{issue:Record<string,unknown>}|null> {
+  const events=await pages(api,`${root}/issues/${number}/events?per_page=100`)
+  const assignments=events.filter(e=>e.event==='assigned'&&e.assignee&&object(e.assignee).id===viewer)
+  const event=assignments.reduce<Record<string,unknown>|null>((latest,next)=>!latest||id(next.id)>id(latest.id)?next:latest,null)
+  if(!event)return null
+  const issue=object(await api(`${root}/issues/${number}`))
+  if(issue.state!=='open'||issue.pull_request||!Array.isArray(issue.assignees)||!issue.assignees.some(a=>object(a).id===viewer))return null
+  return {version:hash([event.id]),actorId:id(object(event.actor).id),at:at(event.created_at),issue}
+}
+/**
+ * Whether the assignment that started a launch still stands, asked once its worktree exists. The default branch must keep its
+ * name, but its commit is not read: other work merges while a launch prepares, and that is no reason to give this one up.
+ */
+export async function assignmentStillCurrent(api:GithubApi,repository:string,event:AutomationEvent):Promise<boolean> {
+  const prefix=`github/${repository.toLowerCase()}/issue/`
+  if(!validGithubRepository(repository)||!event.key.startsWith(prefix))return false
+  const root=`repos/${repository}`,number=id(Number(event.key.slice(prefix.length)))
+  if(object(await api(root)).default_branch!==event.branch)return false
+  const found=await readAssignment(api,root,number,(await readViewer(api)).viewer)
+  return found?.version===event.version&&found.actorId===event.actorId
+}
 /**
  * Current eligible evidence only; assignment history is rechecked against the current open issue. `expected` gives the keys of
  * pull requests whose absence would count as closed.
@@ -77,22 +104,17 @@ export async function readAutomationEvents(api:GithubApi,repository:string,templ
   if(template==='opened-pr')return openPullRequests(await listPullRequests(api,root,repository,expected),repository,head,branch)
   const result:AutomationEvent[]=[]
   if(template==='assigned-issue') {
-    const account=object(await api('user')),viewer=id(account.id),login=str(account.login)
-    if(!/^[a-zA-Z0-9-]+$/.test(login)||login.length>100)throw new Error('Invalid authenticated GitHub login')
+    const {viewer,login}=await readViewer(api)
     // Repository history grows without bound. Inspect only currently open assigned issues and their own events.
     const candidates=await pages(api,`${root}/issues?assignee=${encodeURIComponent(login)}&state=open&per_page=100`)
     const numbers=[...new Set(candidates.filter(issue=>!issue.pull_request).map(issue=>id(issue.number)))]
     if(numbers.length>30)throw new Error('More than thirty current assigned issues; narrow the repository source')
     for(const number of numbers){
-      const events=await pages(api,`${root}/issues/${number}/events?per_page=100`)
-      const assignments=events.filter(e=>e.event==='assigned'&&e.assignee&&object(e.assignee).id===viewer)
-      const event=assignments.reduce<Record<string,unknown>|null>((latest,next)=>!latest||id(next.id)>id(latest.id)?next:latest,null)
-      if(!event)continue
-      const issue=object(await api(`${root}/issues/${number}`))
-      if(issue.state!=='open'||issue.pull_request||!Array.isArray(issue.assignees)||!issue.assignees.some(a=>object(a).id===viewer))continue
-      const actor=id(object(event.actor).id),title=str(issue.title),body=typeof issue.body==='string'?issue.body:''
-      result.push({key:`github/${repository.toLowerCase()}/issue/${number}`,version:hash([event.id]),actorId:actor,
-        at:at(event.created_at),title:`Investigate issue #${number}`,body:`Issue #${number}: ${title}\n${body.slice(0,5000)}`,head,branch})
+      const assignment=await readAssignment(api,root,number,viewer)
+      if(!assignment)continue
+      const {issue,...found}=assignment,title=str(issue.title),body=typeof issue.body==='string'?issue.body:''
+      result.push({key:`github/${repository.toLowerCase()}/issue/${number}`,...found,
+        title:`Investigate issue #${number}`,body:`Issue #${number}: ${title}\n${body.slice(0,5000)}`,head,branch})
     }
   }else {
     const checks=await pages(api,`${root}/commits/${head}/check-runs?per_page=100`,'check_runs')

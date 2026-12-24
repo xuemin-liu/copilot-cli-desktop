@@ -55,11 +55,11 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
 import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
-import { isRuleProblem, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
+import { isRuleProblem, prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
-import { AUTOMATION_TEMPLATES, investigationText, readAutomationEvents, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
+import { assignmentStillCurrent, AUTOMATION_TEMPLATES, investigationText, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
@@ -190,7 +190,7 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { CheckpointStore, clearCheckpointFolder } from './checkpoint-store.js'
 import { TurnCheckpoints } from './turn-checkpoints.js'
 import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-target.js'
-import { GitTrustStore, scanRepoConfig } from './git-trust.js'
+import { GitTrustStore } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
 import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
@@ -335,7 +335,7 @@ import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
-import { inspectSessionWorktree, listLinkedWorktrees, projectRepository, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
+import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
 import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
@@ -1827,14 +1827,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
           urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected origin destination')
     }
   }
-  // Trust is granted per checkout. A new worktree has no approval for shared Git settings,
-  // even if the person already reviewed those settings in the main checkout.
-  const shared = await projectRepository(profile.path).then(repo => repo
-    ? scanRepoConfig(runner, repo.root, undefined, undefined, 'shared') : null).catch(() => null)
-  if (!shared) throw new AutomationLaunchRefused('Cannot check the shared Git settings for this project')
-  if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
-  try { await verify(profile.path, event.branch) }
-  catch { throw new AutomationLaunchRefused('Check Git trust, one fetch and one push URL on origin, and the clean, current default branch') }
+  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }).catch(error => { throw ruleRefused(error) })
   if (cli === 'codex') {
     const args = await otherCliResolution(cli, true)
       .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
@@ -1866,7 +1859,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     const branch = worktreeNameFor(title)
     const path = await createOtherCliWorktree(branch, {
       cwd:profile.path, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
-    }, gitTrustStore())
+    }, gitTrustStore(), start)
     pending.path=path
     let consumed = false
     const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
@@ -1880,9 +1873,8 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
       if (linked?.branch !== branch) throw new Error('Issue branch changed')
       await verify(cwd, branch)
     }
-    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template)
-    if (!events.some(e => e.key===event.key && e.version===event.version && e.actorId===event.actorId && e.head===event.head && e.branch===event.branch))
-      throw new Error('Issue assignment or base changed')
+    // The default branch may have moved on by now. The deliver-pr skill brings in what it needs before merging.
+    if (!await assignmentStillCurrent(await githubCliApi(app.getPath('userData')), repository, event)) throw new Error('Issue assignment changed')
     await createSessionTab(profile, 'new', null, [], null, title, {
       ...(cli==='copilot'?{}:{cli}), scheduledSpawn, issueDelivery:true, worktreePath:path, authorizeAutomatic:current, checkSwitch,
     },null,null,id=>{pending.tabId=id})
@@ -2077,15 +2069,14 @@ async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,au
   if(versionRefusal)throw new AutomationLaunchRefused(versionRefusal)
   if(!profile||profile.wsl||!runner||!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Project is unavailable for automatic work; open its settings before retrying')
   const snapshot={repository:rule.repository,headRepository:rule.repository,branch:event.branch,head:event.head,base:event.head,open:true,checks:'absent' as const,feedback:[]}
-  try{await verifyWorkflowCheckout(profile.path,snapshot,runner,gitTrustStore())}
-  catch{throw new AutomationLaunchRefused('Reconcile the project checkout with the clean, current default branch and review its Git settings before retrying')}
+  const {start}=await prepareRuleBase(profile.path,runner,gitTrustStore(),{repository:rule.repository,head:event.head,branch:event.branch}).catch(error=>{throw ruleRefused(error)})
   if(!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Automatic work was paused before creation; resume before retrying')
   if(copilotBeingReplaced)throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   const pending=beginAutomaticLaunch(rule.projectId)
   let createdTab:string|null=null
   try {
     await createSessionTab({...profile,launch:{...profile.launch,worktree:true}},'new',null,[],null,event.title,
-      {authorizeAutomatic:authorized},'read-only',null,id=>{createdTab=id;pending.tabId=id})
+      {authorizeAutomatic:authorized,worktreeStart:start},'read-only',null,id=>{createdTab=id;pending.tabId=id})
     const tabId=createdTab as string|null
     if(!tabId)throw new Error('No session was created')
     const session=managedTabs.get(tabId)?.session
@@ -4674,6 +4665,8 @@ async function startSessionTab(
   sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; issueDelivery?: true; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
     newWorktree?: true
+    /** Copilot's own new worktree, for a rule: the commit it starts from instead of the project's `HEAD`. */
+    worktreeStart?: string
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
     wslFiles?: WslLaunchFiles
@@ -4824,6 +4817,7 @@ async function startSessionTab(
       closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
       toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
       spawnPty: sideOptions.scheduledSpawn ?? spawnNodePty,
+      ...(sideOptions.worktreeStart ? { worktreeStart: sideOptions.worktreeStart } : {}),
       worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
       sessionId: deterministicSessionId,
       discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,

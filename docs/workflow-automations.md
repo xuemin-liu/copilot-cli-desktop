@@ -24,6 +24,21 @@ Older delivery rules keep requiring separate approval. To change one, edit the r
 in Preview. Enable Automatic again if desired. Edits apply to future starts. Existing sessions keep their original
 instructions, and preview history shows the merge policy for each entry.
 
+**Starting point.** Every issue delivery starts from the default-branch commit GitHub reports at that moment. If the project
+does not have it yet, Desktop fetches that branch first, so nobody has to pull. The fetch updates only
+`refs/remotes/origin/<default branch>`. Your own checkout is not used or changed: it can be behind, have unsaved work or be on
+another branch. If the commit cannot be fetched, nothing starts and nothing older is used instead. Read-only investigations of
+issues and failed checks start the same way.
+
+Before a worktree is made, Desktop checks reviewed Git settings, that no shared Git setting would need approval in the new
+worktree, and one fetch and one push URL that both match the rule. A refused start is refunded and the preview shows the
+reason. In Automatic, it is tried again every two minutes.
+
+**When the default branch moves later.** Other work can merge while a session runs. If its pull request then conflicts, or
+the repository requires up-to-date branches, the session merges the default branch into its own branch, resolves the conflict,
+tests again and returns to review. It never rebases or force-pushes. If the right resolution is unclear, or the default
+branch's history was rewritten, it stops and asks you. These are instructions in the **deliver-pr** skill.
+
 ## Pull request reviews
 
 Choose **New pull request opened** to start one review of each new pull request with the bundled **review-pr** skill.
@@ -65,7 +80,7 @@ starts a new baseline too: pull requests already open by then are skipped, so ru
 want reviewed. A pull request that Desktop sees close or become a draft while its worktree is made does not start either,
 and shows as Uncertain with its worktree name.
 
-**Starting point.** Desktop fetches nothing. It uses GitHub's current default-branch commit if the project has it, or else
+**Starting point.** For a review, Desktop fetches nothing. It uses GitHub's current default-branch commit if the project has it, or else
 the newest one the project fetched.
 
 **In WSL**, the session runs in Linux and posts as the account signed in to Linux `gh`. Watching for pull requests uses
@@ -101,7 +116,8 @@ ends; review the session and explicitly complete/end the task. An idle worker is
 Follow-ups to an existing task retain that task's original permissions instead.
 
 Before any launch, Desktop checks the configured project/launch fingerprint, current event version and allowed actor,
-and verifies a clean local checkout of the repository's current default branch/head through the Git panel's trust checks.
+and checks the project through the Git panel's trust checks. It has the repository's current default-branch commit fetched
+if it is missing (see [Issue delivery](#issue-delivery)).
 It persists a source ownership reservation before creating a session or worktree, then commits a journal delivery before
 typing into the positively verified recipient's idle, empty, quiet prompt. The dedicated checkout's head is verified again.
 Source text is untrusted context, not authority to change rules or scope. Restricted launches require tested CLI 1.0.105
