@@ -680,6 +680,56 @@ async function writeRollout(root: string, time: number, id: string, text: string
   await writeFile(join(folder, `rollout-test-${id}.jsonl`), text)
 }
 
+test('a saved Codex session keeps its folder even when the full header is too large for discovery', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'sessions')
+  const now = Date.now()
+  const discovery = new CodexSessionDiscovery({ root, cwd: home, now: () => now, claim: () => true })
+  await discovery.ready()
+  const payload = { id: ID, cwd: home, base_instructions: { text: 'x'.repeat(270_000) } }
+  await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload }) + '\n')
+  assert.equal(await codexSessionCwd(ID, { CODEX_HOME: home }), home)
+  assert.equal(await discovery.check(), null)
+})
+
+test('Codex discovery waits for a complete header and never claims the guardian before its user', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const now = Date.now()
+  const candidates: string[] = []
+  const discovery = new CodexSessionDiscovery({
+    root, cwd: root, now: () => now,
+    mayClaim: async id => { candidates.push(id); return true },
+    claim: id => { assert.equal(id, ID); return true },
+  })
+  await discovery.ready()
+  const guardian = JSON.stringify({ type: 'session_meta', payload: {
+    cwd: root, id: OTHER_ID, base_instructions: 'x'.repeat(20_000),
+    session_id: ID, parent_thread_id: ID, source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review',
+  } })
+  await writeRollout(root, now, OTHER_ID, guardian.slice(0, 12_000))
+  assert.equal(await discovery.check(), null)
+  await writeRollout(root, now, OTHER_ID, guardian + '\n' + rollout(OTHER_ID, root))
+  assert.equal(await discovery.check(), null)
+  assert.deepEqual(candidates, [])
+  await writeRollout(root, now, ID, rollout(ID, root))
+  assert.equal(await discovery.check(), ID)
+  assert.deepEqual(candidates, [ID])
+})
+
+test('Codex discovery ignores an exec rollout even before a switch returns its ID', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const now = Date.now()
+  const discovery = new CodexSessionDiscovery({ root, cwd: root, claim: () => true })
+  await discovery.ready()
+  await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload: { cwd: root, id: ID, source: 'exec' } }) + '\n')
+  assert.equal(await discovery.check(), null)
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, root))
+  assert.equal(await discovery.check(), OTHER_ID)
+})
+
 test('Codex polling finds a delayed first write in the launch folder without searching intervening days', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -943,6 +993,26 @@ test('codexAcceptsMcpOverride asks Codex itself, in the tab folder, whether the 
   assert.deepEqual(calls, [{ argv: ['C:/codex/codex.exe', ...override, 'mcp', 'get', 'copilot-meeting'], cwd: 'D:/repo' }])
   // A stdio entry of the person's own plus a url: "failed to load bootstrap configuration", so the tab keeps that entry.
   assert.equal(await codexAcceptsMcpOverride(launch, override, 'copilot-meeting', 'D:/repo', { env: {}, execFile: async () => { throw Object.assign(new Error('exit 1'), { stderr: 'url is not supported for stdio' }) } }), false)
+})
+
+test('issue delivery requires an enabled Codex meeting endpoint and host tools in the launch folder', async () => {
+  const launch = { command: 'codex', prefixArgs: [], pathAdditions: [] }
+  const name = 'copilot-meeting'
+  const url = 'http://127.0.0.1:1/mcp?tab=x'
+  const overrides = ['-c', 'mcp_servers.' + name + '.url=' + url]
+  const config = { name, enabled: true, transport: { type: 'streamable_http', url } }
+  const probe = (output: unknown) => codexAcceptsMcpOverride(launch, overrides, name, 'D:/repo', {
+    env: {}, requiredMeetingUrl: url, execFile: async (_, args, options) => {
+      assert.deepEqual(args, [...overrides, 'mcp', 'get', name, '--json'])
+      assert.equal(options.cwd, 'D:/repo')
+      if (output instanceof Error) throw output
+      return { stdout: JSON.stringify(output), stderr: '' }
+    },
+  })
+  assert.equal(await probe(config), true)
+  for (const incompatible of [{ ...config, enabled: false }, new Error('url is not supported for stdio'),
+    { ...config, transport: { ...config.transport, url: url + 'y' } }, { ...config, disabled_tools: ['meeting_start'] },
+    { ...config, enabled_tools: ['meeting_start'] }, null]) assert.equal(await probe(incompatible), false)
 })
 
 function writeAntigravitySummary(

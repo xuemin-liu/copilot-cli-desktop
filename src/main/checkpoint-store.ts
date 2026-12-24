@@ -212,6 +212,11 @@ export class CheckpointStore {
   private readonly runner: GitRunner
   private readonly now: () => number
   private readonly queues = new Map<string, Promise<unknown>>()
+  private cleanupSequence = 0
+  private readonly lastCleanup = new Map<string, number>()
+
+  /** At prompt time even the worktree may still be unknown. Compare only its store once resolved. */
+  cleanupToken(): number { return this.cleanupSequence }
 
   constructor(options: CheckpointStoreOptions) {
     if (!hostPath.isAbsolute(options.root)) throw new Error('The checkpoint folder must be absolute')
@@ -422,7 +427,7 @@ export class CheckpointStore {
    * again after the last file was read, just before the snapshot is saved; a true answer records nothing. After a
    * turn's end snapshot the store's turn caps are enforced, so they hold while the app stays open.
    */
-  capture(worktreeRoot: string, sessionId: string, turn: number, phase: CheckpointPhase, options: { gate?: () => Promise<string | null>; skip?: () => boolean } = {}): Promise<CheckpointCapture | null> {
+  capture(worktreeRoot: string, sessionId: string, turn: number, phase: CheckpointPhase, options: { gate?: () => Promise<string | null>; skip?: () => boolean; cleanupToken?: number } = {}): Promise<CheckpointCapture | null> {
     const store = this.storeDirectory(worktreeRoot)
     return this.queued(store, async () => {
       if (options.skip?.()) return null
@@ -435,6 +440,9 @@ export class CheckpointStore {
       try {
         const refused = await options.gate?.()
         if (refused) throw new CheckpointRefused(refused)
+        if (phase === 'before' && options.cleanupToken !== undefined && (this.lastCleanup.get(store) ?? 0) > options.cleanupToken) {
+          throw new CheckpointRefused('Checkpoint cleanup delayed the start snapshot, so some edits may be missing')
+        }
         await this.ensureShadow(store, controller.signal)
         const eligible = await this.eligiblePaths(worktreeRoot, controller.signal)
         const tree = await this.stage(store, worktreeRoot, eligible.paths, controller.signal)
@@ -615,74 +623,81 @@ export class CheckpointStore {
    * reclaims space and checks the size cap once enough turns were dropped or have ended since the last time.
    */
   private async pruneStore(name: string, store: string, options: PruneOptions, report: PruneReport, full: boolean): Promise<void> {
-    report.stores++
-    if (full) report.bytesBefore += await folderBytes(store)
-    const meta = await this.readMeta(store, null)
-    if (full) {
-      const worktreeThere = meta.worktree !== '' && await stat(meta.worktree).then(entry => entry.isDirectory(), () => false)
-      if (!worktreeThere) { await this.removeStore(name); report.deletedStores++; return }
-    }
-    const removed: Array<{ sessionId: string; n: number }> = []
-    let forgotten = 0
-    const drop = (sessionId: string, turns: CheckpointTurn[]): void => { for (const turn of turns) removed.push({ sessionId, n: turn.n }) }
-    const cutoff = this.now() - this.limits.maxAgeMs
-    for (const [sessionId, session] of Object.entries(meta.sessions)) {
-      if (!(await options.sessionExists(sessionId))) { drop(sessionId, session.turns); delete meta.sessions[sessionId]; continue }
-      const keep = session.turns.filter(turn => turn.state === 'open' || turn.startedAt >= cutoff).slice(-this.limits.maxTurnsPerSession)
-      drop(sessionId, session.turns.filter(turn => !keep.includes(turn)))
-      session.turns = keep
-      if (keep.length === 0) delete meta.sessions[sessionId]
-    }
-    const dropOldest = (count: number): number => {
-      const all = Object.entries(meta.sessions).flatMap(([sessionId, session]) => session.turns.filter(turn => turn.state !== 'open').map(turn => ({ sessionId, turn })))
-        .sort((left, right) => left.turn.startedAt - right.turn.startedAt).slice(0, Math.max(0, count))
-      for (const { sessionId, turn } of all) {
-        const session = meta.sessions[sessionId]!
-        session.turns = session.turns.filter(candidate => candidate !== turn)
-        if (session.turns.length === 0) delete meta.sessions[sessionId]
-        removed.push({ sessionId, n: turn.n })
+    let heavy = full
+    try {
+      report.stores++
+      if (full) report.bytesBefore += await folderBytes(store)
+      const meta = await this.readMeta(store, null)
+      if (full) {
+        const worktreeThere = meta.worktree !== '' && await stat(meta.worktree).then(entry => entry.isDirectory(), () => false)
+        if (!worktreeThere) { await this.removeStore(name); report.deletedStores++; return }
       }
-      return all.length
+      const removed: Array<{ sessionId: string; n: number }> = []
+      let forgotten = 0
+      const drop = (sessionId: string, turns: CheckpointTurn[]): void => { for (const turn of turns) removed.push({ sessionId, n: turn.n }) }
+      const cutoff = this.now() - this.limits.maxAgeMs
+      for (const [sessionId, session] of Object.entries(meta.sessions)) {
+        if (!(await options.sessionExists(sessionId))) { drop(sessionId, session.turns); delete meta.sessions[sessionId]; continue }
+        const keep = session.turns.filter(turn => turn.state === 'open' || turn.startedAt >= cutoff).slice(-this.limits.maxTurnsPerSession)
+        drop(sessionId, session.turns.filter(turn => !keep.includes(turn)))
+        session.turns = keep
+        if (keep.length === 0) delete meta.sessions[sessionId]
+      }
+      const dropOldest = (count: number): number => {
+        const all = Object.entries(meta.sessions).flatMap(([sessionId, session]) => session.turns.filter(turn => turn.state !== 'open').map(turn => ({ sessionId, turn })))
+          .sort((left, right) => left.turn.startedAt - right.turn.startedAt).slice(0, Math.max(0, count))
+        for (const { sessionId, turn } of all) {
+          const session = meta.sessions[sessionId]!
+          session.turns = session.turns.filter(candidate => candidate !== turn)
+          if (session.turns.length === 0) delete meta.sessions[sessionId]
+          removed.push({ sessionId, n: turn.n })
+        }
+        return all.length
+      }
+      const count = (): number => Object.values(meta.sessions).reduce((sum, session) => sum + session.turns.length, 0)
+      dropOldest(count() - this.limits.maxTurnsPerStore)
+      const hasShadow = await stat(hostPath.join(this.gitDirectory(store), 'HEAD')).then(() => true, () => false)
+      /** Dropped turns stop being reachable. Their bytes stay until the next reclaim. */
+      const forget = async (): Promise<void> => {
+        const fresh = removed.slice(forgotten)
+        forgotten = removed.length
+        meta.unreclaimed = (meta.unreclaimed ?? 0) + fresh.length
+        const refs = fresh.flatMap(({ sessionId, n }) => (['before', 'after'] as const).map(phase => `delete ${checkpointRef(sessionId, n, phase)}\n`))
+        if (refs.length > 0 && hasShadow) await this.shadow(store, null, ['update-ref', '--stdin'], { stdin: refs.join('') })
+        // The newest tree stays reusable only while a kept turn still points at its commit.
+        const kept = new Set(Object.values(meta.sessions).flatMap(session => session.turns.flatMap(turn => [turn.before?.commit, turn.after?.commit])))
+        if (!meta.lastCommit || !kept.has(meta.lastCommit)) { meta.lastTree = null; meta.lastCommit = null }
+        await this.writeMeta(store, meta)
+      }
+      const reclaim = async (): Promise<number> => {
+        await forget()
+        if (hasShadow) await this.shadow(store, null, ['gc', '--prune=now', '--quiet'], { timeoutMs: 300_000 })
+        meta.unreclaimed = 0
+        meta.turnsSinceReclaim = 0
+        await this.writeMeta(store, meta)
+        return folderBytes(store)
+      }
+      if (!full) {
+        meta.turnsSinceReclaim = (meta.turnsSinceReclaim ?? 0) + 1
+        await forget()
+        if ((meta.unreclaimed ?? 0) < RECLAIM_AFTER_DROPPED_TURNS && meta.turnsSinceReclaim < RECLAIM_AFTER_TURNS) { report.removedTurns += removed.length; return }
+      }
+      heavy = true
+      let bytes = await reclaim()
+      for (let round = 0; bytes > this.limits.maxStoreBytes && count() > 0 && round < 8; round++) {
+        // Open turns are never dropped: with only those left there is nothing more to give back.
+        if (dropOldest(Math.max(1, Math.ceil(count() / 2))) === 0) break
+        bytes = await reclaim()
+      }
+      report.removedTurns += removed.length
+      // A store with a turn still running keeps its start snapshot, whatever its size.
+      const running = Object.values(meta.sessions).some(session => session.turns.some(turn => turn.state === 'open'))
+      if (!running && (count() === 0 || bytes > this.limits.maxStoreBytes)) { await this.removeStore(name); report.deletedStores++; return }
+      report.bytesAfter += bytes
+    } finally {
+      // Even a failed cleanup or a removed store held up every start waiting behind it.
+      if (heavy) this.lastCleanup.set(store, ++this.cleanupSequence)
     }
-    const count = (): number => Object.values(meta.sessions).reduce((sum, session) => sum + session.turns.length, 0)
-    dropOldest(count() - this.limits.maxTurnsPerStore)
-    const hasShadow = await stat(hostPath.join(this.gitDirectory(store), 'HEAD')).then(() => true, () => false)
-    /** Dropped turns stop being reachable. Their bytes stay until the next reclaim. */
-    const forget = async (): Promise<void> => {
-      const fresh = removed.slice(forgotten)
-      forgotten = removed.length
-      meta.unreclaimed = (meta.unreclaimed ?? 0) + fresh.length
-      const refs = fresh.flatMap(({ sessionId, n }) => (['before', 'after'] as const).map(phase => `delete ${checkpointRef(sessionId, n, phase)}\n`))
-      if (refs.length > 0 && hasShadow) await this.shadow(store, null, ['update-ref', '--stdin'], { stdin: refs.join('') })
-      // The newest tree stays reusable only while a kept turn still points at its commit.
-      const kept = new Set(Object.values(meta.sessions).flatMap(session => session.turns.flatMap(turn => [turn.before?.commit, turn.after?.commit])))
-      if (!meta.lastCommit || !kept.has(meta.lastCommit)) { meta.lastTree = null; meta.lastCommit = null }
-      await this.writeMeta(store, meta)
-    }
-    const reclaim = async (): Promise<number> => {
-      await forget()
-      if (hasShadow) await this.shadow(store, null, ['gc', '--prune=now', '--quiet'], { timeoutMs: 300_000 })
-      meta.unreclaimed = 0
-      meta.turnsSinceReclaim = 0
-      await this.writeMeta(store, meta)
-      return folderBytes(store)
-    }
-    if (!full) {
-      meta.turnsSinceReclaim = (meta.turnsSinceReclaim ?? 0) + 1
-      await forget()
-      if ((meta.unreclaimed ?? 0) < RECLAIM_AFTER_DROPPED_TURNS && meta.turnsSinceReclaim < RECLAIM_AFTER_TURNS) { report.removedTurns += removed.length; return }
-    }
-    let bytes = await reclaim()
-    for (let round = 0; bytes > this.limits.maxStoreBytes && count() > 0 && round < 8; round++) {
-      // Open turns are never dropped: with only those left there is nothing more to give back.
-      if (dropOldest(Math.max(1, Math.ceil(count() / 2))) === 0) break
-      bytes = await reclaim()
-    }
-    report.removedTurns += removed.length
-    // A store with a turn still running keeps its start snapshot, whatever its size.
-    const running = Object.values(meta.sessions).some(session => session.turns.some(turn => turn.state === 'open'))
-    if (!running && (count() === 0 || bytes > this.limits.maxStoreBytes)) { await this.removeStore(name); report.deletedStores++; return }
-    report.bytesAfter += bytes
   }
 }
 

@@ -157,7 +157,7 @@ if (!process.versions.electron) {
       response.setHeader('content-type', 'text/html')
       response.end('<!doctype html><button id="outside">Foreign outside</button><dialog><button id="inside">Foreign inside</button></dialog><script>document.querySelector("dialog").showModal()</script>')
     })
-    await Promise.all([new Promise(accept => site.listen(0, accept)), new Promise(accept => foreignModalSite.listen(0, accept))])
+    await Promise.all([new Promise(accept => site.listen(0, '127.0.0.1', accept)), new Promise(accept => foreignModalSite.listen(0, '127.0.0.1', accept))])
     const url = `http://127.0.0.1:${site.address().port}/`
     const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
     await window.loadURL('data:text/html,<title>Browser outcomes fixture</title>')
@@ -345,6 +345,91 @@ if (!process.versions.electron) {
       assert.equal(cleared.status, 'passed', JSON.stringify(cleared))
       assert.deepEqual([cleared.steps[0].status, cleared.steps[0].delivery], ['passed', 'delivered'])
       results.emptyFillRemovesField = true
+
+      const fillPage = webContents.fromId(await fresh())
+      const vanish = (await browserCommand(['test-targets'])).targets.find(target => target.selector === '#vanish')
+      assert.ok(vanish?.ref)
+      const byRef = await execute([{ action: 'fill', targetRef: vanish.ref, value: '' }, { action: 'assert', selector: '#vanish', condition: 'hidden' }])
+      assert.equal(byRef.status, 'passed', JSON.stringify(byRef))
+      await fillPage.executeJavaScript(`(() => {
+        document.body.innerHTML = '<input id="replace" value="old text"><input id="short" maxlength="3"><input id="blocked" value="original-private"><input id="email" type="email" value="old@example.test"><textarea id="multi">draft</textarea><div id="host"></div>'
+        const field = document.querySelector('#replace')
+        field.onfocus = () => field.setSelectionRange(3, 3)
+        field.onkeydown = event => { if (event.key.toLowerCase() === 'a') event.preventDefault() }
+        field.oninput = () => { if (field.value === 'new') alert('Updated') }
+        const blocked = document.querySelector('#blocked')
+        blocked.onbeforeinput = event => {
+          if (event.inputType.startsWith('delete')) event.preventDefault()
+          else blocked.dataset.inserted = 'yes'
+        }
+        document.querySelector('#host').attachShadow({mode:'open'}).innerHTML = '<div id="rich" contenteditable>old <b>text</b></div>'
+        document.body.insertAdjacentHTML('beforeend', '<div id="paragraph" contenteditable><p>old</p></div><div id="list" contenteditable><ul><li>old</li></ul></div><div id="styled" style="text-transform:uppercase" contenteditable>old</div>')
+      })()`)
+      const fill = (selector, value, extra) => ({ action: 'fill', selector, value, ...extra })
+      const visibleField = { action: 'assert', selector: '#replace', condition: 'visible' }
+      const replaced = await execute([fill('#replace', 'new', { dialog: { accept: true, message: 'Updated' } }),
+        fill('#email', 'new@example.test'), fill('#multi', 'two\nlines'), fill('#rich', 'rich text'), fill('#rich', ''), visibleField])
+      assert.equal(replaced.status, 'passed', JSON.stringify(replaced))
+      assert.equal(await fillPage.executeJavaScript("document.querySelector('#replace').value"), 'new')
+      const multiline = await execute([fill('#multi', 'two\r\nlines'), fill('#paragraph', 'new'), fill('#paragraph', ''),
+        fill('#list', 'new'), fill('#list', ''), fill('#styled', 'mixed Case'), fill('#rich', 'new\n'),
+        fill('#rich', 'a  b'), fill('#rich', 'a\n\nb'), fill('#rich', 'two\r\nlines'), visibleField])
+      assert.equal(multiline.status, 'passed', JSON.stringify(multiline))
+      assert.equal(await fillPage.executeJavaScript("document.querySelector('#styled').textContent"), 'mixed Case')
+      await fillPage.executeJavaScript(`(() => {
+        document.body.insertAdjacentHTML('beforeend', '<div id="lines" contenteditable>old<!--anchor--></div><div id="semantic" contenteditable><header>old</header></div><div id="indent" contenteditable>\\n  <p>old</p>\\n</div><div id="pre" contenteditable style="white-space:pre">old</div>')
+      })()`)
+      const visibleEditor = { action: 'assert', selector: '#semantic', condition: 'visible' }
+      const lines = await execute([fill('#indent', 'new'), fill('#indent', ''), fill('#lines', 'new'), fill('#lines', ''),
+        fill('#lines', '\nb'), fill('#lines', '\n\nb'), fill('#lines', '\n'), fill('#semantic', 'a\nb'), fill('#pre', '  pre  '), visibleEditor])
+      assert.equal(lines.status, 'passed', JSON.stringify(lines))
+      // Turn two leading newlines into one, and split a single line in two. Neither should verify.
+      await fillPage.executeJavaScript(`(() => {
+        const change = (id, html) => {
+          document.querySelector(id).oninput = event => { if (event.target.textContent) event.target.innerHTML = html }
+        }
+        change('#lines', '<br><div>b</div>')
+        change('#semantic', '<header>a</header><header>b</header>')
+      })()`)
+      for (const edit of [fill('#lines', '\n\nb'), fill('#semantic', 'ab')]) {
+        const changed = await execute([edit, visibleEditor])
+        assert.deepEqual([changed.steps[0].status, changed.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(changed))
+      }
+      for (const value of ['', 'new']) {
+        const stopped = await execute([fill('#blocked', value), visibleField])
+        assert.equal(stopped.status, 'failed', JSON.stringify(stopped))
+        assert.doesNotMatch(JSON.stringify(stopped), /original-private/)
+        assert.equal(await fillPage.executeJavaScript("document.querySelector('#blocked').hasAttribute('data-inserted')"), false)
+      }
+      const truncated = await execute([fill('#short', 'longer'), visibleField])
+      assert.deepEqual([truncated.steps[0].status, truncated.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(truncated))
+      await fillPage.executeJavaScript(`(() => {
+        document.body.insertAdjacentHTML('beforeend', '<input id="box" value="old"><input id="other" value="other"><div id="formatted" contenteditable>old</div>')
+        const other = document.querySelector('#other')
+        other.oninput = () => { other.dataset.edited = 'yes' }
+        document.querySelector('#box').onselect = () => { other.focus(); other.select() }
+        document.querySelector('#formatted').oninput = event => {
+          if (event.inputType === 'insertText') event.target.innerHTML = '<strong>a<br></strong>b'
+        }
+      })()`)
+      for (const value of ['new', '']) {
+        // Recreate the input so both attempts start without a selection retained from the earlier focus change.
+        await fillPage.executeJavaScript(`(() => {
+          const box = document.querySelector('#box')
+          const fresh = box.cloneNode()
+          fresh.onselect = box.onselect
+          box.replaceWith(fresh)
+        })()`)
+        const redirected = await execute([fill('#box', value), visibleField])
+        assert.equal(redirected.status, 'failed', JSON.stringify(redirected))
+        assert.match(JSON.stringify(redirected), /Input focus changed/)
+        assert.deepEqual(await fillPage.executeJavaScript("['#box', '#other'].map(id => document.querySelector(id).value).concat(document.querySelector('#other').hasAttribute('data-edited'))"), ['old', 'other', false])
+      }
+      for (const [value, expected] of [['a\nb', 'passed'], ['ab', 'failed']]) {
+        const formatted = await execute([fill('#formatted', value), visibleField])
+        assert.equal(formatted.status, expected, JSON.stringify(formatted))
+      }
+      results.verifiedFill = true
 
       // A popup opened a moment after the click, while the wait runs.
       opener = await fresh()

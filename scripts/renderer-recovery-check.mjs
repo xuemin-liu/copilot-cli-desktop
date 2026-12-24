@@ -203,30 +203,39 @@ async function check(BrowserWindow, directory) {
   assert.equal(await ui(`${switchButton}.title`), 'Switch AI agent for Example')
   assert.equal(await ui(`${switchButton}.getAttribute('aria-haspopup')`), 'dialog')
   await click('.session-switch-agent')
-  await click('.switch-agent-dialog input[type=checkbox]')
+  assert.equal(await ui('document.querySelector(".switch-agent-dialog textarea")?.readOnly'), true)
   await click('.switch-agent-dialog .primary-button:enabled')
-  await until('!!window.rejectSwitch && document.querySelector(".switch-agent-dialog textarea:disabled")')
+  await until('!!window.rejectSwitch && document.querySelector(".switch-agent-dialog select:disabled")')
   const escape = () => {
     for (const type of ['keyDown', 'keyUp']) window.webContents.sendInputEvent({ type, keyCode: 'Escape' })
   }
+  // Wait for both real Escape presses to reach the pending dialog before settling the request.
+  await ui(`window.escapeCount = 0
+    window.addEventListener('keyup', e => { if (e.key === 'Escape') window.escapeCount++ }, true)`)
   escape()
   escape()
+  await until('window.escapeCount === 2')
   await ui('window.rejectSwitch(new Error("Switch failed"))')
   await until('document.querySelector(".switch-agent-dialog:modal [role=alert]")?.innerText.includes("Switch failed")')
-  // The same guard protects a clipboard retry after the new tab has already launched.
-  await ui(`window.copilotDesktop.switchSessionAgent = async () => ({ tabId: "new", copy: "failed" })
-    window.copilotDesktop.retryAgentSwitchCopy = () => new Promise((_, reject) => { window.rejectCopy = reject })
+  // A retry uses the same operation token and cannot be dismissed while opening.
+  await ui(`window.copilotDesktop.switchSessionAgent = token => {
+      if (!window.retryToken) {
+        window.retryToken = token
+        return Promise.resolve({ tabId: '', retry: true })
+      }
+      return new Promise((_, reject) => { if (token === window.retryToken) window.rejectRetry = reject })
+    }
     undefined`)
   await click('.switch-agent-dialog .input-dialog-actions button:last-child')
-  await click('.switch-agent-dialog input[type=checkbox]:enabled')
   await click('.switch-agent-dialog .primary-button:enabled')
-  await until('document.querySelector(".switch-agent-dialog .primary-button")?.innerText === "Retry copy"')
+  await until('document.querySelector(".switch-agent-dialog .primary-button")?.innerText === "Retry"')
   await click('.switch-agent-dialog .primary-button:enabled')
-  await until('!!window.rejectCopy && document.querySelector(".switch-agent-dialog textarea:disabled")')
+  await until('!!window.rejectRetry && document.querySelector(".switch-agent-dialog select:disabled")')
   escape()
   escape()
-  await ui('window.rejectCopy(new Error("Copy failed"))')
-  await until('document.querySelector(".switch-agent-dialog:modal .input-dialog-error")?.innerText.includes("Copy failed")')
+  await until('window.escapeCount === 4')
+  await ui('window.rejectRetry(new Error("Retry failed"))')
+  await until('document.querySelector(".switch-agent-dialog:modal .input-dialog-error")?.innerText.includes("Retry failed")')
   escape()
   await until('!document.querySelector(".switch-agent-dialog")')
   assert.deepEqual(await ui('errors'), [])

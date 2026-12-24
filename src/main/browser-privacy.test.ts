@@ -69,14 +69,247 @@ test('field scanning preserves nested fields and masks escaped or unfinished quo
   assert.equal(sanitizedText('safe="ordinary value"'), 'safe="ordinary value"')
 })
 
+test('Authorization, Proxy-Authorization, Cookie, and Set-Cookie headers redact whole values', () => {
+  const singleLines = [
+    ['Authorization: Basic dXNlcjpwYXNz', 'Authorization: [redacted]'],
+    ['Proxy-Authorization: Basic cHJveHk6c2VjcmV0', 'Proxy-Authorization: [redacted]'],
+    ['Authorization: Digest username="alice", realm="api", nonce="n1", response="deadbeef"', 'Authorization: [redacted]'],
+    ['Authorization: AWS4-HMAC-SHA256 Credential=AKIASECRET/20261222/us-east-1/s3/aws4_request, Signature=abcdef', 'Authorization: [redacted]'],
+    ['Cookie: a=1; sid=secret2; prefs={"u":"alice"}; extra=secret3', 'Cookie: [redacted]'],
+    ['Set-Cookie: sid=secret1; Path=/; HttpOnly; Secure; SameSite=Lax', 'Set-Cookie: [redacted]'],
+    ['document.cookie = a=1; b=secret2', 'document.cookie = [redacted]'],
+    ['Cookie: "a"=1; b=secret2', 'Cookie: [redacted]'],
+    ['Cookie: "a" =1; sid=secret2', 'Cookie: [redacted]'],
+    ['Cookie: "a=1" ; sid=secret2', 'Cookie: [redacted]'],
+    ['Cookie: "a=1", sid=secret2', 'Cookie: [redacted]'],
+    ["Error: invalid header 'Cookie: \"a=1\"; sid=secret2'", "Error: invalid header 'Cookie: [redacted]"],
+    ["Error: invalid header 'Cookie: \"a\"=1; b=secret2'", "Error: invalid header 'Cookie: [redacted]"],
+    ['Error: invalid header "Cookie: \'a=1\'; sid=secret2"', 'Error: invalid header "Cookie: [redacted]'],
+    ["Error: invalid header 'Cookie: \"a=1\", sid=secret2'", "Error: invalid header 'Cookie: [redacted]"],
+    ['Cookie: {"u":"alice"}; sid=secret2', 'Cookie: [redacted]'],
+    ['Cookie: 123=secret1; sid=secret2', 'Cookie: [redacted]'],
+    ['Authorization: true secret-token', 'Authorization: [redacted]'],
+    ['Cookie: sid="]exampleHidden"', 'Cookie: [redacted]'],
+    ['Set-Cookie: sid="}exampleHidden"; Path=/; HttpOnly', 'Set-Cookie: [redacted]'],
+    ['Cookie: prefs="]"; sid=exampleHidden', 'Cookie: [redacted]'],
+    ['Authorization: Digest username="]alice", response="exampleHidden"', 'Authorization: [redacted]'],
+  ] as const
+  for (const [input, expected] of singleLines) {
+    assert.equal(sanitizedText(input), expected, input)
+  }
+
+  // Multi-line LF and CRLF HTTP blocks redact sensitive headers and preserve non-sensitive headers.
+  const lfBlock = [
+    'GET /api HTTP/1.1',
+    'Host: example.test',
+    'Authorization: Basic dXNlcjpwYXNz',
+    'Proxy-Authorization: Basic cHJveHk6c2VjcmV0',
+    'Cookie: a=1; sid=secret2',
+    'Set-Cookie: sid=secret3; Path=/; HttpOnly',
+    'Accept: application/json',
+  ].join('\n')
+  assert.equal(sanitizedText(lfBlock), [
+    'GET /api HTTP/1.1',
+    'Host: example.test',
+    'Authorization: [redacted]',
+    'Proxy-Authorization: [redacted]',
+    'Cookie: [redacted]',
+    'Set-Cookie: [redacted]',
+    'Accept: application/json',
+  ].join('\n'))
+
+  const crlfBlock = lfBlock.replaceAll('\n', '\r\n')
+  assert.equal(sanitizedText(crlfBlock), sanitizedText(lfBlock).replaceAll('\n', '\r\n'))
+})
+
+test('whole-line header scanning preserves structured objects, query strings, and handles newline edge cases', () => {
+  // Structured JSON and JS object literals preserve sibling fields.
+  assert.equal(
+    sanitizedText('{"Authorization":"Basic dXNlcjpwYXNz","Accept":"application/json"}'),
+    '{"Authorization":[redacted],"Accept":"application/json"}',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: "a=1; b=secret", Accept: "text/html" }'),
+    '{ Cookie: [redacted], Accept: "text/html" }',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: "a=1; b=secret" }'),
+    '{ Cookie: [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('{\n  Cookie:\n    "a=1; b=secret",\n  Accept: "text/html"\n}'),
+    '{\n  Cookie:\n    [redacted],\n  Accept: "text/html"\n}',
+  )
+  assert.equal(
+    sanitizedText('{\n  "Authorization":\n    "Basic dXNlcjpwYXNz",\n  "Accept": "application/json"\n}'),
+    '{\n  "Authorization":\n    [redacted],\n  "Accept": "application/json"\n}',
+  )
+  // Non-string scalar and inline composite values in JSON/JS objects preserve sibling fields and redact following credentials.
+  assert.equal(
+    sanitizedText('{"Cookie":null,"Authorization":\n  "Basic dXNlcjpwYXNz"}'),
+    '{"Cookie":[redacted],"Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{ Authorization: null, password:\n  "mysecret" }'),
+    '{ Authorization: [redacted], password:\n  [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('{"Authorization":null,"Accept":"application/json"}'),
+    '{"Authorization":[redacted],"Accept":"application/json"}',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: null, Accept: "text/html" }'),
+    '{ Cookie: [redacted], Accept: "text/html" }',
+  )
+  assert.equal(
+    sanitizedText('{"headers":{"Authorization":null},"url":"/api/v1/user","status":401}'),
+    '{"headers":{"Authorization":[redacted]},"url":"/api/v1/user","status":401}',
+  )
+  assert.equal(
+    sanitizedText('{ Cookie: undefined, Authorization: false, status: 401 }'),
+    '{ Cookie: [redacted], Authorization: [redacted], status: 401 }',
+  )
+  assert.equal(
+    sanitizedText('{"Cookie":["a=secret1","b=secret2"],"Authorization":\n  "Basic dXNlcjpwYXNz"}'),
+    '{"Cookie":[redacted],"Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"Cookie":{"a":"secret1"},"Accept":"application/json"}'),
+    '{"Cookie":[redacted],"Accept":"application/json"}',
+  )
+  // Punctuated/spaced JSON sibling keys and headers embedded inside JSON string values preserve sibling boundaries.
+  assert.equal(
+    sanitizedText('{"Cookie":null,"http.status":401,"Authorization":\n  "Basic exampleHidden"}'),
+    '{"Cookie":[redacted],"http.status":401,"Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"Cookie":null,"request id":1,"password":\n  "mysecret"}'),
+    '{"Cookie":[redacted],"request id":1,"password":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Cookie: a=one; sid=secret2","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"Cookie: [redacted]","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Authorization: Digest username=\\"alice\\", response=\\"secret\\"","status":401}'),
+    '{"message":"Authorization: [redacted]","status":401}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Cookie: name=O\'Brien","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"Cookie: [redacted]","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Authorization: can\'t parse","Authorization":\n  "Basic dXNlcjpwYXNz"}'),
+    '{"message":"Authorization: [redacted]","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"Cookie:","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"Cookie:","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"message":"password:","Authorization":\n  "Basic exampleHidden"}'),
+    '{"message":"password:","Authorization":\n  [redacted]}',
+  )
+  assert.equal(
+    sanitizedText('{"logs":["ok","Cookie: a=1; sid=secret2"],"Authorization":\n  "Basic exampleHidden"}'),
+    '{"logs":["ok","Cookie: [redacted]"],"Authorization":\n  [redacted]}',
+  )
+  // Line breaks before sibling colons (LF and CRLF) and multiline composite header values.
+  for (const eol of ['\n', '\r\n']) {
+    assert.equal(
+      sanitizedText(`{"Cookie":null,"Authorization"${eol}  : "Basic exampleHidden"}`),
+      `{"Cookie":[redacted],"Authorization"${eol}  : [redacted]}`,
+    )
+    assert.equal(
+      sanitizedText(`{"message":"Cookie: a=1","password"${eol}  : "exampleHidden"}`),
+      `{"message":"Cookie: [redacted]","password"${eol}  : [redacted]}`,
+    )
+  }
+  assert.equal(
+    sanitizedText('{"Cookie":{"theme":"dark","session":\n  "exampleHidden"},"status":200}'),
+    '{"Cookie":[redacted],"status":200}',
+  )
+  assert.equal(
+    sanitizedText('{\n  "Set-Cookie": [\n    "sid=exampleHidden; HttpOnly",\n    "csrf=exampleHidden2; Path=/"\n  ],\n  "status": 200\n}'),
+    '{\n  "Set-Cookie": [redacted],\n  "status": 200\n}',
+  )
+  assert.equal(
+    sanitizedText('Cookie: {broken; sid=secret2\nHost: example.test\nBody: {"ok":true}'),
+    'Cookie: [redacted]\nHost: example.test\nBody: {"ok":true}',
+  )
+  // JavaScript identifier sibling keys ($id, Unicode café, numeric keys) preserve siblings and mask following secrets.
+  assert.equal(
+    sanitizedText('log: { Cookie: null, $id: 1, password:\n  "exampleHidden" }'),
+    'log: { Cookie: [redacted], $id: 1, password:\n  [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('log: { Cookie: null, café: 1, password:\n  "exampleHidden" }'),
+    'log: { Cookie: [redacted], café: 1, password:\n  [redacted] }',
+  )
+  assert.equal(
+    sanitizedText('log: { Cookie: null, 0: "ok", password:\n  "exampleHidden" }'),
+    'log: { Cookie: [redacted], 0: "ok", password:\n  [redacted] }',
+  )
+
+  // Empty header lines and newline handoffs (LF and CRLF, including compact headers without space after colon).
+  assert.equal(sanitizedText('Authorization:\nAccept: application/json'), 'Authorization:\nAccept: application/json')
+  assert.equal(sanitizedText('Authorization:\r\nAccept: application/json'), 'Authorization:\r\nAccept: application/json')
+  assert.equal(sanitizedText('Authorization:\n"Accept": "application/json"'), 'Authorization:\n"Accept": "application/json"')
+  assert.equal(sanitizedText('Authorization:\n"Cookie": "a=1; b=secret2"'), 'Authorization:\n"Cookie": [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\r\nAuthorization: [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\nAuthorization: Basic dXNlcjpwYXNz'), 'X-Api-Key:\nAuthorization: [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nAuthorization:Basic exampleHidden'), 'X-Api-Key:\r\nAuthorization:[redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nCookie:a=one; sid=exampleHidden'), 'X-Api-Key:\r\nCookie:[redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nSet-Cookie:sid=exampleHidden; Path=/'), 'X-Api-Key:\r\nSet-Cookie:[redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\nProxy-Authorization:Basic exampleHidden'), 'X-Api-Key:\r\nProxy-Authorization:[redacted]')
+
+  // Next-line values (including base64 = padding, folded headers, assignments, and colon values under generic fields).
+  assert.equal(sanitizedText('password:\n  MySecret123='), 'password:\n  [redacted]')
+  assert.equal(sanitizedText('X-Api-Key:\r\n  x4Auth9Pn6o='), 'X-Api-Key:\r\n  [redacted]')
+  assert.equal(sanitizedText('Authorization=\n  x4Auth9Pn6o='), 'Authorization=\n  [redacted]')
+  assert.equal(sanitizedText('Authorization:\n  dXNlcjpwYXNz'), 'Authorization:\n  [redacted]')
+  assert.equal(sanitizedText('Authorization=\n  dXNlcjpwYXNz'), 'Authorization=\n  [redacted]')
+  assert.equal(sanitizedText('Authorization:\n  user:secretpass'), 'Authorization:\n  [redacted]')
+  assert.equal(sanitizedText('password:\n  abc:secretdef'), 'password:\n  [redacted]')
+  assert.equal(sanitizedText('Cookie:\n  sid=abc; b=secret2'), 'Cookie:\n  [redacted]')
+  assert.equal(sanitizedText('Cookie:\n  session=abc; sid=secret2'), 'Cookie:\n  [redacted]')
+  assert.equal(sanitizedText('Cookie:\n  "a"=1; sid=secret2'), 'Cookie:\n  [redacted]')
+
+  // URL query parameters keep query boundaries instead of redacting the rest of the line.
+  const authUrl = sanitizedText('Request failed https://example.test/?authorization=secret&q=search at main.js:42')
+  assert.ok(!authUrl.includes('secret'), authUrl)
+  assert.ok(authUrl.includes('&q=search at main.js:42'), authUrl)
+  const cookieUrl = sanitizedText('Request failed https://example.test/?cookie=secret&q=search at main.js:42')
+  assert.ok(!cookieUrl.includes('secret'), cookieUrl)
+  assert.ok(cookieUrl.includes('&q=search at main.js:42'), cookieUrl)
+})
+
 test('input limits preserve redaction when cuts cross credentials and URL userinfo', () => {
   const padding = ' '.repeat(MAX_TELEMETRY_TEXT - 35)
   for (const tail of ['token="boundary-secret with spaces'.repeat(10), "password='boundary-secret with spaces".repeat(10),
-    'Bearer boundary-secret'.repeat(10), 'https://user:boundary-secret'.repeat(10) + '@example.test/',
+    'Bearer boundary-secret'.repeat(10), 'Authorization: Basic boundary-secret'.repeat(10),
+    'Cookie: a=1; sid=boundary-secret'.repeat(10), 'https://user:boundary-secret'.repeat(10) + '@example.test/',
     'https://example.test/?token=boundary-secret'.repeat(10)]) {
     const result = sanitizedText(padding + tail)
     assert.ok(result.length <= MAX_TELEMETRY_TEXT)
     assert.ok(!result.includes('boundary-secret'), result.slice(-100))
+  }
+  // Truncated multiline Cookie object (cutting either the closing brace or the following sibling key) and Set-Cookie array.
+  const objStart = '{"Cookie":{"theme":"dark","session":\n  "exampleHidden","prefs":"'
+  const objEnd = '"},"status":200}'
+  for (const totalLength of [MAX_TELEMETRY_TEXT, MAX_TELEMETRY_TEXT + 8, MAX_TELEMETRY_TEXT + 18]) {
+    const input = objStart + 'x'.repeat(totalLength - objStart.length - objEnd.length) + objEnd
+    const result = sanitizedText(input)
+    assert.ok(result.length <= MAX_TELEMETRY_TEXT)
+    assert.ok(!result.includes('exampleHidden'), `len=${totalLength}: ${result.slice(0, 120)}`)
+  }
+  const arrStart = '{\n  "Set-Cookie": [\n    "sid=exampleHidden; HttpOnly",\n    "'
+  const arrEnd = '"\n  ],\n  "status": 200\n}'
+  for (const totalLength of [MAX_TELEMETRY_TEXT, MAX_TELEMETRY_TEXT + 10, MAX_TELEMETRY_TEXT + 30]) {
+    const input = arrStart + 'x'.repeat(totalLength - arrStart.length - arrEnd.length) + arrEnd
+    const result = sanitizedText(input)
+    assert.ok(result.length <= MAX_TELEMETRY_TEXT)
+    assert.ok(!result.includes('exampleHidden'), `array len=${totalLength}: ${result.slice(0, 120)}`)
   }
   assert.equal(sanitizedUrl(`https://user:${'password-secret'.repeat(1000)}@example.test/`), '[redacted oversized URL]')
   for (const name of ['Location', 'Content-Location', 'Referer', 'Refresh', 'Link', 'X-Diagnostic']) {

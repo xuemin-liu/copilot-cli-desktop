@@ -12,6 +12,7 @@ import {
 import { canCopyWslSkills } from '../../main/session-tools-policy.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { focusPrompt } from '../prompt-insert.js'
+import { isWindows } from '../platform.js'
 
 const MENU_WIDTH = 440
 
@@ -30,7 +31,7 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuId = useId()
   const unavailable = bundledSkillsUnavailableReason(tab)
-    ?? (!tab.wslSkills?.length ? bundledSkillProblem(tab, PR_WORKFLOW_SKILL_NAMES[0]) : null)
+    ?? (!tab.wslSkills?.length ? bundledSkillProblem(tab, PR_WORKFLOW_SKILL_NAMES[0], isWindows) : null)
   const cliLabel = sessionCliLabel(tab.cli)
 
   useEffect(() => {
@@ -150,7 +151,7 @@ export function BundledSkillsMenu({ tab, onManage }: { tab: DesktopSessionTab; o
           {unavailable && <p className="bundled-skills-notice" role="note">{unavailable}</p>}
           {PR_WORKFLOW_SKILL_NAMES.map((name) => {
             const info = BUNDLED_SKILL_INFO[name]
-            const problem = !unavailable && bundledSkillProblem(tab, name)
+            const problem = !unavailable && bundledSkillProblem(tab, name, isWindows)
             return (
               <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || !!problem || pending}
                 onClick={() => choose(name)}>

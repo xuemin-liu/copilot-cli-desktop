@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { GitDiffView, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitDiffView, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
+import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
 import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
@@ -216,6 +216,26 @@ test('an unapproved hook is named in full and must be allowed before the commit 
 const summary = (overrides: Partial<GitRepoSummary> = {}): GitRepoSummary => ({
   id: 'repo-2', name: 'beta', relativePath: 'beta', folder: 'D:\\one\\beta', merging: false, resolver: null, kind: 'nested', state: 'ready', branch: 'main', detached: false, upstream: null, ahead: null, behind: null,
   changeCount: 0, generation: 1, headOid: null, error: null, reviewItems: [], worktreeOf: null, configHash: null, ...overrides,
+})
+
+test('a resolved merge is visible and needs a message even when the index matches HEAD', () => {
+  const repo = summary({ merging: true, statusLoaded: true })
+  assert.equal(pickRepo({ repos: [summary({ id: 'first' }), repo] } as Parameters<typeof pickRepo>[0], null), repo)
+  const row = renderToStaticMarkup(<RepoRow repo={repo} selected={false} onSelect={() => undefined} />)
+  assert.match(row, /Merge in progress/)
+  assert.match(row, /git-repo-dirty/)
+  assert.equal(overviewStatus(repo).label, 'Merge in progress')
+  assert.match(overviewStatus(repo, { stale: true }).detail!, /merge in progress/)
+  assert.match(overviewStatus({ ...repo, changeCount: 1, stagedCount: 1 }).detail!, /merge in progress.*1 staged/)
+  const empty = commitBox({ merging: true, stagedCount: 0, message: '' })
+  assert.match(empty, /disabled[^>]*>Finish merge/)
+  assert.match(empty, /Write a commit message/)
+  assert.match(commitBox({ merging: true, conflictCount: 1 }), /Resolve the conflicts/)
+  const ready = commitBox({ merging: true, stagedCount: 0, amend: amendOn(), selected: {
+    paths: ['a'], confirming: true, onRequest() {}, onConfirm() {}, onCancel() {},
+  } })
+  assert.match(ready, />Finish merge</)
+  assert.doesNotMatch(ready, /disabled[^>]*>Finish merge|Commit 0 files|Amend the last commit|Commit selected/)
 })
 
 test('a repository row is disabled, with the reason, while a write runs elsewhere', () => {
@@ -461,6 +481,9 @@ test('with comments enabled, numbered lines get a gutter button and existing com
   assert.match(html, /git-diff-comment-text">why remove\?</)
   assert.match(html, /title="Edit the comment on this line">✎</)
   assert.equal(html.match(/>\+<\/button>/g)?.length, 1, 'the uncommented line offers a plus')
+  const refreshing = renderToStaticMarkup(<GitDiffView diff={diff(text)} comments={{ items, refreshing: true, onChange: () => false }} />)
+  assert.equal(refreshing.match(/class="git-diff-gutter" disabled/g)?.length, 3)
+  assert.equal(refreshing.match(/class="git-diff-comment-edit" disabled/g)?.length, 2)
   const plain = renderToStaticMarkup(<GitDiffView diff={diff(text)} />)
   assert.doesNotMatch(plain, /git-diff-gutter|git-diff-comment/, 'without the comments prop the diff is read-only')
   const cut = renderToStaticMarkup(<GitDiffView diff={diff('+a', { truncated: true })} comments={{ items: new Map(), onChange: () => undefined }} />)
@@ -590,6 +613,67 @@ test('Commit waits, and says why, while Copilot works on the repository', () => 
   const locked = commitBox({ lockedReason: 'Copilot is working on this repository in “Fix login”. Wait for it to finish.' })
   assert.match(locked, /<button[^>]*disabled[^>]*>Commit 2 files/)
   assert.match(locked, /Copilot is working on this repository/)
+})
+
+test('opening the workspace during a disconnected Git probe follows up once without launch intent', async () => {
+  const view = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  let reject!: (reason: Error) => void
+  let push!: Parameters<GitPanelIpcClient['onGitChanged']>[0]
+  const opens: boolean[] = []
+  let shown = false
+  const sub = acquireGitProjectSubscription('wsl', {
+    gitOpen: (_id, rescan) => {
+      opens.push(rescan === true)
+      return opens.length === 1 ? new Promise((_resolve, fail) => { reject = fail }) : Promise.resolve(view)
+    },
+    gitRescan: async () => assert.fail('no subscription'),
+    gitClose: async () => {},
+    onGitChanged: listener => { push = listener; return () => {} },
+  }, state => { shown = state.view === view }, new Map())
+  push({ profileId: 'wsl', connection: 'opened' })
+  reject(new Error('WSL disconnected'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(shown, true)
+  assert.deepEqual(opens, [false, false])
+  sub.dispose()
+})
+
+test('Git invalidates a late open on WSL loss and only an explicit rescan requests a launch', async () => {
+  const view = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  const opens: boolean[] = []
+  let settle!: (next: typeof view) => void
+  let push!: Parameters<GitPanelIpcClient['onGitChanged']>[0]
+  let current: Parameters<typeof pickRepo>[0] | null = null
+  let error: string | null = null
+  const sub = acquireGitProjectSubscription('wsl', {
+    gitOpen: (_id, rescan) => {
+      opens.push(rescan === true)
+      return new Promise(resolve => { settle = resolve })
+    },
+    gitRescan: async () => assert.fail('no subscription'),
+    gitClose: async () => {},
+    onGitChanged: listener => { push = listener; return () => {} },
+  }, state => { current = state.view; error = state.error }, new Map())
+  const loss = { profileId: 'wsl', connection: 'disconnected' as const, error: 'WSL disconnected.' }
+  push(loss)
+  settle(view)
+  await Promise.resolve()
+  assert.equal(current, null)
+  assert.match(error ?? '', /Rescan/)
+  const retry = sub.rescan()
+  settle(view)
+  await retry
+  assert.equal(current, view)
+  push(loss)
+  push({ profileId: 'wsl', view })
+  assert.equal(current, null)
+  assert.deepEqual(opens, [false, true])
+  push({ profileId: 'wsl', connection: 'opened' })
+  settle(view)
+  await Promise.resolve()
+  assert.equal(current, view)
+  assert.deepEqual(opens, [false, true, false], 'workspace selection only reuses the new channel')
+  sub.dispose()
 })
 
 test('acquireGitProjectSubscription retries failed gitOpen via single-flight rescan, switches to gitRescan once subscribed, and clears stale errors on push/replace', async () => {
@@ -1008,4 +1092,115 @@ test('Git selection maps rendered rows to both file sides and ignores metadata-o
     block: { end: 3, label: 'old lines 5–6, new lines 7–8' } })
   assert.equal(selectedDiffRows(rows, 2, 6)?.block?.label, 'old lines 6–19, new lines 7–35')
   assert.equal(selectedDiffRows(rows, 5, 5)?.block?.label, 'old line 19')
+})
+
+test('note submissions survive card replacement and only clear the version sent', async () => {
+  const drafts = createNoteDrafts()
+  drafts.toggle('one')
+  drafts.edit('one', 'first')
+  let finish!: (ok: boolean) => void
+  const sent = drafts.submit('one', () => new Promise(resolve => { finish = resolve }))
+  assert.equal(drafts.question('one')?.sending, true)
+  await drafts.submit('one', async () => assert.fail('duplicate send'))
+  drafts.edit('one', 'new text')
+  finish(true)
+  await sent
+  assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
+  assert.equal(drafts.asking(), 'one')
+  await drafts.submit('one', async () => false)
+  assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
+  await drafts.submit('one', async () => true)
+  assert.equal(drafts.question('one'), undefined)
+  assert.equal(drafts.asking(), null)
+})
+
+test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {
+  const sample = ['@@ -1,2 +1,3 @@', ' const a = 1', '+const b = 2', '+const c = 3'].join('\n')
+  const html = renderToStaticMarkup(<GitDiffView
+    diff={diff(sample)}
+    notes={{
+      items: [
+        {
+          id: 'n-11111111',
+          side: 'new',
+          startLine: 2,
+          endLine: 3,
+          quote: '+const b = 2\n+const c = 3',
+          redacted: false,
+          title: '<b>Why two constants</b>',
+          body: '<script>alert(1)</script>Explains separation.',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          stale: true,
+          thread: [
+            { id: 'q-11111111', role: 'user', text: 'Can we inline?', createdAt: '2026-01-01T00:01:00Z', status: 'answered' },
+            { id: 'r-11111111', role: 'assistant', text: 'Kept separate for readability.', createdAt: '2026-01-01T00:02:00Z', replyToId: 'q-11111111' },
+            { id: 'q-22222222', role: 'user', text: 'What about performance?', createdAt: '2026-01-01T00:03:00Z', status: 'pending', deliveryState: 'prepared' },
+            { id: 'q-33333333', role: 'user', text: 'Any memory impact?', createdAt: '2026-01-01T00:04:00Z', status: 'pending', deliveryState: 'submitted' },
+          ],
+        },
+        {
+          id: 'n-22222222',
+          side: 'new',
+          startLine: 99,
+          endLine: 99,
+          quote: '+gone',
+          redacted: false,
+          body: 'Moved note stays readable.',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+          unanchored: true,
+          thread: [],
+        },
+      ],
+      canAsk: false,
+      askUnavailable: 'Bridge unavailable',
+      onAsk: async () => true,
+      onDeleteNote: () => undefined,
+      onDeleteQuestion: () => undefined,
+    }} />)
+  assert.doesNotMatch(html, /<script>|<b>Why/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;Explains separation\./)
+  assert.match(html, /Lines 2–3/)
+  assert.match(html, /Diff changed/)
+  assert.match(html, /Kept separate for readability\./)
+  assert.match(html, /Pasted — press Enter in CLI to send/)
+  assert.match(html, /Sent — waiting for CLI reply…/)
+  assert.match(html, /Unanchored AI notes/)
+  assert.match(html, /Moved note stays readable\./)
+  assert.match(html, /title="Bridge unavailable"/)
+  assert.match(html, /class="git-diff-note git-diff-note-stale"/)
+})
+
+test('applyGitNoteAskOutcome skips second paste and clears cursor on pasted, and rolls back on paste failure', async () => {
+  const calls: string[] = []
+  const notices: string[] = []
+  const errors: string[] = []
+  const actions = {
+    paste: async (prompt: string) => { calls.push(`paste:${prompt}`); return true },
+    deleteQuestion: async (qid: string) => { calls.push(`delete:${qid}`) },
+    clearCursor: () => { calls.push('clear-cursor') },
+    reloadNotes: () => { calls.push('reload') },
+    setNotice: (m: string) => { notices.push(m) },
+    setError: (m: string) => { errors.push(m) },
+    reportError: (e: unknown) => { errors.push(String(e)) },
+  }
+
+  // 'pasted' must NEVER paste a second time, and must clear active cursor selection.
+  assert.equal(await applyGitNoteAskOutcome({ result: 'pasted', questionId: 'q-11111111' }, 'WSL Copilot', actions), true)
+  assert.deepEqual(calls, ['clear-cursor', 'reload'])
+  assert.match(notices[0]!, /Inspect the terminal and press Enter/)
+
+  // 'sent' also clears cursor without pasting.
+  calls.length = 0
+  assert.equal(await applyGitNoteAskOutcome({ result: 'sent', questionId: 'q-22222222' }, 'WSL Copilot', actions), true)
+  assert.deepEqual(calls, ['clear-cursor', 'reload'])
+
+  // 'paste' returning false rolls back the pending question.
+  calls.length = 0
+  assert.equal(await applyGitNoteAskOutcome({ result: 'paste', questionId: 'q-33333333', prompt: 'hi' }, 'WSL Copilot', {
+    ...actions,
+    paste: async () => { calls.push('paste:false'); return false },
+  }), false)
+  assert.deepEqual(calls, ['paste:false', 'delete:q-33333333'])
 })

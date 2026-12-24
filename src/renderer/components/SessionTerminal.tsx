@@ -21,7 +21,7 @@ export function SessionTerminal({ tab, active, focused = active, onRestart, onSh
   const [hasText, setHasText] = useState(false)
   const notice = stoppedNoticeContent(tab) !== null && !(tab.status === 'starting' && hasText)
   return <div className={`session-terminal${notice && hasText ? ' session-terminal-with-bar' : ''}`}>
-    <TerminalPane tabId={tab.id} active={active} focused={focused} sessionProcessId={tab.processId}
+    <TerminalPane tabId={tab.id} active={active} focused={focused} sessionProcessId={tab.processId} workspaceId={tab.workspaceProfileId}
       stopped={sessionStopped(tab)} onHasTextChange={setHasText} />
     <SessionStoppedNotice tab={tab} hasText={hasText} focused={active && focused} onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
   </div>

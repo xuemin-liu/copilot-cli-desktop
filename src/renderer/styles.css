@@ -735,6 +735,25 @@ button:disabled {
   overflow: hidden;
 }
 
+.terminal-pull-action {
+  width: 28px;
+  height: 28px;
+}
+.terminal-pull-action-slot {
+  display: flex;
+  flex: 0 0 28px;
+}
+.terminal-pull-action-slot:empty { display: none; }
+.session-pane-header:has(.terminal-pull-action) { gap: 2px; padding-inline: 5px; }
+.terminal-pull-dialog { width: min(560px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
+.terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
+.terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }
+.terminal-pull-targets { display: grid; gap: 6px; max-height: 45vh; overflow: auto; }
+.terminal-pull-targets button { overflow-wrap: anywhere; text-align: left; white-space: normal; }
+.terminal-pull-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; }
+.terminal-pull-details dd { margin: 0; overflow-wrap: anywhere; text-transform: capitalize; }
+.terminal-pull-details code { text-transform: none; }
+
 /* FitAddon subtracts padding from the xterm element, not its parent. Keeping
    terminal spacing here prevents it from allocating a row beneath the visible
    pane and clipping that row in normal-size windows. */
@@ -2236,6 +2255,28 @@ button:disabled {
 .git-diff-comments-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
 .git-diff-comments-bar button { padding: 4px 9px; font-size: 11px; }
 .git-diff-comments-stale { color: #ffb84d; }
+.git-diff-note { display: flex; flex-direction: column; gap: 6px; margin: 4px 8px 8px 24px; padding: 8px 10px; border: 1px solid #2b3a4a; border-left: 3px solid #2dd4bf; border-radius: 5px; background: #101720; font-family: system-ui, -apple-system, sans-serif; font-size: 12px; line-height: 1.45; white-space: normal; }
+.git-diff-note-stale { border-left-color: #ffb84d; }
+.git-diff-note-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.git-diff-note-badge { padding: 1px 6px; border-radius: 999px; background: rgba(45, 212, 191, 0.16); color: #5eead4; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
+.git-diff-note-range { font-size: 11px; color: #929baa; }
+.git-diff-note-title { font-weight: 600; color: #eef2f8; }
+.git-diff-note-stale-tag { padding: 1px 6px; border-radius: 999px; background: rgba(255, 184, 77, 0.15); color: #ffb84d; font-size: 10px; font-weight: 600; }
+.git-diff-note-actions { margin-left: auto; display: flex; gap: 5px; }
+.git-diff-note-actions button, .git-diff-note-remove-q { padding: 2px 7px; font-size: 11px; }
+.git-diff-note-body { color: #dce3ee; white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-diff-note-thread { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid #222c38; }
+.git-diff-note-msg { display: flex; flex-direction: column; gap: 3px; padding: 5px 8px; border-radius: 4px; background: #0c1118; }
+.git-diff-note-msg-assistant { border-left: 2px solid #2dd4bf; }
+.git-diff-note-msg-user { border-left: 2px solid #4f88ff; }
+.git-diff-note-msg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; }
+.git-diff-note-msg-role { font-weight: 600; color: #c8d2e2; }
+.git-diff-note-pending { color: #ffb84d; font-style: italic; }
+.git-diff-note-msg-text { color: #e3e7ee; white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-diff-note-ask-form { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+.git-diff-notes-unanchored { padding: 6px 8px; border-top: 1px solid #252a33; }
+.git-diff-notes-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
+.git-diff-notes-bar button { padding: 4px 9px; font-size: 11px; }
 .git-diff-unanchored { flex-basis: 100%; min-width: 0; max-height: 8em; overflow-y: auto; }
 .git-diff-unanchored ul { margin: 4px 0; padding-left: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-diff-add { background: #12301f; color: #7fe0b8; }
@@ -2400,7 +2441,10 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workflow-automations ul { list-style: none; margin: 4px 0; padding: 0; }
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
-.workflow-automations input, .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+.workflow-automations input:not([type=checkbox]), .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+.workflow-automations .automation-limits { margin: 6px 0; padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
+.workflow-automations .automation-limits summary { cursor: pointer; }
+.workflow-automations .automation-limits input[type=checkbox] { display: inline-block; width: auto; vertical-align: middle; }
 .workflow-automations button, .workflow-followups button { white-space: normal; overflow-wrap: anywhere; }
 .workflow-review-start label { display: block; margin: 6px 0; }
 .workflow-review-start input:not([type=checkbox]), .workflow-review-start select {
@@ -2409,7 +2453,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   min-width: 0;
   box-sizing: border-box;
 }
-.workflow-review-start label.workflow-review-consent {
+.workflow-automations label.workflow-review-consent, .workflow-review-start label.workflow-review-consent {
   display: flex;
   align-items: flex-start;
   gap: 6px;
@@ -2441,7 +2485,10 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 #root > .tool-panel-workspace { height: 100%; }
 .tool-panel-workspace { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
 .session-tools-toggle { flex:none; white-space:nowrap; }
-.workspace-tools[hidden], .tool-browser-host[hidden], .tool-git-host[hidden] { display:none; }
+.workspace-tools[hidden], .tool-browser-host[hidden], .tool-git-host[hidden], .project-tools-content[hidden] { display:none; }
+.project-tools-content { display:contents; }
+.tool-launcher-global { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; color:#b7c0cf; }
+.tool-launcher-global input { flex:0 0 auto; width:auto; margin:0; }
 .tool-tab-strip { min-width:0; overflow-x:auto; scrollbar-width:thin; }
 .tool-tab { flex:0 0 auto; display:flex; align-items:center; border:1px solid transparent; border-radius:5px; max-width:220px; }
 .tool-tab-selected { background:#263b5b; border-color:#4f88ff; }

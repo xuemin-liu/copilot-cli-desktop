@@ -29,7 +29,7 @@ test('only structured standalone skills can generate frontmatter', () => {
   for (const invalid of [
     { ...data, schemaVersion: 2 }, { ...data, version: 'next' }, { ...data, extra: 1 },
     ...[[], [first, first], Array(21).fill(first), [{ ...first, hooks: {} }], [{ ...first, 'allowed-tools': 'shell' }],
-      [{ ...first, name: 'crew' }], [{ ...first, name: 'deliver-pr' }], [{ ...first, description: 'x\nhooks: x' }],
+      [{ ...first, name: 'crew' }], [{ ...first, name: 'deliver-pr' }], [{ ...first, name: 'work-issue' }], [{ ...first, description: 'x\nhooks: x' }],
       [{ ...first, description: 'x'.repeat(1025) }], [{ ...first, instructions: 'é'.repeat(32769) }],
     ].map(skills => ({ ...data, skills })),
   ]) assert.throws(() => parseSkillPack(invalid))

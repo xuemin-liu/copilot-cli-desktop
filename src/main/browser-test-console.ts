@@ -1,7 +1,7 @@
 import type { ConsoleSlice } from './browser-console-buffer.js'
 import { globMatches, type BrowserTestPlan, type BrowserTestStep, type ConsoleLevel, type TestStepConsole } from './browser-test-plan.js'
 import { redactBrowserValue } from './browser-read-privacy.js'
-import { redactInputs, testInputs } from './browser-test-runner.js'
+import { expandRedactionInputs, redactInputs, testInputs } from './browser-test-runner.js'
 import { FrameEvents } from './browser-frame-sequence.js'
 
 export interface ConsoleMessage { level: string; message: string; source: string; line: number }
@@ -52,7 +52,7 @@ export class TestConsoleWatch {
         if (step.rateOf) add(step.rateOf.consoleMessage, step.rateOf.level, true)
       }
     }
-    const inputs = testInputs(plan)
+    const inputs = expandRedactionInputs(testInputs(plan))
     this.bound = (text, max) => String(redactBrowserValue(redactInputs(text, inputs)).value).slice(0, max)
     this.ignore = plan.failOnConsoleError ? plan.consoleErrorIgnore ?? [] : []
     const latch = plan.failOnConsoleError === true

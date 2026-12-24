@@ -50,7 +50,7 @@ export function githubRemoteRepository(value: string): string | null {
       if (url.hostname !== 'github.com' || !['https:','ssh:'].includes(url.protocol) || url.search || url.hash) return null
       path = url.pathname.replace(/^\//,'')
     }
-    path = path.replace(/\.git$/,'').replace(/\/$/,'')
+    path = path.replace(/\/+$/,'').replace(/\.git$/i,'')
     return validGithubRepository(path) ? path.toLowerCase() : null
   } catch { return null }
 }

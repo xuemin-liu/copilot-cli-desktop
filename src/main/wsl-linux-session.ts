@@ -7,14 +7,16 @@ import { discoverCopilotCapabilities } from './copilot-command.js'
 import { agentCliHelp, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
   buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
   storedOtherCliConfig } from './agent-cli.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { buildPermissionArgs, permissionCompatibilityWarning } from './permission-presets.js'
 import { checkedSessionLaunchArgs } from './session-launch.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from './session-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
-import { storedSessionCwd } from './session-catalog.js'
+import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
+import { linuxLaunchPid } from './switch-history.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 
 /** The bootstrap supplies only Linux bin directories. Also refuse symlinks back to Windows interop shims. */
@@ -26,7 +28,7 @@ export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promi
   return candidate
 }
 
-function resolveCli(cli: SessionCli) {
+export function resolveCli(cli: SessionCli) {
   return cli === 'copilot' ? resolveCopilotBinary(process.env, undefined, 'linux', undefined, undefined, nativeProgram)
     : resolveAgentCli(cli, { findExecutable: nativeProgram })
 }
@@ -40,15 +42,20 @@ export function linuxClis(): Promise<SessionCliChoice[]> {
   }))
 }
 
-async function storedCopilot(id: string, cwd: string): Promise<boolean> {
+/**
+ * Null: Copilot stored nothing under this ID. `moved`: the conversation began in this folder and /cwd took it elsewhere, or
+ * where it is now cannot be read, so the resume has to bring it back.
+ */
+async function storedCopilot(id: string, cwd: string): Promise<'here' | 'moved' | null> {
   const root = copilotSessionRoot(process.env)
   try { await stat(join(root, id, 'events.jsonl')) } catch (error) {
     // An unnamed tab may have been closed before its first prompt. Preserve its original ID.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
   }
-  if (await storedSessionCwd(root, id) !== cwd) throw new Error('The saved Linux Copilot session no longer belongs to this workspace.')
-  return true
+  if (await copilotFolder(root, id) === cwd) return 'here'
+  if (await copilotStartedIn(root, id, cwd)) return 'moved'
+  throw new Error('The saved Linux Copilot session no longer belongs to this workspace.')
 }
 
 export async function linuxSession(cwd: string, session: WslSession): Promise<LinuxCommand> {
@@ -66,13 +73,17 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     const caps = await discoverCopilotCapabilities(resolution)
     if (!caps.sessionIdentity) throw new Error('Update Linux Copilot CLI to a version supporting --session-id and --name.')
     const sessionId = id ?? randomUUID()
-    const resume = id !== null && await storedCopilot(id, cwd)
+    const stored = id === null ? null : await storedCopilot(id, cwd)
+    if (stored === 'moved' && !caps.changeDirectory) {
+      throw new Error('This conversation left the workspace folder with /cwd. Update Linux Copilot CLI to a version supporting -C, then restart the tab to bring it back.')
+    }
+    const resume = stored !== null
     const args = [...prefixArgs, '--mouse=on', resume ? '--resume=' + sessionId : '--session-id=' + sessionId]
     if (resume && caps.changeDirectory) args.push('-C', cwd)
     // Linux folder names can contain double quotes. Copilot refuses those in --name, even on
     // a restart that uses the folder as its tab title. The Desktop label can keep the original.
     if (!resume && session.title && !/["\x00-\x1f\x7f]/.test(session.title)) args.push('--name=' + session.title)
-    args.push(...checkedSessionLaunchArgs(session.launch, null, !resume, caps), ...buildPermissionArgs(session.preset, cwd, caps))
+    args.push(...checkedSessionLaunchArgs(session.launch, null, !resume || !!session.imported, caps), ...buildPermissionArgs(session.preset, cwd, caps))
     return { program, args, version, sessionId, warning: permissionCompatibilityWarning(session.preset, caps) }
   }
 
@@ -87,11 +98,12 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   // The saved model and effort are only for a new conversation: a stored one keeps what it last used.
   const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
   const wanted = resumed ?? config ?? {}
-  const help = cli === 'codex' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
+  const help = cli !== 'claude' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
   const launchConfig = resumed ? withoutUnusableSelection(cli, resumed, help) : wanted
   const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
   if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
-  const args = [...prefixArgs, ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
+  const args = [...prefixArgs, ...conversationProcessArgs(cli, help),
+    ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
     id: sessionId, stored, inlineCodex: !!help && helpListsFlag(help, '--no-alt-screen'),
   })]
   return { program, args, version, sessionId, warning: null }
@@ -106,13 +118,18 @@ export class LinuxDiscoveries {
   private readonly pending = new Map<string, CodexSessionDiscovery | AntigravitySessionDiscovery>()
   private readonly taken = new Set<string>()
 
-  private create(cwd: string, cli: 'codex' | 'antigravity', before?: string[]) {
+  private create(cwd: string, cli: 'codex' | 'antigravity', launchId?: string, before?: string[]) {
     const claim = (id: string) => {
       if (this.taken.has(id)) return false
       this.taken.add(id)
       return true
     }
-    const restored = before ? { before } : {}
+    // A concurrent switch can publish a native session even when its worker never returns an ID.
+    // Verify ownership before reserving any candidate, including during a final check or restored scan.
+    const restored = { ...(before ? { before } : {}), ...(launchId ? { mayClaim: async (id: string) => {
+      const pid = await linuxLaunchPid(launchId).catch(() => null)
+      return ownsDiscoveredCloseSummary(cli, id, pid, process.env)
+    } } : {}) }
     return cli === 'codex' ? new CodexSessionDiscovery({ root: codexSessionsRoot(), cwd, claim, ...restored })
       : new AntigravitySessionDiscovery({ root: antigravityDataRoot(), cwd, claim, ...restored })
   }
@@ -122,7 +139,7 @@ export class LinuxDiscoveries {
     // IDs other tabs hold now, including ones claimed on a worker that has since gone away.
     for (const id of request.taken ?? []) if (typeof id === 'string') this.taken.add(id.toLowerCase())
     if (action === 'start') {
-      const scan = this.create(cwd, cli)
+      const scan = this.create(cwd, cli, request.launchId)
       this.pending.set(key, scan)
       await scan.ready()
       const snapshot = scan.snapshotEntries()
@@ -133,7 +150,7 @@ export class LinuxDiscoveries {
     if (!scan) {
       if (request.snapshot === undefined) throw new Error('Linux session discovery disconnected.')
       if (!validSnapshot(request.snapshot)) throw new Error('Invalid Linux session discovery snapshot.')
-      const restored = this.create(cwd, cli, request.snapshot)
+      const restored = this.create(cwd, cli, request.launchId, request.snapshot)
       this.pending.set(key, restored)
       await restored.ready()
       scan = restored

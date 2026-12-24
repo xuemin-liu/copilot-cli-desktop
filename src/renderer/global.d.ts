@@ -27,7 +27,7 @@ import type { CopilotAutoUpdateState, CopilotUpdateChannel } from '../main/copil
 import type { CodexUpdateState } from '../main/codex-npm-update.js'
 import type { SessionTaskSend } from '../main/session-task.js'
 import type { SessionNavigationDirection } from '../main/session-navigation.js'
-import type { GitBranchView, GitCommitDetails, GitCommitHead, GitDiffView, GitHeadCommitView, GitLogEntry, GitLogPage, GitOperationResult, GitProgressEvent, GitProjectView, GitRepoStatusView, GitWorktreeView } from '../main/git-types.js'
+import type { GitBranchView, GitCommitDetails, GitCommitHead, GitDiffView, GitHeadCommitView, GitLogEntry, GitLogPage, GitOperationResult, GitProjectChange, GitProgressEvent, GitProjectView, GitRepoStatusView, GitWorktreeView } from '../main/git-types.js'
 import type { MigrationChoices, MigrationInventory, MigrationPreview, MigrationProgress, MigrationProject, MigrationResult, MigrationSelection, MigrationStatus } from '../main/migration-types.js'
 
 export interface TabOutputPayload {
@@ -90,7 +90,7 @@ export interface CopilotDesktopBridge {
   browserRecordSave(tabId: string, id: string, labels: boolean): Promise<boolean>
   browserRecordClose(tabId: string, id: string, discard: boolean): Promise<void>
   browserBounds(tabId: string, bounds: BrowserBounds | null): Promise<void>
-  gitOpen(profileId: string): Promise<GitProjectView>
+  gitOpen(profileId: string, rescan?: boolean): Promise<GitProjectView>
   gitClose(profileId: string): Promise<void>
   gitRescan(profileId: string): Promise<GitProjectView>
   gitTrust(profileId: string, repoId: string, configHash: string): Promise<GitProjectView>
@@ -110,6 +110,18 @@ export interface CopilotDesktopBridge {
   gitCancel(profileId: string, repoId: string): Promise<void>
   onGitProgress(listener: (payload: { profileId: string; event: GitProgressEvent }) => void): () => void
   gitDiff(profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile?: boolean): Promise<GitDiffView>
+  gitDiffContext(report: import('../main/git-diff-notes.js').GitDiffContextReport | null, clearTarget?: { profileId: string; toolTabId: string }): Promise<void>
+  gitNotesGet(profileId: string, repoId: string, path: string, staged: boolean, wholeFile?: boolean): Promise<import('../main/git-diff-notes.js').GitDiffNotesFileView>
+  gitNotesDelete(profileId: string, repoId: string, path: string, staged: boolean, noteId: string): Promise<boolean>
+  gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean): Promise<boolean>
+  gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
+  gitNotesAsk(profileId: string, repoId: string, path: string, staged: boolean, wholeFile: boolean, noteId: string, tabId: string, question: string): Promise<
+    | { result: 'sent'; questionId: string }
+    | { result: 'pasted'; questionId: string }
+    | { result: 'paste'; questionId: string; prompt: string }
+    | { result: 'refused'; message: string }
+  >
+  onGitNotesChanged(listener: (payload: import('../main/git-diff-notes.js').GitDiffNotesChangedEvent) => void): () => void
   gitCommitDetails(profileId: string, repoId: string, oid: string): Promise<GitCommitDetails>
   gitCommitDiff(profileId: string, repoId: string, oid: string, path: string): Promise<{ text: string; truncated: boolean }>
   gitLogPage(profileId: string, repoId: string, revision: string, limit: number, skip: number, cursor: string | null): Promise<GitLogPage>
@@ -118,7 +130,7 @@ export interface CopilotDesktopBridge {
   gitTurnFiles(profileId: string, repoId: string, sessionId: string, turn: number): Promise<import('../main/checkpoint-store.js').TurnFiles>
   gitTurnDiff(profileId: string, repoId: string, sessionId: string, turn: number, path: string): Promise<{ text: string; truncated: boolean; leftOut: boolean }>
   onGitToggle(listener: () => void): () => void
-  onGitChanged(listener: (payload: { profileId: string; view: GitProjectView }) => void): () => void
+  onGitChanged(listener: (payload: GitProjectChange) => void): () => void
   getState(): Promise<DesktopState>
   wslDistributions(): Promise<WslDistribution[]>
   browseWsl(distro: WslDistribution, path: string | null): Promise<WslDirectory>
@@ -147,8 +159,7 @@ export interface CopilotDesktopBridge {
   previewSessionTransfer(id: string): Promise<SessionTransfer>
   previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview>
   cancelAgentSwitch(token: string): Promise<void>
-  switchSessionAgent(token: string, cli: SessionCli, title: string, transfer: SessionTransfer | null): Promise<AgentSwitchResult>
-  retryAgentSwitchCopy(token: string, transfer: SessionTransfer): Promise<AgentSwitchResult>
+  switchSessionAgent(token: string, cli: SessionCli, title: string): Promise<AgentSwitchResult>
   saveSessionTransfer(data: SessionTransfer): Promise<boolean>
   importSessionTransfer(): Promise<SessionTransfer | null>
   startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>
@@ -223,8 +234,10 @@ export interface CopilotDesktopBridge {
     action: 'stop' | 'retry' | 'dismiss' | 'dismiss-ended',
     payload?: string,
   ): Promise<DesktopState>
-  configureAutomation(projectId:string,repository:string,template:'assigned-issue'|'default-ci',actors:string[],id?:string):Promise<void>
-  automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete'):Promise<void>
+  automationModels(cli: SessionCli): Promise<CliModelOption[]>
+  configureAutomation(projectId:string,repository:string,template:'assigned-issue'|'default-ci',actors:string[],id?:string,delivery?:import('../main/automation-delivery.js').IssueDelivery):Promise<void>
+  setAutomationLimits(id:string,revision:string,version:string,daily:number|null,concurrency:number,confirmed:boolean):Promise<void>
+  automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete',revision?:string,version?:string,confirmed?:boolean):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
   deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
   /** Keep going for one Copilot tab (docs/keep-going.md). */
@@ -260,6 +273,8 @@ export interface CopilotDesktopBridge {
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>
   showTerminalContextMenu(text: string): Promise<void>
+  previewTerminalPull(tabId: string, id: string, url: string, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullPreview>
+  cancelTerminalPullPreview(tabId: string, id: string): Promise<void>
   openExternalUrl(url: string): Promise<void>
   revealPath(tabId: string, path: string): Promise<RevealPathResult>
   /** Show a clicked path in a File tab. `source` is where the click was: a session terminal, a File tab (a link in its
@@ -267,8 +282,8 @@ export interface CopilotDesktopBridge {
   openFile(source: { tabId: string } | { profileId: string; fileTabId: string } | { profileId: string; folder: string }, path: string,
     location?: { line?: number; column?: number; reveal?: boolean } | null): Promise<import('../main/file-view.js').OpenFileResult>
   fileQuote(profileId: string, tabId: string, quote: import('../main/source-selection.js').FileQuote): Promise<string>
-  fileRead(profileId: string, tabId: string, known?: string | null): Promise<import('../main/file-view.js').FileViewResult>
-  listWorkspaceFolder(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
+  fileRead(profileId: string, tabId: string, known?: string | null, reload?: boolean): Promise<import('../main/file-view.js').FileViewResult>
+  listWorkspaceFolder(profileId: string, tabId: string, path: string, refresh?: boolean): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
   openWorkspaceFolderFile(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderOpenResult>
   fileOpenEmailAttachment(profileId: string, tabId: string, digest: string, index: number): Promise<void>
   /** A picture a Markdown file refers to, as a data URL; null when it is not a local picture under the same root. */
@@ -276,7 +291,7 @@ export interface CopilotDesktopBridge {
   /** A data file shipped with the app that the PDF viewer needs for some documents (character maps, standard fonts, image decoders). */
   viewerAsset(kind: 'cMapUrl' | 'standardFontDataUrl' | 'wasmUrl', filename: string): Promise<Uint8Array>
   fileWatch(profileId: string, tabId: string, on: boolean): Promise<void>
-  fileCommand(profileId: string, tabId: string, command: 'reveal' | 'open' | 'copy-path'): Promise<void>
+  fileCommand(profileId: string, tabId: string, command: 'reveal' | 'open' | 'copy-path' | 'copy-file', revision?: string): Promise<void>
   onFileChanged(listener: (tabId: string) => void): () => void
   copyDiagnostics(): Promise<void>
   retryResolution(): Promise<DesktopState>
@@ -316,6 +331,7 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
+  prReviewerTimeoutOverrideMs: number | null
   nativeCliUpdatesBlocked: OtherCli[]
   resources: CopilotResourcesState
 }
