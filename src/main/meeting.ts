@@ -120,6 +120,8 @@ export interface MeetingView {
 
 /** `round` is the round the message belongs to: a reply counts only for that round, however late its turn ends. */
 export interface MeetingDelivery { meetingId: string; round: number; kind: MeetingDeliveryKind; text: string; id?:string; recovered?:true
+  /** Trusted meeting policy, independent of the host's post. */
+  deferral?: true
   /** It goes in again after a turn that gave no answer; `superseded` tells if that is still wanted when it is typed. */
   again?:true }
 
@@ -911,8 +913,9 @@ export class MeetingHub {
    * restart drops a settled one, so this must be saved first: a restart in the wait then types the new one. It has never been
    * typed, so it is not `recovered`, whatever the message it repeats was.
    */
-  private renew(meeting: Meeting, tabId: string, { round, kind, text }: Pick<MeetingDelivery, 'round' | 'kind' | 'text'>): MeetingDelivery {
+  private renew(meeting: Meeting, tabId: string, { round, kind, text, deferral }: Pick<MeetingDelivery, 'round' | 'kind' | 'text' | 'deferral'>): MeetingDelivery {
     const again: MeetingDelivery = { meetingId: meeting.id, round, kind, text, id: randomUUID(), again: true }
+    if (deferral) again.deferral = true
     meeting.outstanding.set(tabId, again)
     return again
   }
@@ -1113,7 +1116,7 @@ export class MeetingHub {
         // Stable across repeated upgrades/restarts even when the old file has no delivery identity.
         const legacy=createHash('sha256').update(JSON.stringify([meeting.id,sessionId,delivery.round,delivery.kind,delivery.text])).digest('hex')
         const id=delivery.id??`${legacy.slice(0,8)}-${legacy.slice(8,12)}-${legacy.slice(12,16)}-${legacy.slice(16,20)}-${legacy.slice(20,32)}`
-        this.send(meeting, tabId, delivery.kind, delivery.text, delivery.round,id,!delivery.id||delivery.recovered===true,delivery.again===true)
+        this.send(meeting, tabId, delivery.kind, delivery.text, delivery.round,id,!delivery.id||delivery.recovered===true,delivery.again===true,delivery.deferral)
       }
     }
     if (meeting.stage === 'reviewing') {
@@ -1151,8 +1154,10 @@ export class MeetingHub {
   }
 
   /** Every message goes through here, so what a session has not finished answering is known (and saved). */
-  private send(meeting: Meeting, tabId: string, kind: MeetingDeliveryKind, text: string, round = meeting.round,id:string=randomUUID(),recovered=false,again=false): void {
+  private send(meeting: Meeting, tabId: string, kind: MeetingDeliveryKind, text: string, round = meeting.round,id:string=randomUUID(),recovered=false,again=false,deferral=false): void {
+    // Keep the delivery decision stable across retries and restored sessions.
     const delivery: MeetingDelivery = { meetingId: meeting.id, round, kind, text,...(kind!=='add-dir'?{id}:{}),...(recovered?{recovered:true as const}:{}),...(again?{again:true as const}:{}) }
+    if (deferral) delivery.deferral = true
     if (kind !== 'add-dir') meeting.outstanding.set(tabId, delivery)
     this.effects.deliver(tabId, delivery)
   }
@@ -1301,7 +1306,7 @@ export class MeetingHub {
     const text = meeting.vote
       ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral, coWork: meeting.coWork })
       : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork, chat: Boolean(meeting.chat), workspace: participant?.folder ?? null })
-    this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text)
+    this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text, meeting.round, undefined, false, false, deferral)
   }
 
   private timeOut(meeting: Meeting): void {
@@ -1649,7 +1654,7 @@ function deliveryOf(value: unknown, meetingId: string): MeetingDelivery | null {
   const kind = DELIVERY_KINDS.find((candidate) => candidate === value.kind)
   const body = text(value.text, MAX_MEETING_POST_CHARS + MAX_MEETING_REPLY_CHARS * MAX_MEETING_PARTICIPANTS)
   if(value.id!==undefined&&(typeof value.id!=='string'||!/^[a-f0-9-]{36}$/.test(value.id)))return null
-  return round && kind && body !== null ? { meetingId, round, kind, text: body,...(typeof value.id==='string'?{id:value.id}:{}),...(value.recovered===true?{recovered:true as const}:{}),...(value.again===true?{again:true as const}:{}) } : null
+  return round && kind && body !== null ? { meetingId, round, kind, text: body,...(value.deferral===true?{deferral:true as const}:{}),...(typeof value.id==='string'?{id:value.id}:{}),...(value.recovered===true?{recovered:true as const}:{}),...(value.again===true?{again:true as const}:{}) } : null
 }
 
 /** A saved meeting as written by `snapshot`; anything malformed is not restored. The file is the desktop's own, but on disk. */

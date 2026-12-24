@@ -143,6 +143,8 @@ export interface CopilotDesktopBridge {
   createTab(resumeMode?: ResumeMode | null, profileId?: string, title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
   forkSideChat(tabId: string, sourceSessionId: string, title: string): Promise<DesktopState>
   createTabWithAttachments(title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
+  wslFiles(target: import('../main/wsl-attachments.js').FileTarget): Promise<import('../main/wsl-attachments.js').FilePicker>
+  wslFileAction(token: string, action: import('../main/wsl-attachments.js').FileAction): Promise<unknown>
   /** The project's existing linked worktrees a new session can start in, read from the filesystem. */
   listSessionWorktrees(profileId: string): Promise<SessionWorktreeInfo[]>
   /** The CLIs a new session tab can run, and whether each was found on this computer. */

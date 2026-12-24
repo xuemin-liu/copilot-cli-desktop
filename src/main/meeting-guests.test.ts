@@ -49,6 +49,27 @@ function clock(): MeetingTimers & { advance(ms: number): void } {
 
 const delivery = (round: number, text = `message ${round}`, kind: MeetingDelivery['kind'] = 'post'): MeetingDelivery => ({ meetingId: 'K7QF', round, kind, text })
 
+test('Linux follow-up posts include peer replies without discussion, even for a replacement seat', async () => {
+  for (const replacement of [false, true]) {
+    const mailbox = new GuestMailbox(clock())
+    const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, granted: true, wsl: true })
+    if (!replacement) mailbox.enqueue(seat.id, delivery(1))
+    mailbox.enqueue(seat.id, { ...delivery(2), deferral: true })
+    mailbox.enqueue(seat.id, { ...delivery(3, 'Close', 'vote'), deferral: true })
+    const controller = new AbortController()
+    const deps: GuestDeps = {
+      ...meeting().deps,
+      material: async (_id, name, round) => name === 'replies' ? 'Peer objection ' + round : name === 'post' ? 'Check' : null,
+      turnCompleted: (_seat, item) => { if (item.kind === 'vote') controller.abort() },
+    }
+    await driveLinuxReviewer(mailbox, deps, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
+      assert.equal(turn.replies, turn.round === 1 ? '' : 'Peer objection ' + (turn.round - 1))
+      assert.equal(!!turn.deferral, turn.round > 1)
+      return 'My own response'
+    })
+  }
+})
+
 test('a seat gets one message at a time, and the same one again until it answers', () => {
   const mailbox = new GuestMailbox(clock())
   const { seat } = mailbox.invite('K7QF', 'Claude Code', 'security reviewer')

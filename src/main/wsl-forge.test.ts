@@ -35,6 +35,12 @@ test('reviewer input cannot choose publication headers, hide findings or inherit
   }
   assert.throws(() => format({ ...approval, findings: ['Nit: x'] }))
   assert.throws(() => format({ ...approval, followUps: ['later'] }))
+  const carry = (followUps: string[], active = false, pending: string[] = []) =>
+    linuxVerdict(JSON.stringify({ ...approval, followUps }), tag, 'a'.repeat(40), 'b'.repeat(40), 'generation', active, pending)
+  const prior = carry(['Rename for consistency (deferred at round 6)'], true)
+  assert.match(carry(prior.followUps, false, prior.followUps).body, /Follow-up: Rename/)
+  assert.throws(() => carry([...prior.followUps, 'new item'], false, prior.followUps))
+  assert.throws(() => carry(['Blocking: failure'], false, ['Blocking: failure']))
   assert.match(format(approval).body, /^Approved at a{40}\n\[Codex CLI\]\nReviewed head: a{40}\nReviewed base: b{40}/)
   assert.deepEqual(reviewerEnvironment({ GH_TOKEN: 'x', GH_ENTERPRISE_TOKEN: 'x', GITHUB_TOKEN: 'x',
     GITEA_TOKEN: 'x', GITLAB_TOKEN: 'x', GITEE_TOKEN: 'x', FORGEJO_TOKEN: 'x', PATH: '/bin' }), { PATH: '/bin' })

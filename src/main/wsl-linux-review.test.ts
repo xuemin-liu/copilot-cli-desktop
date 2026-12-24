@@ -41,6 +41,16 @@ test('only posts-only Codex meetings run outside Git and keep the read-only sand
   await assert.rejects(access(join(dir, '.git')))
 })
 
+test('Linux meetings include the trusted post and vote deferral rules only when active', linux, async () => {
+  const echo = fixture("console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))")
+  for (const kind of ['post', 'vote'] as const) {
+    const turn = { mode: 'meeting', kind, round: 6, post: 'Check', replies: '', changes: '', snapshot: '' } as const
+    const prompt = (deferral: boolean) => runLinuxReview(echo, '/', { ...turn, deferral }, new AbortController().signal)
+    assert.doesNotMatch(await prompt(false), /Deferring minor findings is on/)
+    assert.match(await prompt(true), kind === 'post' ? /record eligible minor points/ : /you may AGREE/)
+  }
+})
+
 test('Linux reviewer arguments are independent of workspace permission presets', () => {
   for (const cli of ['codex', 'copilot', 'claude', 'antigravity'] as const) {
     const args = reviewArgs({ cli, id: cli, model: 'test' })

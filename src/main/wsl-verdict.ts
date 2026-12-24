@@ -19,7 +19,8 @@ export function validLinuxPull(spec: LinuxPull, { pin, snapshot }: PullCheck, pr
     && (!spec.target || matchesDeliveryPull(snapshot, spec.target, url.number, spec.head, spec.base))
 }
 
-export function linuxVerdict(reply: string, tag: string, head: string, base: string, marker: string, allowFollowUps: boolean) {
+export function linuxVerdict(reply: string, tag: string, head: string, base: string, marker: string, allowFollowUps: boolean,
+  pendingFollowUps: readonly string[] = []) {
   const invalid = new Error('Incomplete or invalid Linux reviewer verdict. Retry this reviewer.')
   let data
   try { data = JSON.parse(reply) } catch { throw invalid }
@@ -28,7 +29,8 @@ export function linuxVerdict(reply: string, tag: string, head: string, base: str
   const text = (value: unknown): value is string => typeof value === 'string' && !!value.trim()
     && !/[\p{Cc}\p{Cf}]|🤖|<!--|approved at|review complete with findings|reviewed (base|head):|follow-up:|^\s*\[.*\]\s*$/iu.test(value)
   if ((verdict !== 'approved' && verdict !== 'findings') || !text(summary)
-    || !Array.isArray(findings) || !Array.isArray(followUps) || (!allowFollowUps && followUps.length)
+    || !Array.isArray(findings) || !Array.isArray(followUps)
+    || (!allowFollowUps && followUps.some(item => !pendingFollowUps.includes(item)))
     || !findings.every(item => text(item) && /^(Blocking|Non-blocking|Nit):\s+\S/.test(item))
     || !followUps.every(item => text(item) && !hasAffirmativeFindingLabel(item))
     || (verdict === 'approved' && (findings.length || hasAffirmativeFindingLabel(summary)))) throw invalid
@@ -38,7 +40,7 @@ export function linuxVerdict(reply: string, tag: string, head: string, base: str
     '', summary, 'Read-only Linux review. No commands or tests run by this reviewer.',
     ...findings, ...followUps.map(item => 'Follow-up: ' + item), '', '<!-- Linux review ' + marker + ' -->',
   ].join('\n')
-  return { kind: verdict as 'approved' | 'findings', body }
+  return { kind: verdict as 'approved' | 'findings', body, followUps: followUps as string[] }
 }
 
 export function exactLinuxPost(snapshot: ForgePullEvidenceSnapshot, id: number, body: string): boolean {

@@ -97,7 +97,10 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     const post = await deps.material(meetingId, 'post', round)
     if (!post) throw new Error('The review post is missing.')
     if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
-    const replies = kind === 'post' ? previous : await deps.material(meetingId, 'replies', kind === 'vote' ? round - 1 : round)
+    // Follow-up posts may refer to a peer's objection even without discussion.
+    // A replacement reviewer has no local history, so use the shared record.
+    const replies = kind === 'post' && (local || round === 1) ? previous
+      : await deps.material(meetingId, 'replies', kind === 'discussion' ? round : round - 1)
     if (replies === null) throw new Error('Missing review replies. Start a fresh round.')
     const validate = () => 'code' in review ? review.validate() : review.validate(local!, changes)
     await validate()
@@ -105,6 +108,7 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
       && ('code' in review || review.attached(mailbox).snapshot === local!.snapshot)
     if (!pending()) continue
     const reply = await run({ kind, round, post, replies, changes, snapshot: local?.snapshot ?? '',
+      ...(delivery.deferral ? { deferral: true } : {}),
       ...(!local ? { mode: 'meeting' } : {}) })
     if (!pending()) continue
     await validate()
