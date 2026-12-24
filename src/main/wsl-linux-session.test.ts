@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -138,4 +140,52 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
     assert.deepEqual(saved.args, cli === 'codex' ? ['--no-daemon', '--no-alt-screen', 'resume', id] : ['--no-server', '--conversation', id])
     await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, cli, id }), /could not verify/i)
   }
+})
+
+test('Linux Antigravity discovery claims a conversation for the launch that holds its presence lock', { skip: process.platform !== 'linux' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'wsl-presence-owner-'))
+  const original = process.env
+  process.env = { ...original, ANTIGRAVITY_GEMINI_DIR: join(home, '.gemini') }
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    process.env = original
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const done = once(child, 'exit')
+      child.kill()
+      await done
+    }))
+    await rm(home, { recursive: true, force: true })
+  })
+  const root = antigravityDataRoot()
+  assert.ok(root.startsWith(home + '/'), 'The Antigravity store must be in the disposable fixture')
+  const cwd = join(home, 'project')
+  await mkdir(cwd)
+  await mkdir(join(root, 'conversations'), { recursive: true })
+  await mkdir(join(root, 'presence'), { recursive: true })
+  const scans = new LinuxDiscoveries()
+  const launchId = randomUUID()
+  const scan = { op: 'discovery', cli: 'antigravity', key: randomUUID(), launchId } as const
+  await scans.run(cwd, { ...scan, action: 'start' })
+  const id = randomUUID()
+  await writeFile(join(root, 'conversations', id + '.pb'), 'payload')
+  const lock = join(root, 'presence', id + '.lock')
+  await writeFile(lock, '')
+  const db = new DatabaseSync(join(root, 'conversation_summaries.db'))
+  try {
+    db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)')
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run(id, JSON.stringify([pathToFileURL(cwd).href]))
+  } finally { db.close() }
+  // No process of this launch holds the conversation yet, so it is not claimed.
+  assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), null)
+  // The launch marker must be in the process's own initial environment, as wsl-process.ts sets it.
+  const script = 'require("node:fs").openSync(process.argv[1], "r+"); process.stdout.write("ready"); process.stdin.on("end", () => process.exit()); process.stdin.resume(); setInterval(() => {}, 1000)'
+  const holder = spawn('sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3" "$4"', 'sh', launchId, process.execPath, script, lock],
+    { stdio: ['pipe', 'pipe', 'inherit'] })
+  children.push(holder)
+  await Promise.race([
+    once(holder.stdout!, 'data'),
+    once(holder, 'exit').then(() => { throw new Error('Presence fixture exited before holding the lock') }),
+  ])
+  assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), id)
 })

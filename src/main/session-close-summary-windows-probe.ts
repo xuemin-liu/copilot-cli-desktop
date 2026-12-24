@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { codexOwnerIds } from './codex-rollout.js'
-import { storedId } from './session-close-summary-owner.js'
+import { antigravityOwnerIds, missingFolder, storeIdentifier, type StoreEvidence, type StoreIdentifier, type StoreRoots } from './session-close-summary-owner.js'
 import type { WindowsStoreProbe } from './session-close-summary-windows.js'
 import {
   classifyWindowsProbeError,
@@ -114,8 +114,8 @@ function writableDiskPath(handle: unknown): string | null {
   return path.toString('utf16le', 0, length * 2)
 }
 
-function readStores(process: unknown, type: number, identify: (path: string) => string | null): Map<string, string> {
-  const stores = new Map<string, string>()
+function readStores(process: unknown, type: number, identify: StoreIdentifier): Map<string, StoreEvidence> {
+  const stores = new Map<string, StoreEvidence>()
   let count = 0
   try {
     for (const entry of handles(process)) {
@@ -128,8 +128,8 @@ function readStores(process: unknown, type: number, identify: (path: string) => 
       }
       try {
         const path = writableDiskPath(out[0])
-        const id = path && identify(path)
-        if (id && path) stores.set(path, id)
+        const evidence = path && identify(path)
+        if (evidence && path) stores.set(path, evidence)
       } finally { closeHandle(out[0]) }
     }
   } catch (error) {
@@ -140,9 +140,9 @@ function readStores(process: unknown, type: number, identify: (path: string) => 
   return alive(process) ? stores : new Map()
 }
 
-async function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: number): Promise<WindowsStoreProbeOutcome> {
+async function ownsStores(cli: 'codex' | 'antigravity', roots: StoreRoots, pid: number): Promise<WindowsStoreProbeOutcome> {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff) return { ids: [], reason: 'invalid-pid' }
-  const identify = (path: string) => storedId(cli, root, path, 'win32')
+  const identify = storeIdentifier(cli, roots, 'win32')
   const open = (id: number, bag: unknown[]) => {
     const process = openProcess(PROCESS_ACCESS, 0, id)
     if (!process) {
@@ -160,14 +160,22 @@ async function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: numbe
     if (!owner) return { ids: [], reason: 'owner-exited' }
     const identity = { pid, created: created(owner) }
     const type = fileObjectType()
-    let stores = new Map<string, string>()
+    // One evidence map per process. Attempt-local, so a failed attempt leaves nothing behind.
+    let processes: Map<string, StoreEvidence>[] = []
+    const ownerIds = (): string[] => cli === 'codex'
+      ? [...new Set(processes.flatMap(files => [...files.values()].map(entry => entry.id)))]
+      : antigravityOwnerIds(processes)
     const result = runWindowsStoreProbeWithRetry({
       isOwnerAlive: () => alive(owner),
       runAttempt: () => {
         const descendantHandles: unknown[] = []
+        processes = []
         try {
-          stores = readStores(owner, type, identify)
-          if (stores.size) return [...new Set(stores.values())]
+          const own = readStores(owner, type, identify)
+          if (own.size) {
+            processes = [own]
+            return ownerIds()
+          }
 
           const inventory = windowsProcessInventory()
           const seen = new Set([pid])
@@ -181,16 +189,18 @@ async function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: numbe
             }
             const process = open(child.pid, descendantHandles)
             if (!process || created(process) !== child.created) return false
-            for (const [path, id] of readStores(process, type, identify)) stores.set(path, id)
+            const files = readStores(process, type, identify)
+            if (files.size) processes.push(files)
             return true
           })
-          return [...new Set(stores.values())]
+          return ownerIds()
         } finally {
           for (const process of descendantHandles) closeHandle(process)
         }
       },
     })
     // Keep paths and potentially blocking metadata reads inside this killable helper.
+    const stores = new Map(processes.flatMap(files => [...files].map(([path, entry]) => [path, entry.id] as const)))
     if (cli !== 'codex' || !result.ids?.length || stores.size < 2) return result
     const ids = await codexOwnerIds(stores)
     return alive(owner) ? { ids } : { ids: [], reason: 'owner-exited' }
@@ -199,17 +209,27 @@ async function ownsStores(cli: 'codex' | 'antigravity', root: string, pid: numbe
   }
 }
 
-async function inspect({ cli, root, pid }: WindowsStoreProbe): Promise<WindowsStoreProbeOutcome> {
-  let resolvedRoot: string
+/** A folder that does not exist is absent (null). Any other failure cannot show what the folder holds. */
+function canonical(folder: string | undefined): string | null {
+  if (folder === undefined) return null
+  try { return realpathSync.native(folder) } catch (error) {
+    if (missingFolder(error)) return null
+    throw error
+  }
+}
+
+async function inspect({ cli, root, presenceRoot, pid }: WindowsStoreProbe): Promise<WindowsStoreProbeOutcome> {
+  let roots: StoreRoots
   try {
     // Root resolution can also block on a network share, so it belongs inside
     // the same bounded process as the handle queries.
-    resolvedRoot = realpathSync.native(root)
+    roots = { store: canonical(root), presence: cli === 'antigravity' ? canonical(presenceRoot) : null }
   } catch {
     return { ids: null, reason: 'root-resolve-failed' }
   }
+  if (roots.store === null && roots.presence === null) return { ids: null, reason: 'root-resolve-failed' }
   try {
-    return await ownsStores(cli, resolvedRoot, pid)
+    return await ownsStores(cli, roots, pid)
   } catch (error) {
     // A partial or inaccessible handle inventory cannot prove ownership.
     return { ids: null, reason: classifyWindowsProbeError(error) }
