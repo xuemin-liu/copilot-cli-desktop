@@ -57,8 +57,11 @@ export class WorkflowAutomations {
   private readonly nextLaunch=new Map<string,number>()
   /** The last reading of open pull requests that is under way or waiting, by repository. */
   private readonly listings=new Map<string,Promise<unknown>>()
-  /** The source being started, and whether a reading showed it closed meanwhile. Its preview is no longer waiting, so nothing else notes that. */
-  private starting:{key:string;closed:boolean}|null=null
+  /**
+   * The source being started. Its preview is no longer waiting, so nothing else notes what a reading shows meanwhile: that it
+   * was closed, which stays so, or whether it is a draft, where the newest reading counts.
+   */
+  private starting:{key:string;closed:boolean;draft:boolean}|null=null
   private readonly sourceRetryAt=new Map<string,number>()
   failed=false
   constructor(path:string,private host:AutomationHost){
@@ -376,11 +379,11 @@ export class WorkflowAutomations {
       this.host.changed()
       return
     }
-    const starting={key:preview.key,closed:false}
+    const starting={key:preview.key,closed:false,draft:false}
     this.starting=starting
     try{
       this.host.changed()
-      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&this.permitted(rule,manual),worktreeName=>{
+      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&this.permitted(rule,manual),worktreeName=>{
         if(!rule.pullReview||!WORKTREE_NAME.test(worktreeName))throw new Error('Invalid worktree name')
         // Every later write starts from `preview`, so the name also stays when the start fails.
         preview={...preview,worktreeName}
@@ -454,7 +457,10 @@ export class WorkflowAutomations {
    */
   private settleClosed(repository:string,events:AutomationEvent[]):void {
     const open=new Set(events.map(e=>e.key))
-    if(this.starting?.key.startsWith(`github/${repository}/pull/`)&&!open.has(this.starting.key))this.starting.closed=true
+    if(this.starting?.key.startsWith(`github/${repository}/pull/`)){
+      if(!open.has(this.starting.key))this.starting.closed=true
+      this.starting.draft=events.some(e=>e.key===this.starting?.key&&e.draft)
+    }
     const rules=this.pullRules(repository)
     if(!rules.size)return
     const closed=this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision&&!open.has(p.key))

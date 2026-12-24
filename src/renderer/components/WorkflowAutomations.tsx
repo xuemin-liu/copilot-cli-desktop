@@ -222,7 +222,10 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       <button disabled={pending} type="button" onClick={()=>{if(window.confirm(`Delete the rule for ${rule.repository}? Its previews go with it. Sessions it started are kept.`))run(async()=>{await window.copilotDesktop.automationAction(rule.id,'delete');if(editing===rule.id)resetEditor()})}}>Delete rule</button>
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>
-    <ul className="automation-history">{previews.slice(0,limit).map(p=><li key={p.id}>
+    <ul className="automation-history">{previews.slice(0,limit).map(p=>{
+      // A preview belongs to one version of its rule. Saving, turning off or resuming the rule ends it.
+      const startable=p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')
+      return <li key={p.id}>
       <details open={p.state==='preview'}>
         <summary><strong>{previewHeading(p)}</strong> · {p.state}</summary>
         <p>{p.summary}</p>
@@ -234,15 +237,16 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       {p.delivery&&<p>{deliveryDescription(p.delivery)} · {p.deliveryBranch||'May edit, push and open a PR'}</p>}
       {p.pullReview&&<p>{reviewDescription(p.pullReview)}{p.worktreeName?' · Worktree '+p.worktreeName:''}</p>}
       {p.refusal&&p.state==='preview'&&<p role="status">{p.refusal}. No session or checkout was created; this refusal did not consume launch budget.
-        {p.needsPerson==='start'&&' Fix this, then select Start PR review. It is not retried by itself.'}
-        {p.needsPerson==='rule'&&' Change the project settings or this rule and save the rule. This preview then ends: to review this pull request, run review-pr with its URL in a CLI tab of this project.'}
+        {startable&&p.needsPerson==='start'&&' Fix this, then select Start PR review. It is not retried by itself.'}
+        {startable&&p.needsPerson==='rule'&&' Change the project settings or this rule and save the rule. This preview then ends: to review this pull request, run review-pr with its URL in a CLI tab of this project.'}
       </p>}
-      {p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
+      {p.pullReview&&p.state==='preview'&&!startable&&<p>This preview ended when its rule was saved, turned off or resumed. To review this pull request, run review-pr with its URL in a CLI tab of this project.</p>}
+      {startable&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
       {!p.delivery&&!p.pullReview&&p.sessionId&&<button type="button" onClick={()=>run(()=>window.copilotDesktop.openSessionHistory(p.sessionId!))}>Open task session</button>}
-      {p.state==='preview'&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
+      {startable&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
       {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
       {p.state==='uncertain'&&<p>Launch may have created a session or checkout. Inspect Tasks and sessions; this event will not be launched again automatically.</p>}
-    </li>)}</ul>
+    </li>})}</ul>
     {previews.length>limit&&<button type="button" onClick={()=>setLimit(n=>n+30)}>Show more previews</button>}
   </details>
 }

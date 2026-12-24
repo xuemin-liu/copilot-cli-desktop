@@ -375,6 +375,28 @@ test('a closure that saving another rule saw during the checks before a start st
   assert.deepEqual([h.store.previews()[0]!.state, h.store.rules()[0]!.launches], ['stale', 0])
 }))
 
+for (const now of ['a draft', 'ready again']) test(`a review starts only when the newest reading shows it ready, not ${now === 'a draft' ? now : 'an older draft'}`, async () => fixture(async h => {
+  await h.rule()
+  const pull = h.open(1), { launch } = h.host
+  const save = () => h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+  h.host.launch = async (_rule, event, authorized, reserve, recheck) => {
+    await recheck()
+    reserve(worktreeName)
+    pull.draft = true; await save()
+    assert.equal(authorized(), false)
+    if (now === 'ready again') { pull.draft = false; await save() }
+    if (!authorized()) throw new Error('cancelled')
+    h.started.push(event.key)
+    return { worktreeName }
+  }
+  await h.tick()
+  h.host.launch = launch; pull.draft = false
+  await h.tick(); await h.tick()
+  const [preview] = h.store.previews()
+  assert.deepEqual([h.started, preview!.state, preview!.worktreeName, h.store.rules()[0]!.launches],
+    now === 'a draft' ? [[], 'uncertain', worktreeName, 1] : [[key(1)], 'started', worktreeName, 1])
+}))
+
 test('a closure that saving another rule saw while a start waited to read stops that start', async () => fixture(async h => {
   await h.rule()
   h.host.ready = () => false
@@ -693,12 +715,18 @@ test('the panel offers the trigger for WSL projects and says what a review does'
 test('a waiting review says what to do next', () => {
   const rule = { id: 'rule', revision: 'rev', projectId: 'local', scopeKey: 'a'.repeat(64), repository: 'owner/repo', template: 'opened-pr' as const, pullReview: choice,
     actors: [], mode: 'automatic' as const, seen: {}, activatedAt: 1, health: 'automatic', launches: 0, day: 0, dayLaunches: 0, dailyLimit: 3 }
-  const html = (needsPerson: 'start' | 'rule') => renderToStaticMarkup(<WorkflowAutomations profiles={[local]} rules={[rule]} paused={false} pausedProjects={[]}
-    previews={[{ id: needsPerson, ruleId: 'rule', revision: 'rev', key: key(3), version: 'v', title: 'Review', summary: 'S', createdAt: 1, state: 'preview',
+  const html = (needsPerson: 'start' | 'rule', revision = 'rev') => renderToStaticMarkup(<WorkflowAutomations profiles={[local]} rules={[rule]} paused={false} pausedProjects={[]}
+    previews={[{ id: needsPerson, ruleId: 'rule', revision, key: key(3), version: 'v', title: 'Review', summary: 'S', createdAt: 1, state: 'preview',
       pullReview: choice, refusal: 'Fix it', needsPerson, worktreeName }]} />)
   assert.match(html('start'), /Fix it\. No session.*Fix this, then select Start PR review/s)
   assert.match(html('rule'), /save the rule.*run review-pr with its URL/s)
   assert.match(html('start'), /Review owner\/repo#3 with review-pr/)
   assert.match(html('start'), new RegExp('Worktree ' + worktreeName))
   assert.match(html('start'), />Start PR review</)
+  assert.doesNotMatch(html('start'), /This preview ended/)
+  for (const needsPerson of ['start', 'rule'] as const) {
+    const ended = html(needsPerson, 'an earlier revision')
+    assert.match(ended, /Fix it\. No session.*This preview ended when.*run review-pr with its URL/s)
+    assert.doesNotMatch(ended, /select Start PR review|save the rule|>Start PR review</)
+  }
 })

@@ -11323,11 +11323,13 @@ test('removing a project turns off its “review new PRs”, so a rule elsewhere
 for (const [what, change] of Object.entries({
   'a pause after the worktree is made': { op: 'worktrees', pause: true },
   'a pause during the last look': { op: 'rule-worktree', pause: true },
-  'a closure that saving another rule saw while the worktree is made': { op: 'worktrees', close: true },
-  'a closure that saving another rule saw during the last look': { op: 'rule-worktree', close: true },
+  'a closure that saving another rule saw while the worktree is made': { op: 'worktrees', now: 'closed' },
+  'a closure that saving another rule saw during the last look': { op: 'rule-worktree', now: 'closed' },
+  'a draft that saving another rule saw while the worktree is made': { op: 'worktrees', now: 'draft' },
+  'a draft that saving another rule saw during the last look': { op: 'rule-worktree', now: 'draft' },
   'a worktree on another commit': { op: 'rule-worktree', answer: { repository: 'owner/repo', head: 'e'.repeat(40), branch: '' } },
   'a skill that could not be installed for the session': { op: 'launch', answer: { program: '/usr/bin/copilot', args: [], version: '1', warning: null, sessionId: null } },
-} as Record<string, { op: string; pause?: boolean; close?: boolean; answer?: unknown }>)) test(`${what} starts no WSL review`, async () => fixture(async (h, directory) => {
+} as Record<string, { op: string; pause?: boolean; now?: 'closed' | 'draft'; answer?: unknown }>)) test(`${what} starts no WSL review`, async () => fixture(async (h, directory) => {
   const { active, project, answers, github, rules, start } = await linuxReviews(h, directory)
   await automaticReviews(rules, project.id, 'copilot')
   github.open(1)
@@ -11336,8 +11338,9 @@ for (const [what, change] of Object.entries({
     if (change.answer) return change.answer
     const path = String(request.path ?? request.root), name = path.split('/').at(-1)!
     const usual = change.op === 'worktrees' ? [{ path, name, branch: name }] : { repository: 'owner/repo', head: start, branch: name }
-    if (!change.close) return usual
-    github.pulls.length = 0
+    if (!change.now) return usual
+    if (change.now === 'closed') github.pulls.length = 0
+    else github.pulls[0]!.draft = true
     return rules.configure(project.id, 'owner/repo', 'opened-pr', ['author'], undefined, undefined, { cli: 'copilot', model: '', reasoningEffort: '' }).then(() => usual)
   }
   await rules.tick()

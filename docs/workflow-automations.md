@@ -62,7 +62,8 @@ again by itself. Fix it and select **Start PR review**. When the fix is in the r
 rule. That starts a new baseline, so review this pull request by running **review-pr** with its URL in a CLI tab (a Linux
 tab for a WSL project). Work that only waits for a slot or a tab retries every two minutes. Resuming after a pause
 starts a new baseline too: pull requests already open by then are skipped, so run **review-pr** yourself for one you still
-want reviewed.
+want reviewed. A pull request that Desktop sees close or become a draft while its worktree is made does not start either,
+and shows as Uncertain with its worktree name.
 
 **Starting point.** Desktop fetches nothing. It uses GitHub's current default-branch commit if the project has it, or else
 the newest one the project fetched.
