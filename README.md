@@ -1197,7 +1197,28 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
   project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
-- **Desktop integrations** still unavailable include attachments, turn checkpoints and usage tracking.
+- **File attachments.** Choose **New session with attachments** in the sidebar menu or use the paperclip in
+  a running Copilot, Claude, Codex or Antigravity session. Browse the Linux workspace or the selected linked
+  worktree, or choose local Windows files. When creating a new worktree, Desktop takes the files from the
+  original workspace, including files Git hasn't tracked. Review the list before starting or copying.
+  In the session, click the paperclip with the file count. At an idle CLI prompt with the cursor at the end,
+  choose **Insert paths** and confirm. Desktop appends absolute Linux paths without pressing Enter.
+  You can remove individual files before insertion, or edit the draft before sending it. The originals stay intact.
+
+  Each batch accepts up to 10 regular files totalling 8 MiB. Use UTF-8 text or source without NUL bytes, or
+  PNG, JPEG, GIF or WebP images with matching file extensions and signatures. Links, special files and Windows
+  network shares are unsupported. Linux browsing uses the Files panel's folder listing limits. The numbered
+  copies preserve the bytes and use simple names for paths with spaces or Unicode. Check each name beside
+  its source before inserting. The CLI needs an idle prompt that Desktop recognizes and bracketed paste.
+  These are file references. The CLI's permissions and model determine whether it can read or interpret them.
+  It may ask for access outside the workspace. Desktop grants no additional permissions.
+
+  Up to four batches per running process are kept in private Linux folders under
+  `/tmp/copilot-files-…`. Other processes running as the same Linux user can still access them.
+  Removing text from the prompt does not remove a copy. Copies are temporary and normally go away when
+  the session exits, restarts or loses its attachment connection. Reattach files after resuming.
+  A forced shutdown can leave copies behind. Remove only folders you know are no longer in use.
+- **Desktop integrations** still unavailable include turn checkpoints and usage tracking.
 
 Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
 normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until

@@ -27,7 +27,7 @@ import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-session-catalog.js'
 import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
-import type { SessionCli } from './session-cli.js'
+import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
@@ -143,6 +143,8 @@ interface Harness {
   createMain(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
+  createWslCli(profileId: string, cli: SessionCli): Promise<string>
+  wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
@@ -937,11 +939,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           wslHost: (profileId, tabId, root, intent) => wslHostFor(desktopConfig.profiles.find(profile => profile.id === profileId),
             () => tabsState.tabs.find(tab => tab.id === tabId), intent, root),
-          async createWslCopilot(profileId, intent, worktree) {
+          wslAttachmentDraft: id => attachmentDraft(otherCliInput.get(id)?.draft ?? promptDrafts.get(id), sessionOutputSequences.get(id)),
+          createWslCopilot(profileId, intent, worktree) { return this.createWslCli(profileId, 'copilot', intent, worktree) },
+          async createWslCli(profileId, cli, intent, worktree) {
             const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
-              sessionId, screenCli: 'copilot', monitorSessionPermissions: false, detectApprovals: true });
-            tabsState = createTab(tabsState, { id, title: 'WSL Copilot', wslDistro: 'Ubuntu', workspaceProfileId: profileId,
+              sessionId, screenCli: cli, monitorSessionPermissions: false, detectApprovals: true });
+            tabsState = createTab(tabsState, { id, title: 'WSL ' + (cli === 'copilot' ? 'Copilot' : cli),
+              cli: cli === 'copilot' ? undefined : cli, wslDistro: 'Ubuntu', workspaceProfileId: profileId,
               remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
               permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false,
               ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
@@ -8417,6 +8422,57 @@ test('WSL Git context supersedes a review and tracks input held during the paste
   assert.ok(queued && queued())
   await write('\x03')
   assert.equal(queued(), false)
+}))
+
+const approvalAnswers = {
+  key: ['1'],
+  Enter: ['\r'],
+  feedback: ['\x1b[B', '\t', ..."don't use rm!", '\x7f', '.', '\r'],
+  Escape: ['\x1b'],
+}
+for (const cli of SESSION_CLIS) for (const [label, answer] of Object.entries(approvalAnswers)) test(
+  'WSL ' + cli + ' keeps the attachment recipient guard after approval by ' + label, async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const id = await h.createWslCli(profile.id, cli)
+  const spawn = h.spawns[0]!
+  const write = (data: string) => h.request('desktop:write-tab', id, data)
+  const redraw = async (activity: 'working' | 'idle' | 'approval-needed') => {
+    const rule = '─'.repeat(32)
+    const working = activity === 'working'
+    const lines = activity === 'approval-needed' ? ['Allow this command?', '❯ 1. Yes', '2. No'] : {
+      copilot: [rule, '❯', rule, working ? '● Working esc esc edit prompt' : '← open sidebar · Interactive · Manual Approval · / commands'],
+      codex: [working ? '• Working (3s • esc to interrupt)' : '', rule, '›', rule, '? for shortcuts'],
+      claude: [rule, '❯', rule, working ? 'esc to interrupt' : '? for shortcuts'],
+      antigravity: [rule, '>', rule, working ? 'esc to cancel' : 'auto · Gemini 4 Neon · high'],
+    }[cli]
+    spawn.emitData('\x1b[2J\x1b[H' + lines.join('\r\n'))
+    await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
+      value => value === activity, cli + ' ' + activity)
+  }
+  spawn.emitData('\x1b[?2004h')
+  await redraw('idle')
+  for (const command of ['\x1b[A', '/resume']) {
+    await write(command)
+    await write('\r')
+    await redraw('working')
+    await redraw('idle')
+    await write('run tests')
+    await write('\r')
+    await redraw('working')
+    await redraw('approval-needed')
+    const before = spawn.written.length
+    for (const key of answer) await write(key)
+    assert.deepEqual(spawn.written.slice(before), answer)
+    await redraw('working')
+    await redraw('idle')
+    await pause(2_050) // Wait out the ordinary post-submit guard.
+    if (command === '/resume') assert.throws(() => h.wslAttachmentDraft(id), /intended conversation/)
+    else {
+      const draft = h.wslAttachmentDraft(id)
+      assert.ok(draft.empty)
+      assert.ok(draft.confirmRecipient)
+    }
+  }
 }))
 
 test('WSL Git context requires a current idle Copilot prompt and survives neither approvals nor recipient changes', async () => fixture(async (h, directory) => {
