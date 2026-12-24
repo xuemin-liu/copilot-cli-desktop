@@ -15,6 +15,7 @@ import type { WslSkillBundle } from './wsl-skills.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
+import type { RuleCheckout, RuleProblem } from './rule-checkout.js'
 import type { SwitchDestination } from './switch-destination.js'
 import type { SessionTransfer } from './session-transfer-format.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
@@ -131,8 +132,12 @@ export type WslRequest =
   | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
-  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. A session of the workspace then starts there. */
-  | { op: 'worktree'; name: string; timeoutMinutes: number }
+  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>` from `start`, or from HEAD. A session of the workspace then starts there. */
+  | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string }
+  /** `rule-worktree`: what this folder is on, and the hash of the CLI's review guide, read just before a rule's session starts in it.
+   * `rule-preflight`: whether a rule can review a pull request here, before anything is made. It installs the skill, so it is no read. */
+  | { op: 'rule-worktree'; cli: SessionCli }
+  | { op: 'rule-preflight'; session: WslSession; head: string; branch: string; skills: WslSkillBundle }
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
   | { op: 'worktrees'; path?: string }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
@@ -169,6 +174,8 @@ interface Responses {
   'import-skills': CopyResult[]
   launch: LinuxCommand
   worktree: { path: string }
+  'rule-worktree': { repository: string; head: string; branch: string; guide: string | null }
+  'rule-preflight': RuleCheckout | { problem: RuleProblem }
   worktrees: LinuxWorktree[]
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
   discovery: string | null | DiscoveryStart

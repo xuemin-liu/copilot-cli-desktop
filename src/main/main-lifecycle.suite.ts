@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import { build } from 'esbuild'
@@ -29,6 +29,7 @@ import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './sess
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
 
@@ -148,6 +149,16 @@ interface Harness {
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
+  /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
+  startableWsl(): void
+  /** The app's own rules, without their timer. */
+  reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  /** Project slots that automatic work uses now. */
+  reviewSlots(projectId: string): number
+  /** Whether the CLI's installed review-pr skill is the bundled one. */
+  setReviewSkillBundled(bundled: boolean): void
+  /** The CLI of a tab reports what it is doing. */
+  sessionActivity(tabId: string, activity: 'working' | 'idle' | null): void
   /** A WSL shell of a WSL workspace starts without asking Windows for the distribution, which no test machine is asked to have. */
   skipWslDistributionCheck(): void
   /** What main holds for a WSL workspace: the worktrees its tabs are confirmed to run in, and whether a discard there must wait. */
@@ -505,6 +516,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         }
       `,
       './pr-workflow-skills.js': `
+        export const reviewSkill = { bundled: true };
+        export async function bundledSkillInstalled(cli, tools, name) { return name === 'review-pr' && reviewSkill.bundled; }
         export { cliSkillsLocations, managedSkillMarker, MANAGED_SKILL_MARKER_FILE, withSkillsLock } from ${JSON.stringify(join(dirname(mainPath), 'pr-workflow-skills.js'))};
         export function cliHasExplicitEnvOverride() { return false; }
         export async function provisionPrWorkflowSkillsForCli() {}
@@ -532,6 +545,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           spawns.push(record);
           return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
+        }
+      `,
+      // The real module until a test takes wsl.exe away: then no program of this computer's WSL is ever started.
+      './wsl-process.js': `
+        import * as real from ${JSON.stringify(join(dirname(mainPath), 'wsl-process.js'))};
+        export * from ${JSON.stringify(join(dirname(mainPath), 'wsl-process.js'))};
+        let absent = false;
+        export function removeWsl() { absent = true; }
+        export async function checkDistribution(target) { if (!absent) await real.checkDistribution(target); }
+        export function wslLaunch(target, program, args = [], ...rest) {
+          return absent ? { file: 'desktop-test-no-wsl', args: [program, ...args], cwd: process.cwd(), env: {} } : real.wslLaunch(target, program, args, ...rest);
         }
       `,
       // The real module, with linked-worktree lookups a test can hold after they resolve.
@@ -673,6 +697,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { holdMeetingWrite } from './meeting-session.js';
         import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
+        import { removeWsl } from './wsl-process.js';
+        import { reviewSkill } from './pr-workflow-skills.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
         import { closeSummaryOwners, closeSummaryOwnerReasons, setCloseSummaryOwnershipHook } from './session-close-summary-owner.js';
@@ -905,6 +931,34 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               return wsl.forSession(id, root);
             };
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
+          },
+          startableWsl() {
+            removeWsl();
+            // The fixture's app folder has no resources: these are the repository's own skills.
+            wslWorkflows = () => ({ tools: ${JSON.stringify(join(process.cwd(), 'resources', 'pr-workflows'))}, explicitOnly: false });
+            const forSession = wsl.forSession;
+            wsl.forSession = (id, root) => {
+              const target = desktopConfig.profiles.find(profile => profile.id === id).wsl;
+              return { ...forSession(id, root), closed: false, target: { ...target, root: root ?? target.root }, discovery: async () => null };
+            };
+            wsl.discoverySource = (id, taken, root) => ({ current: () => wsl.forSession(id, root), existing: () => undefined, taken, claims: new Set() });
+          },
+          setReviewSkillBundled(bundled) { reviewSkill.bundled = bundled; },
+          async reviewRules() {
+            app.isReady = () => true; refreshCopilotResolutionIfChanged = async () => {};
+            workflows(); deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
+            getModelCatalog = async () => [{ id: 'model', label: 'Model', efforts: ['high'] }];
+            prepareIssueSkills = async () => {};
+            copilotCapabilities.supportedOptions.push('--interactive');
+            // The test runs each pass itself.
+            WorkflowAutomations.prototype.start = () => {};
+            return openAutomations();
+          },
+          reviewSlots: projectId => automaticSlots(projectId).size,
+          sessionActivity(tabId, activity) {
+            const { session } = managedTabs.get(tabId);
+            Object.defineProperty(session, 'activity', { value: activity, configurable: true });
+            session.emit('activity');
           },
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
@@ -1797,7 +1851,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -11099,6 +11153,329 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     await assert.rejects(h.launchIssue(profile.id,cli,head),error=>error instanceof Error&&error.constructor.name!=='AutomationLaunchRefused'&&/meeting tools/.test(error.message))
     assert.equal(h.spawns.length,1)
   }
+}))
+
+/** GitHub for a rule on new pull requests: `open` adds one that opened just now. */
+function pullRequestGithub(h: Harness, head: () => string) {
+  const pulls: { id: number; number: number; state: string; title: string; draft: boolean; created_at: string; user: { id: number }; head: { repo: { id: number } } }[] = []
+  let read = (): void => {}
+  h.setGithubApi(async path => {
+    if (path === 'user') return { id: 8, login: 'viewer' }
+    if (path === 'users/author') return { id: 7, login: 'author' }
+    if (path === 'repos/owner/repo') return { default_branch: 'main' }
+    if (path === 'repos/owner/repo/commits/main') return { sha: head() }
+    if (path === 'repos/owner/repo/pulls?state=open&per_page=100') { read(); return [structuredClone(pulls)] }
+    throw new Error('Unexpected GitHub read ' + path)
+  })
+  return { pulls, onRead(work: () => void) { read = work }, open(...numbers: number[]) {
+    for (const number of numbers) pulls.push({ id: number, number, state: 'open', title: 'untrusted-title', draft: false,
+      created_at: new Date(Date.now() + 5_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } })
+  } }
+}
+async function automaticReviews(rules: import('./workflow-automations.js').WorkflowAutomations, projectId: string, cli: 'copilot' | 'codex', slots = 1) {
+  await rules.configure(projectId, 'owner/repo', 'opened-pr', ['author'], undefined, undefined, { cli, model: 'model', reasoningEffort: 'high' })
+  const rule = rules.rules()[0]!
+  if (slots !== 1) rules.setLimits(rule.id, rule.revision, '', 3, slots, true)
+  await rules.setMode(rule.id, 'automatic', rule.revision, rules.projectLimits(projectId).version, true)
+}
+const REVIEW_PROMPT = /^(--interactive=\/|\$)review-pr https:\/\/github\.com\/owner\/repo\/pull\/(\d+) once, at its current head/
+
+for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts one ${cli} review in its own worktree of the default branch`, async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) { t.skip('Git unavailable'); return }
+  const { repo, plain } = await worktreeRepository(directory, git.path)
+  plain(repo, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const main = plain(repo, 'rev-parse', 'HEAD').trim()
+  // The project is on a contributor's branch, with uncommitted work.
+  plain(repo, 'switch', '-q', '-c', 'fork-code')
+  await writeFile(join(repo, 'a.txt'), 'fork\n')
+  plain(repo, 'commit', '-qam', 'fork')
+  await writeFile(join(repo, 'a.txt'), 'uncommitted\n')
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'full-access')
+  profile.otherCli = { codex: { approval: 'allow-all' } }
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs([])
+  const github = pullRequestGithub(h, () => main), rules = await h.reviewRules()
+  await automaticReviews(rules, profile.id, cli, 2)
+  const worktrees = () => plain(repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)!.length
+
+  // Refused before anything exists: refunded, and it waits for the person.
+  plain(repo, 'config', 'remote.origin.pushurl', 'https://github.com/other/repo.git')
+  github.open(1)
+  await rules.tick(); await rules.tick()
+  assert.deepEqual([rules.previews()[0]!.state, rules.previews()[0]!.needsPerson, rules.rules()[0]!.launches], ['preview', 'start', 0])
+  assert.match(rules.previews()[0]!.refusal!, /one fetch URL and one push URL/)
+  assert.equal(worktrees(), 1)
+  assert.equal(h.spawns.length, 0)
+  plain(repo, 'config', '--unset', 'remote.origin.pushurl')
+  h.setReviewSkillBundled(false)
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.match(rules.previews()[0]!.refusal!, /needs its own review-pr skill/)
+  assert.deepEqual([rules.previews()[0]!.state, rules.rules()[0]!.launches, worktrees(), h.spawns.length], ['preview', 0, 1, 0])
+  h.setReviewSkillBundled(true)
+  await rules.startPreview(rules.previews()[0]!.id)
+
+  const [preview] = rules.previews()
+  assert.equal(preview!.state, 'started', preview!.refusal ?? '')
+  assert.equal(h.spawns.length, 1)
+  const spawn = h.spawns[0]!
+  assert.equal(spawn.args.at(-1)!.match(REVIEW_PROMPT)?.[2], '1')
+  assert.doesNotMatch(spawn.args.join(' '), /untrusted-title|--allow-all|--dangerously|--yolo/)
+  assert.match(spawn.args.join(' '), /model/)
+  assert.equal(plain(spawn.cwd, 'branch', '--show-current').trim(), preview!.worktreeName)
+  assert.equal(plain(spawn.cwd, 'rev-parse', 'HEAD').trim(), main, 'never the code the project is on')
+  const state = await h.request('desktop:get-state'), tab = state.tabs.find(item => item.title === 'Review PR #1')!
+  assert.ok(!tab.issueDelivery)
+
+  // The slot is held until the review was seen working and then idle.
+  assert.equal(h.reviewSlots(profile.id), 1)
+  h.sessionActivity(tab.id, 'idle')
+  assert.equal(h.reviewSlots(profile.id), 1, 'idle before it worked is not a finished review')
+  h.sessionActivity(tab.id, 'working'); h.sessionActivity(tab.id, null)
+  assert.equal(h.reviewSlots(profile.id), 1, 'waiting for an approval still holds it')
+  h.sessionActivity(tab.id, 'idle')
+  assert.equal(h.reviewSlots(profile.id), 0)
+  h.sessionActivity(tab.id, 'working')
+  assert.equal(h.reviewSlots(profile.id), 0, 'what the person asks in that tab later is their own')
+  // A restart is an ordinary session: no prompt, no slot.
+  await h.request('desktop:restart-tab', tab.id)
+  assert.equal(h.spawns.length, 2)
+  assert.doesNotMatch(h.spawns[1]!.args.join(' '), /review-pr/)
+  assert.equal(h.reviewSlots(profile.id), 0)
+}))
+
+test('a pause while the review worktree is being checked starts nothing, keeps its name and is not tried again', async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) { t.skip('Git unavailable'); return }
+  const { repo, plain } = await worktreeRepository(directory, git.path)
+  plain(repo, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const main = plain(repo, 'rev-parse', 'HEAD').trim()
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs([])
+  const github = pullRequestGithub(h, () => main), rules = await h.reviewRules()
+  await automaticReviews(rules, profile.id, 'copilot')
+  github.open(1)
+  let paused = false
+  h.blockWorktreeLookups(Promise.resolve(), () => { if (!paused) { paused = true; void rules.setPaused(true, profile.id) } })
+  await rules.tick()
+  assert.equal(paused, true)
+  assert.equal(h.spawns.length, 0)
+  const [preview] = rules.previews()
+  assert.equal(preview!.state, 'uncertain')
+  assert.ok(plain(repo, 'branch', '--list', preview!.worktreeName!).includes(preview!.worktreeName!), 'the panel names what was left behind')
+  assert.equal(h.reviewSlots(profile.id), 0)
+}))
+
+for (const cli of ['copilot', 'codex'] as const) test(`a review guide edited after its first check stops the ${cli} review before the CLI starts`, async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) { t.skip('Git unavailable'); return }
+  const { repo, plain } = await worktreeRepository(directory, git.path)
+  plain(repo, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const main = plain(repo, 'rev-parse', 'HEAD').trim()
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs([])
+  const github = pullRequestGithub(h, () => main), rules = await h.reviewRules()
+  await automaticReviews(rules, profile.id, cli)
+  github.open(1)
+  let edited = false
+  h.blockWorktreeLookups(Promise.resolve(), () => { edited = true; h.setReviewSkillBundled(false) })
+  await rules.tick()
+  assert.equal(edited, true)
+  assert.equal(h.spawns.length, 0)
+  const [preview] = rules.previews()
+  assert.equal(preview!.state, 'uncertain')
+  assert.ok(plain(repo, 'branch', '--list', preview!.worktreeName!).includes(preview!.worktreeName!), 'the panel names what was left behind')
+  assert.equal(h.reviewSlots(profile.id), 0)
+  h.setReviewSkillBundled(true)
+  await rules.tick()
+  assert.equal(h.spawns.length, 0, 'it is not tried again by itself')
+}))
+
+/** A WSL project whose Linux answers for the review's steps; `answers` replaces one. */
+async function linuxReviews(h: Harness, directory: string, preset: 'default' | 'full-access' = 'default') {
+  const { profile: active, capabilities } = configure(h, directory)
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, preset, 'continue')
+  project.name = 'repo'
+  project.otherCli = { codex: { approval: 'allow-all' } }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [active, project], activeProfileId: active.id }, capabilities)
+  const start = 'b'.repeat(40), tip = 'c'.repeat(40)
+  const guide = bundledGuideHash(await readWslSkillBundle(resolve('resources', 'pr-workflows'), false), 'review-pr')
+  const asked: { op: string; root?: string; request: Record<string, unknown> }[] = []
+  const answers: Record<string, (request: Record<string, unknown>) => unknown> = {}
+  const nameOf = (path: unknown) => String(path).split('/').at(-1)!
+  const usual: typeof answers = {
+    'rule-preflight': () => ({ repository: 'owner/repo', start }),
+    worktree: ({ name }) => ({ path: '/home/u/repo.worktrees/' + name }),
+    worktrees: ({ path }) => path === undefined ? [] : [{ path, name: nameOf(path), branch: nameOf(path) }],
+    'rule-worktree': ({ root }) => ({ repository: 'owner/repo', head: start, branch: nameOf(root), guide }),
+    launch: ({ session }) => {
+      const { cli } = session as { cli: string }
+      return { program: '/usr/bin/' + cli, args: ['--linux'], version: '1.0.105', warning: null, sessionId: null,
+        workflows: { tools: '/home/u/.copilot-desktop-workflows/' + 'd'.repeat(64), installed: ['review-pr'] } }
+    },
+  }
+  h.stubWsl((id, request, root) => {
+    assert.equal(id, project.id)
+    asked.push({ op: request.op, ...(root ? { root } : {}), request: request as unknown as Record<string, unknown> })
+    const answer = answers[request.op] ?? usual[request.op]
+    if (!answer) throw new Error('No Linux here')
+    return answer({ ...request, root })
+  }, path => path)
+  h.startableWsl()
+  const github = pullRequestGithub(h, () => tip), rules = await h.reviewRules()
+  return { active, project, asked, answers, github, rules, start, tip, guide }
+}
+
+for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts one ${cli} review in a WSL project, in the background`, async () => fixture(async (h, directory) => {
+  const { active, project, asked, github, rules, start, tip } = await linuxReviews(h, directory, 'full-access')
+  await automaticReviews(rules, project.id, cli)
+  assert.equal(asked.length, 0, 'saving and enabling a rule start no distribution')
+  github.open(1)
+  await rules.tick()
+  const [preview] = rules.previews()
+  assert.equal(preview!.state, 'started', preview!.refusal ?? '')
+  const folder = '/home/u/repo.worktrees/' + preview!.worktreeName
+  const steps = asked.map(item => item.op)
+  assert.equal(steps[0], 'rule-preflight', 'everything is checked before a worktree exists')
+  assert.deepEqual(asked.filter(item => item.op === 'worktree').map(item => [item.request.name, item.request.start]), [[preview!.worktreeName, start]])
+  assert.deepEqual([asked[0]!.request.head, asked[0]!.request.branch], [tip, 'main'])
+  assert.equal(steps.at(-1), 'rule-worktree', 'the folder is looked at last')
+  assert.equal(asked.at(-1)!.root, folder)
+  assert.equal(asked.at(-1)!.request.cli, cli)
+  for (const item of asked.filter(item => ['rule-preflight', 'launch'].includes(item.op))) {
+    const session = item.request.session as import('./wsl-protocol.js').WslSession
+    if (cli === 'codex') assert.deepEqual([session.config?.approval, session.config?.model], ['on-request', 'model'])
+    else assert.deepEqual([session.preset, session.launch.model, session.launch.reasoningEffort], ['default', 'model', 'high'])
+    assert.equal(session.launch.worktree, false)
+  }
+  assert.equal(h.spawns.length, 1)
+  assert.equal(h.spawns[0]!.args.at(-1)!.match(REVIEW_PROMPT)?.[2], '1')
+  assert.ok(h.spawns[0]!.args.includes('--linux'))
+
+  const state = await h.request('desktop:get-state'), tab = state.tabs.find(item => item.title === 'Review PR #1')!
+  assert.equal(state.activeProfileId, active.id, 'the person stays where they are')
+  assert.notEqual(state.activeTabId, tab.id)
+  assert.equal(tab.wslWorktree?.path, folder)
+  assert.equal(h.reviewSlots(project.id), 1)
+  await h.request('desktop:restart-tab', tab.id)
+  assert.equal(h.spawns.length, 2)
+  assert.doesNotMatch(h.spawns[1]!.args.join(' '), /review-pr/)
+  assert.equal(h.reviewSlots(project.id), 0)
+}))
+
+test('a WSL review waits for a free slot without asking Linux, and the next one starts when a review is done', async () => fixture(async (h, directory) => {
+  const { project, asked, github, rules } = await linuxReviews(h, directory)
+  await automaticReviews(rules, project.id, 'copilot', 2)
+  github.open(1, 2, 3)
+  await rules.tick()
+  assert.equal(h.spawns.length, 2)
+  asked.length = 0
+  await rules.tick()
+  assert.deepEqual(asked, [])
+  assert.deepEqual(rules.previews().map(item => item.state).sort(), ['preview', 'started', 'started'])
+  const tab = (await h.request('desktop:get-state')).tabs.find(item => item.title === 'Review PR #1')!
+  h.sessionActivity(tab.id, 'working'); h.sessionActivity(tab.id, 'idle')
+  await rules.tick()
+  assert.equal(h.spawns.length, 3)
+}))
+
+test('what Linux refuses or cannot answer is refunded and waits for Start', async () => fixture(async (h, directory) => {
+  const { project, asked, answers, github, rules } = await linuxReviews(h, directory)
+  await automaticReviews(rules, project.id, 'copilot')
+  github.open(1)
+  const refusals: [() => unknown, RegExp, 'start' | 'rule'][] = [
+    [() => ({ problem: 'gh-auth' }), /gh auth login/, 'start'],
+    [() => ({ problem: 'settings' }), /does not accept the model/, 'rule'],
+    [() => ({ problem: '/home/u/secret' }), /Install or update Git/, 'start'],
+    [() => null, /Install or update Git/, 'start'],
+    [() => { throw new Error('WSL disconnected') }, /did not answer/, 'start'],
+    [() => ({ repository: 'other/repo', start: 'b'.repeat(40) }), /one fetch URL and one push URL/, 'start'],
+  ]
+  for (const [answer, message, needsPerson] of refusals) {
+    answers['rule-preflight'] = answer
+    asked.length = 0
+    if (rules.previews().length) await rules.startPreview(rules.previews()[0]!.id)
+    else await rules.tick()
+    const [preview] = rules.previews()
+    assert.equal(preview!.state, 'preview')
+    assert.match(preview!.refusal!, message)
+    assert.equal(preview!.needsPerson, needsPerson)
+    assert.deepEqual(asked.map(item => item.op), ['rule-preflight'])
+    await rules.tick()
+    assert.equal(asked.length, 1, 'it is not retried by itself')
+  }
+  assert.equal(rules.rules()[0]!.launches, 0)
+  assert.equal(h.spawns.length, 0)
+  // A draft again while Linux was checking: it can still start later.
+  answers['rule-preflight'] = () => { github.pulls[0]!.draft = true; return { repository: 'owner/repo', start: 'b'.repeat(40) } }
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.match(rules.previews()[0]!.refusal!, /became a draft/)
+  assert.deepEqual([rules.previews()[0]!.state, rules.previews()[0]!.needsPerson], ['preview', undefined])
+  // Closed while Linux was checking: it does not come back when it reopens.
+  const [pull] = github.pulls
+  pull!.draft = false
+  answers['rule-preflight'] = () => { github.pulls.length = 0; return { repository: 'owner/repo', start: 'b'.repeat(40) } }
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.equal(asked.some(item => item.op === 'worktree'), false)
+  assert.match(rules.previews()[0]!.refusal!, /closed while Desktop checked/)
+  assert.deepEqual([rules.previews()[0]!.state, rules.rules()[0]!.launches], ['stale', 0])
+  github.pulls.push(pull!)
+  await assert.rejects(rules.startPreview(rules.previews()[0]!.id))
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('removing a project turns off its “review new PRs”, so a rule elsewhere can be Automatic', async () => fixture(async (h, directory) => {
+  const queue = (id: string) => ({ [id]: { enabled: true, repository: 'owner/repo', activatedAt: 1, seen: [], waiting: [], expected: [], lastError: null } })
+  const file = join(directory, 'pr-review-queue.json')
+  const { active, project, rules } = await linuxReviews(h, directory)
+  await writeFile(file, JSON.stringify({ ...queue(active.id), ...queue('removed-by-an-older-version') }))
+  await assert.rejects(automaticReviews(rules, project.id, 'copilot'), /already on for this repository/)
+  await h.request('desktop:remove-profile', active.id)
+  const rule = rules.rules()[0]!
+  await rules.setMode(rule.id, 'automatic', rule.revision, rules.projectLimits(project.id).version, true)
+  assert.equal(rules.rules()[0]!.mode, 'automatic')
+  await waitFor(async () => JSON.parse(await readFile(file, 'utf8'))[active.id].enabled as boolean, enabled => !enabled, 'the removed project’s queue was not saved as off')
+}))
+
+for (const [what, change] of Object.entries({
+  'a pause after the worktree is made': { op: 'worktrees', pause: true },
+  'a pause during the last look': { op: 'rule-worktree', pause: true },
+  'a closure that saving another rule saw while the worktree is made': { op: 'worktrees', now: 'closed' },
+  'a closure that saving another rule saw during the last look': { op: 'rule-worktree', now: 'closed' },
+  'a draft that saving another rule saw while the worktree is made': { op: 'worktrees', now: 'draft' },
+  'a draft that saving another rule saw during the last look': { op: 'rule-worktree', now: 'draft' },
+  'a worktree on another commit': { op: 'rule-worktree', answer: { repository: 'owner/repo', head: 'e'.repeat(40), branch: '' } },
+  'a skill that could not be installed for the session': { op: 'launch', answer: { program: '/usr/bin/copilot', args: [], version: '1', warning: null, sessionId: null } },
+  'a Copilot review guide edited during the start': { op: 'rule-worktree', guide: 'f'.repeat(64) },
+  'a Codex review guide edited during the start': { op: 'rule-worktree', guide: 'f'.repeat(64), cli: 'codex' },
+  'a review guide removed during the start': { op: 'rule-worktree', guide: null },
+} as Record<string, { op: string; pause?: boolean; now?: 'closed' | 'draft'; answer?: unknown; guide?: string | null; cli?: 'codex' }>)) test(`${what} starts no WSL review`, async () => fixture(async (h, directory) => {
+  const { active, project, answers, github, rules, start, guide } = await linuxReviews(h, directory)
+  const cli = change.cli ?? 'copilot'
+  await automaticReviews(rules, project.id, cli)
+  github.open(1)
+  answers[change.op] = request => {
+    if (change.pause) void rules.setPaused(true, project.id)
+    if (change.answer) return change.answer
+    const path = String(request.path ?? request.root), name = path.split('/').at(-1)!
+    const usual = change.op === 'worktrees' ? [{ path, name, branch: name }] : { repository: 'owner/repo', head: start, branch: name, guide: change.guide === undefined ? guide : change.guide }
+    if (!change.now) return usual
+    if (change.now === 'closed') github.pulls.length = 0
+    else github.pulls[0]!.draft = true
+    return rules.configure(project.id, 'owner/repo', 'opened-pr', ['author'], undefined, undefined, { cli: 'copilot', model: '', reasoningEffort: '' }).then(() => usual)
+  }
+  await rules.tick()
+  const [preview] = rules.previews()
+  assert.equal(preview!.state, 'uncertain')
+  assert.match(preview!.worktreeName!, /^desktop-review-pr-1-/)
+  assert.equal(h.spawns.length, 0)
+  assert.equal(h.reviewSlots(project.id), 0)
+  const state = await h.request('desktop:get-state')
+  assert.equal(state.activeProfileId, active.id)
+  await rules.tick()
+  assert.equal(rules.previews().length, 1)
 }))
 
 for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation through a filesystem alias ${unverifiedBeforeEnter?'refuses Enter for an unverifiable recipient':'submits its verified recipient'}`,async t=>fixture(async(h,directory)=>{
