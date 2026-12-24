@@ -1789,9 +1789,12 @@ async function prepareIssueSkills(cli: SessionCli) {
 }
 
 /** An unattended review relies on the bundled guide for its safety rules, so an emptied or edited copy refuses, as in WSL. */
+async function requireReviewSkill(cli: SessionCli) {
+  if (!await bundledSkillInstalled(cli, bundledPrWorkflows().tools, 'review-pr')) throw new Error('The review-pr skill was changed')
+}
 async function prepareReviewSkill(cli: SessionCli) {
   await prepareIssueSkills(cli)
-  if (!await bundledSkillInstalled(cli, bundledPrWorkflows().tools, 'review-pr')) throw new Error('The review-pr skill was changed')
+  await requireReviewSkill(cli)
 }
 
 async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean) {
@@ -2032,6 +2035,8 @@ async function startLocalReview(projectId:string, choice:PullReview, title:strin
   const checkSwitch = async (cwd:string) => {
     if (!sameRealPath(path, cwd) || sameRealPath(root, cwd) || !await resolveLinkedWorktree(root, cwd)) throw new Error('The review worktree changed')
     launch.verify(await readRuleWorktree(cwd, runner, gitTrustStore()))
+    // The guide passed before the worktree was made, and can have been edited since. This runs right before the CLI starts.
+    await requireReviewSkill(cli)
   }
   await createSessionTab(profile, 'new', null, [], null, title, {
     ...(cli === 'copilot' ? {} : { cli }), scheduledSpawn, worktreePath:path, authorizeAutomatic:launch.current, checkSwitch,

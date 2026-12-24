@@ -11176,6 +11176,32 @@ test('a pause while the review worktree is being checked starts nothing, keeps i
   assert.equal(h.reviewSlots(profile.id), 0)
 }))
 
+for (const cli of ['copilot', 'codex'] as const) test(`a review guide edited after its first check stops the ${cli} review before the CLI starts`, async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) { t.skip('Git unavailable'); return }
+  const { repo, plain } = await worktreeRepository(directory, git.path)
+  plain(repo, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const main = plain(repo, 'rev-parse', 'HEAD').trim()
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs([])
+  const github = pullRequestGithub(h, () => main), rules = await h.reviewRules()
+  await automaticReviews(rules, profile.id, cli)
+  github.open(1)
+  let edited = false
+  h.blockWorktreeLookups(Promise.resolve(), () => { edited = true; h.setReviewSkillBundled(false) })
+  await rules.tick()
+  assert.equal(edited, true)
+  assert.equal(h.spawns.length, 0)
+  const [preview] = rules.previews()
+  assert.equal(preview!.state, 'uncertain')
+  assert.ok(plain(repo, 'branch', '--list', preview!.worktreeName!).includes(preview!.worktreeName!), 'the panel names what was left behind')
+  assert.equal(h.reviewSlots(profile.id), 0)
+  h.setReviewSkillBundled(true)
+  await rules.tick()
+  assert.equal(h.spawns.length, 0, 'it is not tried again by itself')
+}))
+
 /** A WSL project whose Linux answers for the review's steps; `answers` replaces one. */
 async function linuxReviews(h: Harness, directory: string, preset: 'default' | 'full-access' = 'default') {
   const { profile: active, capabilities } = configure(h, directory)
