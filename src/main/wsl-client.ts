@@ -6,7 +6,7 @@ import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -106,6 +106,7 @@ function discardDetail(value: unknown, repo: string, count: number): string | nu
 }
 
 interface Pending {
+  reviewStep?: number
   discard?: { subscription: symbol; controller: AbortController; prompted: boolean }
   resolve(value: unknown): void
   reject(error: Error): void
@@ -284,6 +285,17 @@ export class WslClient {
       }
       if (event !== 'relay' || this.relayCall) throw new Error('Unexpected WSL relay request.')
       void this.answerRelay(this.options.relay, id, message.request)
+      return
+    }
+    if (event === 'review-step' && typeof id === 'number') {
+      const turn = this.pending.get(id)
+      const step = (turn?.reviewStep ?? 0) + 1
+      if (this.profileId === 'reviewer' && turn?.request.op === 'reviewer-turn' && turn.request.turn.mode
+        && message.step === step && step < MAX_LINUX_REVIEW_STEPS) {
+        turn.reviewStep = step
+        clearTimeout(turn.timer)
+        turn.timer = this.requestTimer(id, turn.request)
+      }
       return
     }
     if (event === 'publish' && typeof message.id === 'number') {

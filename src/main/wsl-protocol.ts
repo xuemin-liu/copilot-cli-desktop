@@ -51,6 +51,8 @@ export interface PullCheck {
   inspection?: Awaited<ReturnType<typeof import('./pr-review-launch.js').inspectReviewCommitAgentConfigs>>
 }
 
+export const MAX_LINUX_REVIEW_STEPS = 12
+
 export interface LinuxReviewTurn {
   mode?: 'meeting' | 'pr'
   verification?: PrVerificationMode
@@ -132,7 +134,7 @@ export type WslRequest =
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
   | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
-  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean }
+  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
   | { op: 'reviewer-close' }

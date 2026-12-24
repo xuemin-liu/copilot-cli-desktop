@@ -6,7 +6,7 @@ import type { CodePin } from './wsl-protocol.js'
 import { repoConfigFiles } from './git-discovery.js'
 import { folderChanges, type FolderChangesDeps } from './meeting-folder-changes.js'
 import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import type { LinuxReviewPin, LinuxReviewTurn, WslRequest } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, type LinuxReviewPin, type LinuxReviewTurn, type WslRequest } from './wsl-protocol.js'
 import { linuxReviewCommand, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
 
 async function directoryId(path: string): Promise<string> {
@@ -53,9 +53,9 @@ export class LinuxReviewSeat {
   constructor(private readonly root: string, private readonly deps: FolderChangesDeps,
     private readonly resolve = linuxReviewCommand) {}
 
-  async request(request: Open | Extract<WslRequest, { op: 'reviewer-turn' }>) {
+  async request(request: Open | Extract<WslRequest, { op: 'reviewer-turn' }>, progress?: (step: number) => void) {
     if (this.closing || this.pending) throw new Error('This reviewer is busy or stopped.')
-    this.pending = request.op === 'reviewer-open' ? this.open(request) : this.turn(request.turn)
+    this.pending = request.op === 'reviewer-open' ? this.open(request) : this.turn(request.turn, progress)
     try { return await this.pending } finally { this.pending = undefined }
   }
 
@@ -106,6 +106,13 @@ export class LinuxReviewSeat {
       await writeFile(join(git, 'shallow'), pin.head + '\n', { flag: 'wx' })
     } else {
       const tips = this.code?.base ? [pin.head, this.code.base] : [pin.head]
+      // Pack files omit shallow boundaries. Preserve the available history without
+      // following missing parents or reading a source-controlled path in .git.
+      if ((await this.git(this.root, ['rev-parse', '--is-shallow-repository'])).trim() === 'true') {
+        const roots = await this.git(this.root, ['rev-list', '--max-parents=0', ...tips, '--'])
+        if (!roots.trim() || !roots.trim().split('\n').every(fullCommit)) throw new Error('Could not verify shallow Linux history.')
+        await writeFile(join(git, 'shallow'), roots, { flag: 'wx' })
+      }
       await this.git(this.root, ['pack-objects', '--quiet', '--revs', pack], tips.join('\n') + '\n')
       await this.git(path, ['rev-list', '--count', ...tips, '--'])
     }
@@ -129,7 +136,7 @@ export class LinuxReviewSeat {
     }
   }
 
-  private async turn(turn: LinuxReviewTurn) {
+  private async turn(turn: LinuxReviewTurn, progress?: (step: number) => void) {
     if (!this.directory || !this.command || (this.code === undefined && localSnapshotId(turn.changes) !== turn.snapshot)) throw new Error('Invalid reviewer input.')
     await this.check()
     if (this.code === undefined) {
@@ -147,25 +154,44 @@ export class LinuxReviewSeat {
       context.history = await read('log', '-20', '--format=%H %s', pin.head, '--')
       if (pin.base) {
         context.base = pin.base
-        context.diff = await read('diff', '--no-ext-diff', '--no-textconv', '--binary', pin.base + '...' + pin.head, '--')
-        if (!context.diff || /^GIT binary patch$/m.test(context.diff) || context.diff.includes('\ufffd')) {
+        context.diff = await read('diff', '--no-ext-diff', '--no-textconv', pin.base + '...' + pin.head, '--')
+        if (!context.diff) {
           throw new Error('Missing or unreadable PR diff. Inspect the revision before retrying.')
         }
+        if (/^Binary files .* differ$/m.test(context.diff)) context.binary = 'Binary changes are listed only. Report this coverage limit.'
       }
     }
-    for (let step = 0; step < 12; step++) {
+    for (let step = 0; step < MAX_LINUX_REVIEW_STEPS; step++) {
+      if (step) progress?.(step)
       const input = { ...turn, context }
       if (Buffer.byteLength(JSON.stringify(input)) > 12 * 1024 * 1024) throw new Error('Review input exceeds the Linux reviewer limit.')
       const reply = await runLinuxReview(this.command, this.directory.path, input, this.abort.signal)
       await this.check()
       if (!reply.startsWith('READ ')) return reply
-      const paths = JSON.parse(reply.slice(5))
-      if (!pin || !Array.isArray(paths) || !paths.length || paths.length > 10) throw new Error('Invalid source request.')
+      let paths: unknown
+      try { paths = JSON.parse(reply.slice(5)) } catch { paths = null }
+      if (!pin || !Array.isArray(paths) || !paths.length || paths.length > 10
+        || !paths.every(path => typeof path === 'string' && path.length <= 4096 && !/[\x00-\x1f]/.test(path))) {
+        context.readError = pin ? 'Use READ with a JSON array of 1 to 10 paths and no trailing text.' : 'No source is available.'
+        continue
+      }
+      delete context.readError
       for (const path of paths) {
-        if (typeof path !== 'string' || path.length > 4096 || /[\x00-\x1f]/.test(path)) throw new Error('Invalid source path.')
-        context['file:' + path] = path === ':' ? await read('ls-tree', '-r', '--name-only', pin.head)
-          : path === ':log' ? await read('log', '--format=%H %s', pin.head, '--')
-          : await read('cat-file', 'blob', pin.head + ':' + path)
+        const key = 'file:' + path
+        if (path === ':') context[key] = await read('ls-tree', '-r', '--name-only', pin.head)
+        else if (path === ':log') context[key] = await read('log', '--format=%H %s', pin.head, '--')
+        else {
+          const spec = pin.head + ':' + path
+          const info = await this.git(this.directory.path, ['cat-file', '--batch-check=%(objecttype) %(objectsize)'], spec + '\n')
+          const blob = /^blob (\d+)\n$/.exec(info)
+          if (!blob) context['unavailable:' + path] = 'Not a file at this commit.'
+          else if (Number(blob[1]) > 4 * 1024 * 1024) context['unavailable:' + path] = 'File exceeds the source read limit.'
+          else {
+            const content = await read('cat-file', 'blob', spec)
+            if (content.includes('\0')) context['unavailable:' + path] = 'Binary file.'
+            else context[key] = content
+          }
+        }
       }
     }
     throw new Error('Incomplete Linux source inspection. Retry the reviewer.')

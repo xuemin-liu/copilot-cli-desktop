@@ -225,7 +225,8 @@ async function handle(request: WslRequest): Promise<unknown> {
       seat = new LinuxReviewSeat(root, { runner: runtime.runner, trust: trustStore })
     }
     if (!seat || (request.op !== 'reviewer-open' && request.op !== 'reviewer-turn')) throw new Error('Invalid reviewer request.')
-    return seat.request(request)
+    const id = discardId.getStore()
+    return seat.request(request, step => send({ event: 'review-step', id, step }))
   }
   if (isRelay) {
     if ((request.op !== 'meeting' && request.op !== 'tools') || request.op !== profileId || relay) {

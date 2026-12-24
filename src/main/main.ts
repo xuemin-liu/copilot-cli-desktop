@@ -7937,7 +7937,7 @@ async function loadForgeEvidenceForGroup(
   options: { metadataOnly?: boolean; liveBranchTips?: boolean } = {},
 ): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }> {
   const linux = linuxPulls.get(group as TempReviewerGroup)
-  if (linux) return { supported: true, snapshot: (await refreshLinuxPull(linux, options.metadataOnly)).snapshot }
+  if (linux) return { supported: true, snapshot: (await refreshLinuxPull(linux, options.metadataOnly, options.liveBranchTips)).snapshot }
   const allowHttpOrigin = explicitHttpOriginFromGitOrigin(group.origin)
   let endpoint: ParsedForgeEndpoint | null = resolveTrustedForgeEndpoint({
     origin: group.origin,
@@ -8749,9 +8749,11 @@ function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): str
   return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
 }
 
-async function refreshLinuxPull(guard: WslReviewGuard, metadata = false) {
-  const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata })
-  if (!validLinuxPull(guard.pull, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
+async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false) {
+  const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff })
+  // Only the round-limit note follows moving tips. Keep the original review pin for every other read.
+  const expected = handoff ? { ...guard.pull, head: result.snapshot.head, base: result.snapshot.base } : guard.pull
+  if (!validLinuxPull(expected, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
   return result
 }
 

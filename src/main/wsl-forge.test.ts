@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { access, writeFile } from 'node:fs/promises'
+import { access, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -55,7 +55,10 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
       "const { context, changes } = JSON.parse(input.split('\\n').at(-2))",
       "if (!context.history.includes('only linked') || changes !== '+patch') process.exit(2)",
       "if (context.base && (!context.diff.includes('+fix') || context.diff.includes('target-only'))) process.exit(3)",
-      "console.log(context['file:linked.txt'] === 'only linked\\n' ? 'OK' : 'READ [\"linked.txt\"]')",
+      "if (context.base && (!context.binary || !context.diff.includes('icon.png') || !context.diff.includes('\\ufffd'))) process.exit(4)",
+      "if (context['file:linked.txt'] && !context['unavailable:deleted.txt']) process.exit(5)",
+      "if (context.base && context['file:linked.txt'] && !context['unavailable:icon.png']) process.exit(6)",
+      "console.log(context['file:linked.txt'] === 'only linked\\n' ? 'OK' : context.readError ? 'READ [\"linked.txt\",\"deleted.txt\",\"icon.png\"]' : 'READ [\"linked.txt\"] extra')",
       "console.log(input.split('Receipt: ').at(-1))",
     ].join('\n')
     const seat = new LinuxReviewSeat(root, repo, async () => ({ cli: 'copilot', program: process.execPath, args: ['-e', script], env: {} }))
@@ -64,11 +67,17 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     assert.ok(typeof dir === 'string')
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), pin.head)
     assert.equal(execFileSync('git', ['remote'], { cwd: dir, encoding: 'utf8' }), '')
-    assert.equal(await seat.request({ op: 'reviewer-turn', turn: { ...turn, mode: pin.base ? 'pr' : 'meeting' } }), 'OK')
+    const steps: number[] = []
+    assert.equal(await seat.request({ op: 'reviewer-turn', turn: { ...turn, mode: pin.base ? 'pr' : 'meeting' } },
+      step => steps.push(step)), 'OK')
+    assert.deepEqual(steps, [1, 2])
     await seat.close()
     await assert.rejects(access(dir))
   }
   await review(code)
+  const shallow = join(repo.folder, '.git', 'shallow')
+  await writeFile(shallow, base + '\n', { flag: 'wx' })
+  try { await review(code) } finally { await unlink(shallow) }
   let head = '', occupied = false, authenticated = true
   const notes: unknown[] = []
   const user = { id: 7, login: 'fixture' }
@@ -108,7 +117,9 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   const planned = await run({ op: 'code-pin', target }) as CodePin
   assert.equal(planned.actorId, user.id)
   git('switch', '-qc', target.head)
-  head = await commit('fix.txt', 'fix')
+  await writeFile(join(root, 'icon.png'), Buffer.from([137, 80, 78, 71, 0, 1]))
+  git('add', 'icon.png')
+  head = await commit('fix.txt', 'fix \ufffd')
   const check = { op: 'code-pin', target, beforePush: planned } as const
   assert.equal((await run(check) as CodePin).head, head)
   await assert.rejects(run({ ...check, beforePush: { ...planned, actorId: 88 } }), /same Linux forge account/)
@@ -145,4 +156,14 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   snapshot.items[0]!.body += 'edited'
   assert.equal(exactLinuxPost(snapshot, 100, body), false)
   assert.equal(exactLinuxPost(checked.snapshot, 100, body), false)
+  base = await commit('moved.txt', 'base moved')
+  await assert.rejects(run(inspect))
+  await assert.rejects(run(publish), /identity/)
+  const handoff = { op: 'pull-check', pull, handoff: true } as const
+  const live = await run(handoff) as PullCheck
+  assert.ok(validLinuxPull({ ...pull, base }, live, checked.snapshot))
+  assert.ok(!validLinuxPull(pull, live, checked.snapshot))
+  assert.equal((await run({ ...handoff, metadata: true }) as PullCheck).pin.base, base)
+  await assert.rejects(run({ ...handoff, pull: { ...pull, target: { ...target, base: 'other' } } }), /identity/)
+  assert.equal(notes.length, 1)
 })

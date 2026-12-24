@@ -74,6 +74,7 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
     }
     const { head, base } = request.pull
     const inspect = request.op === 'pull-check' && request.inspect
+    const handoff = request.op === 'pull-check' && request.handoff && !inspect
     // Never fetch in a background read. Both tips must already be on Linux origin branches.
     const inspection = inspect ? await inspectReviewCommitAgentConfigs(runner, root, '', head, base) : undefined
     if (inspection && (!inspection.complete || inspection.modifiedAgentConfigs.length)) {
@@ -83,11 +84,12 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
       const snap = await fetchForgePullEvidence({ endpoint, projectCwd: '/', userDataDir: '/', runner, liveBranchTips: true, metadataOnly })
       if (!snap.actorId) throw new ReviewError('Sign in to the forge in this Linux distribution. For GitHub run gh auth login.')
       const refs = snap.pull
-      if (!snap.open || snap.merged || !snap.sameRepo || snap.head !== head || snap.base !== base
+      if (!snap.open || snap.merged || !snap.sameRepo || !fullCommit(snap.head) || !fullCommit(snap.base)
+        || (!handoff && (snap.head !== head || snap.base !== base))
         || refs?.number !== endpoint.prNumber || !refs.headRef || !refs.baseRef
         || [refs.headRepo, refs.baseRepo].some(repo => repo.toLowerCase() !== endpoint.repoPath.toLowerCase())
         || (request.pull.refs && (request.pull.refs.head !== refs.headRef || request.pull.refs.base !== refs.baseRef))
-        || (target && !matchesDeliveryPull(snap, target, endpoint.prNumber, head, base))
+        || (target && !matchesDeliveryPull(snap, target, endpoint.prNumber, snap.head, snap.base))
         || identity !== await repositoryIdentity(root)
         || (await readReviewRepo(root, runner, deps.trust)).revision.repository !== revision.repository) {
         throw new ReviewError('PR identity or revisions changed. Verify the open same-repository PR and both exact tips in Linux.')
@@ -96,7 +98,8 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
     }
     if (request.op === 'pull-check') {
       const snapshot = await read(request.metadata === true)
-      const result: PullCheck = { pin: { identity, head, base, repository: revision.repository }, snapshot, ...(inspection ? { inspection } : {}) }
+      const result: PullCheck = { pin: { identity, head: snapshot.head, base: snapshot.base, repository: revision.repository },
+        snapshot, ...(inspection ? { inspection } : {}) }
       if (Buffer.byteLength(JSON.stringify(result)) > 10 * 1024 * 1024) throw new ReviewError('PR evidence exceeds the Linux review limit.')
       return result
     }
