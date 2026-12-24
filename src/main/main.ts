@@ -21,7 +21,7 @@ import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,par
 import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
 import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
 import { prepareWslSession, wslLaunchIds, type WslRuleLaunch } from './wsl-session.js'
-import { readWslSkillBundle } from './wsl-skills.js'
+import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { switchHistory, type SwitchProgram } from './switch-history.js'
 import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
@@ -2046,7 +2046,8 @@ async function startLocalReview(projectId:string, choice:PullReview, title:strin
 }
 
 async function startWslReview(project:WorkspaceProfile, choice:PullReview, title:string, name:string, start:string, launch:ReviewLaunch):Promise<void> {
-  const { cli } = choice
+  const { cli } = choice, { tools, explicitOnly } = wslWorkflows()
+  const guide = bundledGuideHash(await readWslSkillBundle(tools, explicitOnly), 'review-pr')
   await wslWorktreeSession(project, title, { name, start }, {
     check() { if (!launch.current()) throw new Error('Automatic work was paused') },
     derive: profile => pullReviewProfile(profile, choice),
@@ -2055,7 +2056,10 @@ async function startWslReview(project:WorkspaceProfile, choice:PullReview, title
       async guard(root) {
         // A WSL terminal starts in a Windows system folder, so this is the Linux folder the connection is rooted in.
         if (root !== worktree.path || !await confirmWslWorktree(project, root)) throw new Error('The review worktree changed')
-        launch.verify(await wsl.forSession(project.id, root).call({ op: 'rule-worktree' }))
+        const found = await wsl.forSession(project.id, root).call({ op: 'rule-worktree', cli })
+        launch.verify(found)
+        // It passed when the session was prepared, and can have been edited since.
+        if (found.guide !== guide) throw new Error('The review-pr skill was changed')
       },
     } }),
     onCreated: launch.onCreated,

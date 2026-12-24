@@ -23,7 +23,7 @@ import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
 import { readRuleWorktree } from './rule-checkout.js'
-import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
+import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -315,7 +315,8 @@ async function handle(request: WslRequest): Promise<unknown> {
     case 'rule-worktree': {
       const runtime = await gitRuntime()
       if (!runtime) throw new Error('Install Git in this WSL distribution.')
-      return readRuleWorktree(root, runtime.runner, trustStore, true)
+      const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
+      return { ...found, guide: await installedGuideHash(request.cli, 'review-pr') }
     }
     case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
       const runtime = await gitRuntime()

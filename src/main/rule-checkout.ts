@@ -93,6 +93,11 @@ export async function readRuleCheckout(folder: string, runner: Runner, trust: Tr
   const cwd = await reviewedRoot(folder, runner, trust, options.exactRoot === true, signal)
   // Making the worktree asks the same, but only after the start was recorded.
   if (!await projectRepository(folder)) throw new RuleRefusal('layout')
+  // Git before 2.36 cannot list worktrees this way, and Desktop needs that to make one here. Linux finds its main checkout without it.
+  if (!options.exactRoot) {
+    const listed = await runner.run({ cwd, args: ['worktree', 'list', '--porcelain', '-z'], kind: 'read', disableHooks: true, timeoutMs: 10_000, signal })
+    if (listed.cancelled || listed.timedOut || listed.exitCode !== 0) throw new RuleRefusal('git')
+  }
   // An approval covers one checkout, so in a new worktree these settings would wait for a person.
   if ((await scanRepoConfig(runner as GitRunner, cwd, signal, undefined, 'shared')).items.length) throw new RuleRefusal('shared')
   const read = reader(runner, cwd, signal)

@@ -82,6 +82,25 @@ test('a repository Desktop cannot make worktrees for is refused before anything 
   } finally { git.cleanup() }
 })
 
+test('a Git that cannot list worktrees the way Desktop makes them is refused before anything is recorded', async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  try {
+    const trusted = { isTrusted: async () => true, areIncludesApproved: async () => true }
+    const root = realpathSync.native(git.repo('project'))
+    const head = git.plain(root, 'rev-parse', 'HEAD').trim(), base = { head, branch: 'main' }
+    git.plain(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+    // Git 2.30 to 2.35: an unknown option is a usage error.
+    const older = { run: async (options: Parameters<typeof git.runner.run>[0]) => {
+      const result = await git.runner.run(options)
+      return options.args[0] === 'worktree' && options.args.includes('-z') ? { ...result, exitCode: 129, stdout: Buffer.alloc(0) } : result
+    } }
+    await assert.rejects(readRuleCheckout(root, older, trusted, base), refused('git'))
+    assert.equal(ruleProblemNeeds('git'), 'start')
+    assert.equal((await readRuleCheckout(root, older, trusted, base, { exactRoot: true })).start, head, 'Linux does not need it')
+  } finally { git.cleanup() }
+})
+
 test('the Linux preflight refuses a submodule that keeps its own .git folder, as making its worktree would', async t => {
   const git = await createGitFixture()
   if (!git) return t.skip('Git unavailable')

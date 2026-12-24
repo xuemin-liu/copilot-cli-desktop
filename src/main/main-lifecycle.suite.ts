@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import { build } from 'esbuild'
@@ -29,6 +29,7 @@ import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './sess
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
 
@@ -11266,6 +11267,7 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   project.otherCli = { codex: { approval: 'allow-all' } }
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [active, project], activeProfileId: active.id }, capabilities)
   const start = 'b'.repeat(40), tip = 'c'.repeat(40)
+  const guide = bundledGuideHash(await readWslSkillBundle(resolve('resources', 'pr-workflows'), false), 'review-pr')
   const asked: { op: string; root?: string; request: Record<string, unknown> }[] = []
   const answers: Record<string, (request: Record<string, unknown>) => unknown> = {}
   const nameOf = (path: unknown) => String(path).split('/').at(-1)!
@@ -11273,7 +11275,7 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
     'rule-preflight': () => ({ repository: 'owner/repo', start }),
     worktree: ({ name }) => ({ path: '/home/u/repo.worktrees/' + name }),
     worktrees: ({ path }) => path === undefined ? [] : [{ path, name: nameOf(path), branch: nameOf(path) }],
-    'rule-worktree': ({ root }) => ({ repository: 'owner/repo', head: start, branch: nameOf(root) }),
+    'rule-worktree': ({ root }) => ({ repository: 'owner/repo', head: start, branch: nameOf(root), guide }),
     launch: ({ session }) => {
       const { cli } = session as { cli: string }
       return { program: '/usr/bin/' + cli, args: ['--linux'], version: '1.0.105', warning: null, sessionId: null,
@@ -11289,7 +11291,7 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   }, path => path)
   h.startableWsl()
   const github = pullRequestGithub(h, () => tip), rules = await h.reviewRules()
-  return { active, project, asked, answers, github, rules, start, tip }
+  return { active, project, asked, answers, github, rules, start, tip, guide }
 }
 
 for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts one ${cli} review in a WSL project, in the background`, async () => fixture(async (h, directory) => {
@@ -11307,6 +11309,7 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.deepEqual([asked[0]!.request.head, asked[0]!.request.branch], [tip, 'main'])
   assert.equal(steps.at(-1), 'rule-worktree', 'the folder is looked at last')
   assert.equal(asked.at(-1)!.root, folder)
+  assert.equal(asked.at(-1)!.request.cli, cli)
   for (const item of asked.filter(item => ['rule-preflight', 'launch'].includes(item.op))) {
     const session = item.request.session as import('./wsl-protocol.js').WslSession
     if (cli === 'codex') assert.deepEqual([session.config?.approval, session.config?.model], ['on-request', 'model'])
@@ -11411,15 +11414,19 @@ for (const [what, change] of Object.entries({
   'a draft that saving another rule saw during the last look': { op: 'rule-worktree', now: 'draft' },
   'a worktree on another commit': { op: 'rule-worktree', answer: { repository: 'owner/repo', head: 'e'.repeat(40), branch: '' } },
   'a skill that could not be installed for the session': { op: 'launch', answer: { program: '/usr/bin/copilot', args: [], version: '1', warning: null, sessionId: null } },
-} as Record<string, { op: string; pause?: boolean; now?: 'closed' | 'draft'; answer?: unknown }>)) test(`${what} starts no WSL review`, async () => fixture(async (h, directory) => {
-  const { active, project, answers, github, rules, start } = await linuxReviews(h, directory)
-  await automaticReviews(rules, project.id, 'copilot')
+  'a Copilot review guide edited during the start': { op: 'rule-worktree', guide: 'f'.repeat(64) },
+  'a Codex review guide edited during the start': { op: 'rule-worktree', guide: 'f'.repeat(64), cli: 'codex' },
+  'a review guide removed during the start': { op: 'rule-worktree', guide: null },
+} as Record<string, { op: string; pause?: boolean; now?: 'closed' | 'draft'; answer?: unknown; guide?: string | null; cli?: 'codex' }>)) test(`${what} starts no WSL review`, async () => fixture(async (h, directory) => {
+  const { active, project, answers, github, rules, start, guide } = await linuxReviews(h, directory)
+  const cli = change.cli ?? 'copilot'
+  await automaticReviews(rules, project.id, cli)
   github.open(1)
   answers[change.op] = request => {
     if (change.pause) void rules.setPaused(true, project.id)
     if (change.answer) return change.answer
     const path = String(request.path ?? request.root), name = path.split('/').at(-1)!
-    const usual = change.op === 'worktrees' ? [{ path, name, branch: name }] : { repository: 'owner/repo', head: start, branch: name }
+    const usual = change.op === 'worktrees' ? [{ path, name, branch: name }] : { repository: 'owner/repo', head: start, branch: name, guide: change.guide === undefined ? guide : change.guide }
     if (!change.now) return usual
     if (change.now === 'closed') github.pulls.length = 0
     else github.pulls[0]!.draft = true
