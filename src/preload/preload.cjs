@@ -163,6 +163,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   listSessionWorktrees: (profileId) => ipcRenderer.invoke('desktop:list-session-worktrees', profileId),
   listSessionClis: profileId => ipcRenderer.invoke('desktop:list-session-clis', profileId),
   createTabWithAttachments: (title, options) => ipcRenderer.invoke('desktop:create-tab-with-attachments', title ?? null, options ?? null),
+  wslFiles: target => ipcRenderer.invoke('desktop:wsl-files', target),
+  wslFileAction: (token, action) => ipcRenderer.invoke('desktop:wsl-file-action', token, action),
   newSessionFromWindow: () => ipcRenderer.invoke('desktop:new-session-from-window'),
   onNewSessionRequest: (listener) => {
     const handler = (_event, attachments) => listener(attachments === true)
