@@ -59,7 +59,7 @@ async function setup() {
       pulls.push(pull)
       return pull
     },
-    async tick() { now += 120_001; await store.tick() },
+    async tick(after = 120_001) { now += after; await store.tick() },
     async rule(automatic = true) {
       await store.configure('project', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
       if (automatic) await store.setMode(store.rules()[0]!.id, 'automatic', store.rules()[0]!.revision)
@@ -205,6 +205,48 @@ test('a pull request first seen while another starts is remembered: closed, it s
   await tickSeeing(h, [1, 3], [1, 3], [1, 3])
   await h.tick(); await h.tick()
   assert.deepEqual(h.started, [key(1), key(3)])
+}))
+
+for (const draft of [false, true]) test(`a closure that one rule saw counts for another rule of the repository, with a ${draft ? 'draft' : 'queued pull request'}`, async () => fixture(async h => {
+  // Two projects of one repository, read in turn, a minute apart.
+  const minute = 60_001
+  await h.rule()
+  await h.tick()
+  await h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+  await h.store.setMode(h.store.rules()[1]!.id, 'automatic', h.store.rules()[1]!.revision)
+  await h.tick(minute)
+  h.host.ready = () => false
+  const closed = h.open(1, { draft }), kept = h.open(2, { draft })
+  await h.tick(minute); await h.tick(minute)
+  h.pulls.splice(h.pulls.indexOf(closed), 1)
+  await h.tick(minute) // Only the first rule reads while it is closed.
+  closed.draft = kept.draft = false; h.pulls.push(closed)
+  h.host.ready = () => true
+  await h.tick(minute); await h.tick(minute); await h.tick(minute)
+  assert.deepEqual(h.started, [key(2)])
+}))
+
+test('a reading that answers late does not undo what a newer one showed', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  const api = h.host.api
+  let answer!: () => void, held = false
+  const late = new Promise<void>(resolve => { answer = resolve })
+  h.host.api = async path => {
+    const result = await api(path)
+    if (path.includes('/pulls?') && !held) { held = true; await late }
+    return result
+  }
+  // Another rule is saved: its reading starts before the pull request opens and ends after a newer one saw it.
+  const saving = h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+  while (!held) await new Promise(resolve => setImmediate(resolve))
+  h.open(1)
+  await h.tick()
+  answer(); await saving
+  assert.equal(h.store.previews().find(p => p.key === key(1))!.state, 'preview')
+  h.host.ready = () => true
+  await h.tick()
+  assert.deepEqual(h.started, [key(1)])
 }))
 
 test('a full project decodes the history once per pass, not once for each waiting preview', async () => fixture(async h => {

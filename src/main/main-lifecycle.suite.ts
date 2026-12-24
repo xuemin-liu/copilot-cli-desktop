@@ -152,6 +152,8 @@ interface Harness {
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
+  /** Whether the CLI's installed review-pr skill is the bundled one. */
+  setReviewSkillBundled(bundled: boolean): void
   /** The CLI of a tab reports what it is doing. */
   sessionActivity(tabId: string, activity: 'working' | 'idle' | null): void
   /** A WSL shell of a WSL workspace starts without asking Windows for the distribution, which no test machine is asked to have. */
@@ -509,6 +511,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         }
       `,
       './pr-workflow-skills.js': `
+        export const reviewSkill = { bundled: true };
+        export async function bundledSkillInstalled(cli, tools, name) { return name === 'review-pr' && reviewSkill.bundled; }
         export { cliSkillsLocations, managedSkillMarker, MANAGED_SKILL_MARKER_FILE, withSkillsLock } from ${JSON.stringify(join(dirname(mainPath), 'pr-workflow-skills.js'))};
         export function cliHasExplicitEnvOverride() { return false; }
         export async function provisionPrWorkflowSkillsForCli() {}
@@ -689,6 +693,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { removeWsl } from './wsl-process.js';
+        import { reviewSkill } from './pr-workflow-skills.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
         import { closeSummaryOwners, closeSummaryOwnerReasons, setCloseSummaryOwnershipHook } from './session-close-summary-owner.js';
@@ -933,6 +938,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
             wsl.discoverySource = (id, taken, root) => ({ current: () => wsl.forSession(id, root), existing: () => undefined, taken, claims: new Set() });
           },
+          setReviewSkillBundled(bundled) { reviewSkill.bundled = bundled; },
           async reviewRules() {
             app.isReady = () => true; refreshCopilotResolutionIfChanged = async () => {};
             workflows(); deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
@@ -11111,6 +11117,11 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(worktrees(), 1)
   assert.equal(h.spawns.length, 0)
   plain(repo, 'config', '--unset', 'remote.origin.pushurl')
+  h.setReviewSkillBundled(false)
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.match(rules.previews()[0]!.refusal!, /needs its own review-pr skill/)
+  assert.deepEqual([rules.previews()[0]!.state, rules.rules()[0]!.launches, worktrees(), h.spawns.length], ['preview', 0, 1, 0])
+  h.setReviewSkillBundled(true)
   await rules.startPreview(rules.previews()[0]!.id)
 
   const [preview] = rules.previews()

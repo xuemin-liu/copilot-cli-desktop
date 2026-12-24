@@ -211,7 +211,7 @@ import { createOtherCliCache } from './agent-cli-cache.js'
 import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
-import { cliHasExplicitEnvOverride, cliSkillsLocations, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
+import { bundledSkillInstalled, cliHasExplicitEnvOverride, cliSkillsLocations, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
@@ -1788,6 +1788,12 @@ async function prepareIssueSkills(cli: SessionCli) {
   await provisionPrWorkflowSkillsForCli(cli, bundledPrWorkflows().tools)
 }
 
+/** An unattended review relies on the bundled guide for its safety rules, so an emptied or edited copy refuses, as in WSL. */
+async function prepareReviewSkill(cli: SessionCli) {
+  await prepareIssueSkills(cli)
+  if (!await bundledSkillInstalled(cli, bundledPrWorkflows().tools, 'review-pr')) throw new Error('The review-pr skill was changed')
+}
+
 async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean) {
   const {projectId, repository} = rule
   const {cli} = delivery
@@ -1913,7 +1919,7 @@ async function checkLocalReview(projectId:string, choice:PullReview, event:Autom
   try { profile = await checkPullReview(projectId, choice) }
   catch (error) { throw error instanceof RuleRefusal ? error : new RuleRefusal('settings') }
   if (!profile.path) throw new RuleRefusal('root')
-  await prepareIssueSkills(choice.cli).catch(() => { throw new RuleRefusal('skill') })
+  await prepareReviewSkill(choice.cli).catch(() => { throw new RuleRefusal('skill') })
   return readRuleCheckout(profile.path, runner, gitTrustStore(), event)
 }
 

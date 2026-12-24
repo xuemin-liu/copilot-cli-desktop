@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import {
+  bundledSkillInstalled,
   cliHasExplicitEnvOverride,
   cliSkillsLocations,
   MANAGED_SKILL_MARKER_FILE,
@@ -250,6 +251,23 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   )
   assert.ok((await stat(join(hostHome, '.copilot', 'skills', 'review-and-fix-pr', 'SKILL.md'))).isFile())
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
+})
+
+test('a bundled skill that was emptied, edited or removed does not count as installed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-intact-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const tools = resolve('resources/pr-workflows'), env = {}
+  for (const cli of SESSION_CLIS) {
+    const intact = () => bundledSkillInstalled(cli, tools, 'review-pr', env, root)
+    assert.equal(await intact(), false, 'not installed yet')
+    await provisionPrWorkflowSkillsForCli(cli, tools, env, root)
+    assert.equal(await intact(), true)
+    const installed = join(cliSkillsLocations(cli, env, root).skillsDir, 'review-pr', 'SKILL.md')
+    await writeFile(installed, '')
+    await provisionPrWorkflowSkillsForCli(cli, tools, env, root)
+    assert.equal(await readFile(installed, 'utf8'), '', 'provisioning keeps the edit')
+    assert.equal(await intact(), false)
+  }
 })
 
 test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {

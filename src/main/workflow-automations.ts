@@ -55,6 +55,9 @@ export class WorkflowAutomations {
   private next=new Map<string,number>();private failures=new Map<string,number>();private now:()=>number
   private pauseEpoch=0
   private readonly nextLaunch=new Map<string,number>()
+  /** Readings are numbered as they start: one that answers late must not undo what a newer one of its repository showed. */
+  private readings=0
+  private readonly settled=new Map<string,number>()
   private readonly sourceRetryAt=new Map<string,number>()
   failed=false
   constructor(path:string,private host:AutomationHost){
@@ -182,8 +185,10 @@ export class WorkflowAutomations {
     if(id&&!previous)throw new Error('Unknown automation rule')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     const actors=await resolveAutomationActors(this.host.api,template,names)
+    const reading=++this.readings
     const events=await readAutomationEvents(this.host.api,repository,template)
     if(this.stopped)return
+    if(pullReview)this.settleClosed(repository.toLowerCase(),events,reading)
     if(this.host.scopeKey(projectId,delivery,pullReview)!==scopeKey)throw new Error('Project settings changed; try again')
     const current=previous?this.rules().find(r=>r.id===id):undefined
     if(previous&&current?.revision!==previous.revision)throw new Error('Rule changed; try again')
@@ -404,30 +409,38 @@ export class WorkflowAutomations {
     }
   }
   private async read(rule:AutomationRule):Promise<AutomationEvent[]>{
+    const reading=++this.readings
     const events=await this.readSource(rule)
-    if(!this.stopped&&this.rules().find(r=>r.id===rule.id)?.revision===rule.revision){
-      this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)
-      if(rule.pullReview)this.settleClosed(rule,events)
-    }
+    if(this.stopped)return events
+    if(this.rules().find(r=>r.id===rule.id)?.revision===rule.revision){this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)}
+    if(rule.pullReview)this.settleClosed(rule.repository,events,reading)
     return events
   }
   /**
    * The listing is every open pull request, drafts included, so one that is missing was closed before it started. Every
-   * successful reading settles that at once, and remembers each new one it is the first to see: whichever reading sees it
-   * closed, it does not start when it reopens.
+   * successful reading settles that at once for every rule of the repository, and remembers each new one it is the first to
+   * see: whichever reading sees it closed, it does not start when it reopens.
    */
-  private settleClosed(rule:AutomationRule,events:AutomationEvent[]):void {
+  private settleClosed(repository:string,events:AutomationEvent[],reading:number):void {
+    if(reading<(this.settled.get(repository)??0))return
+    this.settled.set(repository,reading)
+    const rules=new Map(this.rules().filter(r=>r.pullReview&&r.repository===repository).map(r=>[r.id,r]))
+    if(!rules.size)return
     const open=new Set(events.map(e=>e.key))
-    const closed=this.previews().filter(p=>p.ruleId===rule.id&&p.revision===rule.revision&&p.state==='preview'&&!open.has(p.key))
-    const waiting=(this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?').all(rule.id,PENDING) as {source:string}[])
-    const observed:Record<string,string>=Object.fromEntries(waiting.filter(row=>!open.has(row.source)).map(row=>[row.source,CLOSED]))
+    const closed=this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision&&!open.has(p.key))
+    const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
     const known=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')
-    for(const e of events)if(e.at>=rule.activatedAt&&rule.actors.some(a=>a.id===e.actorId)&&!known.get(rule.id,e.key))observed[e.key]=PENDING
-    if(!closed.length&&!Object.keys(observed).length)return
+    const observed=[...rules.values()].map(rule=>{
+      const waiting=pending.all(rule.id,PENDING) as {source:string}[]
+      const seen:Record<string,string>=Object.fromEntries(waiting.filter(row=>!open.has(row.source)).map(row=>[row.source,CLOSED]))
+      for(const e of events)if(e.at>=rule.activatedAt&&rule.actors.some(a=>a.id===e.actorId)&&!known.get(rule.id,e.key))seen[e.key]=PENDING
+      return [rule.id,seen] as const
+    }).filter(([,seen])=>Object.keys(seen).length)
+    if(!closed.length&&!observed.length)return
     this.db.exec('BEGIN IMMEDIATE')
     try{
       for(const p of closed)this.writePreview({...p,state:'stale'})
-      this.observe(rule.id,observed)
+      for(const [id,seen] of observed)this.observe(id,seen)
       this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
     for(const p of closed)this.nextLaunch.delete(p.id)

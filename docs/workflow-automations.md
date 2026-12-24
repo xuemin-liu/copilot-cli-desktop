@@ -55,7 +55,8 @@ remember this folder for future sessions**. That trusts every worktree inside it
 waiting WSL tab can show **Unknown** and raise no notification, so look at the tabs of running reviews.
 
 **Before a worktree is made**, Desktop checks the repository root, that it can make worktrees for this kind of clone, reviewed Git settings, one fetch and one push URL that
-both match the rule, the CLI and the skill. In WSL it also checks that Linux `gh` is installed and signed in. If a check
+both match the rule, the CLI and the skill. The CLI's **review-pr** skill must be the bundled one: Desktop keeps your edits
+to it, and then refuses to start an unattended review with them. In WSL it also checks that Linux `gh` is installed and signed in. If a check
 needs you, the preview says what to fix and waits: nothing was created, the start is refunded, and Desktop does not try
 again by itself. Fix it and select **Start PR review**. When the fix is in the rule or its project's settings, save the
 rule. That starts a new baseline, so review this pull request by running **review-pr** with its URL in a CLI tab (a Linux
