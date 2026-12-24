@@ -42,8 +42,8 @@ importers:
         specifier: 3.3.8
         version: 3.3.8
       lucide-react:
-        specifier: 1.77.0
-        version: 1.77.0(@types/react@19.3.4)(react@19.3.1)
+        specifier: 1.94.0
+        version: 1.94.0(@types/react@19.3.4)(react@19.3.1)
       node-pty:
         specifier: 1.1.0
         version: 1.1.0
@@ -1669,8 +1669,8 @@ packages:
     resolution: {integrity: sha512-Jo6dJ04CmSjuznwJSS3pUeWmd/H0ffTlkXXgwZi+eq1UCmqQwCh+eLsYOYCwY991i2Fah4h1BEMCx4qThGbsiA==}
     engines: {node: '>=10'}
 
-  lucide-react@1.77.0:
-    resolution: {integrity: sha512-VS6sOi8ZUH1qm6swBL/tpI4xAhB6pFTdHvw3pfCJD+DaTJwpyynVzfOS6mdyMZ+OCdY/GMSQbqinOMOPbNSrQA==}
+  lucide-react@1.94.0:
+    resolution: {integrity: sha512-24k8ZpNKUwjFWDVjNwywaE6Do7tWZNidqAk2oRWxvRd8u6xVOnmrcqUHpnwAJey76Kv3HHGZb0F/doLvuunJSQ==}
     peerDependencies:
       '@types/react': '*'
       react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
@@ -3829,7 +3829,7 @@ snapshots:
     dependencies:
       yallist: 4.0.0
 
-  lucide-react@1.77.0(@types/react@19.3.4)(react@19.3.1):
+  lucide-react@1.94.0(@types/react@19.3.4)(react@19.3.1):
     dependencies:
       react: 19.3.1
     optionalDependencies:
