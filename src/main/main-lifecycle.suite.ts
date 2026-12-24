@@ -14269,7 +14269,8 @@ test('a model read from the conversation never stops a Claude Code tab from rest
   } finally { delete process.env.ANTHROPIC_MODEL }
 }))
 
-for (const action of ['empty Enter', 'cancelled /resume', '/usage', 'model selected', 'open picker', 'stale echo', 'changed recipient']) {
+for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'erased draft', 'retained draft',
+  'model selected', 'model sub-menu', 'open picker', 'stale echo', 'changed recipient', '/clear', '/new']) {
   test('WSL desktop sends use the real terminal tracker after ' + action, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -14288,27 +14289,84 @@ for (const action of ['empty Enter', 'cancelled /resume', '/usage', 'model selec
     await pause(250)
     await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
     if (action === 'stale echo') await write('real prompt')
-    if (action === '/usage') await write('/usage')
-    if (action === 'model selected') await write('/model')
-    if (action === 'cancelled /resume' || action === 'open picker') await write('/resume')
+    if (action === '/usage' || action.endsWith('draft')) await write('/usage')
+    if (action === '/clear' || action === '/new') await write(action)
+    if (action.startsWith('model')) await write('/model')
+    if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
     await write('\r')
-    if (action === 'cancelled /resume' || action === 'open picker' || action === 'model selected') {
+    if (action === 'double Enter') await write('\r')
+    if (['cancelled /resume', 'double Esc', 'open picker'].includes(action) || action.startsWith('model')) {
       frame('', 'Enter to select · Esc to cancel')
       await pause(180)
-      if (action === 'cancelled /resume') await write('\x1b')
-      if (action === 'model selected') await write('\r')
+      if (action === 'cancelled /resume' || action === 'double Esc') await write('\x1b')
+      if (action === 'double Esc') await write('\x1b')
+      if (action.startsWith('model')) await write('\r')
+      if (action === 'model sub-menu') await write('\r')
     }
     if (action === 'changed recipient') control.recipient = 'wsl:' + 'b'.repeat(64)
     if (action !== 'open picker') frame()
+    if (action.endsWith('draft')) {
+      await pause(200)
+      await write('x')
+      frame('x')
+      if (action === 'erased draft') {
+        await write('\x7f')
+        frame()
+      }
+    }
     await pause(2150)
     for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
-    if (['open picker', 'stale echo', 'changed recipient'].includes(action)) {
+    if (['open picker', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
       assert.deepEqual(pasted(), [])
       return
     }
     assert.equal(pasted().length, 1)
+    const inputs = spawn.written.length
     frame('Check CI')
-    await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'the verified paste is submitted once')
+    await waitFor(() => spawn.written.slice(inputs).filter(key => key === '\r').length, count => count === 1, 'the verified paste is submitted once')
+  }))
+}
+
+for (const interveningInput of [false, true]) {
+  test('WSL desktop sends after a brief working frame respect intervening input = ' + interveningInput, async () => fixture(async h => {
+    const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    h.stubWsl(() => { throw new Error('Must not launch Linux') }, path => path)
+    const tab = await h.createWslCopilot(project.id)
+    const spawn = h.spawns.at(-1)!
+    const status: import('./wsl-protocol.js').WslPromptStatus = { identity: '1'.repeat(64), offset: 12, version: null, mode: null,
+      idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
+    const control = h.simulateLinuxPrompt(tab, async () => ({ ...status }), true)
+    const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
+      '\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer
+    const pasted = () => spawn.written.filter(chunk => chunk.includes('Copilot CLI Desktop'))
+    const tick = async () => { h.desktopSendTick(); await pause(60) }
+    const schedule = (text: string) => h.request('desktop:schedule-create', tab, { recipient: control.recipient, text, kind: 'once', at: Date.now() })
+    spawn.emitData(frame())
+    await tick()
+    await pause(1650)
+    await schedule('First')
+    await tick()
+    await waitFor(pasted, messages => messages.length === 1, 'first paste')
+    spawn.emitData(frame('First'))
+    await waitFor(() => spawn.written.includes('\r'), Boolean, 'first Enter')
+    if (interveningInput) await h.request('desktop:write-tab', tab, 'manual\r')
+    spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
+    status.recorded = true
+    status.end = 'final'
+    await tick()
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.state, 'ended')
+    status.recorded = false
+    status.end = null
+    await pause(2150)
+    await schedule('Second')
+    for (let i = 0; i < 3; i++) await tick()
+    assert.equal(pasted().length, interveningInput ? 1 : 2)
+    if (!interveningInput) {
+      spawn.emitData(frame('Second'))
+      await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
+    }
   }))
 }
 

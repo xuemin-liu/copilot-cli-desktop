@@ -251,7 +251,9 @@ export class LinuxSessionRelay {
 
   private probing = false
   async probe(request: import('./wsl-protocol.js').WslProbe) {
-    if (!this.launchId || this.probing || this.tools || this.cli !== 'copilot') return null
+    if (!this.launchId || this.tools || this.cli !== 'copilot') return null
+    // A Windows read timeout does not cancel the outstanding Linux read.
+    if (this.probing) return 'partial' as const
     this.probing = true
     try {
       return await this.binding.probe(await this.pid(), this.launchId, request)

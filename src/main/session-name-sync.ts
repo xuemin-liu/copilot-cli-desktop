@@ -105,10 +105,11 @@ export class PromptDraft {
 
   /** A resume picker or command can redraw another conversation before the store binding changes. */
   get awaitingConversation(): boolean { return this.resumePending }
-  /** The exact submitted command, never guessed from a recalled or edited prompt. */
+  /** Only known commands. A new conversation must never be treated as just closing a panel. */
   get panelCommand(): string | null {
     const entry = this.unrecorded.at(-1)
-    return this.panelOpen && entry?.id === this.commandEntry && entry?.text?.startsWith('/') ? entry.text : null
+    return this.panelOpen && entry?.id === this.commandEntry && entry?.text?.startsWith('/')
+      && !/^\/(?:clear|new)\b/i.test(entry.text) ? entry.text : null
   }
   conversationIdentified(): void { this.resumePending = false }
   /**

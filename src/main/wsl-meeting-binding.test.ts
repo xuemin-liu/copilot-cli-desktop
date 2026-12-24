@@ -386,7 +386,9 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   }
   const dir = await create(id)
   const probe = () => relay.probe({ op: 'prompt-status', fresh: true })
-  const verified = await probe()
+  const first = probe()
+  assert.equal(await probe(), 'partial', 'overlap with a slow read waits without invalidating the owner')
+  const verified = await first
   assert.ok(verified && verified !== 'partial')
   assert.equal(verified.version, '1.0.105')
   await mkdir(join(home, 'sub'))
