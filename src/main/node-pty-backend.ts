@@ -46,7 +46,8 @@ export async function spawnNodePty(file: string, args: string[], options: SpawnO
     rows: options.rows,
     name: 'xterm-256color',
   })
-  // A terminal session leads its own process group, so the watchdog's group kill reaches everything it started.
+  // The Windows job protects against owner crashes. Normal close must only stop
+  // console clients, leaving independent GUI descendants running.
   const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
   let exited = false
   child.onExit(() => {
@@ -59,12 +60,8 @@ export async function spawnNodePty(file: string, args: string[], options: SpawnO
     if (exited || (terminated && process.platform === 'win32')) return
     terminated = true
     // The caller commonly kills and then disposes; never ask ConPTY to terminate twice.
-    if (process.platform === 'win32') {
-      // The job still owns descendants during ConPTY's output drain, even if
-      // the shell is gone. Always close the PTY, including on job setup failure.
-      try { watchdog?.terminate?.() } finally { child.kill() }
-    } else if (child.pid > 1) signalProcessGroup(child.pid, (signal ?? 'SIGHUP') as NodeJS.Signals)
-    else child.kill(signal)
+    if (process.platform !== 'win32' && child.pid > 1) signalProcessGroup(child.pid, (signal ?? 'SIGHUP') as NodeJS.Signals)
+    else child.kill(process.platform === 'win32' ? undefined : signal)
   }
   return {
     pid: child.pid,
@@ -82,10 +79,10 @@ export async function spawnNodePty(file: string, args: string[], options: SpawnO
     dispose: () => {
       if (disposed) return
       disposed = true
+      watchdog?.release()
       if (!exited && !terminated) {
         try { stop() } catch { /* The process may already have exited. */ }
       }
-      watchdog?.release()
     },
   }
 }

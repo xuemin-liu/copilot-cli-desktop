@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { spawnNodePty } from '../node-pty-backend.js'
 import { windowsSystemExecutable } from '../resolve-copilot.js'
@@ -12,7 +15,7 @@ childProcess.fork = () => { throw new Error('Desktop cannot fork a console helpe
 
 const natural = mode === 'quiet' || mode === 'final-output'
 const options = { cols: 120, rows: 24, cwd: process.cwd(), env: process.env }
-const terminal = mode === 'no-job'
+const terminal = mode === 'no-job' || mode === 'resize-close'
   ? (await import('node-pty')).spawn(windowsSystemExecutable('cmd.exe'), ['/d', '/q'], options)
   : natural
     ? await spawnNodePty(process.execPath, ['-e', mode === 'quiet' ? 'process.exitCode=37' : 'console.log("last-marker");process.exitCode=37'], options)
@@ -38,9 +41,38 @@ terminal.onExit(event => {
   if ('dispose' in terminal) terminal.dispose?.()
 })
 let child: number | undefined
+let gui: string | undefined
 try {
   const shell = terminal.pid!
-  if (!natural) {
+  if (mode === 'resize-close') {
+    assert.ok('pause' in terminal)
+    // Hold the first output until the shell is gone so queued layout work
+    // runs after the native exit callback.
+    const pty = terminal as typeof terminal & { _socket: import('node:net').Socket, _agent: { exitCode?: number } }
+    pty.pause()
+    await waitFor(() => pty._socket.readableLength > 0, 'missing buffered shell output')
+    assert.equal(output, '')
+    pty.resize(123, 30)
+    process.kill(shell)
+    pty.kill()
+    await waitFor(() => pty._agent.exitCode !== undefined, 'missing native exit')
+    pty.resume()
+  } else if (!natural) {
+    if (mode === 'kill' || mode === 'dispose' || mode === 'drain') {
+      // A GUI app launched from the shell shares its watchdog job, but isn't
+      // attached to the console. Ask it to acknowledge a file after close.
+      gui = mkdtempSync(join(tmpdir(), 'pty-gui-'))
+      const script = join(gui, 'windowless.js')
+      writeFileSync(script, `
+        var fs = new ActiveXObject('Scripting.FileSystemObject');
+        var dir = fs.GetParentFolderName(WScript.ScriptFullName);
+        fs.CreateTextFile(fs.BuildPath(dir, 'started')).Close();
+        while (!fs.FileExists(fs.BuildPath(dir, 'check'))) WScript.Sleep(50);
+        fs.CreateTextFile(fs.BuildPath(dir, 'survived')).Close();
+      `)
+      terminal.write(`start "" "${windowsSystemExecutable('wscript.exe')}" //B //T:35 "${script}"\r`)
+      await waitFor(() => existsSync(join(gui!, 'started')), 'GUI child did not start')
+    }
     // start /b leaves a separate console client behind when cmd exits.
     terminal.write(`start "" /b "${process.execPath}" -e "console.log('ready-'+process.pid+'!');setTimeout(()=>{},35000)"\r`)
     const ready = /ready-(\d+)!/
@@ -62,14 +94,20 @@ try {
     }
   }
   await waitFor(() => exits.length > 0, 'missing PTY exit')
+  if (mode === 'resize-close') assert.ok(output.length > 0)
   if (natural || mode === 'survivor') assert.equal(exits[0], 37)
   if (mode === 'final-output') assert.match(output, /last-marker/)
   await delay(mode === 'survivor' ? 3000 : 250)
   assert.equal(exits.length, 1)
   assert.ok(!alive(shell))
   if (child) assert.equal(alive(child), mode === 'survivor', 'unexpected attached child lifetime')
+  if (gui) {
+    writeFileSync(join(gui, 'check'), '')
+    await waitFor(() => existsSync(join(gui!, 'survived')), 'closing the terminal killed an independent GUI app')
+  }
   console.log('verified PTY exit')
 } finally {
   if (child && alive(child)) process.kill(child)
   if ('dispose' in terminal) terminal.dispose?.()
+  if (gui) rmSync(gui, { recursive: true, force: true, maxRetries: 3 })
 }

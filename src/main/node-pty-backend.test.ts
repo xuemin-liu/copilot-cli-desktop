@@ -38,12 +38,12 @@ test('PTY shutdown preserves POSIX signal escalation and avoids duplicate ConPTY
     const fixture = await import(pathToFileURL(outfile).href)
     const pty = await fixture.spawnNodePty('shell', [], { cwd: '.', env: {}, cols: 80, rows: 24 })
     pty.kill('SIGTERM'); pty.kill('SIGKILL'); pty.dispose(); pty.dispose()
-    assert.deepEqual(fixture.signals, platform === 'linux' ? ['SIGTERM', 'SIGKILL', 'release'] : ['job', undefined, 'release'])
+    assert.deepEqual(fixture.signals, platform === 'linux' ? ['SIGTERM', 'SIGKILL', 'release'] : [undefined, 'release'])
   }
 })
 
 // A leaked conout worker would keep the subprocess alive past the timeout.
-for (const mode of ['kill', 'dispose', 'no-job', 'quiet', 'final-output', 'survivor', 'drain']) {
+for (const mode of ['kill', 'dispose', 'no-job', 'quiet', 'final-output', 'survivor', 'drain', 'resize-close']) {
   test(`Windows PTY under the Electron fork restriction: ${mode}`, { skip: process.platform !== 'win32' }, async () => {
     const file = fileURLToPath(new URL('./fixtures/windows-pty-host.js', import.meta.url))
     const result = await promisify(execFile)(process.execPath, ['--unhandled-rejections=strict', file, mode],

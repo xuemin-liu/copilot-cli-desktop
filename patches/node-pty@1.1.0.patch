@@ -13,15 +13,44 @@ diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
          this._conoutSocketWorker.onReady(function () {
              _this._conoutSocketWorker.connectSocket(_this._outSocket);
          });
-@@ -179,6 +184,11 @@
-     };
-     WindowsPtyAgent.prototype._getConsoleProcessList = function () {
-         var _this = this;
-+        // Desktop owns the process tree via a Windows job. Electron's main
-+        // process cannot fork the console list helper with RunAsNode disabled.
-+        if (process.versions.electron && process.type === 'browser') {
-+            return Promise.resolve([]);
-+        }
-         return new Promise(function (resolve) {
-             var agent = child_process_1.fork(path.join(__dirname, 'conpty_console_list_agent'), [_this._innerPid.toString()]);
-             agent.on('message', function (message) {
+@@ -136,7 +141,10 @@
+             if (!this._useConptyDll) {
+                 this._inSocket.readable = false;
+                 this._outSocket.readable = false;
+-                this._getConsoleProcessList().then(function (consoleProcessList) {
++                // Desktop's Electron main process cannot fork the console helper
++                // with RunAsNode disabled. Close just this console instead.
++                var desktop = process.versions.electron && process.type === 'browser';
++                if (!desktop) this._getConsoleProcessList().then(function (consoleProcessList) {
+                     consoleProcessList.forEach(function (pid) {
+                         try {
+                             process.kill(pid);
+@@ -148,6 +156,11 @@
+                     });
+                 });
+                 this._ptyNative.kill(this._pty, this._useConptyDll);
++                if (desktop) {
++                    // The native handle may already be gone during shell exit
++                    // drain. Closing input still stops the attached clients.
++                    this._inSocket.destroy();
++                }
+                 this._conoutSocketWorker.dispose();
+             }
+             else {
+diff --git a/lib/windowsTerminal.js b/lib/windowsTerminal.js
+--- a/lib/windowsTerminal.js
++++ b/lib/windowsTerminal.js
+@@ -126,7 +126,13 @@
+         if (cols <= 0 || rows <= 0 || isNaN(cols) || isNaN(rows) || cols === Infinity || rows === Infinity) {
+             throw new Error('resizing must be done using positive cols and rows');
+         }
++        var deferred = !this._isReady;
+         this._deferNoArgs(function () {
++            // First data can arrive after job termination. A stale resize
++            // must not throw from the socket callback and skip queued kill().
++            if (deferred && _this._agent.exitCode !== undefined) {
++                return;
++            }
+             _this._agent.resize(cols, rows);
+             _this._cols = cols;
+             _this._rows = rows;
