@@ -33,6 +33,7 @@ handle, only input/output/resize events.
   - **Require separate merge approval** is off for new delivery rules. The session may merge its PR after plan review, PR review and successful checks. Turn it on to have the session stop until you ask it to merge. Rules saved before this setting was added keep requiring approval until you uncheck it.
   - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Watch the session for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit. A live delivery tab uses a project slot and a regular session tab until stopped or closed.
   - **Investigate** remains the default read-only action. Failed CI checks support investigation only.
+- **Automation → New pull request opened** starts one **review-pr** session for each new GitHub pull request by the authors you list, in a local or WSL project. It posts findings and never approves. That is an instruction to the CLI, so answer its permission prompts with care. See [Pull request reviews](docs/workflow-automations.md#pull-request-reviews).
 - **[Project schedules](docs/scheduled-prompts.md#project-schedules)** open a new Copilot, Claude Code, Codex or Antigravity session in a local project once, at intervals or daily. Use **Schedules** in the sidebar to pause, resume or delete schedules and check recent launches. Desktop must be running.
 - **Keep going** (⟳ in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
@@ -1192,8 +1193,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
   `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
   need a longer **Worktree timeout (minutes)** in Settings. Submodules are not supported.
-- **Automation** is unavailable for WSL projects: automatic tasks, PR follow-ups, PR automation started from chat,
-  project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
+- **Automation** in WSL projects is limited to rules for [new pull requests](docs/workflow-automations.md#pull-request-reviews).
+  They need Linux `gh`, signed in, and post as that account. Unavailable are issue and CI rules, automatic tasks, PR
+  follow-ups, PR automation started from chat, project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **File attachments.** Choose **New session with attachments** in the sidebar menu or use the paperclip in
   a running Copilot, Claude, Codex or Antigravity session. Browse the Linux workspace or the selected linked

@@ -55,16 +55,23 @@ test('Linux follow-up posts include peer replies without discussion, even for a 
     const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, granted: true, wsl: true })
     if (!replacement) mailbox.enqueue(seat.id, delivery(1))
     mailbox.enqueue(seat.id, { ...delivery(2), deferral: true })
-    mailbox.enqueue(seat.id, { ...delivery(3, 'Close', 'vote'), deferral: true })
+    mailbox.enqueue(seat.id, { ...delivery(3), deferral: true })
+    mailbox.enqueue(seat.id, { ...delivery(4, 'Close', 'vote'), deferral: true })
     const controller = new AbortController()
     const deps: GuestDeps = {
       ...meeting().deps,
-      material: async (_id, name, round) => name === 'replies' ? 'Peer objection ' + round : name === 'post' ? 'Check' : null,
+      material: async (_id, name, round) => name === 'replies' ? 'Peer objection ' + round : name === 'post' ? 'Check'
+        : name === 'transcript' ? 'Topic: limits\nOriginal plan'
+        : name === 'changes' ? ({ 1: '+first patch', 3: '+updated' } as Record<number, string>)[round] ?? null : null,
       turnCompleted: (_seat, item) => { if (item.kind === 'vote') controller.abort() },
     }
     await driveLinuxReviewer(mailbox, deps, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
       assert.equal(turn.replies, turn.round === 1 ? '' : 'Peer objection ' + (turn.round - 1))
       assert.equal(!!turn.deferral, turn.round > 1)
+      assert.equal(turn.transcript, 'Topic: limits\nOriginal plan')
+      assert.equal(turn.changesRound, turn.round < 3 ? 1 : 3)
+      assert.equal(turn.changes, turn.round < 3 ? '+first patch' : '+updated')
+      assert.deepEqual(turn.earlierPatches, turn.round < 3 ? [] : [{ round: 1, patch: '+first patch' }])
       return 'My own response'
     })
   }

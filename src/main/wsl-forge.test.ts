@@ -63,6 +63,8 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     git('commit', '-qm', text)
     return git('rev-parse', 'HEAD')
   }
+  await commit('legacy.bat', 'echo legacy\r')
+  await commit('.gitattributes', '*.bat text eol=crlf')
   let base = await commit('linked.txt', 'only linked')
   assert.notEqual(repo.git('rev-parse', 'HEAD').trim(), base)
   const code = await run({ op: 'code-pin' }) as CodePin
@@ -88,6 +90,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     assert.ok(typeof dir === 'string')
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), pin.head)
     assert.equal(execFileSync('git', ['remote'], { cwd: dir, encoding: 'utf8' }), '')
+    assert.match(execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8' }), / M legacy\.bat/)
     const steps: number[] = []
     assert.equal(await seat.request({ op: 'reviewer-turn', turn: { ...turn, mode: pin.base ? 'pr' : 'meeting' } },
       step => steps.push(step)), 'OK')
@@ -112,7 +115,10 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     if (path === '/api/v1/version') return json({ version: '1.22.0' })
     if (path === '/swagger.v1.json') return json({ info: { title: 'Gitea API' } })
     if (path === '/api/v1/user') return json(authenticated ? user : {})
-    if (path.endsWith('/reviews')) return json([])
+    if (path.endsWith('/reviews')) return json([{ id: 50, user, comments_count: 1 }])
+    if (path.endsWith('/reviews/50/comments')) {
+      return json([{ id: 51, user, body: 'Keep this unchanged', path: 'fix.txt', line: 1, side: 'RIGHT', new_position: 1 }])
+    }
     if (path.endsWith('/comments')) {
       if (req.method === 'POST') {
         let payload = ''
@@ -122,7 +128,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
       }
       return json(notes)
     }
-    return json({ number: 12, state: 'open', user, head: { sha: head, ref: target.head, repo: project },
+    return json({ number: 12, state: 'open', title: 'Timeout', body: 'Client only', user, head: { sha: head, ref: target.head, repo: project },
       base: { sha: base, ref: target.base, repo: project } })
   })
   server.listen(0, '127.0.0.1')
@@ -159,6 +165,10 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   const inspect = { op: 'pull-check', pull, inspect: true } as const
   const checked = await run(inspect) as PullCheck
   assert.ok(validLinuxPull(pull, checked))
+  assert.deepEqual(checked.snapshot.reviewContext, { title: 'Timeout', description: 'Client only' })
+  const inline = checked.snapshot.items.find(item => item.kind === 'inline')
+  assert.equal(inline?.body, 'Keep this unchanged')
+  assert.deepEqual(inline?.location, { path: 'fix.txt', line: 1, side: 'RIGHT', new_position: 1 })
   await review(checked.pin)
   await assert.rejects(run({ ...inspect, pull: { ...pull, url: url + '2/pulls/12' } }))
   await assert.rejects(run({ ...inspect, pull: { ...pull, head: base } }))
@@ -174,7 +184,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   assert.equal(notes.length, 1)
   const { snapshot } = await run(inspect) as PullCheck
   assert.equal(exactLinuxPost(snapshot, 100, body), true)
-  snapshot.items[0]!.body += 'edited'
+  snapshot.items.find(item => item.id === 100)!.body += 'edited'
   assert.equal(exactLinuxPost(snapshot, 100, body), false)
   assert.equal(exactLinuxPost(checked.snapshot, 100, body), false)
   base = await commit('moved.txt', 'base moved')

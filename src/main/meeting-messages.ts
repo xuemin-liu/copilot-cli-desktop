@@ -120,7 +120,8 @@ function roleLine(role: string | null | undefined, coWork = false): string[] {
 }
 
 /** What a finding has to carry, so the host can tell a checked problem from a guess. */
-const EVIDENCE_RULE = 'For each finding, say what supports it: a check you ran, with the command and what it showed, or the source that shows it (code, a document or a contract), naming what triggers it, where it happens and what goes wrong. Mark anything you could not check as untested, and leave out speculation and style preferences nobody asked for.'
+export const VOTE_EVIDENCE_RULE = 'After OBJECT, name each open item and what supports it: a check you ran, or the source that shows it.'
+export const EVIDENCE_RULE = 'For each finding, say what supports it: a check you ran, with the command and what it showed, or the source that shows it (code, a document or a contract), naming what triggers it, where it happens and what goes wrong. Mark anything you could not check as untested, and leave out speculation and style preferences nobody asked for.'
 
 /** A host's round, as an attendee receives it. */
 export function postMessage(message: PostMessage): string {
@@ -201,7 +202,7 @@ export function voteMessage(message: VoteMessage): string {
   if (message.joinedLate) lines.push(`You joined while the meeting was under way; earlier rounds are in ${paths.transcript}.`)
   lines.push(
     'Start your reply with AGREE if you accept these items as they are, or with OBJECT followed by what is still open. A reply that starts with neither counts as an objection.',
-    'After OBJECT, name each open item and what supports it: a check you ran, or the source that shows it.',
+    VOTE_EVIDENCE_RULE,
   )
   if (message.deferral) lines.push(meetingVoteDeferralNote(message.round))
   lines.push(message.coWork

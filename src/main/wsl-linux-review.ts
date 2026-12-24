@@ -44,7 +44,7 @@ type Open = Extract<WslRequest, { op: 'reviewer-open' }>
  * expose one commit. Ordinary meetings and PRs also need its ancestry. */
 export class LinuxReviewSeat {
   private readonly abort = new AbortController()
-  private directory?: { path: string; id: string; git?: string; head?: string }
+  private directory?: { path: string; id: string; git?: string; head?: string; baseline?: string }
   private code: CodePin | null | undefined
   private command?: ReviewCommand
   private pending: Promise<unknown> | undefined
@@ -117,10 +117,22 @@ export class LinuxReviewSeat {
       await this.git(path, ['rev-list', '--count', ...tips, '--'])
     }
     await this.git(path, ['-c', 'submodule.recurse=false', 'checkout', '--quiet', '--detach', pin.head])
+    this.directory.baseline = await this.checkoutState(path, false)
     this.directory.head = pin.head
     await this.check()
     this.command = command
     return path
+  }
+
+  private async checkoutState(path: string, cleanup: boolean) {
+    const read = (...args: string[]) => this.git(path, args, undefined, cleanup)
+    const status = await read('status', '--porcelain', '--ignored', '--untracked-files=all', '-z')
+    if (!status) return ''
+    // A historical CRLF blob can appear modified immediately after checkout.
+    // Only tolerate tracked unstaged differences and detect edits to those same files.
+    if (status.split('\0').some(row => row && !row.startsWith(' M '))) throw new Error('The private Linux checkout was modified.')
+    const diff = await read('diff', '--binary', '--no-ext-diff', '--no-textconv', '--')
+    return createHash('sha256').update(status).update(diff).digest('hex')
   }
 
   private async check(cleanup = false) {
@@ -131,7 +143,7 @@ export class LinuxReviewSeat {
     if (!dir.head) return // Interrupted setup, before this directory was given to a CLI.
     const read = (...args: string[]) => this.git(dir.path, args, undefined, cleanup).then(text => text.trim())
     if (await read('rev-parse', 'HEAD') !== dir.head || await read('rev-parse', '--abbrev-ref', 'HEAD') !== 'HEAD'
-      || await read('status', '--porcelain', '--ignored', '--untracked-files=all')) {
+      || await this.checkoutState(dir.path, cleanup) !== dir.baseline) {
       throw new Error('The private Linux checkout was modified.')
     }
   }

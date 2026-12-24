@@ -22,6 +22,7 @@ export interface ForgeEvidenceItem {
   kind: 'review' | 'inline' | 'issue'
   id: number
   parentReviewId?: number
+  location?: Record<string, string | number>
   state?: string
   user: string
   userId: string | number | null
@@ -42,6 +43,7 @@ export interface ForgePullEvidenceSnapshot {
   actorId: string | number | null
   actorLogin: string | null
   items: ForgeEvidenceItem[]
+  reviewContext?: { title: string; description: string }
   pull?: {
     number: number
     authorId: number | null
@@ -811,6 +813,26 @@ function pullIdentity(pull: Record<string, unknown>, head: PullRef, base: PullRe
   }
 }
 
+// Untrusted Linux prompt context only. Keep these fields out of receipt text and PR identity.
+function reviewContext(pull: Record<string, unknown>) {
+  if (!linuxTools) return {}
+  const bounded = (value: unknown, limit: number) => typeof value !== 'string' ? ''
+    : value.length <= limit ? value : value.slice(0, limit) + '\n[Truncated. Report this coverage gap.]'
+  return { reviewContext: { title: bounded(pull.title, 1024), description: bounded(pull.body ?? pull.description, 256 * 1024) } }
+}
+
+function inlineLocation(comment: Record<string, unknown>) {
+  if (!linuxTools) return {}
+  const location: Record<string, string | number> = {}
+  for (const key of ['path', 'side', 'start_side', 'old_path', 'new_path', 'line', 'original_line', 'start_line',
+    'position', 'original_position', 'old_line', 'new_line', 'old_position', 'new_position', 'diff_position_id']) {
+    const value = comment[key]
+    if (typeof value === 'string') location[key] = value.slice(0, 4096)
+    else if (typeof value === 'number' && Number.isSafeInteger(value)) location[key] = value
+  }
+  return { location }
+}
+
 export async function fetchForgePullEvidence(options: {
   endpoint: ParsedForgeEndpoint & { forge: SupportedForge }
   userDataDir: string
@@ -878,6 +900,7 @@ export async function fetchForgePullEvidence(options: {
       const parentReviewId = typeof rec.pull_request_review_id === 'number' ? rec.pull_request_review_id : undefined
       items.push({
         kind: 'inline',
+        ...inlineLocation(rec),
         id: Number(rec.id),
         ...(parentReviewId !== undefined ? { parentReviewId } : {}),
         user: user.login ?? '',
@@ -902,6 +925,7 @@ export async function fetchForgePullEvidence(options: {
     }
     return {
       forge: 'github',
+      ...reviewContext(pullRaw),
       open: pullRaw.state === 'open' && !pullRaw.merged,
       merged: Boolean(pullRaw.merged),
       head: String(headObj.sha ?? '').toLowerCase(),
@@ -931,6 +955,7 @@ export async function fetchForgePullEvidence(options: {
       const commit = item.original_commit_id || item.commit_id
       return {
         kind: inline ? 'inline' : 'issue',
+        ...(inline ? inlineLocation(item) : {}),
         id: Number(item.id),
         user: user?.login ?? '',
         userId: user?.id ?? null,
@@ -942,6 +967,7 @@ export async function fetchForgePullEvidence(options: {
     const merged = Boolean(pullRaw.merged_at) || pullRaw.state === 'merged'
     return {
       forge: 'gitee',
+      ...reviewContext(pullRaw),
       open: pullRaw.state === 'open' && !merged,
       merged,
       head: String(head.sha ?? '').toLowerCase(),
@@ -1001,6 +1027,7 @@ export async function fetchForgePullEvidence(options: {
             const cUser = (cRec.user ?? {}) as { id?: number; login?: string }
             items.push({
               kind: 'inline',
+              ...inlineLocation(cRec),
               id: cId,
               parentReviewId: reviewId,
               user: cUser.login ?? '',
@@ -1030,6 +1057,7 @@ export async function fetchForgePullEvidence(options: {
     }
     return {
       forge: 'gitea',
+      ...reviewContext(pullRaw),
       open: String(pullRaw.state ?? '').toLowerCase() === 'open' && !pullRaw.merged,
       merged: Boolean(pullRaw.merged),
       head: String(headObj.sha ?? '').toLowerCase(),
@@ -1092,6 +1120,7 @@ export async function fetchForgePullEvidence(options: {
     const pos = (rec.position ?? null) as { new_path?: string; head_sha?: string } | null
     items.push({
       kind: pos?.new_path ? 'inline' : 'issue',
+      ...(pos ? inlineLocation(pos) : {}),
       id: Number(rec.id),
       user: author.username ?? '',
       userId: author.id ?? null,
@@ -1102,6 +1131,7 @@ export async function fetchForgePullEvidence(options: {
   }
   return {
     forge: 'gitlab',
+    ...reviewContext(mrRaw),
     open: mrState === 'opened',
     merged: mrState === 'merged',
     head: sourceBranchTipSha || String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),

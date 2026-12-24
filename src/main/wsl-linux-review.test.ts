@@ -46,7 +46,10 @@ test('Linux meetings include the trusted post and vote deferral rules only when 
   for (const kind of ['post', 'vote'] as const) {
     const turn = { mode: 'meeting', kind, round: 6, post: 'Check', replies: '', changes: '', snapshot: '' } as const
     const prompt = (deferral: boolean) => runLinuxReview(echo, '/', { ...turn, deferral }, new AbortController().signal)
-    assert.doesNotMatch(await prompt(false), /Deferring minor findings is on/)
+    const plain = await prompt(false)
+    assert.doesNotMatch(plain, /Deferring minor findings is on/)
+    assert.match(plain, kind === 'post' ? /For each finding, say what supports it/ : /After OBJECT, name each open item and what supports it/)
+    assert.match(plain, /Use source evidence/)
     assert.match(await prompt(true), kind === 'post' ? /record eligible minor points/ : /you may AGREE/)
   }
 })

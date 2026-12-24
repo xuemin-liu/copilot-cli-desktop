@@ -22,7 +22,9 @@ import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
-import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
+import { rulePreflight } from './wsl-rule-preflight.js'
+import { readRuleWorktree } from './rule-checkout.js'
+import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -334,6 +336,16 @@ async function handle(request: WslRequest): Promise<unknown> {
       const runtime = await gitRuntime()
       return createLinuxWorktree(root, request, runtime && { supported: runtime.executable.supported, runner: runtime.runner }, trustStore)
     }
+    case 'rule-worktree': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution.')
+      const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
+      return { ...found, guide: await installedGuideHash(request.cli, 'review-pr') }
+    }
+    case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
+      const runtime = await gitRuntime()
+      return runtime && { supported: runtime.executable.supported, runner: runtime.runner }
+    } })
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)

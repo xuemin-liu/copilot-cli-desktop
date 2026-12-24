@@ -36,6 +36,10 @@ export interface QueueHost {
   start(url: string, profileId: string): Promise<void>
   /** Automatic work paused for this project (or everywhere): the queue starts nothing, and catches up on resume. */
   paused?(profileId: string): boolean
+  /** An Automation rule set to Automatic reviews this repository's new PRs: the queue then discovers none itself. */
+  ruleReviews?(repository: string): boolean
+  /** Whether Desktop still has this project. A queue whose project was removed reviews nothing. */
+  exists?(profileId: string): boolean
   now?: () => number
   /** Saves the queue file; tests hold it to reach the moment between recording a start and making it. */
   write?: (path: string, text: string) => Promise<void>
@@ -54,25 +58,35 @@ export function startupReopens(exists: (name: string) => boolean): { followups: 
 /** How long a "review PR N" waits for PR N to exist. */
 export const EXPECTED_PR_WAIT_MS = 60 * 60_000
 
+/** An Automation rule already reviews this repository's new PRs, so the queue does not turn on for it. */
+export class QueueBlocked extends Error {
+  constructor(repository: string) { super(`An Automation rule already reviews new pull requests in ${repository}. Turn that rule off first.`) }
+}
+
 export class PrReviewQueue {
   private state: Record<string, QueueState> = {}
   private readonly revisions = new Map<string, number>()
   private busy = false
-  private loaded = false
   private readonly now: () => number
+  private loading: Promise<void> | null = null
   constructor(private readonly path: string, private readonly host: QueueHost) { this.now = host.now ?? Date.now }
 
-  async load(): Promise<void> {
-    if (this.loaded) return
+  /** One read for every caller: a second one that finished late would put the file's state back over a newer one. */
+  load(): Promise<void> { return this.loading ??= this.read() }
+  private async read(): Promise<void> {
     try {
       const parsed = JSON.parse(await readFile(this.path, 'utf8')) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) { const state = normalize(value); if (state) this.state[id] = state }
       }
     } catch { /* No queue yet, or an unreadable one: nothing is enabled. */ }
-    this.loaded = true
   }
   views(): Record<string, QueueState> { return structuredClone(this.state) }
+  /** Whether any project's queue reviews this repository's new PRs. Only meaningful after `load`. */
+  reviews(repository: string): boolean {
+    return Object.entries(this.state).some(([id, state]) => state.enabled && state.repository === repository.toLowerCase() && this.host.exists?.(id) !== false)
+  }
+  private ruleReviews(repository: string): boolean { return this.host.ruleReviews?.(repository) === true }
 
   private revision(profileId: string): number { return this.revisions.get(profileId) ?? 0 }
   private bump(profileId: string): number { const next = this.revision(profileId) + 1; this.revisions.set(profileId, next); return next }
@@ -89,6 +103,8 @@ export class PrReviewQueue {
     if (this.revision(profileId) !== revision) throw new Error('The new-PR queue was changed meanwhile; ask again')
     const current = this.state[profileId]
     if (repository !== undefined && listing.repository !== repository.toLowerCase()) throw new Error(`This project's origin is ${listing.repository}, not ${repository}`)
+    // Nothing is awaited between this and the change below, so a rule cannot turn on in between.
+    if (this.ruleReviews(listing.repository)) throw new QueueBlocked(listing.repository)
     // Already on for this repository: nothing changes, so a check under way (a start being recorded) carries on.
     if (current?.enabled && current.repository === listing.repository) return structuredClone(current)
     this.bump(profileId)
@@ -155,16 +171,19 @@ export class PrReviewQueue {
           if (found.reason !== null) note = `#${found.number}: ${found.reason}`
           else if (!pick) { pick = found; done.add(found.number) }
         }
-        const fresh = latest.enabled
+        // An Automation rule reviews these. They count as seen, so turning that rule off does not bring them back here.
+        const ruled = latest.enabled && this.ruleReviews(listing.repository)
+        const fresh = latest.enabled && !ruled
           ? listing.pulls.filter((candidate) => !latest.seen.includes(candidate.number) && candidate.createdAt >= Math.floor(latest.activatedAt / 1000) * 1000).sort((a, b) => a.number - b.number)
           : []
         if (!pick) pick = fresh.find((candidate) => candidate.reason === null) ?? null
         const started = pick
         // Recorded before it starts, so a crash mid-start cannot start it twice; a failed start is not retried by itself.
         const recorded = this.apply(profileId, revision, (state) => ({ ...state,
-          seen: started ? [...state.seen.filter((n) => n !== started.number), started.number].slice(-5000) : state.seen,
+          seen: ruled ? [...new Set([...state.seen, ...listing.pulls.map((pull) => pull.number)])].slice(-5000)
+            : started ? [...state.seen.filter((n) => n !== started.number), started.number].slice(-5000) : state.seen,
           waiting: fresh.filter((candidate) => candidate.reason !== null && candidate.number !== started?.number).map((candidate) => candidate.number).slice(0, 200),
-          expected: state.expected.filter((e) => !done.has(e.number)), lastError: note }))
+          expected: state.expected.filter((e) => !done.has(e.number)), lastError: note ?? (ruled ? new QueueBlocked(listing.repository).message : null) }))
         if (!recorded) continue
         await this.save()
         if (!started) continue
@@ -179,7 +198,7 @@ export class PrReviewQueue {
         try {
           await this.host.start(started.url, profileId)
           const expected = latest.expected.find(item => item.number === started.number)
-          if (!latest.enabled && expected && expected.discover !== false && this.apply(profileId, revision, state => {
+          if (!latest.enabled && expected && expected.discover !== false && !this.ruleReviews(listing.repository) && this.apply(profileId, revision, state => {
             if (state.repository !== listing.repository) return state
             return { ...state, enabled: true, activatedAt: now, seen: listing.pulls.map(pull => pull.number).slice(-5000) }
           })) await this.save()

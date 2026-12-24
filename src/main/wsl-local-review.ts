@@ -96,7 +96,31 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     const local = 'code' in review ? undefined : review.attached(mailbox)
     const post = await deps.material(meetingId, 'post', round)
     if (!post) throw new Error('The review post is missing.')
-    if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
+    let transcript: string | null = null
+    let changesRound = 0
+    const earlierPatches: { round: number; patch: string }[] = []
+    if (!local) {
+      // Each CLI starts fresh. The transcript includes the topic and every
+      // post and reply up to the meeting limit, but only names patch files.
+      transcript = await deps.material(meetingId, 'transcript', round)
+      if (!transcript) throw new Error('Meeting history is unavailable. Retry the reviewer.')
+      changes = ''
+      let remaining = MAX_MEETING_PATCH_CHARS
+      for (let i = round; i > 0 && active(); i--) {
+        const patch = await deps.material(meetingId, 'changes', i)
+        if (!patch?.trim()) continue
+        if (!changesRound) {
+          changes = patch
+          changesRound = i
+        } else if (patch.length <= remaining) {
+          earlierPatches.push({ round: i, patch })
+        } else {
+          earlierPatches.push({ round: i, patch: 'Earlier patches omitted at the meeting size limit. Report this coverage gap.' })
+          break
+        }
+        remaining -= patch.length
+      }
+    } else if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
     // Follow-up posts may refer to a peer's objection even without discussion.
     // A replacement reviewer has no local history, so use the shared record.
     const replies = kind === 'post' && (local || round === 1) ? previous
@@ -109,7 +133,7 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     if (!pending()) continue
     const reply = await run({ kind, round, post, replies, changes, snapshot: local?.snapshot ?? '',
       ...(delivery.deferral ? { deferral: true } : {}),
-      ...(!local ? { mode: 'meeting' } : {}) })
+      ...(transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
     if (!pending()) continue
     await validate()
     if (!pending() || mailbox.answer(guest.id) !== delivery) continue
