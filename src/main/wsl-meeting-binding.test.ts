@@ -358,6 +358,44 @@ test('only the live WSL scan can skip an oversized saved history while retaining
   await assert.rejects(log.latest(), /128 MiB/)
 })
 
+test('Linux desktop prompts require the launch PID, its sole lock and the exact folder', { skip: process.platform !== 'linux' }, async t => {
+  const home = await directory(t)
+  const original = process.env.COPILOT_HOME
+  process.env.COPILOT_HOME = join(home, 'isolated')
+  t.after(() => {
+    if (original === undefined) delete process.env.COPILOT_HOME
+    else process.env.COPILOT_HOME = original
+  })
+  const id = randomUUID(), launchId = randomUUID()
+  const relay = new LinuxSessionRelay(home, id, () => {}, 'copilot', undefined, launchId)
+  const folder = await relay.open()
+  t.after(() => relay.close())
+  const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "console.log(1);setInterval(()=>{},1000)"', 'sh', launchId, process.execPath])
+  t.after(() => { child.kill() })
+  await once(child.stdout, 'data')
+  await writeFile(join(folder, 'pid'), String(child.pid))
+  const store = copilotSessionRoot(process.env)
+  const create = async (sessionId: string) => {
+    const dir = join(store, sessionId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'events.jsonl'), record('session.start', {
+      sessionId, context: { cwd: home }, startTime: new Date().toISOString(), copilotVersion: '1.0.105',
+    }))
+    await writeFile(join(dir, 'inuse.' + child.pid + '.lock'), '')
+    return dir
+  }
+  const dir = await create(id)
+  const probe = () => relay.probe({ op: 'prompt-status', fresh: true })
+  assert.equal((await probe())?.version, '1.0.105')
+  await mkdir(join(home, 'sub'))
+  await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '/sub\n')
+  assert.equal(await probe(), null)
+  await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '\n')
+  assert.ok(await probe())
+  await create(randomUUID())
+  assert.equal(await probe(), null, 'a retained conversation blocks automatic input')
+})
+
 test('Linux sh helper requires the bound caller and private socket, forwards no paths and cancels a lost poll',
   { skip: process.platform !== 'linux', timeout: 20_000 }, async t => {
     const home = await directory(t)

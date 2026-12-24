@@ -8,6 +8,7 @@ import type { SessionIdDiscovery } from './agent-cli.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { PtySession } from './pty-session.js'
 import { sessionCliLabel } from './session-cli.js'
+import { WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint } from './wsl-client.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { validLinuxRoot } from './wsl-location.js'
@@ -227,9 +228,14 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         const timeout = setTimeout(() => relay.close(), 15_000)
         try {
           options.signal?.throwIfAborted()
-          return kind === 'meeting'
-            ? await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
-            : await relay.call({ op: 'tools', sessionId: command.sessionId!, bundle: {
+          if (kind === 'meeting') {
+            const dir = await relay.call({ op: 'meeting', sessionId: command.sessionId, cli, launchId })
+            if (cli === 'copilot' && command.sessionId) {
+              wslPromptRelays.set(session, new WslPromptRelay(relay, endpoint, command.sessionId))
+            }
+            return dir
+          }
+          return await relay.call({ op: 'tools', sessionId: command.sessionId!, bundle: {
               program: await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8'),
               browserGuide: 'Use absolute paths on Linux storage. Recording sharing is unavailable in WSL.\n\n'
                 + browserInstructions('linux').split('## Workflow recordings')[0],

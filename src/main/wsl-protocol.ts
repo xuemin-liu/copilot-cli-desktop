@@ -94,10 +94,26 @@ export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
 export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal, check "git worktree list" and the repository\'s .worktrees folder, '
   + 'and remove what remains before trying again.'
 
+/** Summaries only. Event text, paths in the session store and user names stay on Linux. */
+export interface WslPromptStatus {
+  identity: string
+  offset: number
+  idle: boolean
+  version: string | null
+  mode: import('./permission-modes.js').SessionPermissionMode | null
+  recorded: boolean
+  takeover: boolean
+  end: 'final' | 'error' | 'abort' | null
+  tool: boolean
+  done: boolean
+}
+export type WslProbe = { op: 'prompt-status'; nonce?: string; recover?: boolean; fresh?: boolean }
+
 export type WslRequest =
+  | WslProbe
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
-  | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
+  | { op: 'meeting'; launchId?: string; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
@@ -131,6 +147,7 @@ interface Responses {
   browse: WslDirectory
   tools: string
   meeting: string
+  'prompt-status': WslPromptStatus | null
   'meeting-changes': string
   'local-pin': LinuxReviewPin
   'reviewer-open': string

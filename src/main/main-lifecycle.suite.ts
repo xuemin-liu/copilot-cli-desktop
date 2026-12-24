@@ -192,6 +192,7 @@ interface Harness {
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
+  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>): { screen: string; connected: boolean; recipient: string }
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
   /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
@@ -1109,6 +1110,28 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           refuseNextDesktopJournalBegin: (beforeRefusal) => {
             const journal = deliveryJournal, begin = journal.begin;
             journal.begin = () => { journal.begin = begin; beforeRefusal(); return null; };
+          },
+          simulateLinuxPrompt(tabId, read) {
+            app.isReady = () => true;
+            const session = managedTabs.get(tabId).session;
+            const tab = tabsState.tabs.find(t => t.id === tabId);
+            const control = { screen: 'empty', connected: true, recipient: 'wsl:' + 'a'.repeat(64) };
+            const relay = {
+              sessionId: tab.lastSessionId, target: desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl,
+              get connected() { return control.connected; },
+              recipient: () => control.recipient,
+              async probe() { return this.status = await read(); }
+            };
+            wslPromptRelays.set(session, relay);
+            Object.defineProperties(session, {
+              bracketedPaste: { get: () => true },
+              screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
+              idleCopilotPrompt: { get: () => control.screen }
+            });
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105' } : t) };
+            syncTabState();
+            sessionLastOutputAt.delete(tabId);
+            return control;
           },
           keepGoingDue: (tabId) => { const loop = keepGoingLoops.get(tabId); if (loop) loop.dueAt = Date.now(); },
           expireDesktopSend: (tabId) => { const run = desktopSendTurns.get(tabId); if (run) desktopSendConfirmExpired(tabId, run.deliveryId); },
@@ -14233,6 +14256,83 @@ test('a model read from the conversation never stops a Claude Code tab from rest
     assert.deepEqual(h.spawns.at(-1)!.args, ['--resume', id])
     assert.equal(state.tabs[0]!.otherCliBlocked, undefined)
   } finally { delete process.env.ANTHROPIC_MODEL }
+}))
+
+test('WSL desktop sends recheck the recipient after paste, cancel on manual input and hold when disconnected', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.stubWsl(() => { throw new Error('Must not launch Linux') }, path => path)
+  const tab = await h.createWslCopilot(project.id)
+  const spawn = h.spawns.at(-1)!
+  let resume: (() => void) | undefined
+  let defer = false
+  const status: import('./wsl-protocol.js').WslPromptStatus = { identity: '1'.repeat(64), offset: 12, version: null, mode: null,
+    idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
+  const control = h.simulateLinuxPrompt(tab, async () => {
+    if (defer) await new Promise<void>(resolve => { resume = resolve })
+    return status
+  })
+  const state = () => h.request('desktop:get-state')
+  h.desktopSendTick()
+  await pause(50)
+  const { recipient } = control
+  assert.equal((await state()).desktopSendAvailability![tab]!.start, null)
+  await h.request('desktop:keep-going-set', tab, true, { recipient })
+  const pasted = () => spawn.written.filter(chunk => chunk.includes('Copilot CLI Desktop'))
+  for (const screen of ['draft', 'approval']) {
+    control.screen = screen
+    h.keepGoingDue(tab)
+    h.desktopSendTick()
+    await pause(30)
+    assert.equal(pasted().length, 0)
+  }
+  control.screen = 'empty'
+  h.keepGoingDue(tab)
+  h.desktopSendTick()
+  await waitFor(pasted, messages => messages.length === 1, 'one nudge reaches the WSL terminal')
+  control.screen = 'draft'
+  defer = true
+  await waitFor(() => !!resume, Boolean, 'the second Linux check is pending')
+  await h.request('desktop:write-tab', tab, 'x')
+  resume!()
+  await pause(80)
+  assert.equal(spawn.written.includes('\r'), false)
+  assert.equal(spawn.written.at(-1), 'x')
+  assert.equal((await state()).keepGoing![0]?.state, 'stopped')
+  defer = false
+  await h.request('desktop:schedule-create', tab, { recipient, text: 'Check CI', kind: 'once', at: Date.now() + 60000 })
+  const id = (await state()).schedules![0]!.id
+  const edit = await h.request('desktop:schedule-edit', tab, id) as import('./workflow-schedules.js').ScheduleEdit
+  await h.request('desktop:schedule-create', tab, { recipient, editId: id, revision: edit.revision, text: 'Check tests', kind: 'once', at: Date.now() })
+  control.connected = false
+  h.desktopSendTick()
+  const held = (await state()).schedules![0]!.pending!
+  assert.equal(held.hold, 'target')
+  await assert.rejects(async () => h.request('desktop:schedule-occurrence', held.id, 'send-now'), /Restart/)
+  assert.equal(pasted().length, 1)
+  control.connected = true
+  control.screen = 'empty'
+  await h.request('desktop:write-tab', tab, '\x03')
+  await pause(2100) // PromptDraft requires two seconds without input.
+  await h.request('desktop:schedule-occurrence', held.id, 'send-now')
+  h.desktopSendTick()
+  await waitFor(pasted, messages => messages.length === 2, 'the edited prompt is sent once')
+  assert.match(pasted()[1]!, /Check tests/)
+  control.screen = 'draft'
+  await waitFor(() => spawn.written.includes('\r'), Boolean, 'verified enter')
+  status.recorded = true
+  status.idle = false
+  h.desktopSendTick()
+  await pause(30)
+  h.expireDesktopSend(tab)
+  assert.equal((await state()).schedules![0]!.sent, 1)
+  status.idle = true
+  status.end = 'final'
+  h.desktopSendTick()
+  await pause(30)
+  assert.equal((await state()).schedules![0]!.state, 'ended')
+  assert.equal(pasted().length, 2)
 }))
 
 // Keep going and scheduled prompts (docs/keep-going.md, docs/scheduled-prompts.md).

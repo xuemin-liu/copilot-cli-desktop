@@ -20,6 +20,7 @@ import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
 import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
+import { wslPromptRelays, type WslPromptRelay } from './wsl-desktop-send.js'
 import { prepareWslSession, wslLaunchIds } from './wsl-session.js'
 import { switchHistory, type SwitchProgram } from './switch-history.js'
 import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
@@ -2608,7 +2609,7 @@ const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!ses
   else if(item&&tabsState.tabs.some(tab=>tab.id===item.tabId))activateSessionTab(item.tabId)
   else restoreMainWindow()
 }))
-function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[],Date.now(),{keepGoing:view.keepGoing??[],schedules:view.schedules??[]}):workflowAttention(tabsState.tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews(),Date.now(),{keepGoing:keepGoingViews(),schedules:scheduleViewsNow()})}
+function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[],Date.now(),{keepGoing:view.keepGoing??[],schedules:view.schedules??[]}):workflowAttention(sessionWindowData().tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews(),Date.now(),{keepGoing:keepGoingViews(),schedules:scheduleViewsNow()})}
 function workflowViews(): import('./workflow-types.js').WorkflowTask[] {
   try { return workflowResources.views(workflowStore?.list()??[],new Set(tabsState.tabs.map(tab=>tab.lastSessionId).filter((id):id is string=>id!==null))) }
   catch { taskStoreUnavailable(); return [] }
@@ -2627,7 +2628,7 @@ function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempR
         terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
         ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
       : tab.wslDistro && !tab.cli
-        ? { ...tab, gitNotesReady, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
+        ? { ...tab, gitNotesReady, wslPromptRecipient: desktopRecipient(tab), wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
           : projectToolService?.hasSessionBridge(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'ready' : 'restart' }
         : { ...tab, gitNotesReady }
   }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
@@ -6079,9 +6080,31 @@ function workflowSchedules(): WorkflowSchedules | null {
   catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be opened.'; return null }
 }
 
+function promptRelay(tab: DesktopSessionTab): WslPromptRelay | undefined {
+  const session = managedTabs.get(tab.id)?.session
+  const relay = session && wslPromptRelays.get(session)
+  if (!relay || !tab.wslDistro || relay.sessionId !== tab.lastSessionId || session?.lastSessionId !== tab.lastSessionId) return
+  const location = desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl
+  if (location && location.guid === relay.target.guid && location.name === tab.wslDistro
+    && (tab.wslWorktree?.path ?? location.root) === relay.target.root) return relay
+}
+
+function desktopRecipient(tab: DesktopSessionTab): string | null {
+  return tab.wslDistro ? promptRelay(tab)?.recipient(tab.workspaceProfileId) ?? null : tab.lastSessionId
+}
+
+function recipientTabs(key: string): DesktopSessionTab[] {
+  return tabsState.tabs.filter(tab => desktopRecipient(tab) === key)
+}
+
 /** What unattended sends are bound to: the conversation, its folder, CLI version and permissions. */
 function desktopSendSnapshot(tabId: string): string | null {
   const tab = tabsState.tabs.find(t => t.id === tabId), session = managedTabs.get(tabId)?.session
+  if (tab?.wslDistro) {
+    const relay = promptRelay(tab), status = relay?.status
+    if (!status) return null
+    return createHash('sha256').update(JSON.stringify([desktopRecipient(tab), tab.cliVersion, tab.sessionPermissionPreset, status.mode])).digest('hex')
+  }
   if (!tab?.lastSessionId || !session?.sessionCwd) return null
   return createHash('sha256').update(JSON.stringify([tab.lastSessionId, session.sessionCwd, tab.cliVersion, tab.sessionPermissionPreset, tab.sessionPermissionMode])).digest('hex')
 }
@@ -6092,21 +6115,29 @@ function desktopSendBlocker(tabId: string, tasks?: ReturnType<typeof workflowVie
   const tab = tabsState.tabs.find(t => t.id === tabId), session = managedTabs.get(tabId)?.session
   if (!tab || !session) return { kind: 'stopped', reason: 'The session is not open.' }
   if (tab.cli) return { kind: 'kind', reason: `Keep going and scheduled prompts work in Copilot sessions; this one runs ${sessionCliLabel(tab.cli)}.` }
-  if (tab.wslDistro || tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) return { kind: 'kind', reason: 'This kind of session cannot take keep going or scheduled prompts.' }
-  if (tab.lastSessionId && (tasks ?? workflowViews()).some(task => task.sessionId === tab.lastSessionId && task.origin === 'automation'))
+  if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) return { kind: 'kind', reason: 'This kind of session cannot take keep going or scheduled prompts.' }
+  if (!tab.wslDistro && tab.lastSessionId && (tasks ?? workflowViews()).some(task => task.sessionId === tab.lastSessionId && task.origin === 'automation'))
     return { kind: 'kind', reason: 'An automatic investigation cannot take keep going or scheduled prompts.' }
   if (meetingHub.meetingOf(tabId)) return { kind: 'meeting', reason: 'This session is in a review meeting.' }
   if (tab.status === 'starting') return { kind: 'starting', reason: 'The session is still starting.' }
   if (tab.status !== 'running' && tab.status !== 'approval-needed') return { kind: 'stopped', reason: 'This session is not running. Start or resume it first.' }
-  const versionRefusal = desktopSendVersionRefusal(tab.cliVersion, session.freshSessionVersion)
+  const relay = tab.wslDistro ? promptRelay(tab) : undefined
+  if (tab.wslDistro && !relay?.connected) return { kind: 'stopped', reason: 'Restart this WSL Copilot session with shell access to connect its helper.' }
+  if (relay && (relay.meeting || tempReviewers.activeForHost(tabId))) return { kind: 'meeting', reason: 'This session is in a review.' }
+  const versionRefusal = desktopSendVersionRefusal(tab.cliVersion, relay?.status?.version ?? session.freshSessionVersion)
   if (versionRefusal) return { kind: 'version', reason: versionRefusal }
-  if (!tab.lastSessionId || !session.sessionCwd) return { kind: 'unbound', reason: 'The session has not started a conversation yet.' }
+  if (relay && !relay.status) return { kind: 'stopped', reason: 'Waiting for verification of the launched Linux conversation and folder.' }
+  if (!tab.lastSessionId || (!relay && !session.sessionCwd)) return { kind: 'unbound', reason: 'The session has not started a conversation yet.' }
   if (!deliveryJournal || deliveryError) return { kind: 'store', reason: 'Handoff history is unavailable.' }
   if (workflowsPaused(tab.workspaceProfileId)) return { kind: 'paused', reason: 'Automatic work is paused.' }
   return null
 }
 /** Positive ownership of the foreground conversation, which unattended input requires. */
 function desktopSendBound(tabId: string, sessionId: string): boolean {
+  if (sessionId.startsWith('wsl:')) {
+    const tabs = recipientTabs(sessionId)
+    return tabs.length === 1 && tabs[0]!.id === tabId && !!promptRelay(tabs[0]!)?.status
+  }
   const session = managedTabs.get(tabId)?.session, binding = session?.bindingDiagnostic
   return Boolean(session && binding?.kind === 'bound' && binding.sessionId === sessionId && binding.deliveryReady && session.sessionBindingReady
     && session.lastSessionId === sessionId && tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === sessionId)
@@ -6114,7 +6145,8 @@ function desktopSendBound(tabId: string, sessionId: string): boolean {
 
 function desktopSendSetupRefusal(tabId: string, allowPaused: boolean, block: DesktopSendBlock | null): string | null {
   if (block && (!allowPaused || block.kind !== 'paused')) return block.reason
-  const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
+  const tab = tabsState.tabs.find(tab => tab.id === tabId)
+  const sessionId = tab && desktopRecipient(tab)
   if (!sessionId || !desktopSendBound(tabId, sessionId)) return 'The desktop has not verified this conversation yet. Try again in a moment.'
   return null
 }
@@ -6145,13 +6177,28 @@ function desktopSendAvailability(tasks: ReturnType<typeof workflowViews>): Recor
     }]
   }))
 }
+function wslPromptReady(tabId: string, session: PtySession, phase: 'paste' | 'enter'): boolean {
+  const draft = promptDrafts.get(tabId)
+  return !!draft && !inputTransitionPending(tabId) && session.status === 'running' && session.acceptsInput
+    && tabsState.tabs.find(tab => tab.id === tabId)?.status === 'running'
+    && session.bracketedPaste && quoteTrust.get(session)?.blocked() === false && !sessionDialogMayBeOpen(tabId)
+    && !draft.approvalPending && !draft.panelMayBeOpen && !draft.awaitingConversation && !draft.beforeFirstEnter
+    && session.screenActivity === 'idle'
+    && (phase === 'enter' ? session.idleCopilotPrompt === 'draft'
+      : session.idleCopilotPrompt === 'empty' && draft.empty && draft.quiet()
+        && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS)
+}
+
 /** Nothing else types into the tab or waits to, and its prompt is positively idle, empty and quiet. */
 function desktopSendQuiet(tabId: string, sessionId: string): boolean {
   const session = managedTabs.get(tabId)?.session
-  return Boolean(session && session.activity === 'idle' && !desktopSendTurns.has(tabId) && !automaticTurns.has(tabId) && !meetingJournalTurns.has(tabId)
+  if (!session) return false
+  const ready = sessionId.startsWith('wsl:')
+    ? wslPromptRelays.get(session)?.status?.idle && wslPromptReady(tabId, session, 'paste')
+    : session.activity === 'idle' && meetingPromptSettled(tabId) && sessionTaskAvailability(tabId, false).result === 'sent'
+  return Boolean(ready && !desktopSendTurns.has(tabId) && !automaticTurns.has(tabId) && !meetingJournalTurns.has(tabId)
     && !heldInput.has(tabId) && !meetingOutbox.inTurn(tabId) && !meetingOutbox.readyTabs().includes(tabId) && !workflowDestinationBlocked(sessionId)
-    && !deliveryViews().some(d => d.sessionId === sessionId && d.state === 'queued') && meetingPromptSettled(tabId)
-    && sessionTaskAvailability(tabId, false).result === 'sent')
+    && !deliveryViews().some(d => d.sessionId === sessionId && d.state === 'queued'))
 }
 
 interface DesktopSendRequest {
@@ -6164,6 +6211,59 @@ interface DesktopSendRequest {
   /** The journal refused to begin, so nothing was typed. */
   notBegun?(): void
   began?(deliveryId: string): void
+}
+
+/** Hold keys across the asynchronous second Linux check. Never send even a clear to an unverified recipient. */
+function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRelay, offset: number,
+  text: string, hooks: { beforePaste(): boolean; beforeEnter(): boolean; aborted(): void }): SessionTaskSend {
+  const draft = promptDrafts.get(tabId)
+  if (!draft || !wslPromptReady(tabId, session, 'paste') || !hooks.beforePaste()) return { result: 'busy', message: 'Session changed.' }
+  const held: string[] = []
+  heldInput.set(tabId, held)
+  const holding = () => heldInput.get(tabId) === held
+  const sequence = taskPasteSequence(text)
+  wslReviewIntents.get(session)?.invalidate()
+  draft.note(sequence)
+  const settle = async (): Promise<void> => {
+    const result = holding() && await relay.probe({ nonce: promptFirstLine(text), fresh: true })
+    const current = tabsState.tabs.find(tab => tab.id === tabId)
+    if (!result || !holding() || !current || promptRelay(current) !== relay || !relay.connected
+      || !result.idle || result.offset !== offset || result.recorded || result.takeover
+      || !wslPromptReady(tabId, session, 'enter')) {
+      if (holding()) cancelHeldInput(tabId, true)
+      hooks.aborted()
+      return
+    }
+    const enter = hooks.beforeEnter()
+    const key = enter ? '\r' : '\x03'
+    session.write(key)
+    draft.note(key)
+    if (enter) draft.commandOpensNoDialog()
+    else hooks.aborted()
+    if (!holding()) return
+    heldInput.delete(tabId)
+    for (const data of held) {
+      draft.note(data)
+      quoteTrust.get(session)?.noteInput(data)
+      session.write(data)
+    }
+  }
+  const deadline = Date.now() + 1500
+  const check = (): void => {
+    if (holding() && Date.now() < deadline && session.idleCopilotPrompt !== 'draft') {
+      scheduleHeldInput(held, check, 100)
+      return
+    }
+    void settle().catch(error => {
+      if (holding()) cancelHeldInput(tabId, true)
+      hooks.aborted()
+      reportDesktopSendFailure(error)
+    })
+  }
+  try { session.write(sequence) }
+  catch (error) { cancelHeldInput(tabId, true); hooks.aborted(); throw error }
+  scheduleHeldInput(held, check, 300)
+  return { result: 'sent' }
 }
 
 /**
@@ -6180,7 +6280,10 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
   if (!ok() || !desktopSendQuiet(tabId, sessionId)) return 'busy'
   desktopSendsStarting.add(tabId)
   try {
-    const ready = await session.prepareMeetingDelivery(sessionId)
+    const relay = sessionId.startsWith('wsl:') ? wslPromptRelays.get(session) : undefined
+    const status = await relay?.probe({ nonce: promptFirstLine(request.text), fresh: true })
+    const ready = relay ? () => !!status?.idle && relay.status === status && wslPromptRelays.get(session) === relay
+      : await session.prepareMeetingDelivery(sessionId)
     if (!ready() || !ok() || !desktopSendQuiet(tabId, sessionId)) return 'busy'
     let delivery: import('./workflow-deliveries.js').WorkflowDelivery
     try { delivery = journal.enqueue({ sessionId, source: request.kind, revision: request.revision, scope: request.scope, text: request.text }) }
@@ -6200,7 +6303,7 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
       journal.removeUnsent(delivery.id)
     }
     try {
-      const result = sendSessionTask(tabId, delivery.text, false, {
+      const hooks = {
         beforePaste: () => {
           if (!ready() || !ok()) return false
           if (request.beforeBegin) {
@@ -6210,7 +6313,7 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
           if (!journal.begin(delivery.id, () => ready() && ok())) return false
           desktopSendTurns.set(tabId, { kind: request.kind, deliveryId: delivery.id, nonceLine, scope: request.scope, session, sessionId,
             promptsBefore: reader.desktopPromptCount, reporting: request.reporting, takenOver: false, recorded: false, ...(request.occurrenceId ? { occurrenceId: request.occurrenceId } : {}) })
-          reader.expectExactDesktopPrompt(nonceLine)
+          if (!relay) reader.expectExactDesktopPrompt(nonceLine)
           request.began?.(delivery.id)
           pasteAuthorized = true
           return true
@@ -6222,7 +6325,9 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
           catch (error) { reportDesktopSendFailure(error); return false }
         },
         aborted: () => abortDesktopSend(tabId, delivery.id),
-      })
+      }
+      const result = relay && status ? pasteWslPrompt(tabId, session, relay, status.offset, delivery.text, hooks)
+        : sendSessionTask(tabId, delivery.text, false, hooks)
       if (result.result === 'sent' && pasteAuthorized) {
         journal.submitted(delivery.id)
         return 'sent'
@@ -6252,7 +6357,7 @@ function confirmDesktopSend(tabId: string, deliveryId: string): void {
 }
 function desktopSendConfirmExpired(tabId: string, deliveryId: string): void {
   const run = desktopSendTurns.get(tabId)
-  if (run?.deliveryId !== deliveryId || run.takenOver || meetingReader(tabId).desktopPromptCount !== run.promptsBefore) return
+  if (run?.deliveryId !== deliveryId || run.takenOver || run.recorded || meetingReader(tabId).desktopPromptCount !== run.promptsBefore) return
   void writeAppLog(`Desktop send in session ${tabId} was not recorded within ${MEETING_PROMPT_CONFIRM_MS / 1000} s; the handoff is uncertain.`).catch(() => {})
   settleDesktopSendLost(tabId, run)
   broadcastState()
@@ -6335,6 +6440,16 @@ function abortDesktopSend(tabId: string, deliveryId: string): void {
  */
 async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<{ recorded: boolean; done: boolean }> {
   const none = { recorded: false, done: false }
+  if (sessionId.startsWith('wsl:')) {
+    const tabs = recipientTabs(sessionId)
+    const relay = tabs.length === 1 && promptRelay(tabs[0]!)
+    const status = relay && await relay.probe({ nonce: nonceLine, recover: true })
+    if (!status || !relay || promptRelay(tabs[0]!) !== relay || !relay.connected || recipientTabs(sessionId).length !== 1
+      || (status.recorded && !status.end && !status.takeover)) {
+      throw new Error('Reopen the original WSL conversation and wait for the prompt to finish before discarding this handoff.')
+    }
+    return { recorded: status.recorded, done: status.done }
+  }
   if (!isValidSessionId(sessionId) || !nonceLine) return none
   let text: string
   try { text = await readFile(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl'), 'utf8') } catch { return none }
@@ -6396,7 +6511,7 @@ function noteDesktopSendInput(tabId: string, data: string): void {
 }
 
 /** The session went idle. Settles the desktop send it answered, if any; otherwise starts a loop's delay. */
-function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPending: boolean): void {
+function settleDesktopSend(tabId: string, turn: Pick<CompletedTurn, 'nonce' | 'interactionId' | 'end' | 'rootTool' | 'finalMessage'> | null, bindingPending: boolean): void {
   const run = desktopSendTurns.get(tabId)
   const now = Date.now()
   if (!run) { keepGoingLoops.get(tabId)?.idle(now); return }
@@ -6406,8 +6521,8 @@ function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPen
   if (run.takenOver) { keepGoingLoops.get(tabId)?.idle(now); return }
   const journal = deliveryJournal
   const matched = Boolean(turn && turn.nonce === run.nonceLine && turn.interactionId)
-  const same = !bindingPending && managedTabs.get(tabId)?.session === run.session && tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === run.sessionId
-    && run.session.bindingDiagnostic.kind === 'bound'
+  const same = !bindingPending && managedTabs.get(tabId)?.session === run.session && (run.sessionId.startsWith('wsl:') ? desktopSendBound(tabId, run.sessionId)
+      : tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === run.sessionId && run.session.bindingDiagnostic.kind === 'bound')
   if (!journal || !turn || !matched || !same || journal.get(run.deliveryId)?.state !== 'submitted') { settleDesktopSendLost(tabId, run); return }
   // A schedule's outcome, done marker included, is saved before the journal acknowledges the answer: a crash between the
   // two leaves an uncertain row for the person, never an answered one whose marker was lost.
@@ -6469,8 +6584,8 @@ function keepGoingCheck(loop: KeepGoingLoop, block = desktopSendBlocker(loop.tab
   const tab = tabsState.tabs.find(t => t.id === loop.tabId)
   if (!tab || !managedTabs.get(loop.tabId)) return 'closed'
   if (block) return block.kind === 'paused' ? 'paused' : block.kind === 'store' ? 'store-error' : block.kind === 'stopped' ? 'closed' : block.kind === 'unbound' ? 'changed' : block.kind === 'version' ? 'changed' : 'unavailable'
-  if (tab.lastSessionId !== loop.sessionId || desktopSendSnapshot(loop.tabId) !== loop.snapshot) return 'changed'
-  if (managedTabs.get(loop.tabId)?.session.bindingDiagnostic.kind !== 'bound') return 'changed'
+  if (desktopRecipient(tab) !== loop.sessionId || desktopSendSnapshot(loop.tabId) !== loop.snapshot) return 'changed'
+  if (tab.wslDistro ? !desktopSendBound(tab.id, loop.sessionId) : managedTabs.get(loop.tabId)?.session.bindingDiagnostic.kind !== 'bound') return 'changed'
   if (loop.assignment) {
     const active = workflows()?.active(loop.sessionId)
     if (!active || active.id !== loop.assignment.taskId || active.assignmentId !== loop.assignment.assignmentId) return 'changed'
@@ -6504,7 +6619,7 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
   const schedule = store.get(occurrence.scheduleId)
   if (!schedule) return
   if (schedule.state !== 'active') { store.settle(occurrence.id, 'skipped'); broadcastState(); return }
-  const tabs = tabsState.tabs.filter(t => t.lastSessionId === schedule.sessionId)
+  const tabs = recipientTabs(schedule.sessionId)
   const holdForPerson = (): void => { if (!scheduleTargetSettling()) { store.hold(occurrence.id, 'target'); broadcastState() } }
   if (tabs.length !== 1) { holdForPerson(); return }
   const tabId = tabs[0]!.id
@@ -6522,6 +6637,35 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
     notBegun: () => store.unbegin(occurrence.id),
   })
   broadcastState()
+}
+
+async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Promise<void> {
+  const tabId = tab.id, run = desktopSendTurns.get(tabId)
+  const old = relay.status
+  const status = await relay.probe(run ? { nonce: run.nonceLine } : {})
+  const current = tabsState.tabs.find(t => t.id === tabId)
+  if (!current || promptRelay(current) !== relay || desktopSendTurns.get(tabId) !== run) return
+  const loop = keepGoingLoops.get(tabId)
+  if (run && (!relay.connected || !desktopSendBound(tabId, run.sessionId))) {
+    endDesktopSends(tabId, 'changed')
+    broadcastState()
+    return
+  }
+  if (run && status) {
+    if (status.recorded && !run.recorded) {
+      desktopSendRecorded(tabId, run.nonceLine)
+      run.recorded = true
+    }
+    if (status.end) {
+      settleDesktopSend(tabId, { nonce: run.nonceLine, interactionId: run.deliveryId, end: status.end,
+        rootTool: status.tool, finalMessage: status.done ? KEEP_GOING_MARKER : null }, false)
+    } else if (status.takeover) {
+      desktopSendTakenOver(tabId)
+      forgetDesktopSendTurn(tabId)
+    }
+    if (status.end || status.takeover) broadcastState()
+  } else if (loop?.active && status?.idle) loop.idle(Date.now())
+  if (!!old !== !!status || old?.mode !== status?.mode || old?.version !== status?.version) scheduleActivityBroadcast()
 }
 
 function desktopSendTick(): void {
@@ -6553,6 +6697,14 @@ function desktopSendTick(): void {
     } catch (error) {
       if (!pauseForScheduleLock(error)) { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'; changed = true }
     }
+  }
+  for (const tab of tabsState.tabs) {
+    if (!tab.wslDistro || tab.cli || !isWorkflowCliVersion(tab.cliVersion)) continue
+    const relay = promptRelay(tab)
+    if (!relay || relay.busy || heldInput.has(tab.id) || desktopSendsStarting.has(tab.id)) continue
+    if (!relay.connected) {
+      if (desktopSendTurns.has(tab.id)) { endDesktopSends(tab.id, 'closed'); changed = true }
+    } else void pollWslPrompt(tab, relay).catch(reportDesktopSendFailure)
   }
   if (changed) broadcastState()
 }
@@ -6609,11 +6761,11 @@ function startDesktopSendTimer(): void {
 function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budget?: unknown; message?: unknown }): void {
   const reason = keepGoingStartRefusal(tabId)
   if (reason) throw new Error(reason)
-  const tab = tabsState.tabs.find(t => t.id === tabId)!, session = managedTabs.get(tabId)!.session, sessionId = tab.lastSessionId!
+  const tab = tabsState.tabs.find(t => t.id === tabId)!, session = managedTabs.get(tabId)!.session, sessionId = desktopRecipient(tab)!
   const current = keepGoingLoops.get(tabId)
   const snapshot = desktopSendSnapshot(tabId)
   if (!snapshot) throw new Error('The session has not started a conversation yet.')
-  const task = workflows()?.active(sessionId)
+  const task = tab.wslDistro ? null : workflows()?.active(sessionId)
   const reporting = tabSupportsTaskReporting(tab)
     && task && !task.awaitingSubmission ? { taskId: task.id, assignmentId: task.assignmentId } : null
   if (current) finishKeepGoing(current)
@@ -6621,7 +6773,7 @@ function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budge
     message: typeof options.message === 'string' ? options.message : '', assignment: reporting, now: Date.now() })
   keepGoingLoops.set(tabId, loop)
   // Only a session seen idle after a turn has one to continue; a fresh one is never nudged.
-  if (session.activity === 'idle' && !desktopSendTurns.has(tabId)) loop.idle(Date.now())
+  if ((tab.wslDistro ? promptRelay(tab)?.status?.idle : session.activity === 'idle') && !desktopSendTurns.has(tabId)) loop.idle(Date.now())
 }
 
 /** A task report reached the desktop: a loop on its assignment stops (keep going only; schedules end on the marker). */
@@ -13835,8 +13987,13 @@ async function listSessionHistory(): Promise<SessionHistoryEntry[]> {
 /** Shows a stored session: its tab when it is open, else a new tab that resumes it in its project, adding that project
  * (its repository's folder, or where it ran) when it is not open yet. */
 async function openSessionFromHistory(sessionId: string): Promise<DesktopState> {
+  if (sessionId.startsWith('wsl:')) {
+    const tabs = recipientTabs(sessionId)
+    if (tabs.length !== 1) throw new Error('Reopen the original WSL conversation in exactly one tab.')
+    return activateSessionTab(tabs[0]!.id)
+  }
   if (!isForkSessionId(sessionId)) throw new Error('Invalid session id')
-  const open = tabsState.tabs.find((tab) => !tab.remote && tab.lastSessionId === sessionId)
+  const open = tabsState.tabs.find((tab) => !tab.remote && !tab.wslDistro && tab.lastSessionId === sessionId)
   if (open) return activateSessionTab(open.id)
   if (!isCopilotResolved()) throw new Error('Copilot CLI is not available yet')
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
@@ -16093,7 +16250,7 @@ ipcMain.handle('desktop:save-session-summary', (event, rawId: unknown, summary: 
 })
 ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
   assertTrustedIpcSender(event)
-  if (!isForkSessionId(sessionId)) throw new Error('Invalid session id')
+  if (typeof sessionId !== 'string' || (!isForkSessionId(sessionId) && !/^wsl:[a-f0-9]{64}$/.test(sessionId))) throw new Error('Invalid session id')
   return openSessionFromHistory(sessionId)
 })
 ipcMain.handle('desktop:unload-tab', (event, tabId: unknown) => {
@@ -16408,6 +16565,8 @@ ipcMain.handle('desktop:keep-going-set', (event, tabId: unknown, enabled: unknow
   if (enabled) {
     const value = (options && typeof options === 'object' && !Array.isArray(options) ? options : {}) as Record<string, unknown>
     if (value.message !== undefined && (typeof value.message !== 'string' || value.message.length > 2_000)) throw new Error('Invalid keep-going message')
+    const tab = tabsState.tabs.find(t => t.id === tabId)
+    if (tab?.wslDistro && value.recipient !== desktopRecipient(tab)) throw new Error('The Linux conversation changed.')
     enableKeepGoing(tabId, { delaySeconds: value.delaySeconds, budget: value.budget, message: value.message })
   } else {
     const loop = keepGoingLoops.get(tabId)
@@ -16431,6 +16590,23 @@ ipcMain.handle('desktop:keep-going-action', (event, tabId: unknown, action: unkn
   }
   broadcastState()
 })
+function editableSchedule(tabId: string, id: unknown): string {
+  if (typeof id !== 'string' || !isValidSessionId(id)) throw new ScheduleRejected('Invalid schedule')
+  if (desktopSendsStarting.has(tabId) || desktopSendTurns.has(tabId)
+    || deliveryViews().some(d => parseScheduleScope(d.scope)?.scheduleId === id && !['answered', 'cancelled'].includes(d.state)))
+    throw new ScheduleRejected('Finish the pending prompt before editing.')
+  return id
+}
+
+ipcMain.handle('desktop:schedule-edit', (event, tabId: unknown, id: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string') throw new Error('Invalid session')
+  const reason = scheduleSetupRefusal(tabId)
+  if (reason) throw new Error(reason)
+  const store = workflowSchedules(), tab = tabsState.tabs.find(t => t.id === tabId)!
+  if (!store) throw new Error('Scheduled prompts are unavailable.')
+  return store.editDetails(editableSchedule(tabId, id), desktopRecipient(tab)!, desktopSendSnapshot(tabId)!)
+})
 ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown): void => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid schedule')
@@ -16445,10 +16621,17 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
     throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
   }
   try {
-    store.create({ sessionId: tab.lastSessionId, projectId: tab.workspaceProfileId, title: tab.title, snapshot,
+    const sessionId = desktopRecipient(tab)!
+    if (tab.wslDistro && value.recipient !== sessionId) throw new ScheduleRejected('The Linux conversation changed. Reopen the schedule.')
+    const details = { sessionId, projectId: tab.workspaceProfileId, title: tab.title, snapshot,
       text: typeof value.text === 'string' ? value.text.slice(0, 20_000) : '', kind: value.kind as 'once' | 'every', at: Number(value.at),
       ...(value.everyMinutes !== undefined ? { everyMinutes: Number(value.everyMinutes) } : {}),
-      ...(value.end && typeof value.end === 'object' ? { end: value.end as import('./workflow-schedules.js').ScheduleEnd } : {}) })
+      ...(value.end && typeof value.end === 'object' ? { end: value.end as import('./workflow-schedules.js').ScheduleEnd } : {}) }
+    if (value.editId === undefined) store.create(details)
+    else {
+      if (typeof value.revision !== 'string') throw new ScheduleRejected('Invalid edit')
+      store.edit(editableSchedule(tabId, value.editId), value.revision, details)
+    }
   } catch (error) {
     if (error instanceof ScheduleRejected) throw new Error(error.message)
     scheduleError = 'Scheduled prompts are unavailable: their history could not be saved.'
@@ -16476,7 +16659,7 @@ ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
  * differs from the one the schedule was made for (null when it does not). One that cannot take it says why.
  */
 function heldRecipientRefusal(sessionId: string, availability?: Record<string, DesktopSendAvailability>): { tab: DesktopSessionTab; reason: null } | { reason: string } {
-  const tabs = tabsState.tabs.filter(tab => tab.lastSessionId === sessionId)
+  const tabs = recipientTabs(sessionId)
   if (tabs.length !== 1) return { reason: tabs.length ? 'Its conversation is open in more than one tab. Close the others first.' : 'Open its conversation first, then use Send now.' }
   const tab = tabs[0]!
   const reason = availability?.[tab.id] ? availability[tab.id]!.schedule : scheduleSetupRefusal(tab.id)
@@ -16493,8 +16676,9 @@ function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot
   if (!snapshot) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
   if (snapshot === schedule.snapshot) return { snapshot, change: null }
   // `snapshot` is a digest of the conversation, folder, CLI version and permissions: the confirmation token.
-  const permissions = [tab.sessionPermissionPreset ?? 'default permissions', tab.sessionPermissionMode].filter(Boolean).join(', ')
-  return { snapshot, change: `Folder ${managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
+  const relay = promptRelay(tab)
+  const permissions = [tab.sessionPermissionPreset ?? 'default permissions', relay?.status?.mode ?? tab.sessionPermissionMode].filter(Boolean).join(', ')
+  return { snapshot, change: `Folder ${relay?.target.root ?? managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
 }
 /** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
 ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string } | null => {

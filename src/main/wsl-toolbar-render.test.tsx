@@ -34,6 +34,7 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.match(text, /Skills.*Unavailable in WSL.*Manage skill packs/)
       assert.match(text, /host-meeting.*review-meeting.*co-work.*To join.*K7QF.*Unavailable in WSL/)
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
+      if (cli === 'copilot') assert.match(text, /Keep going and scheduled prompts.*connected helper.*Unavailable in WSL/)
       assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Skills menu/)
       for (const term of ['Chat', 'Skills', 'Restart', sessionCliLabel(cli)]) assert.ok(text.includes(term), label)
       for (const term of ['Show tabs', 'Hide tabs', 'Git']) assert.equal(text.includes(term), !detached, label)

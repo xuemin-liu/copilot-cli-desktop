@@ -223,7 +223,17 @@ export class WslMeeting implements WslRelayEndpoint {
     return result
   }
 
+  private requesting = false
+  get meetingActive(): boolean {
+    return this.requesting || !!this.starting || this.seat?.closed === null
+  }
+
   async request(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse> {
+    this.requesting = true
+    try { return await this.dispatch(value, signal) } finally { this.requesting = false }
+  }
+
+  private async dispatch(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse> {
     if (!validRequest(value)) return refuse('Invalid WSL meeting command.')
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')

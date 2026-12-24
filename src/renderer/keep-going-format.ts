@@ -5,7 +5,11 @@ import type { ScheduleEnd, ScheduleView } from '../main/workflow-schedules.js'
 
 /** Tabs that can take keep going and scheduled prompts at all: local, foreground Copilot sessions. Main checks the rest. */
 export function keepGoingAvailable(tab: DesktopSessionTab): boolean {
-  return !tab.wslDistro && !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+  return (!tab.wslDistro || tab.sessionPermissionPreset !== 'read-only') && !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+}
+
+export function scheduleRecipient(tab: DesktopSessionTab): string | null {
+  return tab.wslDistro ? tab.wslPromptRecipient ?? null : tab.lastSessionId
 }
 
 export function clockTime(at: number): string {

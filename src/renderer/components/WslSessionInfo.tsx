@@ -45,6 +45,7 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
           <p>If several panes are open, name the tab or split. Shared workspace and SSH terminals are excluded.</p>
           <p>Open the web app in Browser, then ask Copilot to inspect the page or run a UI test.</p>
         </>}
+      {cli === 'copilot' && <p>⟳ Keep going and scheduled prompts require the verified CLI version, shell access and a connected helper for this conversation.</p>}
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
@@ -52,7 +53,6 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
         <li>Manage skill packs</li>
         {cli === 'copilot' && <>
           <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
-          <li><span aria-hidden="true">⟳</span> Keep going and scheduled prompts</li>
         </>}
         {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
         {cli === 'codex' && <li><strong>Allow terminal</strong> gives Codex access to local terminals. In WSL it shows <strong>Terminal off</strong>.</li>}

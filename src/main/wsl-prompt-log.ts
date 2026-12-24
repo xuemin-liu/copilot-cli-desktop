@@ -1,0 +1,92 @@
+// Linux relay only. Never send raw events, prompts, answers or parser errors to the host.
+import { MeetingTurnReader, promptFirstLine } from './meeting-turns.js'
+import { SessionActivityTracker } from './session-activity.js'
+import { parsePermissionChangedEvent } from './permission-modes.js'
+import { markerInFinal } from './keep-going.js'
+import { visitSessionHistoryLines } from './session-history.js'
+import type { WslPromptStatus } from './wsl-protocol.js'
+
+export class WslPromptLog {
+  private readonly activity = new SessionActivityTracker()
+  private readonly turns = new MeetingTurnReader()
+  private cursor = 0
+  private expected: string | undefined
+  private watching = false
+  private started = false
+  private invalid = false
+  private readonly status: WslPromptStatus = {
+    identity: '', offset: 0, version: null, mode: null, idle: false,
+    recorded: false, takeover: false, end: null, tool: false, done: false,
+  }
+
+  constructor(private readonly id: string, private readonly boundary: number, private readonly recovery = false) {}
+
+  private arm(nonce?: string): void {
+    this.expected = nonce
+    this.watching = false
+    Object.assign(this.status, { recorded: false, takeover: false, end: null, tool: false, done: false })
+  }
+
+  private consume = (line: string, offset: number): void => {
+    const event = JSON.parse(line)
+    if (typeof event?.type !== 'string') throw new Error('Invalid event')
+    if (event.agentId || event.data?.parentToolCallId) return
+    const status = this.status
+    if (event.type === 'session.start' || event.type === 'session.resume') {
+      if (event.type === 'session.start' && event.data?.sessionId !== this.id) throw new Error('Changed session')
+      if (offset >= this.boundary) {
+        if (this.started) throw new Error('Changed launch')
+        this.started = true
+        const version = event.data?.copilotVersion
+        if (version !== undefined) {
+          if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Unknown version')
+          status.version = version
+        }
+      }
+      this.watching = false
+    }
+    if (event.type === 'session.permissions_changed') {
+      status.mode = parsePermissionChangedEvent(line)
+      if (!status.mode) throw new Error('Unknown permissions')
+    }
+    if (event.type === 'user.message') {
+      const cwd = this.activity.sessionCwd
+      this.activity.reset()
+      this.activity.sessionCwd = cwd
+      status.idle = false
+      this.watching = false
+      if (typeof event.data?.content !== 'string') throw new Error('Invalid prompt')
+      if (this.expected && !status.recorded && promptFirstLine(event.data.content) === this.expected && !status.takeover) {
+        this.turns.expectExactDesktopPrompt(this.expected)
+        status.recorded = true
+        this.watching = true
+      } else if (this.expected && (!this.recovery || status.recorded)) status.takeover = true
+    }
+    if (this.watching) this.turns.consume(line)
+    const activity = this.activity.consume(line)
+    if (activity !== undefined) status.idle = activity === 'idle'
+    if (event.type === 'session.shutdown') status.idle = false
+    if (!this.watching || activity !== 'idle') return
+    this.watching = false
+    const turn = this.turns.finish()
+    if (!turn?.interactionId || turn.nonce !== this.expected) return
+    status.end = turn.end
+    status.tool = turn.rootTool
+    status.done = turn.end === 'final' && markerInFinal(turn.finalMessage)
+  }
+
+  async read(path: string, nonce?: string) {
+    if (this.invalid) return null
+    if (this.recovery) this.arm(nonce)
+    // A partial read that threw must never be replayed into the same state machine.
+    this.invalid = true
+    const snapshot = await visitSessionHistoryLines(path, this.consume, {
+      offset: this.cursor, limitFromOffset: true, allowPartial: true, allowEmpty: true,
+    })
+    this.cursor = snapshot.completeBytes
+    this.invalid = false
+    if (this.cursor !== snapshot.size || !this.started) return null
+    if (nonce !== this.expected) this.arm(nonce)
+    return { status: { ...this.status, offset: this.cursor }, cwd: this.activity.sessionCwd }
+  }
+}

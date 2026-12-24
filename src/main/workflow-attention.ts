@@ -52,35 +52,37 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
   const result: AttentionItem[] = []
   const stuck=new Set(posts.filter(post=>post.state==='uncertain'||now-post.createdAt>=POST_STUCK_MS).map(post=>post.grantId))
   const unsettled=(sessionId:string|null|undefined):FollowupGrant|undefined=>grants.find(g=>g.sessionId===sessionId&&stuck.has(g.id))
+  const key = (tab: DesktopSessionTab) => tab.wslDistro ? tab.wslPromptRecipient ?? null : tab.lastSessionId
   for (const tab of tabs) {
+    const recipient = key(tab)
     const reasons: AttentionReason[] = []
     if (tab.status === 'crashed') reasons.push('Session stopped unexpectedly')
     if (tab.status === 'approval-needed') reasons.push('Needs approval')
     const hosted = meetings.filter(m => m.hostTabId === tab.id || m.hostDesktopTabId === tab.id)
     if (hosted.some(m => m.stage === 'paused')) reasons.push('Review meeting paused')
     if (hosted.some(m => m.stage === 'host' && m.hostBlock)) reasons.push('Co-work waiting for the host')
-    const task = tasks.find(t => t.sessionId === tab.lastSessionId && t.outcome !== 'completed' && t.outcome !== 'cancelled')
+    const task = tasks.find(t => t.sessionId === recipient && t.outcome !== 'completed' && t.outcome !== 'cancelled')
     if(task?.origin==='automation'&&task.outcome==='unknown'&&!task.awaitingSubmission)reasons.push('Task outcome needs review')
     if(task?.resources?.worktree==='missing')reasons.push('Task resource unavailable')
     if (task?.outcome === 'ready') reasons.push('Ready for review')
     if (task?.outcome === 'needs-input') reasons.push('Task needs input')
     if (task?.outcome === 'blocked' || task?.outcome === 'failed') reasons.push('Task blocked or failed')
-    const grant=grants.find(g=>g.sessionId===tab.lastSessionId&&!SETTLED_HEALTH.includes(g.health))
+    const grant=grants.find(g=>g.sessionId===recipient&&!SETTLED_HEALTH.includes(g.health))
     if(grant)reasons.push('Follow-ups need attention')
-    const postGrant=unsettled(tab.lastSessionId)
+    const postGrant=unsettled(recipient)
     if(postGrant)reasons.push('PR post needs checking')
-    const uncertain=deliveries.filter(d=>d.sessionId===tab.lastSessionId&&d.state==='uncertain')
+    const uncertain=deliveries.filter(d=>d.sessionId===recipient&&d.state==='uncertain')
     if(uncertain.length)reasons.push('Handoff needs reconciliation')
     const loop=extras.keepGoing?.find(view=>view.tabId===tab.id&&view.needsAttention)
     if(loop)reasons.push('Keep going stopped')
-    const missed=heldOccurrences(schedules,tab.lastSessionId,'missed'),unsent=heldOccurrences(schedules,tab.lastSessionId,'target')
+    const missed=heldOccurrences(schedules,recipient,'missed'),unsent=heldOccurrences(schedules,recipient,'target')
     if(missed.length)reasons.push('Scheduled prompt missed')
     if(unsent.length)reasons.push('Scheduled prompt not sent')
-    if(reasons.length){const subject=tab.lastSessionId??tab.id,facts=evidence(subject,reasons,task,hosted,grant??postGrant,uncertain,loop,missed,unsent),actions=scheduleActions([...missed,...unsent])
+    if(reasons.length){const subject=recipient??tab.id,facts=evidence(subject,reasons,task,hosted,grant??postGrant,uncertain,loop,missed,unsent),actions=scheduleActions([...missed,...unsent])
       result.push({tabId:tab.id,subjectId:subject,title:attentionTitle(tab.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
 
   }
-  const represented=new Set(tabs.map(tab=>tab.lastSessionId))
+  const represented=new Set(tabs.map(key))
   const closedTasks=[...tasks].sort((a,b)=>Number(['completed','cancelled'].includes(a.outcome))-Number(['completed','cancelled'].includes(b.outcome))||b.updatedAt-a.updatedAt)
   for(const task of closedTasks){
     if(represented.has(task.sessionId))continue

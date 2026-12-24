@@ -241,12 +241,13 @@ export interface CopilotDesktopBridge {
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
   deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
   /** Keep going for one Copilot tab (docs/keep-going.md). */
-  setKeepGoing(tabId: string, enabled: boolean, options?: { delaySeconds?: number; budget?: number; message?: string }): Promise<void>
+  setKeepGoing(tabId: string, enabled: boolean, options?: { recipient?: string | null | undefined; delaySeconds?: number; budget?: number; message?: string }): Promise<void>
   keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>
   createProjectSchedule(input: import('../main/project-schedules.js').ProjectScheduleInput): Promise<void>
   projectScheduleAction(id: string, action: import('../main/project-schedules.js').ScheduleAction): Promise<void>
   /** Scheduled prompts (docs/scheduled-prompts.md). `at`: epoch ms of the one shot or the first repeat. */
-  createSchedule(tabId: string, input: { text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
+  scheduleEdit(tabId: string, id: string): Promise<import('../main/workflow-schedules.js').ScheduleEdit>
+  createSchedule(tabId: string, input: { recipient?: string | null | undefined; editId?: string; revision?: string; text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
   deleteSchedule(id: string): Promise<void>
   /** `send-now-here`: the person confirmed sending it, and the later repeats, to the session they saw (`token`). */
   scheduleOccurrenceAction(id: string, action: 'send-now' | 'send-now-here' | 'discard', token?: string): Promise<void>
