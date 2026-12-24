@@ -6,7 +6,7 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
-function mockProvider(quiet) {
+function mockProvider() {
   const model = createCheckModelServer({ reply(request) {
     const messages = request.messages ?? []
     const user = messages.findLastIndex(m => m.role === 'user')
@@ -14,7 +14,7 @@ function mockProvider(quiet) {
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
     const reviewing = latest.includes('wsl-review-check')
-    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied))/.exec(latest)?.[1] ?? ''
+    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied|auto))/.exec(latest)?.[1] ?? ''
     const delivery = latest.includes('wsl-deliver-check')
     const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
     if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
@@ -23,7 +23,7 @@ function mockProvider(quiet) {
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
     const action = run + 'pr-reviewers -Action '
     const start = run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"'
-      + (variant === '-required' || (quiet && variant === '-code') ? ' -RequireCode' : ['-patch', '-repeat', '-denied'].includes(variant) ? ' -Changes' : '')
+      + (variant === '-required' || variant === '-code' ? ' -RequireCode' : ['-patch', '-repeat', '-denied', '-auto'].includes(variant) ? ' -Changes' : '')
       + ' 2>&1 | tee result' + variant
     // A local checkout can take longer than one helper call on a busy machine. Follow the same
     // retry instructions as the host, without retrying a refusal.
@@ -69,8 +69,7 @@ function mockProvider(quiet) {
 
 export async function startMeetingModel(distro) {
   const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
-  const quiet = !!process.env.WSL_CHECK_NO_START_PROMPT
-  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n;(' + mockProvider.toString() + ')(' + quiet + ')'])
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n;(' + mockProvider.toString() + ')()'])
   const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
   const exited = once(child, 'exit')
   try {

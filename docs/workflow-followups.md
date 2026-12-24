@@ -25,9 +25,10 @@ Meetings and workflow input cannot overlap, and uncertain journal entries block 
 Feedback is untrusted context inside the original task scope. No model routes events or edits grants; source polling
 does not post comments or merge PRs. Existing tool approval requirements still apply.
 
-Limits are three accepted continuations per PR head, ten per enrollment, one unresolved delivery per session, two active
-workers per project and ten minutes per active turn. A timeout requests Ctrl+C only on the matching automatic session;
-an unconfirmed stop remains uncertain and keeps its active slot. Token/credit costs unknown to Desktop are not capped.
+Limits are three accepted continuations per PR head, ten per enrollment, one unresolved delivery per session
+and ten minutes per active turn. Follow-ups and rules share two worker slots per project by default.
+Choose 1–20 slots in [Automation limits](workflow-automations.md#limits). A timeout requests Ctrl+C only
+on the matching automatic session. An unconfirmed stop remains uncertain and keeps its active slot. Token/credit costs unknown to Desktop are not capped.
 Pause disables the grant permanently, cancels queued deliveries and requests interruption of its automatic turn.
 Re-enrollment requires the person and creates a new ID and source baseline. Completion/end tracking disables follow-ups;
 ending tracking alone does not stop unrelated CLI work. Closed PRs disable their grant on the next observation.

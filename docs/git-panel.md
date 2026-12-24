@@ -47,11 +47,15 @@ Git shows the latest operation result for each repository beside the controls th
   and asks you to review the staged files.
 - Git has to know who you are. If `user.name` or `user.email` is missing the panel says so and shows the two commands to run;
   it never changes your Git configuration.
-- **Hooks.** A commit runs the repository's own hook files (`pre-commit`, `commit-msg`, and the few others a commit can
+- **Hooks.** A commit can run hooks from Git settings and hook files (`pre-commit`, `commit-msg`, and the few others a commit can
   trigger). A repository can arrive with hooks you have never seen, so the first commit lists them and waits for you to allow
   them. The approval prompt applies to the repository, branch, and staged changes shown when you asked Git to commit.
   If those change or you switch repositories, review the changes and click Commit again. Your approval is remembered for
-  those exact hook files and asked again if any of them changes. Staging never runs hooks.
+  the hook files and configured commands, including global settings. Changes to either require fresh approval.
+  A configured command may call an external program whose contents Desktop cannot check. Staging never runs hooks.
+  Desktop also counts disabled event registrations for approval and pre-push checks. An empty event list clears a registration.
+  On Git 2.54, conditional includes can change the hooks when switching branches or creating worktrees. Desktop refuses
+  these operations when it cannot suppress hooks safely. Use Git 2.55 or later in that case.
 - While a commit runs, expand **Live Git output** under the message box to follow the hooks. **Cancel** stops the whole process tree. If
   Git left a lock file behind after a cancel, the message says which file to delete; the panel never deletes it for you.
 - Writes happen one at a time per repository. If another program (Copilot, an editor) is using the repository, the panel waits up
@@ -258,7 +262,8 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Automatic tasks remain unavailable in WSL.
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL; user-confirmed
+AI Note follow-up questions auto-submit when the docked WSL Copilot prompt is idle and empty.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
@@ -288,6 +293,30 @@ comments and commit-message requests for review. Automatic tasks remain unavaila
 - If the active session is open in its own window, the buttons are disabled: the panel lives in the main window.
 - In a Git tab opened in its own window (↗ in the tools panel), these buttons and **Resolve with Copilot** are disabled and
   say "Return this tab to the panel to send it to a session".
+
+## AI Diff Notes (Notebook mode)
+
+For notebook-style code review without cluttering source files with excessive comments, Desktop's Git diff panel lets
+an eligible CLI session attach explanatory **AI Notes** directly to changed lines or small code blocks, stored outside
+your repository under Desktop's app data.
+
+- **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
+  *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
+  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), adds focused notes for each distinct changed hunk or logical block
+  (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
+  anchored note (Desktop also enforces overlap deduplication server-side and returns `already-noted`), and never touches
+  any source files.
+- **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
+  For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
+  when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for
+  you to press Enter. The CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the
+  diff panel.
+- **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
+  native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
+  sessions.
+- **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
+  multiline private keys (classified independently across old and new file streams) are withheld/redacted from diff
+  excerpts, stored quotes, note text, and prompts. All note content is rendered as plain text.
 
 ## Worktree sessions
 
@@ -339,7 +368,7 @@ repository's config names programs, the worktree asks for the same review before
 ## Repositories that need review
 
 A repository's own settings (`.git/config`) can make Git run programs: clean filters, `core.sshCommand`, credential
-helpers, a custom excludes or attributes file, includes, URL rewrites and similar. Because opening a repository you did not
+helpers, hook settings, a custom excludes or attributes file, includes, URL rewrites and similar. Because opening a repository you did not
 create can then run something, the panel does not read such a repository until you have looked at those settings.
 
 It lists them **in full** and offers **Trust this repository**. Trusting accepts the whole value of every setting, so nothing is

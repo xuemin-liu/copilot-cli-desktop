@@ -246,6 +246,12 @@ export function helpListsFlag(help: string, flag: string): boolean {
   return new RegExp(`(^|[^\\w-])${escapeRegExp(flag)}(?![\\w-])`, 'm').test(help)
 }
 
+/** Keep the conversation store owned by the tab process tree, even when a shared daemon is running. */
+export function conversationProcessArgs(cli: OtherCli, help: string | null): string[] {
+  const flag = cli === 'codex' ? '--no-daemon' : cli === 'antigravity' ? '--no-server' : null
+  return help && flag && helpListsFlag(help, flag) ? [flag] : []
+}
+
 /**
  * Which configured fields a launch cannot apply: a level this build does not know, or a flag the resolved binary's
  * `--help` does not list. `help` is null when it could not be read; then every configured field is unverified and

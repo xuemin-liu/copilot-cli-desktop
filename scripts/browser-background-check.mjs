@@ -53,6 +53,20 @@ if (!process.versions.electron) {
         assert.equal(browser.snapshot.testing.backgroundReady, true)
         await assert.rejects(run([click, visible, { action: 'screenshot' }]), /Show browser page/)
         assert.equal(await js('single.textContent'), 'single')
+        if (mode === 'pane') {
+          await js(`(() => {
+            const box = document.createElement('input'), other = document.createElement('input')
+            box.id = 'redirect'; box.value = 'old text'
+            other.id = 'other'; other.value = 'other'
+            other.oninput = () => { other.dataset.edited = 'yes' }
+            box.onselect = () => { other.focus(); other.select() }
+            document.body.append(box, other)
+          })()`)
+          const redirected = await run([{ action: 'fill', selector: '#redirect', value: 'new' }, visible])
+          assert.equal(redirected.status, 'failed', JSON.stringify(redirected.steps))
+          assert.match(JSON.stringify(redirected.steps), /Input focus changed/)
+          assert.deepEqual(await js('[redirect.value,other.value,other.hasAttribute("data-edited")]'), ['old text', 'other', false])
+        }
         const report = await run([
           { action: 'discover' }, click, { action: 'doubleClick', selector: '#twice' },
           { action: 'fill', selector: '#field', value: 'new' },
@@ -109,6 +123,11 @@ if (!process.versions.electron) {
         assert.equal((await run([click, visible])).status, 'passed')
         assert.equal(browser.view.getVisible(), false)
         assert.equal(await js('single.textContent'), 'true')
+        // A hidden fill must not proceed when the queued selection events have not been confirmed.
+        const unpainted = await run([{ action: 'fill', selector: '#field', value: 'new' }, visible])
+        assert.equal(unpainted.status, 'failed', JSON.stringify(unpainted.steps))
+        assert.match(JSON.stringify(unpainted.steps), /page-not-painting/)
+        assert.deepEqual(await js('[field.value,field.hasAttribute("data-changed"),field.hasAttribute("data-key")]'), ['old', false, false])
       } finally {
         browser.reader.evaluate = evaluate
         browser.setBounds(bounds)

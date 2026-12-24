@@ -60,15 +60,17 @@ test('only explicit tool capabilities survive a process environment merge', () =
       COPILOT_DESKTOP_BROWSER_STATE: 'unrelated',
       COPILOT_DESKTOP_TERMINAL_STATE: 'unrelated',
       COPILOT_DESKTOP_CONTROL_HELPER: 'unrelated',
+      COPILOT_DESKTOP_GIT_NOTES_HELPER: 'unrelated',
       ...(process.platform === 'win32' ? { Copilot_Desktop_Browser_Helper: 'mixed-case-unrelated' } : {}),
     }
     const restricted = sessionToolsSpawnEnvironment(env)
     assert.equal(restricted[inherited], 'user-guide')
-    assert.deepEqual(Object.keys(restricted).filter(key => /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL)_/i.test(key)), [])
+    assert.deepEqual(Object.keys(restricted).filter(key => /^COPILOT_DESKTOP_(?:BROWSER|TERMINAL|CONTROL|GIT_NOTES)_/i.test(key)), [])
     const allowed = sessionToolsSpawnEnvironment(env, { COPILOT_DESKTOP_BROWSER_STATE: 'own-endpoint' })
     assert.equal(allowed.COPILOT_DESKTOP_BROWSER_STATE, 'own-endpoint')
     assert.equal(allowed.COPILOT_DESKTOP_TERMINAL_STATE, undefined)
     assert.equal(allowed.COPILOT_DESKTOP_CONTROL_HELPER, undefined)
+    assert.equal(allowed.COPILOT_DESKTOP_GIT_NOTES_HELPER, undefined)
   } finally {
     if (previous === undefined) delete process.env[inherited]
     else process.env[inherited] = previous

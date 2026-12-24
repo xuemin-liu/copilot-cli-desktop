@@ -31,6 +31,10 @@ export type SessionLifecycleStatus =
 export type ScreenActivity = SessionActivity | 'approval-needed'
 
 export interface RestoredTab {
+  /** Resuming a transferred conversation can redraw the original text. Keep it out of terminal log files. */
+  switched?: true
+  /** A folder-based discovery did not prove ownership before exit. */
+  unverifiedDiscovery?: true
   title: string
   lastSessionId: string | null
   catalogId?: string
@@ -54,8 +58,10 @@ export interface RestoredTab {
   launchWorktree?: boolean
   /** The linked worktree the session was started in, when it was. Checked again before every launch. */
   launchWorktreePath?: string
-  /** This other-CLI tab created the linked checkout. An existing checkout is never owned. */
+  /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
+  /** False identifies a known ordinary checkout. Legacy tabs have no marker. */
+  issueDelivery?: boolean
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
    * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
@@ -117,12 +123,16 @@ export interface DesktopSessionTab {
   wslDistro?: string
   /** Derived for renderer snapshots from the current Linux launch only. */
   wslSessionTools?: 'ready' | 'restart' | 'restricted'
+  /** Derived for renderer snapshots only: whether this session has a live git-notes tool bridge. */
+  gitNotesReady?: boolean
   /** Only the skills verified in the Linux CLI's own home for this launch. */
   wslSkills?: import('./bundled-skills.js').PrWorkflowSkillName[]
   /** Last failed WSL launch. Never persisted with the saved session. */
   wslLaunchProblem?: string
   /** Derived for renderer snapshots only. */
   terminalAccess?: CodexTerminalAccess
+  /** The Windows Codex launch could not register the session terminal tool. */
+  terminalShellOnly?: boolean
   id: string
   title: string
   catalogId?: string
@@ -181,8 +191,10 @@ export interface DesktopSessionTab {
   /** The linked worktree of the project's repository the session was started in, selected or created from the new-session
    * dialog. Restarts and restores launch there again while it is still one of the project's worktrees. Saved. */
   launchWorktreePath?: string
-  /** This other-CLI tab created the linked checkout. An existing checkout is never owned. */
+  /** Desktop created this linked checkout for the tab. An existing checkout is never owned. */
   ownsLaunchWorktree?: true
+  /** Interactive issue delivery consumes a project slot while its process is live. */
+  issueDelivery?: boolean
   /**
    * WSL only: the linked worktree, in Linux, this session runs in instead of its workspace's folder. Saved with the
    * tab, and never trusted from there: Linux confirms the folder again before every launch and before anything is
@@ -383,6 +395,7 @@ export interface DesktopState {
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
+  taskWarnings?: { tabId: string; message: string }[]
   workflowTasks?: import('./workflow-types.js').WorkflowTask[]
   workflowFollowupDefaults?: import('./workflow-followups.js').FollowupDefault[]
   workflowFollowups?: import('./workflow-followups.js').FollowupGrant[]
@@ -395,6 +408,7 @@ export interface DesktopState {
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null
   workflowError?: string | null
+  workflowNotice?: string | null
   /** Runtime window placement, never persisted as session configuration. */
   poppedOutTabIds?: string[]
   windowSessionId?: string
