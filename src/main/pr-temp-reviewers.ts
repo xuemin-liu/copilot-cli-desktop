@@ -439,7 +439,9 @@ export function interactiveSeatsToReconcile(
 ): { group: TempReviewerGroup; seat: TempReviewerSeat }[] {
   const found: { group: TempReviewerGroup; seat: TempReviewerSeat }[] = []
   for (const group of groups) {
-    if (group.stage !== 'active') continue
+    // A Linux POST may be visible before its receipt arrives. Only the publishing
+    // worker's verified response can settle these seats.
+    if (group.stage !== 'active' || group.wsl) continue
     for (const seat of group.requiredSeats.values()) {
       if (seat.lifecycle !== 'running' || seat.cli === 'copilot' || otherCliReviewerOneShot(seat.cli, group.allowAll, true)) continue
       found.push({ group, seat })
@@ -738,6 +740,7 @@ export interface TempReviewerRoundRecord {
 }
 
 export interface TempReviewerGroup {
+  wsl?: boolean
   id: string
   hostTabId: string | null
   hostSessionId: string | null
@@ -1001,6 +1004,7 @@ export class TempReviewerRegistry {
       hostKeyHash: hashHostKey(hostKey),
       profileId: init.profileId,
       projectPath: init.wsl ? init.projectPath : resolve(init.projectPath),
+      ...(init.wsl ? { wsl: true } : {}),
       repository: init.repository,
       prLabel: init.prLabel,
       prNumber: init.prNumber,

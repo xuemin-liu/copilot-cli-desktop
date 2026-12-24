@@ -671,7 +671,24 @@ export function ghPagedItems(value: unknown): unknown[] {
   return value.every((page) => Array.isArray(page)) ? value.flat() : value
 }
 
+// Ubuntu ships gh versions without --slurp. Each Linux invocation returns
+// one JSON array, so no page boundaries have to be inferred from CLI output.
+export async function linuxGithubPages(apiPath: string, read: (path: string) => Promise<unknown>) {
+  const items: unknown[] = []
+  let bytes = 0
+  for (let page = 1; page <= 100; page++) {
+    const batch = await read(apiPath + '&page=' + page)
+    if (!Array.isArray(batch)) throw new Error('Invalid GitHub page.')
+    bytes += Buffer.byteLength(JSON.stringify(batch))
+    if (bytes > 16 * 1024 * 1024) throw new Error('GitHub response exceeds the review limit.')
+    items.push(...batch)
+    if (batch.length < 100) return items
+  }
+  throw new Error('GitHub pagination limit reached.')
+}
+
 async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
+  if (linuxTools && paginate) return linuxGithubPages(apiPath, path => runGhEnterpriseJson(hostname, path))
   const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
   const { stdout } = await runGithubRead(linuxTools ? linuxTools.gh ?? '/nonexistent/gh' : 'gh', args, {
     ...(linuxTools ? { cwd: '/' } : {}),

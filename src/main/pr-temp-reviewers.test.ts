@@ -66,6 +66,13 @@ test('the PR registry preserves a Linux worktree path on Windows, including its 
     reviewers: resolvedReviewers(['codex']), allowAll: false,
   })
   assert.equal(group.projectPath, projectPath)
+  group.stage = 'active'
+  const seat = group.requiredSeats.get('codex')!
+  seat.lifecycle = 'running'
+  // Between POST visibility and acknowledgement a native interactive poll
+  // would claim this running Codex seat before Linux could store the receipt.
+  assert.deepEqual(interactiveSeatsToReconcile([group]), [])
+  assert.equal(interactiveSeatsToReconcile([{ ...group, wsl: false }])[0]?.seat, seat)
 })
 
 test('all temporary modes keep validation and describe evidence, budget and per-attempt reporting', () => {

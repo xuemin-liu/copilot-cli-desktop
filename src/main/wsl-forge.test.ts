@@ -7,10 +7,24 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { repository } from './test/meeting-repository.js'
 import { linuxForge } from './wsl-forge.js'
+import { linuxGithubPages } from './pr-forge-evidence.js'
 import { LinuxReviewSeat } from './wsl-linux-review.js'
 import { reviewerEnvironment } from './wsl-review-command.js'
 import { exactLinuxPost, linuxVerdict, validLinuxPull } from './wsl-verdict.js'
 import type { CodePin, PullCheck, WslRequest } from './wsl-protocol.js'
+
+test('Linux GitHub reads include later pages without requiring gh api --slurp', async () => {
+  const root = 'repos/org/repo/issues/12/comments?per_page=100'
+  const urls: string[] = []
+  const items = await linuxGithubPages(root, async path => {
+    urls.push(path)
+    return urls.length === 1 ? Array.from({ length: 100 }, (_, i) => i) : ['last']
+  })
+  assert.deepEqual(urls, [root + '&page=1', root + '&page=2'])
+  assert.equal(items.length, 101)
+  assert.equal(items.at(-1), 'last')
+  await assert.rejects(linuxGithubPages(root, async () => ({})), /Invalid GitHub page/)
+})
 
 const tag = '[Codex CLI]'
 const approval = { verdict: 'approved', summary: 'Checked callers.', findings: [], followUps: [] }
@@ -58,7 +72,8 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
       "if (context.base && (!context.binary || !context.diff.includes('icon.png') || !context.diff.includes('\\ufffd'))) process.exit(4)",
       "if (context['file:linked.txt'] && !context['unavailable:deleted.txt']) process.exit(5)",
       "if (context.base && context['file:linked.txt'] && !context['unavailable:icon.png']) process.exit(6)",
-      "console.log(context['file:linked.txt'] === 'only linked\\n' ? 'OK' : context.readError ? 'READ [\"linked.txt\",\"deleted.txt\",\"icon.png\"]' : 'READ [\"linked.txt\"] extra')",
+      "if (context['file:linked.txt'] && !context['unavailable:../outside']) process.exit(7)",
+      "console.log(context['file:linked.txt'] === 'only linked\\n' ? 'OK' : context.readError ? 'READ [\"linked.txt\",\"deleted.txt\",\"icon.png\",\"../outside\"]' : 'READ [\"linked.txt\"] extra')",
       "console.log(input.split('Receipt: ').at(-1))",
     ].join('\n')
     const seat = new LinuxReviewSeat(root, repo, async () => ({ cli: 'copilot', program: process.execPath, args: ['-e', script], env: {} }))

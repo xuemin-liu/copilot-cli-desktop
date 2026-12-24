@@ -1294,7 +1294,8 @@ clone, Windows Git, Windows forge login or Windows reviewer installation is need
   selected-file snapshot. It works without an origin and never fetches.
 - **review-and-fix-pr** verifies an open same-repository PR on GitHub, Gitee, Gitea/Forgejo
   or GitLab. Use the canonical PR URL, fetch both branches and sign in with Linux credentials.
-  For GitHub run `gh auth status` in the distribution. For other hosts configure a Linux Git
+  For GitHub run `gh auth status` in the distribution. Linux reads review comments one page
+  at a time, including on GitHub CLI 2.46. For other hosts configure a Linux Git
   credential helper or a host-bound token. The reviewers receive the full merge-base diff,
   prior feedback and read-only source access. They disclose checks they cannot run. The Linux
   worker posts and verifies tagged summaries. The foreground host runs checks and authorized fixes.

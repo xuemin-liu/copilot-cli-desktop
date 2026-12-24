@@ -75,8 +75,8 @@ export class LinuxReviewSeat {
   private async open(request: Open) {
     if (this.directory) throw new Error('Already started.')
     const signal = this.abort.signal
-    const command = await this.resolve(request.reviewer, signal)
     const pin = 'code' in request ? request.code : request.pin
+    const command = await this.resolve(request.reviewer, signal, pin === null)
     if ('local' in request) {
       const live = await linuxReviewPin(this.root, { ...this.deps, signal }, request.local)
       if (live.identity !== request.pin.identity || live.head !== request.pin.head || live.index !== request.pin.index) {
@@ -180,6 +180,7 @@ export class LinuxReviewSeat {
         const key = 'file:' + path
         if (path === ':') context[key] = await read('ls-tree', '-r', '--name-only', pin.head)
         else if (path === ':log') context[key] = await read('log', '--format=%H %s', pin.head, '--')
+        else if (path.startsWith('/') || path.split('/').includes('..')) context['unavailable:' + path] = 'Use a repository-relative path.'
         else {
           const spec = pin.head + ':' + path
           const info = await this.git(this.directory.path, ['cat-file', '--batch-check=%(objecttype) %(objectsize)'], spec + '\n')

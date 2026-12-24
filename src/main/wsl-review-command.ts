@@ -52,7 +52,7 @@ async function execute(command: ReviewCommand, cwd: string, input: string, signa
   })
 }
 
-export function reviewArgs(entry: ReviewerEntry): string[] {
+export function reviewArgs(entry: ReviewerEntry, postsOnly = false): string[] {
   const { cli, model } = entry
   const effort = entry.reasoningEffort === 'default' ? '' : entry.reasoningEffort
   if (model && /^-|[\x00-\x1f]/.test(model)) throw new Error('Invalid Linux reviewer model.')
@@ -62,7 +62,8 @@ export function reviewArgs(entry: ReviewerEntry): string[] {
     ...(model ? ['--model', model] : []), ...(effort ? ['--reasoning-effort', effort] : []),
   ]
   const selection = buildOtherCliLaunchArgs(cli, { model: model ?? '', reasoningEffort: effort ?? '' })
-  if (cli === 'codex') return ['exec', '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
+  if (cli === 'codex') return ['exec', ...(postsOnly ? ['--skip-git-repo-check'] : []),
+    '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
     '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
     '--disable', 'multi_agent', '--disable', 'hooks', '--ephemeral', '--json', ...selection, '-']
   if (cli === 'claude') return ['--print', '--tools', '', '--restricted', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
@@ -82,14 +83,14 @@ export function reviewerEnvironment(source: NodeJS.ProcessEnv) {
   return env
 }
 
-export async function linuxReviewCommand(entry: ReviewerEntry, signal: AbortSignal): Promise<ReviewCommand> {
+export async function linuxReviewCommand(entry: ReviewerEntry, signal: AbortSignal, postsOnly = false): Promise<ReviewCommand> {
   const { cli } = entry
   const resolved = await resolveCli(cli, reviewerEnvironment(process.env)).catch(() => null)
   if (!resolved?.version) throw new Error('Install Linux ' + cli + ' in this distribution and Retry.')
   const env = withCopilotPathAdditions({ ...reviewerEnvironment(process.env), NO_COLOR: '1' }, resolved.pathAdditions)
   const command = { cli, program: resolved.command, env, args: [...resolved.prefixArgs, ...(cli === 'codex' ? ['exec'] : []), '--help'] }
   const { out, err } = await execute(command, '/', '', AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
-  const args = reviewArgs(entry)
+  const args = reviewArgs(entry, postsOnly)
   for (const arg of args) {
     if (arg.startsWith('--') && !(out + err).includes(arg.split('=')[0]!)) {
       throw new Error('Update Linux ' + cli + ' for read-only review (' + arg + ') and Retry.')
