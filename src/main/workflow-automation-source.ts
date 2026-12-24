@@ -4,6 +4,11 @@ export type AutomationTemplate='assigned-issue'|'default-ci'
 export interface AutomationActor {id:number;login:string;kind:'user'|'app'}
 export interface AutomationEvent {key:string;version:string;actorId:number;at:number;title:string;body:string;head:string;branch:string}
 const hash=(v:unknown):string=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
+/** Keep preview validation and the restricted prompt on exactly the same input. */
+export const investigationText=(event:AutomationEvent):string=>event.body.slice(0,6000)
+export const investigationDigest=(event:AutomationEvent):string=>hash(investigationText(event))
+// A replacement must be distinct even after a revert. Older clients only match the raw assignment version.
+export const replacementVersion=(event:AutomationEvent,previewId:string):string=>hash([event.version,previewId])
 const object=(v:unknown):Record<string,unknown>=>{if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('Invalid GitHub source');return v as Record<string,unknown>}
 const str=(v:unknown):string=>{if(typeof v!=='string')throw new Error('Invalid GitHub source text');return v}
 const id=(v:unknown):number=>{if(!Number.isSafeInteger(v)||Number(v)<1)throw new Error('Invalid GitHub identity');return v as number}

@@ -366,7 +366,7 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
         return super.run(options)
       }
     }
-    const runner = new FixtureRunner({ gitPath: executable.path, hooksDirectory: join(root, 'no-hooks') })
+    const runner = new FixtureRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(root, 'no-hooks') })
     const signal = AbortSignal.timeout(60_000)
     const prepared = await prepareTieredInput({ runner, root, origin: root, revision: { ...revision, head, base }, signal })
     try {

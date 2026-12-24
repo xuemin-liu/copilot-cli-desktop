@@ -58,7 +58,7 @@ test('GIT_DIR and GIT_WORK_TREE in the desktop\'s environment cannot point the p
     await writeFile(join(repo.folder, 'login.cfg'), 'retry = 3\n')
     const env = { ...process.env, GIT_DIR: join(other.folder, '.git'), GIT_WORK_TREE: repo.folder }
     const executable = (await resolveGitExecutable())!
-    const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(repo.folder, '..', 'no-hooks'), trackProcess: null, baseEnvironment: env })
+    const runner = new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(repo.folder, '..', 'no-hooks'), trackProcess: null, baseEnvironment: env })
     const patch = await folderChanges(repo.folder, { runner, trust: repo.trust })
     assert.match(patch, /^\+retry = 3$/m)
     assert.ok(!patch.includes('from the other repository'), 'only the picked folder\'s repository')

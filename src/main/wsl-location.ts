@@ -28,6 +28,14 @@ export function validLinuxRoot(path: unknown): path is string {
     (path === '/' || path.slice(1).split('/').every(part => part !== '' && part !== '.' && part !== '..'))
 }
 
+/** A folder typed with trailing slashes is the same folder. Only that is changed: anything else still has to be valid. */
+export function trimLinuxPath(path: string): string {
+  if (!path.startsWith('/')) return path
+  let end = path.length
+  while (end > 1 && path[end - 1] === '/') end--
+  return path.slice(0, end)
+}
+
 export function readWslLocation(value: unknown): WslLocation | null {
   if (!validDistribution(value)) return null
   const root = (value as WslLocation).root

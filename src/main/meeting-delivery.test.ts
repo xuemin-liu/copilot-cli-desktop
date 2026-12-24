@@ -152,3 +152,26 @@ test('hasDelivery reports queued and in-turn deliveries by id so manual retries 
   o.box.turnEnded('tab-1')
   assert.equal(o.box.hasDelivery('tab-1', 'd1'), false, 'gone once the turn ended')
 })
+
+test('skipping a settled head cannot dispatch another meeting before its files are ready', () => {
+  const typed: string[] = []
+  const box = new MeetingOutbox({
+    settled: (_, item) => item.meetingId === 'old',
+    deliveryBlocked: item => item.meetingId === 'pending' ? 'Retrying file' : null,
+    blockReason: () => 'Session is starting',
+    sendTask: (_, text) => { typed.push(text); return { result: 'sent' } },
+    sendCommand: (_, command) => { typed.push(command); return true },
+    sent: () => {}, refused: () => {}, now: () => 123,
+  })
+  for (const kind of ['add-dir', 'post'] as const) {
+    for (const meetingId of ['old', 'pending', 'ready']) box.enqueue(kind, { meetingId, kind, round: 1, text: meetingId })
+    assert.equal(box.canDeliver(kind), false)
+  }
+  box.pump()
+  assert.deepEqual(typed, [])
+  assert.deepEqual(box.blockedDeliveries().map(item => item.reason), ['Retrying file', 'Retrying file'])
+  box.cancel('pending')
+  assert.deepEqual(box.blockedDeliveries(), [])
+  box.pump()
+  assert.deepEqual(typed, ['/add-dir ready', 'ready'])
+})

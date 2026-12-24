@@ -39,9 +39,9 @@ export function headTreesArgs(): string[] {
   return ['rev-parse', 'HEAD^{tree}', 'HEAD~1^{tree}']
 }
 
-/** The last commit's full message, then the ids of its parents (one line, space separated) on the next record. */
-export function headMessageArgs(): string[] {
-  return ['show', '-s', '--format=%B', 'HEAD']
+/** Read the full message of the resolved commit, or HEAD for a current-tip check. */
+export function headMessageArgs(oid?: string): string[] {
+  return ['show', '-s', '--format=%B', oid === undefined ? 'HEAD' : commitOid(oid)]
 }
 
 export function headParentsArgs(): string[] {
@@ -49,11 +49,11 @@ export function headParentsArgs(): string[] {
 }
 
 /**
- * Remote-tracking refs that already contain HEAD: if there are any, the commit has been published. Each line is the ref, then (after
+ * Remote-tracking refs that already contain the commit: if there are any, the commit has been published. Each line is the ref, then (after
  * code 31) its symbolic target, which is set only for a pointer such as `origin/HEAD` and never for a branch that is merely called HEAD.
  */
-export function publishedRefsArgs(): string[] {
-  return ['for-each-ref', '--contains', 'HEAD', '--format=%(refname)%1f%(symref)', 'refs/remotes']
+export function publishedRefsArgs(oid?: string): string[] {
+  return ['for-each-ref', '--contains', oid === undefined ? 'HEAD' : commitOid(oid), '--format=%(refname)%1f%(symref)', 'refs/remotes']
 }
 
 /**
@@ -61,7 +61,8 @@ export function publishedRefsArgs(): string[] {
  * how a commit checks that nothing was staged or restaged between the moment it looked and the moment it ran.
  */
 export function stagedRawArgs(): string[] {
-  return ['diff', '--cached', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv']
+  // A commit includes gitlinks even when the repository hides them from status and diffs.
+  return ['diff', '--cached', '--raw', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
 }
 
 export function gitPathArgs(name: string): string[] {

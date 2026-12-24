@@ -105,7 +105,11 @@ export function prepareDefaultsEdit(config: DesktopConfig, edit: DefaultsEdit) {
         // A project added while the file was flushing may already have inherited
         // the provisional defaults. A later tab save must not publish them.
         for (const profile of config.profiles) {
-          if (!originalProfiles.has(profile)) replaceLaunchSettings(profile, resolveWorkspace(previous, profile))
+          if (originalProfiles.has(profile)) continue
+          const after: LaunchSettings = resolveWorkspace(previous, profile)
+          if (profile.useDesktopDefaults !== undefined) after.useDesktopDefaults = profile.useDesktopDefaults
+          if (profile.inactiveLaunchPins) after.inactiveLaunchPins = profile.inactiveLaunchPins
+          replaceLaunchSettings(profile, after)
         }
       }
     },

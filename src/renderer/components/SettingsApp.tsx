@@ -28,7 +28,7 @@ import { isLinux, isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
-import { MAX_PR_REVIEW_ROUNDS, MIN_PR_REVIEW_ROUNDS } from '../../main/pr-review-limit.js'
+import { MAX_PR_REVIEW_ROUNDS, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, MAX_PR_REVIEWER_TIMEOUT_MINUTES, MIN_PR_REVIEW_ROUNDS } from '../../main/pr-review-limit.js'
 import { PR_VERIFICATION_LABELS, type PrVerificationMode } from '../../main/pr-verification.js'
 import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
@@ -751,16 +751,16 @@ function WorkspaceProfileEditor({
             <input type="checkbox" checked={follow} disabled={saving}
               aria-describedby={`launch-help-${profile.id}`}
               onChange={event => setModeDraft(event.target.checked)} />
-            Override default — use Desktop defaults for this workspace
+            Use Desktop defaults for this workspace
           </label>
           <p id={`launch-help-${profile.id}`}>
             {firstUse
               ? follow
-                ? 'Uncheck to customize a copy of the current defaults.'
+                ? 'This workspace follows Desktop defaults. Uncheck to customize launch settings.'
                 : 'Saving pins all fields, including permissions, unless you choose “Use Desktop default” for a field.'
               : follow
-                ? 'Your saved launch settings are kept. Uncheck to restore them.'
-                : 'Check to use Desktop defaults without replacing your saved launch settings.'}
+                ? 'This workspace follows Desktop defaults. Uncheck to restore your saved overrides.'
+                : 'Workspace overrides are enabled. Check to use Desktop defaults and keep your saved overrides.'}
             {follow && Object.keys(changes).length > 0 && ' Unsaved launch edits will be discarded on save.'}
           </p>
         </div>
@@ -888,7 +888,30 @@ Its project folder and files are not changed. Saved SSH connections, terminal pr
   )
 }
 
-function ProviderSettings({
+export function sameProviderConfig(a: CopilotProviderConfig, b: CopilotProviderConfig): boolean {
+  return a.type === b.type && a.baseUrl === b.baseUrl && a.model === b.model && a.offline === b.offline
+}
+
+export function editProviderDraft(
+  saved: CopilotProviderConfig,
+  draft: CopilotProviderConfig | null,
+  patch: Partial<CopilotProviderConfig>,
+  saving = false,
+): CopilotProviderConfig | null {
+  const next = { ...(draft ?? saved), ...patch }
+  return !saving && sameProviderConfig(next, saved) ? null : next
+}
+
+export function reconcileProviderAfterSave(
+  submitted: CopilotProviderConfig,
+  currentDraft: CopilotProviderConfig | null,
+  saved: CopilotProviderConfig,
+): CopilotProviderConfig | null {
+  if (currentDraft === null) return null
+  return sameProviderConfig(currentDraft, submitted) || sameProviderConfig(currentDraft, saved) ? null : currentDraft
+}
+
+export function ProviderSettings({
   provider,
   onSave,
 }: {
@@ -896,8 +919,15 @@ function ProviderSettings({
   onSave: Save
 }): JSX.Element {
   const [saving, setSaving] = useState(false)
-  const [draft, setDraft] = useState(provider)
-  const custom = draft.type !== 'github'
+  const [draft, setDraft] = useState<CopilotProviderConfig | null>(null)
+  const activeDraft = !saving && draft !== null && sameProviderConfig(draft, provider) ? null : draft
+  const value = activeDraft ?? provider
+  const custom = value.type !== 'github'
+  useEffect(() => {
+    if (!saving && draft !== null && sameProviderConfig(draft, provider)) setDraft(null)
+  }, [saving, draft, provider])
+  const update = (patch: Partial<CopilotProviderConfig>): void =>
+    setDraft((current) => editProviderDraft(provider, current, patch, saving))
   return (
     <section>
       <h2>Model provider</h2>
@@ -906,8 +936,8 @@ function ProviderSettings({
         <label>
           Provider
           <select
-            value={draft.type}
-            onChange={(event) => setDraft((current) => ({ ...current, type: event.target.value as CopilotProviderConfig['type'] }))}
+            value={value.type}
+            onChange={(event) => update({ type: event.target.value as CopilotProviderConfig['type'] })}
           >
             <option value="github">GitHub Copilot</option>
             <option value="openai">OpenAI-compatible</option>
@@ -920,9 +950,9 @@ function ProviderSettings({
           <input
             type="text"
             disabled={!custom}
-            value={draft.model}
+            value={value.model}
             placeholder="Model or deployment identifier"
-            onChange={(event) => setDraft((current) => ({ ...current, model: event.target.value }))}
+            onChange={(event) => update({ model: event.target.value })}
           />
         </label>
         <label className="settings-grid-wide">
@@ -930,9 +960,9 @@ function ProviderSettings({
           <input
             type="url"
             disabled={!custom}
-            value={draft.baseUrl}
+            value={value.baseUrl}
             placeholder="https://api.example.com/v1"
-            onChange={(event) => setDraft((current) => ({ ...current, baseUrl: event.target.value }))}
+            onChange={(event) => update({ baseUrl: event.target.value })}
           />
         </label>
       </div>
@@ -940,25 +970,36 @@ function ProviderSettings({
         <input
           type="checkbox"
           disabled={!custom}
-          checked={draft.offline}
-          onChange={(event) => setDraft((current) => ({ ...current, offline: event.target.checked }))}
+          checked={value.offline}
+          onChange={(event) => update({ offline: event.target.checked })}
         />
         Offline mode (prevent GitHub network access; the configured provider may still be remote)
       </label>
-      <button
-        type="button"
-        disabled={saving}
-        onClick={() => {
-          setSaving(true)
-          void onSave(
-            window.copilotDesktopSettings.updateProvider(draft),
-            'Saved model provider. New sessions will use it.',
-            'Could not save the model provider',
-          ).finally(() => setSaving(false))
-        }}
-      >
-        {saving ? 'Saving…' : 'Save provider'}
-      </button>
+      <div className="settings-actions">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => {
+            const submitted = activeDraft ?? provider
+            setSaving(true)
+            void onSave(
+              window.copilotDesktopSettings.updateProvider(submitted).then((next) => {
+                setDraft((current) => reconcileProviderAfterSave(submitted, current, next.provider))
+                return next
+              }),
+              'Saved model provider. New sessions will use it.',
+              'Could not save the model provider',
+            ).finally(() => setSaving(false))
+          }}
+        >
+          {saving ? 'Saving…' : 'Save provider'}
+        </button>
+        {activeDraft !== null && (
+          <button type="button" disabled={saving} onClick={() => setDraft(null)}>
+            Discard changes
+          </button>
+        )}
+      </div>
       <p className="settings-disclaimer">Provider changes apply to new Copilot sessions.</p>
     </section>
   )
@@ -1298,7 +1339,7 @@ export function SettingsApp(): JSX.Element | null {
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
       'prVerificationMode' |
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1597,46 +1638,26 @@ export function SettingsApp(): JSX.Element | null {
           (Claude Code and Antigravity CLI), and <code>--dangerously-bypass-approvals-and-sandbox</code> (Codex CLI) so background
           reviews do not stall on terminal prompts.
         </p>
-        <label className="settings-row">
-          <input
-            type="checkbox"
-            checked={snapshot.reviewerStartPrompt}
-            onChange={(event) => updatePreference({ reviewerStartPrompt: event.target.checked })}
-          />
-          Ask before starting hidden reviewers
-        </label>
         <p className="settings-disclaimer">
-          Off by default for all workspaces. The meeting tools need no sign-in, so a program on this computer can
-          start reviewers. Turn this on to confirm each start. An explicit Copilot request for your own PR can count
-          as confirmation when only Copilot reviewers run and there are no permission warnings.
+          Adding a reviewer gives it the same access to source code and changes as the host, including
+          new files shared from any workspace or worktree. Reviews run without additional confirmation.
+          Reviewers may send code to their AI providers using your accounts.
         </p>
-        <p className="settings-disclaimer">
-          Even when this is off, Desktop asks if it cannot verify the PR as yours on GitHub (including PRs on other
-          hosts), cannot verify a new GitHub revision, finds repo-local CLI or MCP configuration such as hooks, or
-          cannot scan the changes. Sharing uncommitted changes requires separate permission. If Copilot asks to trust a temporary
-          folder, Desktop asks you once for that reviewer and session.
-        </p>
-        {isWindows && <p className="settings-disclaimer">
-          With Ask off, a live WSL Copilot session can start Windows reviewers with the permissions above,
-          even on a follow-up or when Desktop cannot verify what you typed. Reviewers get the exact commit
-          from a matching trusted Windows project when available, otherwise only posts and approved patches.
-          Desktop only fetches automatically if you previously chose Always for that checkout.
-          Turn Ask on to choose the checkout. Other WSL CLIs still ask.
-        </p>}
         <div className="settings-row">
           <button
             type="button"
             onClick={() =>
               void window.copilotDesktopSettings.clearMeetingPermissions()
-                .then(() => notify('Forgot saved meeting permissions.'), (error: unknown) => notifyError(error, 'Could not forget saved meeting permissions'))
+                .then(() => {
+                  notify('Forgot saved meeting permissions.')
+                }, (error: unknown) => notifyError(error, 'Could not forget saved meeting permissions'))
             }
           >
             Forget saved meeting permissions
           </button>
         </div>
         <p className="settings-disclaimer">
-          Clears saved permissions to share folder changes{isWindows && ' in Windows and WSL, plus saved Windows checkout and fetch choices'}.
-          Existing meetings keep their permissions.
+          Clears saved permissions for manual meetings. Configured reviewers and active meetings keep their access.
         </p>
         <div className="settings-row settings-deferral-row">
           <label className="settings-row-label">
@@ -1670,6 +1691,31 @@ export function SettingsApp(): JSX.Element | null {
         <p className="settings-disclaimer">
           On by default with 9 rounds. When another review round would be needed, the author records the remaining findings
           on the pull request and proceeds with the remaining workflow steps. Changes apply to new pull request reviews.
+        </p>
+        <label className="settings-row settings-row-number">
+          PR reviewer timeout (minutes)
+          <input
+            key={snapshot.prReviewerTimeoutMinutes}
+            type="number"
+            min={1}
+            max={MAX_PR_REVIEWER_TIMEOUT_MINUTES}
+            step={1}
+            required
+            defaultValue={snapshot.prReviewerTimeoutMinutes}
+            onBlur={(event) => {
+              const input = event.currentTarget
+              if (!input.reportValidity()) return
+              const minutes = input.valueAsNumber
+              if (minutes !== snapshot.prReviewerTimeoutMinutes) updatePreference({ prReviewerTimeoutMinutes: minutes })
+            }}
+          />
+        </label>
+        <p className="settings-disclaimer">
+          Each PR reviewer gets this much time per round (default {DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES} minutes).
+          Changes apply to new rounds and retries. Meeting rounds have a separate timeout.
+          {snapshot.prReviewerTimeoutOverrideMs !== null && <>
+            {' '}COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS currently overrides this setting with {snapshot.prReviewerTimeoutOverrideMs} ms.
+          </>}
         </p>
         {/* Only the checkbox and its text are its label: a click by the round field must not toggle the setting. */}
         <div className="settings-row settings-deferral-row">

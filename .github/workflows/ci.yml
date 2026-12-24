@@ -35,6 +35,15 @@ jobs:
         run: corepack pnpm typecheck
       - name: Unit tests
         run: corepack pnpm test
+      - name: File tab native clipboard paste
+        if: runner.os != 'Linux'
+        run: node scripts/file-viewer-app-check.mjs --clipboard-only
+      - name: File tab native clipboard paste (X11)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth dbus-x11
+          ELECTRON_DISABLE_SANDBOX=1 NO_AT_BRIDGE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1680x1050x24 -nolisten tcp" node scripts/file-viewer-app-check.mjs --clipboard-only
       # Real-app pilots stay optional until they prove stable on hosted runners.
       - name: Terminal links in the real app (pilot, not required)
         if: runner.os == 'Windows'

@@ -8,6 +8,7 @@ import { BrowserTestRejectedError, executeBrowserTest, parseBrowserTest, testBas
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES } from './browser-test-plan.js'
 import { MAX_TOOL_REPLY } from './wsl-protocol.js'
 import { terminalLineRequest } from './wsl-terminal-line.js'
+import { MAX_GIT_NOTES_STDIN, readBoundedStdin } from './git-notes-helper.js'
 
 async function linuxPath(path: string, extension: string): Promise<string> {
   if (!path.startsWith('/') || path !== resolve(path) || /[\\\x00-\x1f]/.test(path) || /^\/mnt\/[a-z]\//i.test(path)
@@ -74,6 +75,37 @@ async function run(kind: string, command: string, args: string[]) {
     else if (command === 'read' && (args.length === 1 || args.length === 2 && /^\d+$/.test(args[1]!))) {
       request = { action: command, id: args[0], cursor: args.length === 2 ? Number(args[1]) : undefined }
     } else throw new Error('Use list, read ID [cursor], send-line ID (one line on stdin), request /tmp/input.json or interrupt ID.')
+    return send({ kind, request })
+  }
+  if (kind === 'git-notes') {
+    let request: Record<string, unknown>
+    if (command === 'current' && args.length === 0) {
+      request = { action: 'current' }
+    } else if (command === 'list' && args.length <= 1) {
+      request = { action: 'list', ...(args.length === 1 ? { contextId: args[0] } : {}) }
+    } else if (command === 'add' && args.length <= 1) {
+      const raw = args.length === 1
+        ? (await input(args[0]!, '.json', MAX_GIT_NOTES_STDIN)).toString('utf8')
+        : await readBoundedStdin(process.stdin, MAX_GIT_NOTES_STDIN)
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('add requires a JSON object with contextId and notes.')
+      }
+      request = { ...(parsed as Record<string, unknown>), action: 'add' }
+    } else if (command === 'reply' && (args.length === 1 || args.length === 2)) {
+      if (args.length === 1 && args[0]!.startsWith('/') && args[0]!.toLowerCase().endsWith('.json')) {
+        const parsed = JSON.parse((await input(args[0]!, '.json', 64 * 1024)).toString('utf8').replace(/^\uFEFF/, '')) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('reply JSON file must contain an object.')
+        request = { ...(parsed as Record<string, unknown>), action: 'reply' }
+      } else {
+        const text = await readBoundedStdin(process.stdin, 64 * 1024)
+        request = { action: 'reply', noteId: args[0], ...(args.length === 2 ? { questionId: args[1] } : {}), text }
+      }
+    } else if (command === 'delete' && (args.length === 1 || args.length === 2)) {
+      request = { action: 'delete', noteId: args[0], ...(args.length === 2 ? { contextId: args[1] } : {}) }
+    } else {
+      throw new Error('Use current, list [CONTEXT_ID], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin) or delete NOTE_ID [CONTEXT_ID].')
+    }
     return send({ kind, request })
   }
   if (kind !== 'browser') throw new Error('Unknown session helper.')

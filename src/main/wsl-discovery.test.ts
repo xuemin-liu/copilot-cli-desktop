@@ -192,7 +192,7 @@ test('snapshots stay within their entry, length and size limits', () => {
   assert.ok(1100 * 4000 > MAX_SNAPSHOT_BYTES)
 })
 
-test('a dropped connection is retried with backoff; a timed-out check is asked again on the same connection', async t => {
+test('a dropped connection can recover on an independently opened worker; timeouts stay on the same one', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let clients = 0
   const script: Array<'drop' | 'timeout' | 'none' | 'found'> = ['drop', 'drop', 'timeout', 'none', 'found']
@@ -219,6 +219,7 @@ test('a dropped connection is retried with backoff; a timed-out check is asked a
   await scan.ready()
   const result = scan.find()
   for (const wait of [2_000, 2_000, 4_000, 2_000, 2_000]) {
+    if (current?.closed) current = make() // A deliberate reconnect outside the scan.
     t.mock.timers.tick(wait - 1)
     await flush()
     assert.equal(script.length, 5 - delays.length)
@@ -230,7 +231,7 @@ test('a dropped connection is retried with backoff; a timed-out check is asked a
   assert.equal(clients, 3)
 })
 
-test('ten consecutive connection failures end the search', async t => {
+test('discovery stops after worker loss without launching a replacement', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let clients = 0
   let current: WslClient | undefined
@@ -258,7 +259,7 @@ test('ten consecutive connection failures end the search', async t => {
     await flush()
   }
   assert.match(String(rejected), /disconnected/)
-  assert.equal(clients, 10)
+  assert.equal(clients, 1)
 })
 
 test('a tab stopped while its scan is starting releases the scan once the start arrives', async t => {

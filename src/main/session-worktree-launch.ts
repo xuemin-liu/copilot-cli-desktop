@@ -43,7 +43,7 @@ async function createLocalSessionWorktree(name: string, options: CheckoutOptions
   // with hooks in it, and `core.hooksPath` would run them. mkdtemp makes it new and readable only by this user.
   const hooksDirectory = await mkdtemp(join(tmpdir(), 'copilot-desktop-no-hooks-'))
   try {
-    const runner = new GitRunner({ gitPath: executable.path, baseEnvironment: options.env, hooksDirectory })
+    const runner = new GitRunner({ gitPath: executable.path, gitVersion: executable.version, baseEnvironment: options.env, hooksDirectory })
     // Keep host-only reviewer dependencies out of the Linux worker's shared Git helpers.
     const { withLocalGitWorktreeLock } = await import('./pr-review-launch.js')
     // Checkout can run filters even with hooks disabled. Check before the lock's Git lookup and after any wait.

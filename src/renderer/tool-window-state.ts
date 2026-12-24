@@ -13,7 +13,7 @@ export interface ToolWindowState {
   sessionWorktreePath: string | null
   /** The session the tab belongs to, or null for a workspace tab. */
   ownerTitle: string | null
-  promptTarget: { id: string; title: string; cwd: string | null; taskBlocker: string | null } | null
+  promptTarget: { id: string; title: string; cwd: string | null; taskBlocker: string | null; gitNotesReady?: boolean } | null
 }
 
 export interface ToolPromptInsert { tabId: string; text: string; repoId?: string; resolve?: true }

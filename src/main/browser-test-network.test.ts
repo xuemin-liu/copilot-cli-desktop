@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { BrowserTestNetwork } from './browser-test-network.js'
-import { testRequestMatches } from './browser-test-plan.js'
+import { testRequestMatches, validateBrowserTestPlan } from './browser-test-plan.js'
+import { redactTestEvidence } from './browser-test-runner.js'
 
 const rule = { urlPattern: 'http://localhost:3000/api/*', method: 'POST', failure: 'transport' as const, maxRequests: 1, durationMs: 1000 }
 
@@ -159,4 +160,76 @@ test('network conditions whose acknowledgement is lost are still reset, or repor
     assert.deepEqual(calls.at(-1).params, { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 })
     assert.equal(network.cleanedUp(), !resetFails, resetFails ? 'a failed reset leaves it for the debugger detach' : 'a successful reset removes it')
   }
+})
+
+test('network evidence redacts native multiline GET form CRLF/LF values and browser URL path/query serializations', async () => {
+  const multiline = 'first line\nsecond line'
+  const multilineCrlf = 'alpha line\r\nbeta line'
+  const pathInput = "O'Connor [42]"
+  const domainUser = 'ACME\\Alice Smith'
+  const compQuery = "p@ss'word!"
+  const pathNewline = "O'Connor\n[42]"
+  const pathTab = 'private\tuser?42'
+  const pathBackslashTab = 'ACME\\Bob\tSmith'
+  const plusEmail = 'alice+tag@example.test'
+  const plan = validateBrowserTestPlan({
+    description: 'Form and path redaction',
+    expected: 'Inputs stay redacted',
+    steps: [
+      { action: 'fill', label: 'Notes', selector: '#notes', value: multiline },
+      { action: 'fill', label: 'CrlfNotes', selector: '#crlf', value: multilineCrlf },
+      { action: 'fill', label: 'Lookup', selector: '#lookup', value: pathInput },
+      { action: 'fill', label: 'DomainUser', selector: '#domain', value: domainUser },
+      { action: 'fill', label: 'CompQuery', selector: '#comp', value: compQuery },
+      { action: 'fill', label: 'PathNewline', selector: '#pathNl', value: pathNewline },
+      { action: 'fill', label: 'PathTab', selector: '#pathTab', value: pathTab },
+      { action: 'fill', label: 'PathBsTab', selector: '#pathBsTab', value: pathBackslashTab },
+      { action: 'fill', label: 'PlusEmail', selector: '#plusEmail', value: plusEmail },
+      { action: 'assert', label: 'Done', selector: '#done', condition: 'visible' },
+    ],
+  })
+  const network = new BrowserTestNetwork([], 'https://example.test', new Set(['top']), async () => {})
+  const pathWith = (segment: string): string => {
+    const url = new URL('https://example.test')
+    url.pathname = `/lookup/${segment}`
+    return url.href
+  }
+  const urls = [
+    'https://example.test/search?q=first+line%0D%0Asecond+line',
+    'https://example.test/search?q=first+line%0Asecond+line',
+    'https://example.test/search?q=alpha+line%0Abeta+line',
+    'https://example.test/search?q=alpha+line%0D%0Abeta+line',
+    new URL(`https://example.test/search?q=${encodeURIComponent(compQuery)}`).href,
+    new URL(`https://example.test/search?q=${plusEmail}&token=other`).href,
+    new URL(`https://example.test/search?q=${pathNewline}&token=other`).href,
+    pathWith(pathInput),
+    pathWith(domainUser),
+    pathWith(pathNewline),
+    pathWith(pathTab),
+    pathWith(pathBackslashTab),
+  ]
+  for (let i = 0; i < urls.length; i++) {
+    const requestId = `req-${i}`
+    await network.message('Network.requestWillBeSent', { requestId, frameId: 'top', request: { url: urls[i], method: 'GET' } })
+    await network.message('Network.responseReceived', { requestId, response: { status: 200 } })
+    await network.message('Network.loadingFinished', { requestId, encodedDataLength: 10 })
+  }
+  const evidence = redactTestEvidence(plan, { network: network.evidence() })
+  const recorded = evidence.network.requests.map((entry: { url: string }) => entry.url)
+  assert.deepEqual(recorded, [
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=[redacted]',
+    'https://example.test/search?q=%5Bredacted%5D&token=[redacted]',
+    'https://example.test/search?q=%5Bredacted%5D&token=[redacted]',
+    'https://example.test/lookup/[redacted]',
+    'https://example.test/lookup/[redacted]',
+    'https://example.test/lookup/[redacted]',
+    'https://example.test/lookup/[redacted]',
+    'https://example.test/lookup/[redacted]',
+  ])
+  assert.equal(evidence.redacted, true)
+  await network.stop()
 })

@@ -19,8 +19,8 @@ export function GitReviewCard({ items, working, onTrust }: GitReviewCardProps): 
       <h3>This repository needs your review</h3>
       <p>Its own settings can make Git run programs. Nothing in it has been read yet. Trust it only if you recognise every setting below, in full.</p>
       <ul>
-        {items.map(item => (
-          <li key={`${item.key}=${item.value}`}>
+        {items.map((item, index) => (
+          <li key={index}>
             <code className="git-review-key">{formatReviewText(item.key)}</code>
             <code className="git-review-value">{formatReviewText(item.value)}</code>
             {item.value.length > 200 && <small>{item.value.length.toLocaleString()} characters, shown in full</small>}

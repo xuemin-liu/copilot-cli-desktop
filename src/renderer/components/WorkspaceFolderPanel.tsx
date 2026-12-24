@@ -9,6 +9,7 @@ type DirectoryResult = { view: View; ownerId: Props['ownerId'] } & ({ listing: W
 
 export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId, active }: Props): JSX.Element {
   const [view, setView] = useState<View>({ directory: '' })
+  const requested = useRef<View | null>(null)
   const [result, setResult] = useState<DirectoryResult | null>(null)
   const [opening, setOpening] = useState(false)
   const [openError, setOpenError] = useState<string | null>(null)
@@ -21,9 +22,11 @@ export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId,
     setOpenError(null)
   }, [active, ownerId])
   useEffect(() => {
+    const refresh = requested.current === view
+    requested.current = null
     if (!active) return
     let canceled = false
-    void window.copilotDesktop.listWorkspaceFolder(profileId, tabId, directory).then(
+    void window.copilotDesktop.listWorkspaceFolder(profileId, tabId, directory, refresh).then(
       listing => { if (!canceled && listing) setResult({ view, ownerId, listing }) },
       error => { if (!canceled) setResult({ view, ownerId, error: errorMessage(error) }) },
     )
@@ -34,7 +37,8 @@ export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId,
   const browse = (path: string): void => {
     pathDisplay.current?.focus({ preventScroll: true })
     setOpenError(null)
-    setView({ directory: path })
+    requested.current = { directory: path }
+    setView(requested.current)
   }
   const openFile = async (path: string): Promise<void> => {
     if (pendingOpen.current) return

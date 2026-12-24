@@ -1,4 +1,4 @@
-// Real Electron with the installed Copilot CLI: the Tasks panel says so when that CLI is not the verified version.
+// Real Electron: Tasks accepts all Copilot versions while automatic investigations and desktop sends stay pinned.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -48,15 +48,14 @@ if (!process.versions.electron) {
     const installed = current.resolution?.version
     assert.ok(installed, 'the installed CLI version is known')
     assert.ok(await ui('Boolean(document.querySelector(".workflow-tasks"))'), 'the Tasks panel is shown')
-    const note = await ui('document.querySelector(".workflow-tasks [role=note]")?.textContent ?? null')
+    assert.match(await ui('document.querySelector(".workflow-tasks summary").textContent'), /^Tasks · \d+$/)
+    const note = await ui('document.querySelector(".workflow-automations [role=note]")?.textContent ?? null')
     await writeFile(join(out, 'panel.png'), (await win.webContents.capturePage()).toPNG())
     if (installed === WORKFLOW_CLI_VERSION) {
-      assert.equal(note, null, 'the verified version needs no explanation')
-      console.log(`PASS: CLI ${installed} is the verified version; no notice`)
+      assert.equal(note, null)
     } else {
-      assert.equal(note, `Task reports and automatic work are verified with Copilot CLI ${WORKFLOW_CLI_VERSION} only. Version ${installed} is installed, so automatic work is off and new sessions cannot report. Task outcomes can still be set by hand.`)
-      assert.match(await ui('document.querySelector(".workflow-tasks summary").textContent'), / · reports off$/, 'the closed panel says so too')
-      console.log(`PASS: CLI ${installed} is installed; the Tasks panel says task reports and automatic work are off`)
+      assert.ok(note?.includes('require CLI ' + WORKFLOW_CLI_VERSION))
+      console.log('PASS: Only Automation shows the version restriction')
       const tab = current.tabs.find(tab => tab.id === current.activeTabId)
       assert.equal(tab?.cliVersion, installed, 'The session runs the unverified version')
       const checkKeepGoing = `(() => {

@@ -25,11 +25,11 @@ function CommitPatch({ profileId, repoId, entry, file }: CommitProps & { file: C
     text: patch?.text ?? '', truncated: patch?.truncated ?? false, added: file.added, deleted: file.deleted }} />
 }
 
-export function CommitDetails({ profileId, repoId, entry }: CommitProps): JSX.Element {
+export function CommitDetails({ profileId, repoId, entry, navigation }: CommitProps & { navigation?: { path: string | null } }): JSX.Element {
   const { readSucceeded, reportError } = useContext(GitRequestContext)
   const [details, setDetails] = useState<GitCommitDetails | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [path, setPath] = useState<string | null>(null)
+  const [path, setPath] = useState<string | null>(navigation?.path ?? null)
   useEffect(() => {
     let stale = false
     window.copilotDesktop.gitCommitDetails(profileId, repoId, entry.hash)
@@ -47,7 +47,11 @@ export function CommitDetails({ profileId, repoId, entry }: CommitProps): JSX.El
     {details && !details.missingParent && details.files.length === 0 && !details.truncated && <p>No files changed.</p>}
     {details && details.files.map(file => <div key={file.path}>
       <button type="button" className="git-commit-file" aria-expanded={path === file.path}
-        onClick={() => setPath(path === file.path ? null : file.path)}>{file.path}</button>
+        onClick={() => {
+          const next = path === file.path ? null : file.path
+          if (navigation) navigation.path = next
+          setPath(next)
+        }}>{file.path}</button>
       {path === file.path && <CommitPatch profileId={profileId} repoId={repoId} entry={entry} file={file} />}
     </div>)}
     {details?.truncated && <p role="status">The changed file list was cut short.</p>}
