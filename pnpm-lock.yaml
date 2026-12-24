@@ -5,6 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
+  node-pty@1.1.0: d9441f68f7961f325e0e914e51cc5d52215edf2793b1b26b9acace2306c000c8
   postal-mime@4.2.1: 6b86d2ba1ff9ff07f3c17add66739aa60fefaa76fbbffc52489f049fceec316f
 
 importers:
@@ -46,7 +47,7 @@ importers:
         version: 1.94.0(@types/react@19.3.4)(react@19.3.1)
       node-pty:
         specifier: 1.1.0
-        version: 1.1.0
+        version: 1.1.0(patch_hash=d9441f68f7961f325e0e914e51cc5d52215edf2793b1b26b9acace2306c000c8)
       postal-mime:
         specifier: 4.2.1
         version: 4.2.1(patch_hash=6b86d2ba1ff9ff07f3c17add66739aa60fefaa76fbbffc52489f049fceec316f)
@@ -3949,7 +3950,7 @@ snapshots:
 
   node-int64@0.4.0: {}
 
-  node-pty@1.1.0:
+  node-pty@1.1.0(patch_hash=d9441f68f7961f325e0e914e51cc5d52215edf2793b1b26b9acace2306c000c8):
     dependencies:
       node-addon-api: 7.1.1
 

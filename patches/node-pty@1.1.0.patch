@@ -1,0 +1,27 @@
+diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
+--- a/lib/windowsPtyAgent.js
++++ b/lib/windowsPtyAgent.js
+@@ -72,6 +72,11 @@
+         this._outSocket.setEncoding('utf8');
+         // The conout socket must be ready out on another thread to avoid deadlocks
+         this._conoutSocketWorker = new windowsConoutConnection_1.ConoutConnection(term.conout, this._useConptyDll);
++        if (this._useConpty && !this._useConptyDll) {
++            // A natural shell exit drains the socket without calling kill(). Stop
++            // the worker's pipe server too, but leave surviving clients' input alone.
++            this._outSocket.once('close', function () { _this._conoutSocketWorker.dispose(); });
++        }
+         this._conoutSocketWorker.onReady(function () {
+             _this._conoutSocketWorker.connectSocket(_this._outSocket);
+         });
+@@ -179,6 +184,11 @@
+     };
+     WindowsPtyAgent.prototype._getConsoleProcessList = function () {
+         var _this = this;
++        // Desktop owns the process tree via a Windows job. Electron's main
++        // process cannot fork the console list helper with RunAsNode disabled.
++        if (process.versions.electron && process.type === 'browser') {
++            return Promise.resolve([]);
++        }
+         return new Promise(function (resolve) {
+             var agent = child_process_1.fork(path.join(__dirname, 'conpty_console_list_agent'), [_this._innerPid.toString()]);
+             agent.on('message', function (message) {
