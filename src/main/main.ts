@@ -34,7 +34,8 @@ import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
-import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
+import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, wslPromptActivity,
+  type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
@@ -3857,11 +3858,14 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('screen-activity', () => {
     if (managedTabs.get(id)?.session !== session) return
+    if (wiredTab?.wslDistro) {
+      const other = otherCliInput.get(id)
+      wslPromptActivity(wiredTab.cli ?? 'copilot', session.screenActivity, promptDrafts.get(id),
+        other?.session === session ? other.draft : undefined)
+    }
     // Linux Copilot has no host event log to end approval suppression.
     if (wiredTab?.wslDistro && !wiredTab.cli) {
       const draft = promptDrafts.get(id)
-      // A real turn after a recall or command proves the previous Enter didn't leave a picker open.
-      if (session.screenActivity === 'working') draft?.commandOpensNoDialog()
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
       if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())
@@ -5796,7 +5800,7 @@ const promptDrafts = new Map<string, PromptDraft>()
 const wslLocalConversations = new WeakMap<PtySession, object>()
 const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
- * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
+ * Another CLI's prompt box and startup trust screen. Kept apart from `promptDrafts` so nothing
  * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
  */
 const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()

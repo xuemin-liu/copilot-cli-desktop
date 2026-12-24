@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { attachmentDirectory, attachmentName, attachmentType, fileIdentity, readAttachment, windowsAttachmentPath } from './wsl-attachment-file.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
-import { attachmentDraft, AttachmentBatch, SessionAttachments, WindowsChoices } from './wsl-attachments.js'
+import { attachmentDraft, AttachmentBatch, SessionAttachments, WindowsChoices, wslPromptActivity } from './wsl-attachments.js'
+import { SESSION_CLIS } from './session-cli.js'
 import type { WslClient } from './wsl-client.js'
 import type { WslRequest } from './wsl-protocol.js'
 import { PromptDraft } from './session-name-sync.js'
@@ -162,13 +163,48 @@ test('an empty prompt can accept two batches without weakening slash command gua
   assert.equal(command.canQuote, false)
 })
 
-test('a completed history recall needs recipient confirmation but a known switch stays blocked', async () => {
-  const draft = new PromptDraft()
+for (const cli of SESSION_CLIS) test(cli + ' allows insertion after an ordinary turn following a slash command', async () => {
+  const copilot = new PromptDraft()
+  const other = new PromptDraft()
+  const draft = cli === 'copilot' ? copilot : other
   const then = Date.now() - 5000
+  draft.note('/compact', then)
+  draft.note('\r', then)
+  wslPromptActivity(cli, 'idle', copilot, other)
+  assert.throws(() => attachmentDraft(draft, 1))
+  draft.note('explain the code', then)
+  draft.note('\r', then)
+  assert.throws(() => attachmentDraft(draft, 2))
+  wslPromptActivity(cli, 'working', copilot, other)
+  wslPromptActivity(cli, 'idle', copilot, other)
+  const owner = new SessionAttachments()
+  const batch = connection(owner)
+  await batch.stage(input, () => {})
+  owner.begin(batch)
+  const writes: string[] = []
+  assert.ok(await owner.confirmInsert(batch, () => attachmentDraft(draft, 3), async () => true,
+    async () => {}, text => writes.push(text)))
+  assert.equal(writes.length, 1)
+  owner.close()
+})
+
+for (const cli of SESSION_CLIS) test(cli + ' settles a completed recall but keeps menus and explicit switches blocked', async () => {
+  const copilot = new PromptDraft()
+  const other = new PromptDraft()
+  const draft = cli === 'copilot' ? copilot : other
+  const turn = () => {
+    wslPromptActivity(cli, 'working', copilot, other)
+    wslPromptActivity(cli, 'idle', copilot, other)
+  }
+  const then = Date.now() - 5000
+  draft.note('explain code', then)
+  draft.note('\r', then)
+  turn()
   draft.note('\x1b[A', then)
   draft.note('\r', then)
+  wslPromptActivity(cli, 'idle', copilot, other)
   assert.throws(() => attachmentDraft(draft, 1))
-  draft.commandOpensNoDialog() // the WSL Copilot working frame
+  turn()
   const owner = new SessionAttachments()
   const batch = connection(owner)
   await batch.stage(input, () => {})
@@ -178,14 +214,24 @@ test('a completed history recall needs recipient confirmation but a known switch
     async (_, confirmRecipient) => { assert.ok(confirmRecipient); return yes }, async () => {}, text => writes.push(text))
   assert.equal(await insert(false), false)
   assert.equal(writes.length, 0)
+  draft.note('another question', then)
+  draft.note('\r', then)
+  turn()
   assert.ok(await insert(true))
   assert.equal(writes.length, 1)
   assert.ok(draft.awaitingConversation)
   owner.close()
+  draft.note('/settings', then)
+  draft.note('\r', then)
+  wslPromptActivity(cli, 'idle', copilot, other)
+  assert.throws(() => attachmentDraft(draft, 3))
+  draft.note('\x03', then)
   draft.note('/resume', then)
   draft.note('\r', then)
-  draft.commandOpensNoDialog()
+  turn()
+  assert.ok(draft.explicitResumePending)
   assert.throws(() => attachmentDraft(draft, 3))
+  draft.note('\x03', then)
   draft.conversationIdentified()
   assert.equal(attachmentDraft(draft, 4).confirmRecipient, false)
 })

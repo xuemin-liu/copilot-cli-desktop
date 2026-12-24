@@ -8,6 +8,17 @@ import type { NewSessionOptions } from './session-name.js'
 import type { PtySession } from './pty-session.js'
 import { taskPasteSequence } from './session-task.js'
 import type { PromptDraft } from './session-name-sync.js'
+import type { SessionCli } from './session-cli.js'
+import type { ScreenActivity } from './types.js'
+
+/** Linux sessions have no host event log. Use the working frame to settle the last submission
+ * on the tracker that received the keystrokes. Never infer a conversation ID from screen activity. */
+export function wslPromptActivity(cli: SessionCli, activity: ScreenActivity | null, copilot: PromptDraft | undefined,
+  other: PromptDraft | undefined): void {
+  if (activity !== 'working') return
+  const draft = cli === 'copilot' ? copilot : other
+  draft?.commandOpensNoDialog()
+}
 
 /** WSL has no store monitor to disambiguate a submitted history recall. Confirm this paste only,
  * without clearing the conservative conversation guard used for automatic delivery. */
