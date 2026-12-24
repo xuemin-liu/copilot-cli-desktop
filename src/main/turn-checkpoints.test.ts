@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { CheckpointStore, type CheckpointTurn } from './checkpoint-store.js'
@@ -23,6 +23,121 @@ async function rig(t: test.TestContext): Promise<Rig | null> {
     gate: async target => { gated.push(target.sessionId); return refusals.get(target.sessionId) ?? null }, onError: error => errors.push(error) })
   return { fixture, store, repo, turns, targets, refusals, gated, settings, errors, list: async (session = 's') => (await store.turns(repo))[session] ?? [] }
 }
+
+function holdGc(t: test.TestContext, fixture: GitFixture, fail = false) {
+  let started!: () => void, release!: () => void
+  const running = new Promise<void>(resolve => { started = resolve })
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const run = fixture.runner.run.bind(fixture.runner)
+  t.mock.method(fixture.runner, 'run', async (options: Parameters<typeof run>[0]) => {
+    if (options.args[0] === 'gc') {
+      started()
+      await waiting
+      if (fail) throw new Error('cleanup failed')
+    }
+    return run(options)
+  })
+  return { running, release }
+}
+
+test('end-of-turn reclamation cannot hide an edit behind a complete unchanged turn', async t => {
+  const made = await rig(t)
+  if (!made) return
+  const { fixture, store, repo, turns, list } = made
+  turns.promptStarted('tab', 'seed')
+  turns.idle('tab')
+  await turns.settled()
+  const token = store.cleanupToken()
+  // Reach the periodic reclaim without making eight unrelated snapshots.
+  const metaFile = join(store.storeDirectory(repo), 'meta.json')
+  const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
+  writeFileSync(metaFile, JSON.stringify({ ...meta, turnsSinceReclaim: 9 }))
+  const gc = holdGc(t, fixture)
+  turns.promptStarted('tab', 'triggers cleanup')
+  turns.idle('tab')
+  await gc.running
+  try {
+    turns.preSend('tab')
+    turns.promptStarted('tab', 'edit during cleanup')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    writeFileSync(join(repo, 'a.txt'), 'edited before the queue cleared\n')
+    turns.idle('tab')
+  } finally { gc.release() }
+  await turns.settled()
+  const record = (await list()).at(-1)!
+  assert.equal(record.label, 'edit during cleanup')
+  assert.equal(record.before?.commit, null)
+  assert.match(record.before!.reason!, /cleanup delayed/)
+  assert.ok(record.after?.commit)
+  assert.equal(record.state, 'incomplete')
+  const summary = (await store.listTurns(repo)).find(turn => turn.n === record.n)!
+  assert.equal(summary.note, record.before!.reason)
+  assert.equal(summary.unchanged, false)
+  assert.equal(summary.diffable, false)
+  await assert.rejects(store.turnFiles(repo, 's', record.n), /no snapshots/)
+  turns.promptStarted('tab', 'after cleanup')
+  turns.idle('tab')
+  await turns.settled()
+  assert.equal((await list()).at(-1)!.state, 'complete')
+  assert.equal(store.cleanupToken(), token + 1, 'routine turn retention does not count as reclamation')
+})
+
+test('a failed full cleanup during target resolution flags only its own worktree', async t => {
+  const made = await rig(t)
+  if (!made) return
+  const { fixture, store, repo } = made
+  const other = fixture.repo('other')
+  const seed = await store.beginTurn(repo, 'seed', 'prepare shadow')
+  await store.capture(repo, 'seed', seed, 'before')
+  const gc = holdGc(t, fixture, true)
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  const turns = new TurnCheckpoints({
+    store, enabled: () => true, gate: async target => target.sessionId === 'blocked' ? 'Review required' : null,
+    resolve: async id => {
+      await wait
+      return { sessionId: id, worktreeRoot: id === 'other' ? other : repo, projectPath: repo }
+    },
+  })
+  const cleanup = store.prune({ sessionExists: () => true })
+  await gc.running
+  for (const id of ['first', 'other', 'blocked', 'aborted']) turns.preSend(id)
+  turns.sendAborted('aborted')
+  gc.release()
+  await assert.rejects(cleanup, /cleanup failed/)
+  release()
+  await turns.settled()
+  const open = (await store.turns(repo)).first![0]!
+  assert.equal(open.state, 'open')
+  assert.equal(open.note, null)
+  assert.match(open.before!.reason!, /cleanup delayed/)
+  for (const id of ['first', 'other', 'blocked']) turns.idle(id)
+  await turns.settled()
+  const records = await store.turns(repo)
+  assert.equal(records.first![0]!.state, 'incomplete')
+  assert.equal(records.aborted![0]!.note, 'The task was not sent')
+  assert.equal(records.blocked![0]!.note, 'Review required')
+  assert.equal((await store.turns(other)).other![0]!.state, 'complete')
+})
+
+test('turning checkpoints off during cleanup cannot recreate a cleared store', async t => {
+  const made = await rig(t)
+  if (!made) return
+  const { fixture, store, repo, turns, settings } = made
+  const seed = await store.beginTurn(repo, 'seed', 'prepare shadow')
+  await store.capture(repo, 'seed', seed, 'before')
+  const gc = holdGc(t, fixture)
+  const cleanup = store.prune({ sessionExists: () => true })
+  await gc.running
+  turns.promptStarted('tab', 'waiting')
+  await new Promise<void>(resolve => setImmediate(resolve))
+  settings.enabled = false
+  turns.turnedOff()
+  const clearing = store.clear()
+  gc.release()
+  await Promise.all([cleanup, clearing, turns.settled()])
+  assert.equal(existsSync(store.storeDirectory(repo)), false)
+})
 
 test('a turn is snapshotted when its prompt arrives and when the session becomes idle', async (t) => {
   const made = await rig(t)

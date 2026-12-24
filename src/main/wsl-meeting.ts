@@ -10,6 +10,8 @@ import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
 
 const validPost = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= MAX_MEETING_POST_CHARS && !text.includes('\0')
 type Start = Extract<WslMeetingRequest, { command: 'start' }>
+const REVIEW_START_MS = 5 * 60_000
+interface ReviewConsent { share: boolean; current(): boolean }
 
 function validRequest(value: unknown): value is WslMeetingRequest {
   if (!value || typeof value !== 'object') return false
@@ -53,9 +55,13 @@ export interface WslHost {
   external?: boolean
   prReviewers?(request: WslPrAction, current: () => boolean, signal: AbortSignal): Promise<WslMeetingResponse>
   disconnect?(): void
-  approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string; wanted(): boolean }, current: () => boolean): Promise<boolean | string>
+  approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string; wanted(): boolean }, current: () => boolean, wanted?: () => boolean): Promise<boolean | string>
+  /** Only Desktop can issue this grant, for the exact opening it validated. */
+  reviewConsent?(request: Start): ReviewConsent | undefined
+  abandonReview?(): void
   changes(signal?: AbortSignal, local?: LocalReview): Promise<string>
   validateLocal?(local: LocalReview, patch: string): Promise<void>
+  validateUnattended?(): Promise<void>
   reviewersCurrent?(request: Start): boolean
   reviewers?(seat: GuestSeat, request: Start, current: () => boolean): Promise<string>
 }
@@ -66,8 +72,9 @@ export class WslMeeting implements WslRelayEndpoint {
   private consumed = -1
   private plan: DeliveryTarget | null = null
   private disposed = false
-  private question: { key: string; result: Promise<boolean | string> } | undefined
-  private starting: { key: string; seat: GuestSeat } | undefined
+  private question: { key: string; result: Promise<boolean | string>; expires: number; waiting: number } | undefined
+  private starting: { key: string; seat: GuestSeat; expires: number; consent?: ReviewConsent | undefined } | undefined
+  private review: { seat: GuestSeat; id: string; consent: ReviewConsent } | undefined
 
   constructor(private readonly mailbox: GuestMailbox, private readonly deps: GuestDeps,
     private readonly current: () => { title: string; tag: string } | null, private readonly host?: WslHost) {}
@@ -76,65 +83,87 @@ export class WslMeeting implements WslRelayEndpoint {
 
   // A slow modal must not outlive the helper socket and silently perform the action. A retry
   // with identical arguments collects the answer and rechecks the live launch before acting.
-  private async permission(request: WslMeetingRequest, signal: AbortSignal): Promise<WslMeetingResponse | null> {
+  // `open`: what the request is about is still there. A question about a meeting that closed is withdrawn.
+  private async permission(request: WslMeetingRequest, signal: AbortSignal, open = () => true, opening?: { expires: number }): Promise<WslMeetingResponse | null> {
     if (!this.host) return refuse('Desktop approval is unavailable.')
     const key = JSON.stringify(request)
     // A different command abandons the old prompt. Late clicks cannot grant it authority.
-    if (this.question && this.question.key !== key) this.question = undefined
-    const question: NonNullable<typeof this.question> = this.question ??= { key, result: Promise.resolve().then(() =>
-      this.host!.approve(request, () => this.live() && this.question === question)).catch(() => false) }
+    if (this.question && (this.question.key !== key || this.question.expires <= Date.now())) this.question = undefined
+    const current = (): boolean => this.live() && this.question === question && Date.now() < question.expires
+    const question: NonNullable<typeof this.question> = this.question ??= {
+      key, expires: opening?.expires ?? Infinity, waiting: 0,
+      result: Promise.resolve().then(() => current() && this.host!.approve(request, () => current() && open(),
+        () => current() && question.waiting > 0)).catch(() => false),
+    }
+    if (opening) opening.expires = question.expires
+    question.waiting++
     const cancel = () => { if (this.question === question) this.question = undefined }
     signal.addEventListener('abort', cancel, { once: true })
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 20_000) })
     const answer = await Promise.race([timeout, question.result]).finally(() => {
+      question.waiting--
       signal.removeEventListener('abort', cancel)
       clearTimeout(timer)
     })
-    if (signal.aborted || !this.live() || this.question !== question) {
+    if (signal.aborted || !current()) {
       if (this.question === question) this.question = undefined
       return refuse('This request was cancelled.')
     }
+    if (!open()) {
+      this.question = undefined
+      return refuse('That meeting is no longer open. Nothing was done.')
+    }
     if (answer === null) return refuse('Desktop is still preparing the request or waiting for approval. Repeat the same command to finish. Do not run next yet.')
     this.question = undefined
+    if (answer === 'busy') return refuse('Desktop was busy. Repeat the same command to finish.')
     return answer === true ? null : refuse(typeof answer === 'string' ? answer : 'The person did not allow this action in Desktop.')
   }
 
   private hostDeps(signal: AbortSignal, opening?: Start): GuestDeps {
     const deps = this.deps
+    const pending = this.starting
+    const review = this.review
+    const active = (seat: GuestSeat) => this.live() && seat.closed === null && (opening
+      ? !!pending && this.starting === pending && pending.seat === seat && Date.now() < pending.expires
+        && pending.consent?.current() !== false
+        && (!opening.reviewers || this.host?.reviewersCurrent?.(opening) !== false)
+      : this.seat === seat && (!review || (review.seat === seat && review.id === seat.meetingId && review.consent.current())))
     return {
       ...deps,
       start: (...args) => {
-        if (!this.live()) return { error: 'This launch ended.' }
-        // Patch consent or an identical retry can delay the actual start past the initial decision.
-        if (opening?.reviewers && this.host?.reviewersCurrent?.(opening) === false) {
-          return { error: 'The request or reviewer settings changed. Ask again in a new message.' }
-        }
+        if (signal.aborted || !active(args[0])) return { error: 'This launch ended or its review permission changed.' }
         return deps.start(...args)
       },
-      post: (...args) => this.live() ? deps.post(...args) : refuse('This launch ended.'),
+      post: (...args) => !signal.aborted && active(args[0]) ? deps.post(...args) : refuse('This launch ended or its review permission changed.'),
       // A Linux patch must come from the same live session. Busy is retried by the mailbox.
       approveChanges: async (seat, wanted = () => true) => {
         // The helper can time out and retry while a question is visible. Only open a
         // question for a waiting caller, but keep its answer for the same live seat.
-        const current = () => this.live() && !signal.aborted && seat.closed === null
-          && (opening ? this.starting?.seat === seat : this.seat === seat)
-          && (!opening?.reviewers || this.host?.reviewersCurrent?.(opening) !== false)
+        const current = () => !signal.aborted && active(seat)
         if (!current() || !wanted()) return 'denied'
+        if (opening && pending?.consent?.share) return 'allowed'
+        if (!opening && review?.consent.share) return 'allowed'
         const answer = await this.host?.approve({ command: 'share-changes', meetingId: seat.meetingId, wanted }, current)
         if (!current()) return 'denied'
         return answer === 'busy' ? 'busy' : answer === true ? 'allowed' : 'denied'
       },
       ...(this.host?.validateLocal ? { wslLocalHost: {
-        live: (seat: GuestSeat) => this.live() && seat.closed === null
-          && (opening ? this.starting?.seat === seat : this.seat === seat),
+        live: active,
         validate: this.host.validateLocal,
+        ...(this.host.validateUnattended ? { validateUnattended: this.host.validateUnattended } : {}),
       } } : {}),
-      changes: async (_seat, signal, local) => {
-        if (!this.host || signal?.aborted || !this.live()) throw new Error('This WSL session ended.')
+      changes: async (seat, signal, local) => {
+        if (!this.host || signal?.aborted || !active(seat)) throw new Error('This WSL session ended or its review permission changed.')
         return this.host.changes(signal, local)
       },
     }
+  }
+
+  private abandonStart(): void {
+    if (this.starting) this.mailbox.close(this.starting.seat.id, 'This start is no longer current.')
+    this.starting = undefined
+    this.host?.abandonReview?.()
   }
 
   private async start(value: Start, signal: AbortSignal): Promise<WslMeetingResponse> {
@@ -150,28 +179,37 @@ export class WslMeeting implements WslRelayEndpoint {
     if (this.seat?.closed === null) return refuse('Finish meeting ' + this.seat.meetingId + ' first.')
     if (!this.host.external && prompt.offset <= this.consumed) return refuse('Ask to host in a new message.')
     const key = JSON.stringify(value)
-    if (this.starting && key !== this.starting.key) {
-      this.mailbox.close(this.starting.seat.id, 'Superseded by a different start.')
-      this.starting = undefined
-    }
+    if (this.starting && (key !== this.starting.key || Date.now() >= this.starting.expires)) this.abandonStart()
     if (!this.starting) {
-      const denied = await this.permission(value, signal)
+      this.review = undefined
+      const scoped = reviewers && !!this.host.reviewConsent
+      const opening = { expires: scoped ? Date.now() + REVIEW_START_MS : Infinity }
+      const denied = await this.permission(value, signal, undefined, opening)
       if (denied) return denied
       const tab = this.current()
-      if (!tab || signal.aborted || this.disposed) return refuse('The launch ended.')
+      const consent = scoped ? this.host.reviewConsent?.(value) : undefined
+      if (!tab || signal.aborted || this.disposed || Date.now() >= opening.expires || (scoped && !consent?.current())) {
+        this.abandonStart()
+        return refuse('The launch ended or its review permission changed.')
+      }
       const { seat } = this.mailbox.invite('', tab.title, null, { kind: 'host', wsl: true, granted: false })
       this.mailbox.setDesktopTag(seat, tab.tag)
-      this.starting = { key, seat }
+      this.starting = { key, seat, expires: opening.expires, consent }
     }
-    const { seat } = this.starting
+    const { seat, consent } = this.starting
+    if (this.mailbox.startRunning(seat.id)) return refuse('A start is pending. Repeat the same command to finish.')
     const result = await handleGuestRequest(this.mailbox, this.hostDeps(signal, value), seat, 'start', { topic, text, coWork,
       ...(value.localReview ? { localReview: value.localReview } : { changes }) }, signal)
-    if (!result.ok && reviewers && this.host.reviewersCurrent?.(value) === false) {
-      return refuse('The request or reviewer settings changed. Ask again in a new message.')
+    if (this.starting?.seat !== seat) return refuse('This start was superseded.')
+    if (!result.ok || !seat.meetingId) {
+      const changed = reviewers && (consent?.current() === false || this.host.reviewersCurrent?.(value) === false)
+      if (consent && (!result.retryStart || changed || signal.aborted || Date.now() >= this.starting.expires)) this.abandonStart()
+      if (changed) return refuse('The request or reviewer settings changed. Ask again in a new message.')
+      return { ok: result.ok, message: result.message }
     }
-    if (!result.ok || !seat.meetingId) return result
     this.starting = undefined
     this.seat = seat
+    if (consent) this.review = { seat, id: seat.meetingId, consent }
     this.plan = plan
     this.consumed = prompt.offset
     if (this.disposed || !this.current()) {
@@ -189,6 +227,10 @@ export class WslMeeting implements WslRelayEndpoint {
     if (!validRequest(value)) return refuse('Invalid WSL meeting command.')
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
+    if (value.command === 'join' || (value.command === 'pr-reviewers' && value.action === 'start')) {
+      if (this.starting?.consent) this.abandonStart()
+      if (this.question && Number.isFinite(this.question.expires)) this.question = undefined
+    }
     if (value.command === 'pr-reviewers') {
       if (!this.deps.ready() || !this.host?.prReviewers) return refuse('Desktop PR reviewers are unavailable.')
       if (value.action === 'start') {
@@ -219,8 +261,8 @@ export class WslMeeting implements WslRelayEndpoint {
         this.consumed = Math.max(offset, this.consumed)
       } else {
         if (!this.host?.external && offset <= this.consumed) return refuse('That seat is closed. Ask to join in a new message.')
-        if (this.host?.external) {
-          const denied = await this.permission(value, signal)
+        if (this.host?.external && this.deps.isOpen(id)) {
+          const denied = await this.permission(value, signal, () => this.deps.isOpen(id))
           if (denied) return denied
         }
         if (!this.deps.isOpen(id)) return refuse(`There is no open meeting ${id}.`)
@@ -234,6 +276,7 @@ export class WslMeeting implements WslRelayEndpoint {
         }
         this.mailbox.joined(seat)
         this.seat = seat
+        this.review = undefined
         this.plan = null
         this.consumed = offset
       }
@@ -250,8 +293,29 @@ export class WslMeeting implements WslRelayEndpoint {
     if (openHost && value.command === 'propose-close' && this.plan && !matchesWslPlan(this.plan, value.text)) {
       return refuse('Repeat the original delivery repository and branch header in the closing proposal.')
     }
-    if (openHost && this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
-      const denied = await this.permission(value, signal)
+    const review = this.review
+    if (openHost && review && ['round', 'propose-close', 'retry-reviewer'].includes(value.command)
+      && (review.seat !== this.seat || review.id !== this.seat.meetingId || !review.consent.current())) {
+      return refuse('This review permission changed. End this meeting and start again.')
+    }
+    if (openHost && value.command === 'propose-close' && this.mailbox.localReview.active(this.seat)) {
+      const seat = this.seat
+      const round = this.deps.reviewRound?.(seat.meetingId)
+      const local = round?.group.linuxReview
+      if (!round || !local || local.host !== seat) return refuse('Missing Linux reviewer coverage. End without sign-off.')
+      try {
+        const descriptor = local.attached(this.mailbox)
+        const changes = await this.deps.material(seat.meetingId, 'changes', round.view.round)
+        if (!changes) return refuse('Missing local review material. Request a fresh round.')
+        await local.validate(descriptor, changes)
+        const receipt = this.mailbox.localReview.verify(this.mailbox, seat, this.deps.reviewRound?.(seat.meetingId) ?? null,
+          round.view.round, changes, descriptor.snapshot)
+        if (!receipt.ok || !JSON.parse(receipt.message).complete) return refuse('Incomplete reviewer coverage. Request a fresh full round.')
+      } catch { return refuse('Linux review changed. Check the snapshot and review again.') }
+    }
+    if (openHost && !review && this.host?.external && ['round', 'propose-close', 'end', 'retry-reviewer'].includes(value.command)) {
+      const seat = this.seat
+      const denied = await this.permission(value, signal, () => this.seat === seat && seat.closed === null && this.deps.isOpen(seat.meetingId))
       if (denied) return denied
     }
     // Never forward arbitrary fields or a guest-selected wait time into Desktop's general guest command handler.

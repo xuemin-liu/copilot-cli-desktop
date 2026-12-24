@@ -310,6 +310,23 @@ if (!process.versions.electron) {
     await until('!document.querySelector(".close-session-dialog")', 'Escape dismisses sidebar confirmation')
     await until(`document.activeElement?.getAttribute("data-session-actions-toggle-id") === ${JSON.stringify(gamma.id)}`, 'focus restored to surviving sidebar ⋯ toggle')
 
+    // SwitchAgentDialog Cancel and Escape also restore focus to the sidebar ⋯ toggle after <dialog> unmounts.
+    await clickEl(gammaToggleSel)
+    await until('document.querySelector(".sidebar-session-actions button.session-switch-agent")', 'open actions for Switch AI agent')
+    await clickEl('.sidebar-session-actions button.session-switch-agent')
+    await until('document.querySelector("dialog.switch-agent-dialog[open] [role=alert]")', 'SwitchAgentDialog opens modally and settles layout')
+    await clickEl('.switch-agent-dialog .input-dialog-actions button:first-child')
+    await until('!document.querySelector(".switch-agent-dialog")', 'Cancel closes SwitchAgentDialog')
+    await until(`document.activeElement?.getAttribute("data-session-actions-toggle-id") === ${JSON.stringify(gamma.id)}`, 'focus restored to sidebar ⋯ toggle after SwitchAgentDialog Cancel')
+
+    await clickEl(gammaToggleSel)
+    await until('document.querySelector(".sidebar-session-actions button.session-switch-agent")', 'reopen actions for Switch AI agent Escape check')
+    await clickEl('.sidebar-session-actions button.session-switch-agent')
+    await until('document.querySelector("dialog.switch-agent-dialog[open] [role=alert]")', 'SwitchAgentDialog reopens modally and settles layout')
+    pressKey('Escape')
+    await until('!document.querySelector(".switch-agent-dialog")', 'Escape closes SwitchAgentDialog')
+    await until(`document.activeElement?.getAttribute("data-session-actions-toggle-id") === ${JSON.stringify(gamma.id)}`, 'focus restored to sidebar ⋯ toggle after SwitchAgentDialog Escape')
+
     await clickEl(gammaToggleSel)
     await until('document.querySelector(".sidebar-session-actions button.session-close")', 'reopen expanded sidebar actions')
     await clickEl('.sidebar-session-actions button.session-close')

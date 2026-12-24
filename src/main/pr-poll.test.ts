@@ -97,7 +97,7 @@ function closeServer(server: Server): Promise<void> {
   return new Promise((resolveClose) => server.close(() => resolveClose()))
 }
 
-test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve approvalForHead across --mark, detect comment edits, and invalidate approval when base moves while head stays', async () => {
+test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve approvalForHead across --mark, detect comment edits, and invalidate approval when base moves while head stays', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pr-poll-gitea-'))
   let currentHead = HEAD_1
   let currentBase = BASE_1
@@ -249,6 +249,105 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
     const gitOrigin = `${httpOrigin}/daq/service.git`
     const stateFile = join(dir, 'state.json')
     const env = { GITEA_TOKEN: 'test-gitea-token', GITEA_URL: httpOrigin }
+
+    await t.test('late feedback below the watermark is new until its version is acknowledged', async subtest => {
+      const path = join(dir, 'late.json')
+      const poll = async (...args: string[]) => {
+        const run = await runNodeScript(PR_POLL, ['12', path, '--pr-url', prUrl, '--origin', gitOrigin, ...args], { env })
+        assert.equal(run.code, 0, run.stderr)
+        return run.stdout.trim()
+      }
+      const snapshot = async (...args: string[]) => {
+        const result = await poll(...args)
+        assert.ok(result.startsWith('{'), result)
+        return JSON.parse(result)
+      }
+      const mark = (id?: string, through = '11,21,31') =>
+        poll('--mark', '--through', through, '--head', HEAD_1, ...(id ? ['--snapshot-id', id] : []))
+      const ids = (items: { id: number }[]) => items.map(item => item.id)
+      subtest.after(() => {
+        reviews.length = 2
+        reviewInlineByReviewId.delete(8)
+        issueComments.length = 0
+      })
+      issueComments.push({ id: 31, body: 'Already handled' })
+      await poll('--init')
+      const original = readFileSync(path, 'utf8')
+      const late = { ...reviews[0], id: 9, state: 'REQUEST_CHANGES', body: 'Submitted late' }
+      reviews.push(late, { ...reviews[1], id: 8 })
+      reviewInlineByReviewId.set(8, [{ ...reviewInlineByReviewId.get(11)![0], id: 20 }])
+      issueComments.push({ id: 30, body: 'Late comment' }, { id: 29, body: '🤖 My reply' })
+
+      const fresh = await snapshot()
+      assert.deepEqual(ids(fresh.newReviews), [9], 'an empty COMMENTED review is still suppressed')
+      assert.equal(fresh.newReviews[0].state, 'CHANGES_REQUESTED')
+      assert.deepEqual(ids(fresh.newInline), [20])
+      assert.deepEqual(ids(fresh.newIssue), [30])
+      assert.equal(fresh.edited, false)
+      const inverse = await snapshot('--invert')
+      assert.deepEqual(ids(inverse.newIssue), [29])
+      assert.deepEqual(inverse.newReviews, [])
+      assert.deepEqual(inverse.newInline, [])
+
+      // Neither a partial acknowledgment nor an older snapshot can consume review 9.
+      await mark(inverse.snapshotId, '5,21,31')
+      const waited = await snapshot('--wait', '1', '--max', '1')
+      assert.deepEqual(ids(waited.newReviews), [9])
+      assert.deepEqual(waited.newInline, [])
+      assert.deepEqual(waited.newIssue, [])
+      assert.equal(waited.edited, false)
+      reviews.splice(2, 1)
+      await mark(waited.snapshotId)
+      reviews.push(late)
+      assert.equal(await poll(), 'NO_CHANGE', 'a handled version missing at mark time stays handled')
+      late.body = 'Edited after submission'
+      const edited = await snapshot('--snapshot')
+      assert.equal(edited.newReviews[0].edited, true)
+      await mark(edited.snapshotId)
+      assert.equal(await poll(), 'NO_CHANGE')
+
+      const older = await snapshot('--snapshot')
+      reviews.push({ ...late, id: 7, state: 'APPROVED', body: 'Looks good' })
+      await mark(older.snapshotId)
+      await mark() // No pending snapshot and no new IDs crossed.
+      const approval = await snapshot('--snapshot')
+      assert.deepEqual(ids(approval.newReviews), [7])
+      assert.equal(approval.edited, false)
+      assert.equal(approval.approvedReview, true)
+      await mark(approval.snapshotId)
+      assert.equal(await poll(), 'NO_CHANGE')
+      assert.equal((await snapshot('--snapshot')).approvalForHead, true)
+
+      // Legacy kinds rely on the watermark alone. An empty map is different, even at equality.
+      const state = JSON.parse(original)
+      delete state.versions
+      writeFileSync(path, JSON.stringify(state))
+      assert.equal(await poll(), 'NO_CHANGE')
+      await mark(undefined, '5,0,0')
+      assert.equal(await poll(), 'NO_CHANGE')
+      // During migration, only the versions actually delivered are safe to acknowledge.
+      writeFileSync(path, JSON.stringify(state))
+      const legacy = await snapshot('--snapshot')
+      reviews.push({ ...late, id: 6 })
+      reviewInlineByReviewId.get(8)!.push({ ...reviewInlineByReviewId.get(11)![0], id: 19 })
+      issueComments.push({ id: 28, body: 'Arrived during migration' })
+      await mark(legacy.snapshotId)
+      const migrated = await snapshot('--wait', '1', '--max', '1', '--watch-head')
+      assert.deepEqual(ids(migrated.newReviews), [6])
+      assert.equal(migrated.newReviews[0].state, 'CHANGES_REQUESTED')
+      assert.deepEqual(ids(migrated.newInline), [19])
+      assert.deepEqual(ids(migrated.newIssue), [28])
+      assert.equal(migrated.edited, false)
+      await mark(migrated.snapshotId)
+      assert.equal(await poll(), 'NO_CHANGE')
+
+      writeFileSync(path, JSON.stringify({ ...state, versions: { issue: {} } }))
+      const partial = await snapshot('--snapshot')
+      assert.deepEqual(ids(partial.newIssue), [31, 30, 28])
+      assert.deepEqual(partial.newReviews, [])
+      assert.deepEqual(partial.newInline, [])
+      assert.equal(partial.edited, false)
+    })
 
     // 1. Cleartext http:// is refused when origin is https:// and --allow-http-origin is omitted:
     const httpRefused = await runNodeScript(
@@ -1004,6 +1103,37 @@ test('pr-seat-receipt.mjs stops at its deadline when the desktop never answers, 
     for (const res of stalled) res.destroy()
     await closeServer(receiptServer)
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('alternate SSH clone endpoints match only the canonical PR host, project and number', () => {
+  for (const [host, url] of [
+    ['ssh.github.com:443', 'https://github.com/owner/repo/pull/42'],
+    ['altssh.gitlab.com:443', 'https://gitlab.com/owner/repo/-/merge_requests/42'],
+    ['altssh.bitbucket.org:443', 'https://bitbucket.org/owner/repo/pull-requests/42'],
+    ['ssh.bitbucket.org:22', 'https://bitbucket.org/owner/repo/pull-requests/42'],
+  ] as const) {
+    const origin = 'ssh://git@' + host + '/owner/repo.git'
+    assert.ok(reviewOriginMatchesPull(origin, url, 42), origin)
+    for (const wrong of [url.replace('owner', 'other'), url.replace('/repo/', '/other/'), url.replace('https://', 'https://other.'), url.replace('42', '43')]) {
+      assert.equal(reviewOriginMatchesPull(origin, wrong, 42, 'allow-custom-path'), false, wrong)
+    }
+  }
+})
+
+test('reviewer PR URLs match Azure Repos and Bitbucket Data Center clone transports by project and repository', () => {
+  for (const [origin, url] of [
+    ['git@ssh.dev.azure.com:v3/org/proj/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],
+    ['https://dev.azure.com/org/proj/_git/repo', 'https://dev.azure.com/org/proj/_git/repo/pullrequest/42'],
+    ['https://bitbucket.example.com/scm/proj/repo.git', 'https://bitbucket.example.com/projects/PROJ/repos/repo/pull-requests/42/overview'],
+    ['https://forge.example.com/context/scm/proj/repo.git', 'https://forge.example.com/context/projects/PROJ/repos/repo/pull-requests/42'],
+    ['ssh://git@forge.example.com:7999/proj/repo.git', 'https://forge.example.com/projects/PROJ/repos/repo/pull-requests/42'],
+  ] as const) {
+    assert.ok(reviewOriginMatchesPull(origin, url, 42), origin)
+    for (const wrong of [url.replace(/\/proj\//i, '/other/'), url.replace('/repo/', '/other/'), url.replace('.com/', '.com.example/')]) {
+      assert.equal(reviewOriginMatchesPull(origin, wrong, 42, 'allow-custom-path'), false, wrong)
+    }
+    assert.equal(reviewOriginMatchesPull(origin, url, 43), false)
   }
 })
 

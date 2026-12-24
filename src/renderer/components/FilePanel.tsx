@@ -55,6 +55,44 @@ const GONE = {
 
 interface Props { quoteTarget?: FileQuote['target'] | null; profileId: string; tab: ToolTab; active: boolean; onClose(): void; onBackToFolder?(): void }
 
+export interface FileTabReadDeps {
+  fileLocation: string
+  force: boolean
+  request: { current: number }
+  retryRead: { current: ReturnType<typeof setTimeout> | undefined }
+  lastReadLocation: { current: string | null }
+  shown: { current: string | null }
+  fileRead(known: string | null, reload: boolean): Promise<FileViewResult>
+  onCopyableChange?(copyable: boolean): void
+  onResult(result: Exclude<FileViewResult, { status: 'busy' | 'unchanged' }>): void
+  setFailure(message: string | null): void
+}
+
+export async function runFileTabRead(deps: FileTabReadDeps, reload = deps.force): Promise<void> {
+  clearTimeout(deps.retryRead.current)
+  const current = ++deps.request.current
+  try {
+    const result = await deps.fileRead(deps.force || deps.lastReadLocation.current !== deps.fileLocation ? null : deps.shown.current, reload)
+    // A read that finishes after a newer one started would put old content back or clear a newer error.
+    if (current !== deps.request.current) return
+    if (result.status === 'unchanged') {
+      if (result.copyable !== undefined) deps.onCopyableChange?.(result.copyable)
+      deps.setFailure(null)
+      return
+    }
+    if (result.status === 'busy') {
+      deps.retryRead.current = setTimeout(() => { if (current === deps.request.current) void runFileTabRead(deps, false) }, 250)
+      return
+    }
+    deps.lastReadLocation.current = deps.fileLocation
+    deps.shown.current = result.status === 'ok' ? result.revision : null
+    deps.onResult(result)
+    deps.setFailure(null)
+  } catch (error) {
+    if (current === deps.request.current) deps.setFailure(errorMessage(error))
+  }
+}
+
 /** Shows one file in the right panel: rendered Markdown, colored code, a picture, or a card for anything else. */
 export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBackToFolder }: Props): JSX.Element {
   const [view, setView] = useState<Exclude<FileViewResult, { status: 'busy' | 'unchanged' }> | null>(null)
@@ -90,24 +128,22 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
   const fileLocation = JSON.stringify([tab.file?.root, tab.file?.path])
   const lastReadLocation = useRef<string | null>(null)
 
-  const load = useCallback(async (force: boolean): Promise<void> => {
-    clearTimeout(retryRead.current)
-    const current = ++request.current
-    try {
-      const result = await window.copilotDesktop.fileRead(profileId, tab.id, force || lastReadLocation.current !== fileLocation ? null : shown.current)
-      // A read that finishes after a newer one started would put old content back.
-      if (current !== request.current || result.status === 'unchanged') return
-      if (result.status === 'busy') {
-        retryRead.current = setTimeout(() => { if (current === request.current) void load(force) }, 250)
-        return
-      }
-      lastReadLocation.current = fileLocation
-      shown.current = result.status === 'ok' ? result.revision : null
+  const load = useCallback((force: boolean): Promise<void> => runFileTabRead({
+    fileLocation,
+    force,
+    request,
+    retryRead,
+    lastReadLocation,
+    shown,
+    fileRead: (known, reload) => window.copilotDesktop.fileRead(profileId, tab.id, known, reload),
+    onCopyableChange: copyable => setView(current => current?.status === 'ok' && current.copyable !== copyable
+      ? { ...current, copyable } : current),
+    onResult: result => {
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
-      setFailure(null)
-    } catch (error) { if (current === request.current) setFailure(errorMessage(error)) }
-  }, [profileId, tab.id, fileLocation])
+    },
+    setFailure,
+  }), [profileId, tab.id, fileLocation])
 
   // Read when shown, and again every time the tab is shown: nothing watches the file while it is hidden.
   useEffect(() => {
@@ -365,9 +401,19 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     else if (event.key === 'Escape' && finding) { event.preventDefault(); setFinding(false); (pdf ? pdfBox : body).current?.focus() }
   }
 
-  const command = (name: 'reveal' | 'open' | 'copy-path'): void => {
+  const commandId = useRef(0)
+  useEffect(() => () => { commandId.current++ }, [active, fileLocation, file?.revision])
+  const copyDisabled = wsl && !file?.copyable ? 'Copy file requires a Windows-compatible WSL path and a file up to 50 MiB.'
+    : !file?.copyable ? 'Copy file requires a local workspace file without links.'
+    : failure || lastReadLocation.current !== fileLocation ? 'Reload the file before copying.' : null
+  const command = (name: 'reveal' | 'open' | 'copy-path' | 'copy-file'): void => {
+    const id = ++commandId.current
     setNotice(null)
-    void window.copilotDesktop.fileCommand(profileId, tab.id, name).then(() => { if (name === 'copy-path') setNotice('Path copied') }, error => setNotice(errorMessage(error)))
+    void window.copilotDesktop.fileCommand(profileId, tab.id, name, name === 'copy-file' ? file?.revision : undefined).then(() => {
+      if (id !== commandId.current) return
+      if (name === 'copy-path') setNotice('Path copied')
+      if (name === 'copy-file') setNotice('File copied')
+    }, error => { if (id === commandId.current) setNotice(errorMessage(error)) })
   }
   const openAttachment = async (index: number): Promise<void> => {
     if (!email) return
@@ -420,6 +466,9 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
         {findable && <button type="button" title="Find in this file (Ctrl+F)" onClick={openFind}>Find</button>}
         <button type="button" title="Read the file again" onClick={() => { setNotice(null); void load(true) }}>Reload</button>
         {file && <button type="button" title={file.path} onClick={() => command('copy-path')}>Copy path</button>}
+        {file && <button type="button" disabled={!!copyDisabled} title={copyDisabled ?? (wsl ? 'Copy a reference to this WSL file. Pasting may start the distribution.' : 'Copy this file for pasting into another app')}
+          aria-description={copyDisabled ?? undefined}
+          onMouseDown={event => event.preventDefault()} onClick={() => command('copy-file')}>Copy file</button>}
         {!wsl && file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {file?.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}
       </div>

@@ -273,8 +273,10 @@ export class BrowserReader {
   testingPage(id: number): boolean { return this.testPageId === id }
   testingHidden(id: number): boolean { return this.testingPage(id) && !this.shown(id) }
 
-  pageHidden(): void {
-    if (this.testProgress.visibilityRequired !== false) this.stopTest({ reason: 'page-hidden' })
+  pageHidden(checkVisibility = false): void {
+    if (this.testProgress.visibilityRequired === false) return
+    if (checkVisibility && this.testPageId !== null && this.shown(this.testPageId)) return
+    this.stopTest({ reason: 'page-hidden' })
   }
 
   private ready(id: number, visibilityRequired: boolean): boolean {
@@ -762,6 +764,8 @@ export class BrowserReader {
     return page?.dialog ? { type: page.dialog.type, message: page.dialog.message, pageId: page.contents.id } : null
   }
 
+  get isBusy(): boolean { return this.busy }
+
   get windowMoveBusy(): boolean {
     return this.busy || this.testState.running || this.picking || [...this.readers.values()].some(page => page.dialog !== null)
   }
@@ -1015,7 +1019,8 @@ export class BrowserReader {
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
         : { code: result.code, error: canvasRegionMessage(String(result.code), String(args.region?.name ?? '')) }
     }
-    const timeoutMs = operation === 'mask' || testing && operation === 'settle' ? 1500
+    const timeoutMs = testing && operation === 'settle' && args.action === 'fill' ? 4000
+      : operation === 'mask' || testing && operation === 'settle' ? 1500
       : testing && (operation === 'invalidate' || operation === 'clearImageTarget') ? 1000 : 10000
     const result = await this.command(page, 'Runtime.evaluate', {
       expression, contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
@@ -2413,12 +2418,18 @@ export class BrowserReader {
     if (step.action === 'fill' || step.action === 'press') {
       await evaluate(step.action)
       /** Resolves true when the key's release was acknowledged on the page the test runs on. */
-      const key = async (info: KeyInfo, keyModifiers = modifiers): Promise<boolean> => {
+      const key = async (info: KeyInfo): Promise<boolean> => {
         check()
+        if (step.action === 'fill') {
+          await targetPoint(true)
+          await evaluate('selectFill')
+          // select() queues events. Let their handlers run before checking the frame, field and selection again.
+          if (!(await evaluate('settle')).painted) notPainting()
+        }
         await targetPoint(true)
-        await evaluate('focused')
+        await evaluate(step.action === 'fill' ? 'checkSelection' : 'focused')
         let released = false
-        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers: keyModifiers }, undefined, 10000, signal).catch(keyPopup) }
+        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal).catch(keyPopup) }
         finally {
           if (!page.contents.isDestroyed()) {
             const release = this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers }, undefined, 1000)
@@ -2430,18 +2441,22 @@ export class BrowserReader {
       }
       let acknowledged: boolean
       if (step.action === 'fill') {
-        const selectAll = process.platform === 'darwin' ? 4 : 2
-        await key(testKey('a', selectAll), selectAll); acknowledged = await key(testKey('Backspace', 0))
-        // An empty fill is complete once its Backspace is acknowledged: the field may be gone or replaced by then, and the target and
-        // focus probes only prepare text insertion.
+        acknowledged = await key(testKey('Backspace', 0))
         if (step.value) {
-          check(); await targetPoint(true); await evaluate('focused')
+          check(); await targetPoint(true)
+          if (!(await evaluate('verifyFill', { clearing: true })).passed) throw new Error('The field was not cleared. No replacement text was sent.')
           await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal); acknowledged = true
         }
       } else {
         acknowledged = await key(testKey(step.key!, modifiers))
       }
       if (acknowledged) await this.markDelivered()
+      if (step.action === 'fill') {
+        this.testPendingCheck = 'the filled value was not verified'
+        const verified = await evaluate('verifyFill').catch(() => null)
+        if (!verified?.passed) throw Object.assign(new Error('Could not verify that the field contains the requested text.'), { contract: true })
+        this.testPendingCheck = null
+      }
       check(); return { passed: true }
     }
     check()
@@ -2809,6 +2824,7 @@ export class BrowserReader {
         let mask: Params
         try { mask = await this.evaluate(page, top, 'mask', { includeCanvas: testScreenshot }) as Params }
         catch { return { ...metadata, state: 'unavailable', reason: 'Could not confirm the page is painting safely. Restore and show the window and retry.' } }
+        if (mask.generatedContent) return { ...metadata, state: 'unavailable', reason: 'Private CSS generated content cannot be masked reliably for a screenshot.' }
         if (mask.truncated) return { ...metadata, state: 'unavailable', reason: 'Page is too large to mask completely for a screenshot.', truncated: true }
         if (!mask.painted) return { ...metadata, state: 'unavailable', reason: 'The page is not painting. Restore and show the window and retry.' }
         const unchanged = async (): Promise<boolean> => sameScreenshotLayout(mask as ScreenshotLayout,

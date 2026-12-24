@@ -4,8 +4,187 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity } from './workflow-deliveries.js'
+import { githubBatchInput } from './workflow-feedback-batch.js'
+import { KEEP_GOING_MARKER, KEEP_GOING_MESSAGE_CHARS, nudgeText } from './keep-going.js'
+import { WorkflowStore } from './workflow-store.js'
 import {DatabaseSync} from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
+
+test('quoted secrets round-trip and old masked deliveries retain their submission state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-masked-deliveries-'))
+  const path = join(dir, 'deliveries.sqlite')
+  let journal = new WorkflowDeliveries(path)
+  const db = new DatabaseSync(path)
+  try {
+    const input = { sessionId: 'session', scope: 'scope', source: 'keep-going', revision: '1', text: 'Use password="example".' }
+    const first = journal.enqueue(input)
+    assert.equal(first.text, 'Use password=[REDACTED].')
+    assert.deepEqual(journal.get(first.id), first)
+    assert.ok(journal.begin(first.id, () => true))
+    const second = journal.enqueue({ ...input, revision: '2', text: 'Other request' })
+    const update = db.prepare('UPDATE deliveries SET body=? WHERE id=?')
+    const legacy = 'Run with --api-key=[REDACTED]; and (token=[REDACTED]).'
+    update.run(legacy, first.id)
+    journal.close()
+    journal = new WorkflowDeliveries(path)
+    assert.deepEqual(journal.list(), [{ ...first, text: legacy, state: 'uncertain' }, second])
+    assert.equal(journal.begin(second.id, () => true), null)
+    for (const unsafe of ['token=[REDACTED]. token=raw', '--token [REDACTED],raw']) {
+      update.run(unsafe, first.id)
+      assert.throws(() => journal.get(first.id), /Invalid stored delivery/)
+    }
+    db.prepare('UPDATE deliveries SET body=?, state=? WHERE id=?').run(legacy, 'invalid', first.id)
+    assert.throws(() => journal.list(), /Invalid stored delivery/)
+  } finally { db.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a literal trailing backslash on a shell argument does not expose the next quoted secret', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-backslash-'))
+  const path = join(dir, 'deliveries.sqlite')
+  let journal = new WorkflowDeliveries(path)
+  try {
+    const delivery = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'follow-up', revision: '1',
+      text: "tool --password 'test\\' --secret 'my example value'" })
+    const expected = 'tool --password [REDACTED]'
+    assert.equal(delivery.text, expected)
+    const db = new DatabaseSync(path, { readOnly: true })
+    try {
+      assert.equal(db.prepare('SELECT body FROM deliveries WHERE id=?').get(delivery.id)?.body, expected)
+    } finally { db.close() }
+    journal.close()
+    journal = new WorkflowDeliveries(path)
+    assert.equal(journal.get(delivery.id)?.text, expected)
+  } finally { journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('adjacent headers and JSON are masked before a preceding value can hide their keys', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-adjacent-'))
+  const deliveries = join(dir, 'deliveries.sqlite')
+  const tasks = join(dir, 'tasks.sqlite')
+  let journal = new WorkflowDeliveries(deliveries)
+  let store = new WorkflowStore(tasks)
+  const cases = [
+    "TOKEN='test\\' curl -H 'Authorization: Bearer private-bearer'",
+    "tool --password 'test\\' -H 'Authorization: Basic cHJpdmF0ZQ=='",
+    "TOKEN='test\\' curl -H 'Cookie: session=private-cookie'",
+    "tool --password 'test\\' curl --data '{\"password\":\"my private-json\"}'",
+    'TOKEN="C:\\temp\\" curl -H "Authorization: Bearer private-bearer"',
+    'TOKEN=\'a\'{"password": "private-json"}',
+    '--token "a"{"password": "private-json"}',
+    "TOKEN='a'|Authorization: Bearer private-bearer",
+    "TOKEN='a'|Authorization: Basic cHJpdmF0ZQ==",
+    "TOKEN='a'|Cookie: session=private-cookie",
+    "TOKEN='a'|https://user:abc,private-password@host",
+    "TOKEN='test\\' curl -H 'password: private-pass'",
+    "TOKEN='test\\' 'password = private-pass'",
+    "TOKEN='test\\' curl -H 'X-Auth-Token: private-token' https://example.org",
+    "TOKEN='test\\' curl -H 'X-APIKey: private-key' https://example.org",
+    'TOKEN="C:\\temp\\" curl -H "token: private-token"',
+    "TOKEN='a'|password: private-pass",
+    "TOKEN='a'|password = private-pass",
+    "TOKEN='a'password: private-pass",
+    '--token "a",--secret private-flag',
+    'Use https://example.org/?token="a b".',
+    'Use https://example.org/?access_token="a b").',
+    'Cookie: redirect=/signin?token=',
+    'Cookie: session=x&token=',
+  ]
+  const unsafe = /private-|cHJpdmF0ZQ==/
+  try {
+    for (const [i, text] of cases.entries()) {
+      const sessionId = '11111111-1111-4111-8111-' + String(i).padStart(12, '0')
+      const delivery = journal.enqueue({ sessionId, scope: 'scope', source: 'follow-up', revision: '1', text })
+      const task = store.submitted(sessionId, 'project', text)
+      assert.doesNotMatch(delivery.text, unsafe)
+      assert.doesNotMatch(task.request, unsafe)
+      assert.ok(delivery.text.includes('[REDACTED]'))
+    }
+    for (const [path, sql] of [[deliveries, 'SELECT body FROM deliveries'], [tasks, 'SELECT value FROM tasks']] as const) {
+      const db = new DatabaseSync(path, { readOnly: true })
+      try { assert.doesNotMatch(JSON.stringify(db.prepare(sql).all()), unsafe) } finally { db.close() }
+    }
+    journal.close()
+    journal = new WorkflowDeliveries(deliveries)
+    store.close()
+    store = new WorkflowStore(tasks)
+    for (const rows of [journal.list(), store.list()]) {
+      assert.equal(rows.length, cases.length)
+      assert.doesNotMatch(JSON.stringify(rows), unsafe)
+    }
+  } finally { store.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('shell continuations and multiline values stay masked in tasks, follow-ups and Keep going', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-continuation-'))
+  const tasks = join(dir, 'tasks.sqlite')
+  const deliveries = join(dir, 'deliveries.sqlite')
+  let store = new WorkflowStore(tasks)
+  let journal = new WorkflowDeliveries(deliveries)
+  const head = 'a'.repeat(40)
+  const events = [{ source: 'github/comment/1', version: 'b'.repeat(64), actorId: 7, kind: 'review' as const, head, at: 1, body: 'Review' }]
+  let n = 0
+  try {
+    for (const newline of ['\n', '\r\n']) {
+      for (const continuation of ['\\', '^', '\x60']) for (const prefix of ['export TOKEN=', 'tool --password ']) {
+        const sessionId = '11111111-1111-4111-8111-' + String(++n).padStart(12, '0')
+        const task = store.submitted(sessionId, 'project', prefix + continuation + newline + 'private-part')
+        assert.equal(task.title, prefix + '[REDACTED]')
+        assert.equal(task.request, task.title)
+        const batch = journal.enqueue(githubBatchInput(sessionId, 'scope', task.request, head, events))
+        assert.ok(batch.text.includes(task.title))
+        assert.doesNotMatch(batch.text, /private-part/)
+      }
+      for (const prefix of ['export PASSWORD=', 'tool --secret ']) {
+        const extra = prefix + "'first" + newline + "private-part\\'"
+        const text = nudgeText('abc', false, extra)
+        const saved = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'keep-going', revision: String(++n), text })
+        assert.ok(saved.text.includes(prefix + '[REDACTED]'))
+        assert.ok(saved.text.includes(KEEP_GOING_MARKER))
+        assert.doesNotMatch(saved.text, /first|private-part/)
+      }
+    }
+    for (const [path, sql] of [[deliveries, 'SELECT body FROM deliveries'], [tasks, 'SELECT value FROM tasks']] as const) {
+      const db = new DatabaseSync(path, { readOnly: true })
+      try { assert.doesNotMatch(JSON.stringify(db.prepare(sql).all()), /private-part/) } finally { db.close() }
+    }
+    store.close()
+    store = new WorkflowStore(tasks)
+    journal.close()
+    journal = new WorkflowDeliveries(deliveries)
+    assert.equal(store.list().length, 12)
+    assert.equal(journal.list().length, 16)
+    assert.doesNotMatch(JSON.stringify([store.list(), journal.list()]), /private-part/)
+  } finally { store.close(); journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('incomplete JSON in a nudge or original scope leaves the following instructions readable after restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-json-'))
+  const path = join(dir, 'journal.sqlite')
+  let journal = new WorkflowDeliveries(path)
+  const prefix = 'Find lines beginning with {"token":"'
+  const legacy = nudgeText('abc', false, prefix)
+  try {
+    const db = new DatabaseSync(path)
+    try {
+      db.prepare('INSERT INTO deliveries(id,session,source,revision,scope,body,state) VALUES(?,?,?,?,?,?,?)')
+        .run('legacy', 'session', 'keep-going', '1', 'scope', legacy, 'queued')
+    } finally { db.close() }
+    const clipped = prefix.padStart(KEEP_GOING_MESSAGE_CHARS - 4, 'x') + 'private-value"}'
+    const stored = journal.enqueue({ sessionId: 'session', scope: 'scope', source: 'keep-going', revision: '2',
+      text: nudgeText('abc', false, clipped) })
+    assert.ok(stored.text.includes(KEEP_GOING_MARKER))
+    assert.ok(stored.text.includes('{"token":"[REDACTED]'))
+    assert.doesNotMatch(stored.text, /priv/)
+    const head = 'a'.repeat(40)
+    const events = [{ source: 'github/comment/7', version: 'b'.repeat(64), actorId: 7, kind: 'review' as const, head, at: 1, body: 'Investigate' }]
+    const batch = journal.enqueue(githubBatchInput('session', 'scope', prefix, head, events))
+    assert.ok(batch.text.includes('Check the current checkout'))
+    assert.ok(batch.text.includes('github/comment/7'))
+    journal.close()
+    journal = new WorkflowDeliveries(path)
+    assert.deepEqual(journal.list().map(item => item.text), [legacy, stored.text, batch.text])
+  } finally { journal.close(); await rm(dir, { recursive: true, force: true }) }
+})
 
 test('legacy receipts for GitHub owner batch survive migration and remain ordinary sources',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'workflow-batch-owner-')),path=join(dir,'deliveries.sqlite')

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
-import { appendFile, lstat, mkdir, mkdtemp, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,7 @@ import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
+import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
@@ -23,6 +24,16 @@ async function directory(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'wsl-binding-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   return dir
+}
+
+/** One request on a relay's socket, as a helper sends it, and everything it answers. */
+function exchange(path: string, request: unknown): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(path)
+    let data = ''
+    socket.on('error', reject).on('data', chunk => { data += chunk }).on('close', () => resolve(data))
+    socket.write(JSON.stringify(request) + '\n')
+  })
 }
 
 const record = (type: string, data: unknown, extra = {}) => JSON.stringify({ type, data, ...extra }) + '\n'
@@ -82,18 +93,16 @@ test('WSL host authorization uses the active root request and keeps the user tex
   assert.equal((await log.active())?.host.intent, 'other')
 })
 
-test('Ask off covers active Copilot reviews and plain follow-ups, leaving other workflows interactive', () => {
+test('a new submission cancels pending Copilot reviews and follow-ups', () => {
   const intent = new WslReviewIntent()
-  const verified = intent.capture('review-and-fix-local', false)!
-  assert.equal(verified.quiet, false)
+  const verified = intent.capture('review-and-fix-local')!
   intent.invalidate()
   assert.equal(verified.current(), false)
   for (const kind of ['review-meeting', 'other'] as const) {
-    assert.equal(intent.capture(kind, false)?.quiet, true)
-    assert.equal(intent.capture(kind, true)?.quiet, false)
+    assert.equal(intent.capture(kind)?.current(), true)
   }
   for (const kind of ['confirm', 'deliver-pr', 'review-and-fix-pr', 'co-work', 'host-meeting'] as const) {
-    assert.equal(intent.capture(kind, false), undefined)
+    assert.equal(intent.capture(kind), undefined)
   }
 })
 
@@ -101,7 +110,7 @@ test('local review stays authorized after a fix confirmation, but a pending star
   const intent = new WslReviewIntent()
   let authorized = true
   let settings = true
-  const guards = localReviewGuards(() => authorized, () => settings, intent.capture('review-and-fix-local', false))
+  const guards = localReviewGuards(() => authorized, () => settings, intent.capture('review-and-fix-local'))
   const external = localReviewGuards(() => authorized, () => settings)
   assert.ok(guards.opening())
   intent.invalidate()
@@ -120,16 +129,16 @@ test('a new submission or cancellation invalidates delayed starts even when the 
   const draft = new PromptDraft()
   const type = (data: string) => { if (draft.note(data) !== undefined) intent.invalidate() }
   for (const input of ['\x1b[A', '/rev\t', '/review-meeting plan\x1b[D', 'text\n/review-meeting plan', 'review this too']) {
-    const before = intent.capture('review-meeting', false)!
+    const before = intent.capture('review-meeting')!
     type(input)
     type('\r')
     assert.equal(before.current(), false)
-    const after = intent.capture('other', false)!
-    assert.ok(after.quiet && after.current())
+    const after = intent.capture('other')!
+    assert.ok(after.current())
     type('\x03')
     assert.equal(after.current(), false)
   }
-  const waiting = intent.capture('review-meeting', true)!
+  const waiting = intent.capture('review-meeting')!
   type('\x1b')
   assert.equal(waiting.current(), false)
 })
@@ -258,6 +267,66 @@ test('other Linux CLIs use their own process tree and require Desktop confirmati
   }
 })
 
+test('a command that comes while another one runs is told so, whatever it sends, and never that Desktop disconnected', { skip: process.platform !== 'linux', timeout: 20_000 }, async t => {
+  const root = await directory(t)
+  const events = new EventEmitter()
+  const relay = new LinuxSessionRelay(root, null, value => {
+    const { id, event, request } = value as { id: number; event: string; request: WslMeetingRequest }
+    if (event === 'relay') events.emit('request', id, request)
+  }, 'claude')
+  const dir = await relay.open()
+  t.after(() => relay.close())
+  await writeFile(join(dir, 'pid'), String(process.pid))
+  const start = (...args: string[]) => {
+    const child = spawn('sh', [join(dir, 'meeting.sh'), ...args], { cwd: root, env: { PATH: process.env.PATH } })
+    let output = ''
+    child.stdout.on('data', chunk => { output += chunk })
+    child.stderr.on('data', chunk => { output += chunk })
+    const done = once(child, 'close').then(([code]) => ({ code: code as number, output: output.trim() }))
+    return { child, done }
+  }
+  const asked = once(events, 'request')
+  const next = start('next')
+  const [id] = await asked
+  const reply = start('reply')
+  reply.child.stdin.end('x'.repeat(MAX_MEETING_REPLY_CHARS))
+  for (const second of [start('status'), reply]) {
+    const { code, output } = await second.done
+    assert.equal(code, 1)
+    assert.match(output, /still running.*Nothing was sent/)
+    assert.doesNotMatch(output, /[Rr]estart|disconnected/)
+  }
+  relay.answer(id as number, { ok: true, message: 'the reply' })
+  assert.deepEqual(await next.done, { code: 0, output: 'the reply' }, 'the running command is untouched')
+  // The same command works once the first is done.
+  const again = once(events, 'request')
+  const status = start('status')
+  relay.answer((await again)[0] as number, { ok: true, message: 'free again' })
+  assert.deepEqual(await status.done, { code: 0, output: 'free again' })
+})
+
+test('the tools relay refuses a second large request without losing its answer, and closes while refusing', { skip: process.platform !== 'linux', timeout: 20_000 }, async t => {
+  const root = await directory(t)
+  const relay = new LinuxSessionRelay(root, null, () => {}, 'claude', { program: '', browserGuide: '' })
+  const dir = await relay.open()
+  t.after(() => relay.close())
+  const socket = join(dir, 'socket')
+  const first = connect(socket)
+  t.after(() => first.destroy())
+  await once(first, 'connect')
+  const refused = JSON.parse(await exchange(socket, { tool: 'x'.repeat(8 * 1024 * 1024) }))
+  assert.equal(refused.ok, false)
+  assert.equal(refused.rejected, true, 'a browser test reports that nothing ran')
+  assert.match(refused.message, /Nothing was sent/)
+  // One that never finishes its request does not outlive the relay.
+  const lingering = connect({ path: socket, allowHalfOpen: true })
+  await once(lingering, 'data')
+  await relay.close()
+  const broken = new Promise<NodeJS.ErrnoException>(resolve => lingering.once('error', resolve))
+  lingering.write('more')
+  assert.equal((await broken).code, 'EPIPE')
+})
+
 test('a replaced, truncated or malformed Linux log cannot reuse a live request', async t => {
   const dir = await directory(t)
   for (const kind of ['replaced', 'truncated', 'malformed']) {
@@ -356,8 +425,27 @@ test('Linux sh helper requires the bound caller and private socket, forwards no 
     assert.equal(host.prompt.intent, 'review-meeting')
     await appendFile(file, record('abort', {}))
     await assert.rejects(run('start', '-Topic', 'Plan', '-File', join(home, 'plan')))
-    await writeFile(join(dir, 'workspace.yaml'), 'cwd: /other\n')
-    await assert.rejects(run('status'))
+    // After /cwd the helper works in a subfolder. Elsewhere it says how to return, without naming where the session went.
+    await mkdir(join(home, 'packages'))
+    await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '/packages\n')
+    assert.equal((await run('status')).stdout.trim(), 'Received')
+    const before = requests.length
+    for (const folder of ['/other', '/' + 'x'.repeat(2000)]) {
+      await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + folder + '\n')
+      await assert.rejects(run('status'), (error: { stderr: string }) => error.stderr.includes('/cwd ' + home) && !error.stderr.includes(folder))
+    }
+    assert.equal(requests.length, before)
+    const tools = new LinuxSessionRelay(home, id, () => assert.fail('nothing reaches Desktop'), 'copilot',
+      { program: '', browserGuide: '' })
+    const toolFolder = await tools.open()
+    try {
+      await writeFile(join(toolFolder, 'pid'), String(process.pid))
+      const { secret } = JSON.parse(await readFile(join(toolFolder, 'state.json'), 'utf8'))
+      // Verification accepts a descendant or the owner itself, so this process can speak for the shell tool.
+      const refused = JSON.parse(await exchange(join(toolFolder, 'socket'), { secret, pid: process.pid, sessionId: id, args: [], tool: {} }))
+      assert.equal(refused.rejected, true)
+      assert.match(refused.message, /enter \/cwd /)
+    } finally { await tools.close() }
     await rm(join(dir, 'workspace.yaml'))
     await rename(file, file + '.old')
     await writeFile(file, start + ask())

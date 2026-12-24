@@ -9,6 +9,7 @@ import {
   claudeFamilyOverride, claudeProviderInUse, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
   type ClaudeSessionSelection, type PerCliConfig,
 } from './agent-cli-settings.js'
+import { codexRolloutMeta, isCodexUserThread } from './codex-rollout.js'
 import { samePath } from './host-path.js'
 import { findPosixExecutable } from './posix-executables.js'
 import {
@@ -207,12 +208,22 @@ export async function codexAcceptsMcpOverride(
   overrides: string[],
   server: string,
   cwd: string,
-  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn } = {},
+  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn; requiredMeetingUrl?: string } = {},
 ): Promise<boolean> {
   const env = withCopilotPathAdditions(deps.env ?? process.env, resolution.pathAdditions)
   try {
-    await (deps.execFile ?? defaultExecFile)(resolution.command, [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server], { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
-    return true
+    const args = [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server]
+    if (deps.requiredMeetingUrl) args.push('--json')
+    const { stdout } = await (deps.execFile ?? defaultExecFile)(resolution.command, args, { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
+    if (!deps.requiredMeetingUrl) return true
+    // A disabled MCP server also exits successfully. Delivery needs the effective HTTP endpoint and host tools.
+    const config = JSON.parse(stdout)
+    const tools = ['meeting_start', 'meeting_next', 'meeting_round', 'meeting_propose_close', 'meeting_end',
+      'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish']
+    return config.name === server && config.enabled === true && !config.disabled_reason &&
+      config.transport?.type === 'streamable_http' && config.transport.url === deps.requiredMeetingUrl &&
+      tools.every(name => (config.enabled_tools == null || config.enabled_tools.includes(name)) &&
+        !config.disabled_tools?.includes(name))
   } catch {
     return false
   }
@@ -366,14 +377,6 @@ async function readTail(path: string, bytes: number): Promise<string | undefined
 }
 
 /** The first `bytes` of a file as text; undefined when it cannot be opened. */
-async function readHead(path: string, bytes: number): Promise<string | undefined> {
-  try {
-    return await readHeadOrThrow(path, bytes)
-  } catch {
-    return undefined
-  }
-}
-
 /**
  * How much of the end of a transcript is read for the session's last effort: more than most turns write, then, when
  * that does not settle it, as much as a very long session has.
@@ -572,8 +575,17 @@ export async function storedOtherCliConfig(
  */
 export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
   for await (const path of codexSessionRollouts(sessionId, env)) {
-    const meta = await rolloutMeta(path)
-    return meta ? meta.cwd : null
+    // A saved ID only needs its folder. Codex can append very large instructions
+    // after cwd, beyond the complete-record limit used for fresh ownership.
+    try {
+      const first = (await readHeadOrThrow(path, 8_192)).split('\n', 1)[0]!
+      if (!first.includes('"session_meta"')) return null
+      const match = /"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(first)
+      const cwd: unknown = match && JSON.parse(match[1]!)
+      return typeof cwd === 'string' ? cwd : null
+    } catch {
+      return null
+    }
   }
   return undefined
 }
@@ -718,12 +730,13 @@ export interface SessionIdDiscovery {
   /** Resolves once everything that existed before the spawn has been recorded. */
   ready(): Promise<void>
   find(): Promise<string | null>
-  /** One immediate check right before stopping, so a fast restart still captures a newly stored session. */
-  check?(): Promise<string | null>
+  /** A final check for fast restarts. After exit, repeat a joined poll if it missed the last write. */
+  check?(afterExit?: boolean): Promise<string | null>
   cancel(): void
 }
 
 export interface CodexDiscoveryOptions {
+  mayClaim?(id: string): Promise<boolean>
   /** `codexSessionsRoot`. */
   root: string
   /** The folder the process was started in: the session's own cwd must be it. */
@@ -741,7 +754,6 @@ export interface CodexDiscoveryOptions {
   slowPollMs?: number
 }
 
-const HEAD_BYTES = 8_192
 const ROLLOUT = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
 
 /** The folders Codex files sessions under for the days around `time`: `<root>/YYYY/MM/DD`, by local date. */
@@ -764,34 +776,11 @@ async function rolloutFiles(folders: readonly string[]): Promise<string[]> {
 }
 
 /**
- * The cwd in the `session_meta` record that heads a rollout file, and whether that record names a session it was forked
- * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
- * so a later record copied from another session cannot count.
- */
-async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null } | null | undefined> {
-  const head = await readHead(path, HEAD_BYTES)
-  if (head === undefined) return undefined
-  const newline = head.indexOf('\n')
-  const first = newline === -1 ? head : head.slice(0, newline)
-  if (!first.includes('"session_meta"')) return newline === -1 ? undefined : null
-  const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(first)
-  if (!match) return newline === -1 ? undefined : null
-  try {
-    const cwd: unknown = JSON.parse(match[1]!)
-    const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
-    return typeof cwd === 'string' ? { cwd, forkedFrom } : null
-  } catch {
-    return null
-  }
-}
-
-/**
  * Finds the id of a Codex session the desktop started. Codex names its own sessions and stores one, as
  * `rollout-<time>-<id>.jsonl`, once it has something to store, which can be long after the tab opened. This watches
  * for a file that was not there before the spawn and whose first record says it runs in the tab's folder.
  *
- * Everything read is data Codex wrote: only the file name's id and the cwd in its first record are looked at. Two new
- * Codex tabs in one folder cannot be told apart this way; each session goes to the first tab that asks for it.
+ * Only interactive records are eligible. Ownership checks still guard overlapping tabs in the same folder.
  */
 export class CodexSessionDiscovery implements SessionIdDiscovery {
   private readonly before = new Set<string>()
@@ -836,12 +825,17 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
     const folders = [...this.launchFolders, ...dayFolders(this.options.root, this.now())]
     for (const file of await rolloutFiles(folders)) {
       if (this.before.has(file) || this.rejected.has(file)) continue
-      const meta = await rolloutMeta(file)
+      const meta = await codexRolloutMeta(file)
       if (meta === undefined) continue
       const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
+      if (!meta || !id || !isCodexUserThread(meta, id) || !samePath(meta.cwd, this.options.cwd)) {
+        this.rejected.add(file)
+        continue
+      }
       // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
-      if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
-      if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+      if (typeof meta.forked_from_id === 'string' && this.options.skipFork?.(meta.forked_from_id.toLowerCase())) continue
+      if (this.options.mayClaim && !await this.options.mayClaim(id)) continue
+      if (!this.options.claim(id)) { this.rejected.add(file); continue }
       this.foundId = id
       this.foundFile = file
       return id
@@ -849,9 +843,10 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
     return null
   }
 
-  check(): Promise<string | null> {
+  check(afterExit = false): Promise<string | null> {
     if (this.foundId !== null) return Promise.resolve(this.foundId)
-    if (this.inFlight) return this.inFlight
+    // A poll that listed files before the process flushed its last record can miss it.
+    if (this.inFlight) return afterExit ? this.inFlight.then(id => id ?? this.check()) : this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
     return scan
@@ -872,6 +867,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 }
 
 export interface AntigravityDiscoveryOptions {
+  mayClaim?(id: string): Promise<boolean>
   /** `antigravityDataRoot`. */
   root: string
   /** The folder the process was started in: the conversation's workspace must match it. */
@@ -972,6 +968,7 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
         for (const workspace of row.workspacePaths) {
           if (await this.matchesCwd(workspace)) { matched = true; break }
         }
+        if (matched && this.options.mayClaim && !await this.options.mayClaim(row.id)) continue
         if (!matched || !this.options.claim(row.id)) { this.rejected.add(row.id); continue }
         this.foundId = row.id
         return row.id
@@ -980,16 +977,19 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
     for (const entry of await readAntigravityHistory(this.options.root)) {
       if (this.before.has(entry.id) || this.rejected.has(entry.id)) continue
       if (!entry.workspace.trim()) continue
-      if (!await this.matchesCwd(entry.workspace) || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
+      const matched = await this.matchesCwd(entry.workspace)
+      if (matched && this.options.mayClaim && !await this.options.mayClaim(entry.id)) continue
+      if (!matched || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
       this.foundId = entry.id
       return entry.id
     }
     return null
   }
 
-  check(): Promise<string | null> {
+  check(afterExit = false): Promise<string | null> {
     if (this.foundId !== null) return Promise.resolve(this.foundId)
-    if (this.inFlight) return this.inFlight
+    // A poll that listed files before the process flushed its last record can miss it.
+    if (this.inFlight) return afterExit ? this.inFlight.then(id => id ?? this.check()) : this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
     return scan

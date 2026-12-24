@@ -1,8 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic-file.js'
 import { pathKey } from './host-path.js'
-import { wslKey, type WslLocation } from './wsl-location.js'
-
 /**
  * What a person is asked when an outside agent wants something it could take on its own word otherwise: to attach the
  * uncommitted changes of a folder it named, or to read the changes a meeting shares after joining with only the
@@ -44,28 +42,11 @@ export interface MeetingGrantOptions {
 export const GRANT_DENIAL_MS = 5 * 60_000
 const MAX_REMEMBERED = 200
 
-export interface SavedCheckout {
-  workspace: string
-  repository: string
-  id: string
-  fingerprint: string
-}
-
-interface Saved {
-  folders: string[]
-  wslFolders: string[]
-  checkouts: SavedCheckout[]
-}
-
-function empty(): Saved { return { folders: [], wslFolders: [], checkouts: [] } }
+interface Saved { folders: string[] }
+function empty(): Saved { return { folders: [] } }
 function name(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 8192
 }
-function checkout(value: unknown): value is SavedCheckout {
-  const c = value as Partial<SavedCheckout> | null
-  return !!c && name(c.workspace) && name(c.repository) && name(c.id) && name(c.fingerprint) && /^[0-9a-f]{64}$/.test(c.fingerprint)
-}
-
 export class MeetingGrants {
   private remembered: Promise<Saved> | null = null
   private generation = 0
@@ -83,22 +64,20 @@ export class MeetingGrants {
 
   private async read(): Promise<Saved> {
     const saved = await readFile(this.options.file, 'utf8').then(text => JSON.parse(text)).catch(() => null)
-    if (saved?.version !== 1 && saved?.version !== 2) return empty()
+    if (![1, 2, 3].includes(saved?.version)) return empty()
     return {
       folders: Array.isArray(saved.folders) ? saved.folders.filter(name).slice(-MAX_REMEMBERED) : [],
-      wslFolders: saved.version === 2 && Array.isArray(saved.wslFolders) ? saved.wslFolders.filter(name).slice(-MAX_REMEMBERED) : [],
-      checkouts: saved.version === 2 && Array.isArray(saved.checkouts) ? saved.checkouts.filter(checkout).slice(-MAX_REMEMBERED) : [],
     }
   }
 
-  /** Serialize changes across all three lists. Check again immediately before each atomic rename. */
+  /** Serialize changes across all lists. Check again immediately before each atomic rename. */
   private update(change: (old: Saved) => Saved, wanted = () => true): Promise<void> {
     const save = this.writes.then(async () => {
       const old = await this.load()
       if (!wanted()) return
       const next = change(old)
       if (next === old) return
-      await writeFileAtomic(this.options.file, JSON.stringify({ version: 2, ...next }, null, 2), 0o600, async () => {
+      await writeFileAtomic(this.options.file, JSON.stringify({ version: 3, ...next }, null, 2), 0o600, async () => {
         if (!wanted()) throw new Error('Meeting request ended.')
       })
       this.remembered = Promise.resolve(next)
@@ -122,29 +101,6 @@ export class MeetingGrants {
   private async remember(change: (old: Saved) => Saved, current: () => boolean): Promise<void> {
     try { await this.update(change, current) }
     catch { if (current()) this.options.saveFailed?.() }
-  }
-
-  forgetWorkspace(id: string, target?: WslLocation): Promise<void> {
-    const workspace = target && wslKey(target)
-    return this.update(old => {
-      const checkouts = old.checkouts.filter(c => c.id !== id && c.workspace !== workspace)
-      const wslFolders = old.wslFolders.filter(path => path !== workspace)
-      return checkouts.length === old.checkouts.length && wslFolders.length === old.wslFolders.length
-        ? old : { ...old, checkouts, wslFolders }
-    })
-  }
-
-  async savedCheckout(target: WslLocation, repository: string): Promise<SavedCheckout | undefined> {
-    await this.writes
-    return (await this.load()).checkouts.find(c => c.workspace === wslKey(target) && c.repository === repository)
-  }
-
-  rememberCheckout(target: WslLocation, repository: string, choice: Pick<SavedCheckout, 'id' | 'fingerprint'>, wanted: () => boolean): Promise<void> {
-    const entry = { workspace: wslKey(target), repository, id: choice.id, fingerprint: choice.fingerprint }
-    return this.remember(old => {
-      const others = old.checkouts.filter(c => c.workspace !== entry.workspace || c.repository !== repository)
-      return { ...old, checkouts: [...others, entry].slice(-MAX_REMEMBERED) }
-    }, this.guard(wanted))
   }
 
   /**
@@ -176,12 +132,7 @@ export class MeetingGrants {
     return this.attach('folders', pathKey(canonical), () => this.options.ask({ kind: 'attach-changes', agent, folder: canonical, meetingId: null }), wanted)
   }
 
-  /** Only the owning Desktop profile supplies this identity. Linux roots are case-sensitive even on Windows. */
-  attachWslChanges(target: WslLocation, ask: Ask, valid: () => boolean, wanted = valid): Promise<GrantOutcome> {
-    return this.attach('wslFolders', wslKey(target), ask, wanted, valid)
-  }
-
-  private async attach(list: 'folders' | 'wslFolders', key: string, ask: Ask, wanted = () => true, valid = () => true): Promise<GrantOutcome> {
+  private async attach(list: 'folders', key: string, ask: Ask, wanted = () => true, valid = () => true): Promise<GrantOutcome> {
     const current = this.guard(valid)
     await this.writes
     const remembered = await this.load()

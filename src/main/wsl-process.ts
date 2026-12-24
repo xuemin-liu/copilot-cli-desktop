@@ -16,8 +16,12 @@ export function wslEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.
   return env
 }
 
+function distributionNames(list: Buffer): string[] {
+  return list.toString(list.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').replaceAll('\0', '').split(/\r?\n/)
+}
+
 export function registeredDistributions(list: Buffer, registry: string): WslDistribution[] {
-  const names = list.toString(list.includes(0) ? 'utf16le' : 'utf8').replace(/^\uFEFF/, '').replaceAll('\0', '').split(/\r?\n/)
+  const names = distributionNames(list)
   const ids = new Map<string, string>()
   for (const match of registry.matchAll(/\\Lxss\\\{([a-f0-9-]+)\}\r?\n[ \t]+DistributionName[ \t]+REG_SZ[ \t]+([^\r\n]+)/gi)) {
     const guid = match[1]!.toLowerCase(), name = match[2]!
@@ -47,6 +51,24 @@ export async function checkDistribution(target: WslDistribution): Promise<void> 
   }
 }
 
+async function runningDistributions(): Promise<Buffer> {
+  const { stdout } = await run(windowsSystemExecutable('wsl.exe'), ['--list', '--running', '--quiet'], {
+    cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true, encoding: 'buffer',
+  })
+  return stdout
+}
+
+/** Diagnostics only. Even a positive listing cannot authorize a launch: the distro may stop immediately afterwards. */
+export async function disconnectedWorkspace(target: WslDistribution, check = checkDistribution, running = runningDistributions): Promise<never> {
+  await check(target)
+  const list = await running().catch(() => null)
+  const names = list && distributionNames(list).filter(Boolean)
+  if (names && names.every(validDistroName) && !names.includes(target.name)) {
+    throw new Error(target.name + ' is asleep. Open the WSL workspace or refresh to reconnect. Cached data may be stale.')
+  }
+  throw new Error('WSL disconnected. Open the workspace or refresh to reconnect. Cached data may be stale.')
+}
+
 // The shell needs to report lookup failures even if Node cannot run. POSIX printf can emit the
 // same binary frames as the worker, including the zero bytes in the length prefix.
 function shellSignal(event: 'node-missing' | 'node-found'): string {
@@ -62,6 +84,10 @@ export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
 shift
+if [ "$1" = launch-id ]; then
+  export COPILOT_DESKTOP_LAUNCH="$2:$$"
+  shift 2
+fi
 if [ "$1" = workflows ]; then
   export COPILOT_DESKTOP_PR_TOOLS="$2"
   export COPILOT_DESKTOP_PR_STATE="\${2%/*}/state"
@@ -77,9 +103,9 @@ if [ "$1" = meeting ]; then
 fi
 if [ "$1" = session-tools ]; then
   if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
-    export COPILOT_DESKTOP_BROWSER_HELPER="$2/browser.sh" COPILOT_DESKTOP_TERMINAL_HELPER="$2/terminal.sh"
-    export COPILOT_DESKTOP_BROWSER_GUIDE="$2/browser.md" COPILOT_DESKTOP_TERMINAL_GUIDE="$2/terminal.md"
-    export COPILOT_DESKTOP_BROWSER_STATE="$2/state.json" COPILOT_DESKTOP_TERMINAL_STATE="$2/state.json"
+    export COPILOT_DESKTOP_BROWSER_HELPER="$2/browser.sh" COPILOT_DESKTOP_TERMINAL_HELPER="$2/terminal.sh" COPILOT_DESKTOP_GIT_NOTES_HELPER="$2/git-notes.sh"
+    export COPILOT_DESKTOP_BROWSER_GUIDE="$2/browser.md" COPILOT_DESKTOP_TERMINAL_GUIDE="$2/terminal.md" COPILOT_DESKTOP_GIT_NOTES_GUIDE="$2/git-notes.md"
+    export COPILOT_DESKTOP_BROWSER_STATE="$2/state.json" COPILOT_DESKTOP_TERMINAL_STATE="$2/state.json" COPILOT_DESKTOP_GIT_NOTES_STATE="$2/state.json"
     export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
   else
     echo 'WSL session tools unavailable. Restart this session.' >&2
@@ -104,7 +130,7 @@ shift
 exec "$program" "$@"
 `
 
-export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string) {
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string, launchId?: string) {
   if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
   if (tools !== undefined && (!validLinuxRoot(tools) || !/\/\.copilot-desktop-workflows\/[a-f0-9]{64}$/.test(tools) || /^\/mnt\/[a-z]\//i.test(tools))) {
     throw new Error('Invalid Linux workflow directory.')
@@ -118,6 +144,7 @@ export function wslLaunch(target: WslLocation, program: string, args: readonly s
   return {
     file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
     args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
+      ...(launchId ? ['launch-id', launchId] : []),
       ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []),
       ...(sessionDir ? ['session-tools', sessionDir] : []), program, ...args],
   }
