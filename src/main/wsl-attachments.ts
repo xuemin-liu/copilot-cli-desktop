@@ -7,6 +7,14 @@ import type { WslLocation } from './wsl-location.js'
 import type { NewSessionOptions } from './session-name.js'
 import type { PtySession } from './pty-session.js'
 import { taskPasteSequence } from './session-task.js'
+import type { PromptDraft } from './session-name-sync.js'
+
+/** WSL has no store monitor to disambiguate a submitted history recall. Confirm this paste only,
+ * without clearing the conservative conversation guard used for automatic delivery. */
+export function attachmentDraft(draft: PromptDraft, output: number | undefined) {
+  if (!draft.canQuote || draft.explicitResumePending) throw new Error('Wait for an ordinary prompt in the intended conversation.')
+  return { revision: draft.revision, output, empty: draft.empty, confirmRecipient: draft.awaitingConversation }
+}
 
 export type FileTarget = { tabId: string; processId: number | null; sessionId: string | null }
   | { profileId: string; title: string | null; options: NewSessionOptions }
@@ -143,19 +151,21 @@ export class SessionAttachments {
     this.retained.add(batch)
   }
 
-  async confirmInsert(batch: AttachmentBatch, prompt: () => { revision: number; output: number | undefined },
-    confirm: (files: PendingFile[]) => Promise<boolean>, verifyTarget: () => Promise<unknown>, write: (paste: string) => void): Promise<boolean> {
+  async confirmInsert(batch: AttachmentBatch, prompt: () => ReturnType<typeof attachmentDraft>,
+    confirm: (files: PendingFile[], confirmRecipient: boolean) => Promise<boolean>, verifyTarget: () => Promise<unknown>, write: (paste: string) => void): Promise<boolean> {
     const before = prompt()
     const selected = batch.pending
-    if (!await confirm(selected)) return false
+    if (!await confirm(selected, before.confirmRecipient)) return false
     await verifyTarget()
     const text = await batch.verify()
     const after = prompt()
-    if (before.revision !== after.revision || before.output !== after.output || selected !== batch.pending) {
+    if (before.revision !== after.revision || before.output !== after.output || selected !== batch.pending
+      || before.confirmRecipient !== after.confirmRecipient || before.empty !== after.empty) {
       throw new Error('The prompt or selection changed. Check it and try again.')
     }
     this.insert(batch)
-    write(taskPasteSequence(text))
+    // A leading absolute path alone looks like a slash command to both the CLI and the draft tracker.
+    write(taskPasteSequence(after.empty ? 'Files' + text : text))
     return true
   }
 

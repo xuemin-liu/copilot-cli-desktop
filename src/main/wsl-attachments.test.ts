@@ -6,9 +6,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { attachmentDirectory, attachmentName, attachmentType, fileIdentity, readAttachment, windowsAttachmentPath } from './wsl-attachment-file.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
-import { AttachmentBatch, SessionAttachments, WindowsChoices } from './wsl-attachments.js'
+import { attachmentDraft, AttachmentBatch, SessionAttachments, WindowsChoices } from './wsl-attachments.js'
 import type { WslClient } from './wsl-client.js'
 import type { WslRequest } from './wsl-protocol.js'
+import { PromptDraft } from './session-name-sync.js'
 
 const id = () => randomBytes(16).toString('hex')
 const fixture = async () => realpath(await mkdtemp(join(tmpdir(), 'wsl-files-test-')))
@@ -62,6 +63,8 @@ test('Linux snapshots preserve untracked source bytes and image duplicates and r
     assert.equal((await stat(path)).mode & 0o777, 0o600)
     assert.deepEqual(await readFile(path), bytes)
   }
+  await rm(paths[0]!)
+  await assert.rejects(batch.verify())
   await batch.remove(attachmentName(0, name))
   assert.deepEqual(await batch.verify(), paths.slice(1))
   await writeFile(paths[1]!, 'tampered')
@@ -128,7 +131,7 @@ test('only a confirmed unchanged prompt receives a single bracketed paste withou
   const writes: string[] = []
   let revision = 1, output = 5
   const insert = (confirm: () => Promise<boolean>, verify = async () => {}) => owner.confirmInsert(
-    batch, () => ({ revision, output }), confirm, verify, text => writes.push(text))
+    batch, () => ({ revision, output, empty: false, confirmRecipient: false }), confirm, verify, text => writes.push(text))
   assert.equal(await insert(async () => false), false)
   await assert.rejects(insert(async () => { revision++; return true }), /changed/)
   await assert.rejects(insert(async () => true, async () => { output++ }), /changed/)
@@ -138,6 +141,53 @@ test('only a confirmed unchanged prompt receives a single bracketed paste withou
   assert.deepEqual(writes, ['\x1b[200~' + await batch.verify() + '\x1b[201~'])
   assert.equal(owner.pending, undefined)
   owner.close()
+})
+
+test('an empty prompt can accept two batches without weakening slash command guards', async () => {
+  const draft = new PromptDraft()
+  const owner = new SessionAttachments()
+  for (let i = 0; i < 2; i++) {
+    const batch = connection(owner)
+    await batch.stage(input, () => {})
+    owner.begin(batch)
+    await owner.confirmInsert(batch, () => {
+      assert.ok(draft.canQuote)
+      return attachmentDraft(draft, 1)
+    }, async () => true, async () => {}, text => draft.note(text))
+    assert.ok(!draft.empty && draft.canQuote)
+  }
+  owner.close()
+  const command = new PromptDraft()
+  command.note('/help')
+  assert.equal(command.canQuote, false)
+})
+
+test('a completed history recall needs recipient confirmation but a known switch stays blocked', async () => {
+  const draft = new PromptDraft()
+  const then = Date.now() - 5000
+  draft.note('\x1b[A', then)
+  draft.note('\r', then)
+  assert.throws(() => attachmentDraft(draft, 1))
+  draft.commandOpensNoDialog() // the WSL Copilot working frame
+  const owner = new SessionAttachments()
+  const batch = connection(owner)
+  await batch.stage(input, () => {})
+  owner.begin(batch)
+  const writes: string[] = []
+  const insert = (yes: boolean) => owner.confirmInsert(batch, () => attachmentDraft(draft, 2),
+    async (_, confirmRecipient) => { assert.ok(confirmRecipient); return yes }, async () => {}, text => writes.push(text))
+  assert.equal(await insert(false), false)
+  assert.equal(writes.length, 0)
+  assert.ok(await insert(true))
+  assert.equal(writes.length, 1)
+  assert.ok(draft.awaitingConversation)
+  owner.close()
+  draft.note('/resume', then)
+  draft.note('\r', then)
+  draft.commandOpensNoDialog()
+  assert.throws(() => attachmentDraft(draft, 3))
+  draft.conversationIdentified()
+  assert.equal(attachmentDraft(draft, 4).confirmRecipient, false)
 })
 
 test('running batches isolate lost replies, bad paths, cancellation and exit', async () => {

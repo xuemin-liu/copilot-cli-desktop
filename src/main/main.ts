@@ -34,7 +34,7 @@ import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
-import { AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
+import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
@@ -4270,7 +4270,7 @@ async function wslSessionClient(profile: WorkspaceProfile, root: string | undefi
  * person to look at, not for a second change to guess about.
  */
 async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions,
-  attach?: (project: WorkspaceProfile, worktree: SessionWorktreeInfo) => Promise<DesktopState>): Promise<DesktopState> {
+  files?: WslLaunchFiles): Promise<DesktopState> {
   assertMainWindowSender(event)
   const target = source.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
@@ -4308,10 +4308,11 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
       assertMainWindowSender(event)
       const project = ready()
       if (!worktree) throw new Error(NOT_A_PROJECT_WORKTREE)
-      if (attach) return await attach(project, worktree)
       // Both are spent: the session is told its folder below, and takes no other worktree choice.
       const { worktree: _made, worktreePath: _chosen, ...rest } = choices
-      return await createSessionTab(project, 'new', null, [], null, title, { ...dialogChoices(rest), wslWorktree: worktree })
+      return await createSessionTab(project, 'new', null, [], null, title, {
+        ...dialogChoices(rest), wslWorktree: worktree, ...(files ? { wslFiles: files } : {}),
+      })
     } catch (error) {
       if (made === undefined) throw error
       throw new Error(`${made}: ${reason(error)}. To use it, choose it under Start in for a new session.`)
@@ -4334,7 +4335,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
       wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
-    await files?.check()
+    await files?.check(worktree)
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -4369,7 +4370,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
-      await files?.check()
+      await files?.check(worktree)
       await session.start()
       if (shuttingDown()) {
         await session.stop()
@@ -5471,7 +5472,7 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
   return operation
 }
 
-interface WslLaunchFiles { attachments: SessionAttachments; check(): Promise<void> }
+interface WslLaunchFiles { attachments: SessionAttachments; check(worktree?: SessionWorktreeInfo): Promise<void> }
 
 function attachmentPrompt(tabId: string, session: PtySession) {
   const tab = tabsState.tabs.find(item => item.id === tabId)
@@ -5479,13 +5480,13 @@ function attachmentPrompt(tabId: string, session: PtySession) {
   const draft = tab?.cli ? other?.draft : promptDrafts.get(tabId)
   const ready = tab?.cli ? other?.session === session && !other.trust.blocked() && session.screenActivity === 'idle'
     : tab?.lastSessionId && session.idleCopilotPrompt && !sessionDialogMayBeOpen(tabId) && quoteTrust.get(session)?.blocked() === false
-  if (!ready || !draft?.canQuote || draft.awaitingConversation || !session.acceptsInput || !session.bracketedPaste
+  if (!ready || !draft || !session.acceptsInput || !session.bracketedPaste
     || session.status !== 'running' || tab?.status !== 'running' || inputTransitionPending(tabId) || heldInput.has(tabId)
     || automaticTurns.has(tabId) || desktopSendTurns.has(tabId) || meetingJournalTurns.has(tabId)
     || !sessionIsFocused(tabId) || Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) < 300) {
     throw new Error('Wait for an idle prompt with bracketed paste enabled. Close menus and put the cursor at the end of your draft.')
   }
-  return { revision: draft.revision, output: sessionOutputSequences.get(tabId) }
+  return attachmentDraft(draft, sessionOutputSequences.get(tabId))
 }
 
 const filePickers = new WeakMap<Electron.WebContents, ReturnType<typeof openAttachmentPicker>>()
@@ -5528,33 +5529,30 @@ function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarget) {
     current()
     return client
   }
-  const stage = async (files: FileChoice[], worktree?: SessionWorktreeInfo, project: WorkspaceProfile = profile) => {
-    if (!project.wsl || project.id !== profile.id) throw new Error('The WSL workspace changed.')
+  const stage = async (files: FileChoice[]) => {
     attachments.checkCapacity()
     const input = await windows.resolve(files)
-    const check = async () => {
-      await verify()
-      if (worktree && !root && !await confirmWslWorktree(profile, worktree.path)) throw new Error(NOT_A_PROJECT_WORKTREE)
-      current()
-    }
-    await check()
+    await verify()
     const batch = new AttachmentBatch(source, () => {
       if (attachments.disconnected(batch) && !shuttingDown()) broadcastState()
     })
     try {
       await batch.stage(input, current)
-      await check()
+      await verify()
       attachments.begin(batch)
       if (!created) return
-      const { worktree: _new, worktreePath: _path, ...options } = created.options
-      const wslFiles = { attachments, check: async () => {
-        await check()
+      const wslFiles: WslLaunchFiles = { attachments, check: async worktree => {
+        await verify()
+        if (worktree && !root && !await confirmWslWorktree(profile, worktree.path)) throw new Error(NOT_A_PROJECT_WORKTREE)
         await batch.verify()
         current()
       } }
-      await createSessionTab(project, 'new', null, [], null, created.title, {
-        ...dialogChoices(options), ...(worktree ? { wslWorktree: worktree } : {}), wslFiles,
-      })
+      // Only a completely validated batch may create a branch. Its source remains the original workspace.
+      if (created.options.worktree || root) {
+        await startWslWorktreeSession(event, profile, created.title, created.options, wslFiles)
+      } else {
+        await createSessionTab(profile, 'new', null, [], null, created.title, { ...dialogChoices(created.options), wslFiles })
+      }
     } catch (error) {
       if (attachments.pending === batch) attachments.discard()
       else batch.close()
@@ -5589,12 +5587,7 @@ function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarget) {
         return picked.canceled ? [] : windows.choose(picked.filePaths)
       }
       if (action.kind === 'stage') {
-        if (created && (created.options.worktree || root)) {
-          await startWslWorktreeSession(event, profile, created.title, created.options, async (project, worktree) => {
-            await stage(action.files, worktree, project)
-            return snapshot()
-          })
-        } else await stage(action.files)
+        await stage(action.files)
         if (created) filePickers.delete(sender)
       } else {
         const batch = attachments.pending
@@ -5606,9 +5599,11 @@ function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarget) {
           const inserted = await attachments.confirmInsert(batch, () => {
             current()
             return attachmentPrompt(run.tabId, session)
-          }, async selected => {
+          }, async (selected, confirmRecipient) => {
             const answer = await dialog.showMessageBox(owner, {
-              type: 'question', title: 'Insert files', message: 'Is the idle CLI prompt visible in “' + tab!.title + '”?',
+              type: 'question', title: 'Insert files', message: confirmRecipient
+                ? 'The conversation may have changed. Is the visible idle prompt in “' + tab!.title + '” the intended recipient?'
+                : 'Is the idle CLI prompt visible in “' + tab!.title + '”?',
               detail: 'Check that no menu or approval is open. Desktop will append these paths without sending the prompt.\n\n'
                 + selected.map(file => file.label + ' → ' + file.path).join('\n'),
               buttons: ['Cancel', 'Insert paths'], cancelId: 0, defaultId: 0, noLink: true,

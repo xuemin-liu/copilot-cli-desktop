@@ -101,11 +101,12 @@ export class PromptDraft {
   }
   private pickerShowing: boolean
   private commandSubmitted = false
-  private resumePending = false
+  private resumePending: 'possible' | 'explicit' | null = null
 
   /** A resume picker or command can redraw another conversation before the store binding changes. */
-  get awaitingConversation(): boolean { return this.resumePending }
-  conversationIdentified(): void { this.resumePending = false }
+  get awaitingConversation(): boolean { return this.resumePending !== null }
+  get explicitResumePending(): boolean { return this.resumePending === 'explicit' }
+  conversationIdentified(): void { this.resumePending = null }
   /**
    * A `/command` other than a bundled skill went in (or text not known that may have been one), which may have opened a panel
    * that has the keys, with or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting
@@ -193,7 +194,9 @@ export class PromptDraft {
         ? this.lineStart !== 'other'
         : sentText.startsWith('/') && !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
-        this.resumePending = true
+        // Unknown text (e.g. a history recall) must never downgrade a known switch.
+        if (sentText !== null) this.resumePending = 'explicit'
+        else this.resumePending ??= 'possible'
       }
       if (last === '\x03') { this.panelOpen = false; submission = null }
       else if (mayBeCommand) this.panelOpen = true

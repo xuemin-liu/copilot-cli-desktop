@@ -77,8 +77,12 @@ export class LinuxAttachments {
   async remove(key: string): Promise<void> {
     const identity = this.files.get(key)
     if (!identity) throw new Error('Unknown attachment.')
-    const file = await lstat(this.entry(key), { bigint: true })
-    if (file.isFile() && identity.dev === file.dev && identity.ino === file.ino) await unlink(this.entry(key))
+    try {
+      const file = await lstat(this.entry(key), { bigint: true })
+      if (file.isFile() && identity.dev === file.dev && identity.ino === file.ino) await unlink(this.entry(key))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
     this.files.delete(key)
   }
 
