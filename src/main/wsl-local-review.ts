@@ -1,7 +1,7 @@
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
 import { fullCommit, type WslRevision } from './wsl-review-repo.js'
 import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import type { LinuxReviewPin, LinuxReviewTurn } from './wsl-protocol.js'
+import type { CodePin, LinuxReviewPin, LinuxReviewTurn } from './wsl-protocol.js'
 import type { GuestDeps, GuestMailbox, GuestSeat } from './meeting-guests.js'
 import { validLocalReview } from './local-review-delivery.js'
 
@@ -45,6 +45,11 @@ export function checkLocalAttachment(patch: string, head: string, selection: str
   }
 }
 
+export interface LinuxMeeting {
+  code: CodePin | null
+  validate(): Promise<void>
+}
+
 export class LinuxReview {
   host?: GuestSeat
   readonly selection: string
@@ -78,7 +83,7 @@ export class LinuxReview {
 /** Only Desktop holds this guest seat. No helper or MCP token is issued to the CLI.
  * The worker consumes one complete attachment, so it earns a single full-range page
  * only after stdin, completion, freshness and the outstanding delivery all agree. */
-export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps, guest: GuestSeat, review: LinuxReview,
+export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps, guest: GuestSeat, review: LinuxReview | LinuxMeeting,
   signal: AbortSignal, current: () => boolean, run: (turn: LinuxReviewTurn) => Promise<string>) {
   const active = () => !signal.aborted && guest.closed === null && current()
   let changes = '', previous = ''
@@ -88,20 +93,23 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     if (!delivery) continue
     const { kind, round, meetingId } = delivery
     if (kind !== 'post' && kind !== 'discussion' && kind !== 'vote') throw new Error('Unexpected reviewer delivery.')
-    const local = review.attached(mailbox)
+    const local = 'code' in review ? undefined : review.attached(mailbox)
     const post = await deps.material(meetingId, 'post', round)
     if (!post) throw new Error('The review post is missing.')
     if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
     const replies = kind === 'post' ? previous : await deps.material(meetingId, 'replies', kind === 'vote' ? round - 1 : round)
     if (replies === null) throw new Error('Missing review replies. Start a fresh round.')
-    await review.validate(local, changes)
-    const pending = () => active() && mailbox.given(guest.id) === delivery && review.attached(mailbox).snapshot === local.snapshot
+    const validate = () => 'code' in review ? review.validate() : review.validate(local!, changes)
+    await validate()
+    const pending = () => active() && mailbox.given(guest.id) === delivery
+      && ('code' in review || review.attached(mailbox).snapshot === local!.snapshot)
     if (!pending()) continue
-    const reply = await run({ kind, round, post, replies, changes, snapshot: local.snapshot })
+    const reply = await run({ kind, round, post, replies, changes, snapshot: local?.snapshot ?? '',
+      ...(!local ? { mode: 'meeting' } : {}) })
     if (!pending()) continue
-    await review.validate(local, changes)
+    await validate()
     if (!pending() || mailbox.answer(guest.id) !== delivery) continue
-    if (kind === 'post') {
+    if (local && kind === 'post') {
       mailbox.localReview.page(guest, round, changes, 0, changes.length)
       mailbox.localReview.reply(guest, round)
     }

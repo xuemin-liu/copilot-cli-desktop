@@ -38,13 +38,14 @@ function mockProvider() {
         run + 'start -Topic wsl-deliver-check -Reviewers -File "$COPILOT_HOME/plan"',
         run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/plan"',
         run + 'next | grep -i agreed',
+        'git switch -c feat/task "$delivery"', action + 'before-push',
         action + 'start -Pr "$url/pulls/13" -Head "$delivery" -Base "$base"',
       ] : [
         action + 'start -Pr "$url/pulls/12" -Head "$head" -Base "$base"',
-        action + 'wait -Wait 30 | grep -F findings', 'touch found',
+        action + 'wait -Wait 45 | tee verdict1 | grep -F findings', 'touch found',
         action + 'round -Head "$fixed" -Base "$base" -File "$COPILOT_HOME/wsl-answer"',
       ]),
-      action + 'wait -Wait 30 | grep -F \'"allApprovedCurrentHead":true\'',
+      action + 'wait -Wait 45 | tee verdict2 | grep -F \'"allApprovedCurrentHead":true\'',
       action + 'finish | grep -F \'"outcome":"approved"\'', delivery ? 'touch delivered' : 'touch pr-reviewed',
     ].join(' && ') : reviewing && ['-cancel', '-required', '-denied'].includes(variant)
       ? 'set -o pipefail && ' + reviewStart + ' || touch review-failed' + variant
@@ -131,8 +132,8 @@ export async function checkReviewHosting(ipc, tab, until, visiblePrompt, mode) {
   if (mode === 'cancel' || mode === 'required' || mode === 'denied') return
   const host = await until(view, 'WSL review-meeting skill', 90_000)
   assert.equal(host.hostDesktopTabId, tab.id)
-  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 120_000)
-  console.log('Verified an isolated Windows reviewer joined and agreed to a meeting hosted in WSL.')
+  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Linux reviewer', 120_000)
+  console.log('Verified an isolated Linux reviewer joined and agreed to a meeting hosted in WSL.')
 }
 
 export async function checkMeeting(ipc, tab, until, workdir, coWork) {

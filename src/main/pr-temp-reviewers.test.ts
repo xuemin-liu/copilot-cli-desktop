@@ -58,6 +58,16 @@ const resolvedReviewers = (clis: readonly ReviewerCli[]): ResolvedReviewer[] => 
     : { ...identity, cli, config: {} }
 })
 
+test('the PR registry preserves a Linux worktree path on Windows, including its case', () => {
+  const projectPath = '/home/test/App.worktrees/Fix feature'
+  const { group } = new TempReviewerRegistry().createGroup({
+    hostTabId: 'host', hostSessionId: 'session', profileId: 'p', projectPath, wsl: true, repository: 'one/two',
+    prNumber: 1, prUrl: null, prLabel: 'PR #1', head: HEAD, base: BASE, origin: 'https://github.com/one/two',
+    reviewers: resolvedReviewers(['codex']), allowAll: false,
+  })
+  assert.equal(group.projectPath, projectPath)
+})
+
 test('all temporary modes keep validation and describe evidence, budget and per-attempt reporting', () => {
   for (const mode of ['quick', 'verified', 'deep'] as const) {
     const brief = buildReviewerBrief({

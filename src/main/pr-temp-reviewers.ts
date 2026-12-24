@@ -909,6 +909,8 @@ export class TempReviewerRegistry {
     hostSessionId: string | null
     profileId: string
     projectPath: string
+    /** Already canonical in the session distribution. Windows cannot resolve it. */
+    wsl?: boolean
     repository: string
     prLabel: string
     prNumber: number | null
@@ -998,7 +1000,7 @@ export class TempReviewerRegistry {
       hostSessionId: init.hostSessionId,
       hostKeyHash: hashHostKey(hostKey),
       profileId: init.profileId,
-      projectPath: resolve(init.projectPath),
+      projectPath: init.wsl ? init.projectPath : resolve(init.projectPath),
       repository: init.repository,
       prLabel: init.prLabel,
       prNumber: init.prNumber,

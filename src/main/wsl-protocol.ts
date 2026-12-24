@@ -1,3 +1,6 @@
+import type { DeliveryTarget } from './deliver-pr.js'
+import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
+import type { PrVerificationMode } from './pr-verification.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
@@ -25,7 +28,32 @@ export interface LinuxReviewPin {
   index: string
 }
 
+export interface CodePin {
+  actorId?: number
+  identity: string
+  head: string
+  repository?: string
+  base?: string
+}
+
+export interface LinuxPull {
+  refs?: { head: string; base: string }
+  url: string
+  head: string
+  base: string
+  target?: DeliveryTarget
+  identity?: string
+}
+
+export interface PullCheck {
+  pin: CodePin
+  snapshot: ForgePullEvidenceSnapshot
+  inspection?: Awaited<ReturnType<typeof import('./pr-review-launch.js').inspectReviewCommitAgentConfigs>>
+}
+
 export interface LinuxReviewTurn {
+  mode?: 'meeting' | 'pr'
+  verification?: PrVerificationMode
   kind: 'post' | 'discussion' | 'vote'
   round: number
   post: string
@@ -64,6 +92,7 @@ export interface WslHostPrompt {
 }
 
 export type WslPrAction =
+  | { action: 'before-push'; prompt: WslHostPrompt }
   | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt }
   | { action: 'round'; head: string; base: string; text: string }
   | { action: 'status' | 'finish' | 'stop' }
@@ -101,6 +130,10 @@ export type WslRequest =
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
+  | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry }
+  | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
+  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean }
+  | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
@@ -133,6 +166,9 @@ interface Responses {
   meeting: string
   'meeting-changes': string
   'local-pin': LinuxReviewPin
+  'code-pin': CodePin
+  'pull-check': PullCheck
+  'pull-publish': number
   'reviewer-open': string
   'reviewer-turn': string
   'reviewer-close': null

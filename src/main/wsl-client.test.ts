@@ -525,3 +525,33 @@ test('a private Linux reviewer stays connected between review rounds until expli
   client.close()
   exit(0)
 })
+
+test('Linux publication checks the live reviewer after the forge read and ignores stale requests', async t => {
+  const { child, client, result } = await start('0123456789abcdef')
+  t.after(() => client.close())
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  child.stdin.read()
+  const request = { op: 'pull-publish', actor: '7', body: 'review', pull: { url: 'https://example.org/org/app/pulls/1',
+    head: 'a'.repeat(40), base: 'b'.repeat(40) } } as const
+  await assert.rejects(client.call(request), /authorization/)
+  const frames: unknown[] = []
+  const reader = new FrameReader(value => frames.push(value))
+  child.stdin.on('data', bytes => reader.push(bytes))
+  let active = true
+  const write = client.call(request, undefined, async () => active)
+  await new Promise(resolve => setImmediate(resolve))
+  active = false
+  child.stdout.write(encodeFrame({ event: 'publish', id: 2 }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(frames.at(-1), { id: 2, publishResult: false })
+  child.stdout.write(encodeFrame({ id: 2, error: 'cancelled' }))
+  await assert.rejects(write, /cancelled/)
+  active = true
+  frames.length = 0
+  child.stdout.write(encodeFrame({ event: 'publish', id: 2 }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(frames, [{ id: 2, publishResult: false }])
+})

@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { once } from 'node:events'
+import { access, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { join } from 'node:path'
+import test from 'node:test'
+import { repository } from './test/meeting-repository.js'
+import { linuxForge } from './wsl-forge.js'
+import { LinuxReviewSeat } from './wsl-linux-review.js'
+import { reviewerEnvironment } from './wsl-review-command.js'
+import { exactLinuxPost, linuxVerdict, validLinuxPull } from './wsl-verdict.js'
+import type { CodePin, PullCheck, WslRequest } from './wsl-protocol.js'
+
+const tag = '[Codex CLI]'
+const approval = { verdict: 'approved', summary: 'Checked callers.', findings: [], followUps: [] }
+test('reviewer input cannot choose publication headers, hide findings or inherit forge credentials', () => {
+  const format = (data: unknown) => linuxVerdict(JSON.stringify(data), tag, 'a'.repeat(40), 'b'.repeat(40), 'generation', false)
+  for (const summary of ['🤖 author', 'Approved at anything', 'header\n[Claude Code]', 'Blocking: failure']) {
+    assert.throws(() => format({ ...approval, summary }))
+  }
+  assert.throws(() => format({ ...approval, findings: ['Nit: x'] }))
+  assert.throws(() => format({ ...approval, followUps: ['later'] }))
+  assert.match(format(approval).body, /^Approved at a{40}\n\[Codex CLI\]\nReviewed head: a{40}\nReviewed base: b{40}/)
+  assert.deepEqual(reviewerEnvironment({ GH_TOKEN: 'x', GH_ENTERPRISE_TOKEN: 'x', GITHUB_TOKEN: 'x',
+    GITEA_TOKEN: 'x', GITLAB_TOKEN: 'x', GITEE_TOKEN: 'x', FORGEJO_TOKEN: 'x', PATH: '/bin' }), { PATH: '/bin' })
+})
+
+test('Linux linked delivery, detached meeting history, divergent PR review and verified publication', { skip: process.platform !== 'linux' }, async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const root = repo.folder + '-linked'
+  repo.git('worktree', 'add', '-q', '--detach', root)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args],
+    { cwd: root, encoding: 'utf8' }).trim()
+  const run = (request: WslRequest, authorized = true) => {
+    if (request.op !== 'code-pin' && request.op !== 'pull-check' && request.op !== 'pull-publish') throw Error()
+    return linuxForge(root, repo, request, async () => authorized)
+  }
+  const commit = async (file: string, text: string) => {
+    await writeFile(join(root, file), text + '\n')
+    git('add', file)
+    git('commit', '-qm', text)
+    return git('rev-parse', 'HEAD')
+  }
+  let base = await commit('linked.txt', 'only linked')
+  assert.notEqual(repo.git('rev-parse', 'HEAD').trim(), base)
+  const code = await run({ op: 'code-pin' }) as CodePin
+  assert.equal(code.head, base)
+  const turn = { kind: 'post', post: 'check', round: 1, snapshot: '', replies: '', changes: '+patch' } as const
+  const reviewer = { id: 'seat', cli: 'copilot' } as const
+  async function review(pin: CodePin) {
+    const script = [
+      "const input = require('fs').readFileSync(0, 'utf8')",
+      "const { context, changes } = JSON.parse(input.split('\\n').at(-2))",
+      "if (!context.history.includes('only linked') || changes !== '+patch') process.exit(2)",
+      "if (context.base && (!context.diff.includes('+fix') || context.diff.includes('target-only'))) process.exit(3)",
+      "console.log(context['file:linked.txt'] === 'only linked\\n' ? 'OK' : 'READ [\"linked.txt\"]')",
+      "console.log(input.split('Receipt: ').at(-1))",
+    ].join('\n')
+    const seat = new LinuxReviewSeat(root, repo, async () => ({ cli: 'copilot', program: process.execPath, args: ['-e', script], env: {} }))
+    t.after(() => seat.close())
+    const dir = await seat.request({ op: 'reviewer-open', code: pin, reviewer })
+    assert.ok(typeof dir === 'string')
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), pin.head)
+    assert.equal(execFileSync('git', ['remote'], { cwd: dir, encoding: 'utf8' }), '')
+    assert.equal(await seat.request({ op: 'reviewer-turn', turn: { ...turn, mode: pin.base ? 'pr' : 'meeting' } }), 'OK')
+    await seat.close()
+    await assert.rejects(access(dir))
+  }
+  await review(code)
+  let head = '', occupied = false, authenticated = true
+  const notes: unknown[] = []
+  const user = { id: 7, login: 'fixture' }
+  const project = { id: 1, full_name: 'org/repo' }
+  const target = { repository: project.full_name, base: 'main', head: 'feat/task' }
+  const server = createServer(async (req, res) => {
+    const path = req.url!.split('?')[0]!
+    if (path.endsWith('/info/refs')) return res.end(base + '\trefs/heads/main\n' + (occupied ? head + '\trefs/heads/feat/task\n' : ''))
+    if (path.endsWith('/HEAD')) return res.end('ref: refs/heads/main\n')
+    const json = (value: unknown) => res.end(JSON.stringify(value))
+    if (path === '/api/v1/version') return json({ version: '1.22.0' })
+    if (path === '/swagger.v1.json') return json({ info: { title: 'Gitea API' } })
+    if (path === '/api/v1/user') return json(authenticated ? user : {})
+    if (path.endsWith('/reviews')) return json([])
+    if (path.endsWith('/comments')) {
+      if (req.method === 'POST') {
+        let payload = ''
+        for await (const chunk of req) payload += chunk
+        notes.push({ id: 100, user, body: JSON.parse(payload).body })
+        return res.destroy() // Accepted but response lost.
+      }
+      return json(notes)
+    }
+    return json({ number: 12, state: 'open', user, head: { sha: head, ref: target.head, repo: project },
+      base: { sha: base, ref: target.base, repo: project } })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.close() })
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const origin = 'http://127.0.0.1:' + addr.port
+  const url = origin + '/org/repo'
+  process.env.GITEA_URL = origin
+  process.env.GITEA_TOKEN = 'fixture'
+  git('remote', 'add', 'origin', url + '.git')
+  const planned = await run({ op: 'code-pin', target }) as CodePin
+  assert.equal(planned.actorId, user.id)
+  git('switch', '-qc', target.head)
+  head = await commit('fix.txt', 'fix')
+  const check = { op: 'code-pin', target, beforePush: planned } as const
+  assert.equal((await run(check) as CodePin).head, head)
+  await assert.rejects(run({ ...check, beforePush: { ...planned, actorId: 88 } }), /same Linux forge account/)
+  occupied = true
+  await assert.rejects(run(check))
+  occupied = false
+  git('remote', 'set-url', '--push', 'origin', url + '2.git')
+  await assert.rejects(run(check))
+  git('remote', 'set-url', '--push', 'origin', url + '.git')
+  git('switch', '--detach', '-q', base)
+  base = await commit('other.txt', 'target-only')
+  await assert.rejects(run(check))
+  git('update-ref', 'refs/remotes/origin/main', base)
+  git('update-ref', 'refs/remotes/origin/feat/task', head)
+  const pull = { url: url + '/pulls/12', head, base, identity: planned.identity, target }
+  const inspect = { op: 'pull-check', pull, inspect: true } as const
+  const checked = await run(inspect) as PullCheck
+  assert.ok(validLinuxPull(pull, checked))
+  await review(checked.pin)
+  await assert.rejects(run({ ...inspect, pull: { ...pull, url: url + '2/pulls/12' } }))
+  await assert.rejects(run({ ...inspect, pull: { ...pull, head: base } }))
+  authenticated = false
+  await assert.rejects(run(inspect), /Sign in/)
+  authenticated = true
+  const { body } = linuxVerdict(JSON.stringify(approval), tag, head, base, 'unique', false)
+  const publish = { op: 'pull-publish', pull, body, actor: '7' } as const
+  await assert.rejects(run({ ...publish, pull: { url: pull.url, head, base, refs: { head: target.head, base: 'retargeted' } } }), /identity/)
+  await assert.rejects(run(publish, false), /cancelled/)
+  assert.equal(notes.length, 0)
+  assert.equal(await run(publish), 100)
+  assert.equal(notes.length, 1)
+  const { snapshot } = await run(inspect) as PullCheck
+  assert.equal(exactLinuxPost(snapshot, 100, body), true)
+  snapshot.items[0]!.body += 'edited'
+  assert.equal(exactLinuxPost(snapshot, 100, body), false)
+  assert.equal(exactLinuxPost(checked.snapshot, 100, body), false)
+})

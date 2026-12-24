@@ -897,6 +897,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
           async startWslReviewer(profileId, tabId, snapshot) {
+            let openReviewer;
+            if (!snapshot) wsl.reviewer = () => ({
+              call: async request => {
+                if (request.op === 'reviewer-open') return new Promise(resolve => { openReviewer = () => resolve('/tmp/copilot-local-review-abcdef') });
+                if (request.op === 'reviewer-close') openReviewer?.();
+                return 'reviewed';
+              }, close() {},
+            });
             if (snapshot) wsl.reviewer = (_target, disconnected) => ({
               call: async () => { disconnected(); throw new Error('Install Linux Node.js in Ubuntu.') },
               close: disconnected,
@@ -915,10 +923,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return {
               id: group.id, close: () => relay.close(),
               state: () => ({ stage: group.stage, lifecycle: seat.lifecycle, tabId: seat.tabId, error: seat.error, notice: group.notice }),
-              join() {
-                if (!meetingReviewers.markJoined(seat, seat.generation)) throw new Error('Reviewer did not join');
-                settleMeetingReviewerGate(group);
-              },
+              join() { openReviewer() },
             };
           },
           reviewerTrust: async (prompt, active) => {
@@ -9337,8 +9342,11 @@ test('clearing manual grants leaves configured WSL reviewers running before and 
     const tabId = await h.createWslCopilot(project.id)
     const review = await h.startWslReviewer(project.id, tabId)
     try {
-      await waitFor(review.state, s => !!s.tabId && s.lifecycle === 'starting', 'Copilot reviewer started')
-      if (joined) review.join()
+      await waitFor(review.state, s => s.stage === 'starting' && s.lifecycle === 'starting', 'Linux reviewer started')
+      if (joined) {
+        review.join()
+        await waitFor(review.state, s => s.lifecycle === 'joined', 'Linux reviewer joined')
+      }
       const before = review.state()
       await h.requestSettings('desktop-settings:clear-meeting-permissions')
       assert.deepEqual(review.state(), before)
@@ -9426,7 +9434,7 @@ test('configured WSL reviews share source, later changes and selected files with
     let worktrees = [feature]
     h.stubWsl((_id, request) => {
       if (request.op === 'local-pin') return { head, identity: 'f'.repeat(64), index: 'b'.repeat(64) }
-      if (request.op === 'review-revision') return revision
+      if (request.op === 'code-pin') return { head: revision.head, identity: 'f'.repeat(64) }
       if (request.op === 'worktrees') return worktrees
       throw new Error('Unexpected Linux operation')
     }, path => path)
@@ -9458,7 +9466,7 @@ test('configured WSL reviews share source, later changes and selected files with
     await assert.rejects(tree.changes(undefined, local.localReview), /worktree/)
     revision = { repository: repository + 'Other', head }
     assert.equal(await host.approve(local, live), true, 'local approval is independent of Windows and the origin')
-    assert.notEqual(await host.approve({ ...start, requireCode: true }, live), true)
+    assert.equal(await host.approve({ ...start, requireCode: true }, live), true, 'ordinary reviews pin Linux HEAD independently of origin')
     assert.equal(await host.approve(start, live), true)
     assert.equal(host.reviewConsent!(start)?.share, true)
     assert.equal(prompts.length, 0)

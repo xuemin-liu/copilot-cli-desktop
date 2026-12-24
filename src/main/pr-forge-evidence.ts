@@ -7,6 +7,11 @@ import { join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
 import { githubCliApi } from './workflow-github.js'
 
+// Set only in the dedicated Linux workspace process. Never resolve credentials
+// in an untrusted checkout or use Windows executables from the interop PATH.
+let linuxTools: { git: string; gh: string | null } | undefined
+export function setLinuxForgeTools(tools: NonNullable<typeof linuxTools>): void { linuxTools = tools }
+
 const SHA_RE = /^[0-9a-f]{40,64}$/i
 const EXPLICIT_APPROVAL_FIRST_LINE_RE = /^Approved at ([0-9a-f]{40,64})(?:\b|$)/i
 const REVIEWED_BASE_RE = /\bReviewed base:\s*([0-9a-f]{40,64})\b/i
@@ -265,7 +270,7 @@ async function readHostBoundGitCredentials(
       resolveOut(val)
     }
     const child = execFile(
-      'git',
+      linuxTools?.git ?? 'git',
       ['credential', 'fill'],
       {
         cwd,
@@ -368,7 +373,7 @@ function readOriginBoundEnvCredentials(
   return {}
 }
 
-async function readCredentialsViaGit(
+export async function readCredentialsViaGit(
   runner: GitRunner | null,
   cwd: string,
   endpoint: Pick<ParsedForgeEndpoint, 'forge' | 'protocol' | 'host' | 'hostname' | 'httpOrigin'>,
@@ -637,10 +642,10 @@ function checkGhEnterpriseAuth(hostname: string, protocol: 'http' | 'https' = 'h
       resolveAuth(ok)
     }
     const child = execFile(
-      'gh',
+      linuxTools ? linuxTools.gh ?? '/nonexistent/gh' : 'gh',
       ['auth', 'status', '--hostname', hostname],
       {
-        env: ghEnterpriseChildEnv(hostname),
+        ...(linuxTools ? { cwd: '/' } : {}), env: ghEnterpriseChildEnv(hostname),
         windowsHide: true,
         timeout: 6_000,
       },
@@ -668,7 +673,8 @@ export function ghPagedItems(value: unknown): unknown[] {
 
 async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
   const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
-  const { stdout } = await runGithubRead('gh', args, {
+  const { stdout } = await runGithubRead(linuxTools ? linuxTools.gh ?? '/nonexistent/gh' : 'gh', args, {
+    ...(linuxTools ? { cwd: '/' } : {}),
     env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, closeStdin: true,
   }).catch((error: ExecException) => { throw new Error(String(error.stderr || error.message).trim()) })
   const parsed = stdout.trim() ? JSON.parse(stdout) : null
@@ -760,6 +766,14 @@ export async function isVerifiedGitea(endpoint: ParsedForgeEndpoint, projectCwd:
   return typeof node?.software?.name === 'string' && node.software.name.toLowerCase() === 'gitea'
 }
 
+export async function linuxDeliveryActor(endpoint: ParsedForgeEndpoint & { forge: SupportedForge }, runner: GitRunner) {
+  const user = (endpoint.forge === 'github'
+    ? await runGhEnterpriseJson(endpoint.hostname, 'user')
+    : await safeForgeGetJson(endpoint.httpOrigin, endpoint.forge === 'gitee' ? '/api/v5/user' : '/api/v1/user',
+      await readCredentialsViaGit(runner, '/', endpoint))) as { id?: number } | null
+  return user?.id && Number.isSafeInteger(user.id) && user.id > 0 ? user.id : null
+}
+
 function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
   const ms = Date.parse(raw)
@@ -792,7 +806,7 @@ export async function fetchForgePullEvidence(options: {
 
   // Optional deterministic test override hook for local offline Electron E2E runs (`COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE`).
   const testEvidenceFile = process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE
-  if (testEvidenceFile) {
+  if (!linuxTools && testEvidenceFile) {
     const { readFile } = await import('node:fs/promises')
     const raw = JSON.parse(await readFile(testEvidenceFile, 'utf8')) as ForgePullEvidenceSnapshot
     return raw
@@ -805,7 +819,8 @@ export async function fetchForgePullEvidence(options: {
     let reviewsRaw: unknown[]
     let inlineRaw: unknown[]
     let issueRaw: unknown[]
-    if (endpoint.hostname === 'github.com') {
+    if (linuxTools && !linuxTools.gh) throw new Error('Missing Linux gh.')
+    if (endpoint.hostname === 'github.com' && !linuxTools) {
       const api = await githubCliApi(userDataDir)
       ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all([
         api(root) as Promise<Record<string, unknown>>,
@@ -1077,6 +1092,11 @@ export async function fetchForgePullEvidence(options: {
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,
     actorLogin: meRaw?.username ?? null,
+    ...(linuxTools ? { pull: {
+      number: Number(mrRaw.iid), authorId: null,
+      headRef: String(mrRaw.source_branch ?? ''), baseRef: String(mrRaw.target_branch ?? ''),
+      headRepo: endpoint.repoPath, baseRepo: endpoint.repoPath,
+    } } : {}),
     items,
   }
 }
