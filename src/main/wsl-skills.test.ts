@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { PR_WORKFLOW_SKILL_NAMES, bundledSkillProblem } from './bundled-skills.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { cliSkillsLocations } from './pr-workflow-skills.js'
-import { installWslSkills, readWslSkillBundle } from './wsl-skills.js'
+import { bundledGuideHash, installedGuideHash, installWslSkills, readWslSkillBundle } from './wsl-skills.js'
 import { encodeFrame } from './wsl-protocol.js'
 
 const bundle = () => readWslSkillBundle(resolve('resources', 'pr-workflows'), false)
@@ -54,6 +54,24 @@ test('each Linux CLI gets its own native tools, state and discoverable guides', 
       cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' },
     })
     assert.match(stdout, /name: deliver-pr/)
+  }
+})
+
+test('the installed review guide is compared by content, and a missing, edited or linked one never matches', linux, async t => {
+  const home = await fixture(t)
+  const skills = await bundle(), expected = bundledGuideHash(skills, 'review-pr')
+  for (const cli of SESSION_CLIS) {
+    assert.equal(await installedGuideHash(cli, 'review-pr', {}, home), null)
+    await installWslSkills(cli, skills, {}, home)
+    assert.equal(await installedGuideHash(cli, 'review-pr', {}, home), expected)
+    const file = join(cliSkillsLocations(cli, {}, home).skillsDir, 'review-pr', 'SKILL.md')
+    const text = await readFile(file, 'utf8')
+    await writeFile(file, text + 'mine')
+    assert.notEqual(await installedGuideHash(cli, 'review-pr', {}, home), expected)
+    await rm(file)
+    await writeFile(join(home, 'copy.md'), text)
+    await symlink(join(home, 'copy.md'), file)
+    assert.equal(await installedGuideHash(cli, 'review-pr', {}, home), null)
   }
 })
 
