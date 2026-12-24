@@ -83,7 +83,8 @@ function serve() {
     console.log(JSON.stringify({ prompt: content.slice(0, 20_000), tools: (request.tools ?? []).map(t => t.function?.name) }))
     if (asked++ || !request.tools?.some(t => t.function?.name === 'bash')) return undefined
     return { role: 'assistant', content: null, tool_calls: [{ id: 'review-1', type: 'function', function: { name: 'bash',
-      arguments: JSON.stringify({ command: 'gh pr view 1 --repo owner/repo --json headRefOid', description: 'Read the pull request' }) } }] }
+      // Some CLI versions run a command that only reads without asking, so this one writes.
+      arguments: JSON.stringify({ command: 'touch review-check.txt', description: 'Write a file' }) } }] }
   } })
   model.listen(0, '127.0.0.1', () => console.log(model.address().port))
   process.stdin.resume().once('end', () => { model.closeAllConnections(); model.close() })
@@ -116,10 +117,10 @@ if (!process.versions.electron) {
     const listening = await until(() => /^(\d+)\n/.exec(heard)?.[1], 'the loopback model')
     const child = spawn(electron, [fileURLToPath(import.meta.url), name, directory, base, listening, ...(trusted ? ['--trusted'] : [])], { env: { ...env, WSL_RULE_MAIN: main }, stdio: 'inherit', windowsHide: true })
     const timer = setTimeout(() => { console.error('Timed out'); child.kill() }, 240_000)
-    try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, 'the app') }
-    finally { clearTimeout(timer) }
+    const code = await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }).finally(() => clearTimeout(timer))
     const requests = heard.split('\n').slice(1).filter(Boolean).map(line => JSON.parse(line))
     await writeFile(join(directory, 'model-requests.json'), JSON.stringify(requests, null, 2))
+    assert.equal(code, 0, 'the app failed. Evidence: ' + directory)
     assert.ok(requests.length, 'the review prompt reached the model')
     assert.match(requests[0].prompt, /once, at its current head\. A Desktop automation rule started this/)
     console.log('Verified: the model received the review prompt; the skill text was ' + (/Review a pull request|## /.test(requests[0].prompt) ? 'expanded with it' : 'NOT part of that message'))
@@ -261,7 +262,11 @@ if (!process.versions.electron) {
   }
   void run().catch(async error => {
     console.error(error)
-    if (win) await capture('failure').catch(() => {})
+    if (win) {
+      await capture('failure').catch(() => {})
+      const tab = await ipc('getState').then(state => state.tabs.find(t => t.wslWorktree)).catch(() => null)
+      if (tab) await ipc('getTabBacklog', tab.id).then(text => writeFile(join(workdir, 'terminal-raw.txt'), text)).catch(() => {})
+    }
     app.exit(1)
   })
 }
