@@ -11,6 +11,8 @@ import {
 export interface WindowsStoreProbe {
   cli: 'codex' | 'antigravity'
   root: string
+  /** Antigravity only: the folder of its per-session presence locks. */
+  presenceRoot?: string
   pid: number
 }
 
@@ -40,6 +42,7 @@ export function windowsOwnedStoreIds(
   pid: number,
   signal?: AbortSignal,
   onDiagnostic?: (reason: WindowsOwnershipDiagnosticReason) => void,
+  presenceRoot?: string,
 ): Promise<string[] | null> {
   if (shutdown.signal.aborted || signal?.aborted) return Promise.resolve(null)
   if (queued >= MAX_QUEUED_PROBES) {
@@ -67,7 +70,7 @@ export function windowsOwnedStoreIds(
     queue = queue.then(async () => {
       try {
         if (stop.aborted) return cancel()
-        const outcome = await probe({ cli, root, pid }, stop)
+        const outcome = await probe({ cli, root, pid, ...(presenceRoot ? { presenceRoot } : {}) }, stop)
         settle(outcome.ids, outcome.reason)
       } finally {
         queued--

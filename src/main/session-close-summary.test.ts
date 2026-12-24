@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -467,6 +467,136 @@ test('Windows ownership paths accept canonical DOS and UNC stores but reject unr
   assert.equal(storedId('codex', '\\\\server\\share\\sessions', '\\\\?\\UNC\\server\\share\\sessions\\' + rollout, 'win32'), id)
   assert.equal(storedId('antigravity', root, '\\\\?\\C:\\Users\\Example\\sessions\\' + id + '.DB', 'win32'), id)
   assert.equal(storedId('antigravity', root, root + '\\' + id + '.db-wal', 'win32'), null)
+})
+
+test('Antigravity presence locks are identified only directly inside their own folder', () => {
+  const root = 'C:\\Users\\Example\\.gemini\\antigravity-cli\\presence'
+  assert.equal(storedId('antigravity-presence', root, '\\\\?\\c:\\users\\example\\.gemini\\antigravity-cli\\PRESENCE\\' + id.toUpperCase() + '.LOCK', 'win32'), id)
+  assert.equal(storedId('antigravity-presence', '\\\\server\\share\\presence', '\\\\?\\UNC\\server\\share\\presence\\' + id + '.lock', 'win32'), id)
+  for (const file of [root + '\\' + id + '.db', root + '\\nested\\' + id + '.lock', root + '\\' + id + '.lock-journal',
+    root + '\\not-a-session.lock', 'C:\\Users\\Example\\.gemini\\antigravity-cli\\' + id + '.lock']) {
+    assert.equal(storedId('antigravity-presence', root, file, 'win32'), null, file)
+  }
+  // Conversation stores never accept a lock, and locks never a store.
+  assert.equal(storedId('antigravity', root, root + '\\' + id + '.lock', 'win32'), null)
+  // POSIX names are case-sensitive and use POSIX path rules on every host.
+  assert.equal(storedId('antigravity-presence', '/home/u/ag/presence', '/home/u/ag/presence/' + id + '.lock', 'linux'), id)
+  assert.equal(storedId('antigravity-presence', '/Home/u/ag/presence', '/home/u/ag/presence/' + id + '.lock', 'linux'), null)
+  assert.equal(storedId('antigravity-presence', '/home/u/ag/presence', '/home/u/ag/presence/' + id + '.LOCK', 'darwin'), null)
+  assert.equal(storedId('antigravity', '/home/u/ag/conversations', '/home/u/ag/conversations/' + id + '.pb', 'linux'), id)
+  assert.equal(storedId('antigravity', '/home/u/ag/conversations', '/home/u/ag/conversations/' + id + '.db-shm', 'linux'), null)
+})
+
+test('Antigravity ownership uses the presence lock of the session each process is in', {
+  skip: !['linux', 'darwin', 'win32'].includes(process.platform),
+}, async t => {
+  const other = '22345678-1234-4234-8234-123456789012'
+  const base = await mkdtemp(join(tmpdir(), 'summary-presence-owner-'))
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const done = once(child, 'exit')
+      child.kill()
+      await done
+    }))
+    await rm(base, { recursive: true, force: true })
+  })
+  // Holds each `mode path` pair open; with `spawn`, starts one such holder per remaining group instead.
+  const holder = [
+    'const fs = require("node:fs")',
+    'const cp = require("node:child_process")',
+    'const args = process.argv.slice(1)',
+    'if (args[0] === "spawn") {',
+    '  let ready = 0',
+    '  const groups = args.slice(1).map(group => JSON.parse(group))',
+    '  for (const group of groups) {',
+    '    const child = cp.spawn(process.execPath, ["-e", process.env.HOLDER, ...group], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true })',
+    '    child.stdout.once("data", () => { if (++ready === groups.length) process.stdout.write("ready") })',
+    '    process.on("exit", () => child.kill())',
+    '  }',
+    '} else {',
+    '  for (let i = 0; i < args.length; i += 2) fs.openSync(args[i + 1], args[i])',
+    '  process.stdout.write("ready")',
+    '}',
+    'process.stdin.on("end", () => process.exit())',
+    'process.stdin.resume()',
+    'setInterval(() => {}, 1000)',
+  ].join('\n')
+  const start = async (...args: string[]): Promise<number> => {
+    const child = spawn(process.execPath, ['-e', holder, ...args], {
+      stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, env: { ...process.env, HOLDER: holder },
+    })
+    children.push(child)
+    await Promise.race([
+      once(child.stdout!, 'data'),
+      once(child, 'exit').then(() => { throw new Error('Ownership fixture exited before holding its files') }),
+    ])
+    return child.pid!
+  }
+  const store = async (name: string, folders: { conversations?: boolean; presence?: boolean } = { conversations: true, presence: true }) => {
+    const home = join(base, name)
+    const root = join(home, 'antigravity-cli')
+    const db = (session: string) => join(root, 'conversations', session + '.db')
+    const lock = (session: string) => join(root, 'presence', session + '.lock')
+    if (folders.conversations) await mkdir(join(root, 'conversations'), { recursive: true })
+    if (folders.presence) await mkdir(join(root, 'presence'), { recursive: true })
+    for (const session of [id, other]) {
+      if (folders.conversations) await writeFile(db(session), '')
+      if (folders.presence) await writeFile(lock(session), '')
+    }
+    return { env: { ANTIGRAVITY_GEMINI_DIR: home }, root, db, lock }
+  }
+  const verify = async (env: NodeJS.ProcessEnv, pid: number, session = id): Promise<[boolean, string | undefined]> => {
+    const reasons: string[] = []
+    const owns = await ownsDiscoveredCloseSummary('antigravity', session, pid, env, undefined, reason => reasons.push(reason))
+    return [owns, reasons[0]]
+  }
+
+  const { env, db, lock } = await store('both')
+  // The conversation store closes for a moment at each turn; the presence lock alone still proves the session.
+  assert.deepEqual(await verify(env, await start('r+', lock(id))), [true, undefined])
+  assert.deepEqual(await verify(env, await start('r', lock(id))), [false, 'no-store-handle'])
+  assert.deepEqual(await verify(env, await start('r+', db(id), 'r+', lock(id))), [true, undefined])
+  // An in-process subagent keeps its own store open but has no presence lock.
+  const subagent = await start('r+', db(id), 'r+', lock(id), 'r+', db(other))
+  assert.deepEqual(await verify(env, subagent), [true, undefined])
+  assert.deepEqual(await verify(env, subagent, other), [false, 'store-id-mismatch'])
+  assert.deepEqual(await verify(env, await start('r+', lock(id), 'r+', lock(other))), [false, 'multiple-store-handles'])
+  assert.deepEqual(await verify(env, await start('r+', lock(other))), [false, 'store-id-mismatch'])
+  assert.deepEqual(await verify(env, await start('r+', db(id), 'r', lock(other))), [true, undefined])
+  // A lock in one child cannot hide another child's store from a handle-free launcher.
+  const split = await start('spawn', JSON.stringify(['r+', lock(id)]), JSON.stringify(['r+', db(other)]))
+  assert.deepEqual(await verify(env, split), [false, 'multiple-store-handles'])
+  assert.deepEqual(await verify(env, await start('spawn', JSON.stringify(['r+', lock(id)]))), [true, undefined])
+
+  const locked = await start('r+', lock(id))
+  const program = { command: 'unused', prefixArgs: [], version: null, cwd: base, env }
+  await checkSourceOwner({ cli: 'antigravity', id, pid: locked }, program)
+  await assert.rejects(checkSourceOwner({ cli: 'antigravity', id: other, pid: locked }, program), /verify/)
+
+  // Older CLIs have no presence folder; a fresh store can have no conversations folder yet.
+  const old = await store('no-presence', { conversations: true })
+  assert.deepEqual(await verify(old.env, await start('r+', old.db(id))), [true, undefined])
+  const fresh = await store('no-conversations', { presence: true })
+  assert.deepEqual(await verify(fresh.env, await start('r+', fresh.lock(id))), [true, undefined])
+  const empty = await store('neither', {})
+  assert.deepEqual(await verify(empty.env, await start('r+', db(id))), [false, 'root-resolve-failed'])
+
+  // A linked conversations folder still matches its stores.
+  const linked = await store('linked', { presence: true })
+  const target = join(base, 'linked-target')
+  await mkdir(target)
+  await writeFile(join(target, id + '.db'), '')
+  await symlink(target, join(linked.root, 'conversations'), process.platform === 'win32' ? 'junction' : 'dir')
+  assert.deepEqual(await verify(linked.env, await start('r+', linked.db(id))), [true, undefined])
+
+  if (process.platform !== 'win32') {
+    // A presence folder that exists but cannot be resolved must not fall back to stores alone.
+    const loop = await store('unresolvable', { conversations: true })
+    await symlink(join(loop.root, 'presence'), join(loop.root, 'presence'))
+    assert.deepEqual(await verify(loop.env, await start('r+', loop.db(id))), [false, 'root-resolve-failed'])
+  }
 })
 
 test('Copilot sends conversation only to the worker with the verified account, policy, tools and model', async t => {
