@@ -1140,18 +1140,21 @@ function wslFolderActivity(profileId: string): boolean {
 
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
+const wslGitShutdown = new AbortController()
 const wsl = new WslWorkspaces({
   sessionWorktrees: id => wslSessionWorktrees(id),
-  discard: {
+  gitHost: {
     idle: id => !shuttingDown() && !wslFolderActivity(id),
-    confirm: async (sender, message, detail, signal) => {
+    confirm: async (sender, message, detail, requestSignal, kind) => {
+      const signal = AbortSignal.any([requestSignal, wslGitShutdown.signal])
+      const switching = kind === 'switch'
       const owner = shellWindowByContentsId(sender)
-      if (!owner || owner.isDestroyed() || signal.aborted) return false
+      if (shuttingDown() || !owner || owner.isDestroyed() || signal.aborted) return false
       const answer = await dialog.showMessageBox(owner, {
-        type: 'warning', buttons: ['Discard', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
-        title: 'Discard WSL changes', message, detail, signal,
+        type: switching ? 'question' : 'warning', buttons: [switching ? 'Switch branch' : 'Discard', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
+        title: switching ? 'Switch WSL branch' : 'Discard WSL changes', message, detail, signal,
       })
-      return answer.response === 0 && !signal.aborted && !owner.isDestroyed() && shellWindowByContentsId(sender) === owner
+      return answer.response === 0 && !shuttingDown() && !signal.aborted && !owner.isDestroyed() && shellWindowByContentsId(sender) === owner
     },
   },
   userData: () => app.getPath('userData'),
@@ -19436,6 +19439,7 @@ app.on('before-quit', (event) => {
   codexStartupUpdateAbort.abort()
   // Stop the Git panel first: it aborts every git process it started and refuses new ones.
   gitServiceStopped = true
+  wslGitShutdown.abort()
   void gitService?.dispose()
   // Codex and Antigravity may need a final store scan while stopping their PTYs.
   if (!managedTabs.size) wsl.dispose()

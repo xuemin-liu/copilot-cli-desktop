@@ -79,6 +79,10 @@ export interface GitServiceOptions {
   worktreeGithubApi?(signal: AbortSignal): Promise<GithubApi>
   /** Ask the person in a native window. Without it, anything that needs a confirmation is refused. */
   confirm?(profileId: string, request: GitConfirmRequest, subscriberId?: number): Promise<boolean>
+  /** WSL builds the dialog on the host from the original request and these verified fields. */
+  confirmSwitch?(prompt: { repo: string; from: string | null; to: string; changes: number }, signal: AbortSignal): Promise<boolean>
+  /** A remote request can be cancelled even before it reaches the write queue. */
+  writeSignal?(): AbortSignal | undefined
   /** A folder the app owns, where a copy of each tracked file is saved before its changes are discarded. Without it none can be. */
   snapshotDirectory?: string
   /** Move a file or folder to the Recycle Bin. Without it no untracked item can be discarded. */
@@ -933,7 +937,9 @@ export class GitService {
    * reopened), the two must not write to the same repository at once. */
   private enqueueWrite(repo: RepoRuntime, task: (signal: AbortSignal) => Promise<GitOperationResult>): Promise<GitOperationResult> {
     if (this.disposed) return Promise.reject(new Error('The git service has stopped'))
+    const request = this.options.writeSignal?.()
     const run = async (): Promise<GitOperationResult> => {
+      if (this.disposed || request?.aborted) return this.outcome({ ok: false, reason: 'cancelled', message: 'Cancelled.' })
       const resolver = this.options.resolverFor?.(repo.discovered.root)
       if (resolver?.working) {
         return this.outcome({ ok: false, reason: 'agent-working', message: `Copilot is working on this repository in "${resolver.title}". Wait for it to finish.`, status: repo.statusView })
@@ -941,7 +947,8 @@ export class GitService {
       const controller = new AbortController()
       repo.writeAbort = controller
       this.writeControllers.add(controller)
-      try { return await task(controller.signal) } finally {
+      const signal = request ? AbortSignal.any([controller.signal, request]) : controller.signal
+      try { return await task(signal) } finally {
         this.writeControllers.delete(controller)
         if (repo.writeAbort === controller) repo.writeAbort = null
       }
@@ -1596,15 +1603,17 @@ export class GitService {
         if (target.current) return refused('failed', `You are already on "${name}".`)
         const working = await this.options.sessionActivity?.(profileId)
         if (working?.busy) return refused('agent-working', `${working.detail}. Switching branches rewrites files under it. Wait for it to finish, then switch.`)
-        if (!this.options.confirm) return refused('failed', 'Switching branches needs a confirmation window, which is not available.')
+        if (!this.options.confirmSwitch && !this.options.confirm) return refused('failed', 'Switching branches needs a confirmation window, which is not available.')
         const changes = repo.statusView?.totalEntries ?? 0
-        const confirmed = await this.options.confirm(profileId, {
-          title: `Switch to "${name}"?`,
-          detail: `${repo.discovered.relativePath === '.' ? 'This repository' : repo.discovered.relativePath} will move from "${branch.head ?? 'a detached commit'}" to "${name}", and the files in your folder will change to match it.\n\n`
-            + (changes > 0 ? `${changes} uncommitted change${changes === 1 ? '' : 's'} stay in your folder. If any of them would be overwritten, Git refuses and nothing is changed.` : 'There are no uncommitted changes.'),
-          confirmLabel: 'Switch branch',
-        }, subscriberId)
-        if (!confirmed) return this.outcome({ ok: false, reason: 'cancelled', message: 'Not switched.', status: repo.statusView })
+        const confirmed = this.options.confirmSwitch
+          ? await this.options.confirmSwitch({ repo: root, from: branch.detached ? null : branch.head, to: name, changes }, signal)
+          : await this.options.confirm!(profileId, {
+            title: `Switch to "${name}"?`,
+            detail: `${repo.discovered.relativePath === '.' ? 'This repository' : repo.discovered.relativePath} will move from "${branch.head ?? 'a detached commit'}" to "${name}", and the files in your folder will change to match it.\n\n`
+              + (changes > 0 ? `${changes} uncommitted change${changes === 1 ? '' : 's'} stay in your folder. If any of them would be overwritten, Git refuses and nothing is changed.` : 'There are no uncommitted changes.'),
+            confirmLabel: 'Switch branch',
+          }, subscriberId)
+        if (!confirmed || signal.aborted) return this.outcome({ ok: false, reason: 'cancelled', message: 'Not switched.', status: repo.statusView })
       }
 
       const emit = this.emitter(subscriberId, profileId, repoId, 'switch')

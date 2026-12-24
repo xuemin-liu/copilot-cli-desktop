@@ -88,6 +88,19 @@ parent and author, and the history is no longer.
 
 ## Fetch, pull and push
 
+In a WSL workspace the panel runs Git in the selected distribution, in the repository or linked worktree
+shown in the header. Fetch, pull, push, publish, branch changes and amend use that distribution’s Git
+configuration and repository approvals. Set up noninteractive credentials there. If Git needs you to
+sign in or accept an SSH host key, do that in the distribution’s terminal, then retry.
+If Desktop loses contact during a write, rescan and check the local and remote branches before retrying.
+Cancelling a push cannot undo changes already accepted by the remote.
+
+Switching branches opens a confirmation in Desktop and checks again for active sessions before changing
+files. Git refuses to switch to a branch checked out in another worktree. To resolve a failed pull or
+merge conflict with a writable WSL Copilot session, open the docked panel and choose **Add resolution
+request to prompt**. Review and send the request yourself. Desktop does not lock the repository during
+this manual task. Wait for Copilot to finish and check the result before pushing.
+
 Under the branch name are **Fetch**, **Pull** and **Push**. Expand **Live Git output** beside these controls to follow a running command. **Cancel** stops the whole process tree. Two minutes is the limit.
 
 - **Fetch** updates the remote-tracking branches from the branch's remote (or `origin`, or the only remote). It changes no file in

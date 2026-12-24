@@ -71,7 +71,7 @@ function isWrite(request: WslRequest): boolean {
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
  * GitService deliberately distinguishes a pending include from the same settings after following it. */
 export function permitsWslApproval(request: GitRequest, action: TrustAction, hash: string): boolean {
-  if (action === 'approveHooks') return (request.channel === 'commit' && request.args[4] === hash)
+  if (action === 'approveHooks') return ((request.channel === 'commit' || request.channel === 'amend') && request.args[4] === hash)
     || (request.channel === 'commit-selected' && request.args[5] === hash)
   if (request.channel !== 'trust') return false
   const expected = request.args[2]
@@ -79,14 +79,18 @@ export function permitsWslApproval(request: GitRequest, action: TrustAction, has
     || ((action === 'trust' || action === 'approveIncludes') && expected === heldIncludesHash(hash))
 }
 
-export interface WslDiscardHost {
+export interface WslGitHost {
   idle(profileId: string): boolean
-  confirm(sender: number, message: string, detail: string, signal: AbortSignal): Promise<boolean>
+  confirm(sender: number, message: string, detail: string, signal: AbortSignal, kind: 'switch' | 'discard'): Promise<boolean>
 }
 
 // File names on Linux can include line breaks, terminal controls and bidi overrides.
+function escapeName(path: string): string {
+  return path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => '\\u{' + ch.codePointAt(0)!.toString(16) + '}')
+}
+
 function displayName(path: string): string {
-  const escaped = path.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => '\\u{' + ch.codePointAt(0)!.toString(16) + '}')
+  const escaped = escapeName(path)
   return escaped.length > 240 ? escaped.slice(0, 110) + '…' + escaped.slice(-120) : escaped
 }
 
@@ -104,8 +108,24 @@ function discardDetail(value: unknown, repo: string, count: number): string | nu
     + 'Recovery copies stay in ~/' + WSL_RECOVERY + ' in this WSL distribution until you remove them.'
 }
 
+function switchPrompt(value: unknown, repo: string, args: unknown[], distro: string) {
+  const expected = args[4]
+  if (args[2] !== 'switch' || !expected || typeof expected !== 'object' || !('branch' in expected)
+    || !value || typeof value !== 'object' || !('repo' in value) || value.repo !== repo
+    || !('from' in value) || !('to' in value) || !('changes' in value)) return null
+  const { from, to, changes } = value
+  const branch = (name: unknown): name is string => typeof name === 'string' && name.length > 0 && name.length <= 255
+  if (!branch(to) || to !== args[3] || (from !== null && !branch(from)) || from !== expected.branch
+    || typeof changes !== 'number' || !Number.isSafeInteger(changes) || changes < 0) return null
+  return {
+    message: `Switch to “${escapeName(to)}” in ${escapeName(distro)}?`,
+    detail: `${escapeName(repo)} will move from ${from === null ? 'a detached commit' : '“' + escapeName(from) + '”'}. The files in this folder will change to match the new branch.\n\n`
+      + (changes ? `Git keeps your ${changes} uncommitted change${changes === 1 ? '' : 's'} and refuses to switch if any would be overwritten.` : 'There are no uncommitted changes.'),
+  }
+}
+
 interface Pending {
-  discard?: { subscription: symbol; controller: AbortController; prompted: boolean }
+  confirmation?: { subscription: symbol; controller: AbortController; prompted: boolean }
   resolve(value: unknown): void
   reject(error: Error): void
   timer: NodeJS.Timeout
@@ -118,7 +138,7 @@ export interface WslRelayEndpoint {
 }
 
 interface ClientOptions {
-  discard?: WslDiscardHost
+  gitHost?: WslGitHost
   trust?: GitTrustStore
   relay?: WslRelayEndpoint
   notify?(sender: number, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
@@ -176,6 +196,10 @@ export class WslClient {
     return new Error('WSL disconnected. Reopen the tab to reconnect.')
   }
 
+  protected workerLaunch(bytes: number) {
+    return wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bytes), this.profileId, this.target.root])
+  }
+
   protected async prepareWorker() {
     const [, bundle] = await Promise.all([
       checkDistribution(this.target),
@@ -183,7 +207,7 @@ export class WslClient {
         .catch(() => { throw new Error('Could not read the bundled WSL workspace helper. Reinstall Desktop and try again.') }),
     ])
     if (bundle.length > 4 * 1024 * 1024) throw new Error('WSL workspace helper exceeds its size limit.')
-    const launch = wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bundle.length), this.profileId, this.target.root])
+    const launch = this.workerLaunch(bundle.length)
     return { bundle, spawnWorker: () => spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true, shell: false }) }
   }
 
@@ -285,7 +309,7 @@ export class WslClient {
       void this.answerRelay(this.options.relay, id, message.request)
       return
     }
-    if (event === 'discard') { void this.checkDiscard(message); return }
+    if (event === 'git-check') { void this.checkGitWrite(message); return }
     if (event === 'approval') { void this.approval(message); return }
     if (event === 'changed' || event === 'progress') {
       if (typeof sender === 'number' && this.subscriptions.has(sender)) {
@@ -302,7 +326,7 @@ export class WslClient {
     }
     clearTimeout(pending.timer)
     this.pending.delete(id as number)
-    pending.discard?.controller.abort()
+    pending.confirmation?.controller.abort()
     if (typeof error === 'string') pending.reject(new Error(error))
     else {
       if (pending.request.op === 'git') this.rememberRepositories(result)
@@ -344,15 +368,15 @@ export class WslClient {
     this.child?.stdin.write(encodeFrame({ id, relayResult }))
   }
 
-  private async checkDiscard({ id, check, prompt }: Record<string, unknown>): Promise<void> {
+  private async checkGitWrite({ id, check, prompt }: Record<string, unknown>): Promise<void> {
     if (typeof id !== 'number' || typeof check !== 'number' || !Number.isSafeInteger(check)) return
-    let discardResult = false
+    let checkResult = false
     try {
       const pending = this.pending.get(id)
-      const host = this.options.discard
-      if (!pending?.discard || !host || pending.request.op !== 'git') return
+      const host = this.options.gitHost
+      if (!pending?.confirmation || !host || pending.request.op !== 'git') return
       const { sender, args } = pending.request
-      const state = pending.discard
+      const state = pending.confirmation
       const { signal } = state.controller
       const current = () => !signal.aborted && this.subscriptions.get(sender) === state.subscription && this.pending.get(id) === pending
       if (!current()) return
@@ -362,24 +386,28 @@ export class WslClient {
         // now, or has it on the way: a list that was sent leaves before this answer does.
         const list = JSON.stringify(this.sessionWorktrees())
         const told = this.tellingWorktrees ? this.tellingWorktrees.list === list : this.toldWorktrees === list
-        discardResult = (!this.options.sessionWorktrees || told) && host.idle(this.profileId) === true
+        checkResult = (!this.options.sessionWorktrees || told) && host.idle(this.profileId) === true
         return
       }
       const repo = typeof args[1] === 'string' && this.repositories.get(args[1])
-      if (state.prompted || !repo || !Array.isArray(args[2])) return
-      const count = args[2].length
-      const detail = discardDetail(prompt, repo, count)
-      if (!detail) return
+      if (state.prompted || !repo) return
+      const switching = pending.request.channel === 'branch'
+      const count = Array.isArray(args[2]) ? args[2].length : 0
+      const dialog = switching ? switchPrompt(prompt, repo, args, this.target.name) : {
+        message: `Discard ${count} change${count === 1 ? '' : 's'} in ${this.target.name}?`,
+        detail: discardDetail(prompt, repo, count),
+      }
+      if (!dialog?.detail) return
       state.prompted = true
       clearTimeout(pending.timer)
       try {
-        const message = `Discard ${count} change${count === 1 ? '' : 's'} in ${this.target.name}?`
-        discardResult = await host.confirm(sender, message, detail, signal) && current() && this.repositories.get(args[1] as string) === repo
+        checkResult = await host.confirm(sender, dialog.message, dialog.detail, signal, switching ? 'switch' : 'discard')
+          && current() && this.repositories.get(args[1] as string) === repo
       } finally {
         if (this.pending.has(id)) pending.timer = this.requestTimer(id, pending.request)
       }
-    } catch { /* A missing window or failed activity check cannot authorize a discard. */ }
-    finally { if (!this.stopped) this.child?.stdin.write(encodeFrame({ id: check, discardResult })) }
+    } catch { /* A missing window or failed activity check cannot authorize a write. */ }
+    finally { if (!this.stopped) this.child?.stdin.write(encodeFrame({ id: check, checkResult })) }
   }
 
   private async approval(message: Record<string, unknown>): Promise<void> {
@@ -416,7 +444,7 @@ export class WslClient {
       }
       if (isWrite(request)) {
         this.pending.delete(id)
-        pending.discard?.controller.abort()
+        pending.confirmation?.controller.abort()
         pending.reject(unknownResult(request, 'timed out'))
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
@@ -435,7 +463,8 @@ export class WslClient {
 
   async call<T extends WslRequest>(request: T, beforeSend?: () => void): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
-    const subscription = request.op === 'git' && request.channel === 'discard' && request.args[0] === this.profileId
+    const subscription = request.op === 'git' && request.args[0] === this.profileId
+      && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))
       ? this.subscriptions.get(request.sender) : undefined
     try {
       await (this.connecting ??= this.start())
@@ -450,7 +479,7 @@ export class WslClient {
       beforeSend?.()
       return await new Promise<WslResponse<T>>((resolve, reject) => {
         const timer = this.requestTimer(id, request)
-        const state = subscription ? { discard: { subscription, controller: new AbortController(), prompted: false } } : {}
+        const state = subscription ? { confirmation: { subscription, controller: new AbortController(), prompted: false } } : {}
         this.pending.set(id, { timer, request, ...state, resolve: result => resolve(result as WslResponse<T>), reject })
         this.child!.stdin.write(frame)
       })
@@ -499,9 +528,9 @@ export class WslClient {
     if ((channel === 'close' || channel === 'cancel') && !this.subscriptions.has(sender)) return
     if (channel !== 'open' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
     if (channel === 'close' || channel === 'open' || channel === 'cancel') {
-      for (const { request, discard } of this.pending.values()) {
-        if (discard && request.op === 'git' && (channel === 'cancel' ? request.args[1] === args[1] : request.sender === sender)) {
-          discard.controller.abort()
+      for (const { request, confirmation } of this.pending.values()) {
+        if (confirmation && request.op === 'git' && (channel === 'cancel' ? request.args[1] === args[1] : request.sender === sender)) {
+          confirmation.controller.abort()
         }
       }
     }
@@ -551,9 +580,9 @@ export class WslClient {
     this.cancelStart = undefined
     clearTimeout(this.idle)
     // A change that was sent may have finished in Linux. Never let its error suggest it simply failed.
-    for (const { timer, reject, discard, request } of this.pending.values()) {
+    for (const { timer, reject, confirmation, request } of this.pending.values()) {
       clearTimeout(timer)
-      discard?.controller.abort()
+      confirmation?.controller.abort()
       reject(isWrite(request) ? unknownResult(request, 'disconnected') : reason)
     }
     this.pending.clear()

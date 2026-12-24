@@ -2,7 +2,11 @@ import type { JSX } from 'react'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 
 /** Whether `folder` is `base` or inside it, ignoring case and separators as Windows does. */
-export function folderWithin(folder: string, base: string): boolean {
+export function folderWithin(folder: string, base: string, linux = false): boolean {
+  if (linux) {
+    const root = base.replace(/\/+$/, '') || '/'
+    return base.startsWith('/') && (folder === root || folder.startsWith(root === '/' ? '/' : root + '/'))
+  }
   const normal = (path: string): string => path.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
   const inner = normal(folder)
   const outer = normal(base)
@@ -25,6 +29,7 @@ export function resolveBlocker(target: ResolveTarget | null, gitRunning: boolean
 }
 
 export interface GitResolveBarProps {
+  manual?: boolean
   situation: ResolvePullSituation
   branch: string
   upstream: string | null
@@ -50,7 +55,8 @@ export function GitResolveBar(props: GitResolveBarProps): JSX.Element {
   return (
     <div className="git-resolve" role="group" aria-label="Resolve with Copilot">
       <p>{lead(props.situation, props.branch, props.upstream ?? 'the upstream')}</p>
-      <button type="button" className="primary-button" disabled={blocker !== null} title={title} onClick={props.onResolve}>Resolve with Copilot</button>
+      <button type="button" className="primary-button" disabled={blocker !== null} title={title} onClick={props.onResolve}>{props.manual ? 'Add resolution request to prompt' : 'Resolve with Copilot'}</button>
+      {props.manual && <p className="git-note">Review the request in Copilot before sending it. Wait for Copilot to finish before making other Git changes.</p>}
       {blocker && <p className="git-note">{blocker}</p>}
       {!blocker && props.outside && <p className="git-note">The repository is outside the session&rsquo;s folder, so Copilot may ask for permission to work there.</p>}
     </div>

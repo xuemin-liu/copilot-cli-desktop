@@ -335,7 +335,8 @@ test('publishing a branch names the branch and the remote, and is a separate con
 const branch = (extra: Partial<GitBranchView> = {}): GitBranchView => ({ name: 'main', current: false, oid: 'a'.repeat(40), upstream: 'origin/main', ahead: 0, behind: 0, upstreamGone: false, subject: 'work', committedAt: 1, ...extra })
 const branchList = (extra: Partial<GitBranchListProps> = {}): string => renderToStaticMarkup(
   <GitBranchList branches={[branch({ name: 'main', current: true }), branch({ name: 'feature/x', upstream: null, ahead: null, behind: null, subject: 'in progress' })]} error={null}
-    locked={false} lockedReason={null} newName="" commitDraft="" onNewNameChange={() => undefined} onCreate={() => undefined} onSwitch={() => undefined} {...extra} />)
+    locked={false} lockedReason={null} newName="" commitDraft="" taskTitle={null} onTaskTitleChange={() => undefined}
+    onNewNameChange={() => undefined} onCreate={() => undefined} onSwitch={() => undefined} {...extra} />)
 
 test('the branch list marks the current branch, offers Switch for the others, and shows how far each is from its upstream', () => {
   const list = branchList()
@@ -580,6 +581,12 @@ const resolveBar = (overrides: Partial<GitResolveBarProps> = {}): string => rend
 
 test('Resolve with Copilot says what Copilot will do, and where', () => {
   const ready = resolveBar()
+  assert.match(resolveBar({ manual: true }), /Add resolution request to prompt/)
+  assert.equal(folderWithin('/app/repo', '/App', true), false)
+  assert.equal(folderWithin('/app/repo', '/', true), true)
+  assert.equal(folderWithin('/app/repo', '/app/', true), true)
+  assert.equal(folderWithin('/app-other', '/app', true), false)
+  assert.match(branchList({ taskTitle: 'Keep this draft' }), /Keep this draft/)
   assert.match(ready, /merge origin\/main into main and resolve any conflicts/)
   assert.doesNotMatch(ready, /<button[^>]*disabled[^>]*>Resolve with Copilot/)
   assert.match(ready, /title="Ask “Fix login” to do it in D:\\one\. It merges and commits, but never pushes/)

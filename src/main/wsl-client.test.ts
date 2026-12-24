@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslDiscardHost } from './wsl-client.js'
+import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
@@ -34,7 +34,7 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
+function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
@@ -45,7 +45,7 @@ function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: Ws
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { ...(discard ? { discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  const client = new Fixture(profile, target, { ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
   function exit(code: number) {
     child.exitCode = code
     child.emit('exit', code)
@@ -54,7 +54,7 @@ function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: Ws
   return { client, child, exit, disconnects: () => disconnects }
 }
 
-async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslDiscardHost) {
+async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslGitHost) {
   const fixture = createFixture(profile, meeting, discard)
   const { client } = fixture
   const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
@@ -121,8 +121,8 @@ test('WSL discard binds activity and one escaped confirmation to the current req
   assert.equal(client.busy, true)
   const prompt = { repo: '/project', tracked: ['a\n\u202efile'], untracked: [] }
   function probe(id: number, check: number, answer: boolean, fields = {}) {
-    send({ event: 'discard', id, check, ...fields })
-    assert.deepEqual(child.stdin.read(), encodeFrame({ id: check, discardResult: answer }))
+    send({ event: 'git-check', id, check, ...fields })
+    assert.deepEqual(child.stdin.read(), encodeFrame({ id: check, checkResult: answer }))
   }
   probe(2, 10, false, { prompt })
   probe(3, 11, false, { prompt: { ...prompt, repo: '/other' } })
@@ -131,7 +131,7 @@ test('WSL discard binds activity and one escaped confirmation to the current req
   idle = true
   probe(3, 14, true)
   assert.equal(asked, 0)
-  send({ event: 'discard', id: 3, check: 15, prompt })
+  send({ event: 'git-check', id: 3, check: 15, prompt })
   assert.ok(detail.includes('a\\u{a}\\u{202e}file'))
   probe(3, 16, false, { prompt })
   assert.equal(asked, 1)
@@ -141,7 +141,7 @@ test('WSL discard binds activity and one escaped confirmation to the current req
   child.stdin.read()
   answer(true)
   await flush()
-  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 15, discardResult: false }))
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 15, checkResult: false }))
   send({ id: 3, result: false })
   send({ id: 4, result: null })
   assert.equal(await op, false)
@@ -153,7 +153,7 @@ test('WSL discard binds activity and one escaped confirmation to the current req
   await reopened
   const next = client.git(sender, 'discard', [profile, 'repo-1', ['e2-1'], 2])
   await flush()
-  send({ event: 'discard', id: 6, check: 17, prompt })
+  send({ event: 'git-check', id: 6, check: 17, prompt })
   assert.equal(asked, 2)
   assert.equal(observed?.aborted, false)
   child.emit('close', 1)
@@ -339,8 +339,8 @@ test('a dedicated meeting channel stays alive when idle, cancels one poll at a t
 })
 
 /** A workspace channel past startup, answering its first request. Frames go out in call order. */
-async function connected(t: { after(fn: () => void): void }) {
-  const fixture = await start('0123456789abcdef')
+async function connected(t: { after(fn: () => void): void }, host?: WslGitHost) {
+  const fixture = await start('0123456789abcdef', undefined, host)
   const { child, client, result } = fixture
   t.after(() => client.close())
   child.stdout.write(Buffer.concat([compatible, ready]))
@@ -409,6 +409,80 @@ test('an answer nobody asked for closes the channel', async t => {
   answer(99, null)
   await flush()
   assert.equal(client.closed, true)
+})
+
+test('WSL sync, branch and amend hold the client busy and report unknown writes on timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const channel of ['sync', 'branch', 'amend']) {
+    const { client, flush } = await connected(t)
+    const write = client.call({ op: 'git', sender: 1, channel, args: [client.profileId, 'repo-1'] })
+    await flush()
+    t.mock.timers.tick(659_999)
+    assert.ok(client.busy)
+    t.mock.timers.tick(1)
+    await assert.rejects(write, /Its result is unknown/)
+    assert.ok(client.closed)
+  }
+})
+
+test('only the pending switch can prompt once, and Cancel or disconnect revokes the answer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const end of ['cancel', 'close'] as const) {
+    let answerPrompt!: (answer: boolean) => void
+    const decision = new Promise<boolean>(resolve => { answerPrompt = resolve })
+    let asked = 0
+    let signal: AbortSignal | undefined
+    const { client, child, answer, flush } = await connected(t, {
+      idle: () => true,
+      confirm: async (sender, message, detail, abort, kind) => {
+        assert.equal(kind, 'switch')
+        assert.equal(sender, 7)
+        assert.match(message, /feature/)
+        assert.match(detail, /main/)
+        assert.doesNotMatch(detail, /\u202e/)
+        asked++
+        signal = abort
+        return decision
+      },
+    })
+    const repo = '/project/\u202eapp'
+    const args = [client.profileId, 'repo-1']
+    const open = client.git(7, 'open', [client.profileId])
+    await flush()
+    answer(2, { repos: [{ id: 'repo-1', folder: repo }] })
+    await open
+    const op = client.git(7, 'branch', [...args, 'switch', 'feature', { branch: 'main', headOid: 'a'.repeat(40) }])
+    await flush()
+    child.stdin.read()
+    const prompt = { repo, from: 'main', to: 'feature', changes: 1 }
+    const ask = (check: number, fields: object) => child.stdout.write(encodeFrame({ event: 'git-check', id: 3, check, prompt: fields }))
+    for (const fields of [{ repo: '/other' }, { from: 'other' }, { to: 'other' }, { changes: -1 }]) {
+      ask(10, { ...prompt, ...fields })
+      assert.deepEqual(child.stdin.read(), encodeFrame({ id: 10, checkResult: false }))
+    }
+    ask(11, prompt)
+    ask(12, prompt)
+    assert.deepEqual(child.stdin.read(), encodeFrame({ id: 12, checkResult: false }))
+    t.mock.timers.tick(700_000)
+    assert.equal(asked, 1)
+    assert.equal(signal?.aborted, false)
+    if (end === 'close') {
+      client.close()
+      await assert.rejects(op, /unknown/)
+    } else {
+      const cancel = client.git(7, 'cancel', args)
+      await flush()
+      child.stdin.read()
+      answer(4, null)
+      await cancel
+      answerPrompt(true)
+      await flush()
+      assert.deepEqual(child.stdin.read(), encodeFrame({ id: 11, checkResult: false }))
+      answer(3, false)
+      await op
+    }
+    assert.ok(signal?.aborted)
+  }
 })
 
 test('a change that times out or loses its connection reports an unknown result and closes the channel', async t => {

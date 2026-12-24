@@ -25,7 +25,7 @@ import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
-import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest } from './wsl-protocol.js'
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
@@ -96,22 +96,27 @@ async function gitRuntime() {
   return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
 }
 // Preserve the originating request across GitService's per-repository write queue.
-const discardId = new AsyncLocalStorage<number>()
+const writeRequest = new AsyncLocalStorage<{ id: number; signal: AbortSignal }>()
+// A fresh subscription can have new repository IDs while the previous write is still unwinding.
+const writes = new Map<string, { sender: number; repoId: string; controller: AbortController }>()
 const checks = new Map<number, (answer: boolean) => void>()
-function checkDiscard(prompt?: { repo: string; tracked: string[]; untracked: string[] }): Promise<boolean> {
-  const id = discardId.getStore()
-  if (stopping || id === undefined) return Promise.resolve(false)
+function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.signal): Promise<boolean> {
+  const id = writeRequest.getStore()?.id
+  if (stopping || id === undefined || !signal || signal.aborted) return Promise.resolve(false)
   return new Promise(resolve => {
     const check = ++approvalId
+    const abort = () => finish(false)
     const finish = (answer: boolean) => {
       clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
       checks.delete(check)
       resolve(answer)
     }
     // A person may keep the dialog open. Only activity probes have a short timeout.
     const timer = prompt ? undefined : setTimeout(() => finish(false), 10_000)
+    signal.addEventListener('abort', abort, { once: true })
     checks.set(check, finish)
-    send({ event: 'discard', id, check, prompt })
+    send({ event: 'git-check', id, check, prompt })
   })
 }
 
@@ -123,11 +128,13 @@ let sessionFolders: readonly string[] = []
 const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
 
 const git = new GitService({
+  writeSignal: () => writeRequest.getStore()?.signal,
+  confirmSwitch: (prompt, signal) => checkGitWrite(prompt, signal),
   recovery: Object.assign(new WslRecovery(root, undefined, repo => sessionFolders.includes(repo)), {
-    confirm: (repo: string, tracked: string[], untracked: string[]) => checkDiscard({ repo, tracked, untracked }),
+    confirm: (repo: string, tracked: string[], untracked: string[]) => checkGitWrite({ repo, tracked, untracked }),
   }),
   sessionActivity: async () => ({
-    busy: !await checkDiscard(), detail: 'A WSL session may be working or Desktop could not verify its activity',
+    busy: !await checkGitWrite(), detail: 'A WSL session may be working or Desktop could not verify its activity',
   }),
   trustStore,
   unavailableMessage: 'Install Git in this WSL distribution to use the Git panel.',
@@ -195,7 +202,7 @@ let seat: LinuxReviewSeat | undefined
 let closingSeat = false
 let opening: Promise<string> | undefined
 
-async function handle(request: WslRequest): Promise<unknown> {
+async function handle(request: WslRequest, id: number): Promise<unknown> {
   if (reviewer) {
     if (request.op === 'reviewer-close') {
       closingSeat = true
@@ -238,11 +245,32 @@ async function handle(request: WslRequest): Promise<unknown> {
     if (!wslGitCommands.has(channel) || args[0] !== profileId) throw new Error('Unsupported WSL Git operation.')
     const handler = handlers.get('desktop:git-' + channel)
     if (!handler) throw new Error('Unknown Git action.')
+    const invoke = () => handler({ sender: { id: sender, on() {} } } as never, ...args)
+    if (wslGitWrites.has(channel)) {
+      const repoId = args[1]
+      if (typeof repoId !== 'string') throw new Error('Invalid repository')
+      const folder = git.repoFolder(sender, profileId, repoId)
+      if (writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
+      const controller = new AbortController()
+      writes.set(folder, { sender, repoId, controller })
+      try {
+        await verifyRoot()
+        if (controller.signal.aborted || stopping) throw new Error('Cancelled.')
+        return await writeRequest.run({ id, signal: controller.signal }, invoke)
+      } finally {
+        writes.delete(folder)
+      }
+    }
+    if (channel === 'open' || channel === 'close' || channel === 'cancel') {
+      for (const write of writes.values()) {
+        if (write.sender === sender && (channel !== 'cancel' || write.repoId === args[1])) write.controller.abort()
+      }
+    }
     // Register open synchronously so a close arriving during resolution cancels that exact subscription.
     if (channel === 'open') {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
-    return handler({ sender: { id: sender, on() {} } } as never, ...args)
+    return invoke()
   }
   await verifyRoot()
   switch (request.op) {
@@ -314,6 +342,7 @@ let stopping = false
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  for (const write of writes.values()) write.controller.abort()
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)
@@ -324,7 +353,7 @@ async function stop(): Promise<void> {
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, approvalResult, discardResult, relayResult, toolChunk }) => {
+const reader = new FrameReader(({ id, request, approvalResult, checkResult, relayResult, toolChunk }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
   if (profileId === 'tools' && typeof toolChunk === 'string') {
     relay?.chunk(id, toolChunk)
@@ -334,15 +363,15 @@ const reader = new FrameReader(({ id, request, approvalResult, discardResult, re
     relay?.answer(id, relayResult as WslRelayResponse)
     return
   }
-  if (discardResult !== undefined) {
-    checks.get(id)?.(discardResult === true)
+  if (checkResult !== undefined) {
+    checks.get(id)?.(checkResult === true)
     return
   }
   if (approvalResult !== undefined) {
     approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
     return
   }
-  void discardId.run(id, handle, request as WslRequest).then(result => send({ id, result })).catch(error => {
+  void handle(request as WslRequest, id).then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   })
 })
