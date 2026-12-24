@@ -32,14 +32,17 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
   scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview):string|null;
   /** The chat queue that reviews new pull requests: loaded first, then asked in the same turn as the write it guards. */
   loadReviewQueue?():Promise<void>;reviewQueueOn?(repository:string):boolean;
-  /** `reserve` saves the name of the worktree about to be made. Call it before making one. */
-  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string)=>void):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number}
+  /**
+   * `reserve` saves the name of the worktree about to be made. Call it before making one. `recheck` reads the source again
+   * and refuses when the event is gone or a draft: the last check, for a host whose own checks took a while.
+   */
+  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string)=>void,recheck:()=>Promise<void>):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number}
 /** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
 export const sessionAction=(rule:Pick<AutomationRule,'delivery'|'pullReview'>):IssueDelivery|PullReview|undefined=>rule.delivery??rule.pullReview
 const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
 const DRAFT_RECHECK_MS=120_000
-/** Observed instead of a version: a new draft that may still start when it is ready, and one that was closed before it was. */
-const WAITING_DRAFT='draft',CLOSED_DRAFT='closed'
+/** Observed instead of a version: a new pull request that has no preview yet, and one that was closed before it got one. */
+const PENDING='pending',CLOSED='closed'
 const clean=(value:string,max:number):string=>{
   let result=redactDiagnosticText(value.replace(/[\p{Cf}\p{Cc}]/gu,' '))
   // Cutting a redaction placeholder in half can expand again on decode. Keep stored values bounded and idempotent.
@@ -268,12 +271,14 @@ export class WorkflowAutomations {
         const health=current.exhaustedOnUpgrade ? EXHAUSTED_NOTICE : current.mode
         this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health)
       }
+      const saved=this.db.prepare('SELECT value FROM previews WHERE id=?')
       for(const preview of this.previews().filter(p=>p.state==='preview'&&!p.reviewRequired&&!p.needsPerson).reverse()){
         const rule=this.rules().find(r=>r.id===preview.ruleId)
         if(!rule||rule.revision!==preview.revision||rule.mode!=='automatic')continue
         // Replacing an earlier preview may have pruned another row from this snapshot.
-        // Reading for an earlier one can also have shown that this one closed.
-        if(this.previews().find(p=>p.id===preview.id)?.state!=='preview')continue
+        // Reading for an earlier one can also have shown that this one closed. Only this row is read: a full project skips many.
+        const row=saved.get(preview.id) as {value:string}|undefined
+        if(!row||(JSON.parse(row.value) as AutomationPreview).state!=='preview')continue
         await this.dispatch(rule,preview)
       }
     }finally{this.busy=false}
@@ -317,8 +322,9 @@ export class WorkflowAutomations {
     let events:AutomationEvent[]
     try{events=await this.read(rule)}catch{return}
     if(!this.permitted(rule,manual))return
-    const event=events.find(e=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
-      &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version)
+    const current=(e:AutomationEvent)=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
+      &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version
+    const event=events.find(current)
     if(!event){this.savePreview({...preview,state:'stale'});return}
     if(event.draft){
       // Every waiting preview reads the source again, so a draft is asked about no more often than the source is polled.
@@ -369,6 +375,10 @@ export class WorkflowAutomations {
         // Every later write starts from `preview`, so the name also stays when the start fails.
         preview={...preview,worktreeName}
         this.savePreview({...preview,state:'launching'})
+      },async()=>{
+        const latest=(await this.read(rule).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')})).find(current)
+        if(!latest)throw new AutomationSourceClosed('The pull request was closed while Desktop checked the project')
+        if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
       })
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
@@ -403,15 +413,16 @@ export class WorkflowAutomations {
   }
   /**
    * The listing is every open pull request, drafts included, so one that is missing was closed before it started. Every
-   * successful reading settles that at once: whichever reading sees it closed, it does not start when it reopens.
+   * successful reading settles that at once, and remembers each new one it is the first to see: whichever reading sees it
+   * closed, it does not start when it reopens.
    */
   private settleClosed(rule:AutomationRule,events:AutomationEvent[]):void {
     const open=new Set(events.map(e=>e.key))
     const closed=this.previews().filter(p=>p.ruleId===rule.id&&p.revision===rule.revision&&p.state==='preview'&&!open.has(p.key))
-    const waiting=(this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?').all(rule.id,WAITING_DRAFT) as {source:string}[])
-    const observed:Record<string,string>=Object.fromEntries(waiting.filter(row=>!open.has(row.source)).map(row=>[row.source,CLOSED_DRAFT]))
+    const waiting=(this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?').all(rule.id,PENDING) as {source:string}[])
+    const observed:Record<string,string>=Object.fromEntries(waiting.filter(row=>!open.has(row.source)).map(row=>[row.source,CLOSED]))
     const known=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')
-    for(const e of events)if(e.draft&&e.at>=rule.activatedAt&&rule.actors.some(a=>a.id===e.actorId)&&!known.get(rule.id,e.key))observed[e.key]=WAITING_DRAFT
+    for(const e of events)if(e.at>=rule.activatedAt&&rule.actors.some(a=>a.id===e.actorId)&&!known.get(rule.id,e.key))observed[e.key]=PENDING
     if(!closed.length&&!Object.keys(observed).length)return
     this.db.exec('BEGIN IMMEDIATE')
     try{
@@ -440,7 +451,7 @@ export class WorkflowAutomations {
     const previous=this.db.prepare('SELECT version FROM observations WHERE rule=? AND source=?')
     const seen=(key:string)=>{
       const row=previous.get(rule.id,key) as {version:string}|undefined
-      return row?.version===WAITING_DRAFT?undefined:row
+      return row?.version===PENDING?undefined:row
     }
     const observed:Record<string,string>={}
     const hasPreview=this.db.prepare('SELECT id FROM previews WHERE rule=? AND revision=? AND source=? AND version=?')
@@ -450,7 +461,7 @@ export class WorkflowAutomations {
       for (const event of events) {
         if(event.draft)continue
         const prior=seen(event.key)
-        if (prior?.version===event.version || prior?.version===CLOSED_DRAFT) continue
+        if (prior?.version===event.version || prior?.version===CLOSED) continue
         // A changed version of a known source can also predate migration.
         const eligible=rule.upgradeCutoff!==undefined ? event.at>=rule.upgradeCutoff : prior || event.at>=rule.activatedAt
         if (eligible && rule.actors.some(a=>a.id===event.actorId)

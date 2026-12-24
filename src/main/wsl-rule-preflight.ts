@@ -6,6 +6,7 @@ import { discoverCopilotCapabilities } from './copilot-command.js'
 import type { GitRunner } from './git-runner.js'
 import type { GitTrustStore } from './git-trust.js'
 import { readRuleCheckout, RuleRefusal, type RuleCheckout, type RuleProblem } from './rule-checkout.js'
+import { linuxMainCheckout } from './wsl-linux-worktree.js'
 import { linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
 import type { WslRequest, WslSession } from './wsl-protocol.js'
 import { installWslSkills } from './wsl-skills.js'
@@ -23,6 +24,7 @@ export interface RulePreflightSteps {
   git(): Promise<{ supported: boolean; runner: Pick<GitRunner, 'run'> } | null>
   trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>
   checkout?: typeof readRuleCheckout
+  layout?: (root: string, git: { runner: Pick<GitRunner, 'run'> }) => Promise<unknown>
   cli?: (root: string, session: WslSession) => Promise<void>
   github?: (signal: AbortSignal) => Promise<void>
   skill?: (request: Request) => Promise<boolean>
@@ -46,6 +48,8 @@ export async function rulePreflight(root: string, request: Request, steps: RuleP
     if (!git?.supported) throw new RuleRefusal('git')
     const found = await step(20_000, 'git', signal =>
       (steps.checkout ?? readRuleCheckout)(root, git.runner, steps.trust, { head: request.head, branch: request.branch }, { exactRoot: true, signal }))
+    // What the worktree itself will ask. Its refusal would come after the start was recorded.
+    await step(10_000, 'layout', () => (steps.layout ?? linuxMainCheckout)(root, git))
     await step(25_000, 'cli', () => (steps.cli ?? checkCli)(root, request.session))
     await step(15_000, 'gh-auth', signal => (steps.github ?? checkGithub)(signal))
     // Last, because it is the only step that writes. Installing again over the same files changes nothing.

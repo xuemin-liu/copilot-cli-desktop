@@ -82,6 +82,24 @@ test('a repository Desktop cannot make worktrees for is refused before anything 
   } finally { git.cleanup() }
 })
 
+test('the Linux preflight refuses a submodule that keeps its own .git folder, as making its worktree would', async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  try {
+    const parent = realpathSync.native(git.repo('parent'))
+    const embedded = realpathSync.native(git.repo('parent/lib'))
+    const head = git.plain(embedded, 'rev-parse', 'HEAD').trim()
+    git.plain(embedded, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+    writeFileSync(join(parent, '.gitmodules'), '[submodule "lib"]\n\tpath = lib\n\turl = https://github.com/owner/repo.git\n')
+    git.plain(parent, 'update-index', '--add', '--cacheinfo', '160000,' + head + ',lib')
+    assert.notEqual(git.plain(embedded, 'rev-parse', '--show-superproject-working-tree').trim(), '')
+    const trust = { isTrusted: async () => true, areIncludesApproved: async () => true }
+    const { layout: _usual, checkout: _checkout, ...others } = steps().steps
+    const own = { git: async () => ({ supported: true, runner: git.runner }), trust }
+    assert.deepEqual(await rulePreflight(embedded, { ...request, head }, { ...others, ...own }), { problem: 'layout' })
+  } finally { git.cleanup() }
+})
+
 const request: Extract<WslRequest, { op: 'rule-preflight' }> = { op: 'rule-preflight', head: 'a'.repeat(40), branch: 'main', skills: {} as never,
   session: { cli: 'copilot', title: null, preset: 'default', launch: {} as never, resumeMode: 'new', id: null } }
 const ready = { repository: 'owner/repo', start: 'a'.repeat(40) }
@@ -90,6 +108,7 @@ function steps(over: Partial<RulePreflightSteps> = {}): { order: string[]; steps
   return { order, steps: {
     git: async () => ({ supported: true, runner: { run: async () => { throw new Error('No Git here') } } }), trust: untrusted,
     checkout: async (_root, _runner, _trust, _base, options) => { assert.equal(options?.exactRoot, true); order.push('checkout'); return ready },
+    layout: async () => { order.push('layout') },
     cli: async () => { order.push('cli') }, github: async () => { order.push('github') }, skill: async () => { order.push('skill'); return true },
     ...over,
   } }
@@ -98,11 +117,12 @@ function steps(over: Partial<RulePreflightSteps> = {}): { order: string[]; steps
 test('the Linux preflight checks everything and installs the skill last', async () => {
   const all = steps()
   assert.deepEqual(await rulePreflight('/r', request, all.steps), ready)
-  assert.deepEqual(all.order, ['checkout', 'cli', 'github', 'skill'])
+  assert.deepEqual(all.order, ['checkout', 'layout', 'cli', 'github', 'skill'])
   const failing: [Partial<RulePreflightSteps>, RuleProblem][] = [
     [{ git: async () => null }, 'git'],
     [{ git: async () => ({ supported: false, runner: { run: async () => { throw new Error('old') } } }) }, 'git'],
     [{ checkout: async () => { throw new RuleRefusal('trust') } }, 'trust'],
+    [{ layout: async () => { throw new Error('Worktree sessions are unavailable for submodules.') } }, 'layout'],
     [{ cli: async () => { throw new RuleRefusal('claude-trust') } }, 'claude-trust'],
     [{ cli: async () => { throw new Error('secret /home/u/token') } }, 'cli'],
     [{ github: async () => { throw new RuleRefusal('gh') } }, 'gh'],

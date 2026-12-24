@@ -56,7 +56,7 @@ import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pull
 import { isRuleProblem, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
-import { WorkflowAutomations, AutomationLaunchRefused, AutomationSourceClosed, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
+import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import { AUTOMATION_TEMPLATES, investigationText, readAutomationEvents, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
@@ -1938,7 +1938,7 @@ async function checkWslReview(projectId:string, choice:PullReview, event:Automat
 }
 
 /** Starts one review of a new pull request, in its own worktree of the default branch. It never contains the pull request's code. */
-async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void) {
+async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>) {
   const { projectId, repository } = rule
   const { cli } = choice
   const title = 'Review PR #' + pullRequestNumber(repository, event.key)
@@ -1967,11 +1967,7 @@ async function launchPullReview(rule:AutomationRule, choice:PullReview, event:Au
     throw ruleRefused(error)
   }
   // The checks can take a while. The pull request must still be the one that was chosen, open and ready.
-  const events = await githubCliApi(app.getPath('userData')).then(api => readAutomationEvents(api, repository, rule.template))
-    .catch(() => { throw new AutomationLaunchRefused('GitHub could not be read') })
-  const latest = events.find(e => e.key === event.key && e.version === event.version && e.actorId === event.actorId)
-  if (!latest) throw new AutomationSourceClosed('The pull request was closed while Desktop checked the project')
-  if (latest.draft) throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
+  await recheck()
   free()
   const pending = beginAutomaticLaunch(projectId)
   pendingSessionCreations++
@@ -2053,11 +2049,11 @@ async function startWslReview(project:WorkspaceProfile, choice:PullReview, title
   })
 }
 
-async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve?:(worktreeName:string)=>void) {
+async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve?:(worktreeName:string)=>void,recheck?:()=>Promise<void>) {
   if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized)
   if (rule.pullReview) {
-    if (!reserve) throw new AutomationLaunchRefused('Pull request review is unavailable')
-    return launchPullReview(rule, rule.pullReview, event, authorized, reserve)
+    if (!reserve || !recheck) throw new AutomationLaunchRefused('Pull request review is unavailable')
+    return launchPullReview(rule, rule.pullReview, event, authorized, reserve, recheck)
   }
   const profile=desktopConfig.profiles.find(p=>p.id===rule.projectId),runner=await meetingGitRunner()
   const versionRefusal=automaticWorkVersionRefusal(state.resolution?.version)

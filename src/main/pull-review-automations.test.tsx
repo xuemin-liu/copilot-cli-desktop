@@ -12,7 +12,7 @@ import { interactivePromptArgs } from './project-schedules.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
-import { AutomationLaunchRefused, AutomationSourceClosed, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
+import { AutomationLaunchRefused, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
 import { readAutomationEvents } from './workflow-automation-source.js'
 
 const head = 'a'.repeat(40)
@@ -43,8 +43,9 @@ async function setup() {
       if (path === 'repos/owner/repo/pulls?state=open&per_page=100') return [structuredClone(pulls)]
       throw new Error('Unexpected fixture path ' + path)
     },
-    launch: async (_rule, event, authorized, reserve) => {
+    launch: async (_rule, event, authorized, reserve, recheck) => {
       assert.equal(authorized(), true)
+      await recheck()
       reserve(worktreeName)
       started.push(event.key)
       return { worktreeName }
@@ -163,16 +164,60 @@ test('a closure seen while another pull request is about to start counts too', a
   assert.equal(h.store.previews().find(p => p.key === key(2))!.state, 'stale')
 }))
 
+/** Runs one tick in which GitHub's lists of open pull requests are cut to these numbers, one entry per reading. */
+async function tickSeeing(h: Awaited<ReturnType<typeof setup>>, ...lists: number[][]) {
+  const api = h.host.api
+  h.host.api = async path => {
+    const answer = await api(path)
+    if (!path.includes('/pulls?')) return answer
+    const only = lists.shift()
+    assert.ok(only, 'an unexpected reading')
+    return [(answer as Pull[][])[0]!.filter(pull => only.includes(pull.number))]
+  }
+  await h.tick()
+  h.host.api = api
+  assert.equal(lists.length, 0, 'every reading took place')
+}
+
 test('a pull request found closed at the last check is refunded, goes stale and is not tried again', async () => fixture(async h => {
   await h.rule()
-  const launch = h.host.launch
-  h.host.launch = async () => { throw new AutomationSourceClosed('The pull request was closed') }
   h.open(1)
-  await h.tick()
+  await tickSeeing(h, [1], [1], [])
   assert.deepEqual([h.store.previews()[0]!.state, h.store.rules()[0]!.launches], ['stale', 0])
-  h.host.launch = launch
   await h.tick(); await h.tick()
   assert.deepEqual(h.started, [])
+}))
+
+for (const draft of [false, true]) test(`the last check for one pull request also settles another ${draft ? 'draft' : 'queued one'} that closed`, async () => fixture(async h => {
+  await h.rule()
+  h.open(1)
+  const other = h.open(2, { draft })
+  await tickSeeing(h, [1, 2], [1, 2], [1])
+  other.draft = false
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+test('a pull request first seen while another starts is remembered: closed, it stays closed; open, it starts', async () => fixture(async h => {
+  await h.rule()
+  h.open(1); h.open(2); h.open(3)
+  await tickSeeing(h, [1], [1, 2, 3], [1, 2, 3])
+  await tickSeeing(h, [1, 3], [1, 3], [1, 3])
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [key(1), key(3)])
+}))
+
+test('a full project decodes the history once per pass, not once for each waiting preview', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  for (let number = 1; number <= 40; number++) h.open(number)
+  await h.tick()
+  assert.equal(h.store.previews().length, 40)
+  const previews = h.store.previews.bind(h.store)
+  let decoded = 0
+  h.store.previews = () => { decoded++; return previews() }
+  await h.store.tick()
+  assert.ok(decoded <= 2, String(decoded))
 }))
 
 test('a queued pull request that becomes a draft keeps its place and is not read again for two minutes', async () => fixture(async h => {

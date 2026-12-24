@@ -51,25 +51,7 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   // A checkout runs the repository's filters. Settings a person has not reviewed must not run through this either.
   const scan = await (checks.scan ?? (folder => scanRepoConfig(git.runner as GitRunner, folder, undefined, trust)))(root)
   if (scan.items.length && !await trust.isTrusted(root, scan.hash)) throw new Error(WSL_WORKTREE_TRUST_REQUIRED)
-  const run = sessionWorktreeGit(options => git.runner.run(options))
-  // A submodule's repository lives inside its superproject's .git folder, and so would its worktrees.
-  const submodule = 'Worktree sessions are unavailable for submodules.'
-  const superproject = await run({ cwd: root, args: ['rev-parse', '--show-superproject-working-tree'] })
-  if (superproject.stdout.toString('utf8').trim()) throw new Error(submodule)
-  // A session runs in a worktree only while Linux confirms, from Git's files, that the folder belongs to the workspace's
-  // repository. That reading knows a repository with its own .git folder and its linked worktrees. Git would make a
-  // worktree for other layouts too, which no session could then start in: nothing is made for those.
-  if (!await (checks.confirmable ?? (async folder => (await projectRepository(folder))?.root === folder))(root)) throw new Error(WSL_WORKTREE_LAYOUT_UNSUPPORTED)
-  // Without -z, which Git added after the oldest version the Git panel supports.
-  const listed = await run({ cwd: root, args: ['worktree', 'list', '--porcelain'] })
-  // The first entry is the main checkout, also when this workspace is one of its linked worktrees. Read here and not with
-  // parseWorktrees, which spells paths for the platform it runs on. Git prints the path as it is, so the line after it
-  // tells a whole path from the first line of one that holds a line break.
-  const [first = '', second = ''] = listed.stdout.toString('utf8').split('\n')
-  const main = first.startsWith('worktree ') && /^(HEAD [0-9a-f]+|bare)$/.test(second) ? first.slice('worktree '.length) : ''
-  if (!validLinuxRoot(main)) throw new Error('Could not locate the main Git checkout.')
-  if (main.split('/').includes('.git')) throw new Error(submodule)
-  const target = posix.join(main + '.worktrees', name)
+  const target = posix.join(await linuxMainCheckout(root, git, checks.confirmable) + '.worktrees', name)
   if (!validLinuxRoot(target)) throw new Error('Could not name the session worktree folder.')
   await addSessionWorktree(async options => {
     const result = await git.runner.run(options)
@@ -93,6 +75,32 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   })
   if (!validLinuxRoot(path)) throw new Error(`${made}, but that folder cannot be a WSL workspace.`)
   return { path }
+}
+
+/**
+ * The main checkout that worktrees of the workspace `root` are made next to. Refuses every layout Desktop makes none for.
+ * A rule asks this before its start is recorded, so what refuses here must stay the same for both.
+ */
+export async function linuxMainCheckout(root: string, git: Pick<LinuxWorktreeGit, 'runner'>, confirmable?: (root: string) => Promise<boolean>): Promise<string> {
+  const run = sessionWorktreeGit(options => git.runner.run(options))
+  // A submodule's repository lives inside its superproject's .git folder, and so would its worktrees.
+  const submodule = 'Worktree sessions are unavailable for submodules.'
+  const superproject = await run({ cwd: root, args: ['rev-parse', '--show-superproject-working-tree'] })
+  if (superproject.stdout.toString('utf8').trim()) throw new Error(submodule)
+  // A session runs in a worktree only while Linux confirms, from Git's files, that the folder belongs to the workspace's
+  // repository. That reading knows a repository with its own .git folder and its linked worktrees. Git would make a
+  // worktree for other layouts too, which no session could then start in: nothing is made for those.
+  if (!await (confirmable ?? (async folder => (await projectRepository(folder))?.root === folder))(root)) throw new Error(WSL_WORKTREE_LAYOUT_UNSUPPORTED)
+  // Without -z, which Git added after the oldest version the Git panel supports.
+  const listed = await run({ cwd: root, args: ['worktree', 'list', '--porcelain'] })
+  // The first entry is the main checkout, also when this workspace is one of its linked worktrees. Read here and not with
+  // parseWorktrees, which spells paths for the platform it runs on. Git prints the path as it is, so the line after it
+  // tells a whole path from the first line of one that holds a line break.
+  const [first = '', second = ''] = listed.stdout.toString('utf8').split('\n')
+  const main = first.startsWith('worktree ') && /^(HEAD [0-9a-f]+|bare)$/.test(second) ? first.slice('worktree '.length) : ''
+  if (!validLinuxRoot(main)) throw new Error('Could not locate the main Git checkout.')
+  if (main.split('/').includes('.git')) throw new Error(submodule)
+  return main
 }
 
 /** An existing linked worktree a WSL session can start in. `path` is its physical folder. */
