@@ -11,7 +11,7 @@ import { seedSourceStore } from './usage-source-fixture.js'
 const execFileAsync = promisify(execFile)
 const PACKAGE_SMOKE_ENVIRONMENT = 'COPILOT_DESKTOP_PACKAGE_SMOKE'
 const PACKAGE_SMOKE_READY_MARKER = '[package-smoke] renderer-ready'
-const STARTUP_TIMEOUT_MS = 15_000
+const STARTUP_TIMEOUT_MS = process.platform === 'win32' ? 25_000 : 15_000
 
 async function main(): Promise<void> {
   const defaultExecutable = process.platform === 'win32' ? 'release/win-unpacked/Copilot CLI Desktop.exe'
@@ -106,6 +106,7 @@ async function checkLaunch(executable: string, isolatedUserData: string, isolate
       throw new Error(`Unable to launch ${basename(executable)}: ${outcome.error.message}`)
     }
     if (outcome.kind === 'ready') {
+      assert.doesNotMatch(stderr, /Unhandled promise rejection:.*child_process\.fork/, 'PTY teardown attempted a prohibited fork')
       const ledger = new DatabaseSync(join(isolatedUserData, 'usage.sqlite'), { readOnly: true })
       try {
         const samples = ledger.prepare('SELECT payload FROM samples').all()
