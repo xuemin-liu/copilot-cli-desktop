@@ -14,6 +14,7 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
@@ -34,7 +35,9 @@ const root = process.argv[3]!
 const picker = profileId === 'picker'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
 const reviewer = profileId === 'reviewer'
-if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+const attachments = profileId === 'attachments' ? new LinuxAttachments() : null
+let transferring: Promise<unknown> | undefined
+if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -198,6 +201,22 @@ let closingSeat = false
 let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest): Promise<unknown> {
+  if (attachments) {
+    if (transferring || stopping) throw new Error('The attachment transfer is busy.')
+    transferring = (async () => {
+      if (request.op === 'attachment-stage') {
+        await verifyRoot()
+        return attachments.stage(root, request.id, request.files)
+      }
+      if (request.op === 'attachment-check') return attachments.verify()
+      if (request.op === 'attachment-remove') {
+        await attachments.remove(request.key)
+        return null
+      }
+      throw new Error('Invalid attachment operation.')
+    })()
+    try { return await transferring } finally { transferring = undefined }
+  }
   if (reviewer) {
     if (request.op === 'reviewer-close') {
       closingSeat = true
@@ -325,6 +344,8 @@ let stopping = false
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  await transferring?.catch(() => {})
+  await attachments?.close().catch(() => {})
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)

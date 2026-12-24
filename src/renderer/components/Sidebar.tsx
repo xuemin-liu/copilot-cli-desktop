@@ -368,7 +368,7 @@ export function Sidebar({
   // The header keeps only Search, Add workspace and this menu, so new actions belong here and can never push it wider.
   const noProject = activeProfileId === null || !!activeProfile?.wsl || !canOpenTab
   const moreActions: HeaderAction[] = [
-    { label: 'New session with attachments', icon: '＋⃞', disabled: noProject, run: onCreateTabWithAttachments },
+    { label: 'New session with attachments', icon: '＋⃞', disabled: activeProfile?.wsl ? !canOpenWslTab : noProject, run: onCreateTabWithAttachments },
     { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
     { label: 'Resume a session', icon: '☰', title: 'Resume a Copilot session', disabled: noProject, run: onResumePicker },
     ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),

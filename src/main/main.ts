@@ -35,6 +35,8 @@ import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
+import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, wslPromptActivity,
+  type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
@@ -2845,6 +2847,9 @@ function navigableSessionIds(): ReadonlySet<string> {
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
   return { tabs: state.tabs.map(tab => {
+    const liveSession = tab.wslDistro && managedTabs.get(tab.id)?.session
+    const attachments = liveSession && sessionAttachments.get(liveSession)
+    if (attachments) tab = { ...tab, wslAttachmentCount: attachments.pending?.pending.length ?? 0, wslAttachmentError: !!attachments.error }
     const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
     return tab.cli === 'codex'
       ? { ...tab, gitNotesReady, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
@@ -4086,14 +4091,17 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   session.on('screen-activity', () => {
     if (managedTabs.get(id)?.session !== session) return
     noteReviewActivity(id, session)
+    if (wiredTab?.wslDistro) {
+      const other = otherCliInput.get(id)
+      wslPromptActivity(wiredTab.cli ?? 'copilot', session.screenActivity, promptDrafts.get(id),
+        other?.session === session ? other.draft : undefined)
+    }
     // Linux Copilot has no host event log to end approval suppression.
     if (wiredTab?.wslDistro && !wiredTab.cli) {
       const draft = promptDrafts.get(id)
-      // A real turn after a recall or command proves the previous Enter didn't leave a picker open.
-      if (session.screenActivity === 'working') draft?.commandOpensNoDialog()
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
-      if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())
+      if (session.idleCopilotPrompt === 'empty') draft?.clearApprovalInput()
       else if (session.screenActivity === 'idle') draft?.approvalEnded()
     }
     scheduleActivityBroadcast()
@@ -4499,11 +4507,12 @@ async function wslSessionClient(profile: WorkspaceProfile, root: string | undefi
  * or selected. Nothing made here is removed again on a failure: a result that is unknown or half applied is for the
  * person to look at, not for a second change to guess about.
  */
-async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions): Promise<DesktopState> {
+async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions,
+  files?: WslLaunchFiles): Promise<DesktopState> {
   // Both are spent: the session is told its folder, and takes no other worktree choice.
   const { worktree: _made, worktreePath, ...rest } = choices
   return wslWorktreeSession(source, title, worktreePath === undefined ? {} : { path: worktreePath }, {
-    check: () => assertMainWindowSender(event), derive: profile => profile, options: () => dialogChoices(rest),
+    check: () => assertMainWindowSender(event), derive: profile => profile, options: () => ({ ...dialogChoices(rest), ...(files ? { wslFiles: files } : {}) }),
   })
 }
 
@@ -4573,7 +4582,7 @@ interface RuleLaunch extends WslRuleLaunch { authorized(): boolean }
 /** `worktree`: the linked worktree the session runs in instead of the workspace's folder. The caller has just had Linux confirm it. */
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
-  onCreated?: ((tabId: string, session: PtySession) => void) | null, rule?: RuleLaunch): Promise<DesktopState> {
+  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   pendingSessionCreations++
@@ -4582,6 +4591,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
       wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, rule)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
+    await files?.check(worktree)
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -4605,6 +4615,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   // A rule starts in the background: the person stays in the project and tab they are using.
   tabsState = rule ? { ...withTab, activeTabId: tabsState.activeTabId } : withTab
   managedTabs.set(id, { session })
+  if (files) sessionAttachments.set(session, files.attachments)
   onCreated?.(id, session)
   if (worktree) wslTabWorktrees.set(id, { profileId: profile.id, root: worktree.path })
   registerNewProfileTab(profile.id)
@@ -4618,6 +4629,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
+      await files?.check(worktree)
       if (rule && !rule.authorized()) throw new Error('Automatic work was paused')
       await session.start()
       if (shuttingDown()) {
@@ -4660,6 +4672,7 @@ async function startSessionTab(
     newWorktree?: true
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
+    wslFiles?: WslLaunchFiles
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
     /** WSL only: a rule starts this session, in the background and with its own first prompt. */
@@ -4689,7 +4702,7 @@ async function startSessionTab(
       resumeMode: resumeModeOverride ?? 'new', id: restoreLastSessionId,
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
-    sideOptions.checkSwitch, onCreated, sideOptions.ruleLaunch)
+    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch)
   }
   if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
   if (sideOptions.wslWorktree) throw new Error('Only a WSL session runs in a Linux worktree.')
@@ -5722,6 +5735,170 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
   return operation
 }
 
+interface WslLaunchFiles { attachments: SessionAttachments; check(worktree?: SessionWorktreeInfo): Promise<void> }
+
+function attachmentPrompt(tabId: string, session: PtySession) {
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const other = tab?.cli ? otherCliInput.get(tabId) : undefined
+  const draft = tab?.cli ? other?.draft : promptDrafts.get(tabId)
+  const ready = tab?.cli ? other?.session === session && !other.trust.blocked() && session.screenActivity === 'idle'
+    : tab?.lastSessionId && session.idleCopilotPrompt && !sessionDialogMayBeOpen(tabId) && quoteTrust.get(session)?.blocked() === false
+  if (!ready || !draft || !session.acceptsInput || !session.bracketedPaste
+    || session.status !== 'running' || tab?.status !== 'running' || inputTransitionPending(tabId) || heldInput.has(tabId)
+    || automaticTurns.has(tabId) || desktopSendTurns.has(tabId) || meetingJournalTurns.has(tabId)
+    || !sessionIsFocused(tabId) || Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) < 300) {
+    throw new Error('Wait for an idle prompt with bracketed paste enabled. Close menus and put the cursor at the end of your draft.')
+  }
+  return attachmentDraft(draft, sessionOutputSequences.get(tabId))
+}
+
+const filePickers = new WeakMap<Electron.WebContents, ReturnType<typeof openAttachmentPicker>>()
+
+function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarget) {
+  const token = randomUUID()
+  const sender = event.sender
+  const run = 'tabId' in target ? target : null
+  const created = 'profileId' in target && !run ? { id: target.profileId, title: newSessionTitle(target.title), options: newSessionOptions(target.options) } : null
+  const tab = run && terminalPullContext(event, run.tabId)?.tab
+  const session = tab ? managedTabs.get(tab.id)?.session : undefined
+  const profile = desktopConfig.profiles.find(p => p.id === (created?.id ?? tab?.workspaceProfileId))
+  const location = profile?.wsl
+  if (!profile || !location || (!created && (!tab?.wslDistro || !session || tab.tempReviewer || tab.reviewer || tab.remote || tab.sideChat))) {
+    throw new Error('Choose a WSL workspace or running session.')
+  }
+  const root = created?.options.worktreePath ?? tab?.wslWorktree?.path
+  const source = { ...location, root: root ?? location.root }
+  const attachments = session && sessionAttachments.get(session) || new SessionAttachments()
+  if (session) sessionAttachments.set(session, attachments)
+  const windows = new WindowsChoices()
+  let busy = false
+  const current = () => {
+    assertTrustedIpcSender(event)
+    const now = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
+    if (shuttingDown() || !now || now.name !== location.name || wslKey(now) !== wslKey(location)
+      || sender.isDestroyed() || filePickers.get(sender)?.token !== token) throw new Error('The WSL selection changed. Reopen Attach files.')
+    if (created) {
+      assertMainWindowSender(event)
+      if (desktopConfig.activeProfileId !== profile.id) throw new Error('Return to the selected workspace.')
+    } else if (!run || !session || run.processId === null || run.processId !== session.processId
+      || !sameSessionRecipient(run.tabId, session, run.sessionId) || !session.acceptsInput
+      || terminalPullContext(event, run.tabId)?.tab.id !== run.tabId) {
+      throw new Error('The session changed. Reopen Attach files at its prompt.')
+    }
+  }
+  const verify = async () => {
+    current()
+    const client = await wslSessionClient(profile, root, tab?.id)
+    current()
+    return client
+  }
+  const stage = async (files: FileChoice[]) => {
+    attachments.checkCapacity()
+    const input = await windows.resolve(files)
+    await verify()
+    const batch = new AttachmentBatch(source, () => {
+      if (attachments.disconnected(batch) && !shuttingDown()) broadcastState()
+    })
+    try {
+      await batch.stage(input, current)
+      await verify()
+      attachments.begin(batch)
+      if (!created) return
+      const wslFiles: WslLaunchFiles = { attachments, check: async worktree => {
+        await verify()
+        if (worktree && !root && !await confirmWslWorktree(profile, worktree.path)) throw new Error(NOT_A_PROJECT_WORKTREE)
+        await batch.verify()
+        current()
+      } }
+      // Only a completely validated batch may create a branch. Its source remains the original workspace.
+      if (created.options.worktree || root) {
+        await startWslWorktreeSession(event, profile, created.title, created.options, wslFiles)
+      } else {
+        await createSessionTab(profile, 'new', null, [], null, created.title, { ...dialogChoices(created.options), wslFiles })
+      }
+    } catch (error) {
+      if (attachments.pending === batch) attachments.discard()
+      else batch.close()
+      throw error
+    }
+  }
+  const view = () => ({
+    token, folder: source.name + ' · ' + source.root,
+    pending: attachments.pending?.pending ?? [], error: attachments.error,
+  })
+  const act = async (action: FileAction) => {
+    if (busy) throw new Error('Wait for the current attachment operation.')
+    busy = true
+    try {
+      current()
+      if (action.kind === 'cancel') {
+        filePickers.delete(sender)
+        return
+      }
+      if (action.kind === 'list') {
+        const listing = await (await verify()).call({ op: 'list', path: action.path }, current)
+        current()
+        return listing
+      }
+      const owner = BrowserWindow.fromWebContents(sender)
+      if (!owner) throw new Error('The session window closed.')
+      if (action.kind === 'windows') {
+        const picked = await dialog.showOpenDialog(owner, {
+          title: 'Select Windows files for ' + source.name, properties: ['openFile', 'multiSelections', 'noResolveAliases'],
+        })
+        current()
+        return picked.canceled ? [] : windows.choose(picked.filePaths)
+      }
+      if (action.kind === 'stage') {
+        await stage(action.files)
+        if (created) filePickers.delete(sender)
+      } else {
+        const batch = attachments.pending
+        if (!run || !session || !batch) throw new Error('Select the files again.')
+        if (action.kind === 'remove') {
+          await batch.remove(action.path)
+          if (!batch.pending.length) attachments.discard()
+        } else if (action.kind === 'insert') {
+          const inserted = await attachments.confirmInsert(batch, () => {
+            current()
+            return attachmentPrompt(run.tabId, session)
+          }, async (selected, confirmRecipient) => {
+            const answer = await dialog.showMessageBox(owner, {
+              type: 'question', title: 'Insert files', message: confirmRecipient
+                ? 'The conversation may have changed. Is the visible idle prompt in “' + tab!.title + '” the intended recipient?'
+                : 'Is the idle CLI prompt visible in “' + tab!.title + '”?',
+              detail: 'Check that no menu or approval is open. Desktop will append these paths without sending the prompt.\n\n'
+                + selected.map(file => file.label + ' → ' + file.path).join('\n'),
+              buttons: ['Cancel', 'Insert paths'], cancelId: 0, defaultId: 0, noLink: true,
+            })
+            return answer.response === 1
+          }, verify, paste => writePromptPaste(run.tabId, session, paste))
+          if (!inserted) return view()
+          filePickers.delete(sender)
+        } else throw new Error('Invalid attachment request.')
+      }
+      broadcastState()
+      return view()
+    } finally { busy = false }
+  }
+  return { token, current, view, act, get busy() { return busy } }
+}
+
+ipcMain.handle('desktop:wsl-files', (event, target: FileTarget) => {
+  assertTrustedIpcSender(event)
+  if (filePickers.get(event.sender)?.busy) throw new Error('An attachment operation is already in progress.')
+  const picker = openAttachmentPicker(event, target)
+  filePickers.set(event.sender, picker)
+  picker.current()
+  return picker.view()
+})
+ipcMain.handle('desktop:wsl-file-action', (event, token: string, action: FileAction) => {
+  assertTrustedIpcSender(event)
+  const picker = filePickers.get(event.sender)
+  if (!picker || picker.token !== token) throw new Error('Reopen Attach files.')
+  return picker.act(action)
+})
+
 async function createSessionWithAttachments(title: string | null = null, options: NewSessionOptions = {}): Promise<DesktopState> {
   if (!mainWindow) return snapshot()
   if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Windows attachments are unavailable in WSL workspaces.')
@@ -5882,7 +6059,7 @@ const promptDrafts = new Map<string, PromptDraft>()
 const wslLocalConversations = new WeakMap<PtySession, object>()
 const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
- * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
+ * Another CLI's prompt box and startup trust screen. Kept apart from `promptDrafts` so nothing
  * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
  */
 const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
@@ -14988,7 +15165,7 @@ function installApplicationMenu(): void {
         },
         {
           label: 'New Session with Attachments…',
-          enabled: !activeWorkspaceProfile(desktopConfig)?.wsl && !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
+          enabled: !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
           click: () => requestNewSession(true),
         },
         {
@@ -16448,17 +16625,19 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     return { gitCursorContextAttached: true }
   }
   noteInput(data, sessionDialogMayBeOpen(tabId))
-  noteOtherCliInput(tabId, data)
+  noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }
 })
 
 /** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
  * nothing there. */
-function noteOtherCliInput(tabId: string, data: string): void {
+function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
   const input = otherCliInput.get(tabId)
   if (!input || managedTabs.get(tabId)?.session !== input.session) return
-  input.draft.note(data, Date.now(), false)
+  // The approval owns its whole response, including free-form feedback and editing keys.
+  // Keep the underlying prompt intact until the CLI leaves the approval screen.
+  if (!wslApproval) input.draft.note(data, Date.now(), false)
   input.trust.noteInput(data)
 }
 

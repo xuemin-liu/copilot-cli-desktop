@@ -96,6 +96,9 @@ export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal
   + 'and remove what remains before trying again.'
 
 export type WslRequest =
+  | { op: 'attachment-stage'; id: string; files: import('./wsl-attachment-file.js').AttachmentSource[] }
+  | { op: 'attachment-check' }
+  | { op: 'attachment-remove'; key: string }
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
@@ -133,6 +136,9 @@ export type WslRequest =
   | { op: 'session-worktrees'; paths: string[] }
 
 interface Responses {
+  'attachment-stage': string[]
+  'attachment-check': string[]
+  'attachment-remove': null
   browse: WslDirectory
   tools: string
   meeting: string

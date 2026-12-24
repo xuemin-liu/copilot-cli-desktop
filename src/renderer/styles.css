@@ -883,6 +883,17 @@ button:disabled {
   background: rgb(4 6 10 / 72%);
 }
 
+.wsl-files { border: 0; padding: 0; background: transparent; color: inherit; max-height: 90vh; }
+.wsl-files::backdrop { background: #0008; }
+.wsl-files .input-dialog { width: min(580px, 90vw); max-height: 86vh; overflow: auto; overflow-wrap: anywhere; }
+.wsl-files p { margin: 4px 0; line-height: 1.5; }
+.wsl-files bdi { white-space: break-spaces; }
+.wsl-choice, .wsl-attach { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wsl-choice button { flex-shrink: 0; }
+.wsl-list { max-height: 180px; overflow: auto; border: 1px solid #475568; }
+.wsl-list button { display: block; width: 100%; text-align: left; white-space: normal; }
+.wsl-choice code { font-size: 11px; color: #a5b1c3; }
+
 .input-dialog {
   width: min(430px, 100%);
   padding: 20px;
