@@ -13,6 +13,33 @@ unknown fork ancestry, and unsupported CLI formats produce coverage warnings.
 Collection cannot recover unobserved records already deleted by Copilot, remote
 usage, or usage from other computers; these totals are not account-wide billing.
 
+## Windows Subsystem for Linux
+
+While a regular WSL session is running, Desktop reads the distribution's Linux
+Copilot `session-store.db` (`assistant_usage_events`) through the existing Linux
+worker. It checks on launch, every 30 seconds, on refresh and at exit. Multiple
+projects and worktrees in one distribution share a checkpoint. The Sessions
+table shows the distribution name and part of its registration ID. Reinstalling
+a distribution creates a separate source. Usage describes all surviving requests
+in that store, including earlier accounts. App scope uses Linux Copilot session
+IDs observed in that distribution.
+
+Only direct Linux Copilot requests count. Desktop skips copied fork histories
+and shutdown estimates in WSL. Other Linux agents do not supply this request
+format. A scan reads up to 4,000 rows per distribution and continues on the
+next scan. Missing or incompatible stores, invalid rows, disconnected sessions
+and unfinished imports can leave gaps. Saved data remains available offline.
+Resume a session to collect again. A background refresh never starts WSL.
+
+With CLI usage enabled, live Linux Copilot and Codex sessions report limits
+via their native quota RPCs. Each distribution and CLI has its own in-memory
+reading. Desktop checks for account file changes every 30 seconds and across
+each probe, using file metadata only (Copilot `config.json`, Codex `auth.json`).
+Changes outside those files may only become visible on the next full refresh
+(every five minutes or manually). Missing account files, unsupported RPCs,
+disconnection and Linux Claude or Antigravity sessions have no live limits.
+Windows quota never fills a gap in Linux coverage.
+
 ## Saved data and backups
 
 Collected records live in `usage.sqlite` under Electron's existing user-data

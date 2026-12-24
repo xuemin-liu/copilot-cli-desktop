@@ -34,6 +34,7 @@ import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
+import { WslTelemetry } from './wsl-telemetry.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
@@ -425,7 +426,22 @@ let preparingUpdate = false
 let updatePreparationFailed = false
 let updateQuitTimer: NodeJS.Timeout | undefined
 
-function broadcastCliQuotas(quotas: CliQuotasState): void {
+const wslTelemetry = new WslTelemetry(() => usageService, () => {
+  if (cliQuotaService && !quittingAllSessions) broadcastCliQuotas(cliQuotaService.snapshot())
+})
+
+function observeWslSession(session: PtySession, client: WslClient, cli: SessionCli): () => void {
+  const tab = tabsState.tabs.find(t => managedTabs.get(t.id)?.session === session)
+  if (!tab?.wslDistro || tab.remote || tab.reviewer || tab.tempReviewer) return () => {}
+  return wslTelemetry.attach(tab.id, client, cli, session.lastSessionId)
+}
+
+function quotaState(host: CliQuotasState): CliQuotasState {
+  return host.enabled ? { ...host, wsl: wslTelemetry.entries() } : host
+}
+
+function broadcastCliQuotas(host: CliQuotasState): void {
+  const quotas = quotaState(host)
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === shellUrl()) {
     mainWindow.webContents.send('desktop:cli-quotas-changed', quotas)
   }
@@ -472,6 +488,7 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
     diagnostic: (message) => { void writeAppLog(`CLI Quota: ${message}`).catch(() => {}) },
     skipStartupDeferredRefresh: packageSmokeTest,
   })
+  wslTelemetry.setEnabled(desktopConfig.showCliUsage)
   void cliQuotaService.start().catch((error) => {
     void writeAppLog(`CLI Quota startup failed: ${String(error)}`).catch(() => {})
   })
@@ -484,6 +501,7 @@ function recoverUpdateAttempt(): void {
   installInProgress = false
   explicitQuitRequested = false
   usageService?.resumeCollection()
+  wslTelemetry.setEnabled(desktopConfig.showCliUsage)
   if (desktopConfig.showCliUsage) void cliQuotaService?.setEnabled(true).catch(() => {})
   updateController?.installationDidNotQuit()
   // The sessions the install stopped stay stopped: they are shown as such, and can be resumed.
@@ -4000,7 +4018,10 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       unverifiedSwitchSources.set(id, sessionId)
       void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
     }
-    if (!tab?.wslDistro && !tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
+    if (tab?.wslDistro && !tab.cli) {
+      const target = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl
+      if (target?.name === tab.wslDistro) wslTelemetry.associate(target.guid, sessionId)
+    } else if (tab && !tab.remote && !tab.cli) usageService?.associate(sessionId, tab.sideChat === true)
     syncTabState()
     persistProfileTabs()
     broadcastState()
@@ -4326,7 +4347,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
-      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch)
+      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, observeWslSession)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -12009,7 +12030,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile))
+  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile), undefined, observeWslSession)
   }
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
@@ -15248,6 +15269,7 @@ async function stopAllSessions(): Promise<void> {
     settleTabsStoppedForShutdown()
   }))
   await Promise.all([tieredReviews.stop(), ...tabStops])
+  await wslTelemetry.drain()
   // Sync any rotated Codex OAuth refresh tokens from active/starting temporary reviewers back to the user's real
   // CODEX_HOME and delete seat credentials before Desktop exits on quit or update install.
   if (seatSnapshots.length > 0) {
@@ -18487,6 +18509,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     broadcastState()
   }
   if (showCliUsageChanged) {
+    wslTelemetry.setEnabled(desktopConfig.showCliUsage)
     await cliQuotaService?.setEnabled(desktopConfig.showCliUsage)
   }
   // Only once the change is saved: a save that failed was rolled back, and the tabs keep what they show.
@@ -18888,6 +18911,7 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     // Flush before the installer can launch, retaining the service until before-quit.
     // A failed or no-op installer therefore never requires a second database owner.
     try {
+      wslTelemetry.setEnabled(false)
       usageService?.pauseCollection()
       await withShutdownDeadline(Promise.all([
         usageService?.flush() ?? Promise.resolve(),
@@ -19045,11 +19069,14 @@ ipcMain.handle('desktop-settings:usage-report', async (event, month: unknown, sc
   assertTrustedSettingsSender(event)
   if (typeof month !== 'string' || (scope !== 'all' && scope !== 'app') || (timezone !== undefined && (typeof timezone !== 'string' || timezone.length > 100))) throw new Error('Invalid usage query')
   if (!usageService) throw new Error('Usage collection is unavailable')
-  return usageService.report(month, scope, timezone)
+  const report = await usageService.report(month, scope, timezone)
+  report.warnings.push(...wslTelemetry.warnings(desktopConfig.profiles.flatMap(p => p.wsl ? [p.wsl] : [])))
+  return report
 })
 ipcMain.handle('desktop-settings:usage-refresh', async (event) => {
   assertTrustedSettingsSender(event)
   if (!usageService) throw new Error('Usage collection is unavailable')
+  await wslTelemetry.collectAll()
   await usageService.collect()
 })
 ipcMain.handle('desktop-settings:usage-export', async (event) => {
@@ -19072,25 +19099,32 @@ function validateOptionalSessionCli(value: unknown): SessionCli | undefined {
   if (typeof value === 'string' && (SESSION_CLIS as readonly string[]).includes(value)) return value as SessionCli
   throw new Error('Invalid CLI selection')
 }
-ipcMain.handle('desktop:cli-quotas', (event) => {
-  assertTrustedIpcSender(event)
-  return cliQuotaService ? cliQuotaService.snapshot() : emptyCliQuotasState(desktopConfig.showCliUsage)
-})
-ipcMain.handle('desktop:refresh-cli-quotas', async (event, cli: unknown) => {
-  assertTrustedIpcSender(event)
+async function refreshQuotas(cli: unknown, distribution: unknown): Promise<CliQuotasState> {
   const target = validateOptionalSessionCli(cli)
   if (!cliQuotaService) return emptyCliQuotasState(desktopConfig.showCliUsage)
-  return cliQuotaService.refresh(target, { manual: true })
+  if (distribution != null) {
+    if (typeof distribution !== 'string' || !distribution || !target) throw new Error('Invalid WSL quota selection')
+    await wslTelemetry.refresh(target, true, distribution)
+  } else {
+    await Promise.all([cliQuotaService.refresh(target, { manual: true }), target ? undefined : wslTelemetry.refresh()])
+  }
+  return quotaState(cliQuotaService.snapshot())
+}
+ipcMain.handle('desktop:cli-quotas', (event) => {
+  assertTrustedIpcSender(event)
+  return cliQuotaService ? quotaState(cliQuotaService.snapshot()) : emptyCliQuotasState(desktopConfig.showCliUsage)
+})
+ipcMain.handle('desktop:refresh-cli-quotas', async (event, cli: unknown, distribution?: unknown) => {
+  assertTrustedIpcSender(event)
+  return refreshQuotas(cli, distribution)
 })
 ipcMain.handle('desktop-settings:cli-quotas', (event) => {
   assertTrustedSettingsSender(event)
-  return cliQuotaService ? cliQuotaService.snapshot() : emptyCliQuotasState(desktopConfig.showCliUsage)
+  return cliQuotaService ? quotaState(cliQuotaService.snapshot()) : emptyCliQuotasState(desktopConfig.showCliUsage)
 })
-ipcMain.handle('desktop-settings:refresh-cli-quotas', async (event, cli: unknown) => {
+ipcMain.handle('desktop-settings:refresh-cli-quotas', async (event, cli: unknown, distribution?: unknown) => {
   assertTrustedSettingsSender(event)
-  const target = validateOptionalSessionCli(cli)
-  if (!cliQuotaService) return emptyCliQuotasState(desktopConfig.showCliUsage)
-  return cliQuotaService.refresh(target, { manual: true })
+  return refreshQuotas(cli, distribution)
 })
 
 function getMigrationService(): MigrationService {
@@ -19438,7 +19472,7 @@ app.on('before-quit', (event) => {
   gitServiceStopped = true
   void gitService?.dispose()
   // Codex and Antigravity may need a final store scan while stopping their PTYs.
-  if (!managedTabs.size) wsl.dispose()
+  if (!managedTabs.size && !usageService) wsl.dispose()
   if (installInProgress && !preparingUpdate) dismissClosePromptForUpdate()
   if (closePromptWindow && !closePromptWindow.isDestroyed()) {
     event.preventDefault()

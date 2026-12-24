@@ -52,6 +52,24 @@ function fakeSpawnPty(pty: FakePty): SpawnPtyFn {
   return () => pty
 }
 
+test('a discarded restart preparation acquires no observer and process cleanup outlives tab listeners', async () => {
+  const pty = new FakePty()
+  let holds = 0
+  const prepare = () => new PtySession({
+    file: 'test', cwd: tmpdir(), args: [], spawnPty: fakeSpawnPty(pty),
+    onProcessStarted: () => { holds++; return () => { holds-- } },
+  })
+  prepare()
+  const session = prepare()
+  assert.equal(holds, 0)
+  await session.start()
+  assert.equal(holds, 1)
+  session.removeAllListeners()
+  pty.emit('exit', { exitCode: 0 })
+  await session.stop()
+  assert.equal(holds, 0)
+})
+
 test('interactive reviewer trust requires the live exact folder and one-time choice before any other input', async t => {
   const cwd = join(tmpdir(), 'private review', 'checkout')
   const frame = (path: string, selected = true) => [

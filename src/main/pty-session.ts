@@ -48,6 +48,8 @@ export interface PtySessionOptions {
   cols?: number
   rows?: number
   spawnPty: SpawnPtyFn
+  /** Called only for a started process. Cleanup survives removal of tab event listeners. */
+  onProcessStarted?: () => () => void
   worktreeTimeoutMinutes?: number
   forceKillTimeoutMs?: number
   sessionId?: string | null
@@ -116,6 +118,13 @@ export class PtySession extends EventEmitter {
   private finalDiscovery: Promise<void> | null = null
   private exitCompletion: Promise<void> | null = null
   private permissionDrain: Promise<void> | null = null
+
+  private releaseProcess: (() => void) | undefined
+  private processEnded(): void {
+    const release = this.releaseProcess
+    this.releaseProcess = undefined
+    release?.()
+  }
 
   constructor(options: PtySessionOptions) {
     super()
@@ -702,7 +711,9 @@ export class PtySession extends EventEmitter {
       this.observeStartupPrompt(data)
     })
 
+    this.releaseProcess = this.options.onProcessStarted?.()
     pty.onExit(({ exitCode, signal }) => {
+      this.processEnded()
       if (this.exitHandled) return
       this.screen?.dispose()
       this.stopWatchingMeetingTrust()
@@ -781,6 +792,11 @@ export class PtySession extends EventEmitter {
   }
 
   async stop(options?: { skipDiscovery: boolean }): Promise<void> {
+    try { await this.stopProcess(options) }
+    finally { this.processEnded() }
+  }
+
+  private async stopProcess(options?: { skipDiscovery: boolean }): Promise<void> {
     this.stopping = true
     this.stopWatchingMeetingTrust()
     this.screen?.dispose()

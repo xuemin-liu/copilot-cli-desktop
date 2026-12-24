@@ -297,7 +297,7 @@ export interface CopilotDesktopBridge {
   retryResolution(): Promise<DesktopState>
   installCopilot(): Promise<DesktopState>
   getCliQuotas(): Promise<import('../main/cli-quota-types.js').CliQuotasState>
-  refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  refreshCliQuotas(cli?: SessionCli | null, guid?: string): Promise<import('../main/cli-quota-types.js').CliQuotasState>
   onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   onStateChanged(listener: (state: DesktopState) => void): () => void
   onTabOutput(listener: (payload: TabOutputPayload) => void): () => void
@@ -355,7 +355,7 @@ export interface CopilotDesktopSettingsBridge {
   exportUsage(): Promise<boolean>
   restoreUsage(): Promise<boolean>
   getCliQuotas(): Promise<import('../main/cli-quota-types.js').CliQuotasState>
-  refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  refreshCliQuotas(cli?: SessionCli | null, guid?: string): Promise<import('../main/cli-quota-types.js').CliQuotasState>
   onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   get(): Promise<DesktopSettingsSnapshot>
   measureLocalStorage(): Promise<import('../main/local-storage.js').LocalStorageResult>

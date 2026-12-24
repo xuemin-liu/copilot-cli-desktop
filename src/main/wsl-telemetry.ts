@@ -1,0 +1,182 @@
+import { emptyCliQuotaSnapshot, type CliQuotaSnapshot, type WslQuotaEntry } from './cli-quota-types.js'
+import type { SessionCli } from './session-cli.js'
+import type { UsageService } from './usage-service.js'
+import type { WslClient } from './wsl-client.js'
+import type { WslDistribution } from './wsl-location.js'
+import { validUsagePage } from './wsl-usage.js'
+
+type Channel = Pick<WslClient, 'target' | 'started' | 'call' | 'retainSession'>
+type Ledger = Pick<UsageService, 'wslCursor' | 'importWsl' | 'associate'>
+interface LiveSession { tabId: string; client: Channel; cli: SessionCli }
+interface Observation {
+  owner: LiveSession
+  snapshot: CliQuotaSnapshot
+  context?: string
+  refreshing: boolean
+}
+
+function unavailable(cli: SessionCli): CliQuotaSnapshot {
+  return { ...emptyCliQuotaSnapshot(cli, true), staleReason: 'unsupported', error: 'Live limits unavailable in this Linux session.' }
+}
+
+function validSnapshot(value: CliQuotaSnapshot, cli: SessionCli): boolean {
+  const percent = (v: number | null) => v === null || (Number.isFinite(v) && v >= 0 && v <= 100)
+  return value?.cli === cli && value.source === 'rpc' && value.error === null
+    && typeof value.updatedAt === 'string' && Number.isFinite(Date.parse(value.updatedAt))
+    && (value.planLabel === null || typeof value.planLabel === 'string')
+    && Array.isArray(value.windows) && value.windows.length <= 32 && JSON.stringify(value).length <= 16384
+    && value.windows.every(w => w && typeof w.id === 'string' && typeof w.label === 'string'
+      && percent(w.usedPercent) && percent(w.remainingPercent)
+      && (w.resetsAt === null || (typeof w.resetsAt === 'string' && Number.isFinite(Date.parse(w.resetsAt))))
+      && [w.usedCount, w.limitCount, w.windowMinutes].every(v => v == null || Number.isFinite(v)))
+}
+
+/** All sources come from successful PTYs. There is deliberately no connection factory here. */
+export class WslTelemetry {
+  private readonly live = new Set<LiveSession>()
+  private readonly pending = new Map<string, Promise<void>>()
+  private readonly coverage = new Map<string, string>()
+  private readonly quotas = new Map<string, Observation>()
+  private timer?: NodeJS.Timeout
+  private enabled = false
+
+  constructor(private readonly ledger: () => Ledger | null, private readonly changed: () => void) {}
+
+  attach(tabId: string, client: Channel, cli: SessionCli, id: string | null): () => void {
+    const session = { tabId, client, cli }
+    const { guid } = client.target
+    if (cli === 'copilot' && id) this.associate(guid, id)
+    if (!client.started) return () => {}
+    const finish = () => {
+      if (!this.live.delete(session)) return
+      release()
+      if (client.started) void this.collect(client)
+      this.invalidate(session)
+      if (!this.live.size) { clearInterval(this.timer); delete this.timer }
+    }
+    const release = client.retainSession(finish)
+    this.live.add(session)
+    this.timer ??= setInterval(() => {
+      void this.collectAll()
+      void this.refresh(undefined, false)
+    }, 30_000).unref()
+    void this.collect(client)
+    void this.probe(session, true)
+    return finish
+  }
+
+  associate(guid: string, id: string): void { this.ledger()?.associate('wsl:' + guid + ':' + id, false) }
+
+  async collectAll(): Promise<void> {
+    const clients = new Map([...this.live].map(({ client }) => [client.target.guid, client]))
+    await Promise.all([...clients.values()].map(client => this.collect(client)))
+  }
+
+  private collect(client: Channel): Promise<void> {
+    const { guid, name } = client.target
+    const ledger = this.ledger()
+    if (!ledger) return Promise.resolve()
+    // A final read queues behind an in-flight poll, which could predate the last request.
+    const work = (this.pending.get(guid) ?? Promise.resolve()).then(async () => {
+      let cursor = await ledger.wslCursor(guid)
+      for (let i = 0; i < 8; i++) {
+        if (!client.started) throw new Error()
+        const page = await client.call({ op: 'usage', cursor })
+        if (!page || !validUsagePage(page, cursor)) throw new Error()
+        if (page.reset || page.next.id !== cursor?.id) await ledger.importWsl({ guid, name }, cursor, page)
+        cursor = page.next
+        if (!page.more) {
+          this.coverage.set(guid, cursor.skipped ? cursor.skipped + ' invalid request records skipped.'
+            : cursor.id ? 'Direct Copilot requests only. Shutdown history excluded.' : 'No Copilot requests reported yet.')
+          return
+        }
+      }
+      this.coverage.set(guid, 'Import incomplete. More requests remain.')
+    }).catch(() => {
+      this.coverage.set(guid, 'Request data unavailable or unsupported. Saved usage retained.')
+    }).finally(() => { if (this.pending.get(guid) === work) this.pending.delete(guid) })
+    this.pending.set(guid, work)
+    return work
+  }
+
+  async drain(): Promise<void> { await Promise.all(this.pending.values()) }
+
+  warnings(distributions: WslDistribution[]): string[] {
+    return [...new Map(distributions.map(({ guid, name }) => {
+      const active = [...this.live].some(s => s.client.started && s.client.target.guid === guid)
+      const status = active ? this.coverage.get(guid) ?? 'Checking request coverage.'
+        : 'Disconnected. Saved requests may be incomplete. Start a Linux session to collect usage.'
+      return [guid, 'WSL · ' + name + ' — ' + status]
+    })).values()]
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (this.enabled === enabled) return
+    this.enabled = enabled
+    this.quotas.clear()
+    if (enabled) void this.refresh()
+    this.changed()
+  }
+
+  private key(s: LiveSession): string { return s.client.target.guid + ':' + s.cli }
+
+  private invalidate(s: LiveSession): void {
+    const key = this.key(s)
+    if (this.quotas.get(key)?.owner === s) {
+      this.quotas.delete(key)
+      const replacement = [...this.live].find(other => this.key(other) === key)
+      if (replacement) void this.probe(replacement, true)
+    }
+    this.changed()
+  }
+
+  entries(): WslQuotaEntry[] {
+    return [...this.quotas.values()].filter(q => q.owner.client.started).map(({ owner, snapshot, refreshing }) => ({
+      guid: owner.client.target.guid, name: owner.client.target.name, snapshot, refreshing,
+      tabIds: [...this.live].filter(s => this.key(s) === this.key(owner)).map(s => s.tabId),
+    }))
+  }
+
+  async refresh(target?: SessionCli, force = true, guid?: string): Promise<void> {
+    const groups = new Map([...this.live].filter(s => (!target || target === s.cli) && (!guid || guid === s.client.target.guid))
+      .map(s => [this.key(s), s]))
+    await Promise.all([...groups.values()].map(s => this.probe(s, force)))
+  }
+
+  private async probe(owner: LiveSession, force: boolean): Promise<void> {
+    const { cli, client } = owner
+    if (!this.enabled || !client.started || !this.live.has(owner)) return
+    const key = this.key(owner)
+    const previous = this.quotas.get(key)
+    const supported = cli === 'copilot' || cli === 'codex'
+    if (!force && previous?.refreshing) return
+    const check = !force && previous?.owner === owner && previous.context && previous.snapshot.updatedAt
+      && Date.now() - Date.parse(previous.snapshot.updatedAt) < 300_000 ? previous.context : undefined
+    // Each new observation supersedes all older replies for this distribution, across roots.
+    const current: Observation = { owner, snapshot: check ? previous!.snapshot : unavailable(cli), refreshing: supported }
+    this.quotas.set(key, current)
+    if (!check) this.changed()
+    if (!supported) return
+    const valid = () => this.quotas.get(key) === current && client.started && this.live.has(owner)
+    try {
+      if (check) {
+        const result = await client.call({ op: 'quota', cli, check })
+        if (!valid()) return
+        if (result?.context === check) { current.context = check; return }
+        current.snapshot = unavailable(cli)
+        this.changed()
+      }
+      const result = await client.call({ op: 'quota', cli })
+      if (!valid()) return
+      if (result?.snapshot && typeof result.context === 'string' && /^[0-9a-f]{64}$/.test(result.context)
+        && validSnapshot(result.snapshot, cli)) {
+        current.snapshot = result.snapshot
+        current.context = result.context
+      }
+    } catch { current.snapshot = unavailable(cli) }
+    finally {
+      current.refreshing = false
+      if (valid()) this.changed()
+    }
+  }
+}

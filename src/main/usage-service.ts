@@ -1,4 +1,6 @@
 import { Worker } from 'node:worker_threads'
+import type { WslDistribution } from './wsl-location.js'
+import type { UsageCursor, UsagePage } from './wsl-usage.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import type { UsageReport, UsageScope, UsageFlushResult } from './usage-types.js'
 
@@ -179,6 +181,11 @@ export class UsageService {
     const report = await this.call<UsageReport>('report', month, scope, timezone)
     if (this.lastCollectionError) report.warnings.push('Collection or backup failed: ' + this.lastCollectionError)
     return report
+  }
+  wslCursor(guid: string): Promise<UsageCursor | null> { return this.call('wslCursor', guid) }
+  importWsl(source: WslDistribution, previous: UsageCursor | null, page: UsagePage): Promise<void> {
+    this.noteSourceChanged()
+    return this.call('importWsl', source, previous, page)
   }
   associate(session: string, fork: boolean): void {
     void this.call('associate', session, fork).catch((error) => this.diagnostic(String(error)))

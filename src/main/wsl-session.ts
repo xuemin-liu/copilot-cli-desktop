@@ -175,7 +175,8 @@ export const wslLaunchIds = new WeakMap<PtySession, string>()
 
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
-  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined) {
+  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined,
+  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli']) => () => void) {
   const { cli } = request
   const restricted = cli === 'copilot' && request.preset === 'read-only'
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
@@ -201,6 +202,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
+    ...(observe ? { onProcessStarted: () => observe(session, client, cli) } : {}),
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
       ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',

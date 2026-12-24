@@ -289,7 +289,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   retryResolution: () => ipcRenderer.invoke('desktop:retry-resolution'),
   installCopilot: () => ipcRenderer.invoke('desktop:install-copilot'),
   getCliQuotas: () => ipcRenderer.invoke('desktop:cli-quotas'),
-  refreshCliQuotas: (cli) => ipcRenderer.invoke('desktop:refresh-cli-quotas', cli ?? null),
+  refreshCliQuotas: (cli, guid) => ipcRenderer.invoke('desktop:refresh-cli-quotas', cli ?? null, guid),
   onCliQuotasChanged: (listener) => {
     const handler = (_event, state) => listener(state)
     ipcRenderer.on('desktop:cli-quotas-changed', handler)

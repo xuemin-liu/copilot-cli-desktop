@@ -38,6 +38,8 @@ parentPort!.on('message', (message: { id: number; method: string; args: unknown[
       let result: unknown
       switch (message.method) {
         case 'collect': result = await collect(); break
+        case 'wslCursor': result = ledger!.wslCursor(message.args[0] as string); break
+        case 'importWsl': ledger!.importWsl(...message.args as Parameters<UsageLedger['importWsl']>); break
         case 'report': result = ledger!.report(message.args[0] as string, message.args[1] as UsageScope, message.args[2] as string | undefined); break
         case 'associate': ledger!.associate(message.args[0] as string, message.args[1] as boolean); break
         case 'export': await collect('none'); ledger!.exportTo(message.args[0] as string); break

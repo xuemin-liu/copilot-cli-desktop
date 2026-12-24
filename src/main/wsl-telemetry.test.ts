@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { parseCopilotQuotaResult } from './cli-quota-parse.js'
+import { UsageLedger } from './usage-ledger.js'
+import { UsageService } from './usage-service.js'
+import type { WslClient } from './wsl-client.js'
+import { linuxQuota } from './wsl-linux-quota.js'
+import { WslTelemetry } from './wsl-telemetry.js'
+import { readUsagePage, validUsagePage, type UsageCursor } from './wsl-usage.js'
+
+const ubuntu = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/one' }
+const rocky = { name: 'Rocky', guid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', root: '/two' }
+const id = '12345678-1234-1234-1234-123456789012'
+const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'wsl-usage-'))
+  const path = join(dir, 'session-store.db')
+  const source = new DatabaseSync(path)
+  const cleanup = () => { source.close(); rmSync(dir, { recursive: true, force: true }) }
+  source.exec(`PRAGMA journal_mode=WAL; CREATE TABLE assistant_usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
+    cache_read_tokens INTEGER, cache_write_tokens INTEGER, created_at TEXT, agent_id TEXT)`)
+  const add = (input = 15) => source.prepare("INSERT INTO assistant_usage_events VALUES (NULL,?,'model',?,2,3,2,'2026-09-01 01:00:00','private')").run(id, input)
+  return { path, dir, source, add, cleanup, ledgerPath: join(dir, 'usage.sqlite') }
+}
+
+test('two registrations and host isolate reused session IDs, repeated pages and restored request occurrences', async t => {
+  const { path, dir, add, ledgerPath, source, cleanup } = fixture()
+  add(); add(); add(-1)
+  const page = readUsagePage(path, null)
+  assert.equal(validUsagePage(page, null), true)
+  assert.equal(page.next.skipped, 1)
+  assert.equal(JSON.stringify(page).includes('private'), false)
+  assert.equal(validUsagePage({ ...page, rows: [...page.rows, { ...page.rows[0]!, input: -1 }] }, null), false)
+  let ledger = new UsageLedger(ledgerPath)
+  t.after(() => { ledger.close(); cleanup() })
+  await ledger.collect(dir)
+  ledger.importWsl(ubuntu, null, page)
+  ledger.importWsl(rocky, null, page)
+  assert.throws(() => ledger.importWsl(ubuntu, null, page), /Stale/)
+  ledger.associate('wsl:' + rocky.guid + ':' + id)
+  const report = ledger.report('2026-08', 'all', 'America/Chicago')
+  assert.equal(report.totals.input, 60)
+  assert.equal(report.sessions.length, 3)
+  assert.equal(ledger.report('2026-08', 'app').sessions[0]?.name.includes('Rocky'), true)
+  assert.equal(ledger.report('2026-08', 'app').totals.input, 20)
+  assert.equal(ledger.report('2026-08', 'all', 'UTC').totals.input, 0)
+  const backup = join(dir, 'copy.sqlite')
+  ledger.exportTo(backup)
+  ledger.close()
+  ledger = new UsageLedger(ledgerPath)
+  assert.deepEqual(ledger.wslCursor(ubuntu.guid), page.next)
+  source.exec('DELETE FROM assistant_usage_events')
+  add(); add()
+  const replay = readUsagePage(path, page.next)
+  assert.equal(replay.reset, true)
+  ledger.importWsl(ubuntu, page.next, replay)
+  ledger.restoreFrom(backup)
+  assert.equal(ledger.report('2026-09').totals.input, 60)
+  const restored = new UsageLedger(join(dir, 'new', 'usage.sqlite'))
+  try {
+    restored.restoreFrom(backup)
+    restored.importWsl(ubuntu, null, readUsagePage(path, null))
+    assert.equal(restored.report('2026-09', 'all', 'UTC').totals.input, 60)
+  } finally { restored.close() }
+})
+
+function channel(target: typeof ubuntu, read: (request: { op: string; cursor: UsageCursor | null }) => unknown) {
+  const sessions = new Set<() => void>()
+  const client = {
+    target, started: true, call: read,
+    retainSession(close: () => void) { sessions.add(close); return () => sessions.delete(close) },
+  }
+  return { client: client as unknown as WslClient, sessions, disconnect() {
+    client.started = false
+    for (const close of sessions) close()
+  } }
+}
+
+test('last short-lived PTY drains a request written after polling through the real usage worker and never reconnects', async t => {
+  const { path, dir, add, ledgerPath, cleanup } = fixture()
+  const worker = new UsageService(ledgerPath, join(dir, 'no-host'), () => {})
+  const service = new WslTelemetry(() => worker, () => {})
+  let reads = 0
+  const { client, sessions, disconnect } = channel(ubuntu, ({ cursor }) => { reads++; return readUsagePage(path, cursor) })
+  const release = service.attach('one', client, 'copilot', id)
+  const other = service.attach('two', client, 'copilot', id)
+  t.after(async () => { release(); other(); await service.drain(); await worker.stop(); cleanup() })
+  release(); release()
+  assert.equal(sessions.size, 1)
+  await service.drain()
+  add()
+  other()
+  await service.drain()
+  assert.equal(sessions.size, 0)
+  assert.equal((await worker.report('2026-09', 'app', 'UTC')).totals.input, 10)
+  disconnect()
+  const before = reads
+  await service.collectAll()
+  service.attach('closed', client, 'copilot', id)()
+  assert.equal(reads, before)
+  assert.match(service.warnings([ubuntu])[0]!, /Disconnected/)
+})
+
+const result = (used: number) => ({
+  context: 'a'.repeat(64),
+  snapshot: parseCopilotQuotaResult({ quotaSnapshots: { chat: { usedRequests: used, entitlementRequests: 100 } } }, new Date().toISOString()),
+})
+
+test('same-home switch invalidates an in-flight probe and old root results cannot overwrite another account', async () => {
+  let account = 'A'
+  assert.equal(await linuxQuota('copilot', undefined, async () => account, async () => {
+    account = 'B'
+    return result(95).snapshot
+  }), null)
+  const service = new WslTelemetry(() => null, () => {})
+  service.setEnabled(true)
+  let resolve!: (value: ReturnType<typeof result>) => void
+  const promise = new Promise<ReturnType<typeof result>>(done => { resolve = done })
+  const first = channel(ubuntu, () => promise)
+  let value: ReturnType<typeof result> | null = result(10)
+  const next = channel({ ...ubuntu, root: '/next' }, () => value)
+  const other = channel(rocky, () => result(80))
+  const stop = service.attach('old', first.client, 'copilot', id)
+  const stopNext = service.attach('new', next.client, 'copilot', id)
+  const stopOther = service.attach('other', other.client, 'copilot', id)
+  try {
+    await tick()
+    resolve(result(95))
+    await tick()
+    assert.deepEqual(service.entries().map(e => e.snapshot.windows[0]?.usedPercent), [10, 80])
+    value = null
+    await service.refresh('copilot', false, ubuntu.guid)
+    assert.equal(service.entries()[0]?.snapshot.windows.length, 0)
+    first.disconnect(); next.disconnect()
+    assert.deepEqual(service.entries().map(e => e.name), ['Rocky'])
+    service.setEnabled(false)
+    assert.deepEqual(service.entries(), [])
+  } finally { stop(); stopNext(); stopOther() }
+})

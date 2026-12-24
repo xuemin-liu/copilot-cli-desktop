@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
+import { readUsagePage } from './wsl-usage.js'
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readdirSync, readFileSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -29,6 +30,20 @@ async function fixture(action: (f: { root: string; home: string; path: string; s
   try { await action({ root, home, path, source, ledger, request, shutdown }) }
   finally { try { ledger.close() } catch {} try { source.close() } catch {} rmSync(root, { recursive: true, force: true }) }
 }
+
+test('Linux requests never absorb same-ID host shutdown residuals or inherit a host fork association', () =>
+  fixture(async ({ ledger, home, request, shutdown, source }) => {
+    request('2026-08-26T00:00:00Z')
+    const page = readUsagePage(join(home, 'session-store.db'), null)
+    ledger.importWsl({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }, null, page)
+    source.exec('DELETE FROM assistant_usage_events')
+    shutdown('2026-08-27T00:00:00Z', 100)
+    await ledger.collect(home)
+    assert.equal(ledger.report('2026-08', 'all', 'UTC').totals.input, 100)
+    ledger.associate(SESSION, true)
+    assert.equal(ledger.report('2026-08', 'app').totals.input, 0)
+    assert.equal(ledger.report('2026-08').totals.input, 50)
+  }))
 
 test('imports a live WAL store, separates gross input, and rescans without duplicates', () => fixture(async ({ ledger, home, request }) => {
   request(); await ledger.collect(home); await ledger.collect(home)

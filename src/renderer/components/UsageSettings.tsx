@@ -43,8 +43,8 @@ export function UsageSettings({ showCliUsage = true, onToggleCliUsage }: UsageSe
     return () => { active = false; off?.(); clearInterval(timer) }
   }, [])
 
-  const refreshQuota = useCallback((cli?: SessionCli): void => {
-    void window.copilotDesktopSettings.refreshCliQuotas?.(cli ?? null).then((next) => {
+  const refreshQuota = useCallback((cli?: SessionCli, guid?: string): void => {
+    void window.copilotDesktopSettings.refreshCliQuotas?.(cli ?? null, guid).then((next) => {
       if (next) { setQuotas(next); setQuotasNow(Date.now()) }
     }).catch(() => {})
   }, [])
@@ -76,7 +76,7 @@ export function UsageSettings({ showCliUsage = true, onToggleCliUsage }: UsageSe
     catch (reason) { setError(String(reason)) }
     finally { setBusy(false) }
   }
-  const anyRefreshing = SESSION_CLIS.some((cli) => quotas.refreshing[cli])
+  const anyRefreshing = SESSION_CLIS.some((cli) => quotas.refreshing[cli]) || quotas.wsl?.some(q => q.refreshing)
   return <section className="settings-section" aria-label="Usage and limits">
     <h2>Live CLI quotas</h2>
     <p className="settings-disclaimer">
@@ -100,8 +100,16 @@ export function UsageSettings({ showCliUsage = true, onToggleCliUsage }: UsageSe
     </div>
     {showCliUsage ? (
       <div className="usage-quotas-grid">
+        {quotas.wsl?.map(({ guid, name, snapshot, refreshing }) => (
+          <div key={guid + snapshot.cli} className="settings-card usage-quota-card">
+            <strong>WSL · {name}</strong>
+            <SessionQuotaDetails snapshot={snapshot} refreshing={refreshing} nowMs={quotasNow}
+              onRefresh={() => refreshQuota(snapshot.cli, guid)} />
+          </div>
+        ))}
         {SESSION_CLIS.map((cli) => (
           <div key={cli} className="settings-card usage-quota-card">
+            {!!quotas.wsl?.length && <strong>This computer</strong>}
             <SessionQuotaDetails
               snapshot={quotas.snapshots[cli]}
               refreshing={quotas.refreshing[cli] === true}
