@@ -708,7 +708,8 @@ if (!process.versions.electron) {
       for (const name of ['.bundled-skills-toggle', '.session-git-toggle', '.session-browser-toggle', '[title="Open in new window"]', '.session-restart', '.session-close']) {
         assert.ok(await ui(`${select(header + ' ' + name)}?.getClientRects().length`), name)
       }
-      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-keep-going-toggle').length`), 1)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .session-desktop-toggle, .session-fork').length`), 0)
     }
     await expectButtons()
     await assert.rejects(ipc('skillPacks', tab.id), /local session/)

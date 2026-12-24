@@ -192,7 +192,7 @@ interface Harness {
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
-  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>): { screen: string; connected: boolean; recipient: string }
+  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
   /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
@@ -1115,12 +1115,18 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             app.isReady = () => true;
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
-            const control = { screen: 'empty', connected: true, recipient: 'wsl:' + 'a'.repeat(64) };
+            const control = { screen: 'empty', connected: true, partial: false, expired: false, recipient: 'wsl:' + 'a'.repeat(64) };
             const relay = {
               sessionId: tab.lastSessionId, target: desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl,
               get connected() { return control.connected; },
+              get partial() { return control.partial; },
+              get awaitingRefresh() { return control.connected && (control.partial || control.expired); },
+              get status() { return control.expired ? null : this.last; },
               recipient: () => control.recipient,
-              async probe() { return this.status = await read(); }
+              async probe(options) {
+                if (options.fresh) control.expired = false;
+                return this.last = control.partial ? null : await read();
+              }
             };
             wslPromptRelays.set(session, relay);
             Object.defineProperties(session, {
@@ -14305,6 +14311,11 @@ test('WSL desktop sends recheck the recipient after paste, cancel on manual inpu
   const id = (await state()).schedules![0]!.id
   const edit = await h.request('desktop:schedule-edit', tab, id) as import('./workflow-schedules.js').ScheduleEdit
   await h.request('desktop:schedule-create', tab, { recipient, editId: id, revision: edit.revision, text: 'Check tests', kind: 'once', at: Date.now() })
+  control.expired = true
+  h.desktopSendTick()
+  await pause(30)
+  assert.equal(control.expired, false, 'wake triggers fresh verification')
+  assert.equal((await state()).schedules![0]!.pending!.hold, null, 'an expired cache alone does not hold an on-time prompt')
   control.connected = false
   h.desktopSendTick()
   const held = (await state()).schedules![0]!.pending!
@@ -14314,19 +14325,29 @@ test('WSL desktop sends recheck the recipient after paste, cancel on manual inpu
   control.connected = true
   control.screen = 'empty'
   await h.request('desktop:write-tab', tab, '\x03')
+  await h.request('desktop:write-tab', tab, '\x1b[A')
+  await h.request('desktop:write-tab', tab, '\r')
+  const priorInputs = spawn.written.length
   await pause(2100) // PromptDraft requires two seconds without input.
+  h.desktopSendTick()
+  await pause(50)
   await h.request('desktop:schedule-occurrence', held.id, 'send-now')
   h.desktopSendTick()
   await waitFor(pasted, messages => messages.length === 2, 'the edited prompt is sent once')
   assert.match(pasted()[1]!, /Check tests/)
   control.screen = 'draft'
-  await waitFor(() => spawn.written.includes('\r'), Boolean, 'verified enter')
+  await waitFor(() => spawn.written.slice(priorInputs).includes('\r'), Boolean, 'verified enter')
   status.recorded = true
   status.idle = false
   h.desktopSendTick()
   await pause(30)
   h.expireDesktopSend(tab)
   assert.equal((await state()).schedules![0]!.sent, 1)
+  control.partial = true
+  h.desktopSendTick()
+  await pause(30)
+  assert.equal((await state()).workflowDeliveries!.some(row => row.state === 'uncertain'), false)
+  control.partial = false
   status.idle = true
   status.end = 'final'
   h.desktopSendTick()

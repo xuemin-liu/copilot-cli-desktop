@@ -13,6 +13,7 @@ function validStatus(s: WslPromptStatus | null): s is WslPromptStatus {
     && (s.version === null || typeof s.version === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(s.version))
     && [s.idle, s.recorded, s.takeover, s.tool, s.done].every(v => typeof v === 'boolean')
     && (s.end === null || s.recorded && ['final', 'error', 'abort'].includes(s.end))
+    && (s.interrupted === undefined || s.interrupted === true && s.recorded && s.end === null)
     && (!s.done || s.end === 'final')
 }
 
@@ -21,6 +22,11 @@ export class WslPromptRelay {
   private last: WslPromptStatus | null = null
   private identity?: string
   private checked = 0
+  private partialSince: number | undefined
+  /** An incomplete record can delay reconciliation but can never authorize typing. */
+  get partial(): boolean {
+    return this.connected && this.partialSince !== undefined && Date.now() - this.partialSince < 5000
+  }
   busy = false
 
   constructor(private readonly client: Pick<WslClient, 'target' | 'started' | 'call'>,
@@ -29,7 +35,12 @@ export class WslPromptRelay {
   get connected(): boolean { return this.client.started }
   get meeting(): boolean { return !!this.endpoint.meetingActive }
   get status(): WslPromptStatus | null {
-    return this.connected && Date.now() - this.checked < 6000 ? this.last : null
+    const age = Date.now() - this.checked
+    return this.connected && age >= 0 && age < 6000 ? this.last : null
+  }
+  /** After sleep, let the next poll distinguish expired evidence from lost ownership. */
+  get awaitingRefresh(): boolean {
+    return this.partial || (this.connected && this.last !== null && !this.status)
   }
   get target() { return this.client.target }
 
@@ -45,7 +56,8 @@ export class WslPromptRelay {
     try {
       const start = Date.now()
       const result = await this.client.call({ op: 'prompt-status', ...options }).catch(() => null)
-      const status = this.connected && Date.now() - start <= 3000 && validStatus(result)
+      if (!options.recover) this.partialSince = result === 'partial' ? this.partialSince ?? start : undefined
+      const status = result !== 'partial' && this.connected && Date.now() - start <= 3000 && validStatus(result)
         && (!this.identity || result.identity === this.identity) ? result : null
       if (status) this.identity = status.identity
       if (!options.recover) {

@@ -132,6 +132,7 @@ export class LinuxMeetingBinding {
     const reader = request.recover ? new WslPromptLog(this.id, this.boundary, true)
       : this.monitor ??= new WslPromptLog(this.id, this.boundary)
     const result = await reader.read(join(dir, 'events.jsonl'), request.nonce)
+    if (reader.partial) return 'partial' as const
     if (!result?.cwd || await realpath(result.cwd) !== this.cwd) return null
     const folder = await copilotFolder(this.store, this.id)
     if (!folder || await realpath(folder) !== this.cwd) return null
@@ -140,7 +141,7 @@ export class LinuxMeetingBinding {
     if (bound.kind !== 'bound' || bound.sessionId !== this.id || !bound.deliveryReady) return null
     this.sender = owner
     await this.log.checkIdentity()
-    if (result.status.offset !== this.log.size) return null
+    if (result.status.offset !== this.log.size) return 'partial' as const
     const identity = createHash('sha256').update(JSON.stringify([process.getuid(), this.store, this.id])).digest('hex')
     return { ...result.status, identity }
   }

@@ -6445,7 +6445,7 @@ async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Prom
     const relay = tabs.length === 1 && promptRelay(tabs[0]!)
     const status = relay && await relay.probe({ nonce: nonceLine, recover: true })
     if (!status || !relay || promptRelay(tabs[0]!) !== relay || !relay.connected || recipientTabs(sessionId).length !== 1
-      || (status.recorded && !status.end && !status.takeover)) {
+      || (status.recorded && !status.end && !status.takeover && !status.interrupted)) {
       throw new Error('Reopen the original WSL conversation and wait for the prompt to finish before discarding this handoff.')
     }
     return { recorded: status.recorded, done: status.done }
@@ -6624,6 +6624,7 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
   if (tabs.length !== 1) { holdForPerson(); return }
   const tabId = tabs[0]!.id
   if (desktopSendsStarting.has(tabId) || desktopSendTurns.has(tabId)) return
+  if (promptRelay(tabs[0]!)?.awaitingRefresh) return
   const block = desktopSendBlocker(tabId)
   if (block) { if (!scheduleWaitsFor(block)) holdForPerson(); return }
   if (desktopSendSnapshot(tabId) !== schedule.snapshot) { holdForPerson(); return }
@@ -6642,10 +6643,21 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
 async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Promise<void> {
   const tabId = tab.id, run = desktopSendTurns.get(tabId)
   const old = relay.status
-  const status = await relay.probe(run ? { nonce: run.nonceLine } : {})
+  const draft = promptDrafts.get(tabId)
+  const reconcile = draft?.awaitingConversation && draft.empty && draft.quiet()
+  const status = await relay.probe({ ...(run ? { nonce: run.nonceLine } : {}), fresh: !!reconcile || relay.awaitingRefresh })
   const current = tabsState.tabs.find(t => t.id === tabId)
   if (!current || promptRelay(current) !== relay || desktopSendTurns.get(tabId) !== run) return
   const loop = keepGoingLoops.get(tabId)
+  if (relay.partial) return
+  const session = managedTabs.get(tabId)?.session
+  if (reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
+    && session?.idleCopilotPrompt === 'empty' && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
+    && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
+    && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
+    draft.conversationIdentified()
+    draft.commandOpensNoDialog()
+  }
   if (run && (!relay.connected || !desktopSendBound(tabId, run.sessionId))) {
     endDesktopSends(tabId, 'changed')
     broadcastState()
@@ -6675,6 +6687,8 @@ function desktopSendTick(): void {
   for (const [tabId, loop] of keepGoingLoops) {
     if (!tabsState.tabs.some(t => t.id === tabId)) { endDesktopSends(tabId, 'closed'); keepGoingLoops.delete(tabId); changed = true; continue }
     if (!loop.active) continue
+    const session = managedTabs.get(tabId)?.session
+    if (session && wslPromptRelays.get(session)?.awaitingRefresh) continue
     const reason = keepGoingCheck(loop)
     if (reason) { stopKeepGoing(loop, reason); changed = true; continue }
     if (loop.isDue(now)) void nudgeKeepGoing(loop).catch(error => { loop.backOff(Date.now()); reportDesktopSendFailure(error) })

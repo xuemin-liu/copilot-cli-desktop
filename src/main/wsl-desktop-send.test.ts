@@ -31,8 +31,10 @@ test('Linux cursor arms only new receipts, retains the completed turn across tak
   assert.equal(seed?.status.mode, 'manual')
   await appendFile(path, prompt(nonce + '\nprivate text').trimEnd())
   assert.equal(await log.read(path, nonce), null)
+  assert.equal(log.partial, true)
   await appendFile(path, '\n')
   const recorded = (await log.read(path, nonce))!.status
+  assert.equal(log.partial, false)
   assert.equal(recorded.recorded, true)
   assert.equal(recorded.idle, false)
   assert.equal(recorded.end, null)
@@ -51,7 +53,37 @@ test('Linux cursor arms only new receipts, retains the completed turn across tak
   assert.equal((await resumed.read(path, nonce))?.status.recorded, false)
 })
 
-test('a stopped distribution cannot be started by polling or a late probe, and identity changes invalidate verification', async () => {
+test('only a completed turn is idle across historical shutdown and verified resume', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'linux-resume-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.jsonl')
+  for (const completed of [true, false]) {
+    const history = start + prompt('original') + (completed ? finish : '') + line('session.shutdown')
+    const monitor = new WslPromptLog(id, Buffer.byteLength(history))
+    await writeFile(path, history)
+    assert.equal(await monitor.read(path), null)
+    await appendFile(path, line('session.resume', { context: { cwd: '/project' } }))
+    assert.equal((await monitor.read(path))?.status.idle, completed)
+    await appendFile(path, line('session.shutdown'))
+    assert.equal((await monitor.read(path))?.status.idle, false)
+  }
+})
+
+test('recovery counts an interrupted nonce without assigning the resumed answer to it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'linux-recovery-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.jsonl')
+  const old = start + prompt(nonce) + line('assistant.turn_start', { turnId: '1' })
+  await writeFile(path, old)
+  const live = await new WslPromptLog(id, 0, true).read(path, nonce)
+  assert.ok(live?.status.recorded && !live.status.interrupted && !live.status.end)
+  await appendFile(path, line('session.resume', { context: { cwd: '/project' } }) + finish)
+  const summary = (await new WslPromptLog(id, Buffer.byteLength(old), true).read(path, nonce))!.status
+  assert.deepEqual([summary.recorded, summary.interrupted, summary.end, summary.done], [true, true, null, false])
+})
+
+test('a stopped distribution cannot be started by polling or a late probe, and identity changes invalidate verification', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const status: WslPromptStatus = { identity: 'a'.repeat(64), offset: 40, version: null, mode: null, idle: true,
     end: null, tool: false, done: false, takeover: false, recorded: false }
   let calls = 0
@@ -61,17 +93,23 @@ test('a stopped distribution cannot be started by polling or a late probe, and i
   const endpoint = { close() {}, request: async () => ({ ok: false, message: '' }) }
   const relay = new WslPromptRelay(client, endpoint, id)
   assert.equal(await relay.probe({}), status)
+  t.mock.timers.tick(10_000)
+  assert.equal(relay.status, null)
+  assert.equal(relay.awaitingRefresh, true)
+  assert.equal(await relay.probe({ fresh: true }), status)
+  assert.equal(relay.awaitingRefresh, false)
   assert.notEqual(relay.recipient('project'), relay.recipient('another'))
   const other = new WslPromptRelay({ ...client, target: { ...client.target, guid: randomUUID() } }, endpoint, id)
   await other.probe({})
   assert.notEqual(relay.recipient('project'), other.recipient('project'))
   reply = { ...status, identity: 'b'.repeat(64) }
   assert.equal(await relay.probe({ fresh: true }), null)
+  assert.equal(relay.awaitingRefresh, false)
   reply = status
   const pending = relay.probe({ fresh: true })
   client.started = false
   assert.equal(await pending, null)
   assert.equal(relay.status, null)
   assert.equal(await relay.probe({ recover: true, nonce }), null)
-  assert.equal(calls, 4)
+  assert.equal(calls, 5)
 })

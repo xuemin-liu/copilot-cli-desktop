@@ -386,7 +386,9 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   }
   const dir = await create(id)
   const probe = () => relay.probe({ op: 'prompt-status', fresh: true })
-  assert.equal((await probe())?.version, '1.0.105')
+  const verified = await probe()
+  assert.ok(verified && verified !== 'partial')
+  assert.equal(verified.version, '1.0.105')
   await mkdir(join(home, 'sub'))
   await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '/sub\n')
   assert.equal(await probe(), null)

@@ -13,6 +13,7 @@ export class WslPromptLog {
   private expected: string | undefined
   private watching = false
   private started = false
+  partial = false
   private invalid = false
   private readonly status: WslPromptStatus = {
     identity: '', offset: 0, version: null, mode: null, idle: false,
@@ -43,6 +44,9 @@ export class WslPromptLog {
           status.version = version
         }
       }
+      // A resumed launch cannot complete the earlier interaction. Preserve the
+      // receipt for explicit reconciliation, never the next answer as its result.
+      if (this.recovery && this.watching && status.recorded) status.interrupted = true
       this.watching = false
     }
     if (event.type === 'session.permissions_changed') {
@@ -65,7 +69,9 @@ export class WslPromptLog {
     if (this.watching) this.turns.consume(line)
     const activity = this.activity.consume(line)
     if (activity !== undefined) status.idle = activity === 'idle'
-    if (event.type === 'session.shutdown') status.idle = false
+    // A previous process exiting doesn't undo its last completed turn. A new
+    // launch still needs its own start/resume record and live ownership proof.
+    if (event.type === 'session.shutdown' && offset >= this.boundary) status.idle = false
     if (!this.watching || activity !== 'idle') return
     this.watching = false
     const turn = this.turns.finish()
@@ -85,7 +91,8 @@ export class WslPromptLog {
     })
     this.cursor = snapshot.completeBytes
     this.invalid = false
-    if (this.cursor !== snapshot.size || !this.started) return null
+    this.partial = this.cursor !== snapshot.size
+    if (this.partial || !this.started) return null
     if (nonce !== this.expected) this.arm(nonce)
     return { status: { ...this.status, offset: this.cursor }, cwd: this.activity.sessionCwd }
   }

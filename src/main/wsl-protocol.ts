@@ -102,6 +102,7 @@ export interface WslPromptStatus {
   version: string | null
   mode: import('./permission-modes.js').SessionPermissionMode | null
   recorded: boolean
+  interrupted?: boolean
   takeover: boolean
   end: 'final' | 'error' | 'abort' | null
   tool: boolean
@@ -147,7 +148,7 @@ interface Responses {
   browse: WslDirectory
   tools: string
   meeting: string
-  'prompt-status': WslPromptStatus | null
+  'prompt-status': WslPromptStatus | 'partial' | null
   'meeting-changes': string
   'local-pin': LinuxReviewPin
   'reviewer-open': string
