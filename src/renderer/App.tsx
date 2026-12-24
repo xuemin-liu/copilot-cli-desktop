@@ -11,6 +11,7 @@ import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
+import { TERMINAL_PULL_PREVIEW_MODAL } from './terminal-pr-preview-events.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
 import { SkillPacksDialog } from './components/SkillPacksDialog.js'
@@ -25,10 +26,10 @@ import { readToolDockPreferences } from './tool-dock-state.js'
 import { OperationError } from './components/OperationError.js'
 import { MeetingStrip, type StripDock } from './components/MeetingStrip.js'
 import { regularTabCount, resolvePeekHostAndTab, visibleSessionTabs } from '../main/session-tab-machine.js'
-import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActivatedTab, resolveCloseShortcutAction } from './peek-state.js'
+import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActivatedTab, resolveCloseShortcutAction, sessionPaneTabs } from './peek-state.js'
 import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
-import { MAX_SESSION_TITLE_CHARS, worktreeNamePrefix } from '../main/session-name.js'
+import { MAX_SESSION_TITLE_CHARS, newSessionStartIn, offersExistingWorktrees, worktreeNamePrefix } from '../main/session-name.js'
 import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
@@ -50,26 +51,26 @@ interface CloseConfirmDialogState {
   summary?: CloseSummaryPreview | null
 }
 
-const SESSION_TERMINAL_INPUT = ':is(.session-pane-focused, .session-window) .xterm-helper-textarea'
+const SESSION_TERMINAL_INPUT = ':is(.session-pane-focused, .project-dock-main > .session-window) .xterm-helper-textarea'
 
 function cancelCloseSummary(requestId: string | null): void {
   if (requestId) void window.copilotDesktop.cancelCloseSummary(requestId).catch(() => {})
 }
 
 function restoreCloseDialogFocus(target: { tabId: string; source: SessionCloseSource }): void {
-  requestAnimationFrame(() => {
-    const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(target.tabId)
-      : target.tabId.replace(/["\\]/g, '\\$&')
-    const primary = target.source === 'header'
-      ? document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
-      : document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
-    const fallback = document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)
-    const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
-      ? primary
-      : fallback
-    element?.focus()
-  })
+  const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(target.tabId)
+    : target.tabId.replace(/["\\]/g, '\\$&')
+  const primary = target.source === 'sidebar'
+    ? document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
+    : target.source === 'window'
+      ? document.querySelector<HTMLElement>(`:is(.session-pane-visible, .session-window) button[data-close-session-id="${escapedId}"]`)
+      : document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
+  const fallback = document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)
+  const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
+    ? primary
+    : fallback
+  element?.focus()
 }
 
 const EMPTY_STATE: DesktopState = {
@@ -139,10 +140,12 @@ export function App(): JSX.Element {
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmDialogState | null>(null)
   const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
   closeConfirmRef.current = closeConfirm
+  const pendingCloseFocusRef = useRef<{ tabId: string; source: SessionCloseSource } | null>(null)
   const nextCloseRequestId = useRef(1)
-  const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
+  const [tools, setTools] = useState<ToolsState>({ global: { browserProfileId: '', overrides: 'shared', tabs: [] }, projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
-  const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
+  const globalToolTabs = state.windowSessionId || toolsProject?.documentPanel ? [] : tools.global.tabs
+  const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject, globalToolTabs) }
   const toolSelection = toolsProject?.selectionRevision ?? 0
   // Each main session keeps its own Chat tab while another session is in front.
   const [chatTabs, setChatTabs] = useState<ChatTabs>({})
@@ -241,7 +244,17 @@ export function App(): JSX.Element {
   useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
   const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />
   const anyModalOpenRef = useRef(false)
-  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
+  const [pullPreviewTab, setPullPreviewTab] = useState<string | null>(null)
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const { tabId, open } = (event as CustomEvent<{ tabId: string; open: boolean }>).detail
+      if (open) anyModalOpenRef.current = true
+      setPullPreviewTab(current => open ? tabId : current === tabId ? null : current)
+    }
+    window.addEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
+    return () => window.removeEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
+  }, [])
+  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null || pullPreviewTab !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
@@ -259,8 +272,8 @@ export function App(): JSX.Element {
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [state.activeProfileId, state.windowSessionId, state.multipleDocuments, documentTools])
   useEffect(() => {
-    if (documentTools) return window.copilotDesktop.onToolWindowNotice(setOperationError)
-  }, [documentTools])
+    if (documentTools || !state.windowSessionId) return window.copilotDesktop.onToolWindowNotice(setOperationError)
+  }, [documentTools, state.windowSessionId])
   useEffect(() => window.copilotDesktop.onToolWindowFlush(id => {
     const transfers = tools.projects.flatMap(project => project.tabs.filter(tab => tab.ownerId && !tab.detached)
       .map(tab => tab.kind === 'git' ? flushGitDrafts(tab.id) : flushTerminalHandoff(tab.id)))
@@ -309,8 +322,12 @@ export function App(): JSX.Element {
   const canOpenLocalTab = canOpenSessionTab(state.resolution, openRegularTabCount, state.maxSessionTabs)
   const canOpenWslTab = openRegularTabCount < state.maxSessionTabs
   const canOpenTab = activeProfile?.wsl ? canOpenWslTab : canOpenLocalTab
-  const { peekKey, hostTabId: peekHostTabId, peekTabId: activePeekTabId } = resolvePeekHostAndTab(state, peekReviewerByHost, state.activeProfileId)
-  const effectiveFocusedPeekTabId = focusedPeekTabId && focusedPeekTabId === activePeekTabId ? focusedPeekTabId : null
+  const { peekKey, hostTabId: peekHostTabId, peekTabId: activePeekTabId } = state.multipleDocuments
+    ? { peekKey: null, hostTabId: documentTab?.id ?? null, peekTabId: state.windowPeek?.tabId ?? null }
+    : resolvePeekHostAndTab(state, peekReviewerByHost, state.activeProfileId)
+  const effectiveFocusedPeekTabId = state.multipleDocuments
+    ? state.windowPeek?.focused ? activePeekTabId : null
+    : focusedPeekTabId === activePeekTabId ? focusedPeekTabId : null
   const activeWorkspaceTabId = activeWorkspaceRegularTab(state.tabs, state.activeTabId, state.activeProfileId)?.id ?? null
   const returnTab = agentSwitch && state.tabs.find(tab => tab.id === agentSwitch.sourceId)
   useEffect(() => {
@@ -323,14 +340,25 @@ export function App(): JSX.Element {
     }
   }, [activePeekTabId, focusedPeekTabId])
   useEffect(() => {
-    if (state.windowSessionId) return
+    if (state.multipleDocuments || state.windowSessionId) return
     void window.copilotDesktop.setFocusedPeekTab(effectiveFocusedPeekTabId).catch(() => {})
-  }, [effectiveFocusedPeekTabId, state.windowSessionId])
+  }, [effectiveFocusedPeekTabId, state.multipleDocuments, state.windowSessionId])
+  useEffect(() => {
+    if (state.multipleDocuments) {
+      setPeekReviewerByHost({})
+      setFocusedPeekTabId(null)
+    }
+  }, [state.multipleDocuments])
   const tabsRef = useRef(state.tabs)
   tabsRef.current = state.tabs
   const activeProfileIdRef = useRef(state.activeProfileId)
   activeProfileIdRef.current = state.activeProfileId
   const updatePeekReviewer = useCallback((nextPeekTabId: string | null): void => {
+    if (state.multipleDocuments) {
+      const id = nextPeekTabId ?? activePeekTabId
+      if (id) void window.copilotDesktop.documentPeek(id, nextPeekTabId ? 'show' : 'hide').catch(error => setOperationError(errorMessage(error)))
+      return
+    }
     if (!peekKey) return
     setPeekReviewerByHost((prev) => {
       const next: Record<string, string | null> = { ...prev, [peekKey]: nextPeekTabId }
@@ -341,7 +369,12 @@ export function App(): JSX.Element {
       return next
     })
     setFocusedPeekTabId(nextPeekTabId)
-  }, [peekKey, state.activeProfileId])
+  }, [activePeekTabId, peekKey, state.activeProfileId, state.multipleDocuments])
+  const focusPeek = (tabId: string | null): void => {
+    if (!state.multipleDocuments) setFocusedPeekTabId(tabId)
+    else if (activePeekTabId) void window.copilotDesktop.documentPeek(activePeekTabId, tabId ? 'focus' : 'blur')
+      .catch(error => setOperationError(errorMessage(error)))
+  }
   const updatePeekReviewerRef = useRef(updatePeekReviewer)
   // The dock's own takeover decision and session column, which the meeting strip's details stay inside.
   const [stripDock, setStripDock] = useState<StripDock>({ takeover: false, sessionColumn: null })
@@ -354,6 +387,15 @@ export function App(): JSX.Element {
   const updateStripDock = useCallback((layout: StripDock): void => {
     setStripDock((previous) => previous.takeover === layout.takeover && previous.sessionColumn === layout.sessionColumn ? previous : layout)
   }, [])
+  // A narrow tools dock hides the whole terminal area. Reveal it on Peek, without closing any tool tabs.
+  const lastPeekRequest = useRef(0)
+  const peekRequest = state.windowPeek?.request
+  useEffect(() => {
+    if (!peekRequest || lastPeekRequest.current === peekRequest || !stripDock.sessionColumn || !state.activeProfileId) return
+    lastPeekRequest.current = peekRequest
+    if (stripDock.takeover) actOnTools(state.activeProfileId, { type: 'visible', visible: false })
+    else if (!shortcutsBlocked()) document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus()
+  }, [peekRequest, state.activeProfileId, stripDock, actOnTools, shortcutsBlocked])
   updatePeekReviewerRef.current = updatePeekReviewer
   useEffect(() => window.copilotDesktop.onPeekReviewerRequest(({ tabId, peekKey: requestedKey }) => {
     setPeekReviewerByHost((prev) => applyPeekReviewerRequest(prev, tabsRef.current, { tabId, peekKey: requestedKey }, activeProfileIdRef.current))
@@ -393,19 +435,18 @@ export function App(): JSX.Element {
   const newSessionDefault = newSessionProfile?.name ?? null
   // Only a fresh session can get one; 'continue' and the picker resume an earlier session where it ran.
   const newSessionCli: SessionCli = inputDialog?.kind === 'new-session' ? inputDialog.cli : 'copilot'
-  // Another CLI's tab is always a new session of its own, in the project folder or an existing worktree.
+  // Other CLIs always start fresh and only create a worktree on explicit request.
   const newSessionOther = newSessionCli !== 'copilot'
   const newSessionFresh = inputDialog?.kind === 'new-session' && (inputDialog.attachments || newSessionOther)
     || newSessionProfile?.defaultResumeMode === 'new' || newSessionProfile?.defaultResumeMode === 'auto-resume'
-  const newSessionExisting = inputDialog?.kind === 'new-session' && newSessionFresh ? inputDialog.worktreePath : null
-  const newSessionWorktree = inputDialog?.kind === 'new-session' && newSessionFresh && newSessionExisting === null && !newSessionOther
-    && (inputDialog.worktree ?? Boolean(newSessionProfile?.launch?.worktree))
-  // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
-  const newSessionWslWorktree = inputDialog?.kind === 'new-session' && !!newSessionProfile?.wsl && inputDialog.worktree === true
-  // The project's existing worktrees, read when the dialog opens for it; empty when there are none or they cannot be read.
+  // The project's existing worktrees, read each time the dialog opens for it and when the CLI changes whether they are
+  // offered; empty while they are read, when there are none and when they cannot be read. A list from an earlier opening
+  // is never shown again: a worktree chosen from it could be missing from the new one.
   const [projectWorktrees, setProjectWorktrees] = useState<{ profileId: string; items: SessionWorktreeInfo[] } | null>(null)
-  const newSessionProfileId = newSessionFresh && !newSessionProfile?.wsl ? newSessionProfile?.id ?? null : null
+  const newSessionProfileId = inputDialog?.kind === 'new-session'
+    && offersExistingWorktrees({ wsl: Boolean(newSessionProfile?.wsl), fresh: Boolean(newSessionFresh) }) ? newSessionProfile?.id ?? null : null
   useEffect(() => {
+    setProjectWorktrees(null)
     if (!newSessionProfileId) return
     let stale = false
     window.copilotDesktop.listSessionWorktrees(newSessionProfileId)
@@ -414,6 +455,21 @@ export function App(): JSX.Element {
     return () => { stale = true }
   }, [newSessionProfileId])
   const newSessionWorktrees = newSessionProfileId && projectWorktrees?.profileId === newSessionProfileId ? projectWorktrees.items : []
+  // In WSL only an explicit choice: every WSL session is new, and the project's own worktree setting does not apply there.
+  // What the Start in list shows and what is sent both come from this, so an existing worktree the list no longer offers
+  // is neither shown as chosen nor started in.
+  const newSessionStart = inputDialog?.kind === 'new-session' ? newSessionStartIn({
+    wsl: Boolean(newSessionProfile?.wsl), fresh: Boolean(newSessionFresh), worktree: inputDialog.worktree, worktreePath: inputDialog.worktreePath,
+    defaultWorktree: !newSessionOther && Boolean(newSessionProfile?.launch?.worktree), offered: newSessionWorktrees.map((worktree) => worktree.path),
+  }) : null
+  const newSessionExisting = newSessionStart?.existing ?? null
+  const newSessionWorktree = newSessionStart?.newWorktree ?? false
+  const newSessionWslWorktree = !!newSessionProfile?.wsl && newSessionWorktree
+  // A WSL worktree session is a tab of this workspace, like one in a project on this computer.
+  const newSessionWslExisting = newSessionProfile?.wsl && newSessionExisting !== null ? newSessionExisting : null
+  // This workspace's tabs that run in a worktree. Linux tells folder names apart by case, so the path is matched as written.
+  const wslWorktreeUsers = (path: string): string[] => state.tabs
+    .filter((tab) => tab.workspaceProfileId === newSessionProfileId && tab.wslWorktree?.path === path).map((tab) => tab.title)
   // Which CLIs are installed, looked up each time the dialog opens: one installed a moment ago is offered at once.
   const [sessionClis, setSessionClis] = useState<SessionCliChoice[] | null>(null)
   const newSessionOpen = inputDialog?.kind === 'new-session'
@@ -519,8 +575,8 @@ export function App(): JSX.Element {
     const target = { tabId: current.tabId, source: current.source }
     cancelCloseSummary(current.summaryRequestId)
     closeConfirmRef.current = null
+    pendingCloseFocusRef.current = target
     setCloseConfirm(null)
-    restoreCloseDialogFocus(target)
   }, [])
   const confirmCloseTab = useCallback((): void => {
     const current = closeConfirmRef.current
@@ -534,8 +590,8 @@ export function App(): JSX.Element {
       () => {
         if (closeConfirmRef.current?.requestId !== requestId) return
         closeConfirmRef.current = null
+        pendingCloseFocusRef.current = { tabId, source }
         setCloseConfirm(null)
-        restoreCloseDialogFocus({ tabId, source })
       },
       (error: unknown) => {
         if (closeConfirmRef.current?.requestId !== requestId || !tabsRef.current.some(tab => tab.id === tabId)) {
@@ -649,13 +705,12 @@ export function App(): JSX.Element {
     }
     if (inputDialog.kind === 'new-session') {
       // An empty name keeps the default shown in the box: the project's name.
-      // A WSL worktree opens as a workspace of its own, which becomes the active one. Keep the dialog on the project it was
-      // opened for, so trying again after a failure does not start in that new workspace instead.
-      setInputDialog({ ...inputDialog, ...(newSessionWslWorktree && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
+      // Linux can take a while over a WSL worktree. Keep the dialog on the project it was opened for, so trying again after
+      // a failure starts in that workspace, whichever one is selected by then.
+      setInputDialog({ ...inputDialog, ...((newSessionWslWorktree || newSessionWslExisting !== null) && newSessionProfile ? { profileId: newSessionProfile.id } : {}), pending: true, error: null })
       // Only a choice made here is sent; otherwise the project's setting applies.
       const options = {
-        ...(newSessionProfile?.wsl ? { worktree: newSessionWslWorktree } : newSessionExisting !== null ? { worktreePath: newSessionExisting }
-          : inputDialog.worktree === null || !newSessionFresh || newSessionOther ? {} : { worktree: inputDialog.worktree }),
+        ...(newSessionStart?.options ?? {}),
         ...(inputDialog.sharedOverrides === null ? {} : { sharedOverrides: inputDialog.sharedOverrides }),
         ...(inputDialog.cli !== 'copilot' ? { cli: inputDialog.cli } : {}),
       }
@@ -769,9 +824,17 @@ export function App(): JSX.Element {
     if (closeConfirm.error) setOperationError(closeConfirm.error)
     cancelCloseSummary(closeConfirm.summaryRequestId)
     closeConfirmRef.current = null
+    pendingCloseFocusRef.current = target
     setCloseConfirm(null)
-    restoreCloseDialogFocus(target)
   }, [closeConfirm, state.tabs])
+
+  useEffect(() => {
+    if (closeConfirm !== null || switchSourceId !== null || !pendingCloseFocusRef.current) return
+    const target = pendingCloseFocusRef.current
+    pendingCloseFocusRef.current = null
+    if (anyModalOpenRef.current) return
+    restoreCloseDialogFocus(target)
+  }, [closeConfirm, switchSourceId])
 
   const sessionShortcut = useCallback((key: 'w' | 't'): void => {
     if (shortcutsBlocked()) return
@@ -790,10 +853,11 @@ export function App(): JSX.Element {
     const owner = tabShortcutOwner(target)
     if (owner === 'tools' && !documentTools) closeChat()
     if (owner === 'session') {
+      if (state.multipleDocuments && effectiveFocusedPeekTabId) { updatePeekReviewer(null); return }
       setOperationError(null)
       void window.copilotDesktop.dockTab(state.windowSessionId).catch(error => setOperationError(errorMessage(error)))
     }
-  }, [closeChat, documentTools, state.windowSessionId])
+  }, [closeChat, documentTools, effectiveFocusedPeekTabId, state.multipleDocuments, state.windowSessionId, updatePeekReviewer])
   const newSessionFromWindow = useCallback(() => {
     if (canOpenTab) void window.copilotDesktop.newSessionFromWindow().catch(error => setOperationError(errorMessage(error)))
   }, [canOpenTab])
@@ -858,31 +922,75 @@ export function App(): JSX.Element {
       if (!state.activeProfileId) return
       actOnTools(state.activeProfileId, currentChatTab || projectPanel?.tabs.length ? { type: 'visible', visible: !dockOpen } : { type: 'add', kind: 'new' })
     }}>{dockOpen ? '▥' : '+'} {toolsLabel}</button>
+  const generalActive = activeProfile?.general === true
+  const closeConfirmTab = closeConfirm && state.tabs.find(tab => tab.id === closeConfirm.tabId)
+  const closeDialog = closeConfirm && closeConfirmTab && (
+    <CloseSessionDialog tab={closeConfirmTab} context={{ ...buildSessionClosePromptContext(closeConfirmTab, state), source: closeConfirm.source }}
+      pending={closeConfirm.pending} error={closeConfirm.error} showSummary={closeConfirm.summaryRequestId !== null}
+      summary={closeConfirm.summary} onCancel={cancelCloseConfirm} onConfirm={confirmCloseTab} />
+  )
+  const meetingStrip = <MeetingStrip {...(state.multipleDocuments ? { documentId: documentTab?.id ?? null } : {})}
+      meetings={state.meetings ?? []} groups={state.tempReviewerGroups ?? []} tabs={state.tabs}
+      activeTabId={state.multipleDocuments ? documentTab?.id ?? null : activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
+      activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
+      toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
+  const sessionWorkspace = (renderDocument?: (visible: boolean, focused: boolean) => JSX.Element) =>
+    <SessionWorkspace onManageSkillPacks={setPackSource} renderDocument={renderDocument} tabs={sessionPaneTabs(state)}
+      activeTabId={state.multipleDocuments && !documentTab && activePeekTabId ? null : state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
+      toolbarObscured={anyModalOpen || stripDock.takeover}
+      peekTabId={activePeekTabId}
+      focusedPeekTabId={effectiveFocusedPeekTabId}
+      onFocusPeek={focusPeek}
+      onClearPeek={() => updatePeekReviewer(null)}
+      chatControl={chatControl}
+      toolsControl={toolsControl}
+      browserOpenId={null} onOpenBrowser={state.multipleDocuments
+        ? () => { if (state.activeProfileId) actOnTools(state.activeProfileId, { type: 'add', kind: 'browser' }) }
+        : openBrowser}
+      gitOpen={gitOpen && !generalActive} {...(generalActive ? {} : { onToggleGit: toggleGit })}
+      poppedOutTabIds={separateIds ?? []} documentWindows={state.multipleDocuments ? state.poppedOutTabIds ?? [] : null}
+      desktopControlAllowed={state.desktopControlAllowed === true}
+      desktopControlReadyTabIds={state.desktopControlReadyTabIds ?? []}
+      desktopControl={state.desktopControl ?? {}}
+      keepGoing={state.keepGoing ?? []}
+      desktopSendAvailability={state.desktopSendAvailability ?? {}}
+      schedules={state.schedules ?? []}
+      scheduleError={state.scheduleError ?? null}
+      onPopOut={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
+      onActivate={handleActivateTab}
+      onClose={requestCloseTab}
+      onRestart={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
+      onUseCliSettings={(tabId, keys) => handleOperation(window.copilotDesktop.useCliSettings(tabId, keys))}
+      onChooseFolder={(tabId) => handleOperation(window.copilotDesktop.chooseTabFolder(tabId))}
+      onShowLog={(tabId) => showLog(tabId)}
+      onCreate={() => openNewSession()}
+      onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
+
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
     if (!tab) return <div className="loading-screen">Returning session…</div>
     gitPanelAvailable.current = documentTools && !activeProfile?.general
-    const session = <SessionWindow multipleDocuments={Boolean(state.multipleDocuments)}
+    const renderSession = (active: boolean, focused: boolean) => <SessionWindow active={active} focused={focused} multipleDocuments={Boolean(state.multipleDocuments)}
       toolsControl={documentTools && <>{toolsControl}{!activeProfile?.general &&
         <button type="button" aria-pressed={gitOpen} title="Git (Ctrl+Shift+G)" onClick={toggleGit}>Git</button>}</>}
-      onManageSkillPacks={setPackSource} tab={tab} error={operationError} chatControl={chatControl}
+      onManageSkillPacks={setPackSource} tab={tab} tabs={state.tabs} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
       onDismissError={() => setOperationError(null)}
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
+      {...(state.multipleDocuments ? { onClose: (options?: SessionCloseOptions) => requestCloseTab(tab.id, options) } : {})}
       onRestart={() => handleOperation(window.copilotDesktop.restartTab(tab.id))}
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
       onShowLog={() => showLog(tab.id)} />
-    return <>{packDialog}{recent.dialog}{documentTools
+    const session = documentTab ? sessionWorkspace(renderSession) : renderSession(true, true)
+    return <div className="session-document">{packDialog}{recent.dialog}{closeDialog}{documentTab && meetingStrip}{documentTools
       ? <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen}
           chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
-          obscured={anyModalOpen}>{session}</ToolPanelWorkspace>
-      : <DetachedSessionChatDock chat={chatPanel} onClose={closeChat}>{session}</DetachedSessionChatDock>}</>
+          onDockLayout={updateStripDock} obscured={anyModalOpen}>{session}</ToolPanelWorkspace>
+      : <DetachedSessionChatDock chat={chatPanel} onLayout={updateStripDock} onClose={closeChat}>{session}</DetachedSessionChatDock>}</div>
   }
 
-
-  const generalActive = activeProfile?.general === true
   gitPanelAvailable.current = viewMode === 'desktop' && state.activeProfileId !== null && !generalActive
 
   if (viewMode === 'loading') {
@@ -919,6 +1027,7 @@ export function App(): JSX.Element {
         profiles={state.profiles}
         tabs={state.tabs}
         meetings={state.meetings ?? []}
+        taskWarnings={state.taskWarnings ?? []}
         workflowTasks={state.workflowTasks ?? []}
         tieredReviewDefault={state.tieredReviewDefault}
         tieredReviews={state.tieredReviews}
@@ -935,6 +1044,7 @@ export function App(): JSX.Element {
         workflowPausedProjects={state.workflowPausedProjects??[]}
         workflowAutomationError={state.workflowAutomationError??null}
         workflowError={state.workflowError ?? null}
+        workflowNotice={state.workflowNotice ?? null}
         workflowDeliveries={state.workflowDeliveries ?? []}
         workflowDeliveryError={state.workflowDeliveryError ?? null}
         installedCliVersion={state.resolution?.version ?? null}
@@ -967,7 +1077,7 @@ export function App(): JSX.Element {
         onSelectWorkspace={openAddWorkspace}
         onActivateProfile={(profileId) => {
           setFocusedPeekTabId(null)
-          void window.copilotDesktop.activateProfile(profileId)
+          void window.copilotDesktop.activateProfile(profileId).catch(error => setOperationError(errorMessage(error)))
         }}
         onRemoveProfile={(profile) => {
           if (!window.confirm(`Remove the workspace "${profile.name}" from Copilot CLI Desktop?\n\nIts project folder and files are not changed. Saved SSH connections, terminal preferences and default terminal logs for this workspace will be deleted. Logs in a custom folder are kept. Add the workspace again any time.`)) return
@@ -1023,52 +1133,18 @@ export function App(): JSX.Element {
             <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>
           </div>}
           {agentSwitch && activeWorkspaceTabId === agentSwitch.tabId && <div className="agent-switch-notice" role="status">
-            <span>{agentSwitch.copy === 'copied' ? 'Context copied. Paste at the new prompt and review before sending.'
-              : agentSwitch.copy === 'stale' ? 'New session opened. Something changed during launch, so no text was copied.'
-              : agentSwitch.copy === 'failed' ? 'New session opened. Desktop couldn’t copy the context to the clipboard.'
-              : 'Started a fresh session without copying text.'}</span>
+            <span>Conversation transferred. Continue here.</span>
             {returnTab && <button type="button" title={returnTab.title} onClick={() => {
               handleActivateTab(returnTab.id)
               setAgentSwitch(null)
             }}>Back to {sessionCliLabel(returnTab.cli)}</button>}
             <button type="button" className="icon-button" aria-label="Dismiss agent switch" onClick={() => setAgentSwitch(null)}>×</button>
           </div>}
-          <MeetingStrip meetings={state.meetings ?? []} groups={state.tempReviewerGroups ?? []} tabs={state.tabs}
-            activeTabId={activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
-            activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
-            toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
+          {meetingStrip}
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen} onDockLayout={updateStripDock}
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
             obscured={anyModalOpen || sidebarProjectsOpen || fanOutNotice !== null}>
-          <SessionWorkspace onManageSkillPacks={setPackSource} tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
-            toolbarObscured={anyModalOpen || stripDock.takeover}
-            peekTabId={activePeekTabId}
-            focusedPeekTabId={effectiveFocusedPeekTabId}
-            onFocusPeek={setFocusedPeekTabId}
-            onClearPeek={() => updatePeekReviewer(null)}
-            chatControl={chatControl}
-            toolsControl={toolsControl}
-            browserOpenId={null} onOpenBrowser={state.multipleDocuments
-              ? () => { if (state.activeProfileId) actOnTools(state.activeProfileId, { type: 'add', kind: 'browser' }) }
-              : openBrowser}
-            gitOpen={gitOpen && !generalActive} {...(generalActive ? {} : { onToggleGit: toggleGit })}
-            poppedOutTabIds={separateIds ?? []} documentWindows={state.multipleDocuments ? state.poppedOutTabIds ?? [] : null}
-            desktopControlAllowed={state.desktopControlAllowed === true}
-            desktopControlReadyTabIds={state.desktopControlReadyTabIds ?? []}
-            desktopControl={state.desktopControl ?? {}}
-            keepGoing={state.keepGoing ?? []}
-            desktopSendAvailability={state.desktopSendAvailability ?? {}}
-            schedules={state.schedules ?? []}
-            scheduleError={state.scheduleError ?? null}
-            onPopOut={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
-            onActivate={handleActivateTab}
-            onClose={requestCloseTab}
-            onRestart={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
-            onUseCliSettings={(tabId, keys) => handleOperation(window.copilotDesktop.useCliSettings(tabId, keys))}
-            onChooseFolder={(tabId) => handleOperation(window.copilotDesktop.chooseTabFolder(tabId))}
-            onShowLog={(tabId) => showLog(tabId)}
-            onCreate={() => openNewSession()}
-            onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
+            {sessionWorkspace()}
           </ToolPanelWorkspace>
           </>
         )}
@@ -1082,11 +1158,9 @@ export function App(): JSX.Element {
       {packDialog}
       {switchSourceId && <SwitchAgentDialog key={switchSourceId} tabId={switchSourceId}
         atLimit={openRegularTabCount >= state.maxSessionTabs} onClose={result => {
+          if (!result) pendingCloseFocusRef.current = { tabId: switchSourceId, source: 'sidebar' }
           setSwitchSourceId(null)
-          if (!result) {
-            restoreCloseDialogFocus({ tabId: switchSourceId, source: 'sidebar' })
-            return
-          }
+          if (!result) return
           setFocusedPeekTabId(null)
           setAgentSwitch({ ...result, sourceId: switchSourceId })
           requestAnimationFrame(() => document.querySelector<HTMLElement>(SESSION_TERMINAL_INPUT)?.focus())
@@ -1096,22 +1170,7 @@ export function App(): JSX.Element {
         <SessionHistoryDialog entries={history.entries} loadError={history.loadError} pendingSessionId={history.pendingSessionId}
           openError={history.openError} onOpen={openFromHistory} onClose={closeHistory} />
       )}
-      {closeConfirm && (() => {
-        const closeConfirmTab = state.tabs.find((tab) => tab.id === closeConfirm.tabId)
-        if (!closeConfirmTab) return null
-        return (
-          <CloseSessionDialog
-            tab={closeConfirmTab}
-            context={buildSessionClosePromptContext(closeConfirmTab, state)}
-            pending={closeConfirm.pending}
-            error={closeConfirm.error}
-            showSummary={closeConfirm.summaryRequestId !== null}
-            summary={closeConfirm.summary}
-            onCancel={cancelCloseConfirm}
-            onConfirm={confirmCloseTab}
-          />
-        )
-      })()}
+      {closeDialog}
       {importReview ? (
         <SessionTransferPanel preview={{ mode: 'import', data: importReview.data }} desktop={state}
           dialogProfileId={importReview.profileId} close={(notice, started) => {
@@ -1224,7 +1283,7 @@ export function App(): JSX.Element {
                 <label htmlFor="new-session-start-in">Start in</label>
                 <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending || !newSessionFresh}
                   title={newSessionFresh ? undefined : 'This project resumes an earlier session, which keeps the folder it ran in.'}
-                  value={newSessionExisting !== null ? `existing:${newSessionExisting}` : newSessionWorktree ? 'new' : 'folder'}
+                  value={newSessionStart?.value ?? 'folder'}
                   onChange={(event) => {
                     const choice = event.target.value
                     setInputDialog(choice.startsWith('existing:')
@@ -1232,7 +1291,7 @@ export function App(): JSX.Element {
                       : { ...inputDialog, worktree: choice === 'new', worktreePath: null, error: null })
                   }}>
                   <option value="folder">The project folder</option>
-                  <option value="new" disabled={newSessionOther} title={newSessionOther ? 'The desktop makes new worktrees for Copilot sessions only.' : undefined}>A new Git worktree</option>
+                  <option value="new">A new Git worktree</option>
                   {newSessionWorktrees.map((worktree) => {
                     const users = state.tabs.filter((tab) => tab.worktree && tab.worktree.path.toLowerCase() === worktree.path.toLowerCase()).map((tab) => tab.title)
                     return <option key={worktree.path} value={`existing:${worktree.path}`} title={worktree.path}>
@@ -1245,18 +1304,34 @@ export function App(): JSX.Element {
             {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && (
               <>
                 <label htmlFor="new-session-start-in">Start in</label>
-                <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending} value={newSessionWslWorktree ? 'new' : 'folder'}
-                  onChange={(event) => setInputDialog({ ...inputDialog, worktree: event.target.value === 'new', worktreePath: null, error: null })}>
+                <select id="new-session-start-in" name="start-in" disabled={inputDialog.pending}
+                  value={newSessionStart?.value ?? 'folder'}
+                  onChange={(event) => {
+                    const choice = event.target.value
+                    setInputDialog(choice.startsWith('existing:')
+                      ? { ...inputDialog, worktree: false, worktreePath: choice.slice('existing:'.length), error: null }
+                      : { ...inputDialog, worktree: choice === 'new', worktreePath: null, error: null })
+                  }}>
                   <option value="folder">The project folder</option>
                   <option value="new">A new Git worktree</option>
+                  {newSessionWorktrees.map((worktree) => {
+                    const users = wslWorktreeUsers(worktree.path)
+                    return <option key={worktree.path} value={`existing:${worktree.path}`} title={worktree.path}>
+                      Worktree {worktree.branch ?? `${worktree.name} (detached)`}{users.length > 0 ? ` · used by ${users.join(', ')}` : ''}
+                    </option>
+                  })}
                 </select>
               </>
             )}
             {inputDialog.kind === 'new-session' && newSessionDefault !== null && newSessionOther && !newSessionProfile?.wsl && (
               <p className="fork-hint">
-                The tab is {sessionCliLabel(newSessionCli)} itself, in this project’s folder, with its own sign-in, settings and approvals.
+                The tab is {sessionCliLabel(newSessionCli)} itself, with its own sign-in, settings and approvals.
                 Permission presets and tasks are for Copilot sessions{isSideChatOtherCli(newSessionCli) ? '' : ', and so are side chats'}; it can still join a meeting as an outside agent.
-                {newSessionExisting !== null && <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>}
+                {newSessionWorktree
+                  ? <> It starts in its own Git worktree and branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || sessionCliLabel(newSessionCli))}-…</code>.</>
+                  : newSessionExisting !== null
+                    ? <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>
+                    : <> It starts in the project folder.</>}
                 <> See Settings → CLI updates for automatic updates. For manual updates, use <code>{OTHER_CLI_UPDATES[newSessionCli].command}</code> or follow the
                   <button type="button" className="link-button"
                     onClick={() => { void window.copilotDesktop.openExternalUrl(OTHER_CLI_UPDATES[newSessionCli].url).catch((error: unknown) => setOperationError(errorMessage(error))) }}> update instructions for your installation</button>.</>
@@ -1266,7 +1341,10 @@ export function App(): JSX.Element {
               {workspaceLabel(newSessionProfile)}<br />{sessionClis === null ? 'Checking Linux CLIs…'
                 : 'Uses Linux sign-in and CLI settings. Attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
               {newSessionWslWorktree && <><br />Desktop creates the worktree and its branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionProfile.name)}-…</code>,
-                in Linux next to the repository and opens it as a separate WSL workspace. A large repository can take a while. Desktop does not remove the worktree.</>}
+                in Linux next to the repository, and the session starts there as a tab of this workspace. A large repository can take a while.
+                Desktop does not remove the worktree.</>}
+              {newSessionWslExisting !== null && <><br />It starts in the existing worktree <code>{newSessionWslExisting}</code>, on whatever it has checked out,
+                as a tab of this workspace.</>}
             </p>}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
               <p className="input-dialog-error" role="alert">{newSessionCliMissing.error?.split('\n', 1)[0]}</p>

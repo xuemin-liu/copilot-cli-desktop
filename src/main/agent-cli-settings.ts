@@ -8,7 +8,8 @@ import { OTHER_CLIS, type OtherCli } from './session-cli.js'
  * desktop observes from an event stream — the other CLIs expose no such stream, so "permission" here is a set of
  * launch flags only. Every field is optional; an absent field means "inherit": emit no flag and let the CLI use its
  * own default. A tab snapshots the workspace's config at creation (see RestoredTab.otherCliConfig) so a later profile
- * edit never changes how an already-created tab relaunches.
+ * edit never changes how an already-created tab relaunches. Model and effort are only where a session starts: once its
+ * conversation is stored, a relaunch follows `resumeOtherCliConfig` instead.
  */
 export type PerCliConfig = Record<string, string>
 export type OtherCliConfig = Partial<Record<OtherCli, PerCliConfig>>
@@ -245,6 +246,12 @@ export function helpListsFlag(help: string, flag: string): boolean {
   return new RegExp(`(^|[^\\w-])${escapeRegExp(flag)}(?![\\w-])`, 'm').test(help)
 }
 
+/** Keep the conversation store owned by the tab process tree, even when a shared daemon is running. */
+export function conversationProcessArgs(cli: OtherCli, help: string | null): string[] {
+  const flag = cli === 'codex' ? '--no-daemon' : cli === 'antigravity' ? '--no-server' : null
+  return help && flag && helpListsFlag(help, flag) ? [flag] : []
+}
+
 /**
  * Which configured fields a launch cannot apply: a level this build does not know, or a flag the resolved binary's
  * `--help` does not list. `help` is null when it could not be read; then every configured field is unverified and
@@ -293,6 +300,118 @@ export function buildOtherCliLaunchArgs(cli: OtherCli, config: PerCliConfig | un
     else args.push('--effort', effort)
   }
   return args
+}
+
+/** What a stored Claude Code session last recorded about its model and effort. */
+export interface ClaudeSessionSelection {
+  /** The last effort. `inherit` when the session left it to Claude Code after that; null when none is recorded. */
+  effort: string | null
+  /** Whether ultracode was last turned on or off, or ruled out by choosing an effort; null when nothing says. */
+  ultracode: 'on' | 'off' | null
+  /** The model last chosen with `/model`. `inherit` when its name does not say which one; null when none was chosen. */
+  model: string | null
+  /** The session's own model when its last turn since that choice started, as Claude Code asks for it; null when not known. */
+  askedModel: string | null
+  /**
+   * Whether Claude Code resumes on that model. It resumes on the name that the last answer came with, which is another
+   * one after a skill with a model of its own, or when a gateway reports the model behind the name it was asked for.
+   */
+  modelRestored: boolean
+}
+
+/** Nothing is known about the session: its saved settings are the best guess. */
+export const NO_CLAUDE_SELECTION: Readonly<ClaudeSessionSelection> = {
+  effort: null, ultracode: null, model: null, askedModel: null, modelRestored: true,
+}
+
+/** Whether Claude Code uses a provider with deployment IDs of its own, which the model names in a transcript need not be. */
+export function claudeProviderInUse(env: Readonly<Record<string, string | undefined>>): boolean {
+  return Object.entries(env).some(([name, value]) => (
+    /^CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$/i.test(name) && /^(?:1|true|yes|on)$/i.test(value?.trim() ?? '')
+  ))
+}
+
+/** The model that the environment makes the alias of `family` stand for, if it names one. */
+export function claudeFamilyOverride(env: Readonly<Record<string, string | undefined>>, family: string): string | undefined {
+  const variable = `ANTHROPIC_DEFAULT_${family}_MODEL`.toUpperCase()
+  return Object.entries(env).find(([name, value]) => name.toUpperCase() === variable && !!value?.trim())?.[1]?.trim()
+}
+
+/**
+ * Whether this environment makes Claude Code resume on another model than the session's own: one of its model variables
+ * is set, or a provider whose deployment IDs it does not restore is in use.
+ */
+export function claudeModelNotRestored(env: Readonly<Record<string, string | undefined>>): boolean {
+  return claudeProviderInUse(env) || Object.entries(env).some(([name, value]) => (
+    /^ANTHROPIC_(?:DEFAULT_(?:[A-Z]+_)?)?MODEL$/i.test(name) && !!value?.trim()
+  ))
+}
+
+const FAMILY_ALIAS = /^(?:fable|opus|sonnet|haiku)$/
+
+/** Whether a session set to `wanted`, an alias or a model ID, can ask for the model `asked`. */
+function claudeModelAsksFor(wanted: string, asked: string, env: Readonly<Record<string, string | undefined>>): boolean {
+  const plain = (model: string): string => model.toLowerCase().replace(/\[1m\]$/, '').replace(/-\d{8}$/, '')
+  const name = plain(wanted)
+  const inFamily = (family: string): boolean => {
+    const override = claudeFamilyOverride(env, family)
+    // A gateway's own name can contain the word too, but the alias does not lead to it.
+    const words = plain(asked).split('-')
+    return (words[0] === 'claude' && words.includes(family)) || (override !== undefined && plain(override) === plain(asked))
+  }
+  // It plans with Opus and works with Sonnet.
+  if (name === 'opusplan') return inFamily('opus') || inFamily('sonnet')
+  return FAMILY_ALIAS.test(name) ? inFamily(name) : name === plain(asked)
+}
+
+/**
+ * The settings for resuming a stored conversation. Its permissions stay the tab's own. Its model and effort are the ones
+ * the session last used, not the ones it was started with:
+ * - Codex restores both itself.
+ * - Claude Code resumes on the model that last answered, but not on every model: it replaces some older ones and
+ *   `opusplan`. The model chosen in the session, or else the saved one, is therefore passed as long as the session's
+ *   turns agree with it. When they do not, the session has moved to the model that they asked for, which is passed only
+ *   when Claude Code would not resume on it.
+ * - Claude Code does not restore effort, which therefore comes from its transcript. The transcript records ultracode as
+ *   `xhigh`, so a saved `ultracode` stands until the session says it changed.
+ * - Antigravity keeps the saved model: whether it restores the conversation's own is not established.
+ */
+export function resumeOtherCliConfig(
+  cli: OtherCli,
+  config: PerCliConfig | undefined,
+  selection: Readonly<ClaudeSessionSelection> = NO_CLAUDE_SELECTION,
+  env: Readonly<Record<string, string | undefined>> = {},
+): PerCliConfig {
+  if (cli === 'antigravity') return { ...config }
+  const { [MODEL_FIELD]: model, [EFFORT_FIELD]: savedEffort, ...result } = config ?? {}
+  if (cli === 'codex') return result
+  const { askedModel: asked } = selection
+  const wanted = selection.model === 'inherit' ? undefined : selection.model ?? model
+  const restored = asked !== null && selection.modelRestored && !claudeModelNotRestored(env)
+  const moved = asked !== null && !(wanted && claudeModelAsksFor(wanted, asked, env))
+  // A transcript's end can lack the choice of an older model of the same family, which the alias would replace.
+  const resumed = restored && (moved || FAMILY_ALIAS.test(wanted ?? '')) ? undefined : moved ? asked : wanted
+  if (resumed) result[MODEL_FIELD] = resumed
+  const { effort: recorded, ultracode } = selection
+  const level = recorded ?? (savedEffort === 'ultracode' && ultracode !== null ? 'xhigh' : savedEffort)
+  const keepsUltracode = level === 'xhigh' && (ultracode === 'on' || (ultracode === null && savedEffort === 'ultracode'))
+  const effort = keepsUltracode ? 'ultracode' : level
+  if (effort && effort !== 'inherit') result[EFFORT_FIELD] = effort
+  return result
+}
+
+/**
+ * A stored conversation's config without a model or effort that this build or the installed CLI cannot take. They can come
+ * from the conversation itself, where no saved setting can be cleared to get past them, so losing one must not stop a
+ * resume. Permissions are kept, and so is the model of Antigravity, which does not restore one.
+ */
+export function withoutUnusableSelection(cli: OtherCli, config: PerCliConfig, help: string | null): PerCliConfig {
+  if (cli === 'antigravity') return config
+  const result = { ...config }
+  for (const { key } of incompatibleOtherCliFields(cli, config, help)) {
+    if (key === MODEL_FIELD || key === EFFORT_FIELD) delete result[key]
+  }
+  return result
 }
 
 /**

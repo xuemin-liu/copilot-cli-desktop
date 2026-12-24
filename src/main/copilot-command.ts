@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { runProbe } from './background-exec.js'
 import type { CopilotResolution } from './types.js'
 import { withCopilotPathAdditions } from './resolve-copilot.js'
 import { copilotEffortOption } from './session-launch.js'
@@ -41,7 +42,10 @@ export async function runCopilotCommand(
 ): Promise<CopilotCommandResult> {
   if (resolution.version === null) throw new Error('Copilot CLI is not installed')
   const env = withCopilotPathAdditions(options.env ?? process.env, resolution.pathAdditions)
-  const result = await execFileAsync(
+  // Updates and plugin mutations must not be queued or aborted with background reads on quit.
+  const read = args[0] === '--help' || (args[0] === 'plugins' && args[1] === 'list')
+  const execute = read ? runProbe : execFileAsync
+  const result = await execute(
     resolution.command,
     buildCopilotCommandArgs(resolution, args),
     {

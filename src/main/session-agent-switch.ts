@@ -24,8 +24,7 @@ export interface AgentSwitchPreview {
 
 export interface AgentSwitchResult {
   tabId: string
-  /** A newly opened tab must never be launched again just to retry a clipboard write. */
-  copy: 'none' | 'copied' | 'failed' | 'stale'
+  retry?: true
 }
 
 export function agentSwitchChoice(profile: WorkspaceProfile, choice: SessionCliChoice, copilotModel = ''): AgentSwitchChoice {

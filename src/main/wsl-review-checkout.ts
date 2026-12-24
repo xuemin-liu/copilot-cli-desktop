@@ -2,7 +2,7 @@
 import type { GitRunner } from './git-runner.js'
 import type { GitTrustStore } from './git-trust.js'
 import { isLocalFilesystemPath } from './external-targets.js'
-import { ensureOriginBranchCommit, projectCredentialSettings } from './pr-review-launch.js'
+import { ensureOriginBranchCommit, isOnOriginBranch, projectCredentialSettings } from './pr-review-launch.js'
 import { bitbucketUsernameOrigin, readReviewRepo, fullCommit, reviewProblem, validRevision, type WslRevision } from './wsl-review-repo.js'
 
 export interface WslCheckout {
@@ -11,6 +11,8 @@ export interface WslCheckout {
   repository: string
   origin: string
   privateHistory: boolean
+  /** Check origin branch membership again before creating a meeting worktree. */
+  localCommit?: string
 }
 
 interface CheckoutOptions {
@@ -23,9 +25,9 @@ interface CheckoutOptions {
 
 // Report the strongest evidence across workspaces. We cannot tell if an untrusted
 // workspace matches without reading its origin, so do not claim that it does.
-const problems = ['no-project', 'root', 'git', 'head', 'mismatch', 'origin', 'trust', 'credentials', 'declined'] as const
+const problems = ['no-project', 'root', 'git', 'head', 'mismatch', 'origin', 'trust', 'credentials'] as const
 type CandidateProblem = typeof problems[number]
-export type CheckoutProblem = CandidateProblem | 'changed' | 'commit' | 'cancelled'
+export type CheckoutProblem = CandidateProblem | 'changed' | 'commit' | 'cancelled' | 'ambiguous' | 'ambiguous-fetch'
 
 export function checkoutHelp(problem: CheckoutProblem): string {
   switch (problem) {
@@ -37,10 +39,11 @@ export function checkoutHelp(problem: CheckoutProblem): string {
     case 'origin': return 'No matching clone was found. Check Windows projects for missing, duplicate or unsupported origins. Set one HTTPS or SSH origin without a password.'
     case 'trust': return 'No trusted match was found. Review the Git settings of the matching Windows project in its Git panel.'
     case 'credentials': return 'The matching Windows clone has credential settings Desktop cannot safely use. Check remote URLs, headers and helpers. Store credentials outside the project.'
-    case 'declined': return 'You declined the matching Windows checkout. To review code, start again and allow that checkout.'
     case 'changed': return 'The approved Windows project or its Git settings changed. Check the clone and start again.'
     case 'commit': return 'Desktop could not verify the WSL commit on an origin branch. Push it to an origin branch, check Windows Git access and fetch the branch in the matching clone.'
     case 'cancelled': return 'This session ended.'
+    case 'ambiguous-fetch': return 'Several Windows projects match this origin. Fetch the required commits in one clone or keep only one matching project open so Desktop can fetch there.'
+    case 'ambiguous': return 'Several Windows projects have this origin and commit. Keep one matching clone open in Desktop.'
   }
 }
 
@@ -69,21 +72,44 @@ async function local(options: CheckoutOptions, id: string, repository: string): 
   return { id, project: repo.root, origin: repo.origin, repository, privateHistory }
 }
 
+/** Prefer the one trusted clone already containing the revision. Only fetch when a
+ * unique origin (or a previously pinned PR checkout) identifies the destination. */
 export async function chooseWslCheckout(options: CheckoutOptions, revision: WslRevision,
-  approve: (candidate: WslCheckout) => Promise<boolean>): Promise<WslCheckout | CheckoutProblem> {
-  if (!validRevision(revision, options.meeting)) return 'mismatch'
+  commits: readonly string[], required?: WslCheckout): Promise<WslCheckout | CheckoutProblem> {
+  const candidate = required ?? await selectCheckout(options, revision, commits)
+  if (typeof candidate === 'string') return candidate
+  if (candidate.repository !== revision.repository) return 'mismatch'
+  const result = await pinWslReview(options, candidate, commits)
+  return result === true ? candidate : result
+}
+
+async function selectCheckout(options: CheckoutOptions, revision: WslRevision,
+  commits: readonly string[]): Promise<WslCheckout | CheckoutProblem> {
+  if (!validRevision(revision, options.meeting) || !commits.length || !commits.every(fullCommit)) return 'mismatch'
   let reason: CandidateProblem = 'no-project'
+  const candidates: WslCheckout[] = []
+  let selected: WslCheckout | undefined
   for (const entry of options.projects()) {
     if (!options.current()) return 'cancelled'
     const candidate = await local(options, entry.id, revision.repository)
     if (!options.current()) return 'cancelled'
     if (typeof candidate === 'string') {
       if (problems.indexOf(candidate) > problems.indexOf(reason)) reason = candidate
-    } else if (await approve(candidate)) {
-      return options.current() ? candidate : 'cancelled'
-    } else reason = 'declined'
+      continue
+    }
+    candidates.push(candidate)
+    let complete = true
+    for (const sha of new Set(commits)) {
+      if (!await isOnOriginBranch(options.runner, candidate.project, [], sha)) { complete = false; break }
+    }
+    if (!complete) continue
+    if (selected) return 'ambiguous'
+    selected = candidate
   }
-  return reason
+  if (!options.current()) return 'cancelled'
+  if (selected) return await sameWslCheckout(options, selected) ? selected : 'changed'
+  if (!candidates.length) return reason
+  return candidates.length === 1 ? candidates[0]! : 'ambiguous-fetch'
 }
 
 export async function sameWslCheckout(options: CheckoutOptions, approved: WslCheckout): Promise<boolean> {
@@ -91,6 +117,7 @@ export async function sameWslCheckout(options: CheckoutOptions, approved: WslChe
   const repo = await local(options, approved.id, approved.repository)
   return options.current() && typeof repo !== 'string' && repo.project === approved.project && repo.origin === approved.origin
     && repo.privateHistory === approved.privateHistory
+    && (!approved.localCommit || await isOnOriginBranch(options.runner, repo.project, [], approved.localCommit) && options.current())
 }
 
 /** Only fetch branch refs from the independently resolved and approved local origin. Check before

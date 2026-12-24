@@ -30,7 +30,11 @@ export function safeRepoSegments(relativePath: string): string[] | null {
   return segments
 }
 
-export async function readUntrackedFile(repoRoot: string, relativePath: string, maxBytes = 512 * 1024): Promise<UntrackedRead> {
+/**
+ * `stillAllowed` is asked once the path is resolved, immediately before the file is opened, and again before anything is
+ * read from it. It throws to stop the read: resolving a path takes time, and the folder may no longer be the caller's.
+ */
+export async function readUntrackedFile(repoRoot: string, relativePath: string, maxBytes = 512 * 1024, stillAllowed?: () => Promise<void>): Promise<UntrackedRead> {
   if (relativePath.endsWith('/')) return { kind: 'directory' }
   const segments = safeRepoSegments(relativePath)
   if (!segments) return { kind: 'unsafe', reason: 'The file name is not safe to open' }
@@ -47,9 +51,11 @@ export async function readUntrackedFile(repoRoot: string, relativePath: string, 
     return { kind: 'unsafe', reason: 'The file could not be resolved' }
   }
   if (info.size > maxBytes * 8) return { kind: 'too-large', totalBytes: info.size }
+  await stillAllowed?.()
   const handle = await open(target, 'r').catch(() => null)
   if (!handle) return { kind: 'unsafe', reason: 'The file could not be opened' }
   try {
+    await stillAllowed?.()
     const buffer = Buffer.alloc(Math.min(info.size, maxBytes + 1))
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
     const data = buffer.subarray(0, bytesRead)

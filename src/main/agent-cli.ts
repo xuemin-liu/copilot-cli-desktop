@@ -5,6 +5,11 @@ import { basename, delimiter, isAbsolute, join, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
+import {
+  claudeFamilyOverride, claudeProviderInUse, NO_CLAUDE_SELECTION, otherCliReasoningEfforts, resumeOtherCliConfig,
+  type ClaudeSessionSelection, type PerCliConfig,
+} from './agent-cli-settings.js'
+import { codexRolloutMeta, isCodexUserThread } from './codex-rollout.js'
 import { samePath } from './host-path.js'
 import { findPosixExecutable } from './posix-executables.js'
 import {
@@ -203,12 +208,22 @@ export async function codexAcceptsMcpOverride(
   overrides: string[],
   server: string,
   cwd: string,
-  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn } = {},
+  deps: { env?: NodeJS.ProcessEnv; execFile?: ExecFileFn; requiredMeetingUrl?: string } = {},
 ): Promise<boolean> {
   const env = withCopilotPathAdditions(deps.env ?? process.env, resolution.pathAdditions)
   try {
-    await (deps.execFile ?? defaultExecFile)(resolution.command, [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server], { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
-    return true
+    const args = [...resolution.prefixArgs, ...overrides, 'mcp', 'get', server]
+    if (deps.requiredMeetingUrl) args.push('--json')
+    const { stdout } = await (deps.execFile ?? defaultExecFile)(resolution.command, args, { env, timeout: HELP_TIMEOUT_MS, windowsHide: true, cwd })
+    if (!deps.requiredMeetingUrl) return true
+    // A disabled MCP server also exits successfully. Delivery needs the effective HTTP endpoint and host tools.
+    const config = JSON.parse(stdout)
+    const tools = ['meeting_start', 'meeting_next', 'meeting_round', 'meeting_propose_close', 'meeting_end',
+      'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish']
+    return config.name === server && config.enabled === true && !config.disabled_reason &&
+      config.transport?.type === 'streamable_http' && config.transport.url === deps.requiredMeetingUrl &&
+      tools.every(name => (config.enabled_tools == null || config.enabled_tools.includes(name)) &&
+        !config.disabled_tools?.includes(name))
   } catch {
     return false
   }
@@ -342,13 +357,215 @@ async function readHeadOrThrow(path: string, bytes: number): Promise<string> {
   }
 }
 
-/** The first `bytes` of a file as text; undefined when it cannot be opened. */
-async function readHead(path: string, bytes: number): Promise<string | undefined> {
+/** The whole lines in the last `bytes` of a file; undefined when it cannot be read. */
+async function readTail(path: string, bytes: number): Promise<string | undefined> {
   try {
-    return await readHeadOrThrow(path, bytes)
+    const handle = await open(path, 'r')
+    try {
+      const { size } = await handle.stat()
+      const start = Math.max(0, size - bytes)
+      const buffer = Buffer.alloc(size - start)
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start)
+      const text = buffer.subarray(0, bytesRead).toString('utf8')
+      return start === 0 ? text : text.slice(text.indexOf('\n') + 1)
+    } finally {
+      await handle.close().catch(() => {})
+    }
   } catch {
     return undefined
   }
+}
+
+/** The first `bytes` of a file as text; undefined when it cannot be opened. */
+/**
+ * How much of the end of a transcript is read for the session's last effort: more than most turns write, then, when
+ * that does not settle it, as much as a very long session has.
+ */
+const SESSION_TAIL_BYTES = [4 * 1024 * 1024, 64 * 1024 * 1024]
+const COMMAND_OUTPUT = /^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/
+
+/**
+ * What a `/model` or `/effort` command printed, or null for any other record. Claude Code stores that output as a
+ * `local_command` system record, or as a user record that, unlike a prompt, has no `promptSource` or `permissionMode`:
+ * text someone pasted into a prompt never counts.
+ */
+function claudeCommandOutput(record: Record<string, unknown>): string | null {
+  let content: unknown
+  if (record.type === 'system' && record.subtype === 'local_command') {
+    const command = (record.commandRun as { command?: unknown } | null | undefined)?.command
+    if (command !== undefined && command !== 'effort' && command !== 'model') return null
+    content = record.content
+  } else if (record.type === 'user' && record.promptSource === undefined && record.permissionMode === undefined) {
+    content = (record.message as { content?: unknown } | null | undefined)?.content
+  }
+  if (typeof content !== 'string') return null
+  return COMMAND_OUTPUT.exec(content.trim())?.[1]?.replace(/\u001b\[[0-9;]*m/g, '').trim() ?? null
+}
+
+/** What was typed after `/model`, from the record of the command itself: empty for the picker, null for other records. */
+function claudeModelArgument(record: Record<string, unknown>): string | null {
+  if (record.type !== 'user' || record.promptSource !== undefined || record.permissionMode !== undefined) return null
+  const content = (record.message as { content?: unknown } | null | undefined)?.content
+  if (typeof content !== 'string' || !content.startsWith('<command-name>/model</command-name>')) return null
+  return /<command-args>([^<]*)<\/command-args>/.exec(content)?.[1]?.trim() ?? ''
+}
+
+/** A model name or ID, as `--model` takes it: a gateway's can start with a digit, but never like another flag. */
+const MODEL_ID = /^(?!-)[^\s"'`<>|&^%!;$()]+$/
+const modelId = (value: unknown): string | null => typeof value === 'string' && MODEL_ID.test(value) ? value : null
+
+/**
+ * The `--model` value for a `/model` choice: what was typed, or else the name Claude Code printed for a menu entry. The
+ * menu can list an older model too, so the version is kept, except where the family has a deployment name of its own.
+ * `inherit` when the name is not one of these.
+ */
+function claudeModelChoice(typed: string, name: string, env: NodeJS.ProcessEnv): string {
+  if (MODEL_ID.test(typed)) return typed
+  if (name.endsWith('(default)')) return 'default'
+  const entry = /^(Fable|Opus|Sonnet|Haiku) (\d+)(?:\.(\d+))?( \(1M context\))?$/.exec(name)
+  if (entry) {
+    const [, family, major, minor, long] = entry
+    const alias = family!.toLowerCase()
+    const deployed = claudeProviderInUse(env) || !/^claude-/i.test(claudeFamilyOverride(env, alias) ?? 'claude-')
+    return (deployed ? alias : ['claude', alias, major, ...(minor ? [minor] : [])].join('-')) + (long ? '[1m]' : '')
+  }
+  return MODEL_ID.test(name) ? name : 'inherit'
+}
+
+/**
+ * Whether a user record starts another turn: not a tool's result, text Claude Code adds, a command it runs itself, or
+ * the summary it continues from when it compacts the conversation within a turn.
+ */
+function startsClaudeTurn(record: Record<string, unknown>): boolean {
+  if (record.type !== 'user' || record.isMeta || record.isCompactSummary) return false
+  const content = (record.message as { content?: unknown } | null | undefined)?.content
+  if (typeof content === 'string') return !/^<(?:local-command-|command-name>)/.test(content)
+  return Array.isArray(content) && !content.some((part: { type?: unknown } | null) => part?.type === 'tool_result')
+}
+
+/**
+ * The effort, ultracode state and model choice a stored Claude Code session last recorded, from the end of its
+ * transcript: the model and `effort` of its own turns, and the `/effort` and `/model` commands around them. A level or
+ * model that a skill or `ultrathink` used for one turn is not the session's. Nothing recorded, or a transcript that
+ * cannot be read, gives the empty answer.
+ */
+export async function claudeSessionSelection(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<ClaudeSessionSelection> {
+  if (!UUID.test(sessionId)) return { ...NO_CLAUDE_SELECTION }
+  const projects = join(claudeConfigRoot(env), 'projects')
+  for (const folder of await readdir(projects).catch(() => [])) {
+    const path = join(projects, folder, `${sessionId}.jsonl`)
+    const size = await stat(path).then((found) => found.size, () => null)
+    if (size === null) continue
+    let found = { selection: { ...NO_CLAUDE_SELECTION }, settled: false }
+    for (const bytes of SESSION_TAIL_BYTES) {
+      const whole = size <= bytes
+      found = claudeSelectionIn(await readTail(path, bytes) ?? '', whole, sessionId, env)
+      if (found.settled || whole) break
+    }
+    return found.selection
+  }
+  return { ...NO_CLAUDE_SELECTION }
+}
+
+/**
+ * The selection in a transcript, or in its end when it is not `whole`. It is `settled` when an earlier part could not
+ * change it: the last turn is there from its start, and the effort and model are known.
+ */
+function claudeSelectionIn(
+  transcript: string, whole: boolean, sessionId: string, env: NodeJS.ProcessEnv,
+): { selection: ClaudeSessionSelection; settled: boolean } {
+  const selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }
+  const levels = otherCliReasoningEfforts('claude')
+  const known = (level: string): string => levels.includes(level) ? level : 'inherit'
+  // Choosing an effort also decides ultracode, which turns record as `xhigh`.
+  const choose = (level: string): void => {
+    selection.effort = level === 'ultracode' ? 'xhigh' : known(level)
+    selection.ultracode = level === 'ultracode' ? 'on' : 'off'
+  }
+  let typedModel = ''
+  /** Whether the session's model is known: it was chosen, or an ordinary turn used it. */
+  let modelKnown = false
+  /** What the current turn uses instead of the session's own settings. That is recorded where the turn starts. */
+  let ultrathink = false
+  let skillModel: unknown
+  let started = whole
+  for (const line of transcript.split('\n')) {
+    if (!line.includes('"type":"assistant"') && !line.includes('<local-command-stdout>') && !line.includes('<command-name>/model')
+      && !line.includes('"ultrathink_effort"') && !line.includes('"ultra_effort_') && !line.includes('"command_permissions"') && !line.includes('"type":"model"')
+      && !((!started || ultrathink || skillModel) && line.includes('"type":"user"'))) continue
+    let record: Record<string, unknown> | null
+    try { record = JSON.parse(line) as Record<string, unknown> | null } catch { continue }
+    if (!record || record.sessionId !== sessionId || record.isSidechain || record.agentId || record.parentToolCallId) continue
+    if (record.type === 'attachment') {
+      const attachment = record.attachment as { type?: unknown; model?: unknown; identity?: { modelId?: unknown } | null } | null | undefined
+      if (attachment?.type === 'ultrathink_effort') ultrathink = true
+      // Written with the first turn after ultracode was turned on or off, by a flag too; not for one turn's effort.
+      if (attachment?.type === 'ultra_effort_enter') selection.ultracode = 'on'
+      if (attachment?.type === 'ultra_effort_exit') selection.ultracode = 'off'
+      if (attachment?.type === 'command_permissions') skillModel = attachment.model
+      // Written with the first turn on another model. It names the session's own, even when a skill answers that turn.
+      if (attachment?.type === 'model') {
+        selection.askedModel = modelId(attachment.identity?.modelId)
+        selection.modelRestored = false
+        modelKnown = true
+      }
+      continue
+    }
+    if (record.type === 'assistant') {
+      const model = (record.message as { model?: unknown } | null | undefined)?.model
+      if (!started || model === '<synthetic>') continue
+      if (typeof model === 'string') {
+        const requested = typeof record.requestedModel === 'string' ? record.requestedModel : null
+        // Without the name that was asked for, one that a gateway reports need not be one that it accepts.
+        const asked = requested === null && !/^claude-/i.test(model) ? null : modelId(requested ?? model)
+        // A choice waiting for its first turn is not used up by a skill, even one on the model from before it.
+        if ((requested ?? model) === skillModel && skillModel !== selection.askedModel) selection.modelRestored = false
+        else {
+          selection.askedModel = asked
+          selection.modelRestored = requested === null || requested.replace(/-\d{8}$/, '') === model.replace(/-\d{8}$/, '')
+          modelKnown = true
+        }
+      }
+      if (typeof record.effort === 'string' && !ultrathink && !record.attributionSkill) selection.effort = known(record.effort)
+      continue
+    }
+    if (startsClaudeTurn(record)) { started = true; ultrathink = false; skillModel = undefined }
+    const typed = claudeModelArgument(record)
+    if (typed !== null) { typedModel = typed; continue }
+    // Only output known to mean a change counts, by how it starts: a refused command prints something else.
+    const output = claudeCommandOutput(record)
+    if (output === null) continue
+    const effort = /^(?:Set effort level to|Effort level set to) ([\w-]+)/.exec(output)?.[1]
+    const ultracode = /^Ultracode (on|off)\b(?:.*\bEffort stays (\w+))?/.exec(output)
+    const model = /^Set model to (?:`([^`]+)`|(.+?)(?= and saved | for this session | with |$))(.*)/m.exec(output)
+    if (effort) choose(effort)
+    else if (ultracode) {
+      selection.ultracode = ultracode[1] as 'on' | 'off'
+      if (ultracode[2]) selection.effort = known(ultracode[2])
+    } else if (model) {
+      // The effort and ultracode carry over to the new model, unless one was picked with it.
+      const argument = (record.commandRun as { args?: unknown } | null | undefined)?.args
+      selection.model = claudeModelChoice(typeof argument === 'string' ? argument.trim() : typedModel, (model[1] ?? model[2]!).trim(), env)
+      selection.askedModel = null
+      modelKnown = true
+      typedModel = ''
+      const picked = /\bwith `?([\w-]+)`? effort\b/.exec(model[3]!)?.[1]
+      if (picked) choose(picked)
+    }
+  }
+  // A provider's deployment IDs need not be the model names that a transcript has.
+  if (claudeProviderInUse(env)) selection.askedModel = null
+  // Turns record ultracode as `xhigh`, so at that level only something else says which of the two it is.
+  const effortKnown = selection.effort !== null && (selection.effort !== 'xhigh' || selection.ultracode !== null)
+  return { selection, settled: started && modelKnown && effortKnown }
+}
+
+/** The settings to resume a stored conversation with: the tab's saved ones, with the model and effort it last used. */
+export async function storedOtherCliConfig(
+  cli: OtherCli, config: PerCliConfig | undefined, sessionId: string, env: NodeJS.ProcessEnv = process.env,
+): Promise<PerCliConfig> {
+  if (cli !== 'claude') return resumeOtherCliConfig(cli, config)
+  return resumeOtherCliConfig(cli, config, await claudeSessionSelection(sessionId, env), env)
 }
 
 /**
@@ -358,8 +575,17 @@ async function readHead(path: string, bytes: number): Promise<string | undefined
  */
 export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
   for await (const path of codexSessionRollouts(sessionId, env)) {
-    const meta = await rolloutMeta(path)
-    return meta ? meta.cwd : null
+    // A saved ID only needs its folder. Codex can append very large instructions
+    // after cwd, beyond the complete-record limit used for fresh ownership.
+    try {
+      const first = (await readHeadOrThrow(path, 8_192)).split('\n', 1)[0]!
+      if (!first.includes('"session_meta"')) return null
+      const match = /"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(first)
+      const cwd: unknown = match && JSON.parse(match[1]!)
+      return typeof cwd === 'string' ? cwd : null
+    } catch {
+      return null
+    }
   }
   return undefined
 }
@@ -504,12 +730,13 @@ export interface SessionIdDiscovery {
   /** Resolves once everything that existed before the spawn has been recorded. */
   ready(): Promise<void>
   find(): Promise<string | null>
-  /** One immediate check right before stopping, so a fast restart still captures a newly stored session. */
-  check?(): Promise<string | null>
+  /** A final check for fast restarts. After exit, repeat a joined poll if it missed the last write. */
+  check?(afterExit?: boolean): Promise<string | null>
   cancel(): void
 }
 
 export interface CodexDiscoveryOptions {
+  mayClaim?(id: string): Promise<boolean>
   /** `codexSessionsRoot`. */
   root: string
   /** The folder the process was started in: the session's own cwd must be it. */
@@ -527,20 +754,20 @@ export interface CodexDiscoveryOptions {
   slowPollMs?: number
 }
 
-const HEAD_BYTES = 8_192
 const ROLLOUT = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i
 
 /** The folders Codex files sessions under for the days around `time`: `<root>/YYYY/MM/DD`, by local date. */
 function dayFolders(root: string, time: number): string[] {
-  return [-1, 0, 1].map((offset) => {
-    const day = new Date(time + offset * 86_400_000)
+  const base = new Date(time)
+  return [0, -1, 1].map((offset) => {
+    const day = new Date(base.getFullYear(), base.getMonth(), base.getDate() + offset)
     return join(root, String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'))
   })
 }
 
-async function rolloutFiles(root: string, time: number): Promise<string[]> {
+async function rolloutFiles(folders: readonly string[]): Promise<string[]> {
   const files: string[] = []
-  for (const folder of new Set(dayFolders(root, time))) {
+  for (const folder of new Set(folders)) {
     let names: string[]
     try { names = await readdir(folder) } catch { continue }
     for (const name of names) if (ROLLOUT.test(name)) files.push(join(folder, name))
@@ -549,34 +776,11 @@ async function rolloutFiles(root: string, time: number): Promise<string[]> {
 }
 
 /**
- * The cwd in the `session_meta` record that heads a rollout file, and whether that record names a session it was forked
- * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
- * so a later record copied from another session cannot count.
- */
-async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null } | null | undefined> {
-  const head = await readHead(path, HEAD_BYTES)
-  if (head === undefined) return undefined
-  const newline = head.indexOf('\n')
-  const first = newline === -1 ? head : head.slice(0, newline)
-  if (!first.includes('"session_meta"')) return newline === -1 ? undefined : null
-  const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(first)
-  if (!match) return newline === -1 ? undefined : null
-  try {
-    const cwd: unknown = JSON.parse(match[1]!)
-    const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
-    return typeof cwd === 'string' ? { cwd, forkedFrom } : null
-  } catch {
-    return null
-  }
-}
-
-/**
  * Finds the id of a Codex session the desktop started. Codex names its own sessions and stores one, as
  * `rollout-<time>-<id>.jsonl`, once it has something to store, which can be long after the tab opened. This watches
  * for a file that was not there before the spawn and whose first record says it runs in the tab's folder.
  *
- * Everything read is data Codex wrote: only the file name's id and the cwd in its first record are looked at. Two new
- * Codex tabs in one folder cannot be told apart this way; each session goes to the first tab that asks for it.
+ * Only interactive records are eligible. Ownership checks still guard overlapping tabs in the same folder.
  */
 export class CodexSessionDiscovery implements SessionIdDiscovery {
   private readonly before = new Set<string>()
@@ -586,14 +790,16 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
   private foundFile: string | null = null
   private inFlight: Promise<string | null> | null = null
   private readonly started: number
+  private readonly launchFolders: string[]
   private readonly snapshot: Promise<void>
 
   constructor(private readonly options: CodexDiscoveryOptions) {
     this.started = this.now()
+    this.launchFolders = dayFolders(options.root, this.started)
     const { before } = options
     this.snapshot = before
       ? Promise.resolve().then(() => { for (const file of before) this.before.add(file) })
-      : rolloutFiles(options.root, this.started).then((files) => { for (const file of files) this.before.add(file) })
+      : rolloutFiles(this.launchFolders).then((files) => { for (const file of files) this.before.add(file) })
   }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
@@ -615,14 +821,21 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 
   private async scanOnce(): Promise<string | null> {
     await this.snapshot
-    for (const file of await rolloutFiles(this.options.root, this.now())) {
+    // Codex can create the rollout on the first prompt, days after the date used for its folder.
+    const folders = [...this.launchFolders, ...dayFolders(this.options.root, this.now())]
+    for (const file of await rolloutFiles(folders)) {
       if (this.before.has(file) || this.rejected.has(file)) continue
-      const meta = await rolloutMeta(file)
+      const meta = await codexRolloutMeta(file)
       if (meta === undefined) continue
       const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
+      if (!meta || !id || !isCodexUserThread(meta, id) || !samePath(meta.cwd, this.options.cwd)) {
+        this.rejected.add(file)
+        continue
+      }
       // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
-      if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
-      if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+      if (typeof meta.forked_from_id === 'string' && this.options.skipFork?.(meta.forked_from_id.toLowerCase())) continue
+      if (this.options.mayClaim && !await this.options.mayClaim(id)) continue
+      if (!this.options.claim(id)) { this.rejected.add(file); continue }
       this.foundId = id
       this.foundFile = file
       return id
@@ -630,9 +843,10 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
     return null
   }
 
-  check(): Promise<string | null> {
+  check(afterExit = false): Promise<string | null> {
     if (this.foundId !== null) return Promise.resolve(this.foundId)
-    if (this.inFlight) return this.inFlight
+    // A poll that listed files before the process flushed its last record can miss it.
+    if (this.inFlight) return afterExit ? this.inFlight.then(id => id ?? this.check()) : this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
     return scan
@@ -653,6 +867,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 }
 
 export interface AntigravityDiscoveryOptions {
+  mayClaim?(id: string): Promise<boolean>
   /** `antigravityDataRoot`. */
   root: string
   /** The folder the process was started in: the conversation's workspace must match it. */
@@ -753,6 +968,7 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
         for (const workspace of row.workspacePaths) {
           if (await this.matchesCwd(workspace)) { matched = true; break }
         }
+        if (matched && this.options.mayClaim && !await this.options.mayClaim(row.id)) continue
         if (!matched || !this.options.claim(row.id)) { this.rejected.add(row.id); continue }
         this.foundId = row.id
         return row.id
@@ -761,16 +977,19 @@ export class AntigravitySessionDiscovery implements SessionIdDiscovery {
     for (const entry of await readAntigravityHistory(this.options.root)) {
       if (this.before.has(entry.id) || this.rejected.has(entry.id)) continue
       if (!entry.workspace.trim()) continue
-      if (!await this.matchesCwd(entry.workspace) || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
+      const matched = await this.matchesCwd(entry.workspace)
+      if (matched && this.options.mayClaim && !await this.options.mayClaim(entry.id)) continue
+      if (!matched || !this.options.claim(entry.id)) { this.rejected.add(entry.id); continue }
       this.foundId = entry.id
       return entry.id
     }
     return null
   }
 
-  check(): Promise<string | null> {
+  check(afterExit = false): Promise<string | null> {
     if (this.foundId !== null) return Promise.resolve(this.foundId)
-    if (this.inFlight) return this.inFlight
+    // A poll that listed files before the process flushed its last record can miss it.
+    if (this.inFlight) return afterExit ? this.inFlight.then(id => id ?? this.check()) : this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
     return scan

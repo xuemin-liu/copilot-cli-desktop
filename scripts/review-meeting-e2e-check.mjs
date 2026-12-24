@@ -3,8 +3,8 @@
 // over the desktop's meeting tools, and answers until the meeting closes. An outside agent (this script, as a second
 // MCP client) joins by id beside it, which is what shows whether the first round really waits.
 //
-// Covered: the consent and its default, the held first round, a seat that joins / never joins / exits before joining /
-// exits during a vote, Retry, a declined consent, a close while a seat is starting, and that nothing is left behind.
+// Covered: automatic starts, the held first round, a seat that joins / never joins / exits before joining /
+// exits during a vote, Retry, an unbound start, a close while a seat is starting, and that nothing is left behind.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -26,7 +26,8 @@ const clickStripButton = (text) => `(() => {
 })()`
 
 const chatOnly = process.argv.includes('--session-chat')
-const artifacts = resolve(chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
+const documentsOnly = process.argv.includes('--documents')
+const artifacts = resolve(documentsOnly ? 'test-results/document-meeting-e2e' : chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
 const delay = (ms) => new Promise((accept) => setTimeout(accept, ms))
 
 function mcpPost(urlStr, body, sessionId) {
@@ -74,7 +75,7 @@ if (!process.versions.electron) {
     delete env.ELECTRON_RUN_AS_NODE
     delete env.SHELL
     // The second phase is a new Desktop process on the same profile: what the first saved must come back after a restart.
-    for (const phase of chatOnly ? ['chat'] : ['main', 'restart']) {
+    for (const phase of documentsOnly ? ['documents'] : chatOnly ? ['chat'] : ['main', 'restart']) {
       const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env: { ...env, E2E_PHASE: phase }, stdio: 'inherit', windowsHide: true })
       clearTimeout(timer)
       timer = setTimeout(() => child.kill(), 300_000)
@@ -82,7 +83,7 @@ if (!process.versions.electron) {
       assert.equal(code, 0, `review meeting Electron check failed (${phase} phase)`)
       assert.equal(JSON.parse(await readFile(join(artifacts, phase === 'restart' ? 'result-restart.json' : 'result.json'), 'utf8')).passed, true)
     }
-    console.log(chatOnly ? 'Session chat verified end to end.' : 'Hidden meeting reviewers verified end to end.')
+    console.log(documentsOnly ? 'Document meeting and reviewer windows verified end to end.' : chatOnly ? 'Session chat verified end to end.' : 'Hidden meeting reviewers verified end to end.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
@@ -97,16 +98,19 @@ if (!process.versions.electron) {
   app.setPath('userData', userData)
 
   // The person's answer to the consent, and what they were asked.
-  let consentAnswer = 1
+  const consentAnswer = 0
   const consents = []
+  let consentWindow
   dialog.showMessageBox = async (...params) => {
     const options = params.at(-1)
+    consentWindow = params[0]
     consents.push(options)
     return { response: consentAnswer, checkboxChecked: false }
   }
 
   const restartPhase = process.env.E2E_PHASE === 'restart'
   const chatPhase = process.env.E2E_PHASE === 'chat'
+  const documents = process.env.E2E_PHASE === 'documents'
   void (restartPhase ? runAfterRestart() : run()).catch(async (error) => {
     console.error(error)
     await writeFile(join(out, restartPhase ? 'result-restart.json' : 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
@@ -137,18 +141,18 @@ if (!process.versions.electron) {
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(repo, 'default', 'new')
-    if (chatPhase) project.manualSessionStart = true
+    if (chatPhase || documents) project.manualSessionStart = true
     project.overriddenFields.push('otherCli.antigravity.model')
     project.otherCli = { antigravity: { model: 'workspace-model' } }
     const configPath = join(userData, 'desktop.json')
     await writeDesktopConfig(configPath, {
-      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
+      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, multipleDocuments: documents,
       reviewerEntries: chatPhase ? [{ id: 'antigravity', cli: 'antigravity' }, { id: 'antigravity-chat-two', cli: 'antigravity' }] : [{ id: 'antigravity', cli: 'antigravity' }],
       reviewerAllowAll: true, reviewerStartPrompt: true,
       meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
     })
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
     let main
     for (let attempt = 0; attempt < 150 && !main; attempt++) {
@@ -165,8 +169,8 @@ if (!process.versions.electron) {
     assert.match(mcpUrl ?? '', /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
 
     // An MCP client: the host, or an outside agent that joins by id.
-    const client = async (name) => {
-      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+    const client = async (name, tabId) => {
+      const init = await mcpPost(tabId ? tagged(mcpUrl, tabId) : mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
       let id = 2
       return async (tool, args = {}) => {
         const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
@@ -189,6 +193,119 @@ if (!process.versions.electron) {
     const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith('worktree ')).length
     const dumps = async () => Promise.all((await readdir(dumpDir)).map(async (name) => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
     const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
+
+    if (documents) {
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', echoInput: true }))
+      const start = async title => {
+        await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, ${JSON.stringify(title)}, { cli: 'antigravity' })`)
+        const tab = await until(title, async () => (await getState()).tabs.find(tab => tab.title === title && tab.status === 'running'))
+        return tab.id
+      }
+      const documentFor = async id => until('session window ' + id, async () => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (win === main || win.webContents.isLoading()) continue
+          const evaluate = code => win.webContents.executeJavaScript(code)
+          if (await evaluate(`window.copilotDesktop.getState().then(state => state.windowSessionId === ${JSON.stringify(id)} && !!document.querySelector('.session-window .xterm'))`)) {
+            return { win, evaluate }
+          }
+        }
+      })
+      const hostId = await start('Host')
+      const { win, evaluate } = await documentFor(hostId)
+      const host = await client('antigravity', hostId)
+      const started = await until('meeting startup', async () => {
+        const result = await host('meeting_start', { topic: 'Document check', post: 'Review this plan.', folder: repo, reviewers: true })
+        return /The desktop is starting/.test(result.text) ? null : result
+      }, 60_000)
+      const meeting = meetingIdOf(started.text)
+      assert.ok(meeting, started.text)
+      const group = await until('hidden reviewer', async () => {
+        const group = await groupOf(meeting)
+        return group?.seats[0]?.verdict === 'reviewing' && group
+      })
+      assert.equal(group.hostTabId, hostId)
+      assert.equal(consents.length, 0)
+      const reviewer = JSON.stringify(group.seats[0].tabId)
+      const chip = `document.querySelector('.meeting-strip-chips [title^="Meeting ${meeting}:"]')`
+      await until('host meeting strip', () => evaluate(`!!${chip}`))
+      win.setContentSize(1280, 720)
+      win.focus()
+      await until('native host focus', () => win.isFocused())
+      await evaluate(`window.hostTerminal = document.querySelector('.session-window .xterm'); true`)
+      await until('Peek in host meeting', () => evaluate(clickStripButton('Peek')))
+      const pane = '.session-pane-visible[aria-label^="Temporary reviewer"]'
+      const ready = `document.querySelector('${pane} .xterm-rows')?.innerText.includes('REVIEWER_READY') && document.activeElement.matches('${pane} .xterm-helper-textarea')`
+      await until('focused reviewer with earlier output', () => evaluate(ready))
+      assert.equal(await evaluate(`document.querySelectorAll('.session-pane-visible').length`), 2)
+      assert.ok(await evaluate(`document.querySelector('.session-window .xterm').getBoundingClientRect().bottom <= innerHeight`))
+      win.webContents.sendInputEvent({ type: 'char', keyCode: 'x' })
+      await until('typed key reached the reviewer', () => evaluate(`document.querySelector('${pane} .xterm-rows').innerText.includes('REVIEWER_KEY_78')`))
+      win.setContentSize(650, 660)
+      await until('compact reviewer', () => evaluate(`!!document.querySelector('.compact-session-switch') && ${ready}`))
+      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(hostId)})`)
+      await until('selecting the host returns focus to its CLI', () => evaluate(`window.hostTerminal.getClientRects().length > 0 &&
+        document.activeElement.matches('.session-window .xterm-helper-textarea')`))
+      win.webContents.sendInputEvent({ type: 'char', keyCode: 'y' })
+      await until('typed key reached the host', () => evaluate(`window.hostTerminal.querySelector('.xterm-rows').innerText.includes('HOST_KEY_79')`))
+      await ui(`window.copilotDesktop.activateTab(${reviewer})`)
+      await until('return to the open reviewer', () => evaluate(ready))
+      for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'W', modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] })
+      await until('Ctrl/Cmd+W returns to host', () => evaluate(`!document.querySelector('${pane}') && document.activeElement.matches('.session-window .xterm-helper-textarea')`))
+      assert.ok(await evaluate(`window.hostTerminal === document.querySelector('.session-window .xterm')`))
+      await evaluate(`document.querySelector('.session-tools-toggle').click()`)
+      await until('tools take over', () => evaluate(`!window.hostTerminal.getClientRects().length`))
+      await until('Peek over tools', () => evaluate(clickStripButton('Peek')))
+      await until('Peek reveals the reviewer', () => evaluate(ready))
+      await evaluate(`document.querySelector('.compact-session-switch button').click()`)
+      await until('switch back to host', () => evaluate(`window.hostTerminal.getClientRects().length > 0`))
+      await evaluate(`document.querySelector('.session-tools-toggle').click()`)
+      await until('tools cover the open peek', () => evaluate(`!window.hostTerminal.getClientRects().length`))
+      await ui(`window.copilotDesktop.activateTab(${reviewer})`)
+      await until('reselecting the same reviewer reveals it again', () => evaluate(ready))
+
+      // Use native keyboard events before opening another document. Wayland may keep
+      // focus on the newest window even when the test calls BrowserWindow.focus().
+      const siblingId = await start('Sibling')
+      const sibling = await documentFor(siblingId)
+      await until('host meeting strip while sibling is active', () => evaluate(`!!${chip}`))
+      for (const other of [ui, sibling.evaluate]) {
+        assert.equal(await other(`!!${chip}`), false)
+        assert.equal(await other(`!!document.querySelector('[aria-label^="Temporary reviewer"] .xterm')`), false)
+        assert.equal(await other(`window.copilotDesktop.getTabSnapshot(${reviewer}).then(() => true, () => false)`), false)
+        assert.equal(await other(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(group.id)}, 'stop').then(() => true, () => false)`), false)
+        assert.equal(await other(`window.copilotDesktop.meetingAction('${meeting}', 'stop').then(() => true, () => false)`), false)
+      }
+      assert.ok(await evaluate(`!!document.querySelector('${pane}')`))
+      await evaluate(`document.querySelector('${pane} [aria-label^="Hide "]').click()`)
+      await until('Hide keeps the host', () => evaluate(`!document.querySelector('${pane}') && window.hostTerminal.getClientRects().length > 0`))
+      win.close()
+      await until('close host window', () => win.isDestroyed())
+      await ui(`window.copilotDesktop.activateTab(${reviewer})`)
+      const reopened = await documentFor(hostId)
+      await until('activation reopens host with reviewer', () => reopened.win.isVisible() && reopened.evaluate(ready))
+      assert.equal((await host('meeting_end')).isError, false)
+      await until('reviewer cleanup', async () => !(await getState()).tabs.some(tab => tab.tempReviewer) && await leftovers() === 0, 60_000)
+
+      // Private Chat uses the same strip and terminal, but even its session metadata stays with its owner.
+      const chatAction = action => sibling.evaluate(`window.copilotDesktop.sessionChatAction(${JSON.stringify(siblingId)}, ${JSON.stringify(action)})`)
+      await chatAction({ type: 'start', text: 'What should we discuss?' })
+      const chat = await until('private Chat in the other document', () => sibling.evaluate(
+        `window.copilotDesktop.getState().then(state => state.sessionChats.find(chat => chat.stage === 'ready'))`), 45_000)
+      assert.equal(consents.length, 0)
+      for (const other of [ui, reopened.evaluate]) {
+        const state = await other('window.copilotDesktop.getState()')
+        assert.equal(state.sessionChats.length, 0)
+        assert.equal(state.tempReviewerGroups.some(group => group.sessionChat), false)
+        assert.equal(state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id), false)
+      }
+      await until('private Chat Peek', () => sibling.evaluate(clickStripButton('Peek')))
+      await until('private Chat terminal', () => sibling.evaluate(ready))
+      await chatAction({ type: 'stop', chatId: chat.id })
+      await until('Chat reviewer cleanup', async () => !await sibling.evaluate(`!!document.querySelector('${pane}')`) && await leftovers() === 0, 60_000)
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true }))
+      app.exit(0)
+      return
+    }
 
     if (chatPhase) {
       // A real session owns a docked Chat tab with two configured hidden sessions.
@@ -362,7 +479,7 @@ if (!process.versions.electron) {
       assert.equal(new Set(chat.messages.filter(message => message.kind === 'answer').map(message => message.author)).size, 2)
       assert.equal((await getState()).meetings.some(meeting => meeting.id === chat.id), false, 'ordinary review surfaces exclude chat')
       assert.match((await guest('meeting_join', { meeting: chat.id })).text, /Desktop participants only/)
-      assert.match(consents.at(-1).detail, /committed files/)
+      assert.equal(consents.length, 0)
       assert.ok(browserVisible(), 'the native browser stays visible while replies arrive')
       await press(ui, browserTab, 'End')
       await until('the chat replies to render', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})) && document.querySelectorAll('.session-chat-message-answer').length === 2`))
@@ -590,7 +707,9 @@ if (!process.versions.electron) {
 
     // 1. Start with reviewers. The first round waits for the hidden seat, also for someone who joined by id meanwhile.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review', holdMs: 2500, reply: 'Stub review: the plan holds.' }))
-    const host = await client('claude-code')
+    await ui("window.copilotDesktop.createTab('new', undefined, 'Review host', { cli: 'antigravity' })")
+    const reviewTab = await until('running host', async () => (await getState()).tabs.find(tab => tab.title === 'Review host' && tab.status === 'running'))
+    const host = await client('claude-code', reviewTab.id)
     // Meetings saved earlier are restored first; until then a start is asked to come back.
     const started = await until('the desktop to answer a start', async () => {
       const answer = await host('meeting_start', { topic: 'gate', post: 'Plan v1: lock around logout.', folder: repo, reviewers: true })
@@ -607,13 +726,7 @@ if (!process.versions.electron) {
     assert.match((await outsider('meeting_next', { wait_seconds: 1 })).text, /^Nothing yet/, 'the round is held while the hidden reviewer is still starting')
     const groupA = await until('the run to appear', () => groupOf(meetingA))
     assert.equal(groupA.prLabel, `Meeting ${meetingA}`)
-    // The start answers before the question is put: the run asks once its commit is known.
-    await until('the person to be asked', async () => consents.length === 1)
-    assert.equal(consents[0].defaultId, 0, 'the default answer is to decline')
-    assert.equal(consents[0].buttons[0], 'Cancel')
-    assert.match(consents[0].detail, /Reviewers: Antigravity CLI \(workspace-model\)\./)
-    assert.match(consents[0].detail, new RegExp(`at commit ${head.slice(0, 12)}`))
-    assert.match(consents[0].detail, /not a sandbox/)
+    assert.equal(consents.length, 0)
     assert.match((await host('meeting_status')).text, /Hidden reviewers are starting; round 1 opens when each has joined or failed/)
     // Both get round 1 together, once the seat has joined.
     const firstForOutsider = await nextMessage(outsider)
@@ -669,7 +782,7 @@ if (!process.versions.electron) {
 
     // 4. A seat that never joins fails after the bound, with its reason, and the round opens for who is there.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'never-join' }))
-    const hostB = await client('claude-code')
+    const hostB = await client('claude-code', reviewTab.id)
     const meetingB = meetingIdOf((await hostB('meeting_start', { topic: 'never', post: 'Plan B.', folder: repo, reviewers: true })).text)
     const outsiderB = await client('codex-cli')
     await outsiderB('meeting_join', { meeting: meetingB })
@@ -686,7 +799,7 @@ if (!process.versions.electron) {
 
     // 5. A seat whose session ends before it joined is a failed seat, and nobody joined: the host is told what to do.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'exit-before-join' }))
-    const hostC = await client('claude-code')
+    const hostC = await client('claude-code', reviewTab.id)
     const meetingC = meetingIdOf((await hostC('meeting_start', { topic: 'exit', post: 'Plan C.', folder: repo, reviewers: true })).text)
     const none = await until('the seat to fail', async () => { const group = await groupOf(meetingC); return group?.seats[0].verdict === 'failed' && group.stage === 'active' ? group : null }, 30_000)
     assert.match(none.seats[0].error, /before it joined the meeting/)
@@ -708,25 +821,15 @@ if (!process.versions.electron) {
     assert.equal((await hostC('meeting_retry_reviewer', { seat_id })).isError, true)
     await until('run C to end and leave nothing', async () => (await groupOf(meetingC))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
 
-    // 6. The person declines: no session starts, and the meeting is open for manual joins at once.
-    consentAnswer = 0
-    const before = (await readdir(dumpDir)).length
-    const hostD = await client('claude-code')
-    const meetingD = meetingIdOf((await hostD('meeting_start', { topic: 'declined', post: 'Plan D.', folder: repo, reviewers: true })).text)
-    const declined = await until('the declined run to end', async () => { const group = await groupOf(meetingD); return group?.stage === 'ended' ? group : null })
-    assert.equal(declined.outcome, 'stopped')
-    assert.match(declined.notice, /You declined hidden reviewers/)
-    const outsiderD = await client('codex-cli')
-    await outsiderD('meeting_join', { meeting: meetingD })
-    assert.match(await nextMessage(outsiderD), /round 1/, 'a declined run does not leave the round held')
-    assert.equal((await readdir(dumpDir)).length, before, 'no reviewer was started')
-    assert.equal(await leftovers(), 0)
-    await hostD('meeting_end')
-    consentAnswer = 1
+    // Unbound agents cannot launch reviewers by naming a project.
+    const unbound = await client('claude-code')
+    const refused = await unbound('meeting_start', { topic: 'outside', post: 'Plan D.', folder: repo, reviewers: true })
+    assert.equal(refused.isError, true)
+    assert.equal(consents.length, 0)
 
     // 7. The meeting closes while its seat is still starting: the start is cancelled and nothing is left.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review', holdMs: 4000 }))
-    const hostE = await client('claude-code')
+    const hostE = await client('claude-code', reviewTab.id)
     const meetingE = meetingIdOf((await hostE('meeting_start', { topic: 'early close', post: 'Plan E.', folder: repo, reviewers: true })).text)
     await until('run E to appear', () => groupOf(meetingE))
     await hostE('meeting_end')
@@ -734,10 +837,10 @@ if (!process.versions.electron) {
 
     // 8. Concurrent hidden-reviewer runs in the same workspace: both meetings launch their own hidden reviewers and clean up independently.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
-    const hostF = await client('claude-code')
+    const hostF = await client('claude-code', reviewTab.id)
     const meetingF = meetingIdOf((await hostF('meeting_start', { topic: 'first', post: 'Plan F.', folder: repo, reviewers: true })).text)
     await until('run F to appear', () => groupOf(meetingF))
-    const hostG = await client('claude-code')
+    const hostG = await client('claude-code', reviewTab.id)
     const second = await hostG('meeting_start', { topic: 'second', post: 'Plan G.', folder: repo, reviewers: true })
     assert.equal(second.isError, false)
     assert.match(second.text, /Hidden reviewer sessions for meeting/)
@@ -749,7 +852,7 @@ if (!process.versions.electron) {
 
     // 9. A hidden reviewer that leaves the meeting while its process runs on: the run says so and offers Retry.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'leave-after-reply' }))
-    const hostH = await client('claude-code')
+    const hostH = await client('claude-code', reviewTab.id)
     const meetingH = meetingIdOf((await hostH('meeting_start', { topic: 'leaves', post: 'Plan H.', folder: repo, reviewers: true })).text)
     const gone = await until('the seat to show as left', async () => { const group = await groupOf(meetingH); return group?.seats[0].verdict === 'incomplete' ? group : null }, 30_000)
     assert.match(gone.seats[0].error, /It left the meeting/)
@@ -767,7 +870,7 @@ if (!process.versions.electron) {
     // 10. Stop while the seat is still starting: the held round opens for the reviewer who joined by id, the hidden
     // seat is never in it, and its session and checkout are gone.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review', holdMs: 5000 }))
-    const hostI = await client('claude-code')
+    const hostI = await client('claude-code', reviewTab.id)
     const meetingI = meetingIdOf((await hostI('meeting_start', { topic: 'stopped', post: 'Plan I.', folder: repo, reviewers: true })).text)
     const outsiderI = await client('codex-cli')
     await outsiderI('meeting_join', { meeting: meetingI })
@@ -856,7 +959,7 @@ if (!process.versions.electron) {
     settings.close()
 
     // With the override on, a meeting starts only the workspace's own list, in its order.
-    const hostK = await client('claude-code')
+    const hostK = await client('claude-code', reviewTab.id)
     const startK = await hostK('meeting_start', { topic: 'own list', post: 'Plan K.', folder: repo, reviewers: true })
     const meetingK = meetingIdOf(startK.text)
     assert.ok(meetingK, startK.text)
@@ -886,7 +989,7 @@ if (!process.versions.electron) {
     await until('profile save to finish', () => soui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
     settingsOff.close()
 
-    const hostJ = await client('claude-code')
+    const hostJ = await client('claude-code', reviewTab.id)
     const startJ = await hostJ('meeting_start', { topic: 'same CLI', post: 'Plan J.', folder: repo, reviewers: true })
     const meetingJ = meetingIdOf(startJ.text)
     assert.ok(meetingJ, startJ.text)
@@ -933,7 +1036,7 @@ if (!process.versions.electron) {
     const FOLLOW_UP = 'Follow-up: rename `version` — cosmetic, no behaviour change (deferred at round 3)'
     const deferralMeeting = async (topic, votes) => {
       await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub review: only naming left.', votes }))
-      const deferralHost = await client('claude-code')
+      const deferralHost = await client('claude-code', reviewTab.id)
       const opened = await deferralHost('meeting_start', { topic, post: 'Plan v1.', folder: repo, reviewers: true })
       const id = meetingIdOf(opened.text)
       assert.ok(id, opened.text)
@@ -961,7 +1064,7 @@ if (!process.versions.electron) {
     assert.ok(transcript.includes(FOLLOW_UP), 'the follow-up is on the record')
     await until('the agreeing reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingK, meetingJ, objected.id, agreed.id] }, null, 2))
+    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingE, meetingF, meetingH, meetingI, meetingK, meetingJ, objected.id, agreed.id] }, null, 2))
     app.exit(0)
   }
 
@@ -982,7 +1085,7 @@ if (!process.versions.electron) {
     assert.equal(ownList?.length, 2)
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub review after restart.' }))
 
-    await import('../dist/src/main/main.js')
+    const tagged = await (await import('./reviewer-test-host.mjs')).loadReviewerTestHost()
     await app.whenReady()
     let main
     for (let attempt = 0; attempt < 150 && !main; attempt++) {
@@ -1003,8 +1106,8 @@ if (!process.versions.electron) {
       }
     }
     const mcpUrl = await until('the meeting tools', async () => (await getState())?.meetingToolsUrl)
-    const client = async (name) => {
-      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+    const client = async (name, tabId) => {
+      const init = await mcpPost(tabId ? tagged(mcpUrl, tabId) : mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
       let id = 2
       return async (tool, args = {}) => {
         const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
@@ -1045,26 +1148,17 @@ if (!process.versions.electron) {
       return profile.reviewerOverride === true && Array.isArray(profile.reviewerEntries) && profile.reviewerEntries.length === 0
     })
     settings.close()
-    const host = await client('claude-code')
+    await ui("window.copilotDesktop.createTab('new', undefined, 'Review host', { cli: 'antigravity' })")
+    const reviewTab = await until('running host', async () => (await getState()).tabs.find(tab => tab.title === 'Review host' && tab.status === 'running'))
+    const host = await client('claude-code', reviewTab.id)
     const started = await until('the desktop to answer a start', async () => {
       const answer = await host('meeting_start', { topic: 'empty override', post: 'Plan E.', folder: repo, reviewers: true })
       return /The desktop is starting/.test(answer.text) ? null : answer
     }, 60_000)
-    const meeting = meetingIdOf(started.text)
-    assert.ok(meeting, started.text)
-    const refusal = await until('the reviewers to be refused', async () => {
-      const text = (await host('meeting_status')).text
-      return /overrides the global reviewer list with no reviewers/.test(started.text + text) ? started.text + text : null
-    })
-    assert.match(refusal, /not started/i)
-    assert.equal(await groupOf(meeting), null, 'no reviewer run, global or otherwise')
-    assert.equal((await getState()).tabs.some((tab) => tab.tempReviewer), false)
-    // The first round is not held: someone joining by id gets it.
-    const outsider = await client('codex-cli')
-    assert.equal((await outsider('meeting_join', { meeting })).isError, false)
-    assert.match(await nextMessage(outsider), /round 1/)
-    await host('meeting_end')
-    await writeFile(join(out, 'result-restart.json'), JSON.stringify({ passed: true, meeting }, null, 2))
+    assert.equal(started.isError, true)
+    assert.match(started.text, /overrides the global reviewer list with no reviewers/)
+    assert.equal((await getState()).tabs.some(tab => tab.tempReviewer), false)
+    await writeFile(join(out, 'result-restart.json'), JSON.stringify({ passed: true }, null, 2))
     app.exit(0)
   }
 }

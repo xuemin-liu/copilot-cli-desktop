@@ -5,9 +5,38 @@ import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import test from 'node:test'
 import { createGitFixture } from './fixtures/git-fixture.js'
-import { decodeGitQuoted, discoverRepos, inspectGitEntry, inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk, sameOnDisk } from './git-discovery.js'
+import { decodeGitQuoted, discoverRepos, inspectGitEntry, inspectSessionWorktree, listLinkedWorktrees, readMergeHead, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk, sameOnDisk } from './git-discovery.js'
 import { realPathNative } from './real-path.js'
 import { caseInsensitivePaths, samePath } from './host-path.js'
+
+test('merge parents belong to this worktree and every parent is checked', async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  t.after(() => fixture.cleanup())
+  const repo = fixture.repo('project')
+  const linked = join(fixture.root, 'linked')
+  fixture.plain(repo, 'worktree', 'add', '-q', '--detach', linked)
+  fixture.plain(repo, 'branch', 'MERGE_HEAD')
+  assert.equal(await readMergeHead(repo), null)
+  const mainMarker = join(repo, '.git', 'MERGE_HEAD')
+  writeFileSync(mainMarker, 'a'.repeat(40) + '\n')
+  assert.equal(await readMergeHead(repo), 'a'.repeat(40))
+  assert.equal(await readMergeHead(linked), null)
+  const marker = join(fixture.plain(linked, 'rev-parse', '--absolute-git-dir').trim(), 'MERGE_HEAD')
+  const parents = ['b'.repeat(64), 'c'.repeat(64)]
+  writeFileSync(marker, parents.join('\r\n') + '\r\n')
+  assert.equal(await readMergeHead(linked), parents.join('\n'))
+  for (const invalid of ['', 'bad', 'a'.repeat(40) + '\ninvalid', 'a'.repeat(65537)]) {
+    writeFileSync(marker, invalid)
+    await assert.rejects(readMergeHead(linked), /merge parents/)
+  }
+  rmSync(marker)
+  mkdirSync(marker)
+  await assert.rejects(readMergeHead(linked), /merge parents/)
+  rmSync(marker, { recursive: true })
+  try { symlinkSync(mainMarker, marker) } catch { t.diagnostic('file symlink creation unavailable'); return }
+  await assert.rejects(readMergeHead(linked), /merge parents/)
+})
 
 function workspace(t: test.TestContext): string {
   const root = mkdtempSync(join(tmpdir(), 'git-discovery-'))

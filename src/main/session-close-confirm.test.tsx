@@ -14,7 +14,9 @@ import {
   describeSessionClosePrompt,
   hasLiveMainSession,
   mayAutoRemoveSessionWorktree,
+  sessionCloseButtonLabel,
   sessionCloseButtonTitle,
+  sessionCloseShortcutHint,
   shouldSkipCloseConfirm,
 } from '../renderer/session-close-confirm.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
@@ -151,6 +153,12 @@ test('hasLiveMainSession, mayAutoRemoveSessionWorktree, and buildSessionClosePro
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-2', 'Existing WT', { worktree, launchWorktree: true, launchWorktreePath: worktree.path })), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-3', 'No launch flag', { worktree, launchWorktree: false })), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-4', 'Side WT', { worktree, launchWorktree: true, sideChat: true })), false)
+  const delivery = makeTab('w-delivery', 'Fix issue', { status: 'dormant', launchWorktree:false, launchWorktreePath:worktree.path, ownsLaunchWorktree:true })
+  assert.equal(mayAutoRemoveSessionWorktree(delivery), true)
+  assert.equal(mayAutoRemoveSessionWorktree({ ...delivery, sideChat: true }), false)
+  const dormant = makeTab('w-cli', 'Owned', { cli: 'claude', status: 'dormant', launchWorktreePath: worktree.path, ownsLaunchWorktree: true })
+  assert.match(describeSessionClosePrompt(dormant).message, /Desktop-created worktree/i)
+  assert.equal(mayAutoRemoveSessionWorktree({ ...dormant, sideChat: true }), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-5', 'Remote WT', { worktree, launchWorktree: true, remote: true })), false)
 })
 
@@ -159,6 +167,24 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   assert.equal(running.title, 'Close session?')
   assert.equal(running.confirmLabel, 'Close session')
   assert.equal(running.hint, CLOSE_SHORTCUT_HINT)
+  assert.equal(sessionCloseButtonLabel(makeTab('t1', 'API fix')), 'Close session')
+  assert.equal(sessionCloseButtonLabel(makeTab('t5', 'Side', { sideChat: true })), 'Close side chat')
+  assert.equal(
+    sessionCloseShortcutHint(makeTab('t1', 'API fix'), 'window'),
+    'Hold Shift while clicking Close session to skip this confirmation.',
+  )
+  assert.equal(
+    sessionCloseShortcutHint(makeTab('t5', 'Side', { sideChat: true }), 'window'),
+    'Hold Shift while clicking Close side chat to skip this confirmation.',
+  )
+  assert.equal(
+    describeSessionClosePrompt(makeTab('t1', 'API fix', { status: 'running' }), { source: 'window' }).hint,
+    'Hold Shift while clicking Close session to skip this confirmation.',
+  )
+  assert.equal(
+    describeSessionClosePrompt(makeTab('t5', 'Side', { sideChat: true, status: 'running' }), { source: 'window' }).hint,
+    'Hold Shift while clicking Close side chat to skip this confirmation.',
+  )
   assert.match(running.message, /API fix/)
   assert.match(running.message, /running process will stop/i)
   assert.doesNotMatch(running.message, /worktree/i)
@@ -393,6 +419,82 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
     assert.match(workspaceHtml, /data-close-session-id="tab-side"/)
     assert.match(workspaceHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
     assert.match(workspaceHtml, /title="Close side chat — keep the main session running \(Shift\+click to skip confirmation\)"/)
+
+    const windowOutFile = join(dir, 'session-window.mjs')
+    const windowEntry = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'src', 'renderer', 'components', 'SessionWindow.tsx')
+    await build({
+      entryPoints: [windowEntry],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      jsx: 'automatic',
+      outfile: windowOutFile,
+      plugins: [{
+        name: 'stub-terminal',
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, (args) => ({
+            path: import.meta.resolve(args.path),
+            external: true,
+          }))
+          pluginBuild.onResolve({ filter: /SessionTerminal\.js$/ }, () => ({ path: 'stub-session-terminal', namespace: 'stub' }))
+          pluginBuild.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+            loader: 'js',
+            contents: `import { jsx } from 'react/jsx-runtime'; export function SessionTerminal({ tab }) { return jsx('div', { 'data-terminal-for': tab.id }); }`,
+          }))
+        },
+      }],
+    })
+    const { SessionWindow } = await import(pathToFileURL(windowOutFile).href) as typeof import('../renderer/components/SessionWindow.js')
+    const singleDocWindowHtml = renderToStaticMarkup(
+      <SessionWindow
+        tab={tab}
+        tabs={[tab, side]}
+        multipleDocuments={false}
+        error={null}
+        onReturn={noop}
+        onClose={noop}
+        onRestart={noop}
+        onShowLog={noop}
+      />,
+    )
+    assert.match(singleDocWindowHtml, />Return to main window</)
+    assert.doesNotMatch(singleDocWindowHtml, /data-close-session-id/)
+    assert.doesNotMatch(singleDocWindowHtml, />Close session</)
+
+    const multiDocMainHtml = renderToStaticMarkup(
+      <SessionWindow
+        tab={tab}
+        tabs={[tab, side]}
+        multipleDocuments
+        error={null}
+        onReturn={noop}
+        onClose={noop}
+        onRestart={noop}
+        onShowLog={noop}
+      />,
+    )
+    assert.match(multiDocMainHtml, />Close window</)
+    assert.match(multiDocMainHtml, /data-close-session-id="tab-main"/)
+    assert.match(multiDocMainHtml, /aria-label="Close session Main session"/)
+    assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
+    assert.match(multiDocMainHtml, />Close session</)
+
+    const multiDocSideHtml = renderToStaticMarkup(
+      <SessionWindow
+        tab={side}
+        tabs={[tab, side]}
+        multipleDocuments
+        error={null}
+        onReturn={noop}
+        onClose={noop}
+        onRestart={noop}
+        onShowLog={noop}
+      />,
+    )
+    assert.match(multiDocSideHtml, /data-close-session-id="tab-side"/)
+    assert.match(multiDocSideHtml, /aria-label="Close side chat Side chat"/)
+    assert.match(multiDocSideHtml, /title="Close side chat — keep the main session running \(Shift\+click to skip confirmation\)"/)
+    assert.match(multiDocSideHtml, />Close side chat</)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

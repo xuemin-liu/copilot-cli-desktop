@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Folder, House } from 'lucide-react'
-import type { WslDirectory, WslDistribution } from '../../main/wsl-location.js'
+import { trimLinuxPath, type WslDirectory, type WslDistribution } from '../../main/wsl-location.js'
 import { errorMessage } from '../errors.js'
 
 /** The home folder the last listing reported for a distribution. Discard recovery depends on it. */
@@ -9,7 +9,7 @@ export interface PickerHome { guid: string; path: string; linked: boolean }
 /** Explains where Git panel discard cannot work, before the person opens the folder. Null when nothing applies. */
 export function wslDiscardHint(path: string, home: Omit<PickerHome, 'guid'> | null): string | null {
   if (!path.startsWith('/')) return null
-  if (path.length > 1) path = path.replace(/\/+$/, '') || '/'
+  path = trimLinuxPath(path)
   if (home?.linked) return 'Discard is unavailable in this distribution: your home folder path goes through a link. '
     + 'Make the home folder a real directory to use it.'
   if (home && (path === home.path || home.path.startsWith(path === '/' ? '/' : path + '/'))) {
@@ -94,6 +94,7 @@ export function WslPicker({ disabled, distro, path, change }: {
     else if (target.distro.guid === distro?.guid && (target.folder ?? '') === path) void browse(target.distro, target.folder)
   }
 
+  const folder = trimLinuxPath(path)
   const hint = distro && path ? wslDiscardHint(path, home?.guid === distro.guid ? home : null) : null
 
   return <div className="wsl-picker">
@@ -107,8 +108,8 @@ export function WslPicker({ disabled, distro, path, change }: {
       <label htmlFor="wsl-folder">Linux folder</label>
       <div className="wsl-path">
         <button type="button" aria-label="Home folder" title="Home folder" disabled={disabled || busy} onClick={() => void browse(distro, null)}><House size={16} /></button>
-        <button type="button" aria-label="Parent folder" title="Parent folder" disabled={disabled || busy || !path || path === '/'}
-          onClick={() => void browse(distro, path.slice(0, path.lastIndexOf('/')) || '/')}><ArrowUp size={16} /></button>
+        <button type="button" aria-label="Parent folder" title="Parent folder" disabled={disabled || busy || !folder || folder === '/'}
+          onClick={() => void browse(distro, folder.slice(0, folder.lastIndexOf('/')) || '/')}><ArrowUp size={16} /></button>
         <input id="wsl-folder" disabled={disabled || busy} value={path} maxLength={4096} placeholder="/home/user/project"
           onChange={e => { change(distro, e.target.value); setListing(null); setFailure(null) }} />
         <button type="button" disabled={disabled || busy || !path} onClick={() => void browse(distro, path)}>Browse</button>

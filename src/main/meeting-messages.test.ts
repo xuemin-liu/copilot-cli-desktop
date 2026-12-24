@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
-import { cleanRole, digestMessage, discussionMessage, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, parseVote, partyLabel, postMessage, shareablePatch, voteMessage } from './meeting-messages.js'
+import { changesLine, cleanRole, digestMessage, discussionMessage, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, nativeChangesCall, nativeLocalReviewMessage, parseVote, partyLabel, postMessage, roundPaths, shareablePatch, voteMessage } from './meeting-messages.js'
+import { guestMessage } from './meeting-guests.js'
 
 test('on Windows the helper runs inside the agent shell, and a nested powershell.exe is only the named fallback', { skip: process.platform !== 'win32' }, () => {
   assert.equal(MEETING_HELPER_COMMAND, '& "$env:COPILOT_DESKTOP_MEETING_HELPER"')
@@ -157,4 +158,41 @@ test('messages start with the desktop marker and put model text only below the s
   assert.match(digest, /1 of 2 reviewers replied/)
   assert.match(digest, /## "c"\n\n\(no reply in time\)/)
   assert.match(digest, /COPILOT_DESKTOP_MEETING_HELPER" round -File/)
+})
+
+test('one round of a verified local review words the changes for each kind of reviewer', () => {
+  const folder = 'C:\\m\\K7QF'
+  const host = { title: 'host', folder: null }
+  const post = postMessage({ id: 'K7QF', round: 2, topic: 'local changes', host, post: `Please review.\n${changesLine(roundPaths(folder, 2).changes)}`, folder, hasChanges: true, previousReplies: true, joinedLate: false })
+  const file = roundPaths(folder, 2).changes
+  assert.ok(post.includes(changesLine(file)), 'the hub names the patch file for everyone')
+
+  // A hidden Copilot reviewer reads through its helper, where Desktop counts the pages.
+  const native = nativeLocalReviewMessage(post, folder, 2)
+  const [header, body] = [native.slice(0, native.indexOf('\n-----\n')), native.slice(native.indexOf('\n-----\n'))]
+  assert.equal(nativeChangesCall(2), `${MEETING_HELPER_COMMAND} show -Name changes -Round 2`)
+  assert.equal(nativeChangesCall(2, 20000), `${MEETING_HELPER_COMMAND} show -Name changes -Round 2 -Offset 20000`)
+  assert.ok(header.includes(`Read it only with: ${nativeChangesCall(2)}`), header)
+  assert.match(header, /until a page ends with \[end\]/)
+  assert.match(header, /do not open the patch file itself/)
+  assert.match(header, /Report the snapshot ID, coverage gaps, and findings by layer, file, line, severity and evidence/)
+  assert.match(header, /If HEAD differs from the manifest, report a gap/)
+  assert.ok(!header.includes(file), 'the header no longer names the file')
+  assert.ok(header.startsWith('[meeting K7QF · round 2 · from the desktop]\n'), 'the first line still identifies the round')
+  assert.ok(header.includes(roundPaths(folder, 1).replies), 'the other material is still named')
+  // The host wrote the same sentence in its post: material is never rewritten.
+  assert.equal(body, post.slice(post.indexOf('\n-----\n')))
+  assert.ok(body.includes(changesLine(file)))
+
+  // The same round for a reviewer on the meeting tools is untouched by this, and still names meeting_show.
+  const tools = guestMessage(post, folder, 2, { via: 'mcp' })
+  assert.match(tools, /The host's uncommitted changes for this round: the result of meeting_show\(name: "changes", round: 2\)/)
+  assert.doesNotMatch(tools.slice(0, tools.indexOf('\n-----\n')), /COPILOT_DESKTOP_MEETING_HELPER/)
+
+  // A round without changes, a vote, and another round's path are left as they are.
+  const plain = postMessage({ id: 'K7QF', round: 2, topic: 'plan', host, post: 'plan', folder, hasChanges: false, previousReplies: true, joinedLate: false })
+  assert.equal(nativeLocalReviewMessage(plain, folder, 2), plain)
+  assert.equal(nativeLocalReviewMessage(post, folder, 3), post)
+  const vote = voteMessage({ id: 'K7QF', round: 3, host, summary: 'agreed', folder, joinedLate: false })
+  assert.equal(nativeLocalReviewMessage(vote, folder, 3), vote)
 })

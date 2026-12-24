@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { promisify } from 'node:util'
-import { PR_WORKFLOW_SKILL_NAMES, linuxSkillProblem } from './bundled-skills.js'
+import { PR_WORKFLOW_SKILL_NAMES, bundledSkillProblem } from './bundled-skills.js'
 import { SESSION_CLIS } from './session-cli.js'
 import { cliSkillsLocations } from './pr-workflow-skills.js'
 import { installWslSkills, readWslSkillBundle } from './wsl-skills.js'
@@ -21,16 +21,18 @@ async function fixture(t: TestContext) {
 
 test('WSL transfers only the bundled guides and their PR programs, controls insertion per launch', async () => {
   const skills = await bundle()
-  assert.equal(Object.keys(skills.files).length, PR_WORKFLOW_SKILL_NAMES.length + 4)
+  assert.deepEqual(Object.keys(skills.files).filter(name => !name.startsWith('skills/')).sort(), [
+    'local-review-snapshot.mjs', 'local-review.mjs', 'pr-approve.mjs', 'pr-forge.mjs', 'pr-poll.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs',
+  ])
   assert.ok(encodeFrame({ skills }).length < 2 ** 20)
   for (const name of PR_WORKFLOW_SKILL_NAMES) {
     const source = skills.files['skills/' + name + '/SKILL.md']!
     assert.ok(source.includes('name: ' + name))
     assert.ok(!source.includes('\r'))
-    assert.equal(linuxSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name), null)
-    assert.ok(linuxSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name))
-    assert.ok(linuxSkillProblem({ wslDistro: 'Rocky10' }, name))
-    assert.equal(linuxSkillProblem({}, name), null)
+    assert.equal(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [name] }, name, true), null)
+    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10', wslSkills: [] }, name, true))
+    assert.ok(bundledSkillProblem({ wslDistro: 'Rocky10' }, name, true))
+    assert.equal(bundledSkillProblem({ cli: 'codex' }, name, true), null)
   }
 })
 

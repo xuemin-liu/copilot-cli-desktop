@@ -8,7 +8,9 @@ import { createGitFixture, findGitForTests, shellPath } from './fixtures/git-fix
 import { GitRunner, GitUnavailableError, gitSucceeded, resolveGitExecutable } from './git-runner.js'
 import { statusArgs } from './git-commands.js'
 import { parseStatusV2 } from './git-parse.js'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 
 const git = await findGitForTests()
 const skip = git ? false : 'git is not installed'
@@ -57,8 +59,8 @@ test('on macOS and Linux Git is found on PATH or in the usual folders, and the m
 
 test('the runner refuses a relative git path and a non-local working folder', async () => {
   const absolute = (...parts: string[]): string => resolve('/', ...parts)
-  assert.throws(() => new GitRunner({ gitPath: 'git', hooksDirectory: absolute('h') }), /absolute/)
-  const runner = new GitRunner({ gitPath: absolute('git.exe'), hooksDirectory: absolute('h'), trackProcess: null })
+  assert.throws(() => new GitRunner({ gitPath: 'git', gitVersion: { major: 2, minor: 55 }, hooksDirectory: absolute('h') }), /absolute/)
+  const runner = new GitRunner({ gitPath: absolute('git.exe'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: absolute('h'), trackProcess: null })
   if (process.platform === 'win32') await assert.rejects(runner.run({ cwd: '\\\\server\\share', args: ['status'] }), /local, absolute/)
   await assert.rejects(runner.run({ cwd: 'relative', args: ['status'] }), /local, absolute/)
   await assert.rejects(runner.run({ cwd: absolute('work'), args: ['status\0'] }), /NUL/)
@@ -137,6 +139,128 @@ test('a commit message goes through stdin and keeps its text', { skip }, async (
   assert.equal(fixture.plain(repo, 'log', '-1', '--format=%B').trim(), message.trim())
 })
 
+test('a post-commit background job can write to inherited pipes after the commit returns', { skip }, async t => {
+  const fixture = (await createGitFixture())!
+  t.after(() => fixture.cleanup())
+  const repo = fixture.repo('background')
+  const job = join(fixture.root, 'job.cjs')
+  // Wait for the caller before writing. A runner waiting for EOF cannot complete this handshake.
+  writeFileSync(job, `
+    const fs = require('node:fs')
+    const deadline = Date.now() + 10000
+    const poll = setInterval(() => {
+      if (Date.now() > deadline) process.exit(1)
+      if (!fs.existsSync(__filename + '.returned')) return
+      clearInterval(poll)
+      process.stdout.write('late stdout')
+      process.stderr.write('late stderr')
+      setTimeout(() => fs.writeFileSync(__filename + '.done', ''), 150)
+    }, 50)
+  `)
+  // Run outside the fixture so the job cannot keep it locked on Windows.
+  writeFileSync(join(repo, '.git', 'hooks', 'post-commit'),
+    `#!/bin/sh\ncd ../.. || exit 1\necho started >&2\n"${shellPath(process.execPath)}" "${shellPath(job)}" &\n`, { mode: 0o755 })
+  const output: string[] = []
+  const result = await fixture.runner.run({ cwd: repo, kind: 'write', args: ['commit', '--allow-empty', '-m', 'background'],
+    onOutput: (_stream, text) => output.push(text) })
+  writeFileSync(job + '.returned', '')
+  assert.ok(gitSucceeded(result), result.stderr)
+  assert.match(result.stderr, /started/)
+  for (let i = 0; i < 100 && !existsSync(job + '.done'); i++) await new Promise(resolve => setTimeout(resolve, 50))
+  assert.ok(existsSync(job + '.done'), 'the background job finished after writing progress')
+  assert.doesNotMatch(output.join(''), /late std/)
+  assert.equal(fixture.plain(repo, 'log', '-1', '--format=%s').trim(), 'background')
+})
+
+function controlledGit(args: string[], kill = async (): Promise<void> => {}) {
+  const child = Object.assign(new EventEmitter(), { pid: 123, stdout: new PassThrough(), stderr: new PassThrough() })
+  const signal = new AbortController()
+  const events: string[] = []
+  const runner = new GitRunner({
+    gitPath: resolve('git'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: resolve('hooks'),
+    spawn: () => child as unknown as ChildProcess,
+    killProcessTree: async () => { events.push('kill'); await kill() },
+    trackProcess: () => ({ release: () => events.push('release') }),
+  })
+  const result = runner.run({ cwd: resolve('.'), kind: 'write', args, timeoutMs: 1000, signal: signal.signal,
+    maxStdoutBytes: 16, onOutput: (_stream, text) => events.push(text) })
+  return { child, signal, events, result }
+}
+
+test('a finished commit drains its summary but ignores late cancellation, overflow and output after settlement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, signal, events, result } = controlledGit(['-c', 'core.abbrev=40', 'commit', '-F', '-'])
+  t.mock.timers.tick(990)
+  child.emit('exit', 0)
+  signal.abort()
+  t.mock.timers.tick(20)
+  child.stdout.write('[main abc] title')
+  child.stdout.write('overflow')
+  child.stderr.write('diagnostic')
+  t.mock.timers.tick(500)
+  const done = await result
+  assert.ok(gitSucceeded(done))
+  assert.equal(done.stdout.toString(), '[main abc] title')
+  assert.equal(done.stderr, 'diagnostic')
+  for (const stream of [child.stdout, child.stderr]) {
+    assert.equal(stream.destroyed, false)
+    assert.equal(stream.listenerCount('data'), 0)
+    assert.equal(stream.readableFlowing, true)
+  }
+  child.emit('close', 0)
+  child.stdout.emit('data', Buffer.from('late'))
+  child.stderr.emit('data', Buffer.from('late'))
+  assert.deepEqual(events, ['[main abc] title', 'overflow', 'diagnostic', 'release'])
+})
+
+test('a commit keeps its exit failure or signal even with inherited pipes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const code of [1, null]) {
+    const { child, events, result } = controlledGit(['commit', '--amend'])
+    child.emit('exit', code)
+    child.stderr.write('hook failed')
+    t.mock.timers.tick(2000)
+    const done = await result
+    assert.equal(done.exitCode, code)
+    assert.equal(done.timedOut, false)
+    assert.equal(gitSucceeded(done), false)
+    assert.deepEqual(events, ['hook failed', 'release'])
+  }
+})
+
+test('a commit stopped before exit still waits for tree termination', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const reason of ['cancel', 'overflow', 'timeout']) {
+    let release!: () => void
+    const killed = new Promise<void>(resolve => { release = resolve })
+    const { child, signal, events, result } = controlledGit(['commit'], () => killed)
+    if (reason === 'cancel') signal.abort()
+    else if (reason === 'overflow') child.stdout.write('x'.repeat(17))
+    else t.mock.timers.tick(1000)
+    child.emit('exit', 0)
+    t.mock.timers.tick(500)
+    assert.deepEqual(events.slice(-1), ['kill'])
+    release()
+    const done = await result
+    assert.equal(done.cancelled, reason === 'cancel')
+    assert.equal(done.stdoutTruncated, reason === 'overflow')
+    assert.equal(done.timedOut, reason === 'timeout')
+    child.emit('close', 0)
+    assert.deepEqual(events.slice(-2), ['kill', 'release'])
+  }
+})
+
+test('commit as an argument does not shorten the wait for complete output', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, events, result } = controlledGit(['cat-file', 'commit', 'HEAD'])
+  child.emit('exit', 0)
+  t.mock.timers.tick(500)
+  assert.deepEqual(events, [])
+  child.stdout.write('tail')
+  child.emit('close', 0)
+  assert.equal((await result).stdout.toString(), 'tail')
+})
+
 test('stdout past the cap is truncated, not buffered, and the process is stopped', { skip }, async (t) => {
   const fixture = (await createGitFixture())!
   t.after(() => fixture.cleanup())
@@ -185,7 +309,7 @@ test('an abort that arrives while the hooks directory is being prepared never st
   t.after(() => fixture.cleanup())
   let spawned = 0
   const runner = new GitRunner({
-    gitPath: fixture.git.path, hooksDirectory: join(fixture.root, 'fresh-hooks'), baseEnvironment: fixture.env, trackProcess: null,
+    gitPath: fixture.git.path, gitVersion: fixture.git.version, hooksDirectory: join(fixture.root, 'fresh-hooks'), baseEnvironment: fixture.env, trackProcess: null,
     spawn: (file, args, options) => { spawned++; return spawn(file, args, options) },
   })
   // First call: the hooks directory does not exist yet, so run() awaits mkdir.
@@ -209,7 +333,7 @@ test('a hooks directory that could not be made is tried again by the next comman
   const hooks = join(fixture.root, 'blocked-hooks')
   // A file where the folder should go: mkdir fails until it is moved away.
   writeFileSync(hooks, 'not a folder')
-  const runner = new GitRunner({ gitPath: fixture.git.path, hooksDirectory: hooks, baseEnvironment: fixture.env, trackProcess: null })
+  const runner = new GitRunner({ gitPath: fixture.git.path, gitVersion: fixture.git.version, hooksDirectory: hooks, baseEnvironment: fixture.env, trackProcess: null })
   await assert.rejects(runner.run({ cwd: fixture.root, args: ['--version'] }))
   rmSync(hooks)
   const result = await runner.run({ cwd: fixture.root, args: ['--version'] })
@@ -222,7 +346,7 @@ test('the process is tracked by the watchdog and released when it ends', { skip 
   t.after(() => fixture.cleanup())
   const events: string[] = []
   const runner = new GitRunner({
-    gitPath: fixture.git.path, hooksDirectory: join(fixture.root, 'no-hooks'), baseEnvironment: fixture.env,
+    gitPath: fixture.git.path, gitVersion: fixture.git.version, hooksDirectory: join(fixture.root, 'no-hooks'), baseEnvironment: fixture.env,
     trackProcess: (pid) => { events.push(`track:${pid > 0}`); return { release: () => { events.push('release') } } },
   })
   await runner.run({ cwd: fixture.root, args: ['--version'] })
@@ -230,8 +354,30 @@ test('the process is tracked by the watchdog and released when it ends', { skip 
 })
 
 test('a missing git executable surfaces as GitUnavailableError', async () => {
-  const runner = new GitRunner({ gitPath: resolve('/', 'definitely', 'not', 'here', 'git.exe'), hooksDirectory: join(tmpdir(), 'git-runner-no-git'), trackProcess: null })
+  const runner = new GitRunner({ gitPath: resolve('/', 'definitely', 'not', 'here', 'git.exe'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: join(tmpdir(), 'git-runner-no-git'), trackProcess: null })
   await assert.rejects(runner.run({ cwd: tmpdir(), args: ['--version'] }), { name: 'GitUnavailableError' })
+})
+
+test('Git 2.54 suppression uses the selected repository and rejects uncertain worktree hooks', { skip }, async t => {
+  const f = (await createGitFixture())!
+  t.after(() => f.cleanup())
+  const repo = f.repo('selected')
+  const runner = new GitRunner({
+    gitPath: f.git.path, gitVersion: { major: 2, minor: 54 }, baseEnvironment: f.env,
+    hooksDirectory: join(f.root, 'quiet'), trackProcess: null,
+  })
+  f.plain(repo, 'config', 'hook.Mixed.Case.event', 'post-index-change')
+  f.plain(repo, 'config', 'hook.Mixed.Case.command', 'echo ran > marker')
+  writeFileSync(join(repo, 'a.txt'), 'changed\n')
+  const run = (...args: string[]) => runner.run({
+    cwd: f.root, args: ['-C', repo, '-c', 'submodule.recurse=false', ...args], kind: 'write', disableHooks: true,
+  })
+  assert.ok(gitSucceeded(await run('add', 'a.txt')))
+  assert.equal(existsSync(join(repo, 'marker')), false)
+  f.plain(repo, 'config', 'includeIf.onbranch:next.path', '../other.gitconfig')
+  await assert.rejects(run('worktree', 'add', '-b', 'next', join(f.root, 'next')), /conditional includes/)
+  f.plain(repo, 'config', 'hook.a=b.event', 'post-checkout')
+  await assert.rejects(run('status'), /disable these configured hooks/)
 })
 
 test('disableHooks keeps a repository hook from running, and its absence lets it run', { skip }, async (t) => {
@@ -307,7 +453,7 @@ test('a spawn that throws is read like one that reports its failure through the 
   const file = join(directory, 'worktree-that-is-a-file')
   writeFileSync(file, 'not a folder')
   const throwing = (code: string) => new GitRunner({
-    gitPath: resolve('/', 'git.exe'), hooksDirectory: join(directory, 'hooks'), trackProcess: null,
+    gitPath: resolve('/', 'git.exe'), gitVersion: { major: 2, minor: 55 }, hooksDirectory: join(directory, 'hooks'), trackProcess: null,
     spawn: () => { throw Object.assign(new Error(`spawn ${code}`), { code }) },
   })
   await assert.rejects(throwing('ENOTDIR').run({ cwd: file, args: statusArgs() }), /worktree-that-is-a-file no longer exists/)

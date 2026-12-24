@@ -217,7 +217,7 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(one.id)})`)
     await until(`[...document.querySelectorAll('.bundled-skills-toggle')].some(button => button.getClientRects().length > 0)`, 'Skills button visible')
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue', 'create-desktop-skill-pack']
+    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'review-and-fix-local', 'host-meeting', 'co-work', 'deliver-pr', 'work-issue', 'report-desktop-issue', 'create-desktop-skill-pack']
     const menuListed = `document.querySelectorAll('.bundled-skills-item').length === ${skillNames.length}`
     await until(menuListed, 'all bundled skills listed')
     const listed = await ui(`[...document.querySelectorAll('.bundled-skills-item')].map(item => item.innerText)`)
@@ -230,6 +230,9 @@ function startRepl() {
     assert.match(report, /file it publicly on GitHub when you ask/)
     assert.match(report, /whether to file or draft/)
     assert.match(report, /report-desktop-issue file an issue about the Skills menu/)
+    const workIssue = listed.find(text => text.startsWith('work-issue'))
+    assert.match(workIssue, /Claim an open repository issue atomically/)
+    assert.match(workIssue, /work-issue work on issue #42/)
     await writeFile(join(out, 'menu.png'), (await main.webContents.capturePage()).toPNG())
     // The keyboard, as a person uses it: focus moves into the menu once it shows, and real key presses go to whatever has it.
     const press = keyCode => {
@@ -288,6 +291,11 @@ function startRepl() {
     assert.deepEqual(await insert(one.id, 'report-desktop-issue', true), { ok: true, text: '/report-desktop-issue ' })
     await delay(600)
     assert.match(await promptLine(one.id), /^\/report-desktop-issue\s*$/)
+    await write(one.id, '\x03')
+    await delay(600)
+    assert.deepEqual(await insert(one.id, 'work-issue', true), { ok: true, text: '/work-issue ' })
+    await delay(600)
+    assert.match(await promptLine(one.id), /^\/work-issue\s*$/)
     await write(one.id, '\x03')
     await delay(600)
 

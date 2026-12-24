@@ -14,7 +14,7 @@ function mockProvider() {
     const latest = JSON.stringify(messages[user].content)
     const hosting = latest.includes('wsl-host-check')
     const reviewing = latest.includes('wsl-review-check')
-    const variant = /wsl-review-check(-(?:code|mismatch|cancel))/.exec(latest)?.[1] ?? ''
+    const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied|auto))/.exec(latest)?.[1] ?? ''
     const delivery = latest.includes('wsl-deliver-check')
     const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
     if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
@@ -22,6 +22,16 @@ function mockProvider() {
     if (!request.tools?.some(t => t.function?.name === 'bash') || !JSON.stringify(messages).includes('Joining a Desktop meeting from WSL')) return
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
     const action = run + 'pr-reviewers -Action '
+    const start = run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"'
+      + (variant === '-required' || variant === '-code' ? ' -RequireCode' : ['-patch', '-repeat', '-denied', '-auto'].includes(variant) ? ' -Changes' : '')
+      + ' 2>&1 | tee result' + variant
+    // A local checkout can take longer than one helper call on a busy machine. Follow the same
+    // retry instructions as the host, without retrying a refusal.
+    const reviewStart = '(for attempt in 1 2 3 4; do ' + start + ' && exit 0; '
+      + (variant === '-patch' ? 'if grep -Fq "Run start again now with the same post" result-patch; then touch patch-waited; sleep 4; continue; fi; ' : '')
+      + 'grep -Fq "Repeat the same command to finish" result' + variant + ' || exit 1; done; exit 1)'
+    const reviewNext = '(for attempt in 1 2 3; do reply=$(' + run + 'next) || exit 1; '
+      + 'case "$reply" in "Nothing yet."*) continue;; *) echo "$reply"; exit 0;; esac; done; exit 1)'
     const command = delivery || pull ? [
       'set -o pipefail', 'read -r url base head fixed delivery < "$COPILOT_HOME/targets"',
       ...(delivery ? [
@@ -36,12 +46,12 @@ function mockProvider() {
       ]),
       action + 'wait -Wait 30 | grep -F \'"allApprovedCurrentHead":true\'',
       action + 'finish | grep -F \'"outcome":"approved"\'', delivery ? 'touch delivered' : 'touch pr-reviewed',
-    ].join(' && ') : reviewing && variant === '-cancel'
-      ? run + 'start -Topic wsl-review-check-cancel -Reviewers -File "$COPILOT_HOME/wsl-opening" || touch review-cancelled'
+    ].join(' && ') : reviewing && ['-cancel', '-required', '-denied'].includes(variant)
+      ? 'set -o pipefail && ' + reviewStart + ' || touch review-failed' + variant
       : reviewing ? [
-      run + 'start -Topic wsl-review-check' + variant + ' -Reviewers -File "$COPILOT_HOME/wsl-opening"',
-      run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
-      run + 'next | grep -i agreed', 'touch reviewed' + variant,
+      'set -o pipefail', reviewStart,
+      reviewNext + ' | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
+      reviewNext + ' | grep -i agreed', 'touch reviewed' + variant,
     ].join(' && ') : hosting ? [
       run + 'start -Topic wsl-host-check -File "$COPILOT_HOME/wsl-opening" -Changes',
       run + 'next | grep -F first-reply', run + 'round -File "$COPILOT_HOME/wsl-answer"',
@@ -104,17 +114,24 @@ export async function checkHosting(ipc, tab, until) {
   console.log('Verified WSL-hosted meeting, two replies, proposal and agreed close.')
 }
 
-export async function checkReviewHosting(ipc, tab, until, mode) {
+export async function checkReviewHosting(ipc, tab, until, visiblePrompt, mode) {
   const topic = 'wsl-review-check' + (mode ? '-' + mode : '')
   await delay(1600)
-  await ipc('writeTab', tab.id, '/review-meeting ' + topic)
-  await delay(400)
+  if (mode === 'code') {
+    const inserted = await ipc('insertSkill', tab.id, 'review-meeting', true)
+    assert.ok(inserted.ok, inserted.reason)
+    await delay(400)
+    await ipc('writeTab', tab.id, topic)
+  } else await ipc('writeTab', tab.id, (mode === 'repeat' ? 'Review the next changes too ' : '/review-meeting ') + topic)
+  // Cursor edits can build the visible topic without ever echoing it in one piece.
+  await until(async () => (await visiblePrompt()).includes(topic), 'review request in the rendered Linux prompt')
+  await delay(800)
   await ipc('writeTab', tab.id, '\r')
   const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
-  if (mode === 'cancel') return
-  const host = await until(view, 'WSL review-meeting skill')
+  if (mode === 'cancel' || mode === 'required' || mode === 'denied') return
+  const host = await until(view, 'WSL review-meeting skill', 90_000)
   assert.equal(host.hostDesktopTabId, tab.id)
-  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 45_000)
+  await until(async () => (await view())?.outcome === 'agreed', 'agreement by configured Windows reviewer', 120_000)
   console.log('Verified an isolated Windows reviewer joined and agreed to a meeting hosted in WSL.')
 }
 

@@ -1,7 +1,7 @@
 // Runs only under Linux Node inside the chosen distribution.
 import { realpath, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
-import { enclosingRepository } from './git-discovery.js'
+import { enclosingRepository, listLinkedWorktrees, projectRepository, resolveProjectWorktree, type SessionWorktree } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { addSessionWorktree, sessionWorktreeGit } from './session-worktree-launch.js'
@@ -11,6 +11,8 @@ import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
 
 export const WSL_WORKTREE_ROOT_REQUIRED = 'Open the repository root as the WSL workspace to start a worktree session.'
 export const WSL_WORKTREE_TRUST_REQUIRED = "Review this repository's Git settings in the Git panel first."
+export const WSL_WORKTREE_LAYOUT_UNSUPPORTED = 'Worktree sessions need a repository that keeps its Git data in its own .git folder. '
+  + 'For a separate Git directory or a bare repository, create the worktree with Git and open it with Add workspace → WSL.'
 
 export interface LinuxWorktreeGit {
   /** Whether this Git is new enough for the Git panel, and so for this. */
@@ -23,11 +25,13 @@ export interface LinuxWorktreeChecks {
   repository?: typeof enclosingRepository
   scan?: (root: string) => Promise<{ items: readonly unknown[]; hash: string }>
   resolve?: (path: string) => Promise<string>
+  /** Whether a worktree made for this workspace can afterwards be confirmed as one of its repository. */
+  confirmable?: (root: string) => Promise<boolean>
 }
 
 /**
  * Makes the worktree for a session in a WSL workspace: `<main checkout>.worktrees/<name>` on a new branch `<name>` from
- * `HEAD`, as the host does for a local project. Desktop then opens that folder as a workspace of its own, so every WSL
+ * `HEAD`, as the host does for a local project. A session of the workspace then runs in that folder, so every WSL
  * tool keeps working on one fixed root.
  */
 export async function createLinuxWorktree(root: string, request: { name: unknown; timeoutMinutes: unknown }, git: LinuxWorktreeGit | null,
@@ -50,6 +54,10 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   const submodule = 'Worktree sessions are unavailable for submodules.'
   const superproject = await run({ cwd: root, args: ['rev-parse', '--show-superproject-working-tree'] })
   if (superproject.stdout.toString('utf8').trim()) throw new Error(submodule)
+  // A session runs in a worktree only while Linux confirms, from Git's files, that the folder belongs to the workspace's
+  // repository. That reading knows a repository with its own .git folder and its linked worktrees. Git would make a
+  // worktree for other layouts too, which no session could then start in: nothing is made for those.
+  if (!await (checks.confirmable ?? (async folder => (await projectRepository(folder))?.root === folder))(root)) throw new Error(WSL_WORKTREE_LAYOUT_UNSUPPORTED)
   // Without -z, which Git added after the oldest version the Git panel supports.
   const listed = await run({ cwd: root, args: ['worktree', 'list', '--porcelain'] })
   // The first entry is the main checkout, also when this workspace is one of its linked worktrees. Read here and not with
@@ -83,4 +91,59 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   })
   if (!validLinuxRoot(path)) throw new Error(`${made}, but that folder cannot be a WSL workspace.`)
   return { path }
+}
+
+/** An existing linked worktree a WSL session can start in. `path` is its physical folder. */
+export interface LinuxWorktree {
+  path: string
+  /** Its Git registration, which is the folder's name unless the worktree was moved or two share a name. */
+  name: string
+  /** The checked-out branch, or null when detached. */
+  branch: string | null
+}
+
+type FoundWorktree = Pick<SessionWorktree, 'root' | 'name' | 'branch'>
+
+/** Replaced in tests, which have no Linux repository to read. */
+export interface LinuxWorktreeLookups {
+  list?: (root: string) => Promise<readonly FoundWorktree[]>
+  resolve?: (root: string, path: string) => Promise<FoundWorktree | null>
+}
+
+/**
+ * The existing linked worktrees of the repository a WSL workspace is, or sits in: those the new-session dialog offers, or
+ * with `path` only that folder, when it still is one. Read from the files Git keeps, as for a local project. No Git runs,
+ * so nothing of a repository whose settings were not reviewed runs either, and the workspace need not be the repository
+ * root. A repository with a separate Git directory and a bare repository list nothing, and no worktree is made for
+ * them either: their worktrees are opened with Add workspace → WSL. A session started in a chosen folder is a tab of the same workspace, so the workspace's own folder is never listed.
+ */
+export async function linuxWorktrees(root: string, path: unknown, lookups: LinuxWorktreeLookups = {}): Promise<LinuxWorktree[]> {
+  let found: readonly FoundWorktree[]
+  if (path === undefined) found = await (lookups.list ?? (folder => listLinkedWorktrees(folder)))(root)
+  else {
+    if (!validLinuxRoot(path)) return []
+    // The list stops at fifty. A choice is checked by itself, so it stays valid however many there are.
+    const one = await (lookups.resolve ?? ((folder, candidate) => resolveProjectWorktree(folder, candidate)))(root, path)
+    found = one ? [one] : []
+  }
+  return found.filter(worktree => validLinuxRoot(worktree.root) && worktree.root !== '/' && worktree.root !== root)
+    .map(worktree => ({ path: worktree.root, name: worktree.name, branch: worktree.branch }))
+}
+
+/**
+ * Which folder a WSL workspace's Git panel may treat as a worktree its sessions run in. The folder must be one the host
+ * lists now, and Linux must confirm it as a linked worktree of the workspace's repository that is exactly the folder
+ * named: Git's files are followed through links, so a folder that has become a link to another worktree answers with
+ * that other folder and is refused. The workspace may be a folder inside its repository or itself a linked worktree,
+ * so ownership is decided from the workspace's folder, as it is when a session's worktree is chosen. Asked when the
+ * panel's list is built and again before every command, so a folder the host has just dropped is refused too.
+ */
+export function sessionWorktreeCheck(root: string, listed: () => readonly string[],
+  resolve: (folder: string, candidate: string) => Promise<SessionWorktree | null> = (folder, candidate) => resolveProjectWorktree(folder, candidate)) {
+  return async (folder: string): Promise<SessionWorktree | null> => {
+    if (!listed().includes(folder)) return null
+    const found = await resolve(root, folder)
+    // The host may have dropped it while the files were read.
+    return found && found.root === folder && listed().includes(folder) ? found : null
+  }
 }

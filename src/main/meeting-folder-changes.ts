@@ -1,3 +1,6 @@
+import { captureLocalReview, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { looksSensitivePath } from './git-prompt.js'
+import { shareablePatch } from './meeting-messages.js'
 import { stat } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import { isLocalFilesystemPath } from './external-targets.js'
@@ -43,7 +46,7 @@ export class FolderChangesError extends Error {
   override name = 'FolderChangesError'
 }
 
-export async function folderChanges(folder: string, deps: FolderChangesDeps): Promise<string> {
+export async function folderChanges(folder: string, deps: FolderChangesDeps, local?: LocalReview): Promise<string> {
   if (!isLocalFilesystemPath(folder)) throw new FolderChangesError(`${folder} is not on this computer, so no changes can be attached.`)
   // Found on the filesystem as the Git panel's discovery finds it (nothing starts Git before the .git entry is inspected),
   // and never a repository that encloses the home folder or a drive root: its "changes" would be everything under it.
@@ -80,6 +83,21 @@ export async function folderChanges(folder: string, deps: FolderChangesDeps): Pr
   const scan = await scanRepoConfig(deps.runner, root, deps.signal, deps.trust)
   if (scan.items.length > 0 && !(await deps.trust.isTrusted(root, scan.hash))) {
     throw new FolderChangesError(`The Git settings of ${root} name programs Git could run (${scan.items.map((item) => item.key).join(', ')}). The person has to review them in the Git panel first; then the changes can be attached.`)
+  }
+
+  if (local) {
+    if (repository.folder !== root) throw new FolderChangesError('Local review requires the repository root.')
+    const { snapshot, patch, manifest } = await captureLocalReview(root, output, local.untracked)
+    if (snapshot !== local.snapshot) throw new FolderChangesError('Local snapshot changed before attachment. Refresh and review again.')
+    const sensitive = manifest.files.filter(file => looksSensitivePath(file.path))
+    if (sensitive.length) throw new FolderChangesError('Cannot share sensitive files: ' + sensitive.map(file => file.path).join(', '))
+    // Filtering can remove a whole section, including a following layer heading. Never publish a partial view.
+    if (shareablePatch(patch) !== patch) {
+      const affected = patch.split(/^(?=diff --git )/m).filter(part => shareablePatch(part) !== part)
+      const names = affected.map(part => part.startsWith('diff --git ') ? part.split('\n', 1)[0] : 'snapshot manifest')
+      throw new FolderChangesError('Local review blocked by secret filtering in ' + names.join(', '))
+    }
+    return patch
   }
 
   // Only what is inside the folder the person picked, which may be a subfolder of its repository: the rest of the

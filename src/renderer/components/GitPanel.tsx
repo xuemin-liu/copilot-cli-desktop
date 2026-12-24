@@ -1,11 +1,12 @@
-import { GitHistory } from './GitHistory.js'
+import { GitHistory, type HistoryNavigation } from './GitHistory.js'
 import { GitTurns } from './GitTurns.js'
 import { GitOutput } from './GitOutput.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent } from 'react'
-import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
-import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from '../../main/git-types.js'
-import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
+import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectChange, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
+import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from '../../main/git-types.js'
+import { composeAddDiffNotesPrompt, composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
+import type { GitDiffNote } from '../../main/git-diff-notes.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
 import { appendOutput, readableOutput } from '../../main/git-output.js'
@@ -19,10 +20,10 @@ import type { AmendState } from './GitCommitBox.js'
 import { GitSyncBar } from './GitSyncBar.js'
 import { GitBranchList } from './GitBranchList.js'
 import type { GitSyncKind } from './GitSyncBar.js'
-import { GitDiffView, diffChangeSignature } from './GitDiffView.js'
+import { GitDiffView, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
 import { GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
-import type { DiffCommentAnchor } from './GitDiffView.js'
+import type { DiffCommentAnchor, DiffCommentDraft, DiffCursor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
@@ -31,7 +32,7 @@ import { GitReviewCard } from './GitReviewCard.js'
 import { GitRepoOverview } from './GitRepoOverview.js'
 import { Splitter } from './Splitter.js'
 import { WSL_RECOVERY } from '../../main/wsl-location.js'
-import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
+import { TRASH_LABEL, isMac, isShortcutModifier, isWindows } from '../platform.js'
 import { markedEntries, nextMarks } from '../git-marks.js'
 import type { MarkMode, MarkSide, Marks } from '../git-marks.js'
 import { GIT_CURSOR_CONTEXT_EVENT } from '../git-cursor-context.js'
@@ -46,7 +47,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; gitNotesReady?: boolean } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -92,7 +93,7 @@ type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
 type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
-interface RepoFeedback { area: FeedbackArea; notice?: string; error?: string; warning?: string | undefined; output?: string }
+interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
   repoId: string
@@ -133,8 +134,8 @@ function entryOnSide(status: GitRepoStatusView, path: string, staged: boolean): 
   return groupsOnSide(status, staged).flat().find(entry => entry.path === path)
 }
 
-function reconcileSelection(selection: Selection | null, status: GitRepoStatusView, previous: GitRepoStatusView | null): Selection | null {
-  if (!selection || selection.repoId !== status.repoId || entryOnSide(status, selection.path, selection.staged)) return selection
+function reconcileSelection(selection: Selection | null, stateKey: string, status: GitRepoStatusView, previous: GitRepoStatusView | null): Selection | null {
+  if (!selection || selection.repoId !== stateKey || entryOnSide(status, selection.path, selection.staged)) return selection
   if (status.truncated) return selection
   if (entryOnSide(status, selection.path, !selection.staged)) return { ...selection, staged: !selection.staged }
   if (previous?.repoId !== status.repoId) return null
@@ -175,10 +176,10 @@ function readListShare(): number {
 }
 
 export interface GitPanelIpcClient {
-  gitOpen(profileId: string): Promise<GitProjectView>
+  gitOpen(profileId: string, rescan?: boolean): Promise<GitProjectView>
   gitRescan(profileId: string): Promise<GitProjectView>
   gitClose(profileId: string): Promise<void>
-  onGitChanged(listener: (payload: { profileId: string; view: GitProjectView }) => void): () => void
+  onGitChanged(listener: (payload: GitProjectChange) => void): () => void
 }
 
 interface GitProjectState {
@@ -213,6 +214,59 @@ const matchesGitError = (cause: unknown, message: string): boolean => {
 const retryGitMessage = 'The Git panel lost its connection. Use Rescan repositories to reconnect.'
 
 /** Shared subscription lifecycle for `useGitProject`, exported for deterministic unit testing. */
+export type GitNoteAskOutcome =
+  | { result: 'sent'; questionId: string }
+  | { result: 'pasted'; questionId: string }
+  | { result: 'paste'; questionId: string; prompt: string }
+  | { result: 'refused'; message: string }
+
+/** Apply a `desktop:git-notes-ask` outcome without ever double-pasting on `'pasted'` and always clearing stale cursor selection. */
+export async function applyGitNoteAskOutcome(
+  outcome: GitNoteAskOutcome,
+  targetTitle: string,
+  actions: {
+    paste(prompt: string): Promise<boolean>
+    deleteQuestion(questionId: string): Promise<void>
+    clearCursor(): void
+    reloadNotes(): void
+    setNotice(message: string): void
+    setError(message: string): void
+    reportError(cause: unknown): void
+  },
+): Promise<boolean> {
+  if (outcome.result === 'refused') {
+    actions.setError(outcome.message)
+    return false
+  }
+  if (outcome.result === 'sent') {
+    actions.clearCursor()
+    actions.reloadNotes()
+    actions.setNotice(`Sent your question to “${targetTitle}”. The reply will appear on this note.`)
+    return true
+  }
+  if (outcome.result === 'pasted') {
+    actions.clearCursor()
+    actions.reloadNotes()
+    actions.setNotice(`Question added to the prompt box of “${targetTitle}”. Inspect the terminal and press Enter to send; the reply will appear on this note.`)
+    return true
+  }
+  let pasted = false
+  try {
+    pasted = await actions.paste(outcome.prompt)
+  } catch (cause) {
+    await actions.deleteQuestion(outcome.questionId).catch(() => undefined)
+    actions.reportError(cause)
+    return false
+  }
+  if (!pasted) {
+    await actions.deleteQuestion(outcome.questionId).catch(() => undefined)
+    return false
+  }
+  actions.reloadNotes()
+  actions.setNotice(`Question added to the prompt box of “${targetTitle}”. Press Enter to send; the reply will appear on this note.`)
+  return true
+}
+
 export function acquireGitProjectSubscription(
   profileId: string,
   ipc: GitPanelIpcClient,
@@ -241,23 +295,25 @@ export function acquireGitProjectSubscription(
   }
   const isCurrent = (generation: number): boolean => !disposed && entry.state.generation === generation
 
-  function recover(): Promise<void> {
+  function recover(rescan = false): Promise<void> {
     const retry = entry.canRecover
     entry.canRecover = false
     entry.recovering = true
     entry.subscribed = false
     entry.seq++
     publish({ generation: ++nextGitProjectGeneration, view: null, error: retry ? null : retryGitMessage, reconnecting: retry })
-    return retry ? open() : Promise.resolve()
+    return retry ? open(rescan) : Promise.resolve()
   }
 
-  function open(): Promise<void> {
+  function open(rescan = false): Promise<void> {
     if (entry.inFlight) return entry.inFlight
     // An open started for a folder the workspace has since moved away from is followed by one for the new folder.
     const folderAtOpen = entry.folder
     const movedSince = (): boolean => entry.count > 0 && entry.folder !== folderAtOpen
-    entry.inFlight = ipc.gitOpen(profileId).then(
+    const seq = entry.seq
+    entry.inFlight = ipc.gitOpen(profileId, rescan).then(
       next => {
+        if (seq !== entry.seq) return
         entry.inFlight = null
         if (entry.count === 0) return
         if (movedSince()) return open()
@@ -266,6 +322,7 @@ export function acquireGitProjectSubscription(
         publish({ view: next, error: null, reconnecting: false })
       },
       (cause: unknown) => {
+        if (seq !== entry.seq) return
         entry.inFlight = null
         if (entry.count === 0) return
         if (movedSince()) return open()
@@ -280,7 +337,28 @@ export function acquireGitProjectSubscription(
   const listener = (next: GitProjectState): void => { if (!disposed) onUpdate(next) }
   entry.listeners.add(listener)
   entry.off ??= ipc.onGitChanged(payload => {
-    if (entry.count === 0 || payload.profileId !== profileId || !entry.subscribed) return
+    if (entry.count === 0 || payload.profileId !== profileId) return
+    if ('connection' in payload && payload.connection === 'opened') {
+      // Explicit workspace selection has connected the worker. Retry only a disconnected view, without launch intent.
+      const seq = entry.seq
+      const refresh = (): void => {
+        if (entry.count && seq === entry.seq && !entry.subscribed && !entry.inFlight) void open()
+      }
+      // A host listing started before selection may still be about to report the old disconnected state.
+      if (entry.inFlight) void entry.inFlight.then(refresh)
+      else refresh()
+      return
+    }
+    // Worker loss can arrive before the open reply. Invalidate that reply and every read on the old channel.
+    if ('connection' in payload) {
+      entry.seq++
+      entry.inFlight = null
+      entry.subscribed = false
+      entry.recovering = false
+      publish({ generation: ++nextGitProjectGeneration, view: null, error: payload.error + ' Use Rescan repositories to reconnect.', reconnecting: false })
+      return
+    }
+    if (!entry.subscribed) return
     entry.seq++
     publish({ view: payload.view, error: null })
   })
@@ -305,7 +383,7 @@ export function acquireGitProjectSubscription(
       if (disposed) return
       if (!entry.subscribed) {
         publish({ error: null, reconnecting: entry.recovering })
-        await open()
+        await open(true)
         return
       }
       publish({ error: null })
@@ -320,7 +398,7 @@ export function acquireGitProjectSubscription(
         }
       } catch (cause) {
         if (entry.count === 0 || generation !== entry.state.generation) return
-        if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) await recover()
+        if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) await recover(true)
         else if (entry.seq === seq) publish({ error: errorMessage(cause) })
       }
     },
@@ -354,6 +432,18 @@ export function acquireGitProjectSubscription(
   }
 }
 
+/** GitService can assign new ids after the last WSL panel hides. Keep UI state by workspace and
+ * relative path. Only the draft handoff uses these substituted ids, never Git requests. */
+export function gitPanelStateKeys(profileId: string, repos: readonly GitRepoSummary[]) {
+  const keys = new Map<string, string>()
+  const drafts = repos.map(repo => {
+    const id = JSON.stringify([profileId, repo.relativePath])
+    keys.set(repo.id, id)
+    return { ...repo, id }
+  })
+  return { drafts, key: (id: string) => keys.get(id) ?? id }
+}
+
 interface GitHandoffState {
   repos: readonly GitRepoSummary[] | null
   messages: Record<string, string>
@@ -362,26 +452,38 @@ interface GitHandoffState {
   amendRepoId: string | null
   /** The commit Amend was turned on for (or brought with the tab): a move carries this one, not whatever HEAD is now. */
   amendTarget: { current: AmendTarget | null }
-  /** True while Amend is the one a move brought: it stays bound to that commit and branch and turns off when either moves on. */
-  amendRestored: { current: boolean }
-  setAmendRepoId(update: (current: string | null) => string | null): void
+  restoreAmend(repoId: string, target: AmendTarget): void
   comments: DiffCommentBuckets
   setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
-  /** The amend target did not survive the move: the last commit changed meanwhile. */
-  amendLost(repoId: string, what: AmendLost): void
 }
 const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string }): string => `${bucket.repo}\0${bucket.staged ? 's' : 'w'}\0${bucket.path}`
 
 /** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
 /** The commit and branch (null: detached HEAD) Amend was turned on for. */
 export interface AmendTarget { headOid: string; branch: string | null }
-type AmendLost = 'commit' | 'branch'
+type AmendLost = 'commit' | 'branch' | 'merge'
 const branchOf = (repo: GitRepoSummary): string | null => repo.detached ? null : repo.branch
-/** What changed under a restored Amend: its commit first, then its branch (a switch to another branch at the same commit). */
+/** What changed under Amend: its commit first, then its branch (a switch to another branch at the same commit). */
 const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
-  repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
+  repo.merging ? 'merge' : repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
 const amendLostMessage = (what: AmendLost): string =>
-  `Amend was turned off: ${what === 'branch' ? 'the branch' : 'the last commit'} changed while this tab moved.`
+  what === 'merge' ? 'Amend was turned off because a merge started.' :
+  `Amend was turned off: ${what === 'branch' ? 'the branch' : 'the last commit'} changed.`
+
+/** A merge can start without moving HEAD. Keep typed drafts, but never repurpose an automatic Amend message. */
+export function withoutMergingAmends(saved: GitHandoff, repos: readonly GitRepoSummary[] | null): GitHandoff {
+  const merging = repos?.filter(repo => repo.merging)
+  if (!merging?.length) return saved
+  const messages = { ...saved.messages }
+  const untouched = { ...saved.untouched }
+  let amend = saved.amend
+  for (const { relativePath: path } of merging) {
+    if (amend?.repo === path) amend = null
+    if (Object.hasOwn(untouched, path) && messages[path] === untouched[path]) delete messages[path]
+    delete untouched[path]
+  }
+  return { ...saved, messages, untouched, amend }
+}
 export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendTarget' | 'comments'>): GitHandoff {
   const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
   const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
@@ -440,13 +542,14 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
     let handoff = own
     if (placing.current) handoff = carry(handoff, placing.current)
     if (unplaced.current) handoff = carry(handoff, unplaced.current)
-    await window.copilotDesktop.gitDrafts(profileId, toolTabId, handoff)
+    await window.copilotDesktop.gitDrafts(profileId, toolTabId, withoutMergingAmends(handoff, latest.current.repos))
   }, [profileId, toolTabId])
   useEffect(() => {
     if (!toolTabId) { loaded.current = null; unplaced.current = null; return }
     let live = true
     const read = (): Promise<void> => window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
       if (!live || !saved) return
+      saved = withoutMergingAmends(saved, latest.current.repos)
       unrendered.current = saved.messages
       latest.current.setMessages(current => ({ ...saved.messages, ...current }))
       unplaced.current = saved
@@ -477,16 +580,12 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
     const current = latest.current
     for (const [path, text] of Object.entries(saved.untouched)) if (!current.untouched.has(path)) current.untouched.set(path, text)
     let amend: GitHandoff['amend'] = null
-    if (saved.amend) {
+    if (saved.amend && current.amendRepoId === null) {
       const repo = byPath.get(saved.amend.repo)
-      const target = { headOid: saved.amend.headOid, branch: saved.amend.branch }
-      const lost = repo ? amendLostBy(repo, target) : null
-      if (repo && lost === null && current.amendRepoId === null) {
+      if (repo && !repo.merging) {
         amend = saved.amend
-        current.amendTarget.current = target
-        current.amendRestored.current = true
-        current.setAmendRepoId(mine => mine ?? repo.id)
-      } else if (repo && lost !== null) current.amendLost(repo.id, lost)
+        current.restoreAmend(repo.id, { headOid: amend.headOid, branch: amend.branch })
+      }
     }
     const comments = saved.comments.filter(bucket => byPath.has(bucket.repo))
     placing.current = { at: renders.current, amend, comments }
@@ -513,26 +612,27 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
 }
 
 /** Opens the project in the main process, follows its pushed changes, and closes it again on unmount. */
-function useGitProject(profileId: string, folder?: string) {
+function useGitProject(profileId: string, enabled: boolean, folder?: string) {
   const [project, setProject] = useState({ profileId, state: initialGitProject })
   const [busy, setBusy] = useState(false)
   const handleRef = useRef<ReturnType<typeof acquireGitProjectSubscription> | null>(null)
   useEffect(() => {
     setBusy(false)
+    if (!enabled) { setProject({ profileId, state: initialGitProject }); return }
     const handle = acquireGitProjectSubscription(profileId, window.copilotDesktop, state => setProject({ profileId, state }), undefined, folder)
     handleRef.current = handle
     return () => {
       if (handleRef.current === handle) handleRef.current = null
       handle.dispose()
     }
-  }, [profileId, folder])
+  }, [profileId, folder, enabled])
   const rescan = useCallback(() => {
     const handle = handleRef.current
     if (!handle) return
     setBusy(true)
     void handle.rescan().finally(() => { if (handleRef.current === handle) setBusy(false) })
   }, [])
-  const state = project.profileId === profileId ? project.state : initialGitProject
+  const state = enabled && project.profileId === profileId ? project.state : initialGitProject
   const { generation } = state
   const replace = useCallback((next: GitProjectView) => {
     handleRef.current?.replace(next, generation)
@@ -551,19 +651,29 @@ function useGitProject(profileId: string, folder?: string) {
  * have not chosen. Without `shown`, "the first repository with changes" is asked again on every update, so committing
  * the last change in one repository would put the Commit and Discard buttons under the pointer onto another.
  */
+/**
+ * The entry of the worktree a session runs in. In a WSL workspace that is the linked worktree in exactly that folder,
+ * as Linux spells it: one inside the workspace is listed under its relative path, like any repository found there, and
+ * Linux tells folder names apart by case. Elsewhere it is the session worktree listed under that absolute path.
+ */
+export function sessionWorktreeRepo(repos: readonly GitRepoSummary[], path: string, wsl: boolean): GitRepoSummary | undefined {
+  if (wsl) return repos.find(candidate => (candidate.kind === 'worktree' || candidate.linkedWorktree === true) && candidate.folder === path)
+  return repos.find(candidate => candidate.kind === 'worktree' && candidate.relativePath.toLowerCase() === path.toLowerCase())
+}
+
 export function pickRepo(view: GitProjectView, stored: string | null, shown: string | null = null): GitRepoSummary | null {
   return view.repos.find(repo => repo.relativePath === stored)
     ?? (shown === null ? undefined : view.repos.find(repo => repo.relativePath === shown))
-    ?? view.repos.find(repo => repo.state === 'ready' && repo.changeCount > 0)
+    ?? view.repos.find(repo => repo.state === 'ready' && (repo.merging || repo.changeCount > 0))
     ?? view.repos[0] ?? null
 }
 
 const stateLabel = (repo: GitRepoSummary): string =>
   repo.state === 'needs-review' ? 'Needs review' : repo.state === 'error' ? 'Error'
-    : repo.changeCount > 0 ? `${repo.changeCount} change${repo.changeCount === 1 ? '' : 's'}` : 'Clean'
+    : repo.merging ? 'Merge in progress' : repo.changeCount > 0 ? `${repo.changeCount} change${repo.changeCount === 1 ? '' : 's'}` : 'Clean'
 
 export function RepoRow({ repo, selected, onSelect, disabled = false }: { repo: GitRepoSummary; selected: boolean; onSelect(): void; disabled?: boolean }): JSX.Element {
-  const tone = repo.state === 'needs-review' ? 'review' : repo.state === 'error' ? 'error' : repo.changeCount > 0 ? 'dirty' : (repo.behind ?? 0) > 0 ? 'behind' : 'clean'
+  const tone = repo.state === 'needs-review' ? 'review' : repo.state === 'error' ? 'error' : repo.merging || repo.changeCount > 0 ? 'dirty' : (repo.behind ?? 0) > 0 ? 'behind' : 'clean'
   return (
     <button type="button" className={`git-repo git-repo-${tone}${selected ? ' git-repo-selected' : ''}`} aria-pressed={selected} onClick={onSelect} disabled={disabled}
       title={disabled ? 'Wait for the running Git operation to finish, or cancel it, before switching repositories' : repo.relativePath === '.' ? repo.name : repo.relativePath}>
@@ -774,7 +884,17 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     currentPromptTarget.current = promptTarget
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
-  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, folder)
+  const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
+  // Trust, note edits and prompt preparation can still need the current repo ID
+  // when the last WSL panel hides. Release it after all requested actions settle.
+  const [pendingActions, setPendingActions] = useState(0)
+  const keepSubscribed = <T,>(action: Promise<T>): Promise<T> => {
+    if (!wsl) return action
+    setPendingActions(count => count + 1)
+    return action.finally(() => setPendingActions(count => count - 1))
+  }
+  const enabled = !wsl || active || !!operation || pendingActions > 0
+  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, enabled, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
   useLayoutEffect(() => {
@@ -788,32 +908,38 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [selectionKey])
   const [tab, setTab] = useState<Tab>('changes')
   const [overviewOpen, setOverviewOpen] = useState(false)
+  const history = useRef<HistoryNavigation | null>(null)
   const [picked, setSelection] = useState<Selection | null>(null)
   const [filter, setFilter] = useState<{ repoId: string; value: string } | null>(null)
-  const [marks, setMarks] = useState<Marks | null>(null)
+  const [marked, setMarks] = useState<(Marks & { repoId: string }) | null>(null)
   const [status, setStatus] = useState<GitRepoStatusView | null>(null)
+  const [statusRetry, setStatusRetry] = useState(0)
   const [statusError, setStatusError] = useState<RepoError | null>(null)
   const previousStatus = useRef<GitRepoStatusView | null>(null)
-  const [diff, setDiff] = useState<{ key: string; value: GitDiff } | null>(null)
+  const [diff, setDiff] = useState<{ key: string; scope: string; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
   const [wholeFile, setWholeFile] = useState(readWholeFile)
   const [listShare, setListShare] = useState(readListShare)
   const changesRef = useRef<HTMLDivElement>(null)
-  const [cursor, setCursor] = useState<{ scope: string; diffText: string; anchor: DiffCommentAnchor; id: number; declined: boolean } | null>(null)
+  const [cursor, setCursor] = useState<{ scope: string; diffText: string; anchor: DiffCursor; id: number; declined: boolean } | null>(null)
   const cursorSequence = useRef(0)
   // Comments on diff lines: one bucket per file and side (entry ids change with every status generation, so they are not
   // part of the key), each remembering the diff it was written against so the panel can warn when that has changed.
   const [comments, setComments] = useState<DiffCommentBuckets>(() => new Map())
-  const [reload, setReload] = useState(0)
+  const [focusReload, setFocusReload] = useState(0)
+  const wslRepos = wsl ? view?.repos : undefined
+  const stateKeys = useMemo(() => wslRepos && gitPanelStateKeys(profileId, wslRepos), [profileId, wslRepos])
   const [feedbackByRepo, setFeedbackByRepo] = useState<ReadonlyMap<string, RepoFeedback>>(() => new Map())
   const updateFeedback = useCallback((repoId: string, feedback: RepoFeedback): void => {
-    setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
-  }, [])
+    // Capture the mapping of the initiating render, including for writes that settle while hidden.
+    const key = stateKeys?.key(repoId) ?? repoId
+    setFeedbackByRepo(current => new Map(current).set(key, feedback))
+  }, [stateKeys])
   const [working, setWorking] = useState(false)
+  const [uncertainWrite, setUncertainWrite] = useState<string | null>(null)
   const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
-  const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
   // Set the moment a write starts, so output and Cancel belong to the repository that owns the write even if the view changes.
   const operationRepo = useRef<string | null>(null)
   const [progress, setProgress] = useState('')
@@ -831,17 +957,19 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [worktreeError, setWorktreeError] = useState<RepoError | null>(null)
   // The session worktree the panel last followed, so a manual choice afterwards is kept until the session changes.
   const followedWorktree = useRef<string | null>(null)
-  // Amend: whether the box is amending the last commit, and what is known about that commit.
-  const [amendRepoId, setAmendRepoId] = useState<string | null>(null)
-  const amendTarget = useRef<AmendTarget | null>(null)
-  const amendRestored = useRef(false)
-  const [headCommit, setHeadCommit] = useState<{ repoId: string; headOid: string; info: GitHeadCommitView } | null>(null)
-  const amendPrefill = useRef(false)
-  // Repository selection can leave the prefilled message behind after it exits amend mode.
+  // A new target also identifies a new request, even when Amend is reopened on the same commit.
+  const [amend, setAmend] = useState<{ repoId: string; target: AmendTarget } | null>(null)
+  const [headCommit, setHeadCommit] = useState<{ target: AmendTarget; info: GitHeadCommitView } | null>(null)
+  const amendPrefill = useRef<AmendTarget | null>(null)
   const untouchedAmendDrafts = useRef(new Map<string, string>())
+  // A hidden or disconnected WSL view still needs the last repository paths to hand off diff comments.
+  const draftRepos = useRef<{ profileId: string; repos: GitRepoSummary[] } | null>(null)
+  if (stateKeys) draftRepos.current = { profileId, repos: stateKeys.drafts }
   useGitDraftHandoff(profileId, toolTabId, {
-    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendTarget, amendRestored, setAmendRepoId, comments, setComments,
-    amendLost: (lostRepo, what) => updateFeedback(lostRepo, { area: 'commit', error: amendLostMessage(what) }),
+    repos: wsl && draftRepos.current?.profileId === profileId ? draftRepos.current.repos : view?.repos ?? null,
+    messages, setMessages, untouched: untouchedAmendDrafts.current, comments, setComments,
+    amendRepoId: amend?.repoId ?? null, amendTarget: { current: amend?.target ?? null },
+    restoreAmend: (repoId, target) => setAmend(current => current ?? { repoId, target }),
   })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
   const [publish, setPublish] = useState<{ repoId: string; branch: string; headOid: string; remotes: string[]; remote: string } | null>(null)
@@ -857,19 +985,37 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const repo = view ? pickRepo(view, storedRepo, shownRepo.current?.scope === shownScope ? shownRepo.current.relativePath : null) : null
   shownRepo.current = repo ? { scope: shownScope, relativePath: repo.relativePath } : shownRepo.current?.scope === shownScope ? shownRepo.current : null
   const repoId = repo?.id ?? null
-  const pathFilter = filter && filter.repoId === repoId ? filter.value : ''
   const visibleRepo = useRef(repoId)
   useLayoutEffect(() => { visibleRepo.current = repoId }, [repoId])
-  const selection = picked?.repoId === repoId ? picked : null
-  const amending = !wsl && repoId !== null && amendRepoId === repoId
+  const stateKey = repoId && (stateKeys?.key(repoId) ?? repoId)
+  const pathFilter = filter?.repoId === stateKey ? filter.value : ''
+  const marks = marked?.repoId === stateKey ? marked : null
+  const selection = picked?.repoId === stateKey ? picked : null
+  // Retain unfinished edits for this selection across WSL subscription changes.
+  // A different workspace, repository, file, side or diff mode gets fresh editors.
+  const drafts = useMemo(() => ({
+    comment: { current: null as DiffCommentDraft | null },
+    notes: createNoteDrafts(),
+  }),
+    [profileId, selectionKey, picked?.repoId, picked?.path, picked?.staged, wholeFile])
+  const amending = !wsl && amend !== null && amend.repoId === repoId
+  const amendRepo = amend && view?.repos.find(item => item.id === amend.repoId)
+  const amendReady = amendRepo?.state === 'ready' && amendRepo.statusLoaded !== false
+  const lost = amend && amendReady ? amendLostBy(amendRepo, amend.target) : null
+  const target = amending && amendReady && !lost ? amend.target : null
+  const amendInfo = target && headCommit?.target === target ? headCommit.info : null
   const visibleOperation = operation?.repoId === repoId ? operation : null
-  const feedback = repoId ? feedbackByRepo.get(repoId) : undefined
+  const feedback = stateKey ? feedbackByRepo.get(stateKey) : undefined
   const canShowOverview = Boolean(view && view.repos.length > 1)
   const showOverview = canShowOverview && overviewOpen && operation === null
 
   useEffect(() => {
-    if (!canShowOverview) setOverviewOpen(false)
-  }, [canShowOverview])
+    // A released WSL subscription has no view until the next scan.
+    if (!canShowOverview && (!wsl || view)) setOverviewOpen(false)
+  }, [canShowOverview, wsl, view])
+  useEffect(() => {
+    if (tab !== 'history') history.current = null
+  }, [tab])
   useEffect(() => {
     setOverviewOpen(false)
   }, [profileId, selectionKey])
@@ -879,7 +1025,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (next.id !== repoId) {
       setHooks(null)
       setPublish(null)
-      setAmendRepoId(null)
+      setAmend(null)
       setSelection(null)
       setMarks(null)
       setFilter(null)
@@ -896,9 +1042,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (selectionKey !== profileId && readStoredRepo(selectionKey) !== null) return
     if (!sessionWorktreePath) { followedWorktree.current = null; return }
     if (!view || followedWorktree.current === sessionWorktreePath) return
-    const match = view.repos.find(candidate => candidate.kind === 'worktree' && candidate.relativePath.toLowerCase() === sessionWorktreePath.toLowerCase())
+    const match = sessionWorktreeRepo(view.repos, sessionWorktreePath, wsl)
     if (match && switchRepo(match, false)) followedWorktree.current = sessionWorktreePath
-  }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId])
+  }, [view, sessionWorktreePath, switchRepo, operation, selectionKey, profileId, wsl])
   const ready = repo?.state === 'ready'
   // Another workspace may still hold the same Git runtime, so repository IDs can survive this panel's reconnection.
   useLayoutEffect(() => {
@@ -913,9 +1059,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setHeadCommit(null)
     setHooks(null)
     setPublish(null)
-    setMarks(null)
     setCursor(null)
   }, [generation])
+  // Changing the panel mode alone does not invalidate the current Git status.
+  // WSL marks retain paths across subscriptions and use newly loaded entry IDs.
+  useLayoutEffect(() => {
+    if (!wsl) setMarks(null)
+  }, [generation, wsl])
   const currentBranches = branches && branches.repoId === repo?.id && branches.headOid === repo.headOid
     && branches.branch === repo.branch && branches.reload === branchReload ? branches : null
 
@@ -931,7 +1081,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .then(next => { if (!stale && requests.readSucceeded()) { acceptStatus(next); setStatusError(null) } })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setStatusError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, repo?.id, repo?.state, repo?.generation, repo?.headOid, repo?.branch, repo?.ahead, repo?.behind, requests, active, tab]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, repo?.id, repo?.state, repo?.generation, repo?.headOid, repo?.branch, repo?.ahead, repo?.behind, requests, active, tab, statusRetry]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const currentStatus = status && repo && status.repoId === repo.id ? status : null
   const selectedEntry = selection && currentStatus ? entryOnSide(currentStatus, selection.path, selection.staged) ?? null : null
@@ -939,29 +1089,86 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   // Reconcile selection and comments before showing a fresh status, including changes from a terminal or Copilot.
   useLayoutEffect(() => {
-    if (!currentStatus) return
+    if (!currentStatus || !stateKey) return
     const previous = previousStatus.current
     previousStatus.current = currentStatus
-    setSelection(current => reconcileSelection(current, currentStatus, previous))
+    setSelection(current => reconcileSelection(current, stateKey, currentStatus, previous))
     if (currentStatus.truncated) return
     const staged = new Set(currentStatus.staged.map(entry => entry.path))
     const working = new Set(groupsOnSide(currentStatus, false).flat().map(entry => entry.path))
-    setComments(current => pruneCommentBuckets(current, currentStatus.repoId, (path, isStaged) => (isStaged ? staged : working).has(path)))
-  }, [currentStatus])
+    if (wsl) setMarks(current => {
+      if (!current || current.repoId !== stateKey) return current
+      const files = current.side === 'staged' ? staged : working
+      const paths = current.paths.filter(path => files.has(path))
+      return paths.length === current.paths.length ? current : paths.length ? { ...current, paths } : null
+    })
+    setComments(current => pruneCommentBuckets(current, stateKey, (path, isStaged) => (isStaged ? staged : working).has(path)))
+  }, [currentStatus, stateKey, wsl])
 
   // The diff of the selected file: reload on selection, on a changed list, and when the window regains focus.
-  const diffKey = repo && selectedEntry && selection ? `${repo.id}:${selectedEntry.id}:${selection.staged}:${wholeFile ? 'whole' : 'hunks'}` : null
+  // Entry IDs change for the entire list. Keep the same editor while we revalidate this file.
+  const diffScope = repo && selectedEntry && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged, wholeFile]) : null
+  const waitingForStatus = !!repo && !!currentStatus && currentStatus.generation < repo.generation
+  const diffKey = diffScope && selectedEntry ? JSON.stringify([diffScope, selectedEntry.id, repo?.contentStamp]) : null
   const diffError = diffFailure && diffFailure.key === diffKey ? diffFailure.message : null
   useEffect(() => {
-    if (!repo || !selectedEntry || !selection || !diffKey) { setDiff(null); setDiffFailure(null); return }
+    if (waitingForStatus) return
+    if (!repo || !selectedEntry || !selection || !diffKey || !diffScope) { setDiff(null); setDiffFailure(null); return }
     let stale = false
     window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged, wholeFile)
-      .then(value => { if (!stale && requests.readSucceeded()) { setDiff({ key: diffKey, value }); setDiffFailure(null) } })
+      .then(value => {
+        if (stale || !requests.readSucceeded()) return
+        setDiff({ key: diffKey, scope: diffScope, value })
+        setDiffFailure(null)
+      })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, diffKey, reload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, diffKey, waitingForStatus, view, focusReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
+  const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
+  const [aiNotes, setAiNotes] = useState<{ key: string; items: GitDiffNote[] } | null>(null)
+  const [notesReload, setNotesReload] = useState(0)
+  const currentAiNotes = notesKey && aiNotes?.key === notesKey ? aiNotes.items : []
+  // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
+  useEffect(() => {
+    if (!toolTabId || !window.copilotDesktop.gitDiffContext) return
+    if (active && tab === 'changes' && !showOverview && repo && selection && diffReady) {
+      void window.copilotDesktop.gitDiffContext({
+        profileId,
+        toolTabId,
+        repoId: repo.id,
+        path: selection.path,
+        staged: selection.staged,
+        wholeFile,
+      }).catch(() => undefined)
+      return () => {
+        void window.copilotDesktop.gitDiffContext?.(null, { profileId, toolTabId }).catch(() => undefined)
+      }
+    }
+    void window.copilotDesktop.gitDiffContext(null, { profileId, toolTabId }).catch(() => undefined)
+    return undefined
+  }, [active, tab, showOverview, profileId, toolTabId, repo?.id, selection?.path, selection?.staged, wholeFile, diffReady])
+  useEffect(() => {
+    if (!window.copilotDesktop.onGitNotesChanged) return
+    return window.copilotDesktop.onGitNotesChanged(payload => {
+      if (payload.profileId !== profileId) return
+      setNotesReload(count => count + 1)
+    })
+  }, [profileId])
+  useEffect(() => {
+    if (!repo || !selection || !notesKey || !diffReady || !window.copilotDesktop.gitNotesGet) {
+      if (!notesKey) setAiNotes(null)
+      return
+    }
+    let stale = false
+    const key = notesKey
+    window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile)
+      .then(result => { if (!stale) setAiNotes({ key, items: result.notes }) })
+      .catch(() => { if (!stale) setAiNotes(current => current?.key === key ? null : current) })
+    return () => { stale = true }
+  }, [profileId, repo?.id, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, notesReload])
   const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
-  const activeCursor = !showOverview && cursor?.scope === cursorScope && diff?.key === diffKey && !diffError && tab === 'changes'
+  const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
   useLayoutEffect(() => {
@@ -991,14 +1198,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const pendingComments = activeComments?.pending.length ?? 0
   const commentCount = activeComments ? activeComments.items.size + activeComments.unanchored.length + pendingComments : 0
   useLayoutEffect(() => {
-    if (!pendingComments || !commentKey || !diff || diff.key !== diffKey || diffError) return
+    if (!pendingComments || !commentKey || !diffReady) return
     setComments(current => anchorMovedComments(current, commentKey, diff.value))
-  }, [pendingComments, commentKey, diff, diffKey, diffError])
+  }, [pendingComments, commentKey, diff, diffReady])
   // Compared by the changed lines alone, so comments written in the other view (more or less context) are not stale.
   const diffSignature = useMemo(() => diff ? diffChangeSignature(diff.value.text) : null, [diff])
   const baseline = activeComments?.diffText ?? null
   const baselineSignature = useMemo(() => baseline === null ? null : diffChangeSignature(baseline), [baseline])
-  const commentsStale = baselineSignature !== null && diff?.key === diffKey && diffSignature !== baselineSignature
+  const commentsStale = baselineSignature !== null && diffReady && diffSignature !== baselineSignature
   const openSelectedFile = (): void => {
     if (!repo || !selection) return
     const repoId = repo.id
@@ -1016,30 +1223,33 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setListShare(next)
     try { localStorage.setItem(LIST_SHARE_KEY, String(Math.round(next))) } catch { /* Keep the in-memory choice. */ }
   }
-  const changeComment = (key: string, anchor: DiffCommentAnchor, text: string | null): void => {
-    if (!commentKey || !diff || diff.key !== diffKey) return
+  const changeComment = (key: string, anchor: DiffCommentAnchor, text: string | null): boolean => {
+    if (!commentKey || !diffReady) return false
     const diffText = diff.value.text
     setComments(current => updateCommentBucket(current, commentTarget!, diffText, key, anchor, text))
+    return true
   }
-  const clearComments = (): void => { if (commentKey) setComments(current => removeCommentBucket(current, commentKey)) }
+  const clearComments = (): void => { if (diffReady && commentKey) setComments(current => removeCommentBucket(current, commentKey)) }
 
   useEffect(() => {
-    const onFocus = (): void => setReload(count => count + 1)
+    const onFocus = (): void => setFocusReload(count => count + 1)
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [])
-  // A changed project view means files may have changed under a selection that still exists.
-  useEffect(() => { setReload(count => count + 1) }, [view])
 
-  // Amend: the last commit's message and where it is published, whenever amending is on and the commit changes.
+  // Read details only for the selected target. Git may have advanced before the next status refresh.
   useEffect(() => {
-    if (!amending || !repo || repo.state !== 'ready' || repo.headOid === null) return
+    if (!target || !repoId) return
     let stale = false
-    window.copilotDesktop.gitHeadCommit(profileId, repo.id)
-      .then(info => { if (!stale && requests.readSucceeded()) setHeadCommit({ repoId: repo.id, headOid: info.oid, info }) })
-      .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) { updateFeedback(repo.id, { area: 'commit', error: errorMessage(cause) }); setAmendRepoId(null) } })
+    window.copilotDesktop.gitHeadCommit(profileId, repoId)
+      .then(info => { if (!stale && requests.readSucceeded()) setHeadCommit({ target, info }) })
+      .catch((cause: unknown) => {
+        if (stale || requests.reportError(cause)) return
+        updateFeedback(repoId, { area: 'commit', error: errorMessage(cause) })
+        setAmend(current => current?.target === target ? null : current)
+      })
     return () => { stale = true }
-  }, [amending, profileId, repo?.id, repo?.state, repo?.headOid, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [target, profileId, repoId, generation, requests, updateFeedback])
 
   // Branches.
   useEffect(() => {
@@ -1077,8 +1287,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setInterruptedAction(null)
     setWorking(true)
     updateFeedback(repo.id, { area: 'trust' })
-    window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
-      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
+    void keepSubscribed(window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust'))).finally(() => setWorking(false))
   }
 
   const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit'): Promise<boolean> => {
@@ -1094,7 +1304,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   const addToPrompt = (): void => {
-    if (!repo || !selection || !selectedEntry || !diff || diff.key !== diffKey || !promptTarget) return
+    if (!repo || !selection || !selectedEntry || !diffReady || !promptTarget) return
     setInterruptedAction(null)
     const send = async (value: GitDiff): Promise<void> => {
       if (!isCurrent()) { interruptAction(repo.relativePath); return }
@@ -1107,8 +1317,74 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     if (!wholeFile) { void send(diff.value).catch(cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')); return }
     // The whole file would crowd the change out of the prompt: send the change with its usual context instead.
     updateFeedback(repo.id, { area: 'diff' })
-    window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
-      .then(send).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    const compact = window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
+    void keepSubscribed(compact.then(send)
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
+  }
+
+  const canUseGitNotes = Boolean(promptTarget && promptTarget.gitNotesReady && !(detached && wsl))
+  const gitNotesUnavailable = !promptTarget
+    ? (promptUnavailable ?? 'Open or resume a session in this workspace first.')
+    : detached && wsl
+      ? 'Return this tab to the panel to send to a WSL session.'
+      : !promptTarget.gitNotesReady
+        ? 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.'
+        : undefined
+
+  const requestAiNotes = (): void => {
+    if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes) return
+    setInterruptedAction(null)
+    const platform: NodeJS.Platform = isWindows ? 'win32' : isMac ? 'darwin' : 'linux'
+    const text = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: selection.path, staged: selection.staged, platform, wsl })
+    void pasteContext(promptTarget.id, text, 'diff').then(ok => {
+      if (ok) updateFeedback(repo.id, { area: 'diff', notice: `Asked “${promptTarget.title}” to add AI notes for ${selection.path}. Press Enter to send.` })
+    }, cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+  }
+
+  const askOnNote = async (noteId: string, question: string): Promise<boolean> => {
+    if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes || !window.copilotDesktop.gitNotesAsk) return false
+    setInterruptedAction(null)
+    const repoIdNow = repo.id
+    const pathNow = selection.path
+    const stagedNow = selection.staged
+    const cursorIdNow = cursor?.id
+    try {
+      const outcome = await window.copilotDesktop.gitNotesAsk(
+        profileId, repoIdNow, pathNow, stagedNow, wholeFile, noteId, promptTarget.id, question,
+      )
+      return await applyGitNoteAskOutcome(outcome, promptTarget.title, {
+        paste: prompt => pasteContext(promptTarget.id, prompt, 'diff'),
+        deleteQuestion: async questionId => {
+          await window.copilotDesktop.gitNotesDeleteQuestion?.(profileId, repoIdNow, pathNow, stagedNow, noteId, questionId)
+        },
+        clearCursor: () => setCursor(current => current?.id === cursorIdNow ? null : current),
+        reloadNotes: () => setNotesReload(count => count + 1),
+        setNotice: notice => updateFeedback(repoIdNow, { area: 'diff', notice }),
+        setError: error => updateFeedback(repoIdNow, { area: 'diff', error }),
+        reportError: cause => reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff'),
+      })
+    } catch (cause) {
+      reportActionError(cause, { id: repoIdNow, key: repo.relativePath }, 'diff')
+      return false
+    }
+  }
+
+  const deleteAiNote = (noteId: string): void => {
+    if (!repo || !selection || !window.copilotDesktop.gitNotesDelete) return
+    void keepSubscribed(window.copilotDesktop.gitNotesDelete(profileId, repo.id, selection.path, selection.staged, noteId)
+      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
+  }
+
+  const deleteAiNoteQuestion = (noteId: string, questionId: string): void => {
+    if (!repo || !selection || !window.copilotDesktop.gitNotesDeleteQuestion) return
+    void keepSubscribed(window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo.id, selection.path, selection.staged, noteId, questionId)
+      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
+  }
+
+  const clearAiNotes = (): void => {
+    if (!repo || !selection || !window.copilotDesktop.gitNotesClear) return
+    void keepSubscribed(window.copilotDesktop.gitNotesClear(profileId, repo.id, selection.path, selection.staged)
+      .then(() => setNotesReload(count => count + 1), cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')))
   }
 
   const insertLineContext = async (text: string, label: string, note = ''): Promise<boolean> => {
@@ -1124,15 +1400,15 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }
   }
 
-  const addLineToPrompt = async (anchor: DiffCommentAnchor, text = ''): Promise<boolean> => {
-    if (!repo || !selection || !diff || diff.key !== diffKey) return false
+  const addLineToPrompt = async (anchor: DiffCursor, text = ''): Promise<boolean> => {
+    if (!repo || !selection || !diffReady) return false
     const context = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
       diffText: diff.value.text, ...anchor })
-    return text ? insertLineContext(`${text}\n\n${context}`, '1 comment') : insertLineContext(context, 'the selected line')
+    return text ? insertLineContext(`${text}\n\n${context}`, '1 comment') : insertLineContext(context, anchor.block ? 'the selected block' : 'the selected line')
   }
 
   const addCommentsToPrompt = (): void => {
-    if (!repo || !selection || !activeComments || activeComments.pending.length || !promptTarget) return
+    if (!repo || !selection || !diffReady || !activeComments || activeComments.pending.length || !promptTarget) return
     const ordered = orderedComments(activeComments)
     const result = composeReviewCommentsPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, comments: ordered })
     const left = ordered.length - result.included
@@ -1141,14 +1417,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   const draftMessage = (): void => {
-    if (!repo || !currentStatus || !promptTarget) return
+    if (!repo || !currentStatus?.staged.length || !promptTarget) return
     setInterruptedAction(null)
     // Read a bounded number of diffs, but hand the composer the whole staged inventory so it can name and count the rest.
     const read = currentStatus.staged.slice(0, MAX_DRAFT_FILES)
     const omitted = currentStatus.staged.slice(MAX_DRAFT_FILES).map(entry => entry.path)
     setWorking(true)
     updateFeedback(repo.id, { area: 'commit' })
-    Promise.all(read.map(entry => window.copilotDesktop.gitDiff(profileId, repo.id, entry.id, true).then(value => ({ path: entry.path, diff: value }))))
+    const prepare = Promise.all(read.map(entry => window.copilotDesktop.gitDiff(profileId, repo.id, entry.id, true).then(value => ({ path: entry.path, diff: value }))))
       .then(async parts => {
         if (!isCurrent()) { interruptAction(repo.relativePath); return }
         const target = currentPromptTarget.current
@@ -1157,7 +1433,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         if (!await pasteContext(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }), 'commit')) return
         updateFeedback(repo.id, { area: 'commit', notice: `Asked “${target.title}” to draft a commit message. Review the prompt and press Enter to send.` })
       })
-      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit')).finally(() => setWorking(false))
+    void keepSubscribed(prepare
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit'))).finally(() => setWorking(false))
   }
 
   // What a running write prints (a commit hook's messages, say) appears as it arrives.
@@ -1166,14 +1443,27 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }), [profileId])
 
   const messageKey = repo?.relativePath ?? ''
-  const message = draftOf(messages, messageKey)
-  const commitAttempt: CommitAttempt | null = repo && currentStatus ? {
-    repoId: repo.id, generation: currentStatus.generation, message,
-    amend: amending,
-    // A restored Amend names the commit and branch its draft was written for, so main refuses it if either has moved on.
-    ...(amending && amendRestored.current && amendTarget.current ? amendTarget.current : { branch: branchOf(repo), headOid: repo.headOid }),
+  const merging = Boolean(repo?.merging || currentStatus?.summary.merging)
+  const draft = draftOf(messages, messageKey)
+  const message = merging && untouchedAmendDrafts.current.get(messageKey) === draft ? '' : draft
+  useEffect(() => {
+    for (const item of view?.repos ?? []) {
+      if (!item.merging) continue
+      const key = item.relativePath
+      const prefill = untouchedAmendDrafts.current.get(key)
+      if (prefill === undefined) continue
+      untouchedAmendDrafts.current.delete(key)
+      setMessages(current => current[key] === prefill ? { ...current, [key]: '' } : current)
+    }
+  }, [view, messages])
+  // While Amend is on, an unverified target must block the entire attempt, including shortcuts and hook retries.
+  const loadedTarget = target && amendInfo?.oid === target.headOid ? target : null
+  const commitHead = amending ? loadedTarget : repo && { branch: branchOf(repo), headOid: repo.headOid }
+  const commitAttempt: CommitAttempt | null = repo && currentStatus && commitHead ? {
+    repoId: repo.id, generation: currentStatus.generation, message, amend: amending, ...commitHead,
   } : null
   const setMessage = (value: string): void => {
+    amendPrefill.current = null
     if (value !== message) setHooks(null)
     if (value.trim() !== untouchedAmendDrafts.current.get(messageKey)?.trim()) untouchedAmendDrafts.current.delete(messageKey)
     setMessages(current => ({ ...current, [messageKey]: value }))
@@ -1190,6 +1480,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   } = {}): void => {
     if (operationRepo.current !== null || visibleRepo.current !== owner.id) return
     setInterruptedAction(null)
+    setUncertainWrite(null)
     operationRepo.current = owner.id
     setOperation({ kind, repoId: owner.id })
     setProgress('')
@@ -1207,12 +1498,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           const { paths, staged } = options.indexMove
           const destination = new Set(groupsOnSide(next, staged).flat().map(entry => entry.path))
           const moved = new Set(paths.filter(path => destination.has(path)))
-          setSelection(current => current?.repoId === owner.id && current.staged !== staged && moved.has(current.path)
+          const ownerKey = stateKeys?.key(owner.id) ?? owner.id
+          setSelection(current => current?.repoId === ownerKey && current.staged !== staged && moved.has(current.path)
             ? { ...current, staged } : current)
           setComments(current => {
             let updated = current
             for (const path of moved) {
-              const source = updated.get(bucketKey({ repoId: owner.id, path, staged: !staged }))
+              const source = updated.get(bucketKey({ repoId: ownerKey, path, staged: !staged }))
               if (source) updated = moveCommentBucket(updated, source)
             }
             return updated
@@ -1233,12 +1525,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           untouchedAmendDrafts.current.delete(owner.key)
           setMessages(current => options.attempt?.entryIds && current[owner.key] !== options.attempt.message
             ? current : { ...current, [owner.key]: '' })
-          setAmendRepoId(current => current === owner.id ? null : current)
+          setAmend(current => current?.repoId === owner.id ? null : current)
         }
       } else if (result.reason === 'cancelled' && (kind === 'discard' || kind === 'branch' || kind === 'worktree')) {
         updateFeedback(owner.id, { area, notice: result.message, output })
       } else if (result.reason === 'hooks-need-approval' && result.hooksHash && options.attempt) {
-        updateFeedback(owner.id, { area, output })
+        // A new subscription invalidates the approval attempt. Keep the reason for the refusal visible.
+        updateFeedback(owner.id, wsl ? { area, output, notice: result.message } : { area, output })
         setHooks({ attempt: options.attempt, names: result.hooks, hash: result.hooksHash })
       } else if (result.reason === 'needs-upstream' && result.remotes.length > 0 && seenBranch) {
         updateFeedback(owner.id, { area, output })
@@ -1246,7 +1539,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       } else {
         updateFeedback(owner.id, { area, error: result.message, output })
       }
-    }).catch((cause: unknown) => reportActionError(cause, owner, area)).finally(() => {
+    }).catch((cause: unknown) => {
+      if (wsl && errorMessage(cause).endsWith(WSL_WRITE_UNKNOWN)) setUncertainWrite(errorMessage(cause))
+      else reportActionError(cause, owner, area)
+    }).finally(() => {
       operationRepo.current = null
       setOperation(null)
       if (kind === 'branch') setBranchReload(count => count + 1)
@@ -1314,41 +1610,50 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       runWrite('commit', owner, () => window.copilotDesktop.gitAmend(profileId, repoId, message, generation, hash, { branch, headOid }), { attempt })
       return
     }
-    const expected = approval ? { branch, headOid } : undefined
+    const expected = approval || merging ? { branch, headOid } : undefined
     runWrite('commit', owner, () => window.copilotDesktop.gitCommit(profileId, repoId, message, generation, hash, expected), { attempt })
   }
 
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
-    amendTarget.current = on && repo?.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
-    amendRestored.current = false
-    setAmendRepoId(on ? repoId : null)
+    if (!repo || (on && (merging || !repo.headOid || repo.statusLoaded === false || repo.state !== 'ready'))) return
+    const next = on && repo.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
+    if (on && feedback?.amendLost) {
+      const { amendLost: _lost, ...previous } = feedback
+      updateFeedback(repo.id, previous)
+    }
+    setAmend(next ? { repoId: repo.id, target: next } : null)
     setHooks(null)
-    if (on) amendPrefill.current = message.trim() === ''
-    else if (headCommit && headCommit.info.message.trim() === message.trim()) setMessage('')
+    amendPrefill.current = message.trim() === '' ? next : null
+    if (!on && untouchedAmendDrafts.current.get(messageKey) === message) setMessage('')
   }
   useEffect(() => {
-    // Only the last commit's own message: the info cached from an earlier commit (before this amend or commit) must never be used.
-    if (!amending || !headCommit || !repo || headCommit.repoId !== repo.id || headCommit.headOid !== repo.headOid || !amendPrefill.current) return
-    amendPrefill.current = false
-    untouchedAmendDrafts.current.set(repo.relativePath, headCommit.info.message)
-    setMessages(current => ({ ...current, [repo.relativePath]: headCommit.info.message }))
-  }, [amending, headCommit, repo?.headOid]) // eslint-disable-line react-hooks/exhaustive-deps
-  // A restored Amend whose commit or branch is no longer current (fresh Git data after it was placed) turns off: choose Amend again.
-  // This panel's own writes are left alone; a successful commit turns Amend off itself.
+    if (!target || amendPrefill.current !== target || amendInfo?.oid !== target.headOid) return
+    amendPrefill.current = null
+    if (message.trim() !== '') return
+    untouchedAmendDrafts.current.set(messageKey, amendInfo.message)
+    setMessages(current => draftOf(current, messageKey).trim() ? current : { ...current, [messageKey]: amendInfo.message })
+  }, [target, amendInfo, messageKey, message])
+
+  // A successful commit clears its own target. Let other writes finish before reporting a changed target.
+  const amendLost = target && amendInfo && amendInfo.oid !== target.headOid ? 'commit' : lost
   useEffect(() => {
-    const lost = amending && amendRestored.current && repo && operation === null && amendTarget.current ? amendLostBy(repo, amendTarget.current) : null
-    if (!repo || lost === null) return
-    amendRestored.current = false
-    amendTarget.current = null
-    setAmendRepoId(current => current === repo.id ? null : current)
+    if (!amend || !amendLost || operation !== null) return
+    amendPrefill.current = null
+    setAmend(current => current === amend ? null : current)
     setHooks(null)
-    updateFeedback(repo.id, { area: 'commit', error: amendLostMessage(lost) })
-  }, [amending, repo?.id, repo?.headOid, repo?.branch, repo?.detached, operation]) // eslint-disable-line react-hooks/exhaustive-deps
-  const amendInfo = headCommit && headCommit.repoId === repoId && headCommit.headOid === repo?.headOid ? headCommit.info : null
-  const amendState: AmendState | null = !wsl && repo && repo.headOid !== null ? {
+    setFeedbackByRepo(current => {
+      const previous = current.get(amend.repoId)
+      // Keep the write result in its own tab. Show one cancellation alongside the draft in Changes.
+      const next: RepoFeedback = previous && (previous.area === 'branch' || previous.area === 'sync')
+        ? { ...previous, amendLost }
+        : { area: 'commit', amendLost }
+      return new Map(current).set(amend.repoId, next)
+    })
+  }, [amend, amendLost, operation])
+  const amendState: AmendState | null = !wsl && !merging && repo && repo.headOid !== null ? {
     on: amending,
-    loading: amending && amendInfo === null,
+    loading: amending && !loadedTarget,
     lastMessage: amendInfo?.message ?? null,
     publishedTo: amendInfo?.publishedTo ?? [],
     isMerge: amendInfo?.isMerge ?? false,
@@ -1364,14 +1669,18 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         <GitOutput text={progress} live />
       </div>
     }
+    if (area === 'commit' && feedback?.amendLost) {
+      return <GitFeedback feedback={{ area, error: amendLostMessage(feedback.amendLost) }} />
+    }
     return feedback?.area === area && (feedback.notice || feedback.error || feedback.warning || feedback.output)
       ? <GitFeedback key={repoId} feedback={feedback} /> : null
   }
 
   const pickEntry = (entry: GitEntryView, staged: boolean, mode: MarkMode, list: readonly string[]): void => {
-    if (!repoId) return
-    setSelection({ repoId, path: entry.path, staged })
-    setMarks(current => nextMarks(current, staged ? 'staged' : 'working', entry.path, list, mode))
+    if (!repoId || !stateKey) return
+    setSelection({ repoId: stateKey, path: entry.path, staged })
+    setMarks(current => ({ repoId: stateKey, ...nextMarks(current?.repoId === stateKey ? current : null,
+      staged ? 'staged' : 'working', entry.path, list, mode) }))
     if (feedback?.area === 'diff') updateFeedback(repoId, { area: 'diff' })
   }
   // Two or more selected files on one side: the bar acts on them, and so does a row's own button when that row is one of them.
@@ -1384,13 +1693,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const conflictFiles = matching(currentStatus?.conflicted ?? [])
   const sideEntries = (side: MarkSide): GitEntryView[] => side === 'staged' ? stagedFiles : [...changedFiles, ...newFiles]
   const filterFiles = (value: string): void => {
-    setFilter(repoId && value ? { repoId, value } : null)
+    setFilter(stateKey && value ? { repoId: stateKey, value } : null)
     setMarks(null)
   }
   const markedNow = marks ? markedEntries(marks, marks.side, sideEntries(marks.side)) : []
   const stagedSelection = marks?.side === 'staged' && markedNow.length > 0 ? markedNow
-    : selection?.staged && selection.repoId === repoId ? stagedFiles.filter(entry => entry.path === selection.path) : []
-  const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !amending && stagedSelection.length > 0
+    : selection?.staged ? stagedFiles.filter(entry => entry.path === selection.path) : []
+  const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !merging && !amending && stagedSelection.length > 0
     ? { ...commitAttempt, entryIds: stagedSelection.map(entry => entry.id) } : null
   const requestedCommit = hookApproval?.attempt
   const hooks = requestedCommit?.generation === repo?.generation && sameCommitAttempt(requestedCommit, requestedCommit?.entryIds ? selectedCommitAttempt : commitAttempt)
@@ -1399,7 +1708,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     && sameCommitAttempt(selectedCommitConfirmation, selectedCommitAttempt)
   useEffect(() => {
     if (selectedCommitConfirmation && !selectedCommitConfirmedContext) setSelectedCommitConfirmation(null)
-    if (hookApproval?.attempt.entryIds && !hooks) setHooks(null)
+    if (hookApproval && !hooks) setHooks(null)
   }, [selectedCommitConfirmation, selectedCommitConfirmedContext, hookApproval, hooks])
   const several = markedNow.length > 1 ? markedNow : []
   const markedPaths = new Set(markedNow.map(entry => entry.path))
@@ -1420,7 +1729,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // operation half done, so nothing is offered for them.
   const conflicted = (currentStatus?.conflicted.length ?? 0) > 0
   const situation: ResolvePullSituation | null = !repo || repo.detached || repo.branch === null ? null
-    : conflicted ? (repo.merging ? 'conflicts' : null) : failure?.reason ?? null
+    : conflicted ? (repo.merging ? 'conflicts' : null) : merging ? null : failure?.reason ?? null
   // The claim lives in main: closing and reopening the panel does not forget it, and main refuses the writes it covers.
   const resolver = repo?.resolver ?? null
   const publishOffer = publish && publish.repoId === repoId && publish.branch === repo?.branch && publish.headOid === repo.headOid ? publish : null
@@ -1486,13 +1795,19 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
             Overview
           </button>
         )}
-        <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting}
-          onClick={() => { setBranchReload(count => count + 1); rescan() }}>↻</button>
+        <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting || (wsl && !view && !error)}
+          onClick={() => {
+            // A successful scan may return identical metadata and otherwise never retry the failed read.
+            if (currentStatusError) setStatusRetry(count => count + 1)
+            setBranchReload(count => count + 1)
+            rescan()
+          }}>↻</button>
         {!embedded && <button type="button" className="icon-button" aria-label={takeover ? 'Close Git panel and return to the session' : 'Close Git panel'}
           title={takeover ? 'Back to the session' : 'Close (Ctrl+Shift+G)'} onClick={onClose}>×</button>}
       </header>
 
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
+      {uncertainWrite && <p className="git-message git-message-error" role="alert">{uncertainWrite}</p>}
       {!view && !error && <p className="git-message" role="status">{reconnecting ? 'Reconnecting to Git repositories…' : 'Looking for repositories…'}</p>}
       {repo && interruptedAction?.profileId === profileId && interruptedAction.relativePath === repo.relativePath &&
         <p className="git-message git-message-error" role="alert">The Git action was cancelled before it started. Try the action again.</p>}
@@ -1591,7 +1906,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                 <div className={`git-changes${selection ? ' git-changes-split' : ''}`} ref={changesRef}>
                   <div className="git-changes-list" style={selection ? { flexBasis: `${listShare}%` } : undefined}>
                   {feedbackAt('files')}
-                  {currentStatus && currentStatus.totalEntries === 0 && <p className="git-message" role="status">Nothing to commit. The working tree is clean.</p>}
+                  {currentStatus && merging && !conflicted && <p className="git-message" role="status">Merge in progress. Enter a commit message to finish the merge.</p>}
+                  {currentStatus && !merging && currentStatus.totalEntries === 0 && <p className="git-message" role="status">Nothing to commit. The working tree is clean.</p>}
                   {currentStatus && (
                     <div className="git-files" onKeyDown={event => {
                       if (event.key === 'Escape' && pathFilter) {
@@ -1618,7 +1934,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {several.length > 0 && marks && (
                         <GitMarkedBar trashLabel={trashLabel} count={several.length} side={marks.side} discardable={marks.side === 'working' ? discardableOf(several).length : 0} disabled={writesLocked}
                           onChangeIndex={() => changeIndex(marks.side === 'staged' ? 'unstage' : 'stage', several)} onDiscard={() => discard(discardableOf(several))}
-                          onClear={() => setMarks(selection ? { side: selection.staged ? 'staged' : 'working', paths: [selection.path], anchor: selection.path } : null)} />
+                          onClear={() => setMarks(selection ? { repoId: selection.repoId, side: selection.staged ? 'staged' : 'working', paths: [selection.path], anchor: selection.path } : null)} />
                       )}
                       <EntryGroup title="Conflicts" entries={conflictFiles} codeOf={() => 'U'} staged={false} selection={selection} marked={null} multiple={false} onSelect={pickEntry}
                         rowAction={{ symbol: '✓', verb: 'Mark resolved:', disabled: writesLocked, run: entry => changeIndex('stage', [entry]) }} />
@@ -1642,13 +1958,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                   {currentStatus && !(currentStatus.staged.length > 0 || message !== '' || visibleOperation?.kind === 'commit' || hooks !== null || amending) && amendState && (
                     <button type="button" className="git-amend-open" disabled={writesLocked} onClick={() => toggleAmend(true)} title="Fix the last commit: add staged files to it or change its message. Only for a commit that has not been pushed.">Amend last commit…</button>
                   )}
-                  {currentStatus && (currentStatus.staged.length > 0 || message !== '' || visibleOperation?.kind === 'commit' || hooks !== null || amending) && (
-                    <GitCommitBox stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
+                  {currentStatus && (merging || currentStatus.staged.length > 0 || message !== '' || visibleOperation?.kind === 'commit' || hooks !== null || amending) && (
+                    <GitCommitBox merging={merging} stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
                       message={message} onMessageChange={setMessage} busy={visibleOperation?.kind ?? null} progress={visibleOperation ? progress : ''}
                       canDraft={canInsert && currentStatus.staged.length > 0 && !working}
-                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
+                      draftTitle={!currentStatus.staged.length ? 'There are no staged changes to describe.' : canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
                       onDraft={draftMessage} onCommit={() => commit(null)} onCancel={cancelWrite}
-                      selected={stagedSelection.length === 0 ? undefined : {
+                      selected={!selectedCommitAttempt ? undefined : {
                         paths: stagedSelection.map(entry => entry.originalPath ? `${entry.originalPath} → ${entry.path}` : entry.path),
                         confirming: selectedCommitConfirmedContext,
                         onRequest: () => setSelectedCommitConfirmation(selectedCommitAttempt),
@@ -1678,7 +1994,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                           Whole file
                         </button>
                         <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
-                        <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diff || diff.key !== diffKey} onClick={addToPrompt}
+                        <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady} onClick={requestAiNotes}
+                          title={canUseGitNotes ? `Ask “${promptTarget?.title}” to add AI notes explaining the changed code without editing source files` : gitNotesUnavailable}>
+                          Add notes
+                        </button>
+                        <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
                           title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                           Add to prompt
                         </button>
@@ -1686,14 +2006,31 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {feedbackAt('diff')}
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
-                      {!diffError && selectedEntry !== null && diff?.key === diffKey && (
-                        <GitDiffView diff={diff.value} cursorKey={activeCursor ? `${activeCursor.side}:${activeCursor.line}` : null}
-                          {...(detached ? {} : { onCursor: (anchor: DiffCommentAnchor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
-                          comments={{ items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
-                            ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }} />
+                      {diff && diff.scope === diffScope && (
+                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                          {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
+                          comments={{ refreshing: !diffReady, ...(wsl ? { draft: drafts.comment } : {}),
+                            items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
+                            ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
+                          notes={{
+                            ...(wsl ? { drafts: drafts.notes } : {}),
+                            items: currentAiNotes,
+                            refreshing: !diffReady,
+                            canAsk: canUseGitNotes,
+                            askUnavailable: gitNotesUnavailable,
+                            onAsk: (noteId, question) => keepSubscribed(askOnNote(noteId, question)),
+                            onDeleteNote: deleteAiNote,
+                            onDeleteQuestion: deleteAiNoteQuestion,
+                          }} />
+                      )}
+                      {!diffError && selectedEntry !== null && currentAiNotes.length > 0 && (
+                        <div className="git-diff-notes-bar">
+                          <span className="git-diff-notes-count">{currentAiNotes.length} AI note{currentAiNotes.length === 1 ? '' : 's'}</span>
+                          <button type="button" disabled={!diffReady} onClick={clearAiNotes} title="Remove every AI note on this file">Clear notes</button>
+                        </div>
                       )}
                       {!detached && activeCursor && <p className="git-cursor-status" role="status">
-                        CLI context: {activeCursor.side === 'old' ? 'old line' : 'line'} {activeCursor.line}. {!canInsert ? noPromptTarget : promptTarget.manualOnly
+                        CLI context: {activeCursor.block?.label ?? `${activeCursor.side === 'old' ? 'old line' : 'line'} ${activeCursor.line}`}. {!canInsert ? noPromptTarget : promptTarget.manualOnly
                           ? 'Add the selected code to your CLI prompt.'
                           : cursor?.declined
                           ? 'Not added to the last prompt. The reference is still selected.'
@@ -1710,14 +2047,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             <span className="git-diff-comments-stale" role="status">Review comments without a matching line.</span>
                             <ul>{activeComments.unanchored.map((comment, index) => <li key={index}>{comment.text}</li>)}</ul>
                           </div>}
-                          <button type="button" disabled={!canInsert || pendingComments > 0} onClick={addCommentsToPrompt}
+                          <button type="button" disabled={!canInsert || !diffReady || pendingComments > 0} onClick={addCommentsToPrompt}
                             title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                             Add comments to prompt
                           </button>
-                          <button type="button" onClick={clearComments} title="Remove every comment on this file">Clear</button>
+                          <button type="button" disabled={!diffReady} onClick={clearComments} title="Remove every comment on this file">Clear</button>
                         </div>
                       )}
-                      {!diffError && selectedEntry !== null && diff?.key !== diffKey && <p className="git-message" role="status">Loading diff…</p>}
+                      {!diffError && !currentStatusError && selectedEntry !== null && !diffReady && (
+                        <p className="git-message" role="status">{diff?.scope === diffScope ? 'Refreshing diff…' : 'Loading diff…'}</p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1741,6 +2080,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
               {!wsl && tab === 'turns' && <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={`${repo.generation}:${repo.contentStamp ?? ""}`} />}
 
               {tab === 'history' && <GitHistory key={JSON.stringify([profileId, repo.id, repo.headOid])}
+                {...(wsl ? { history, scope: JSON.stringify([selectionKey, stateKey, repo.headOid]) } : {})}
                 profileId={profileId} repoId={repo.id} headOid={repo.headOid} />}
             </>
           )}

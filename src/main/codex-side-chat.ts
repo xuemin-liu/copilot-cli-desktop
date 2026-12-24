@@ -71,7 +71,8 @@ export type ReadJsonLines = typeof readJsonLines
 /**
  * Forks the stored Codex conversation `sourceId` through a short-lived `codex app-server` started with the side chat's
  * root flags, and answers the fork's id, which Codex stores before it answers. The id comes from Codex itself, so no
- * other session in the same folder can be mistaken for the fork.
+ * other session in the same folder can be mistaken for the fork. `model` goes in the request: the app-server ignores a
+ * root `--model`, and later resumes use the model the fork records.
  */
 export async function forkCodexThread(
   resolution: AgentCliResolution,
@@ -79,6 +80,7 @@ export async function forkCodexThread(
   cwd: string,
   env: NodeJS.ProcessEnv,
   sourceId: string,
+  model: string | undefined,
   exchange: ReadJsonLines = readJsonLines,
 ): Promise<string> {
   if (!UUID.test(sourceId)) throw new Error('Enter a full source session UUID')
@@ -101,7 +103,9 @@ export async function forkCodexThread(
       }
       await request('initialize', { clientInfo: { name: 'copilot_cli_desktop', title: 'Copilot CLI Desktop', version: '1.0.0' } })
       send({ method: 'initialized' })
-      const result = await request('thread/fork', { threadId: sourceId, cwd, sandbox: 'read-only', approvalPolicy: 'never', excludeTurns: true })
+      const result = await request('thread/fork', {
+        threadId: sourceId, cwd, sandbox: 'read-only', approvalPolicy: 'never', excludeTurns: true, ...(model ? { model } : {}),
+      })
       return record(result.thread).id
     })
   } catch (error) {

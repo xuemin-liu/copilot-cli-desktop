@@ -20,11 +20,13 @@ import { DEFAULT_PROVIDER_CONFIG, normalizeProviderConfig, type CopilotProviderC
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { RestoredTab, WorkspaceProfile } from './types.js'
 import { readWslLocation, wslKey, type WslLocation, type WorkspaceLocation } from './wsl-location.js'
+import { savedWslWorktree } from './wsl-worktree-workspace.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
-import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds } from './pr-review-limit.js'
+import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, isPrReviewerTimeoutMinutes } from './pr-review-limit.js'
+import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
 import { normalizeCatalogId } from './desktop-session-catalog.js'
@@ -35,6 +37,10 @@ export interface DesktopConfig extends CliUpdatePreferences {
   profiles: WorkspaceProfile[]
   /** Validated by the session catalog when used. Preserve newer or damaged archives on unrelated config writes. */
   sessionArchive?: unknown
+  /** Transferred conversations and their forks can outlive the tab and archive. Never log their terminal redraws. */
+  protectedSessionIds?: string[]
+  /** Saved before Copilot creates a native copy whose ID we cannot know in advance. */
+  pendingCopilotImports?: string[]
   activeProfileId: string | null
   lastRunVersion: string | null
   rollbackVersion: string | null
@@ -69,10 +75,10 @@ export interface DesktopConfig extends CliUpdatePreferences {
   reviewerEntries: ReviewerEntry[]
   /** Launch hidden temporary PR reviewer sessions with allow-all flags so background reviews do not block on prompts. */
   reviewerAllowAll: boolean
-  /** Ask before hidden reviewers start for a meeting or a pull request. Off (the default): they start at once, unless the pull request is not verified as the person's own, its repository has repo-local CLI/MCP configuration, or its changes could not be read. */
-  reviewerStartPrompt: boolean
+  prVerificationMode: PrVerificationMode
   prReviewRoundLimit: boolean
   prReviewMaxRounds: number
+  prReviewerTimeoutMinutes: number
   tieredReview: TieredReviewSettings
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
@@ -89,7 +95,8 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'prVerificationMode' |
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -196,9 +203,10 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   turnCheckpoints: true,
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
   reviewerAllowAll: true,
-  reviewerStartPrompt: false,
   prReviewRoundLimit: true,
+  prVerificationMode: DEFAULT_PR_VERIFICATION,
   prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
+  prReviewerTimeoutMinutes: DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
   tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
   minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
@@ -289,6 +297,7 @@ export function activateWorkspaceProfile(
   const profile: WorkspaceProfile = existing ?? {
     ...createWorkspaceProfile(normalized, 'default', 'auto-resume', new Set(config.profiles.map((candidate) => candidate.id))),
     ...structuredClone(config.workspaceDefaults),
+    useDesktopDefaults: true,
     ...(options.general ? { general: true } : {}),
     ...(options.manualSessionStart ? { manualSessionStart: true } : {}),
   }
@@ -374,7 +383,8 @@ function otherCliTabFields(cli: OtherCli, config: unknown): Pick<RestoredTab, 'c
   return { cli, ...(Object.keys(otherCliConfig).length > 0 ? { otherCliConfig } : {}) }
 }
 
-export function readRestoredTabs(value: unknown): RestoredTab[] {
+/** `wslRoot`: the Linux folder of the WSL workspace the tabs belong to. Only such a tab can name a Linux worktree. */
+export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[] {
   if (!Array.isArray(value)) return []
   const tabs: RestoredTab[] = []
   for (const candidate of value) {
@@ -392,6 +402,7 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
     // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
     if (sideChat && isOtherCli(tab.cli) && !isSideChatOtherCli(tab.cli)) continue
     const cliFields: Pick<RestoredTab, 'cli' | 'otherCliConfig'> = isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}
+    const wslWorktree = wslRoot === undefined || sideChat ? null : savedWslWorktree(tab.wslWorktree, wslRoot)
     if (sideChat && cliFields.otherCliConfig) {
       const selection = otherCliModelSelection(cliFields.otherCliConfig)
       if (selection) cliFields.otherCliConfig = selection
@@ -400,6 +411,8 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
     tabs.push({
       title: tab.title,
       lastSessionId,
+      ...(tab.switched === true ? { switched: true as const } : {}),
+      ...(tab.unverifiedDiscovery === true ? { unverifiedDiscovery: true as const } : {}),
       ...(catalogId ? { catalogId } : {}),
       ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(new Date(tab.lastActivityAt).getTime()) && tab.lastActivityAt > 0
         ? { lastActivityAt: tab.lastActivityAt } : {}),
@@ -417,7 +430,11 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
       ...(!isOtherCli(tab.cli) && tab.moveOnResume === true ? { moveOnResume: true as const } : {}),
       ...(typeof tab.launchWorktree === 'boolean' ? { launchWorktree: tab.launchWorktree } : {}),
       ...(typeof tab.launchWorktreePath === 'string' && tab.launchWorktreePath.length > 0 && tab.launchWorktreePath.length <= 4_096
-        ? { launchWorktreePath: tab.launchWorktreePath } : {}),
+        ? {
+          launchWorktreePath: tab.launchWorktreePath,
+          ...((cliFields.cli || (tab.cli === undefined && tab.launchWorktree === false)) && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const, ...(typeof tab.issueDelivery==='boolean' ? { issueDelivery: tab.issueDelivery } : {}) } : {}),
+        } : {}),
+      ...(wslWorktree ? { wslWorktree } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
       ...(sideChat ? {
@@ -525,7 +542,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       const id = typeof profile.id === 'string' && STORED_PROFILE_ID.test(profile.id) && !taken.has(profile.id)
         ? profile.id
         : newWorkspaceProfileId(normalized, taken)
-      const tabs = readRestoredTabs(profile.tabs)
+      const tabs = readRestoredTabs(profile.tabs, typeof normalized === 'string' ? undefined : normalized.root)
       for (const tab of tabs) {
         if (!tab.catalogId) continue
         if (catalogIds.has(tab.catalogId)) delete tab.catalogId
@@ -546,6 +563,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
           : profileName(normalized),
         ...profileLocation(normalized),
         ...workspaceReviewerFields(profile),
+        ...(profile.general !== true && isPrVerificationMode(profile.prVerificationMode) ? { prVerificationMode: profile.prVerificationMode } : {}),
         ...tieredProfileFields(profile.tieredReview),
         tabs,
         ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
@@ -561,6 +579,10 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     workspaceDefaults,
     profiles,
     ...(Object.hasOwn(value, 'sessionArchive') ? { sessionArchive: value.sessionArchive } : {}),
+    ...(Array.isArray(value.protectedSessionIds) ? { protectedSessionIds: value.protectedSessionIds.filter(
+      (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
+    ...(Array.isArray(value.pendingCopilotImports) ? { pendingCopilotImports: value.pendingCopilotImports.filter(
+      (id): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) } : {}),
     activeProfileId: activeProfile?.id ?? null,
     lastRunVersion: typeof value.lastRunVersion === 'string' && /^[0-9A-Za-z.+-]{1,50}$/.test(value.lastRunVersion)
       ? value.lastRunVersion
@@ -598,8 +620,10 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     minorFindingDeferral: value.minorFindingDeferral === true,
     minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
-    reviewerStartPrompt: value.reviewerStartPrompt === true,
     prReviewRoundLimit: value.prReviewRoundLimit !== false,
+    prVerificationMode: isPrVerificationMode(value.prVerificationMode) ? value.prVerificationMode : DEFAULT_PR_VERIFICATION,
+    prReviewerTimeoutMinutes: isPrReviewerTimeoutMinutes(value.prReviewerTimeoutMinutes)
+      ? value.prReviewerTimeoutMinutes : DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
     prReviewMaxRounds: isPrReviewMaxRounds(value.prReviewMaxRounds) ? value.prReviewMaxRounds : DEFAULT_PR_REVIEW_ROUNDS,
     tieredReview: normalizeTieredReview(value.tieredReview) ?? DEFAULT_TIERED_REVIEW,
     showCliUsage: value.showCliUsage !== false,

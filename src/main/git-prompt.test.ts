@@ -270,3 +270,25 @@ test('the resolve prompt stays inside the budget, masks credentials and cannot b
   assert.match(text, /more lines not shown\]/)
   assert.match(text, /Conflicted files: .*, and \d+ more\./)
 })
+
+test('Git block quotes only selected rows and redacts secrets using the entire diff', () => {
+  const input = { folder: '/app', path: 'config.ts', staged: false, order: 1, line: 2, side: 'new' as const,
+    block: { end: 2, label: 'new lines 2–3' },
+    diffText: '+-----BEGIN PRIVATE KEY-----\r\n+secretBody\r\n+moreSecret\r\n+-----END PRIVATE KEY-----' }
+  const context = composeGitCursorContext(input)
+  assert.match(context, /Selection: new lines 2–3/)
+  assert.doesNotMatch(context, /secretBody|moreSecret|BEGIN|END/)
+  assert.equal(context.match(/REDACTED PRIVATE KEY/g)?.length, 2)
+  assert.match(composeGitCursorContext({ ...input, path: '.env' }), /contents withheld/)
+  const code = composeGitCursorContext({ ...input, diffText: '+before\n+password: hunter2\n+example\x1b\n+after' })
+  assert.match(code, /example/)
+  assert.doesNotMatch(code, /before|hunter2|\x1b|after/)
+})
+
+test('Git block fits Enter after escaping paths and accounting for the closing fence', () => {
+  const context = composeGitCursorContext({ folder: '\\'.repeat(1000), path: '\\'.repeat(1000), staged: true,
+    order: 0, line: 1, side: 'new', block: { end: 3999, label: 'new lines 1–4000' },
+    diffText: '+~~~\n' + manyLines(3999) })
+  assert.ok(context.length <= 8000)
+  assert.match(context, /excerpt truncated/)
+})

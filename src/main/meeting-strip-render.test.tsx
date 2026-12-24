@@ -10,7 +10,8 @@ import {
   buildStripModel, formatMeetingCost, meetingRoundLabel, stripAnnouncement, stripAttention, stripHideRequest, stripItemLabel, stripMount,
   wslJoinEligible, wslJoinRequest, type StripMountState,
 } from '../renderer/meeting-strip-model.js'
-import { activeWorkspaceRegularTab } from '../renderer/peek-state.js'
+import { documentMeeting } from './meeting-windows.js'
+import { activeWorkspaceRegularTab, sessionPaneTabs } from '../renderer/peek-state.js'
 
 const drafts: StripDrafts = {
   roles: {}, setRole: () => undefined, inviting: null, setInviting: () => undefined, guestName: 'Claude Code', setGuestName: () => undefined,
@@ -191,6 +192,11 @@ test('outside agents are listed with Remove, a quiet one says since when, and in
   assert.match(html, /<li>Codex \(guest\)<span class="meeting-bar-quiet"> · no contact since [^<]+<\/span><button[^>]*>Remove<\/button><\/li>/)
   assert.match(html, /Gemini \(security\) · invited, not connected yet<button[^>]*>Cancel<\/button>/)
   assert.match(html, />Invite outside agent…<\/button>/)
+  const managed = { ...withGuests, reviewerGuestIds: ['guest:0123456789abcdef', 'guest:1111111111111111'] }
+  const participant = renderToStaticMarkup(<MeetingDetails ownsReviewers={false} meeting={managed} meetings={[managed]} tabs={[]}
+    activeTabId="tab-b" focusedPeekTabId={null} now={now} toolsUrl={null} toolsFallback={false} drafts={drafts} actions={actions} />)
+  assert.equal(participant.match(/>Remove<\/button>/g)?.length, 1, 'only the independent guest has a Remove button')
+  assert.doesNotMatch(participant, />Cancel<\/button>/)
 })
 
 test('a quiet guest is told apart by what it holds, an open wait is not quiet, and an outside host is listed too', () => {
@@ -407,6 +413,54 @@ const prRun = (id: string, extra: Partial<TempReviewerGroupView> = {}): TempRevi
 const context = (meetings: MeetingView[], groups: TempReviewerGroupView[], extra: Partial<Parameters<typeof buildStripModel>[0]> = {}): Parameters<typeof buildStripModel>[0] => ({
   meetings, groups, tabs: [tab('tab-host', 'host'), tab('tab-b', 'reviewer')], activeTabId: 'tab-host', focusedPeekTabId: null,
   peekHostTabId: 'tab-host', activeProfileId: 'p', now: 0, ...extra,
+})
+
+test('documents show their own meetings, runs and terminals independently of the active session and side parent', () => {
+  const reviewer = (id: string, hostTabId: string | null) => tab(id, id, {
+    tempReviewer: { hostTabId, groupId: id, seatId: 's', cli: 'claude', repository: 'o/r', prLabel: 'PR #1', prNumber: 1, prUrl: null },
+  })
+  const tabs = [tab('tab-host', 'host'), tab('tab-b', 'reviewer'), tab('side', 'side', { sideChat: true, sideParentTabId: 'tab-host' }),
+    reviewer('bound', 'tab-host'), reviewer('unbound', null)]
+  const groups = [run('review'), prRun('pr'), prRun('outside', { hostTabId: null }),
+    prRun('finished', { hostTabId: 'gone', hostTabClosedAt: 9, stage: 'ended' })]
+  const coWork: MeetingView = { ...meeting, id: 'CO42', coWork: true, hostTabId: 'guest:outside', hostDesktopTabId: 'tab-b',
+    participants: [{ ...meeting.participants[0]!, tabId: 'guest:side', desktopTabId: 'side' }] }
+  const outside = { ...meeting, id: 'OUT1', hostTabId: 'guest:outside', participants: [] }
+  const model = (documentId: string | null) => buildStripModel(context([meeting, coWork, outside], groups, { tabs, documentId }))
+  const keys = (id: string | null) => model(id).live.map(item => item.key)
+  assert.deepEqual(keys('tab-host'), ['meeting:K7QF', 'group:pr'])
+  assert.deepEqual(keys('tab-b'), ['meeting:K7QF', 'meeting:CO42'])
+  const joined = model('tab-b').live[0]!
+  assert.ok(joined.kind === 'meeting' && joined.run === null)
+  assert.deepEqual(keys('side'), ['meeting:CO42'])
+  assert.deepEqual(keys(null), ['meeting:OUT1', 'group:outside'])
+  assert.deepEqual(model(null).history.map(item => item.key), ['group:finished'])
+  assert.deepEqual(model('tab-host').history, [])
+  const panes = (windowSessionId?: string) => sessionPaneTabs({ tabs, multipleDocuments: true, ...(windowSessionId ? { windowSessionId } : {}) }).map(tab => tab.id)
+  assert.deepEqual(panes(), ['tab-host', 'tab-b', 'side', 'unbound'])
+  assert.deepEqual(panes('tab-host'), ['tab-host', 'bound'])
+  assert.deepEqual(panes('side'), ['side'])
+  assert.equal(sessionPaneTabs({ tabs, multipleDocuments: false }), tabs)
+})
+
+test('outside meetings keep unbound runs in the launcher, and untagged hosts retain their meeting after reviewers end', () => {
+  const outside = { ...meeting, hostTabId: 'guest:outside' }
+  const tabs = [tab('tab-host', 'host'), tab('tab-b', 'participant')]
+  const unbound = run('outside', { hostTabId: null })
+  const show = (documentId: string | null, group: TempReviewerGroupView) => {
+    const view = documentMeeting(outside, tabs, [group])
+    return buildStripModel(context([view], [group], { tabs, documentId })).live
+  }
+  const launcher = show(null, unbound)[0]!
+  assert.ok(launcher.kind === 'meeting' && launcher.run === unbound)
+  const participant = show('tab-b', unbound)[0]!
+  assert.ok(participant.kind === 'meeting' && !participant.run)
+  assert.deepEqual(show('tab-host', unbound), [])
+  const ended = run('last', { stage: 'ended', endedAt: 100 })
+  assert.deepEqual(show(null, ended), [])
+  const hosted = show('tab-host', ended)[0]!
+  assert.ok(hosted.kind === 'meeting' && hosted.meeting.hostDesktopTabId === 'tab-host' && hosted.run === ended)
+  assert.equal(documentMeeting({ ...outside, hostDesktopTabId: 'tab-b' }, tabs, [ended]).hostDesktopTabId, 'tab-b')
 })
 
 test('a meeting and its hidden reviewers are one chip; the current run is kept and earlier runs fold into its details', () => {

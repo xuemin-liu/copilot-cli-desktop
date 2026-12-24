@@ -12,7 +12,7 @@ import type { SessionCli } from './session-cli.js'
 import { declaredName, validateSkills, type PersonalSkill, type CopyResult } from './wsl-personal-skills.js'
 import { validLinuxRoot } from './wsl-location.js'
 
-const helpers = ['pr-forge.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs'] as const
+const helpers = ['local-review.mjs', 'local-review-snapshot.mjs', 'pr-forge.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
 const hash = (source: string) => createHash('sha256').update(source).digest('hex')
 const guide = (name: PrWorkflowSkillName) => 'skills/' + name + '/SKILL.md'
 const files = [...helpers, ...PR_WORKFLOW_SKILL_NAMES.map(guide)]

@@ -78,6 +78,7 @@ export class TurnCheckpoints {
 
   private begin(tabId: string, label: string): void {
     if (!this.options.enabled()) return
+    const cleanupToken = this.options.store.cleanupToken()
     const known = this.lastRoot.get(tabId)
     this.supersede(pending => pending.tabId === tabId || (known !== undefined && pending.worktreeRoot === known))
     const turn: OpenTurn = { label, started: Promise.resolve(null), root: null, cancelled: false }
@@ -93,6 +94,7 @@ export class TurnCheckpoints {
       this.supersede(pending => pending.worktreeRoot === target.worktreeRoot)
       const n = await this.options.store.beginTurn(target.worktreeRoot, target.sessionId, turn.label)
       void this.track(this.options.store.capture(target.worktreeRoot, target.sessionId, n, 'before', {
+        cleanupToken,
         gate: () => this.options.gate(target),
         // Turned off meanwhile: the snapshots are being deleted, so none is added.
         skip: () => turn.cancelled || !this.options.enabled(),

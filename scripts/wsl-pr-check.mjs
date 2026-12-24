@@ -39,6 +39,8 @@ export async function startReviewForge(workdir, linux, temporary) {
     if (path === '/api/v1/repos/org/repo') return respond(repo)
     const match = /^\/api\/v1\/repos\/org\/repo\/(?:pulls|issues)\/(12|13)(.*)$/.exec(path)
     const number = Number(match?.[1]), sub = match?.[2]
+    // Publish the simulated push only when the host has observed the first finding.
+    if (number === 12 && fixed && head !== fixed && sub === '' && linux('found', temporary) === 'true') head = fixed
     const target = number === 12 ? head : delivery
     if (sub === '') return respond({ number, state: 'open', merged: false, user,
       head: { ref: number === 12 ? 'feat/review' : 'feat/task', sha: target, repo },
@@ -72,13 +74,6 @@ export async function startReviewForge(workdir, linux, temporary) {
   linux('origin', temporary, url + '.git')
   return {
     project,
-    approveRound(detail) {
-      // Publish the simulated push only after Linux has seen the first verdict and requested a new round.
-      if (fixed && detail.includes(fixed)) {
-        assert.equal(linux('found', temporary), 'true')
-        head = fixed
-      }
-    },
     async prepare() {
       // The Git UI check created two different-case paths on Linux. Import its revision after
       // separating those names, so a native Windows worktree can represent the exact same tree.
@@ -110,12 +105,13 @@ export async function startReviewForge(workdir, linux, temporary) {
       const windowsOrigin = 'https://fixture-user@bitbucket.org/org/repo.git'
       git('remote', 'set-url', 'origin', windowsOrigin)
       try {
-        for (const mode of ['cancel', 'mismatch', 'code']) {
+        const modes = ['required', 'mismatch', 'code']
+        for (const mode of modes) {
           const slug = mode === 'code' ? 'repo' : 'other'
           linux('review-origin', temporary, 'ssh://git@altssh.bitbucket.org:443/org/' + slug + '.git')
           await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, JSON.stringify({ inspectHistory: mode }))
           await review(mode)
-          if (mode === 'cancel') continue
+          if (mode === 'required') continue
           const actual = await readFile(join(process.env.E2E_STUB_DUMP_DIR, mode + '.json'), 'utf8')
           assert.deepEqual(JSON.parse(actual), mode === 'code' ? history : [])
           assert.equal(git('remote', 'get-url', 'origin'), windowsOrigin)

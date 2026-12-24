@@ -28,6 +28,14 @@ export function validLinuxRoot(path: unknown): path is string {
     (path === '/' || path.slice(1).split('/').every(part => part !== '' && part !== '.' && part !== '..'))
 }
 
+/** A folder typed with trailing slashes is the same folder. Only that is changed: anything else still has to be valid. */
+export function trimLinuxPath(path: string): string {
+  if (!path.startsWith('/')) return path
+  let end = path.length
+  while (end > 1 && path[end - 1] === '/') end--
+  return path.slice(0, end)
+}
+
 export function readWslLocation(value: unknown): WslLocation | null {
   if (!validDistribution(value)) return null
   const root = (value as WslLocation).root
@@ -36,6 +44,17 @@ export function readWslLocation(value: unknown): WslLocation | null {
 
 export function wslKey(target: WslLocation): string {
   return 'wsl:' + target.guid + ':' + target.root
+}
+
+/**
+ * The Linux folder a key names in this distribution, or null for another distribution's key or anything else. Saying
+ * which folder a key names allows nothing: a caller decides whether that folder may be used.
+ */
+export function wslKeyRoot(distribution: Pick<WslLocation, 'guid'>, key: unknown): string | null {
+  const prefix = 'wsl:' + distribution.guid + ':'
+  if (typeof key !== 'string' || !key.startsWith(prefix)) return null
+  const root = key.slice(prefix.length)
+  return validLinuxRoot(root) ? root : null
 }
 
 export function workspaceLabel(location: WorkspaceLocation): string {

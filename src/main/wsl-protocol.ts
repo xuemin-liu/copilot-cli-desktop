@@ -1,4 +1,6 @@
-import type { WslDirectory } from './wsl-location.js'
+import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
+import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import type { FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
 import type { SessionCli, SessionCliChoice } from './session-cli.js'
@@ -12,8 +14,30 @@ import type { PersonalSkill, CopyResult } from './wsl-personal-skills.js'
 import type { WslSkillBundle } from './wsl-skills.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
+import type { LinuxWorktree } from './wsl-linux-worktree.js'
+import type { SwitchDestination } from './switch-destination.js'
+import type { SessionTransfer } from './session-transfer-format.js'
+import type { ReviewerEntry } from './reviewer-settings.js'
+
+export interface LinuxReviewPin {
+  identity: string
+  head: string
+  index: string
+}
+
+export interface LinuxReviewTurn {
+  kind: 'post' | 'discussion' | 'vote'
+  round: number
+  post: string
+  replies: string
+  changes: string
+  snapshot: string
+}
+
+export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  imported?: boolean
   cli: SessionCli
   title: string | null
   preset: PermissionPreset
@@ -34,7 +58,7 @@ export interface LinuxCommand {
 
 /** Only relay the classification and position of a Linux user prompt, never the session log. */
 export interface WslHostPrompt {
-  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
+  intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'review-and-fix-local' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
   offset: number
   asked?: PrReviewAndFixRequest
 }
@@ -52,12 +76,12 @@ export type WslMeetingRequest =
   | { command: 'join'; id: string; role: string | null; offset: number }
   | { command: 'status' | 'next' | 'leave' | 'end' }
   | { command: 'reply'; text: string }
-  | { command: 'show'; name: string; round: number; offset: number }
-  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; prompt: WslHostPrompt }
-  | { command: 'round' | 'propose-close'; text: string; changes: boolean }
+  | { command: 'show'; name: string; round: number; offset: number; verifySnapshot?: string }
+  | { command: 'start'; topic: string; text: string; changes: boolean; coWork: boolean; reviewers: boolean; requireCode?: boolean; localReview?: LocalReview; prompt: WslHostPrompt }
+  | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
-export interface WslToolBundle { program: string; browserGuide: string }
+export interface WslToolBundle { program: string; browserGuide: string; gitNotesGuide?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
@@ -74,37 +98,61 @@ export type WslRequest =
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
-  | { op: 'meeting-changes' }
+  | { op: 'meeting-changes'; localReview?: LocalReview }
+  | { op: 'local-pin'; local: LocalReview }
+  | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
+  | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
+  | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'switch-read'; source: LinuxSwitchSource }
+  | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
-  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. Desktop opens the folder as its own workspace. */
+  /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>`. A session of the workspace then starts there. */
   | { op: 'worktree'; name: string; timeoutMinutes: number }
+  /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
+  | { op: 'worktrees'; path?: string }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
-  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[] }
+  | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[]; launchId?: string }
   | { op: 'list' | 'open'; path: unknown }
   | { op: 'read'; path: string; known: string | null }
+  | { op: 'file-proof'; path: string; revision: string }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
   | { op: 'pause'; paused: boolean }
+  /**
+   * The worktrees this workspace's sessions run in, each confirmed by the host as a worktree of the workspace's
+   * repository. The Git panel lists those that Linux confirms again, and only these may lie outside the workspace root.
+   * Each message replaces the list.
+   */
+  | { op: 'session-worktrees'; paths: string[] }
 
 interface Responses {
   browse: WslDirectory
   tools: string
   meeting: string
   'meeting-changes': string
+  'local-pin': LinuxReviewPin
+  'reviewer-open': string
+  'reviewer-turn': string
+  'reviewer-close': null
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  'switch-read': { revision: string; transfer: SessionTransfer }
+  'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
   launch: LinuxCommand
   worktree: { path: string }
+  worktrees: LinuxWorktree[]
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
   discovery: string | null | DiscoveryStart
   list: WorkspaceFolderListing
   open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
   read: FileViewResult
+  'file-proof': import('./wsl-file-copy.js').WslFileProof
   git: unknown
   pause: void
+  'session-worktrees': null
 }
 export type WslResponse<T extends WslRequest> = Responses[T['op']]
 export type TrustAction = keyof GitTrustStore
@@ -112,6 +160,18 @@ export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areI
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard'])
 export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
+
+/**
+ * As many session worktrees as one workspace's Git panel follows: one for every session tab that can be open, so none
+ * is left out. The host sends no more, and the Linux Git panel examines as many.
+ */
+export const MAX_WSL_SESSION_WORKTREES = MAX_MAX_SESSION_TABS
+
+/** The list of a `session-worktrees` request, checked on both sides: absolute Linux folders, each once, never the file system root. */
+export function validSessionWorktrees(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= MAX_WSL_SESSION_WORKTREES && new Set(value).size === value.length
+    && value.every(path => validLinuxRoot(path) && path !== '/')
+}
 
 export interface DiscoveryStart { snapshot: string[] | null }
 

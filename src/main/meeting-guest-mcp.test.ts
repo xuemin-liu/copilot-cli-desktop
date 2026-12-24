@@ -1,3 +1,7 @@
+import { writeFile } from 'node:fs/promises'
+import { repository } from './test/meeting-repository.js'
+import { folderChanges } from './meeting-folder-changes.js'
+import { MeetingReviewerRegistry } from './meeting-reviewers.js'
 import assert from 'node:assert/strict'
 import { createServer, request, ServerResponse } from 'node:http'
 import { join } from 'node:path'
@@ -1658,19 +1662,51 @@ test('a seat closed while the person is asked is granted nothing, and its change
   assert.equal(hub.views().length, 0)
 })
 
-test('an early open-meeting answer is checked again after the tab lookup: a meeting closed meanwhile is not reported open (#314)', async () => {
+test('a refused configured start leaves the same invitation usable for a manual host', async () => {
   const { hub, mailbox, deps } = meeting()
-  const prepared = held<string>()
-  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
-  const host = await desk.open('antigravity')
-  const lookup = held<string | null>()
-  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, undefined, () => lookup.promise)
-  await soon(80)
-  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  const { seat, token } = mailbox.invite('', 'Host', null, { kind: 'host', folder: ATTACH })
+  let live = true
+  const desk = starts(mailbox, { ...deps,
+    prepareReview: async () => ({ tag: 'fixture', current: () => live }),
+    changes: async () => 'patch',
+  })
+  const args = { invitation: token, topic: 'Review', changes: true }
+  const failed = await desk.call(await desk.open(), 'meeting_start', { ...args, reviewers: true, post: ' ' })
+  assert.equal(failed.isError, true)
+  assert.equal(seat.configuredHost, undefined)
+  live = false
+  const retry = await desk.call(await desk.open(), 'meeting_start', { ...args, post: 'Plan' })
+  assert.match(retry.text, /is open/)
+  assert.equal(seat.configuredHost, undefined)
   hub.end(seat.id)
-  lookup.settle('0123456789abcdef0123456789abcdef')
-  assert.doesNotMatch((await starting).text, /is open/)
-  prepared.settle('')
+})
+
+test('configured review resolves the Antigravity peer before opening or reading a patch', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const tag = '0123456789abcdef0123456789abcdef'
+  const lookup = held<string | null>()
+  let reads = 0
+  let live = true
+  const desk = starts(mailbox, { ...deps,
+    prepareReview: async caller => caller === tag ? { tag, current: () => live } : 'Unbound',
+    approveChanges: async () => assert.fail('unexpected permission dialog'),
+    changes: async () => { reads++; return 'patch' },
+    startReviewers: async () => 'Started',
+  })
+  const host = await desk.open('antigravity')
+  const args = { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true, changes: true }
+  assert.equal((await desk.call(host, 'meeting_start', args)).isError, true)
+  const starting = desk.call(host, 'meeting_start', args, undefined, () => lookup.promise)
+  await soon(20)
+  assert.equal(mailbox.seatsOf('K7QF').length, 0)
+  assert.equal(reads, 0)
+  lookup.settle(tag)
+  assert.match((await starting).text, /is open/)
+  assert.equal(reads, 1)
+  live = false
+  assert.equal((await desk.call(host, 'meeting_round', { post: 'new', changes: true })).isError, true)
+  assert.equal(reads, 1)
+  hub.end(mailbox.seatsOf('K7QF').find(seat => seat.kind === 'host')!.id)
 })
 
 test('an unknown invitation does not take the unread answer of the session\'s earlier start (#314)', async () => {
@@ -2479,4 +2515,121 @@ test('a cancelled call opens no consent window, for its changes or for the meeti
     await soon()
     assert.equal(windows, 0, 'no window for a call that has gone')
   }
+})
+
+test('private local review verifies all MCP pages, re-reviews a working fix and votes without a remote', async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const { hub, mailbox, rpc, tool, deps, files } = meeting()
+  t.after(() => hub.dispose())
+  const client = async () => (await rpc(undefined, 'initialize')).sessionId!
+  const host = await client()
+  const selected = ['new.txt']
+  const path = join(repo.folder, 'login.cfg')
+  await writeFile(path, 'retry = -1\n')
+  await writeFile(join(repo.folder, 'new.txt'), 'new line\n'.repeat(5000) + 'last line\n')
+  await writeFile(join(repo.folder, 'other.txt'), 'unselected\n')
+  const first = repo.snapshot(selected)
+  const index = repo.git('ls-files', '--stage', '-z')
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: null, projectPath: repo.folder, profileId: 'local',
+    allowAll: false, reviewers: (['codex', 'claude'] as const).map(cli => ({ cli, id: cli, name: cli, label: cli, config: {} })) })
+  group.commit = first.manifest.head
+  group.stage = 'starting'
+  deps.checkFolder = async () => null
+  deps.changes = async (seat, signal, local) => {
+    assert.equal(seat.granted, true)
+    assert.deepEqual(local?.untracked, selected)
+    return folderChanges(repo.folder, { ...repo, ...(signal ? { signal } : {}) }, local)
+  }
+  deps.startReviewers = async (seat, _tab, attached) => {
+    assert.ok(attached)
+    hub.hold(seat.meetingId)
+    return 'Starting two reviewers.'
+  }
+  deps.reviewRound = () => ({ view: hub.views()[0]!, group })
+  const attachment = (snapshot: string) => ({ snapshot, untracked: selected })
+  const args = { topic: 'Local', post: 'Review', folder: repo.folder, reviewers: true, local_review: attachment(first.snapshot) }
+  assert.equal((await tool(host, 'meeting_start', { ...args, changes: true })).isError, true)
+  const started = await tool(host, 'meeting_start', args)
+  assert.match(started.text, new RegExp(first.snapshot))
+  const reviewers = []
+  for (const seat of group.seats.values()) {
+    const reviewer = await client()
+    const invite = mailbox.invite('K7QF', seat.label, null, { managed: true })
+    seat.guestSeatId = invite.seat.id
+    assert.equal((await tool(reviewer, 'meeting_join', { invitation: invite.token })).isError, false)
+    reviewers.push(reviewer)
+  }
+  const next = reviewers.map(id => tool(id, 'meeting_next', { wait_seconds: 1 }))
+  await new Promise(resolve => setImmediate(resolve))
+  for (const seat of group.seats.values()) assert.ok(registry.seatJoined(seat.guestSeatId!))
+  group.stage = 'active'
+  hub.release('K7QF')
+  await Promise.all(next)
+  const read = async (id: string, round: number, skip = false) => {
+    let text = ''
+    for (let offset = 0; ; offset += GUEST_PAGE_CHARS) {
+      if (skip && offset === GUEST_PAGE_CHARS) continue
+      const page = await tool(id, 'meeting_show', { name: 'changes', round, offset })
+      assert.ok(!page.isError, page.text.slice(0, 100))
+      text += page.text.slice(0, page.text.lastIndexOf('\n['))
+      if (page.text.endsWith('[end]')) break
+      assert.ok(offset < 100000)
+    }
+    assert.match(text, /\+last line/)
+    assert.doesNotMatch(text, /unselected/)
+    return text
+  }
+  const verify = (round: number, snapshot: string) => tool(host, 'meeting_show', { name: 'changes', round, verify_snapshot: snapshot })
+  for (let round = 1; round <= 3; round++) {
+    const current = repo.snapshot(selected)
+    if (round > 1) {
+      assert.ok((await tool(host, 'meeting_round', { post: 'Review', changes: true })).isError)
+      const result = await tool(host, 'meeting_round', { post: 'Review', local_review: attachment(current.snapshot) })
+      assert.match(result.text, new RegExp(current.snapshot))
+      for (const id of reviewers) await tool(id, 'meeting_next', { wait_seconds: 1 })
+    }
+    const patch = await read(host, round)
+    assert.match(patch, round === 3 ? /\+retry = 3/ : /\+retry = -1/)
+    for (const id of reviewers) {
+      const skipped = round === 1 && id === reviewers[0]
+      const seen = await read(id, round, skipped)
+      if (!skipped) assert.equal(seen, patch)
+      await tool(id, 'meeting_reply', { text: round === 3 ? 'Fixed.' : 'Invalid retry count at login.cfg:1.' })
+    }
+    await tool(host, 'meeting_next', { wait_seconds: 1 })
+    const result = await verify(round, current.snapshot)
+    assert.ok(!result.isError, result.text)
+    const receipt = JSON.parse(result.text)
+    assert.equal(receipt.complete, round > 1, result.text)
+    if (round === 1) continue
+    const changes = roundPaths(hub.folderOf('K7QF')!, round).changes
+    files.set(changes, round === 2 ? patch.replace('+last line', '') : files.get(roundPaths(hub.folderOf('K7QF')!, 1).changes)!)
+    assert.ok((await verify(round, current.snapshot)).isError, 'omission or stale patch blocks verification')
+    files.set(changes, patch)
+    if (round === 2) {
+      const seat = group.seats.get('codex')!
+      seat.lifecycle = 'left'
+      assert.equal(JSON.parse((await verify(round, current.snapshot)).text).complete, false)
+      seat.lifecycle = 'joined'
+      group.seats.delete(seat.id)
+      assert.equal(JSON.parse((await verify(round, current.snapshot)).text).complete, false)
+      group.seats.set(seat.id, seat)
+      group.commit = 'f'.repeat(40)
+      assert.equal(JSON.parse((await verify(round, current.snapshot)).text).complete, false)
+      group.commit = current.manifest.head
+      assert.equal(repo.snapshot(selected).snapshot, current.snapshot)
+      await writeFile(path, 'retry = 3\n')
+      assert.ok((await tool(host, 'meeting_round', { post: 'Review', local_review: attachment(current.snapshot) })).isError)
+    }
+  }
+  assert.ok(!(await tool(host, 'meeting_propose_close', { items: 'Working fix verified. Staged review pending.' })).isError)
+  for (const id of reviewers) {
+    await tool(id, 'meeting_next', { wait_seconds: 1 })
+    await tool(id, 'meeting_reply', { text: 'AGREE' })
+  }
+  assert.match((await tool(host, 'meeting_next', { wait_seconds: 1 })).text, /agreed/)
+  assert.equal(repo.git('ls-files', '--stage', '-z'), index)
+  assert.equal(repo.git('remote'), '')
 })

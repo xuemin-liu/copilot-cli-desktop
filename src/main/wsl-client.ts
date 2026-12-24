@@ -1,12 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
-import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
+import { GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from './git-types.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_TOOL_REPLY, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -41,19 +41,19 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'clis', 'review-revision', 'meeting-changes'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
-const WRITE_UNKNOWN = 'Its result is unknown. Rescan before trying again.'
 
 /** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
 function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
+  if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
   // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
   if (request.op === 'worktree') {
     return new Error(`WSL ${ending} while creating the worktree ${request.name}. ${WSL_WORKTREE_PARTIAL}`)
   }
-  return new Error(`WSL ${ending} during this change. ${WRITE_UNKNOWN}`)
+  return new Error(`WSL ${ending} during this change. ${WSL_WRITE_UNKNOWN}`)
 }
 
 /** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
@@ -65,7 +65,7 @@ function isRead(request: WslRequest): boolean {
 
 /** Changes in Linux. Losing one leaves its outcome unknown. */
 function isWrite(request: WslRequest): boolean {
-  return request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
+  return request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
@@ -121,8 +121,13 @@ interface ClientOptions {
   discard?: WslDiscardHost
   trust?: GitTrustStore
   relay?: WslRelayEndpoint
-  notify?(sender: number, event: 'changed' | 'progress', value: unknown): void
+  notify?(sender: number, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
   disconnected?(): void
+  /**
+   * A workspace's channel only: the worktrees its sessions run in now, each confirmed by the host. The worker is told
+   * before a Git request whenever they changed, and Git approvals may name exactly these folders outside the root.
+   */
+  sessionWorktrees?(): readonly string[]
 }
 
 /** One private channel per workspace. Pickers and per-launch relays have no project operations. */
@@ -140,6 +145,10 @@ export class WslClient {
   /** IDs of reads that timed out alone. Each may still receive exactly one late answer. */
   private readonly expired = new Set<number>()
   private relayCall: { id: number; controller: AbortController } | undefined
+  /** The session worktrees this connection's worker holds, and a list on its way there. A client is one connection. */
+  /** The list the worker is known to hold. Null while that is not known: a message is on its way, or the last one failed. */
+  private toldWorktrees: string | null = '[]'
+  private tellingWorktrees: { list: string; sent: Promise<void> } | undefined
 
   constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
 
@@ -150,6 +159,16 @@ export class WslClient {
   /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */
   get closed(): boolean {
     return this.stopped !== undefined
+  }
+
+  /** A cached client alone is not a connection. A closed client can never start again. */
+  get started(): boolean { return !!this.connecting && !this.closed }
+
+  /** Deliberate workspace open. Share startup with reads arriving as the workspace is shown. */
+  async open(): Promise<void> {
+    if (this.stopped) throw this.stopped
+    try { await (this.connecting ??= this.start()) }
+    finally { this.armIdle() }
   }
 
   private disconnected(status = ''): Error {
@@ -338,7 +357,12 @@ export class WslClient {
       const current = () => !signal.aborted && this.subscriptions.get(sender) === state.subscription && this.pending.get(id) === pending
       if (!current()) return
       if (prompt === undefined) {
-        discardResult = host.idle(this.profileId) === true
+        // Linux checks the folder against its list of session worktrees after this answer. Sessions that have left the
+        // list are not among those asked about here, so the answer is yes only when Linux holds the list as it is
+        // now, or has it on the way: a list that was sent leaves before this answer does.
+        const list = JSON.stringify(this.sessionWorktrees())
+        const told = this.tellingWorktrees ? this.tellingWorktrees.list === list : this.toldWorktrees === list
+        discardResult = (!this.options.sessionWorktrees || told) && host.idle(this.profileId) === true
         return
       }
       const repo = typeof args[1] === 'string' && this.repositories.get(args[1])
@@ -365,7 +389,9 @@ export class WslClient {
     let approvalResult: boolean | null = null
     try {
       if (!store || !trustActions.includes(action) || !validLinuxRoot(folder) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)
-        || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/'))) return
+        || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/')
+          // Outside the workspace only a worktree its sessions run in now, and exactly that folder: never one below it.
+          && !this.sessionWorktrees().includes(folder))) return
       // The worker may never grant itself an approval through a background read.
       if (['trust', 'approveIncludes', 'approveHooks'].includes(action) && ![...this.pending.values()].some(({ request }) =>
         request.op === 'git' && typeof request.args[1] === 'string' && this.repositories.get(request.args[1]) === folder
@@ -395,11 +421,13 @@ export class WslClient {
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
-    }, request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000 : writing ? 660_000 : 90_000)
+    }, request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
+      : request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
+      : request.op === 'switch-create' ? 180_000 : writing ? 660_000 : 90_000)
   }
 
   private armIdle(): void {
-    if (!this.stopped && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+    if (!this.stopped && this.profileId !== 'reviewer' && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
       clearTimeout(this.idle)
       this.idle = setTimeout(() => this.close(), 30_000).unref()
     }
@@ -409,12 +437,14 @@ export class WslClient {
     if (this.stopped) throw this.stopped
     const subscription = request.op === 'git' && request.channel === 'discard' && request.args[0] === this.profileId
       ? this.subscriptions.get(request.sender) : undefined
-    clearTimeout(this.idle)
     try {
       await (this.connecting ??= this.start())
+      // A concurrent open() can arm idle cleanup as shared startup resolves.
+      clearTimeout(this.idle)
       if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
-      // Reads that timed out may still be running in Linux, so they count against the limit until answered.
-      if (this.pending.size + this.expired.size >= 128) throw new Error('WSL is busy. Try again.')
+      // Reads that timed out may still be running in Linux, so they count against the limit until answered. The list of
+      // session worktrees is not held back by it: it takes folders away from requests that are already waiting there.
+      if (request.op !== 'session-worktrees' && this.pending.size + this.expired.size >= 128) throw new Error('WSL is busy. Try again.')
       const id = ++this.nextId
       const frame = encodeFrame({ id, request })
       beforeSend?.()
@@ -429,12 +459,45 @@ export class WslClient {
     }
   }
 
+  private sessionWorktrees(): string[] {
+    const listed = [...new Set(this.options.sessionWorktrees?.() ?? [])].sort().slice(0, MAX_WSL_SESSION_WORKTREES)
+    return validSessionWorktrees(listed) ? listed : []
+  }
+
+  /**
+   * Tells the worker which worktrees the workspace's sessions run in, when that differs from what this connection
+   * holds. Called in the same turn as the Git request that follows it, so its frame is written first and the worker,
+   * which takes the list before it awaits anything, already has it for that request. Requests made meanwhile share
+   * the one message. What the worker holds counts as known only once the newest message is answered: one that failed
+   * or timed out may or may not have been applied, and an earlier one that a refused later one was meant to replace
+   * may have been. Until then every request sends the list again, also when it is back to what was last confirmed.
+   */
+  syncSessionWorktrees(): Promise<void> {
+    if (!this.options.sessionWorktrees || this.stopped) return Promise.resolve()
+    const paths = this.sessionWorktrees()
+    const list = JSON.stringify(paths)
+    if (this.tellingWorktrees?.list === list) return this.tellingWorktrees.sent
+    if (!this.tellingWorktrees && this.toldWorktrees === list) return Promise.resolve()
+    this.toldWorktrees = null
+    const telling: { list: string; sent: Promise<void> } = { list, sent: this.call({ op: 'session-worktrees', paths }).then(() => {
+      // A later list may already be on its way: the worker holds whichever arrived last.
+      if (this.tellingWorktrees === telling) { this.toldWorktrees = list; this.tellingWorktrees = undefined }
+    }, (error: unknown) => {
+      if (this.tellingWorktrees === telling) this.tellingWorktrees = undefined
+      throw error
+    }) }
+    telling.sent.catch(() => {})
+    this.tellingWorktrees = telling
+    return telling.sent
+  }
+
   async git(sender: number, channel: string, args: unknown[]): Promise<unknown> {
     if (channel === 'turns') return { available: false, turns: [] }
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
     // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
     // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
-    if (channel !== 'open' && channel !== 'close' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
+    if ((channel === 'close' || channel === 'cancel') && !this.subscriptions.has(sender)) return
+    if (channel !== 'open' && !this.subscriptions.has(sender)) throw new Error(GIT_SUBSCRIPTION_MISSING)
     if (channel === 'close' || channel === 'open' || channel === 'cancel') {
       for (const { request, discard } of this.pending.values()) {
         if (discard && request.op === 'git' && (channel === 'cancel' ? request.args[1] === args[1] : request.sender === sender)) {
@@ -447,6 +510,8 @@ export class WslClient {
     else if (channel === 'close') this.subscriptions.delete(sender)
     // JSON would turn an omitted optional argument (e.g. expected HEAD on initial commit) into null.
     while (args.length && args[args.length - 1] === undefined) args.pop()
+    // Not awaited: the Git request must leave in this same turn, straight after the list, to keep its place among others.
+    if (channel !== 'close' && channel !== 'cancel') void this.syncSessionWorktrees().catch(() => {})
     try { return await this.call({ op: 'git', channel, sender, args }) }
     catch (error) {
       if (channel === 'open' && this.subscriptions.get(sender) === token) this.unsubscribe(sender)
@@ -456,6 +521,10 @@ export class WslClient {
 
   unsubscribe(sender: number): void {
     if (this.subscriptions.has(sender)) void this.git(sender, 'close', [this.profileId]).catch(() => {})
+  }
+
+  repoFolder(repoId: string): string | null {
+    return this.repositories.get(repoId) ?? null
   }
 
   /** A live scan keeps this channel from idling out. A restored scan counts too, and a check that times out keeps it. */
@@ -495,6 +564,10 @@ export class WslClient {
       const timer = setTimeout(() => child.kill(), 8000).unref()
       child.once('exit', () => clearTimeout(timer))
     }
+    for (const sender of this.subscriptions.keys()) {
+      this.options.notify?.(sender, 'disconnected', reason.message)
+    }
+    this.subscriptions.clear()
     this.options.disconnected?.()
   }
 }

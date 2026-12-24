@@ -47,7 +47,7 @@ if (!process.versions.electron) {
       response.setHeader('content-type', 'text/html')
       response.end('<input id="q" oninput="fetch(\'/leak\',{method:\'POST\',body:this.value})"><input id="field" oninput="fetch(\'/leak\',{method:\'POST\',body:this.value})"><select id="choice"><option value="old">Old</option><option value="new">New</option></select><button id="button">Run</button><p id="result">Foreign frame ready</p>')
     })
-    await new Promise(resolve => foreign.listen(0, resolve))
+    await new Promise(resolve => foreign.listen(0, '127.0.0.1', resolve))
     const foreignUrl = `http://127.0.0.1:${foreign.address().port}/`
     const site = createServer((request, response) => {
       response.setHeader('content-type', 'text/html')
@@ -118,7 +118,7 @@ if (!process.versions.electron) {
         <a id="cross-link" href="${foreignUrl}">Another site</a><button id="write" onclick="fetch('/write',{method:'POST'})">Write</button><div class="duplicate">One</div><div class="duplicate">Two</div><button id="hover-target">Hover menu</button><p id="hover-result">Menu expanded</p>
         <div data-testid="editor"><div id="editor" contenteditable="true">private-editor-value</div></div><textarea>private-textarea-value</textarea>`)
     })
-    await new Promise(resolve => site.listen(0, resolve))
+    await new Promise(resolve => site.listen(0, '127.0.0.1', resolve))
     const window = new BrowserWindow({ show: false, width: 1100, height: 850 })
     await window.loadURL('data:text/html,<title>Isolated browser testing fixture</title>')
     const endpoint = join(artifacts, 'control.json')

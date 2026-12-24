@@ -112,6 +112,8 @@ export interface MeetingView {
   cost: MeetingCost
   /** Filled in by main. */
   invited?: MeetingInviteView[]
+  /** Hidden reviewers among the guests and invitations. Only their run's window may remove them. */
+  reviewerGuestIds?: string[]
   /** Messages waiting to be typed into a session for longer than a moment, and why; filled in by main. */
   undelivered?: Array<{ tabId: string; reason: string; since: number; hasAnswer: boolean }>
 }
@@ -186,7 +188,7 @@ interface Participant extends Party { joinedRound: number; missed: number }
 
 interface Reply { text: string | null; vote: MeetingVote | null }
 
-type HeldPost = { kind: 'round' | 'propose-close'; text: string; changes: string | null }
+type HeldPost = { kind: 'round' | 'propose-close'; text: string; changes: string | null; verifiedVoters?: string[] }
 
 interface Meeting {
   id: string
@@ -629,7 +631,7 @@ export class MeetingHub {
   }
 
   /** The host's next round, or its proposal to close (a vote). */
-  post(hostTabId: string, kind: 'round' | 'propose-close', text: string, changes: string | null): string {
+  post(hostTabId: string, kind: 'round' | 'propose-close', text: string, changes: string | null, verifiedVote = false): string {
     const meeting = this.hostedBy(hostTabId)
     if (meeting.chat) throw new MeetingError('Use the Chat dialog to send messages.')
     const post = bound(text, MAX_MEETING_POST_CHARS)
@@ -656,7 +658,7 @@ export class MeetingHub {
     // deferral needs no extra review round. Only after a review round at the cap, so only once per cap: a review round,
     // or another proposal after a failed vote (even one held at the cap itself), still pauses here.
     const closeAtCap = kind === 'propose-close' && !meeting.vote && meeting.round === meeting.maxRounds && this.deferralActive(meeting)
-    if (meeting.round >= meeting.maxRounds && !closeAtCap) return this.holdAtLimit(meeting, kind, post, changes)
+    if (meeting.round >= meeting.maxRounds && !closeAtCap) return this.holdAtLimit(meeting, kind, post, changes, verifiedVote)
     if (meeting.participants.size === 0) {
       // The last reviewer left after its round ended. A round opened now would wait its whole timeout for nobody.
       if (kind === 'propose-close') throw new MeetingError('Nobody is in the meeting now, so there is nobody to agree. Post a round; whoever joins next reviews it.')
@@ -670,9 +672,10 @@ export class MeetingHub {
   }
 
   /** The host's post past the round limit waits for the person's "More rounds". */
-  private holdAtLimit(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null): string {
+  private holdAtLimit(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null, verifiedVote = false): string {
     // Saved with the meeting, in the folder every reviewer can read: filtered like any shared patch before it is kept.
     meeting.held = { kind, text: post, changes: changes === null ? null : sharedChanges(changes) }
+    if (verifiedVote) meeting.held.verifiedVoters = [...meeting.participants.keys()]
     this.clearHostDigest(meeting)
     this.pause(meeting, 'round-limit')
     return `Meeting ${meeting.id} reached its limit of ${meeting.maxRounds} rounds. The person decides whether it continues; end your turn.`
@@ -713,6 +716,16 @@ export class MeetingHub {
       meeting.maxRounds = Math.min(MAX_MEETING_MAX_ROUNDS, Math.max(meeting.maxRounds, meeting.round) + MEETING_EXTRA_ROUNDS)
       const held = meeting.held
       meeting.held = null
+      // A replacement gets a new guest ID. Only the exact seats with verified delivery
+      // may vote, even when the person allows more rounds after a long pause.
+      if (held?.verifiedVoters && (held.verifiedVoters.length !== meeting.participants.size
+        || held.verifiedVoters.some(id => !meeting.participants.has(id)))) {
+        // Keep the host's reminder deliverable even when the last reviewer left.
+        meeting.stage = 'host'
+        this.send(meeting, meeting.host.tabId, 'reminder', 'The verified reviewers changed. Retry missing reviewers and request a fresh full review round before voting, or end without sign-off.')
+        this.changed(meeting)
+        return
+      }
       if (held && meeting.participants.size) { this.nextRound(meeting, held.kind, held.text, held.changes); return }
       // Everyone left during the pause. The host was told its post is waiting, so it is what the next reviewer gets.
       if (held) { this.keepForNextReviewer(meeting, held.kind, held.text, held.changes); return }

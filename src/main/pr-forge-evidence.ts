@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ExecException } from 'node:child_process'
+import { runGithubRead } from './background-exec.js'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -114,18 +115,49 @@ function parseRemoteOrigin(rawOrigin: string): {
   return null
 }
 
+// SSH endpoints whose public PR pages use a different hostname. Never rewrite a Git remote.
+const reviewWebHosts = new Map([
+  ['ssh.github.com:443', 'github.com'],
+  ['altssh.gitlab.com:443', 'gitlab.com'],
+  ['altssh.bitbucket.org:443', 'bitbucket.org'],
+  ['ssh.bitbucket.org', 'bitbucket.org'],
+  ['ssh.bitbucket.org:22', 'bitbucket.org'],
+])
+
 /** Check the URL independently: the evidence endpoint takes its repository path from origin when both are supplied. */
-export function reviewOriginMatchesPull(origin: string, prUrl: string, number: number): boolean {
-  const remote = parseRemoteOrigin(origin)
-  if (!remote) return false
+export function reviewOriginMatchesPull(origin: string, prUrl: string, number: number, mode: 'strict' | 'allow-custom-path' = 'strict'): boolean {
   let url: URL
   try { url = new URL(prUrl) } catch { return false }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false
+  const pull = /^\/(.+?)\/(pulls?|pull-requests|pullrequest|(?:-\/)?merge_requests)\/(\d+)(?:\/|$)/i.exec(url.pathname)
+  if (!pull) return mode === 'allow-custom-path'
+  const remote = parseRemoteOrigin(origin)
+  if (!remote || Number(pull[3]) !== number) return false
+  const webPath = pull[1]!.toLowerCase()
+  const route = pull[2]!.toLowerCase()
+  const clonePath = remote.repoPath.toLowerCase()
+
+  // Azure Repos uses separate SSH and web hosts and inserts _git only in the web path.
+  if (remote.scheme === 'ssh' && remote.hostname === 'ssh.dev.azure.com') {
+    const azure = /^v3\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(clonePath)
+    return !!azure && url.origin === 'https://dev.azure.com' && route === 'pullrequest'
+      && webPath === azure[1] + '/' + azure[2] + '/_git/' + azure[3]
+  }
   if (remote.scheme === 'ssh') {
-    if (remote.hostname !== url.hostname) return false // SSH and web ports are independent.
+    const webHost = reviewWebHosts.get(remote.host)
+    if (webHost ? url.origin !== 'https://' + webHost : remote.hostname !== url.hostname) return false
   } else if (remote.scheme + ':' !== url.protocol || remote.host !== url.host) return false
-  const pull = /^\/(.+?)\/(?:pulls?|pull-requests|pullrequest|(?:-\/)?merge_requests)\/(\d+)(?:\/|$)/i.exec(url.pathname)
-  return !!pull && Number(pull[2]) === number && pull[1]!.toLowerCase() === remote.repoPath.toLowerCase()
+  if (webPath === clonePath) return true
+
+  // Bitbucket Data Center uses /scm/ for HTTP clones and just project/repo over SSH.
+  if (route === 'pull-requests') {
+    const bitbucket = /^((?:.+\/)?)projects\/([^/]+)\/repos\/([^/]+)$/.exec(webPath)
+    if (bitbucket) {
+      const prefix = remote.scheme === 'ssh' ? '' : bitbucket[1] + 'scm/'
+      return clonePath === prefix + bitbucket[2] + '/' + bitbucket[3]
+    }
+  }
+  return false
 }
 
 export function resolveTrustedForgeEndpoint(options: {
@@ -634,28 +666,13 @@ export function ghPagedItems(value: unknown): unknown[] {
   return value.every((page) => Array.isArray(page)) ? value.flat() : value
 }
 
-function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
-  return new Promise((resolveJson, rejectJson) => {
-    const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
-    const child = execFile(
-      'gh',
-      args,
-      { env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          rejectJson(new Error(String(stderr || err.message).trim()))
-          return
-        }
-        const parsed = String(stdout).trim() ? JSON.parse(String(stdout)) : null
-        if (paginate && Array.isArray(parsed)) {
-          resolveJson(parsed.flat())
-          return
-        }
-        resolveJson(parsed)
-      },
-    )
-    child.stdin?.end()
-  })
+async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
+  const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
+  const { stdout } = await runGithubRead('gh', args, {
+    env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, closeStdin: true,
+  }).catch((error: ExecException) => { throw new Error(String(error.stderr || error.message).trim()) })
+  const parsed = stdout.trim() ? JSON.parse(stdout) : null
+  return paginate && Array.isArray(parsed) ? parsed.flat() : parsed
 }
 
 /**

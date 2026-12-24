@@ -1,12 +1,11 @@
-import { execFile, type ExecException } from 'node:child_process'
+import type { ExecException } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { delimiter, win32 } from 'node:path'
-import { promisify } from 'node:util'
+import { runProbe } from './background-exec.js'
 import { findPosixExecutable } from './posix-executables.js'
 import type { CopilotResolution } from './types.js'
 
-const execFileAsync = promisify(execFile)
 const COMMAND_LOOKUP_TIMEOUT_MS = 8_000
 // Loading the npm CLI can take longer on a cold Windows start.
 const COPILOT_PROBE_TIMEOUT_MS = 30_000
@@ -26,7 +25,7 @@ export type ExecFileFn = (
 
 export type ReadTextFileFn = (path: string) => Promise<string>
 
-export const defaultExecFile: ExecFileFn = (file, args, options) => execFileAsync(file, args, options)
+export const defaultExecFile: ExecFileFn = runProbe
 const defaultReadTextFile: ReadTextFileFn = (path) => readFile(path, 'utf8')
 
 export function windowsSystemDirectory(env: NodeJS.ProcessEnv = process.env): string {

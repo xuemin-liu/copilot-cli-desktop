@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
-import { SessionPermissionMonitor, readSessionLogBoundary } from './session-permission-monitor.js'
+import { SessionPermissionMonitor, readSessionLogBoundary, statSessionLog } from './session-permission-monitor.js'
 import { isValidSessionId } from './session-id.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { StoreDiscoveryOptions } from './session-store-discovery.js'
@@ -19,7 +19,6 @@ import type { ActivityDetail } from './activity-label.js'
 import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
 import { BracketedPasteTracker, dialogOnScreen, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
 import { SessionBindingReader, sessionResumeOffset, type SessionBinding } from './session-binding.js'
-import { stat } from 'node:fs/promises'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 // Copilot may include the current mode and approval policy between the navigation hints.
@@ -62,6 +61,8 @@ export interface PtySessionOptions {
   screenCli?: SessionCli
   /** Another CLI's own way to find the id of the session it started; used instead of the Copilot store watch. */
   sessionIdDiscovery?: SessionIdDiscovery
+  /** Local providers can still identify a conversation after its process has exited. */
+  discoverOnExit?: () => boolean
   /** False for a CLI other than Copilot: the approval-prompt patterns are Copilot's, and would misfire on its output. */
   detectApprovals?: boolean
   /** The program's name in the message shown when it exits unexpectedly. Defaults to `copilot`. */
@@ -111,6 +112,8 @@ export class PtySession extends EventEmitter {
   private readonly bindingPositions = new Map<string, { position: number; identity: string }>()
   private storeDiscovery: SessionIdDiscovery | null = null
   private exitHandled = false
+  private naturalExit = false
+  private finalDiscovery: Promise<void> | null = null
   private exitCompletion: Promise<void> | null = null
   private permissionDrain: Promise<void> | null = null
 
@@ -224,6 +227,10 @@ export class PtySession extends EventEmitter {
     return this.outputLines
   }
 
+  get freshCopilotLaunch(): boolean {
+    return this.options.args.some(arg => arg.startsWith('--session-id='))
+  }
+
   /** The CLI log includes an unfinished prompt. Readiness checks still see only completed lines. */
   recentLogLines(limit: number): string[] {
     if (!Number.isInteger(limit) || limit < 1) return []
@@ -270,6 +277,22 @@ export class PtySession extends EventEmitter {
     this.emit('session-id', sessionId)
     void this.attachPermissionMonitor(sessionId, false)
     void this.refreshSessionBinding()
+  }
+
+  /** Also checked synchronously by the provider before it reserves a conversation ID. */
+  get canClaimDiscovery(): boolean {
+    return this.storeDiscovery !== null && (!this.naturalExit || (this.options.discoverOnExit?.() ?? !!this.options.discoverSessionIdFromStore))
+  }
+
+  private async finishDiscovery(): Promise<void> {
+    const discovery = this.storeDiscovery
+    if (!discovery?.check || this.lastKnownSessionId !== null || !this.canClaimDiscovery) return
+    let id: string | null
+    try { id = await discovery.check(this.naturalExit) } catch { return }
+    // Stop can discard the discovery or a second tab can make it ambiguous during the scan.
+    if (id === null || this.storeDiscovery !== discovery || this.lastKnownSessionId !== null || !this.canClaimDiscovery) return
+    this.lastKnownSessionId = id
+    this.emit('session-id', id)
   }
 
   get acceptsInput(): boolean { return this.pty !== null && !this.stopping && !this.exitHandled }
@@ -389,10 +412,10 @@ export class PtySession extends EventEmitter {
       this.suspendSessionRecords('session-binding-changed')
       const environment = { ...process.env, ...this.options.env }
       const path = join(copilotSessionRoot(environment), binding.sessionId, 'events.jsonl')
-      const info = await stat(path)
+      const { identity, size } = await statSessionLog(path)
       const previous = this.bindingPositions.get(binding.sessionId)
       const position = previous
-        ? previous.identity === `${info.dev}:${info.ino}` && previous.position <= info.size ? previous.position : info.size
+        ? previous.identity === identity && previous.position <= size ? previous.position : size
         : await sessionResumeOffset(path, this.bindingStartedAt)
       // Ownership may have changed while history was scanned. Never publish or consume an obsolete binding.
       const confirmed = await this.bindingReader!.read(this.lastKnownSessionId, requestSessionId)
@@ -548,6 +571,16 @@ export class PtySession extends EventEmitter {
       : Promise.resolve()
   }
 
+  /** Only fresh local Copilot worktrees use store discovery by worktree name.
+   * Abort their checkout without racing the serialized stop of a running process. */
+  get preparingWorktree(): boolean {
+    return !!this.options.discoverSessionIdFromStore && !this.pty && this.status === 'starting' && !this.startupAbort.signal.aborted
+  }
+
+  cancelWorktreeStart(): void {
+    if (this.preparingWorktree) this.startupAbort.abort(new Error('Session startup cancelled'))
+  }
+
   async start(beforeSpawn?: (cwd: string) => Promise<void>): Promise<void> {
     if (this.pty) throw new Error('This session has already started')
     this.startupAbort.signal.throwIfAborted()
@@ -563,7 +596,9 @@ export class PtySession extends EventEmitter {
     let pty: PtyLike
     try {
       // Store discovery can outlive the folder or the source of a reviewed agent switch.
+      this.startupAbort.signal.throwIfAborted()
       if (beforeSpawn) await beforeSpawn(this.options.cwd)
+      this.startupAbort.signal.throwIfAborted()
       this.bindingStartedAt = Date.now()
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,
@@ -573,7 +608,7 @@ export class PtySession extends EventEmitter {
         signal: this.startupAbort.signal,
         worktreeTimeoutMinutes: this.options.worktreeTimeoutMinutes,
       })
-      if (this.stopping) {
+      if (this.stopping || this.startupAbort.signal.aborted) {
         pty.kill()
         pty.dispose?.()
         throw new Error('Session startup cancelled')
@@ -585,7 +620,7 @@ export class PtySession extends EventEmitter {
           pty.dispose?.()
           throw new Error(`${this.options.processLabel ?? 'copilot'} could not be started: ${error instanceof Error ? error.message : String(error)}`)
         }
-        if (this.stopping) {
+        if (this.stopping || this.startupAbort.signal.aborted) {
           pty.kill()
           pty.dispose?.()
           throw new Error('Session startup cancelled')
@@ -675,10 +710,22 @@ export class PtySession extends EventEmitter {
       this.exitHandled = true
       this.stopBindingWatch()
       this.pty = null
+      const expected = this.stopping
+      // Stop asks the store before sending a kill. If the CLI exits in that gap, the
+      // pre-exit scan can miss its last write just like any earlier background poll.
+      const duringStopCheck = expected && this.finalDiscovery !== null && this.status !== 'stopping'
+        && !!(this.options.discoverOnExit || this.options.discoverSessionIdFromStore)
+      this.naturalExit = !expected || duringStopCheck
       this.storeDiscovery?.cancel()
       pty.dispose?.()
-      const expected = this.stopping
-      this.exitCompletion = this.drainPermissionMonitor().then(() => {
+      if (this.naturalExit && this.lastKnownSessionId === null && this.canClaimDiscovery) {
+        this.finalDiscovery = this.finalDiscovery
+          ? this.finalDiscovery.then(() => this.finishDiscovery())
+          : this.finishDiscovery()
+      }
+      const drained = this.drainPermissionMonitor()
+      const done = this.finalDiscovery ? Promise.all([drained, this.finalDiscovery]) : drained
+      this.exitCompletion = done.then(() => {
         if (!expected) {
           if (exitCode === 0) {
             this.setStatus('completed')
@@ -751,10 +798,13 @@ export class PtySession extends EventEmitter {
       return
     }
     if (this.lastKnownSessionId === null && this.storeDiscovery?.check) {
-      const discovered = await this.storeDiscovery.check().catch(() => null)
-      if (discovered !== null && this.lastKnownSessionId === null) {
-        this.lastKnownSessionId = discovered
-        this.emit('session-id', discovered)
+      this.finalDiscovery ??= this.finishDiscovery()
+      await this.finalDiscovery
+      // The process may have exited on its own while the store was being checked.
+      if (this.pty !== pty) {
+        await this.exitCompletion
+        this.setStatus('completed')
+        return
       }
     }
     this.setStatus('stopping')

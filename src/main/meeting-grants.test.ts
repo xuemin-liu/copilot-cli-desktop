@@ -29,6 +29,14 @@ async function setup(t: test.TestContext, onAsk?: () => void) {
 
 const PROJECT = resolve('/work/project')
 
+test('legacy WSL choices are ignored and only manual folder grants survive', async t => {
+  const { file, grants } = await setup(t)
+  await writeFile(file, JSON.stringify({ version: 3, folders: [PROJECT], wslFolders: ['linux'], unattended: [{}], checkouts: [{}] }))
+  assert.deepEqual(await grants.rememberedFolders(), [PROJECT])
+  await grants.clear()
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { version: 3, folders: [] })
+})
+
 test('attaching a folder\'s changes is asked of the person, and "always" is remembered for that folder only', async (t) => {
   const h = await setup(t)
   h.answers.push('once')
@@ -47,6 +55,15 @@ test('attaching a folder\'s changes is asked of the person, and "always" is reme
   assert.equal(await h.grants.attachChanges('Claude Code', resolve('/work/other')), 'denied')
   assert.equal(h.asked.length, 3)
   assert.equal(h.asked[2]?.folder, resolve('/work/other'))
+})
+
+test('a native seat keeps its grant when the helper times out after asking', async t => {
+  let waiting = true
+  const h = await setup(t, () => { waiting = false })
+  h.answers.push('always')
+  assert.equal(await h.grants.attachChanges('Agent', PROJECT, () => waiting), 'allowed')
+  assert.equal(await h.make().attachChanges('Agent', PROJECT), 'allowed')
+  assert.equal(h.asked.length, 1)
 })
 
 test('a "no" stands for a while without asking again, then the person can be asked again', async (t) => {

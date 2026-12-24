@@ -5,6 +5,7 @@ import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
 import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
@@ -23,6 +24,8 @@ import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
 interface SessionWorkspaceProps {
+  /** Keep the document's own toolbar while sharing the split and reviewer panes. */
+  renderDocument?: ((visible: boolean, focused: boolean) => JSX.Element) | undefined
   tabs: DesktopSessionTab[]
   activeTabId: string | null
   activeProfileId?: string | null
@@ -75,7 +78,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, documentWindows, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, documentWindows, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const [terminalError, setTerminalError] = useState<{ id: string; message: string } | null>(null)
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
@@ -156,12 +159,14 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
             aria-label={`${tab.tempReviewer ? 'Temporary reviewer' : tab.sideChat ? 'Side chat' : 'Main session'}: ${tab.title}`}
             onFocusCapture={() => { if (!focused) activatePane(tab) }}
             onPointerDown={() => { if (!focused) activatePane(tab) }}>
+            {renderDocument && !tab.tempReviewer ? renderDocument(visible, focused) : <>
             <header className="session-pane-header">
               <span className="session-pane-title" title={tab.title}>{tab.title}
                 {tab.cli && <span className="session-cli-chip" title={`This tab runs ${sessionCliLabel(tab.cli)}${tab.cliVersion ? ` ${tab.cliVersion}` : ''}`}>{sessionCliLabel(tab.cli)}</span>}
-                {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
+                {(tab.worktree ?? tab.wslWorktree) && <span className="session-worktree-chip" title={`Worktree ${(tab.worktree ?? tab.wslWorktree)!.path}`}>⎇ {(tab.worktree ?? tab.wslWorktree)!.branch ?? (tab.worktree ?? tab.wslWorktree)!.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
               {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} />)}
@@ -205,7 +210,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
               {!tab.remote && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-restart" disabled={busy} onClick={() => onRestart(tab.id)}
                   aria-label={`Restart ${tab.title}`}
-                  title="Restart this session with its saved settings, keeping the same conversation">↻</button>
+                  title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>
               )}
               <button type="button" className="icon-button session-close"
                 data-close-session-id={tab.id}
@@ -246,6 +251,7 @@ export function SessionWorkspace({ onManageSkillPacks, tabs, activeTabId, active
               </div>
             ) : <SessionTerminal tab={tab} active={visible} focused={focused} onRestart={() => onRestart(tab.id)} onShowLog={() => onShowLog(tab.id)}
               onChooseFolder={onChooseFolder ? () => onChooseFolder(tab.id) : undefined} />}
+          </>}
           </section>
         )
       })}

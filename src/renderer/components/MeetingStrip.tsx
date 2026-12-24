@@ -1,4 +1,6 @@
+import { documentMeeting } from '../../main/meeting-windows.js'
 import { PrTestEvidence } from './PrTestEvidence.js'
+import { PrVerificationProgress } from './PrVerificationProgress.js'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, JSX, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -32,6 +34,7 @@ export interface StripDock {
 }
 
 export interface MeetingStripProps {
+  documentId?: string | null
   meetings: readonly MeetingView[]
   groups: readonly TempReviewerGroupView[]
   tabs: readonly DesktopSessionTab[]
@@ -99,6 +102,7 @@ function DetailsError({ message, onDismiss }: { message: string | null | undefin
 }
 
 export interface MeetingDetailsProps {
+  ownsReviewers?: boolean
   meeting: MeetingView
   meetings: readonly MeetingView[]
   tabs: readonly DesktopSessionTab[]
@@ -112,7 +116,7 @@ export interface MeetingDetailsProps {
 }
 
 /** A meeting's own controls: who is in it, adding a session, inviting an outside agent, transcript, resume, stop. */
-export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPeekTabId, now, toolsUrl, toolsFallback, drafts, actions }: MeetingDetailsProps): JSX.Element {
+export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, activeTabId, focusedPeekTabId, now, toolsUrl, toolsFallback, drafts, actions }: MeetingDetailsProps): JSX.Element {
   const open = meeting.stage !== 'closed'
   const busy = new Set(meetings.filter((candidate) => candidate.stage !== 'closed')
     .flatMap((candidate) => [
@@ -128,6 +132,7 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
   const named = (participant: MeetingView['participants'][number]): string => `${titleOf(participant.tabId)}${participant.role ? ` (${participant.role})` : ''}`
   const guests = meeting.participants.filter((participant) => participant.guest)
   const pending = meeting.invited ?? []
+  const canRemove = (id: string): boolean => ownsReviewers || !meeting.reviewerGuestIds?.includes(id)
   // Only a session whose CLI is running can take the material; a stopped one has to be resumed first.
   // A tab running another CLI joins as an outside agent, by the meeting's id, not from this list.
   const candidates = tabs.filter((tab) => !tab.wslDistro && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && !busy.has(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed'))
@@ -210,13 +215,13 @@ export function MeetingDetails({ meeting, meetings, tabs, activeTabId, focusedPe
             <li key={guest.tabId}>
               {named(guest)}
               {guest.guest && <GuestQuietNote contact={guest.guest} now={now} />}
-              <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'remove', guest.tabId)}>Remove</button>
+              {canRemove(guest.tabId) && <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'remove', guest.tabId)}>Remove</button>}
             </li>
           ))}
           {pending.map((guest) => (
             <li key={guest.id}>
               {guest.name}{guest.role ? ` (${guest.role})` : ''} · invited, not connected yet
-              <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'remove', guest.id)}>Cancel</button>
+              {canRemove(guest.id) && <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'remove', guest.id)}>Cancel</button>}
             </li>
           ))}
         </ul>
@@ -358,6 +363,9 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
           )
         })}
       </ul>
+      {!meeting && !group.sessionChat && group.verificationMode && (
+        <PrVerificationProgress key={group.id + ':' + group.round} group={group} />
+      )}
       {!meeting && !group.sessionChat && group.hasTestEvidenceSource && (
         <PrTestEvidence key={group.id + group.head} id={group.id} head={group.head} openUrl={actions.openUrl} />
       )}
@@ -458,12 +466,13 @@ const OVERFLOW_KEY = 'overflow'
 const HISTORY_KEY = 'history'
 
 export function MeetingStrip({
-  meetings, groups, tabs, activeTabId, focusedPeekTabId = null, peekHostTabId, peekTabId, activeProfileId, onPeek, toolsUrl = null,
+  documentId, meetings: allMeetings, groups, tabs, activeTabId, focusedPeekTabId = null, peekHostTabId, peekTabId, activeProfileId, onPeek, toolsUrl = null,
   toolsFallback = false, dock, now: fixedNow,
 }: MeetingStripProps): JSX.Element | null {
   const [clock, setClock] = useState(() => Date.now())
   const now = fixedNow ?? clock
-  const model = buildStripModel({ meetings, groups, tabs, activeTabId, focusedPeekTabId, peekHostTabId, activeProfileId, now })
+  const meetings = documentId === undefined ? allMeetings : allMeetings.map(meeting => documentMeeting(meeting, tabs, groups))
+  const model = buildStripModel({ ...(documentId !== undefined ? { documentId } : {}), meetings, groups, tabs, activeTabId, focusedPeekTabId, peekHostTabId, activeProfileId, now })
   const { live, history } = model
   const ticking = fixedNow === undefined && live.some((item) => item.kind === 'meeting'
     && (item.meeting.hostGuest || item.meeting.participants.some((participant) => participant.guest)))
@@ -721,7 +730,7 @@ export function MeetingStrip({
   })
 
   const meetingBody = (item: Extract<StripItem, { kind: 'meeting' }>): ReactNode => <>
-    <MeetingDetails meeting={item.meeting} meetings={meetings} tabs={tabs} activeTabId={activeTabId} focusedPeekTabId={focusedPeekTabId} now={now}
+    <MeetingDetails ownsReviewers={documentId === undefined || (item.run !== null && item.run.stage !== 'ended')} meeting={item.meeting} meetings={meetings} tabs={tabs} activeTabId={activeTabId} focusedPeekTabId={focusedPeekTabId} now={now}
       toolsUrl={toolsUrl} toolsFallback={toolsFallback} drafts={drafts} actions={actions(item.key)} />
     {item.run && <RunDetails group={item.run} peekTabId={peekTabId} busy={busyGroupIds.has(item.run.id)} actions={actions(item.key)} inMeeting />}
     {item.earlierRuns.map((run) => (

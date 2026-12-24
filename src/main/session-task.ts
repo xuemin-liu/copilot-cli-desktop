@@ -1,6 +1,6 @@
 import type { PermissionPreset } from './permission-presets.js'
 import type { SessionActivity } from './session-activity.js'
-import type { SessionLifecycleStatus } from './types.js'
+import type { ScreenActivity, SessionLifecycleStatus } from './types.js'
 import { sessionCliLabel, type OtherCli } from './session-cli.js'
 
 /**
@@ -117,4 +117,223 @@ export class BracketedPasteTracker {
     if (enabled !== disabled) this.on = enabled > disabled
     this.tail = text.slice(-7)
   }
+}
+
+export interface WslNoteAskAutoSendState {
+  wsl: boolean
+  cli?: OtherCli | undefined
+  sideChat: boolean
+  remote: boolean
+  detached: boolean
+  reviewer: boolean
+  tempReviewer: boolean
+  activeOwner: boolean
+  tabStatus: SessionLifecycleStatus | null
+  sessionStatus: SessionLifecycleStatus
+  acceptsInput: boolean
+  bracketedPaste: boolean
+  hasRecipient: boolean
+  sameRecipient: boolean
+  idleCopilotPrompt: 'empty' | 'draft' | null
+  trustBlocked: boolean
+  draftEmpty: boolean
+  draftQuiet: boolean
+  beforeFirstEnter: boolean
+  panelMayBeOpen: boolean
+  approvalPending: boolean
+  awaitingConversation: boolean
+  dialogOpen: boolean
+  inputTransitionPending: boolean
+  heldInput: boolean
+  reservedTurn: boolean
+  bridgeReady: boolean
+}
+
+/** Narrow entry gate for auto-submitting a user-confirmed AI diff note question to an idle docked WSL Copilot CLI. */
+export function wslNoteAskAutoSendReady(state: WslNoteAskAutoSendState): boolean {
+  return state.wsl
+    && !state.cli
+    && !state.sideChat
+    && !state.remote
+    && !state.detached
+    && !state.reviewer
+    && !state.tempReviewer
+    && state.activeOwner
+    && state.tabStatus === 'running'
+    && state.sessionStatus === 'running'
+    && state.acceptsInput
+    && state.bracketedPaste
+    && state.hasRecipient
+    && state.sameRecipient
+    && state.idleCopilotPrompt === 'empty'
+    && !state.trustBlocked
+    && state.draftEmpty
+    && state.draftQuiet
+    && !state.beforeFirstEnter
+    && !state.panelMayBeOpen
+    && !state.approvalPending
+    && !state.awaitingConversation
+    && !state.dialogOpen
+    && !state.inputTransitionPending
+    && !state.heldInput
+    && !state.reservedTurn
+    && state.bridgeReady
+}
+
+export interface WslNoteAskEnterState {
+  holding: boolean
+  hasRecipient: boolean
+  sameRecipient: boolean
+  activeOwner: boolean
+  tabStatus: SessionLifecycleStatus | null
+  sessionStatus: SessionLifecycleStatus
+  acceptsInput: boolean
+  bracketedPaste: boolean
+  inputTransitionPending: boolean
+  trustBlocked: boolean
+  dialogOpen: boolean
+  screenActivity: ScreenActivity | null
+  idleCopilotPrompt: 'empty' | 'draft' | null
+  canEnter: boolean
+}
+
+export type WslNoteAskEnterAction = 'enter' | 'manual' | 'abort-clear' | 'abort-no-clear'
+
+/** Exhaustive T+settle decision for WSL user-confirmed AI diff note submission. */
+export function wslNoteAskEnterDecision(state: WslNoteAskEnterState): WslNoteAskEnterAction {
+  const safeLive = state.holding
+    && state.hasRecipient
+    && state.sameRecipient
+    && state.activeOwner
+    && state.tabStatus === 'running'
+    && state.sessionStatus === 'running'
+    && state.acceptsInput
+    && state.bracketedPaste
+    && !state.inputTransitionPending
+    && !state.trustBlocked
+    && !state.dialogOpen
+    && state.screenActivity !== 'working'
+    && state.screenActivity !== 'approval-needed'
+  if (!safeLive) return 'abort-no-clear'
+  if (state.idleCopilotPrompt === 'draft') {
+    return state.canEnter ? 'enter' : 'abort-clear'
+  }
+  if (state.idleCopilotPrompt === null && state.canEnter) {
+    return 'manual'
+  }
+  // Covers 'empty' after settle timeout (paste never echoed) and null + !canEnter.
+  return 'abort-no-clear'
+}
+
+export type WslNoteAskSubmitOutcome =
+  | { result: 'sent' }
+  | { result: 'pasted' }
+  | { result: 'paste' }
+  | { result: 'refused'; message: string }
+
+export interface WslNoteAskSubmitController {
+  readReady(): WslNoteAskAutoSendState
+  canPaste(): boolean
+  invalidateIntent(): void
+  beginHold(): void
+  holding(): boolean
+  scheduleStage(action: () => void, delayMs: number): void
+  writePaste(sequence: string): void
+  readEnterState(): WslNoteAskEnterState
+  onSubmitted(): void
+  writeEnter(): void
+  releaseHeld(): void
+  writeCtrlC(): void
+  discardHeld(): void
+  onAborted(): Promise<void> | void
+  initialDelayMs?: number | undefined
+  settleStepMs?: number | undefined
+  maxSettleMs?: number | undefined
+  now?: (() => number) | undefined
+}
+
+/**
+ * Awaited WSL bracketed-paste -> bounded settle -> Enter controller for user-confirmed AI diff note questions.
+ * Each settle retry is scheduled via `scheduleStage` so `heldInputStages` tracks the active timer across the full window.
+ */
+export async function runWslNoteAskSubmit(
+  text: string,
+  controller: WslNoteAskSubmitController,
+): Promise<WslNoteAskSubmitOutcome> {
+  if (!wslNoteAskAutoSendReady(controller.readReady())) return { result: 'paste' }
+  if (!controller.canPaste()) return { result: 'paste' }
+
+  const initialDelayMs = controller.initialDelayMs ?? 300
+  const settleStepMs = controller.settleStepMs ?? 50
+  const maxSettleMs = controller.maxSettleMs ?? 300
+  const now = controller.now ?? (() => Date.now())
+
+  controller.invalidateIntent()
+  controller.beginHold()
+  const paste = taskPasteSequence(text)
+  controller.writePaste(paste)
+
+  return new Promise<WslNoteAskSubmitOutcome>((resolve) => {
+    let settled = false
+    let settleDeadline: number | null = null
+    const tick = (): void => {
+      if (settled) return
+      const state = controller.readEnterState()
+      const canSettle = state.holding
+        && state.hasRecipient
+        && state.sameRecipient
+        && state.activeOwner
+        && state.tabStatus === 'running'
+        && state.sessionStatus === 'running'
+        && state.acceptsInput
+        && state.bracketedPaste
+        && !state.inputTransitionPending
+        && !state.trustBlocked
+        && !state.dialogOpen
+        && state.screenActivity !== 'working'
+        && state.screenActivity !== 'approval-needed'
+        && state.canEnter
+        && state.idleCopilotPrompt !== 'draft'
+      if (canSettle) {
+        const currentNow = now()
+        if (settleDeadline === null) settleDeadline = currentNow + maxSettleMs
+        if (currentNow < settleDeadline) {
+          controller.scheduleStage(tick, Math.min(settleStepMs, settleDeadline - currentNow))
+          return
+        }
+      }
+
+      const action = wslNoteAskEnterDecision(state)
+      if (action === 'enter') {
+        settled = true
+        controller.onSubmitted()
+        controller.writeEnter()
+        controller.releaseHeld()
+        resolve({ result: 'sent' })
+        return
+      }
+      if (action === 'manual') {
+        settled = true
+        // Unverified frame (e.g. tall paste clipped the top divider): keep pasted draft, never replay held keys.
+        if (controller.holding()) controller.discardHeld()
+        resolve({ result: 'pasted' })
+        return
+      }
+      if (action === 'abort-clear') {
+        settled = true
+        controller.writeCtrlC()
+        controller.releaseHeld()
+        void Promise.resolve().then(() => controller.onAborted()).catch(() => undefined).finally(() => {
+          resolve({ result: 'refused', message: 'Authorization changed before the question was sent.' })
+        })
+        return
+      }
+      settled = true
+      if (controller.holding()) controller.discardHeld()
+      void Promise.resolve().then(() => controller.onAborted()).catch(() => undefined).finally(() => {
+        resolve({ result: 'refused', message: 'The WSL session changed before the question could be sent. Please try again.' })
+      })
+    }
+    controller.scheduleStage(tick, initialDelayMs)
+  })
 }

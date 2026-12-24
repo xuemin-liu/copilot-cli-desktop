@@ -10,9 +10,10 @@ import { ownedProcessIds } from './process-tree.js'
 import { SessionActivityTracker } from './session-activity.js'
 import { SessionBindingReader } from './session-binding.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
-import { storedSessionCwd } from './session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
+import { copilotFolder, worksInFolder } from './wsl-copilot-folder.js'
+import { WslCommandError } from './wsl-meeting-commands.js'
 import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
@@ -21,6 +22,7 @@ function hostPrompt(content: string, offset: number): WslHostPrompt {
   const first = content.trimStart().split(/\r?\n/, 1)[0]!
   if (/^\/deliver-pr(?=\s|$)/i.test(first)) return { intent: 'deliver-pr', offset }
   if (/^(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(first)) return { intent: 'co-work', offset }
+  if (/^\/review-and-fix-local(?=\s|$)/i.test(first)) return { intent: 'review-and-fix-local', offset }
   if (/^\/review-meeting(?=\s|$)/i.test(first)) return { intent: 'review-meeting', offset }
   if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
   const asked = prReviewAndFixRequest(content)
@@ -125,8 +127,14 @@ export class LinuxMeetingBinding {
       const binding = await owner.read(this.id, this.id)
       if (binding.kind === 'bound') {
         this.owner = owner
-        if (!(await ownedProcessIds(binding.ownerPid)).has(callerPid) || await storedSessionCwd(this.store, this.id) !== this.cwd) {
+        if (!(await ownedProcessIds(binding.ownerPid)).has(callerPid)) {
           throw new Error('The WSL meeting caller does not belong to this session.')
+        }
+        // Reviews and patches come from the launch folder. Working in another checkout would present the wrong one.
+        const folder = await copilotFolder(this.store, this.id)
+        if (folder === null || !await worksInFolder(this.cwd, folder)) {
+          throw new WslCommandError('This session no longer works in the folder Desktop started it in. Ask the person to enter /cwd '
+            + this.cwd + ' or to restart this tab, then ask again in a new message.')
         }
         if (!need) {
           await this.log.checkIdentity()

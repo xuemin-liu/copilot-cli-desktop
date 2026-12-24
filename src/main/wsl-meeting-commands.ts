@@ -1,4 +1,5 @@
 // Runs in the per-launch Linux relay. Never send a filename to the Desktop command handler.
+import { validVerification, validWslLocalReview } from './wsl-local-review.js'
 import { realpath, statfs } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
@@ -27,6 +28,15 @@ async function post(root: string, file: string | undefined): Promise<string> {
   } catch {
     throw new WslCommandError('Use a regular UTF-8 file you own, without links, up to ' + MAX_MEETING_POST_CHARS + ' characters.')
   }
+}
+
+async function descriptor(root: string, file: string) {
+  const contents = await post(root, file)
+  try {
+    const value: unknown = JSON.parse(contents)
+    if (validWslLocalReview(value)) return value
+  } catch { /* report a single error without exposing file contents */ }
+  throw new WslCommandError('Expected only a snapshot ID and distinct, safe untracked paths in -LocalReview JSON.')
 }
 
 // The grammar is the same as the native helper. Reject duplicates, extra operands and flags for a different command.
@@ -72,22 +82,40 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
     if (command === 'reply' && typeof text === 'string' && text.trim() && text.length <= MAX_MEETING_REPLY_CHARS) return { command, text }
   }
   if (command === 'show') {
-    const options = flags(args, ['-Name', '-Round', '-Offset'])
+    const options = flags(args, ['-Name', '-Round', '-Offset', '-VerifySnapshot'])
     const number = (key: string, fallback: string) => {
       const value = options.get(key) ?? fallback
       if (!/^\d{1,10}$/.test(value)) throw new WslCommandError('Expected a number.')
       return Number(value)
     }
-    return { command, name: options.get('-Name') ?? '', round: number('-Round', '1'), offset: number('-Offset', '0') }
+    const name = options.get('-Name') ?? ''
+    const offset = number('-Offset', '0')
+    const verifySnapshot = options.get('-VerifySnapshot')
+    if (verifySnapshot && !validVerification(name, offset, verifySnapshot)) {
+      throw new WslCommandError('Use -VerifySnapshot with a snapshot ID on changes at offset zero.')
+    }
+    return { command, name, round: number('-Round', '1'), offset, ...(verifySnapshot ? { verifySnapshot } : {}) }
   }
   if (command === 'start' && prompt) {
-    const options = flags(args, ['-File', '-Topic'], ['-Changes', '-Reviewers', '-CoWork'])
-    return { command, topic: options.get('-Topic') ?? '', text: await post(root, options.get('-File')),
+    const options = flags(args, ['-File', '-Topic', '-LocalReview'], ['-Changes', '-Reviewers', '-CoWork', '-RequireCode'])
+    if (options.has('-RequireCode') && (!options.has('-Reviewers') || options.has('-CoWork') || prompt.intent === 'deliver-pr')) {
+      throw new WslCommandError('Use -RequireCode only with -Reviewers for a review meeting.')
+    }
+    const file = options.get('-LocalReview')
+    if (file && (!options.has('-RequireCode') || options.has('-Changes')
+      || (prompt.intent !== 'confirm' && prompt.intent !== 'review-and-fix-local'))) {
+      throw new WslCommandError('Invoke review-and-fix-local explicitly. Use -Reviewers -RequireCode -LocalReview without -Changes.')
+    }
+    if (!file && prompt.intent === 'review-and-fix-local') throw new WslCommandError('This review requires -LocalReview.')
+    return { command, ...(file ? { localReview: await descriptor(root, file) } : {}), topic: options.get('-Topic') ?? '', text: await post(root, options.get('-File')),
+      ...(options.has('-RequireCode') ? { requireCode: true } : {}),
       reviewers: options.has('-Reviewers'), changes: options.has('-Changes'), coWork: options.has('-CoWork'), prompt }
   }
   if (command === 'round' || command === 'propose-close') {
-    const options = flags(args, ['-File'], command === 'round' ? ['-Changes'] : [])
-    return { command, text: await post(root, options.get('-File')), changes: options.has('-Changes') }
+    const options = flags(args, command === 'round' ? ['-File', '-LocalReview'] : ['-File'], command === 'round' ? ['-Changes'] : [])
+    const file = options.get('-LocalReview')
+    if (file && options.has('-Changes')) throw new WslCommandError('Use -LocalReview without -Changes.')
+    return { command, ...(file ? { localReview: await descriptor(root, file) } : {}), text: await post(root, options.get('-File')), changes: options.has('-Changes') }
   }
   if (command === 'retry-reviewer' && args.length === 3 && args[1] === '-SeatId' && args[2]) {
     return { command, seatId: args[2] }

@@ -15,13 +15,15 @@ import {
   buildAgentCliArgs,
   claudeProjectTrusted,
   claudeSessionCwd,
+  claudeSessionSelection,
   claudeSessionStored,
   codexAcceptsMcpOverride,
   codexSessionCwd,
   resolveAgentCli,
+  storedOtherCliConfig,
 } from './agent-cli.js'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
-import { assertLocalSessionOptions, newSessionOptions } from './session-name.js'
+import { newSessionOptions } from './session-name.js'
 import { createTab, EMPTY_TABS_STATE } from './session-tab-machine.js'
 
 const ID = '01a1c5e3-4f84-70f1-88f0-9544f1e7e546'
@@ -429,6 +431,193 @@ test('claudeSessionCwd counts only a missing session as not stored, never one it
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('claudeSessionSelection reads the last effort and the commands that changed it, from this session only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-claude-'))
+  try {
+    const env = { CLAUDE_CONFIG_DIR: root }
+    const file = join(root, 'projects', 'D--work-project', `${ID}.jsonl`)
+    const nothing = { effort: null, ultracode: null, model: null, askedModel: null, modelRestored: true }
+    assert.deepEqual(await claudeSessionSelection(ID, env), nothing)
+    assert.deepEqual(await claudeSessionSelection('../../etc/passwd', env), nothing)
+    await mkdir(join(root, 'projects', 'A--other'), { recursive: true })
+    await mkdir(join(root, 'projects', 'D--work-project'), { recursive: true })
+
+    const turn = (effort: string, more: object = {}) => ({ type: 'assistant', sessionId: ID, effort, message: { role: 'assistant', model: 'm' }, ...more })
+    const wrap = (text: string) => `<local-command-stdout>${text}</local-command-stdout>`
+    const ran = (command: string, text: string, more: object = {}) =>
+      ({ type: 'system', subtype: 'local_command', sessionId: ID, content: wrap(text), commandRun: { command, args: '' }, ...more })
+    const printed = (text: string, more: object = {}) => ({ type: 'user', sessionId: ID, message: { role: 'user', content: wrap(text) }, ...more })
+    const read = async (...records: (object | string)[]) => {
+      await writeFile(file, records.map((record) => typeof record === 'string' ? record : JSON.stringify(record)).join('\n') + '\n')
+      return claudeSessionSelection(ID, env)
+    }
+    const LOW = 'Set effort level to low (this session only): Quick'
+
+    assert.deepEqual(await read({ type: 'user', sessionId: ID }), nothing)
+    assert.deepEqual(await read(turn('low'), 'not json with "assistant"', 'null', turn('max')), { ...nothing, effort: 'max' })
+    // Not this session's own turns.
+    assert.deepEqual(await read(turn('high'), turn('low', { isSidechain: true }), turn('low', { agentId: 'a' }), turn('low', { sessionId: OTHER_ID }),
+      turn('low', { message: { model: '<synthetic>' } })), { ...nothing, effort: 'high' })
+    assert.equal((await read(turn('high'), turn('ultra9'))).effort, 'inherit', 'a newer level never revives an older one')
+
+    // Commands after the last turn.
+    assert.deepEqual(await read(turn('high'), ran('effort', LOW)), { ...nothing, effort: 'low', ultracode: 'off' })
+    assert.equal((await read(turn('high'), printed(`\u001b[1m${LOW}\u001b[22m`))).effort, 'low')
+    assert.equal((await read(turn('high'), ran('effort', 'Effort level set to auto (this session only)'))).effort, 'inherit')
+    for (const refused of ['Unknown option: bogus. Options: low', 'Usage: /effort <low>']) {
+      assert.deepEqual(await read(turn('high'), ran('effort', refused)), { ...nothing, effort: 'high' })
+    }
+
+    // Ultracode names the level it leaves alone; a chosen level still counts after more turns.
+    assert.deepEqual(await read(turn('xhigh'), ran('effort', 'Ultracode on (this session only): x. Effort stays xhigh.')), { ...nothing, effort: 'xhigh', ultracode: 'on' })
+    assert.deepEqual(await read(ran('effort', 'Ultracode off. Effort stays medium.')), { ...nothing, effort: 'medium', ultracode: 'off' })
+    assert.deepEqual(await read(ran('effort', 'Set effort level to xhigh: x'), turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
+    assert.deepEqual(await read(ran('effort', 'Set effort level to ultracode: x'), turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'on' })
+
+    // A model choice, typed or picked, keeps the effort and ultracode unless it names a new effort.
+    const typed = (args: string) => ({ type: 'user', sessionId: ID, message: { role: 'user', content: `<command-name>/model</command-name>\n  <command-message>model</command-message>\n  <command-args>${args}</command-args>` } })
+    const saved = ' and saved as your default for new sessions'
+    const chose = async (args: string, text: string) => (await read(turn('high'), typed(args), printed(text))).model
+    const ultra = ran('effort', 'Ultracode on (this session only): x. Effort stays xhigh.')
+    const sonnet = [typed('sonnet'), printed('Set model to `Sonnet 5.5`' + saved)]
+    assert.deepEqual(await read(turn('xhigh'), ultra, ...sonnet), { ...nothing, effort: 'xhigh', ultracode: 'on', model: 'sonnet' })
+    assert.deepEqual(await read(turn('low'), ...sonnet, turn('low')), { ...nothing, effort: 'low', ultracode: null, model: 'sonnet' })
+    assert.deepEqual(await read(turn('low'), ran('model', 'Set model to `Opus 5.5` for this session only', { commandRun: { command: 'model', args: 'opus' } })),
+      { ...nothing, effort: 'low', ultracode: null, model: 'opus' })
+    assert.deepEqual(await read(turn('xhigh'), ultra, typed(''), printed(`Set model to \`Fable 5.2\`${saved} with \`medium\` effort`)),
+      { ...nothing, effort: 'medium', ultracode: 'off', model: 'claude-fable-5-2' })
+    assert.equal(await chose('claude-sonnet-5-5', 'Set model to `Sonnet 5.5`' + saved), 'claude-sonnet-5-5')
+    assert.equal(await chose('sonnet[1m]', 'Set model to `Sonnet 5.5`' + saved), 'sonnet[1m]')
+    assert.equal(await chose('', 'Set model to `Opus 5.5 (1M context)`' + saved), 'claude-opus-5-5[1m]')
+    assert.equal(await chose('', 'Set model to `Opus 5.5 (default)`' + saved), 'default')
+    assert.equal(await chose('', 'Set model to `Opus 4.8` for this session only with `medium` effort'), 'claude-opus-4-8', 'the menu also lists an older model in use')
+    for (const [variable, expected] of [[{ ANTHROPIC_DEFAULT_OPUS_MODEL: 'mine' }, 'opus'], [{ CLAUDE_CODE_USE_BEDROCK: '1' }, 'opus'],
+      [{ ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5' }, 'claude-opus-4-8'], [{ ANTHROPIC_DEFAULT_HAIKU_MODEL: 'mine' }, 'claude-opus-4-8']] as const) {
+      assert.equal((await claudeSessionSelection(ID, { ...env, ...variable })).model, expected, JSON.stringify(variable))
+    }
+    assert.equal(await chose('', 'Set model to \u001b[1mHaiku 5.5\u001b[22m'), 'claude-haiku-5-5')
+    assert.equal(await chose('', 'Set model to `my-gateway/model`' + saved + "\nClaude Code doesn't recognize the model"), 'my-gateway/model')
+    assert.equal(await chose('', 'Set model to `Our own model`' + saved), 'inherit')
+    for (const name of ['01-prod/opus', '@prod/claude-opus-5-5']) {
+      assert.equal(await chose(name, `Set model to \`${name}\`${saved}`), name)
+      assert.equal(await chose('', `Set model to \`${name}\`${saved}`), name)
+    }
+    for (const unsafe of ['--settings', 'a b', 'a"b', 'a&b', '%PATH%']) assert.equal(await chose(unsafe, 'Set model to `Our own model`' + saved), 'inherit', unsafe)
+    assert.equal(await chose('--settings x', 'Set model to `Our own model`' + saved), 'inherit', 'never another flag')
+    assert.equal(await chose('sonnet', 'Kept model as `Opus 5.5`'), null)
+    // The turns say which model was asked for since the last choice, whether or not Claude Code recorded one.
+    const on = (model: string) => turn('low', { message: { model } })
+    const answered = (model: string) => ({ ...nothing, effort: 'low', askedModel: model })
+    assert.deepEqual(await read(on('claude-opus-5-5'), on('claude-sonnet-5-5')), answered('claude-sonnet-5-5'))
+    assert.deepEqual(await read(on('claude-opus-5-5'), ...sonnet), { ...nothing, effort: 'low', model: 'sonnet' })
+    assert.deepEqual(await read(...sonnet, on('claude-sonnet-5-5')), { ...answered('claude-sonnet-5-5'), model: 'sonnet' })
+    assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).askedModel, null, 'not a deployment ID')
+    assert.equal((await read(on('claude-opus-5-5'), on('gateway/opus'))).askedModel, null)
+    // A gateway can report another name than the one it was asked for, and Claude Code would resume on that one.
+    const asked = (requestedModel: string, model: string) => turn('low', { requestedModel, message: { model } })
+    assert.deepEqual(await read(asked('my-gateway/opus', 'claude-opus-5-5')), { ...answered('my-gateway/opus'), modelRestored: false })
+    assert.deepEqual(await read(asked('claude-sonnet-4-5', 'claude-sonnet-4-5-20250929')), answered('claude-sonnet-4-5'))
+
+    // What a skill or `ultrathink` uses for one turn is not the session's.
+    const prompt = { type: 'user', sessionId: ID, promptSource: 'typed', message: { role: 'user', content: 'next' } }
+    const result = { type: 'user', sessionId: ID, message: { role: 'user', content: [{ type: 'tool_result', content: 'x' }] } }
+    const attached = (attachment: object) => ({ type: 'attachment', sessionId: ID, attachment })
+    const ultrathink = attached({ type: 'ultrathink_effort' })
+    const skill = (model?: string) => [{ type: 'user', sessionId: ID, message: { role: 'user', content: '<command-message>s</command-message>\n<command-name>/s</command-name>' } },
+      { type: 'user', sessionId: ID, isMeta: true, message: { role: 'user', content: [{ type: 'text', text: 'Skill text' }] } },
+      attached({ type: 'command_permissions', allowedTools: [], ...(model ? { model } : {}) })]
+    const opus = { message: { model: 'claude-opus-5-5' } }
+    const haiku = { attributionSkill: 's', message: { model: 'claude-haiku-5-5' } }
+    assert.equal((await read(turn('low'), ...skill(), turn('max', { attributionSkill: 's' }))).effort, 'low')
+    assert.equal((await read(...skill(), turn('max', { attributionSkill: 's' }))).effort, null, 'the saved effort stands')
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'), result, ...sonnet, turn('xhigh'))).effort, 'low')
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'), prompt, turn('high'))).effort, 'high')
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'), ...skill(), prompt, turn('high'))).effort, 'high')
+    // Claude Code would resume on the skill's model. It neither replaces the session's own nor uses up a choice.
+    const skilled = { ...answered('claude-opus-5-5'), modelRestored: false }
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', haiku)), skilled)
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', haiku), prompt, turn('low', opus)), answered('claude-opus-5-5'))
+    assert.deepEqual(await read(...skill('claude-haiku-5-5'), turn('low', haiku)), { ...nothing, modelRestored: false })
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), turn('low', { ...opus, attributionSkill: 's' })), answered('claude-opus-5-5'), 'a skill the model calls keeps the session model')
+    for (const model of ['claude-haiku-5-5', 'claude-opus-5-5']) {
+      assert.deepEqual(await read(turn('low', opus), ...sonnet, ...skill(model), turn('max', { attributionSkill: 's', message: { model } })),
+        { ...nothing, effort: 'low', model: 'sonnet', modelRestored: false })
+    }
+    // Compacting within a turn does not end it.
+    assert.equal((await read(turn('low'), prompt, ultrathink, turn('xhigh'),
+      { type: 'user', sessionId: ID, isCompactSummary: true, message: { role: 'user', content: 'Summary' } }, turn('xhigh'))).effort, 'low')
+    await read(on('claude-opus-5-5'), ...skill('claude-haiku-5-5'), turn('low', haiku))
+    assert.equal((await claudeSessionSelection(ID, { ...env, CLAUDE_CODE_USE_BEDROCK: '1' })).model, null, 'the saved model stands')
+
+    // The session's own model is recorded with its first turn, even when a skill answers it.
+    const session = (modelId: string) => attached({ type: 'model', identity: { modelId, marketingName: null } })
+    assert.deepEqual(await read(session('claude-sonnet-5-5'), ...skill('claude-haiku-5-5'), turn('max', haiku)), { ...nothing, askedModel: 'claude-sonnet-5-5', modelRestored: false })
+    assert.deepEqual(await storedOtherCliConfig('claude', {}, ID, env), { model: 'claude-sonnet-5-5' }, 'nothing saved: never the skill\'s model')
+    assert.deepEqual(await read(session('claude-opus-5-5'), on('claude-opus-5-5'), session('claude-sonnet-5-5'), ...skill('claude-haiku-5-5'), turn('max', haiku)),
+      { ...answered('claude-sonnet-5-5'), modelRestored: false }, 'a change that only this records')
+    assert.deepEqual(await read(session('claude-opus-5-5'), on('claude-opus-5-5')), answered('claude-opus-5-5'))
+    const behind = { requestedModel: 'my-gateway/haiku', attributionSkill: 's', message: { model: 'claude-haiku-5-5' } }
+    assert.deepEqual(await read(on('claude-opus-5-5'), ...skill('my-gateway/haiku'), turn('low', behind)), skilled)
+
+    // Ultracode is recorded with the next turn too, however it was turned on or off.
+    const ultraOn = attached({ type: 'ultra_effort_enter', reminderType: 'full' })
+    const ultraOff = attached({ type: 'ultra_effort_exit' })
+    assert.equal((await read(prompt, ultraOn, turn('xhigh'))).ultracode, 'on')
+    assert.equal((await read(prompt, ultraOn, turn('xhigh'), prompt, ultraOff, turn('xhigh'))).ultracode, 'off')
+
+    // A cancelled choice does not name the next one, and text typed as a prompt names none.
+    assert.equal((await read(typed('sonnet'), typed(''), printed('Set model to `Haiku 5.5`' + saved))).model, 'claude-haiku-5-5')
+    assert.equal((await read({ ...typed('sonnet'), promptSource: 'typed' }, printed('Set model to `Haiku 5.5`' + saved))).model, 'claude-haiku-5-5')
+
+    // Text in a prompt, another command's output, or another session's is not a change.
+    for (const record of [
+      printed(LOW, { promptSource: 'typed', permissionMode: 'default' }),
+      { type: 'user', sessionId: ID, message: { role: 'user', content: `Why does it say ${wrap(LOW)}?` } },
+      { type: 'user', sessionId: ID, message: { role: 'user', content: [{ type: 'text', text: wrap(LOW) }] } },
+      ran('context', LOW), ran('effort', LOW, { sessionId: OTHER_ID }), ran('effort', LOW, { isSidechain: true }),
+    ]) assert.deepEqual(await read(turn('high'), record), { ...nothing, effort: 'high' }, JSON.stringify(record))
+
+    // Only the end of a long transcript is read, from the first whole line.
+    const filler = JSON.stringify({ type: 'attachment', sessionId: ID, text: 'x'.repeat(1024 * 1024) })
+    assert.equal((await read(turn('low'), filler, filler, turn('max'), filler, filler)).effort, 'max')
+    const long = [filler, filler, filler, filler, filler]
+    assert.equal((await read(turn('low'), ...long, turn('max'))).effort, 'max')
+    assert.equal((await read(turn('low'), ...long, turn('max', { attributionSkill: 's' }))).effort, 'low', 'more is read when the end is one long skill turn')
+    // What a turn uses is recorded at its start, which the end of the transcript may not have.
+    assert.equal((await read(turn('low'), prompt, ultrathink, ...long, turn('xhigh'))).effort, 'low')
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), ...long, turn('low', haiku)), skilled)
+    assert.deepEqual(await read(turn('low', opus), ...skill('claude-haiku-5-5'), ...long, turn('low', haiku), ran('effort', LOW)),
+      { ...skilled, ultracode: 'off' }, 'a known effort does not settle the model')
+    assert.equal((await read(prompt, turn('low'), ...long, prompt, turn('high'))).effort, 'high')
+    // A whole turn at `xhigh` does not say whether ultracode is on.
+    const off = ran('effort', 'Ultracode off. Effort stays xhigh.')
+    assert.deepEqual(await read(turn('xhigh'), off, ...long, prompt, turn('xhigh')), { ...nothing, effort: 'xhigh', ultracode: 'off' })
+
+    // What the launch gets.
+    const launch = (model: string, more: object = {}) => storedOtherCliConfig('claude', { approval: 'plan', model, reasoningEffort: 'high' }, ID, { ...env, ...more })
+    const plan = { approval: 'plan', reasoningEffort: 'low' }
+    await read(on('claude-opus-5-5'), ...sonnet)
+    assert.deepEqual(await launch('opus'), { ...plan, model: 'sonnet' }, 'restarted before the next turn')
+    await read(on('claude-opus-5-5'), ...sonnet, on('claude-sonnet-5-5'))
+    assert.deepEqual(await launch('opus'), plan)
+    assert.deepEqual(await launch('opus', { ANTHROPIC_MODEL: 'haiku' }), { ...plan, model: 'sonnet' })
+    for (const name of ['my-gateway/opus', '01-prod/opus', '@prod/claude-opus-5-5', 'a name with spaces']) {
+      await read(asked(name, 'claude-opus-5-5'))
+      assert.deepEqual(await launch(name), { ...plan, model: name })
+    }
+    // Plan mode answers on another model than the rest of the session.
+    for (const turns of [[on('claude-sonnet-5-5')], [on('claude-sonnet-5-5'), on('claude-opus-5-5')], [on('claude-opus-5-5'), on('claude-sonnet-5-5')]]) {
+      await read(...turns)
+      assert.deepEqual(await launch('opusplan'), { ...plan, model: 'opusplan' })
+    }
+    await read(on('claude-sonnet-4-5-20250929'))
+    assert.deepEqual(await launch('claude-sonnet-4-5[1m]'), { ...plan, model: 'claude-sonnet-4-5[1m]' })
+    await read(on('claude-opus-4-8'), typed(''), printed('Set model to `Opus 4.8` for this session only with `low` effort'))
+    assert.deepEqual(await launch('claude-opus-4-8'), { ...plan, model: 'claude-opus-4-8' })
+    assert.deepEqual(await storedOtherCliConfig('codex', { approval: 'never', model: 'gpt-x' }, ID, env), { approval: 'never' })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('codexSessionCwd finds a rollout by id in any day folder and reads its first record only', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   try {
@@ -483,6 +672,157 @@ test('CodexSessionDiscovery takes the new session in the tab folder and nothing 
     assert.equal(await discovery.find(), ID)
     assert.deepEqual(claimed, [ID])
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+async function writeRollout(root: string, time: number, id: string, text: string): Promise<void> {
+  const folder = dayFolder(root, time)
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, `rollout-test-${id}.jsonl`), text)
+}
+
+test('a saved Codex session keeps its folder even when the full header is too large for discovery', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const root = join(home, 'sessions')
+  const now = Date.now()
+  const discovery = new CodexSessionDiscovery({ root, cwd: home, now: () => now, claim: () => true })
+  await discovery.ready()
+  const payload = { id: ID, cwd: home, base_instructions: { text: 'x'.repeat(270_000) } }
+  await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload }) + '\n')
+  assert.equal(await codexSessionCwd(ID, { CODEX_HOME: home }), home)
+  assert.equal(await discovery.check(), null)
+})
+
+test('Codex discovery waits for a complete header and never claims the guardian before its user', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const now = Date.now()
+  const candidates: string[] = []
+  const discovery = new CodexSessionDiscovery({
+    root, cwd: root, now: () => now,
+    mayClaim: async id => { candidates.push(id); return true },
+    claim: id => { assert.equal(id, ID); return true },
+  })
+  await discovery.ready()
+  const guardian = JSON.stringify({ type: 'session_meta', payload: {
+    cwd: root, id: OTHER_ID, base_instructions: 'x'.repeat(20_000),
+    session_id: ID, parent_thread_id: ID, source: { subagent: { other: 'guardian' } }, thread_source: 'guardian_review',
+  } })
+  await writeRollout(root, now, OTHER_ID, guardian.slice(0, 12_000))
+  assert.equal(await discovery.check(), null)
+  await writeRollout(root, now, OTHER_ID, guardian + '\n' + rollout(OTHER_ID, root))
+  assert.equal(await discovery.check(), null)
+  assert.deepEqual(candidates, [])
+  await writeRollout(root, now, ID, rollout(ID, root))
+  assert.equal(await discovery.check(), ID)
+  assert.deepEqual(candidates, [ID])
+})
+
+test('Codex discovery ignores an exec rollout even before a switch returns its ID', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const now = Date.now()
+  const discovery = new CodexSessionDiscovery({ root, cwd: root, claim: () => true })
+  await discovery.ready()
+  await writeRollout(root, now, ID, JSON.stringify({ type: 'session_meta', payload: { cwd: root, id: ID, source: 'exec' } }) + '\n')
+  assert.equal(await discovery.check(), null)
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, root))
+  assert.equal(await discovery.check(), OTHER_ID)
+})
+
+test('Codex polling finds a delayed first write in the launch folder without searching intervening days', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const cwd = join(root, 'project')
+  const day = (date: number) => new Date(2026, 11, date, 12).getTime()
+  let now = day(15)
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, cwd))
+  let polls = 0
+  const discovery = new CodexSessionDiscovery({
+    root, cwd, now: () => now, claim: () => true,
+    sleep: async () => {
+      now = day(20)
+      polls++
+      assert.ok(polls <= 2, 'the second poll should find the completed header')
+      await writeRollout(root, day(15), ID, polls === 1 ? '{"type":' : rollout(ID, cwd))
+    },
+  })
+  await discovery.ready()
+  for (const date of [12, 17]) await writeRollout(root, day(date), OTHER_ID, rollout(OTHER_ID, cwd))
+  assert.equal(await discovery.find(), ID)
+  assert.equal(polls, 2)
+})
+
+test('Codex discovery prefers the launch date and still checks the current date after rejection', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const start = new Date(2026, 11, 30, 12).getTime()
+  let now = start
+  const options = { root, cwd: root, now: () => now, claim: () => true }
+  const discovery = new CodexSessionDiscovery(options)
+  await discovery.ready()
+  now = new Date(2027, 0, 5, 12).getTime()
+  await writeRollout(root, now, OTHER_ID, rollout(OTHER_ID, root))
+  await writeRollout(root, start, ID, rollout(ID, root))
+  assert.equal(await discovery.check(), ID)
+  discovery.reject(ID)
+  assert.equal(await discovery.check(), OTHER_ID)
+
+  // Even an empty pre-spawn snapshot must prevent a replacement WSL worker from taking a new one.
+  const restored = new CodexSessionDiscovery({ ...options, before: discovery.snapshotEntries() })
+  assert.equal(await restored.check(), OTHER_ID)
+})
+
+test('overlapping Codex scans inspect a pending fork once per pass and share claims across tabs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  let now = new Date(2026, 11, 15, 12).getTime()
+  const launch = now
+  const taken = new Set<string>()
+  let checks = 0
+  const options = {
+    root, cwd: root, now: () => now,
+    claim: (id: string) => {
+      if (taken.has(id)) return false
+      taken.add(id)
+      return true
+    },
+  }
+  const first = new CodexSessionDiscovery({ ...options, skipFork: () => { checks++; return true } })
+  await first.ready()
+  now = new Date(2026, 11, 16, 12).getTime()
+  const second = new CodexSessionDiscovery({ ...options, skipFork: () => true })
+  await second.ready()
+  const pending = JSON.stringify({ type: 'session_meta', payload: { cwd: root, forked_from_id: ID } })
+  await writeRollout(root, launch, OTHER_ID, pending + '\n')
+  assert.equal(await first.check(), null)
+  assert.equal(checks, 1)
+  now = new Date(2026, 11, 20, 12).getTime()
+  await writeRollout(root, launch, ID, rollout(ID, root))
+  assert.equal(await second.check(), ID, 'the first claimant wins even when the other tab launched earlier')
+  assert.equal(await first.check(), null, 'the other tab already claimed this ID')
+})
+
+test('Codex launch windows include the next calendar day across daylight saving changes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  const previous = process.env.TZ
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+    return rm(root, { recursive: true, force: true })
+  })
+  process.env.TZ = 'America/Chicago'
+  for (const start of [new Date(2026, 2, 7, 23, 30), new Date(2026, 10, 1, 0, 30)]) {
+    let now = start.getTime()
+    const adjacent = new Date(2026, start.getMonth(), start.getDate() + 1, 12).getTime()
+    await writeRollout(root, adjacent, OTHER_ID, rollout(OTHER_ID, root))
+    const discovery = new CodexSessionDiscovery({ root, cwd: root, now: () => now, claim: () => true })
+    await discovery.ready()
+    now = new Date(2026, start.getMonth(), start.getDate() + 5).getTime()
+    assert.equal(await discovery.check(), null)
+    await writeRollout(root, adjacent, ID, rollout(ID, root))
+    assert.equal(await discovery.check(), ID)
+  }
 })
 
 test('a final Codex rollout check claims a newly written conversation only once', async () => {
@@ -616,19 +956,13 @@ test('CodexSessionDiscovery leaves a session another tab already has, and stops 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('newSessionOptions carries another CLI, and a local project refuses a new worktree for it', () => {
+test('newSessionOptions carries the selected CLI and worktree', () => {
   assert.deepEqual(newSessionOptions({ cli: 'claude' }), { cli: 'claude' })
   assert.deepEqual(newSessionOptions({ cli: 'codex', worktreePath: 'D:\\repo.worktrees\\a' }), { cli: 'codex', worktreePath: 'D:\\repo.worktrees\\a' })
   assert.deepEqual(newSessionOptions({ cli: 'antigravity', worktreePath: 'D:\\repo.worktrees\\a' }), { cli: 'antigravity', worktreePath: 'D:\\repo.worktrees\\a' })
   assert.deepEqual(newSessionOptions({ cli: 'copilot', worktree: true }), { worktree: true })
   assert.throws(() => newSessionOptions({ cli: 'bash' }), /Invalid session options/)
-  // The request is well formed: a WSL project makes the worktree a workspace of its own for any CLI. A local project refuses it.
-  for (const cli of ['claude', 'codex', 'antigravity']) {
-    const choices = newSessionOptions({ cli, worktree: true })
-    assert.deepEqual(choices, { cli, worktree: true })
-    assert.throws(() => assertLocalSessionOptions(choices), /Invalid session options/)
-  }
-  assert.doesNotThrow(() => assertLocalSessionOptions(newSessionOptions({ cli: 'codex', worktreePath: 'D:\\repo.worktrees\\a' })))
+  assert.deepEqual(newSessionOptions({ cli: 'codex', worktree: true }), { cli: 'codex', worktree: true })
 })
 
 test('a tab keeps the CLI it runs', () => {
@@ -659,6 +993,26 @@ test('codexAcceptsMcpOverride asks Codex itself, in the tab folder, whether the 
   assert.deepEqual(calls, [{ argv: ['C:/codex/codex.exe', ...override, 'mcp', 'get', 'copilot-meeting'], cwd: 'D:/repo' }])
   // A stdio entry of the person's own plus a url: "failed to load bootstrap configuration", so the tab keeps that entry.
   assert.equal(await codexAcceptsMcpOverride(launch, override, 'copilot-meeting', 'D:/repo', { env: {}, execFile: async () => { throw Object.assign(new Error('exit 1'), { stderr: 'url is not supported for stdio' }) } }), false)
+})
+
+test('issue delivery requires an enabled Codex meeting endpoint and host tools in the launch folder', async () => {
+  const launch = { command: 'codex', prefixArgs: [], pathAdditions: [] }
+  const name = 'copilot-meeting'
+  const url = 'http://127.0.0.1:1/mcp?tab=x'
+  const overrides = ['-c', 'mcp_servers.' + name + '.url=' + url]
+  const config = { name, enabled: true, transport: { type: 'streamable_http', url } }
+  const probe = (output: unknown) => codexAcceptsMcpOverride(launch, overrides, name, 'D:/repo', {
+    env: {}, requiredMeetingUrl: url, execFile: async (_, args, options) => {
+      assert.deepEqual(args, [...overrides, 'mcp', 'get', name, '--json'])
+      assert.equal(options.cwd, 'D:/repo')
+      if (output instanceof Error) throw output
+      return { stdout: JSON.stringify(output), stderr: '' }
+    },
+  })
+  assert.equal(await probe(config), true)
+  for (const incompatible of [{ ...config, enabled: false }, new Error('url is not supported for stdio'),
+    { ...config, transport: { ...config.transport, url: url + 'y' } }, { ...config, disabled_tools: ['meeting_start'] },
+    { ...config, enabled_tools: ['meeting_start'] }, null]) assert.equal(await probe(incompatible), false)
 })
 
 function writeAntigravitySummary(

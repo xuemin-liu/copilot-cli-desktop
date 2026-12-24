@@ -10,6 +10,17 @@ import { DEFAULT_MAX_SESSION_TABS, MAX_TEMP_REVIEWER_TABS } from './session-tab-
 export const MAX_SESSION_TABS = DEFAULT_MAX_SESSION_TABS
 export { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
 
+type WorktreeTab = Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>
+
+/** Shared by close confirmation and cleanup. Copilot can inherit launchWorktree even with an existing path.
+ * A pre-created delivery checkout, like a new other-CLI checkout, records its path and explicit ownership. */
+export function ownedSessionWorktree(tab: WorktreeTab): string | undefined {
+  if (tab.sideChat || tab.remote) return
+  if (tab.ownsLaunchWorktree) return tab.launchWorktreePath
+  if (tab.cli) return
+  return tab.launchWorktree && !tab.launchWorktreePath ? tab.worktree?.path : undefined
+}
+
 export interface TabsState {
   tabs: DesktopSessionTab[]
   activeTabId: string | null
@@ -20,6 +31,8 @@ export const EMPTY_TABS_STATE: TabsState = { tabs: [], activeTabId: null }
 export interface NewTabInput {
   wslDistro?: string
   wslSkills?: NonNullable<DesktopSessionTab['wslSkills']>
+  /** The Linux worktree a WSL tab runs in, instead of its workspace's folder. Kept only with `wslDistro`. */
+  wslWorktree?: NonNullable<DesktopSessionTab['wslWorktree']>
   id: string
   title: string
   cli?: OtherCli
@@ -48,6 +61,9 @@ export interface NewTabInput {
   moveOnResume?: boolean
   launchWorktree?: boolean
   launchWorktreePath?: string
+  ownsLaunchWorktree?: true
+  /** Interactive issue delivery consumes a project slot while its process is live. */
+  issueDelivery?: boolean
   privateOverrides?: boolean
   tempReviewer?: TempReviewerTabInfo
   reviewer?: true
@@ -100,6 +116,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     title: input.title,
     ...(input.wslDistro ? { wslDistro: input.wslDistro } : {}),
     ...(input.wslDistro && input.wslSkills ? { wslSkills: input.wslSkills } : {}),
+    ...(input.wslDistro && input.wslWorktree ? { wslWorktree: input.wslWorktree } : {}),
     ...(input.cli ? { cli: input.cli } : {}),
     ...(input.otherCliConfig ? { otherCliConfig: input.otherCliConfig } : {}),
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),
@@ -120,6 +137,8 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
     ...(input.launchWorktree !== undefined ? { launchWorktree: input.launchWorktree } : {}),
     ...(input.launchWorktreePath ? { launchWorktreePath: input.launchWorktreePath } : {}),
+    ...(input.issueDelivery!==undefined && !input.sideChat && input.launchWorktreePath ? { issueDelivery: input.issueDelivery } : {}),
+    ...(input.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const } : {}),
     ...(input.privateOverrides ? { privateOverrides: true as const } : {}),
     ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),
     ...(input.renamePending ? { renamePending: true as const } : {}),

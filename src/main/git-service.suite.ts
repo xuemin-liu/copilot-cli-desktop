@@ -17,6 +17,10 @@ import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
 import { GitCancelledError, GitService, GitStaleError, STATUS_TOO_LARGE_MESSAGE, isIndexLockFailure } from './git-service.js'
 import { discoverRepos } from './git-discovery.js'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
+import { sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { WslRecovery } from './wsl-recovery.js'
+import { MAX_WSL_SESSION_WORKTREES, validSessionWorktrees } from './wsl-protocol.js'
 import type { GitServiceOptions } from './git-service.js'
 import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import type { GitConfirmRequest, GitProjectView, GitRepoStatusView } from './git-types.js'
@@ -853,6 +857,95 @@ shardedTest('a commit with nothing staged, an empty message or unresolved confli
   assert.equal(h.fixture.plain(h.project, 'rev-list', '--count', 'HEAD').trim(), '1')
 })
 
+function resolvedOurs(f: GitFixture, project: string): void {
+  committed(f, project, { 'a.txt': 'base\n' })
+  f.plain(project, 'switch', '-c', 'side')
+  writeFileSync(join(project, 'a.txt'), 'side\n')
+  f.plain(project, 'commit', '-qam', 'side')
+  f.plain(project, 'switch', 'main')
+  writeFileSync(join(project, 'a.txt'), 'main\n')
+  f.plain(project, 'commit', '-qam', 'main')
+  assert.throws(() => f.plain(project, 'merge', 'side'))
+  f.plain(project, 'checkout', '--ours', 'a.txt')
+  f.plain(project, 'add', 'a.txt')
+}
+
+shardedTest('a resolved merge can keep our entire tree and still commit both parents after hook approval', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    resolvedOurs(f, project)
+    hookFile(project, 'pre-commit', 'exit 0')
+  })
+  const { repoId, status } = await open(h)
+  const before = await status()
+  assert.equal(before.totalEntries, 0)
+  assert.equal(before.summary.merging, true)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  const ours = git('rev-parse', 'HEAD')
+  const theirs = git('rev-parse', 'side')
+  const expected = { branch: 'main', headOid: ours }
+  const commit = (hash: string | null) => h.service.commit(SUBSCRIBER, PROFILE, repoId, 'merge side', before.generation, hash, null, expected)
+  const ask = await commit(null)
+  assert.equal(ask.reason, 'hooks-need-approval')
+  assert.ok(ask.hooksHash)
+  await assert.rejects(h.service.amend(SUBSCRIBER, PROFILE, repoId, 'amend', before.generation, ask.hooksHash, expected), /Finish the Git operation/)
+  await assert.rejects(h.service.commitSelected(SUBSCRIBER, PROFILE, repoId, ['stale'], 'selected', before.generation, ask.hooksHash, expected), /Finish the Git operation/)
+  assert.equal((await commit(null)).reason, 'hooks-need-approval')
+  const done = await commit(ask.hooksHash)
+  assert.ok(done.ok, done.message)
+  assert.equal(git('log', '-1', '--format=%P'), ours + ' ' + theirs)
+  assert.equal(git('rev-parse', 'HEAD^{tree}'), git('rev-parse', 'HEAD~1^{tree}'))
+  assert.equal(done.status?.summary.merging, false)
+  assert.notEqual(done.status?.generation, before.generation)
+  assert.equal((await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'empty', done.status!.generation, null)).reason, 'nothing-staged')
+})
+
+shardedTest('a resolved merge refuses a hidden gitlink even when Git is configured to ignore submodules', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    resolvedOurs(f, project)
+    f.plain(project, 'config', 'diff.ignoreSubmodules', 'all')
+    f.plain(project, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},sub`)
+  })
+  const { repoId, status } = await open(h)
+  const before = await status()
+  assert.equal(before.totalEntries, 0)
+  assert.equal(before.summary.merging, true)
+  const result = await h.service.commit(SUBSCRIBER, PROFILE, repoId, 'merge', before.generation, null)
+  assert.equal(result.reason, 'hidden-staged')
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), before.summary.headOid)
+  assert.ok(existsSync(join(h.project, '.git', 'MERGE_HEAD')))
+})
+
+for (const change of ['started', 'aborted', 'replaced', 'first parent moved']) {
+  shardedTest('merge state changed during the index lock wait: ' + change, { skip }, async t => {
+    const h = await harness(t, (f, project) => {
+      resolvedOurs(f, project)
+      if (change === 'started') {
+        f.plain(project, 'merge', '--abort')
+        writeFileSync(join(project, 'new.txt'), 'staged')
+        f.plain(project, 'add', '.')
+      }
+    }, { lockWaitMs: 5000, lockPollMs: 100 })
+    const { repoId, status } = await open(h)
+    const seen = await status()
+    const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+    const marker = join(h.project, '.git', 'MERGE_HEAD')
+    const lock = join(h.project, '.git', 'index.lock')
+    let head = git('rev-parse', 'HEAD')
+    writeFileSync(lock, '')
+    h.whenCommitBlocked(() => {
+      if (change === 'first parent moved') {
+        head = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'same tree')
+        git('update-ref', 'HEAD', head)
+      } else if (change === 'aborted') rmSync(marker)
+      else writeFileSync(marker, git('rev-parse', change === 'started' ? 'side' : 'HEAD~1') + '\n')
+      rmSync(lock)
+    })
+    await assert.rejects(h.service.commit(SUBSCRIBER, PROFILE, repoId, 'msg', seen.generation, null), GitStaleError)
+    assert.equal(git('rev-parse', 'HEAD'), head)
+    assert.notEqual((await status()).generation, seen.generation)
+  })
+}
+
 shardedTest('unresolved conflicts block a commit', { skip }, async (t) => {
   const h = await harness(t, (f, project) => {
     committed(f, project, { 'a.txt': 'base\n' })
@@ -923,6 +1016,32 @@ const hookFile = (project: string, name: string, body: string): void => {
   mkdirSync(join(project, '.git', 'hooks'), { recursive: true })
   writeFileSync(join(project, '.git', 'hooks', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
 }
+
+shardedTest('configured hooks need trust and commit approval and stay off during staging', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'one\n' })
+    writeFileSync(join(project, 'a.txt'), 'edited\n')
+    f.plain(project, 'config', 'hook.Check.event', 'post-index-change')
+    f.plain(project, 'config', '--add', 'hook.Check.event', 'pre-commit')
+    f.plain(project, 'config', 'hook.Check.command', 'echo ran >> marker')
+  })
+  const marker = join(h.project, 'marker')
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  assert.equal(repo.state, 'needs-review')
+  assert.equal(repoAt(await h.service.trust(SUBSCRIBER, PROFILE, repo.id, repo.configHash!), '.')?.state, 'ready')
+  const status = () => h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const before = await status()
+  const staged = await h.service.stage(SUBSCRIBER, PROFILE, repo.id, [idOf(before, 'a.txt')], before.generation)
+  assert.ok(staged.ok)
+  const current = await status()
+  const asked = await h.service.commit(SUBSCRIBER, PROFILE, repo.id, 'first', current.generation, null)
+  assert.equal(asked.reason, 'hooks-need-approval')
+  assert.deepEqual(asked.hooks, ['post-index-change (configured "Check")', 'pre-commit (configured "Check")'])
+  assert.equal(existsSync(marker), false)
+  const approved = await h.service.commit(SUBSCRIBER, PROFILE, repo.id, 'first', current.generation, asked.hooksHash)
+  assert.ok(approved.ok, approved.message)
+  if (git && (git.version.major > 2 || git.version.minor >= 54)) assert.ok(existsSync(marker))
+})
 
 shardedTest('hooks a commit would run need approval of their exact contents, once per change', { skip }, async (t) => {
   const marker = join(tmpdir(), `git-hook-${process.pid}.marker`)
@@ -2709,6 +2828,28 @@ shardedTest('an amend runs the repository\'s hooks, including post-rewrite, only
   assert.deepEqual(readFileSync(marker, 'utf8').split(/\r?\n/).filter(Boolean).sort(), ['post-rewrite', 'pre-commit'])
 })
 
+shardedTest('an amend approval cannot follow a branch switch at the same commit before refresh', { skip }, async (t) => {
+  const h = await withTwoCommits(t, (_f, project) => hookFile(project, 'pre-commit', 'exit 0'))
+  const { repoId, status } = await open(h)
+  const { generation } = await status()
+  const shown = headOf(h) as { branch: string; headOid: string }
+  const asked = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'amended', generation, null, shown)
+  assert.equal(asked.reason, 'hooks-need-approval')
+  h.fixture.plain(h.project, 'switch', '-q', '-c', 'other')
+  await assert.rejects(h.service.amend(SUBSCRIBER, PROFILE, repoId, 'amended', generation, asked.hooksHash, shown), GitStaleError)
+  assert.equal(localHead(h), shown.headOid)
+})
+
+shardedTest('Amend reads the message and publication of one commit even when HEAD changes between reads', { skip }, async (t) => {
+  const h = await withOrigin(t)
+  const { repoId } = await open(h)
+  const original = localHead(h)
+  h.afterCommand(run => run.args[0] === 'rev-list' && run.args.includes('--parents'), () => commitFile(h.fixture, h.project, 'later.txt', 'later'))
+  const info = await h.service.getHeadCommit(SUBSCRIBER, PROFILE, repoId)
+  assert.notEqual(localHead(h), original)
+  assert.deepEqual([info.oid, info.message, info.publishedTo], [original, 'init', ['origin/main']])
+})
+
 shardedTest('the last commit is described for the Amend control: its message, whether it is a merge, and where it is published', { skip }, async (t) => {
   const h = await withOrigin(t)
   const { repoId } = await open(h)
@@ -2934,6 +3075,460 @@ shardedTest('a folder a session reports is listed as a worktree repository of th
   h.fixture.plain(h.project, 'worktree', 'remove', '--force', worktree)
   const removed = await h.service.rescan(SUBSCRIBER, PROFILE)
   assert.deepEqual(removed.repos.map(repo => repo.kind), ['project'])
+})
+
+shardedTest('a WSL workspace\'s panel lists a session worktree when the workspace is a folder inside its repository or itself a linked worktree', { skip }, async (t) => {
+  for (const shape of ['subfolder', 'linked worktree'] as const) {
+    let reported: string[] = []
+    let workspace = ''
+    const h = await harness(t, (f, project) => {
+      f.plain(project, 'init', '-q')
+      mkdirSync(join(project, 'packages', 'app'), { recursive: true })
+      writeFileSync(join(project, 'packages', 'app', 'a.txt'), 'one\n')
+      f.plain(project, 'add', '.')
+      f.plain(project, 'commit', '-q', '-m', 'init')
+    }, {
+      resolveProject: (profileId) => profileId === PROFILE ? workspace : null,
+      sessionWorktrees: () => reported,
+      // As the Linux worker sets it up: ownership is decided from the workspace's folder, for exactly the listed folders.
+      sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    })
+    mkdirSync(join(h.fixture.root, 'project.worktrees'))
+    const beside = realpathSync.native(join(h.fixture.root, 'project.worktrees'))
+    const task = join(beside, 'task')
+    const other = join(beside, 'other')
+    h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+    h.fixture.plain(h.project, 'worktree', 'add', '-q', other, '-b', 'other')
+    if (shape === 'subfolder') workspace = join(realpathSync.native(h.project), 'packages', 'app')
+    else {
+      workspace = join(beside, 'workspace')
+      h.fixture.plain(h.project, 'worktree', 'add', '-q', workspace, '-b', 'workspace')
+    }
+    const first = await h.service.subscribe(SUBSCRIBER, PROFILE)
+    assert.equal(first.repos.some(repo => repo.kind === 'worktree'), false, `${shape}: nothing listed yet`)
+    const kinds = first.repos.map(repo => repo.kind).sort()
+
+    // The host lists the worktree a session runs in, a folder that is no worktree, and one outside the repository.
+    const outside = h.fixture.repo('outside-' + (shape === 'subfolder' ? 'a' : 'b'))
+    reported = [task, join(h.fixture.root, 'nowhere'), outside]
+    const listed = await h.service.rescan(SUBSCRIBER, PROFILE)
+    const linked = listed.repos.filter(repo => repo.kind === 'worktree')
+    assert.equal(linked.length, 1, `${shape}: only the worktree of the workspace's repository`)
+    assert.equal(linked[0]!.relativePath, task)
+    assert.equal(linked[0]!.branch, 'task')
+    assert.deepEqual(listed.repos.filter(repo => repo.kind !== 'worktree').map(repo => repo.kind).sort(), kinds, `${shape}: the workspace's own entries are unchanged`)
+    writeFileSync(join(task, 'b.txt'), 'two\n')
+    assert.deepEqual((await h.service.getStatus(SUBSCRIBER, PROFILE, linked[0]!.id)).untracked.map(entry => entry.path), ['b.txt'])
+    // A worktree that exists but that no session runs in is not listed.
+    assert.equal(listed.repos.some(repo => repo.relativePath === other), false)
+
+    // The last tab there closed and the panel has not refreshed yet: the entry it still shows is refused before Git runs.
+    reported = []
+    const before = h.runs.length
+    await assert.rejects(h.service.getStatus(SUBSCRIBER, PROFILE, linked[0]!.id), /no longer a worktree of its repository|This repository is not available|no longer in this project/)
+    assert.equal(h.runs.slice(before).some(run => run.cwd === task), false, `${shape}: no Git command ran in the dropped worktree`)
+    assert.equal((await h.service.rescan(SUBSCRIBER, PROFILE)).repos.some(repo => repo.kind === 'worktree'), false)
+
+    // Listed again, then the folder is replaced by a link to the sibling worktree: Git's files answer with the sibling,
+    // which is not the folder that was listed, so it is refused at the gate and dropped at the next refresh.
+    reported = [task]
+    const again = (await h.service.rescan(SUBSCRIBER, PROFILE)).repos.find(repo => repo.kind === 'worktree')
+    assert.ok(again, `${shape}: listed again`)
+    renameSync(task, task + '-moved')
+    folderLink(task, other)
+    const mid = h.runs.length
+    await assert.rejects(h.service.getStatus(SUBSCRIBER, PROFILE, again.id), /no longer a worktree of its repository|This repository is not available|no longer in this project|\.git entry/)
+    assert.equal(h.runs.slice(mid).some(run => run.cwd === task), false, `${shape}: no Git command ran through the link`)
+    assert.equal((await h.service.rescan(SUBSCRIBER, PROFILE)).repos.some(repo => repo.kind === 'worktree'), false, `${shape}: a link to another worktree is not listed`)
+    rmSync(task, { recursive: true, force: true })
+  }
+})
+
+shardedTest('staging in a WSL session worktree stops when its last session closes while Git waits for the index lock', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n' }), {
+    lockWaitMs: 5_000, lockPollMs: 100,
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+  })
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  writeFileSync(join(task, 'new.txt'), 'n\n')
+  reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  assert.equal(repo.relativePath, task)
+  const status = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const entry = status.untracked.find(item => item.path === 'new.txt')!
+  // Another process holds the worktree's index. The first attempt fails on it, and the tab closes before the next one.
+  const lock = join(workspace, '.git', 'worktrees', 'task', 'index.lock')
+  writeFileSync(lock, '')
+  const attempts = () => h.runs.filter(run => run.kind === 'write' && run.cwd === task).length
+  h.afterCommand(run => run.kind === 'write' && run.cwd === task, () => { reported = []; rmSync(lock, { force: true }) })
+  await assert.rejects(h.service.stage(SUBSCRIBER, PROFILE, repo.id, [entry.id], status.generation), /no longer a worktree of its repository|This repository is not available|no longer in this project/)
+  assert.equal(attempts(), 1, 'no second attempt ran in the dropped worktree')
+  assert.equal(h.fixture.plain(task, 'diff', '--cached', '--name-only').trim(), '', 'nothing was staged')
+})
+
+/**
+ * A WSL workspace's panel with one linked worktree that a session runs in, as the Linux worker sets it up. `prepare` changes
+ * files in the worktree before the panel opens. `close` is the worktree's last tab closing: the folder leaves the list.
+ */
+async function sessionWorktreePanel(t: test.TestContext, files: Record<string, string>, prepare: (task: string, f: GitFixture) => void, extra: Partial<GitServiceOptions> = {}) {
+  const state = { reported: [] as string[], workspace: '' }
+  const h = await harness(t, (f, project) => committed(f, project, files), {
+    sessionWorktrees: () => state.reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(state.workspace, () => state.reported)(folder),
+    ...extra,
+  })
+  state.workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  prepare(task, h.fixture)
+  state.reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  assert.equal(repo.relativePath, task)
+  const inTask = (run: GitRunOptions): boolean => run.cwd === task
+  return {
+    h, task, repoId: repo.id, configHash: repo.configHash, inTask,
+    close: () => { state.reported = [] },
+    listed: () => state.reported,
+    workspace: () => state.workspace,
+    status: () => h.service.getStatus(SUBSCRIBER, PROFILE, repo.id),
+    git: (...args: string[]) => h.fixture.plain(task, ...args).trim(),
+  }
+}
+
+/** What a write that must not happen answered: its refusal, whether it came as a result or as an error. */
+async function refusal(write: () => Promise<{ ok: boolean; message: string }>): Promise<string> {
+  try {
+    const result = await write()
+    assert.equal(result.ok, false, `the write went through: ${result.message}`)
+    return result.message
+  } catch (error) {
+    if (error instanceof assert.AssertionError) throw error
+    return (error as Error).message
+  }
+}
+
+for (const operation of ['stage', 'unstage'] as const) {
+  shardedTest(`${operation === 'stage' ? 'staging' : 'unstaging'} in a WSL session worktree stops when its last session closes during the last settings check`, { skip }, async (t) => {
+    const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, (task, f) => {
+      writeFileSync(join(task, 'f0.txt'), '0\n')
+      writeFileSync(join(task, 'f1.txt'), '1\n')
+      if (operation === 'unstage') f.plain(task, 'add', '.')
+    })
+    const { h, repoId } = panel
+    const change = (ids: string[], generation: number) => h.service[operation](SUBSCRIBER, PROFILE, repoId, ids, generation)
+    const staged = () => panel.git('diff', '--cached', '--name-only').split('\n').filter(Boolean).sort()
+
+    // While the session stays open the write goes through.
+    const first = await panel.status()
+    const done = await change([idOf(first, 'f0.txt')], first.generation)
+    assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
+    assert.deepEqual(staged(), operation === 'stage' ? ['f0.txt'] : ['f1.txt'])
+
+    // The index is not locked, so there is one attempt. Its settings check is the one that follows the worktree's fresh
+    // status read, and the tab closes while that check reads the repository's config: after the folder was last found
+    // to be owned. A worktree's settings are its repository's, so that read does not run in the worktree's folder.
+    const current = await panel.status()
+    let refreshed = false
+    let closed = false
+    h.afterCommand(run => {
+      if (panel.inTask(run) && run.args.includes('status')) refreshed = true
+      return refreshed && run.args.includes('extensions.worktreeConfig')
+    }, () => { closed = true; panel.close() })
+    const writes = h.runs.filter(run => run.kind === 'write' && panel.inTask(run)).length
+    assert.match(await refusal(() => change([idOf(current, 'f1.txt')], current.generation)), /no longer a worktree of its repository/)
+    assert.equal(closed, true, 'the tab closed during the settings check')
+    assert.equal(h.runs.filter(run => run.kind === 'write' && panel.inTask(run)).length, writes, 'Git was not asked to write')
+    assert.deepEqual(staged(), operation === 'stage' ? ['f0.txt'] : ['f1.txt'], 'the index is as it was')
+  })
+}
+
+for (const mode of ['whole', 'selected'] as const) {
+  shardedTest(`a ${mode === 'selected' ? 'commit of selected files' : 'commit'} in a WSL session worktree stops when its last session closes during the last checks`, { skip }, async (t) => {
+    const marker = join(tmpdir(), `git-hook-session-worktree-${mode}-${process.pid}.marker`)
+    rmSync(marker, { force: true })
+    t.after(() => rmSync(marker, { force: true }))
+    const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n', 'b.txt': 'bee\n' }, (task, f) => {
+      writeFileSync(join(task, 'a.txt'), 'two\n')
+      f.plain(task, 'add', 'a.txt')
+      writeFileSync(join(task, 'b.txt'), 'buzz\n')
+    })
+    const { h, repoId } = panel
+    // A linked worktree runs the hooks of the repository it belongs to.
+    hookFile(h.project, 'pre-commit', `echo ran >> "${shellPath(marker)}"`)
+    const isStagedRead = (run: GitRunOptions): boolean => panel.inTask(run) && run.args.includes('--cached') && run.args.includes('--raw')
+    const commit = async (path: string, hash: string | null) => {
+      const current = await panel.status()
+      return mode === 'whole'
+        ? h.service.commit(SUBSCRIBER, PROFILE, repoId, `change ${path}`, current.generation, hash)
+        : h.service.commitSelected(SUBSCRIBER, PROFILE, repoId, [idOf(current, path)], `change ${path}`, current.generation, hash, { branch: current.summary.branch, headOid: current.summary.headOid })
+    }
+
+    // While the session stays open: the hook is approved once, runs, and the commit is made.
+    const asked = await commit('a.txt', null)
+    assert.deepEqual([asked.ok, asked.reason], [false, 'hooks-need-approval'], asked.message)
+    const from = h.runs.length
+    const made = await commit('a.txt', asked.hooksHash)
+    assert.equal(made.ok, true, `${made.reason}: ${made.message}`)
+    assert.equal(existsSync(marker), true, 'the approved hook ran')
+    // How often the staged contents are read before Git is started: the last of these reads is the last check of all.
+    const reads = h.runs.slice(from, h.runs.findIndex((run, index) => index >= from && run.kind === 'write' && run.args.includes('commit'))).filter(isStagedRead).length
+    assert.ok(reads >= 2, `the staged contents are read again before the commit: ${reads}`)
+    rmSync(marker, { force: true })
+
+    const next = await panel.status()
+    const stagedNext = await h.service.stage(SUBSCRIBER, PROFILE, repoId, [idOf(next, 'b.txt')], next.generation)
+    assert.equal(stagedNext.ok, true, stagedNext.message)
+    const head = panel.git('rev-parse', 'HEAD')
+
+    // The tab closes during the last read before Git is started. A selected commit checks where the index is once more
+    // after that read, so there the tab closes during that check.
+    let seen = 0
+    let closed = false
+    h.afterCommand(run => {
+      if (isStagedRead(run)) seen++
+      if (seen < reads) return false
+      return mode === 'whole' ? isStagedRead(run) : panel.inTask(run) && run.args.includes('--git-path') && run.args.includes('index')
+    }, () => { closed = true; panel.close() })
+    assert.match(await refusal(() => commit('b.txt', asked.hooksHash)), /no longer a worktree of its repository/)
+    assert.equal(closed, true, 'the tab closed during the last check')
+    assert.equal(panel.git('rev-parse', 'HEAD'), head, 'no commit was made')
+    assert.equal(existsSync(marker), false, 'the hook did not run')
+    assert.equal(panel.git('diff', '--cached', '--name-only'), 'b.txt', 'the staged change is still staged')
+  })
+}
+
+shardedTest('the Git panel reads nothing more from a WSL session worktree once its last session has closed', { skip }, async (t) => {
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n', 'b.txt': 'bee\n' }, task => {
+    writeFileSync(join(task, 'a.txt'), 'two\n')
+    writeFileSync(join(task, 'b.txt'), 'buzz\n')
+    writeFileSync(join(task, 'new.txt'), 'untracked\n')
+  })
+  const { h, repoId, task } = panel
+  const diffs = () => h.runs.filter(run => panel.inTask(run) && run.args[0] === 'diff').length
+  const current = await panel.status()
+
+  // While the session is open: a tracked file's diff is two commands, the counts and then the patch.
+  const shown = await h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'a.txt'), false)
+  assert.equal(shown.kind, 'text')
+  assert.match(shown.text, /\+two/)
+  assert.equal(diffs(), 2)
+  assert.equal((await h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'new.txt'), false)).kind, 'text')
+
+  // The tab closes while the counts are read. The file changes afterwards, and the patch command is never started.
+  let closed = false
+  h.afterCommand(run => panel.inTask(run) && run.args.includes('--numstat'), () => {
+    closed = true
+    panel.close()
+    writeFileSync(join(task, 'b.txt'), 'edited after the tab closed\n')
+  })
+  await assert.rejects(h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'b.txt'), false), /no longer a worktree of its repository|not available/)
+  assert.equal(closed, true)
+  assert.equal(diffs(), 3, 'only the counts ran for the second file')
+  // Nothing else is read there either: not an untracked file's contents, and no further command.
+  const before = h.runs.filter(panel.inTask).length
+  await assert.rejects(h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'new.txt'), false))
+  await assert.rejects(h.service.getLog(SUBSCRIBER, PROFILE, repoId, 10, 0))
+  assert.equal(h.runs.filter(panel.inTask).length, before, 'no command ran in the withdrawn worktree')
+})
+
+shardedTest('an untracked file\'s contents are not read from a WSL session worktree that is withdrawn during the settings check', { skip }, async (t) => {
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, task => writeFileSync(join(task, 'new.txt'), 'untracked\n'))
+  const { h, repoId } = panel
+  const current = await panel.status()
+  let closed = false
+  h.afterCommand(run => run.args.includes('extensions.worktreeConfig'), () => { closed = true; panel.close() })
+  await assert.rejects(h.service.getDiff(SUBSCRIBER, PROFILE, repoId, idOf(current, 'new.txt'), false), /no longer a worktree of its repository/)
+  assert.equal(closed, true, 'the tab closed while the request\'s own settings check ran')
+})
+
+shardedTest('accepting a WSL session worktree\'s settings starts no further command once its last session has closed', { skip }, async (t) => {
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, (task, f) => {
+    // A worktree's settings are its repository's: an include line there is asked about in the worktree's entry too.
+    const project = join(task, '..', '..', 'project')
+    writeFileSync(join(project, 'shared.gitconfig'), '[user]\n\tname = harmless\n')
+    f.plain(project, 'config', 'include.path', '../shared.gitconfig')
+  })
+  const { h, repoId } = panel
+  assert.match(panel.configHash ?? '', /^[0-9a-f]{64}$/, 'the worktree\'s settings need review')
+  // Accepting the include line reads the settings again, in more than one command. The tab closes during the first.
+  let after = -1
+  h.afterCommand(run => run.args[0] === 'config', () => { panel.close(); after = h.runs.length })
+  await assert.rejects(h.service.trust(SUBSCRIBER, PROFILE, repoId, panel.configHash!), /no longer a worktree of its repository/)
+  assert.ok(after > 0, 'the tab closed while the settings were read')
+  assert.equal(h.runs.length, after, 'no further command was started')
+})
+
+shardedTest('an untracked item stays in a WSL session worktree whose last session closes while its recovery folder is made', { skip: skip || process.platform !== 'linux' }, async (t) => {
+  // The real Linux recovery storage, in a private home beside the workspace.
+  let storage!: WslRecovery
+  let withdraw: (() => void) | null = null
+  const panel = await sessionWorktreePanel(t, { 'a.txt': 'one\n' }, task => {
+    writeFileSync(join(task, 'keep.txt'), 'mine\n')
+    writeFileSync(join(task, 'notes.txt'), 'also mine\n')
+    writeFileSync(join(task, 'wait.txt'), 'mine too\n')
+  }, {
+    recovery: {
+      get directory() { return storage.directory },
+      prepare: (repo, sources) => storage.prepare(repo, sources),
+      verifyStorage: path => storage.verifyStorage(path),
+      confirm: async () => true,
+      // The storage work is the real one. The tab closes when it is done, which is before the last question is asked.
+      move: (repo, source, signal, stillOwned) => storage.move(repo, source, signal, async () => { withdraw?.(); await stillOwned?.() }),
+    },
+  })
+  const { h, repoId, task } = panel
+  storage = new WslRecovery(panel.workspace(), h.fixture.root, folder => panel.listed().includes(folder))
+  const items = () => existsSync(storage.directory) ? readdirSync(storage.directory).filter(name => name.startsWith('untracked-')) : []
+
+  const first = await panel.status()
+  const done = await h.service.discard(SUBSCRIBER, PROFILE, repoId, [idOf(first, 'notes.txt')], first.generation)
+  assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
+  assert.equal(existsSync(join(task, 'notes.txt')), false)
+  assert.equal(items().length, 1, 'moved into recovery while the session was open')
+
+  // Cancel arrives while the last question before the rename is being answered, with the worktree still listed.
+  const second = await panel.status()
+  withdraw = () => h.service.cancel(SUBSCRIBER, PROFILE, repoId)
+  const stopped = await h.service.discard(SUBSCRIBER, PROFILE, repoId, [idOf(second, 'wait.txt')], second.generation)
+  assert.equal(stopped.ok, false, stopped.message)
+  assert.equal(text(join(task, 'wait.txt')), 'mine too\n', 'a cancelled move leaves the file in the worktree')
+  assert.equal(items().length, 1, 'and no recovery folder for it')
+
+  const current = await panel.status()
+  withdraw = () => panel.close()
+  const result = await h.service.discard(SUBSCRIBER, PROFILE, repoId, [idOf(current, 'keep.txt')], current.generation)
+  assert.deepEqual([result.ok, result.reason], [false, 'failed'], result.message)
+  assert.match(result.message, /1 of 1 untracked item was not moved/)
+  assert.equal(text(join(task, 'keep.txt')), 'mine\n', 'the file is still in the worktree')
+  assert.equal(items().length, 1, 'and no recovery folder was left for it')
+})
+
+shardedTest('discarding in a WSL session worktree stops when its last session closes while the copy is saved', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  let closeDuringCopy = false
+  const kit = discardKit(t, () => true, {
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    // The clock is read when the copy is made, after every check that comes before it.
+    now: () => { if (closeDuringCopy) reported = []; return new Date('2026-10-09T12:00:00.000Z') },
+  })
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n', 'b.txt': 'bee\n' }), kit.options)
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  writeFileSync(join(task, 'a.txt'), 'my edit\n')
+  writeFileSync(join(task, 'b.txt'), 'other edit\n')
+  reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  assert.equal(repo.relativePath, task)
+  const restores = () => h.runs.filter(run => run.args[0] === 'restore' && run.cwd === task).length
+
+  // While the session stays open the discard goes through.
+  const first = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const done = await h.service.discard(SUBSCRIBER, PROFILE, repo.id, [idOf(first, 'b.txt')], first.generation)
+  assert.equal(done.ok, true, `${done.reason}: ${done.message}`)
+  assert.equal(text(join(task, 'b.txt')), 'bee\n')
+  assert.equal(restores(), 1)
+
+  // The tab closes while the copy is made: the copy is kept and nothing is restored.
+  const current = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  closeDuringCopy = true
+  const result = await h.service.discard(SUBSCRIBER, PROFILE, repo.id, [idOf(current, 'a.txt')], current.generation)
+  assert.deepEqual([result.ok, result.reason], [false, 'failed'], result.message)
+  assert.match(result.message, /no longer a worktree of its repository\. Nothing was discarded\. A copy of the files is in /)
+  assert.equal(text(join(task, 'a.txt')), 'my edit\n', 'the tracked change is intact')
+  assert.equal(restores(), 1, 'Git was not asked to restore anything in the dropped worktree')
+  const kept = /A copy of the files is in (.+)\.$/.exec(result.message)?.[1] ?? ''
+  assert.ok(kept.startsWith(kit.snapshots) && existsSync(kept), `the copy made before the tab closed is kept: ${kept}`)
+})
+
+shardedTest('moving untracked items out of a WSL session worktree stops when its last session closes between two of them', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  const kit: DiscardKit = discardKit(t, () => true, {
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    trash: async (absolute) => {
+      kit.trashed.push(absolute)
+      renameSync(absolute, join(kit.bin, `${kit.trashed.length}-${basename(absolute)}`))
+      reported = []
+    },
+  })
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n' }), kit.options)
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const task = join(realpathSync.native(join(h.fixture.root, 'project.worktrees')), 'task')
+  h.fixture.plain(h.project, 'worktree', 'add', '-q', task, '-b', 'task')
+  writeFileSync(join(task, 'x.txt'), 'x\n')
+  writeFileSync(join(task, 'y.txt'), 'y\n')
+  reported = [task]
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const repo = view.repos.find(candidate => candidate.kind === 'worktree')!
+  const current = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const result = await h.service.discard(SUBSCRIBER, PROFILE, repo.id, [idOf(current, 'x.txt'), idOf(current, 'y.txt')], current.generation)
+  assert.deepEqual([result.ok, result.reason], [false, 'failed'], result.message)
+  assert.match(result.message, /1 of 2 untracked items was not moved/)
+  assert.match(result.message, /no longer a worktree of its repository/)
+  assert.equal(kit.trashed.length, 1, 'only the item moved before the tab closed')
+  assert.equal(['x.txt', 'y.txt'].filter(name => existsSync(join(task, name))).length, 1, 'the other is still in the worktree')
+})
+
+shardedTest('a WSL workspace\'s panel follows as many session worktrees as its sessions can run in', { skip }, async (t) => {
+  let reported: string[] = []
+  let workspace = ''
+  const h = await harness(t, (f, project) => committed(f, project, { 'a.txt': 'one\n' }), {
+    sessionWorktrees: () => reported,
+    sessionWorktreeOwner: folder => sessionWorktreeCheck(workspace, () => reported)(folder),
+    maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
+  })
+  workspace = realpathSync.native(h.project)
+  mkdirSync(join(h.fixture.root, 'project.worktrees'))
+  const beside = realpathSync.native(join(h.fixture.root, 'project.worktrees'))
+  // One more than a refresh examines without a limit of its own.
+  const folders = Array.from({ length: 25 }, (_, index) => join(beside, 'w' + String(index).padStart(2, '0')))
+  for (const folder of folders) h.fixture.plain(h.project, 'worktree', 'add', '-q', folder, '-b', folder.slice(-3))
+  reported = folders
+  assert.equal(validSessionWorktrees(Array.from({ length: MAX_MAX_SESSION_TABS }, (_, index) => '/wt/' + index)), true, 'the host may list one for every tab')
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  assert.deepEqual(view.repos.filter(repo => repo.kind === 'worktree').map(repo => repo.relativePath).sort(), folders)
+})
+
+shardedTest('the check for a WSL session worktree needs the folder listed, owned by the workspace\'s repository and exactly the folder named', async () => {
+  const folder = '/home/u/repo.worktrees/a'
+  const found = { root: folder, mainRoot: '/home/u/repo', name: 'a', branch: 'a', issue: null, gitDir: '/home/u/repo/.git/worktrees/a' }
+  let listed = [folder]
+  const asked: string[][] = []
+  let answer: typeof found | null = found
+  let during: (() => void) | undefined
+  const check = sessionWorktreeCheck('/home/u/repo/sub', () => listed, async (root, candidate) => { asked.push([root, candidate]); during?.(); return answer })
+  assert.equal(await check(folder), found)
+  assert.deepEqual(asked, [['/home/u/repo/sub', folder]], 'asked from the workspace\'s folder')
+  // Not listed: refused without reading anything.
+  assert.equal(await check('/home/u/repo.worktrees/b'), null)
+  assert.equal(await check(folder + '/nested'), null)
+  assert.equal(asked.length, 1)
+  // Not a worktree of the repository.
+  answer = null
+  assert.equal(await check(folder), null)
+  // Followed through a link to another worktree.
+  answer = { ...found, root: '/home/u/repo.worktrees/b' }
+  assert.equal(await check(folder), null)
+  // Dropped by the host while Linux was reading.
+  answer = found
+  during = () => { listed = [] }
+  assert.equal(await check(folder), null)
 })
 
 shardedTest('a merged, unused worktree is removed after confirmation; everything else is refused with the reason and nothing is deleted', { skip }, async (t) => {
