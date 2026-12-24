@@ -3858,7 +3858,11 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     if (wiredTab?.wslDistro && !wiredTab.cli) {
       const draft = promptDrafts.get(id)
       // A real turn after a recall or command proves the previous Enter didn't leave a picker open.
-      if (session.screenActivity === 'working') draft?.commandOpensNoDialog()
+      if (session.screenActivity === 'working' && draft) {
+        draft.commandOpensNoDialog()
+        const pending = wslPromptRecovery.get(draft)
+        if (pending && pending.revision === draft.revision) pending.sawWorking = true
+      }
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
       if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())
@@ -6251,7 +6255,7 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
     if (!holding()) return
     heldInput.delete(tabId)
     for (const data of held) {
-      draft.note(data)
+      notePromptInput(tabId, data)
       quoteTrust.get(session)?.noteInput(data)
       session.write(data)
     }
@@ -6662,17 +6666,32 @@ interface WslPromptRecovery {
   output: number
   recipient: string
   requiredMessages: number
+  desktopFloor: number
+  manualFloor: number
+  expectedManual: number
+  sawWorking: boolean
   deliveryId?: string
 }
 const wslPromptRecovery = new WeakMap<PromptDraft, WslPromptRecovery>()
 
 // Reserve at Enter, before any poll can observe the receipt. A single poll can cover
 // a Desktop prompt and several manual submissions. Each needs its own root message.
-function reserveWslReceipt(draft: PromptDraft, recipient: string, output: number, observed?: number, deliveryId?: string): void {
+function reserveWslReceipt(draft: PromptDraft, recipient: string, output: number, observed?: number, deliveryId?: string, ordinary = false): void {
   const prior = wslPromptRecovery.get(draft)
-  const previous = prior?.recipient === recipient ? prior.requiredMessages : 0
-  const requiredMessages = observed === undefined ? previous : Math.max(previous, observed) + 1
-  wslPromptRecovery.set(draft, { revision: draft.revision, output, recipient, requiredMessages,
+  const previous = prior?.recipient === recipient ? prior : undefined
+  const requiredMessages = observed === undefined ? previous?.requiredMessages ?? 0
+    : Math.max(previous?.requiredMessages ?? 0, observed) + 1
+  const desktopFloor = deliveryId ? requiredMessages : previous?.desktopFloor ?? 0
+  // Picker answers, shell commands and dropped queue entries need not become
+  // user messages. A later sampled turn may supersede those guesses, but its
+  // message must be newer than both the last observation and Desktop's own Enter.
+  // Two ordinary questions can precede the same poll. A working frame and
+  // receipt for the earlier question alone cannot acknowledge the later one.
+  const manualFloor = observed === undefined || deliveryId ? Infinity
+    : Math.max(desktopFloor, observed, previous?.expectedManual ?? 0)
+  const expectedManual = observed === undefined ? previous?.expectedManual ?? 0
+    : ordinary ? Math.max(desktopFloor, observed) + 1 : 0
+  wslPromptRecovery.set(draft, { revision: draft.revision, output, recipient, requiredMessages, desktopFloor, manualFloor, expectedManual, sawWorking: false,
     ...(deliveryId ? { deliveryId } : {}) })
 }
 
@@ -6694,7 +6713,9 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   if (relay.awaitingRefresh) return
   const session = managedTabs.get(tabId)?.session
   if (!run && reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
-    && (!pending || hasWslReceipts(pending, status.userMessages))
+    && (!pending || hasWslReceipts(pending, status.userMessages)
+      || (recover && pending.sawWorking && !pending.deliveryId && (status.userMessages ?? 0) > pending.manualFloor
+        && pending.revision === draft.revision && session?.idleCopilotPrompt === 'empty' && desktopSendBound(tabId, pending.recipient)))
     && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
@@ -16373,6 +16394,39 @@ function gitCursorDraft(tab: DesktopSessionTab, session: PtySession): PromptDraf
   }
 }
 
+/** Record manual input at the point it actually reaches the PTY, including buffered keys. */
+function notePromptInput(tabId: string, input: string, dialogShown = sessionDialogMayBeOpen(tabId)): void {
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  const prompt = promptDrafts.get(tabId)
+  const track = tab?.wslDistro && prompt && !prompt.approvalPending && !prompt.beforeFirstEnter
+  const pending = track && wslPromptRecovery.get(prompt)
+  // PromptDraft tracks edits and picker navigation. Recovery still requires a known
+  // empty composer, and a nonempty submission must earn new log evidence.
+  const editing = pending && pending.revision === prompt.revision
+    && (!input.includes('\r') || (input === '\r' && prompt.empty))
+  const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen && session?.idleCopilotPrompt === 'empty'
+  const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
+    || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
+  const submission = prompt?.note(input, Date.now(), dialogShown)
+  // Cursor movement and history recall can make the text unknowable without
+  // making the Enter any less real. Only the log can confirm these submissions.
+  const manual = track && input.endsWith('\r') && !input.endsWith('\x1b\r') && !emptyEnter && !panelKey
+    && !editing && !prompt.panelCommand
+  const relay = manual && promptRelay(tab)
+  const observed = relay ? relay.status?.userMessages ?? relay.observedMessages : undefined
+  if (track && (observed !== undefined || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
+    const recipient = desktopRecipient(tab)
+    const ordinary = typeof submission === 'string' && !submission.startsWith('!') && !dialogShown && session?.screenActivity !== 'working'
+    if (recipient) reserveWslReceipt(prompt, recipient, sessionOutputSequences.get(tabId) ?? 0, observed, undefined, ordinary)
+  } else if (editing && prompt.revision !== pending.revision) {
+    if (input === '\x1b' || input === '\x03') pending.expectedManual = 0
+    pending.revision = prompt.revision
+    pending.output = sessionOutputSequences.get(tabId) ?? 0
+  }
+  if (submission !== undefined && session) wslReviewIntents.get(session)?.invalidate()
+}
+
 ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
@@ -16383,33 +16437,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
-  const noteInput = (input: string, dialogShown = false) => {
-    const prompt = promptDrafts.get(tabId)
-    const track = tab?.wslDistro && prompt && !prompt.approvalPending && !prompt.beforeFirstEnter
-    const pending = track && wslPromptRecovery.get(prompt)
-    // PromptDraft tracks edits and picker navigation. Recovery still requires a known
-    // empty composer, and a nonempty submission must earn new log evidence.
-    const editing = pending && pending.revision === prompt.revision
-      && (!input.includes('\r') || (input === '\r' && prompt.empty))
-    const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen && session?.idleCopilotPrompt === 'empty'
-    const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
-      || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
-    const submission = prompt?.note(input, Date.now(), dialogShown)
-    // Cursor movement and history recall can make the text unknowable without
-    // making the Enter any less real. Only the log can confirm these submissions.
-    const manual = track && input.endsWith('\r') && !input.endsWith('\x1b\r') && !emptyEnter && !panelKey
-      && !editing && !prompt.panelCommand
-    const relay = manual && promptRelay(tab)
-    const observed = relay ? relay.status?.userMessages ?? relay.observedMessages : undefined
-    if (track && (observed !== undefined || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
-      const recipient = desktopRecipient(tab)
-      if (recipient) reserveWslReceipt(prompt, recipient, sessionOutputSequences.get(tabId) ?? 0, observed)
-    } else if (editing && prompt.revision !== pending.revision) {
-      pending.revision = prompt.revision
-      pending.output = sessionOutputSequences.get(tabId) ?? 0
-    }
-    if (submission !== undefined) intent?.invalidate()
-  }
+  const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)

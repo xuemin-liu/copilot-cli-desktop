@@ -14270,8 +14270,9 @@ test('a model read from the conversation never stops a Claude Code tab from rest
 }))
 
 for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'cleared command', 'erased draft', 'retained draft',
-  'manual quick', 'manual slow', 'manual abort', 'manual double', 'manual caret', 'manual recalled', 'manual read gap',
-  'manual after command', 'manual skill',
+  'manual quick', 'manual slow', 'manual abort', 'manual double', 'manual double sampled', 'manual caret', 'manual recalled', 'manual read gap',
+  'manual after command', 'manual skill', 'manual after autocomplete', 'manual after picker', 'manual after shell', 'manual after dropped prompt',
+  'skill after command', 'project skill',
   'model selected', 'model sub-menu', 'model navigation', 'open picker', 'stale echo', 'changed recipient', '/clear', '/new']) {
   test('WSL desktop sends use the real terminal tracker after ' + action, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
@@ -14303,6 +14304,17 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       unavailable = false
     }
     if (action === 'manual after command') { await write('/usage'); await write('\r'); frame() }
+    if (action === 'manual after autocomplete') { await write('/usa'); await write('\t'); await write('\r'); frame() }
+    if (action === 'manual after picker') { await write('/model\r'); await write('opus\r'); frame() }
+    if (action === 'manual after shell') { await write('!ls\r'); frame() }
+    if (action === 'manual after dropped prompt') { await write('queued\r'); await write('\x1b'); frame() }
+    if (action === 'skill after command') {
+      await write('/usage\r')
+      frame()
+      await pause(250)
+      await write('/review-pr 5')
+    }
+    if (action === 'project skill') await write('/my-project-skill 5')
     if (action === 'manual skill') await write('/review-pr 5')
     else if (action === 'manual recalled') await write('\x1b[A')
     else if (action === 'stale echo' || action.startsWith('manual')) await write('real prompt')
@@ -14315,10 +14327,10 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (action === 'double Enter') await write('\r')
     if (action === 'cleared command') { await write('x'); await write('\x03') }
     if (action.startsWith('manual')) {
-      if (action === 'manual double') await write('second prompt\r')
+      if (action.startsWith('manual double')) await write('second prompt\r')
       if (action === 'manual abort' || action === 'manual skill') await write('\x1b')
       else frame('', '● Working esc esc edit prompt')
-      if (action === 'manual slow') await pause(300)
+      if (action === 'manual slow' || action === 'manual double sampled' || action.startsWith('manual after')) await pause(300)
       userMessages++
     }
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action) || action.startsWith('model')) {
@@ -14349,7 +14361,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     await pause(2150)
     for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
-    if (['open picker', 'stale echo', 'manual double', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
+    if (action === 'skill after command' || action === 'project skill') {
+      assert.equal(pasted().length, 0, 'an unlogged skill still owns the composer')
+      userMessages++
+      for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
+    }
+    if (action.startsWith('manual double') || ['open picker', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
       assert.deepEqual(pasted(), [])
       return
     }
@@ -14360,7 +14377,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   }))
 }
 
-for (const interveningInput of ['none', 'submitted before', 'submitted after', 'erased before', 'erased after']) {
+for (const interveningInput of ['none', 'submitted before', 'submitted after', 'erased before', 'erased after', 'buffered manual']) {
   test('WSL desktop sends after a brief working frame respect intervening input = ' + interveningInput, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -14385,6 +14402,22 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
     await tick()
     await waitFor(pasted, messages => messages.length === 1, 'first paste')
     spawn.emitData(frame('First'))
+    if (interveningInput === 'buffered manual') {
+      await h.request('desktop:write-tab', tab, 'hello')
+      await h.request('desktop:write-tab', tab, '\r')
+      await waitFor(() => spawn.written.includes('\r'), Boolean, 'buffered manual Enter')
+      assert.deepEqual(spawn.written.slice(-3), ['\x03', 'hello', '\r'])
+      spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
+      await pause(2150)
+      for (let i = 0; i < 3; i++) await tick()
+      assert.equal(pasted().length, 1, 'unlogged manual input stays protected')
+      status.userMessages = 2
+      for (let i = 0; i < 3; i++) await tick()
+      assert.equal(pasted().length, 2)
+      spawn.emitData(frame('Second'))
+      await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
+      return
+    }
     await waitFor(() => spawn.written.includes('\r'), Boolean, 'first Enter')
     spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
     status.userMessages = 2

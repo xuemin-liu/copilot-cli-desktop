@@ -105,11 +105,13 @@ export class PromptDraft {
 
   /** A resume picker or command can redraw another conversation before the store binding changes. */
   get awaitingConversation(): boolean { return this.resumePending }
-  /** Only known commands. A new conversation must never be treated as just closing a panel. */
+  /** Only built-in controls can open a panel without starting a turn. Unknown slash
+   * commands may be project skills, even if an earlier panel is still being tracked. */
   get panelCommand(): string | null {
     const entry = this.unrecorded.at(-1)
-    return this.panelOpen && entry?.id === this.commandEntry && entry?.text?.startsWith('/')
-      && !/^\/(?:clear|new)\b/i.test(entry.text) ? entry.text : null
+    if (!this.panelOpen || !entry || entry.id !== this.commandEntry || !entry.text) return null
+    return /^\/(?:usage|model|help|theme|settings|permissions|context|status|add-dir|cwd|resume)(?:\s|$)/i.test(entry.text)
+      ? entry.text : null
   }
   conversationIdentified(): void { this.resumePending = false }
   /**
