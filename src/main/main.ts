@@ -6647,7 +6647,7 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
 
 // The working frame may be absent (commands) or too brief to sample (a fast reply).
 // Require a redraw after the tracked input and fresh proof of the same Linux owner.
-const wslPromptRecovery = new WeakMap<PromptDraft, { revision: number; output: number; recipient: string; allowEdits: boolean }>()
+const wslPromptRecovery = new WeakMap<PromptDraft, { revision: number; output: number; recipient: string; requiredMessages: number }>()
 
 async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Promise<void> {
   const tabId = tab.id, run = desktopSendTurns.get(tabId)
@@ -6666,7 +6666,8 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
     && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
-    if (recover && pending.revision === draft.revision && desktopSendBound(tabId, pending.recipient)) {
+    if (recover && pending.revision === draft.revision && (status.userMessages ?? 0) >= pending.requiredMessages
+      && desktopSendBound(tabId, pending.recipient)) {
       session.confirmEmptyCopilotPrompt()
     }
     if (session.idleCopilotPrompt === 'empty') {
@@ -6689,7 +6690,7 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
       const entered = run.wslEnter
       if (entered && status.recorded && status.idle && !status.takeover && !run.takenOver
         && entered.draft === draft && entered.revision === draft.revision) {
-        wslPromptRecovery.set(draft, { revision: entered.revision, output: entered.output, recipient: run.sessionId, allowEdits: false })
+        wslPromptRecovery.set(draft, { revision: entered.revision, output: entered.output, recipient: run.sessionId, requiredMessages: 0 })
       }
       settleDesktopSend(tabId, { nonce: run.nonceLine, interactionId: run.deliveryId, end: status.end,
         rootTool: status.tool, finalMessage: status.done ? KEEP_GOING_MARKER : null }, false)
@@ -6870,7 +6871,15 @@ function meetingPromptShown(tabId: string): boolean {
 /** After a command, a dialog may have the keyboard: typed text would go into it, and Enter would choose something there. */
 function sessionDialogMayBeOpen(tabId: string): boolean {
   const session = managedTabs.get(tabId)?.session
-  return promptDrafts.get(tabId)?.afterCommand === true && session !== undefined && dialogOnScreen(session.recentOutputText)
+  const draft = promptDrafts.get(tabId)
+  if (!session || !draft) return false
+  if (draft.panelMayBeOpen && wslPromptRelays.has(session)) {
+    // A narrow Copilot prompt omits "open sidebar". Look for picker hints on the
+    // current frame, since the output history can still contain a closed menu.
+    const rows = session.currentScreenRows
+    return dialogOnScreen(rows ? rows.join('\n') : session.recentOutputText)
+  }
+  return draft.afterCommand && dialogOnScreen(session.recentOutputText)
 }
 
 /** After this long the person hears about a message that cannot be typed. Shorter ones are a session finishing what it does. */
@@ -16351,17 +16360,24 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     const prompt = promptDrafts.get(tabId)
     const track = tab?.wslDistro && prompt && !prompt.approvalPending && !prompt.beforeFirstEnter
     const pending = track && wslPromptRecovery.get(prompt)
-    // Keep following simple edits and picker navigation, never an actual submission.
-    const editing = pending && pending.allowEdits && pending.revision === prompt.revision
-      && (/^[\x08\x20-\u{10ffff}]+$/u.test(input) || input === '\x1b' || (input === '\r' && prompt.empty))
+    // PromptDraft tracks edits and picker navigation. Recovery still requires a known
+    // empty composer, and a nonempty submission must earn new log evidence.
+    const editing = pending && pending.revision === prompt.revision
+      && (!input.includes('\r') || (input === '\r' && prompt.empty))
     const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen && session?.idleCopilotPrompt === 'empty'
     const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
       || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
     const submission = prompt?.note(input, Date.now(), dialogShown)
-    if (track && (emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
+    const manual = track && typeof submission === 'string' && submission.length > 0 && !submission.startsWith('/')
+    const observed = manual ? promptRelay(tab)?.status?.userMessages : undefined
+    if (track && (observed !== undefined || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
       const recipient = desktopRecipient(tab)
-      if (recipient) wslPromptRecovery.set(prompt, { revision: prompt.revision, output: sessionOutputSequences.get(tabId) ?? 0, recipient, allowEdits: true })
-    } else if (editing) {
+      // An idle echo alone cannot acknowledge Enter. Require a new root user message followed
+      // by a completed or aborted turn, even if two submissions preceded the next poll.
+      const previous = pending && pending.recipient === recipient ? pending.requiredMessages : 0
+      const requiredMessages = observed === undefined ? previous : Math.max(previous, observed) + 1
+      if (recipient) wslPromptRecovery.set(prompt, { revision: prompt.revision, output: sessionOutputSequences.get(tabId) ?? 0, recipient, requiredMessages })
+    } else if (editing && prompt.revision !== pending.revision) {
       pending.revision = prompt.revision
       pending.output = sessionOutputSequences.get(tabId) ?? 0
     }

@@ -14269,8 +14269,9 @@ test('a model read from the conversation never stops a Claude Code tab from rest
   } finally { delete process.env.ANTHROPIC_MODEL }
 }))
 
-for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'erased draft', 'retained draft',
-  'model selected', 'model sub-menu', 'open picker', 'stale echo', 'changed recipient', '/clear', '/new']) {
+for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'cleared command', 'erased draft', 'retained draft',
+  'manual quick', 'manual slow', 'manual abort', 'manual double',
+  'model selected', 'model sub-menu', 'model navigation', 'open picker', 'stale echo', 'changed recipient', '/clear', '/new']) {
   test('WSL desktop sends use the real terminal tracker after ' + action, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -14278,7 +14279,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     h.stubWsl(() => { throw new Error('Must not launch Linux') }, path => path)
     const tab = await h.createWslCopilot(project.id)
     const spawn = h.spawns.at(-1)!
-    const control = h.simulateLinuxPrompt(tab, async () => ({ identity: '1'.repeat(64), offset: 12, version: null, mode: null,
+    let userMessages = 1
+    const control = h.simulateLinuxPrompt(tab, async () => ({ identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
       idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }), true)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
@@ -14288,13 +14290,21 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     h.desktopSendTick()
     await pause(250)
     await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
-    if (action === 'stale echo') await write('real prompt')
-    if (action === '/usage' || action.endsWith('draft')) await write('/usage')
+    if (action === 'stale echo' || action.startsWith('manual')) await write('real prompt')
+    if (action === '/usage' || action.endsWith('draft') || action === 'cleared command') await write('/usage')
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
     await write('\r')
     if (action === 'double Enter') await write('\r')
+    if (action === 'cleared command') { await write('x'); await write('\x03') }
+    if (action.startsWith('manual')) {
+      if (action === 'manual double') await write('second prompt\r')
+      if (action === 'manual abort') await write('\x1b')
+      else frame('', '● Working esc esc edit prompt')
+      if (action === 'manual slow') await pause(300)
+      userMessages++
+    }
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action) || action.startsWith('model')) {
       frame('', 'Enter to select · Esc to cancel')
       await pause(180)
@@ -14302,9 +14312,16 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       if (action === 'double Esc') await write('\x1b')
       if (action.startsWith('model')) await write('\r')
       if (action === 'model sub-menu') await write('\r')
+      if (action === 'model navigation') {
+        frame('', 'Enter to select · Esc to cancel')
+        await pause(180)
+        await write('\x1b[B')
+        await write('\r')
+      }
     }
     if (action === 'changed recipient') control.recipient = 'wsl:' + 'b'.repeat(64)
     if (action !== 'open picker') frame()
+    if (action === 'manual quick') await write('\x1b[I') // A focus report is not an edit.
     if (action.endsWith('draft')) {
       await pause(200)
       await write('x')
@@ -14316,7 +14333,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     await pause(2150)
     for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
-    if (['open picker', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
+    if (['open picker', 'stale echo', 'manual double', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
       assert.deepEqual(pasted(), [])
       return
     }
@@ -14327,7 +14344,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   }))
 }
 
-for (const interveningInput of [false, true]) {
+for (const interveningInput of ['none', 'submitted', 'erased']) {
   test('WSL desktop sends after a brief working frame respect intervening input = ' + interveningInput, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -14351,19 +14368,25 @@ for (const interveningInput of [false, true]) {
     await waitFor(pasted, messages => messages.length === 1, 'first paste')
     spawn.emitData(frame('First'))
     await waitFor(() => spawn.written.includes('\r'), Boolean, 'first Enter')
-    if (interveningInput) await h.request('desktop:write-tab', tab, 'manual\r')
+    if (interveningInput === 'submitted') await h.request('desktop:write-tab', tab, 'manual\r')
     spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
     status.recorded = true
     status.end = 'final'
     await tick()
     assert.equal((await h.request('desktop:get-state')).schedules![0]!.state, 'ended')
+    if (interveningInput === 'erased') {
+      await h.request('desktop:write-tab', tab, 'x')
+      spawn.emitData(frame('x'))
+      await h.request('desktop:write-tab', tab, '\x7f')
+      spawn.emitData(frame())
+    }
     status.recorded = false
     status.end = null
     await pause(2150)
     await schedule('Second')
     for (let i = 0; i < 3; i++) await tick()
-    assert.equal(pasted().length, interveningInput ? 1 : 2)
-    if (!interveningInput) {
+    assert.equal(pasted().length, interveningInput === 'submitted' ? 1 : 2)
+    if (interveningInput !== 'submitted') {
       spawn.emitData(frame('Second'))
       await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
     }

@@ -16,7 +16,7 @@ export class WslPromptLog {
   partial = false
   private invalid = false
   private readonly status: WslPromptStatus = {
-    identity: '', offset: 0, version: null, mode: null, idle: false,
+    identity: '', offset: 0, userMessages: 0, version: null, mode: null, idle: false,
     recorded: false, takeover: false, end: null, tool: false, done: false,
   }
 
@@ -54,6 +54,7 @@ export class WslPromptLog {
       if (!status.mode) throw new Error('Unknown permissions')
     }
     if (event.type === 'user.message') {
+      if (this.started) status.userMessages = (status.userMessages ?? 0) + 1
       const cwd = this.activity.sessionCwd
       this.activity.reset()
       this.activity.sessionCwd = cwd

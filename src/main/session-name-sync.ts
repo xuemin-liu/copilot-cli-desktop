@@ -273,7 +273,7 @@ export class PromptDraft {
       // The approval may be ordinary output read as one, though, so how far they would have gone back through history is kept.
       if (this.answeringApproval) { this.countRecall(text); return }
       // In a dialog these move its selection, and clearing the box would close it.
-      if (this.commandSubmitted && dialogShown) {
+      if ((this.commandSubmitted || this.panelOpen) && dialogShown) {
         this.recallUnderHints = true
         this.countRecall(text)
         return

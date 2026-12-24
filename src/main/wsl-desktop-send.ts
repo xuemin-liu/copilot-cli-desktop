@@ -9,6 +9,7 @@ export const wslPromptRelays = new WeakMap<PtySession, WslPromptRelay>()
 function validStatus(s: WslPromptStatus | null): s is WslPromptStatus {
   return !!s && typeof s.identity === 'string' && /^[a-f0-9]{64}$/.test(s.identity)
     && Number.isSafeInteger(s.offset) && s.offset > 0
+    && (s.userMessages === undefined || (Number.isSafeInteger(s.userMessages) && s.userMessages >= 0))
     && (s.mode === null || isSessionPermissionMode(s.mode))
     && (s.version === null || typeof s.version === 'string' && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(s.version))
     && [s.idle, s.recorded, s.takeover, s.tool, s.done].every(v => typeof v === 'boolean')

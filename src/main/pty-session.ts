@@ -133,6 +133,7 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+  get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
   confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }

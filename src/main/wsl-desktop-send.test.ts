@@ -53,6 +53,28 @@ test('Linux cursor arms only new receipts, retains the completed turn across tak
   assert.equal((await resumed.read(path, nonce))?.status.recorded, false)
 })
 
+test('manual turn evidence counts only new root prompts and requires completion or abort for idle', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'linux-manual-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.jsonl')
+  const previous = start + prompt('old') + finish
+  await writeFile(path, previous + line('session.resume', { context: { cwd: '/project' } }))
+  const log = new WslPromptLog(id, Buffer.byteLength(previous))
+  const state = async () => {
+    const { userMessages, idle } = (await log.read(path))!.status
+    return [userMessages, idle]
+  }
+  assert.deepEqual(await state(), [0, true])
+  await appendFile(path, line('user.message', { parentToolCallId: 'child', content: 'ignore' }) + line('abort'))
+  assert.deepEqual(await state(), [0, true])
+  await appendFile(path, prompt('quick'))
+  assert.deepEqual(await state(), [1, false])
+  await appendFile(path, finish)
+  assert.deepEqual(await state(), [1, true])
+  await appendFile(path, prompt('stop') + line('abort'))
+  assert.deepEqual(await state(), [2, true])
+})
+
 test('only a completed turn is idle across historical shutdown and verified resume', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'linux-resume-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

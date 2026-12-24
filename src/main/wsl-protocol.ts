@@ -98,6 +98,8 @@ export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal
 export interface WslPromptStatus {
   identity: string
   offset: number
+  /** Root user messages observed since this launch. No prompt text or interaction IDs leave Linux. */
+  userMessages?: number
   idle: boolean
   version: string | null
   mode: import('./permission-modes.js').SessionPermissionMode | null
