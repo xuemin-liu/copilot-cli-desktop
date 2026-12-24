@@ -355,6 +355,22 @@ export class PromptDraft {
 
   get approvalPending(): boolean { return this.answeringApproval }
 
+  /** A single key answered the approval and the CLI shows an empty prompt. Clear only
+   * its input. An empty prompt says nothing about which conversation is active. */
+  clearApprovalInput(): void {
+    if (!this.answeringApproval) return
+    this.answeringApproval = false
+    this.content = 'empty'
+    this.typedChars = 0
+    this.contextText = ''
+    this.typedSinceEnter = false
+    this.lineStart = 'none'
+    this.caretMoved = false
+    this.recallDepth = 0
+    this.recallUnderHints = false
+    this.inputRevision++
+  }
+
   /** The turn that asked for an approval ended without it being answered here: the next Enter sends a prompt again. */
   approvalEnded(): void { this.endApproval() }
 

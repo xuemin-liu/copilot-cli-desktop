@@ -3868,7 +3868,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       const draft = promptDrafts.get(id)
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
-      if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())
+      if (session.idleCopilotPrompt === 'empty') draft?.clearApprovalInput()
       else if (session.screenActivity === 'idle') draft?.approvalEnded()
     }
     scheduleActivityBroadcast()

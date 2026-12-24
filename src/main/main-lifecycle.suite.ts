@@ -141,6 +141,7 @@ interface Harness {
   createMain(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
+  wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
@@ -929,6 +930,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           wslHost: (profileId, tabId, root, intent) => wslHostFor(desktopConfig.profiles.find(profile => profile.id === profileId),
             () => tabsState.tabs.find(tab => tab.id === tabId), intent, root),
+          wslAttachmentDraft: id => attachmentDraft(promptDrafts.get(id), sessionOutputSequences.get(id)),
           async createWslCopilot(profileId, intent, worktree) {
             const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
@@ -8350,6 +8352,44 @@ test('WSL Git context supersedes a review and tracks input held during the paste
   assert.ok(queued && queued())
   await write('\x03')
   assert.equal(queued(), false)
+}))
+
+for (const answer of ['y', '\r']) test('WSL Copilot keeps the attachment recipient guard after approval by '
+  + (answer === 'y' ? 'key' : 'Enter'), async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const id = await h.createWslCopilot(profile.id)
+  const spawn = h.spawns[0]!
+  const write = (data: string) => h.request('desktop:write-tab', id, data)
+  const redraw = async (activity: 'working' | 'idle' | 'approval-needed') => {
+    const rule = '─'.repeat(32)
+    const footer = activity === 'working' ? '● Working esc esc edit prompt' : '← open sidebar · Interactive · Manual Approval · / commands'
+    const lines = activity === 'approval-needed' ? ['Allow this command?', '❯ 1. Yes', '2. No'] : [rule, '❯', rule, footer]
+    spawn.emitData('\x1b[2J\x1b[H' + lines.join('\r\n'))
+    await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
+      value => value === activity, 'Linux Copilot ' + activity)
+  }
+  spawn.emitData('\x1b[?2004h')
+  await redraw('idle')
+  for (const command of ['\x1b[A', '/resume']) {
+    await write(command)
+    await write('\r')
+    await redraw('working')
+    await redraw('idle')
+    await write('run tests')
+    await write('\r')
+    await redraw('working')
+    await redraw('approval-needed')
+    await write(answer)
+    await redraw('working')
+    await redraw('idle')
+    await pause(2_050) // Wait out the ordinary post-submit guard.
+    if (command === '/resume') assert.throws(() => h.wslAttachmentDraft(id), /intended conversation/)
+    else {
+      const draft = h.wslAttachmentDraft(id)
+      assert.ok(draft.empty)
+      assert.ok(draft.confirmRecipient)
+    }
+  }
 }))
 
 test('WSL Git context requires a current idle Copilot prompt and survives neither approvals nor recipient changes', async () => fixture(async (h, directory) => {
