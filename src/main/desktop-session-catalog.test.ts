@@ -14,6 +14,50 @@ function entry(title: string): ClosedDesktopSession {
   }
 }
 
+test('WSL history round trips by registration, CLI and ID, preserving Linux worktrees and separate summaries', () => {
+  const native = randomUUID()
+  const worktree = { path: '/home/u/Feature', name: 'Feature', branch: 'one' }
+  const local = entry('Host')
+  local.tab.lastSessionId = native
+  const guest = (name: string): ClosedDesktopSession => ({
+    ...entry(name), workspacePath: null, wsl: { name, guid: randomUUID(), root: '/home/u/project' },
+    cwd: worktree.path, tab: { title: name, lastSessionId: native, wslWorktree: worktree },
+  })
+  const first = guest('Ubuntu')
+  const archive = readDesktopSessionArchive(undefined, readRestoredTabs)
+  for (const row of [local, first, guest('Debian')]) {
+    recordDesktopSessionClose(archive, row)
+    archive.summaries[row.id] = row.tab.title
+  }
+  const restored = readDesktopSessionArchive(JSON.parse(JSON.stringify(archive)), readRestoredTabs)
+  assert.equal(restored.closed.length, 3)
+  assert.deepEqual(restored.closed[1]?.tab.wslWorktree, worktree)
+  assert.deepEqual(restored.summaries, archive.summaries)
+  for (const bad of [{ ...first, workspacePath: tmpdir() }, { ...first, cwd: worktree.path.toLowerCase() },
+    { ...first, tab: { ...first.tab, launchWorktree: true } }, { ...first, wsl: undefined },
+    { ...first, tab: { ...first.tab, wslWorktree: {} } }]) {
+    assert.throws(() => readDesktopSessionArchive({ ...archive, closed: [bad] }, readRestoredTabs))
+  }
+  const invalid = readRestoredTabs([{ ...first.tab, wslWorktree: {} }], '/home/u/project')
+  assert.equal(readRestoredTabs(invalid, '/home/u/project')[0]?.invalidWslWorktree, true)
+})
+
+test('WSL latest requires a workspace and ranks eligible filtered activity across pages before close time', () => {
+  const rows: DesktopSessionRow[] = Array.from({ length: 85 }, (_, i) => ({
+    id: randomUUID(), title: 'Build', workspaceId: 'p1', workspaceName: 'Project', cli: 'copilot',
+    wsl: { distro: 'Ubuntu', cwd: '/project' }, status: 'closed', lastActivityAt: 100 - i,
+    closedAt: i + 1000, summary: '', openBlocked: i === 0 ? 'No ID' : null,
+  }))
+  const query = readDesktopSessionQuery({ text: 'ubuntu', workspaceId: 'p1', cli: null, status: null, offset: 0 })
+  const page = pageDesktopSessions(rows, query, null)
+  assert.equal(page.latestWslId, rows[1]?.id)
+  assert.ok(!page.rows.includes(rows[1]!))
+  assert.match(page.workspaces[0]!.name, /Ubuntu/)
+  assert.equal(pageDesktopSessions(rows, { ...query, workspaceId: null }, null).latestWslId, null)
+  assert.equal(pageDesktopSessions(rows, { ...query, cli: 'codex' }, null).latestWslId, null)
+  assert.equal(pageDesktopSessions(rows, { ...query, collectionId: randomUUID() }, null).latestWslId, null)
+})
+
 test('the archive deduplicates a native conversation within its CLI and transfers its note', () => {
   const nativeId = randomUUID()
   const first = entry('First Codex tab')

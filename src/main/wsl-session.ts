@@ -185,11 +185,14 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
     || (command.sessionId !== null && !isForkSessionId(command.sessionId))
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
-  if (checkSwitch) {
+  if (request.requireStored || checkSwitch) {
     const flag = cli === 'codex' ? 'resume' : cli === 'claude' ? '--resume' : '--conversation'
-    const resumes = cli === 'copilot' ? command.args.includes('--resume=' + request.id)
-      : command.args.some((arg, i) => arg === flag && command.args[i + 1] === request.id)
-    if (!request.id || !resumes) throw new Error('The Linux CLI could not resume the transferred conversation.')
+    const selectors = command.args.filter(arg => /^(?:resume|--(?:session-id|resume|continue|conversation|last)|-c|-r)(?:=|$)/.test(arg))
+    const exact = cli === 'copilot' ? selectors[0] === '--resume=' + request.id
+      : selectors[0] === flag && command.args[command.args.indexOf(flag) + 1] === request.id
+    if (!request.id || selectors.length !== 1 || !exact) {
+      throw new Error(checkSwitch ? 'The Linux CLI could not resume the transferred conversation.' : 'The Linux CLI could not resume this saved conversation.')
+    }
   }
   const workflows = skills && command.workflows
   const tools = workflows?.tools
@@ -209,6 +212,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
       if (restricted || (cli === 'copilot' && !command.sessionId)) {
+        if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)
         return spawnNodePty(file, args, isolated)
       }
@@ -248,6 +252,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         const sessionDir = cli === 'copilot' ? await connect('tools', sessionTools?.(session)) : undefined
         options.signal?.throwIfAborted()
         args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir, launchId).args
+        if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)
         const pty = await spawnNodePty(file, args, isolated)
         pty.onExit(stop)

@@ -512,6 +512,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export async function installCopilotCli() { maintenanceCalls.push('install'); const work = held; held = null; await work; return ''; }
         export async function updateCopilotCli() { maintenanceCalls.push('update'); const work = held; held = null; await work; return ''; }
       `,
+      './wsl-process.js': `
+        import * as real from ${JSON.stringify(join(dirname(mainPath), 'wsl-process.js'))};
+        export * from ${JSON.stringify(join(dirname(mainPath), 'wsl-process.js'))};
+        export async function checkDistribution(target) {
+          if (target.name !== 'CatalogFixture') return real.checkDistribution(target);
+        }
+        export function wslLaunch(target, program, args, ...options) {
+          if (target.name !== 'CatalogFixture') return real.wslLaunch(target, program, args, ...options);
+          return { file: 'inert-pty', args, cwd: target.root, env: {} };
+        }
+      `,
       './node-pty-backend.js': `
         export const spawns = [];
         let nextSpawn;
@@ -524,7 +535,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           const dataListeners = new Set();
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
-          return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
+          return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
         }
       `,
@@ -887,7 +898,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           stubWsl(call, browse, connected = () => true) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
             wsl.forProfile = id => ({ open: async () => {}, call: async request => call(id, request) });
-            wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            wsl.forSession = (id, root) => ({
+              target: { ...desktopConfig.profiles.find(profile => profile.id === id)?.wsl, root: root ?? rootOf(id) },
+              call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root)
+            });
             wsl.passive = async (id, root) => {
               if (!connected()) throw new Error('WSL disconnected');
               return wsl.forSession(id, root);
@@ -1750,7 +1764,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|wsl-process|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -9146,6 +9160,112 @@ test('a WSL folder can refresh deliberately but repeated passive listings never 
   assert.deepEqual(asked, ['list'])
 }))
 
+test('WSL Sessions keeps cold collections and dormant tabs separate from host History and other distributions', async () => fixture(async (h, directory) => {
+  const projects = ['Ubuntu', 'Debian'].map(name => {
+    const project = createWorkspaceProfile({ name, guid: randomUUID(), root: '/home/u/project' })
+    project.tabs = [{ title: 'Same name', lastSessionId: SOURCE }]
+    return project
+  })
+  const primary = projects[0]!
+  const host = createWorkspaceProfile(directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [...projects, host], activeProfileId: primary.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const calls: string[] = []
+  h.stubWsl(id => { calls.push(id); throw new Error('Disconnected') }, path => path)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)
+  const edit = (action: unknown) => h.request('desktop:edit-session-collection', action)
+  const { rows } = await list()
+  assert.equal(rows.length, 2)
+  await edit({ type: 'create', name: 'Review' })
+  const id = (await list()).collections[0]!.id
+  for (const row of rows) await edit({ type: 'add', id, sessionId: row.id })
+  await h.restore()
+  const live = (await list()).rows.find(row => row.workspaceId === primary.id)!
+  assert.equal(live.id, rows.find(row => row.workspaceId === primary.id)!.id)
+  assert.equal(live.status, 'dormant')
+  await assert.rejects(async () => h.request('desktop:open-session-history', SOURCE), /no longer stored/)
+  assert.deepEqual(calls, [])
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', live.id, id), /reconnect/)
+  assert.deepEqual(calls, [primary.id])
+  const retry = (await list()).rows.find(row => row.id === live.id)!
+  assert.equal(retry.tabId, live.tabId)
+  assert.equal(retry.wsl?.distro, 'Ubuntu')
+}))
+
+test('WSL Sessions keeps history asleep and resumes one exact worktree conversation after close and restart', async () => {
+  const location = { name: 'CatalogFixture', guid: randomUUID(), root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'read-only', 'continue')
+  const feature = { path: '/home/u/Feature', name: 'Feature', branch: 'feature' }
+  const query = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }
+  let saved = ''
+  await fixture(async h => {
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const tab = await h.createWslCopilot(project.id, undefined, feature)
+    const [row] = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+    assert.equal(row?.tabId, tab)
+    await h.request('desktop:save-session-summary', row!.id, 'Continue here')
+    await h.request('desktop:close-tab', tab)
+    await h.flushConfig()
+    const closed = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows[0]!
+    assert.equal(closed.status, 'closed')
+    assert.equal(closed.id, row!.id)
+    assert.equal(closed.summary, 'Continue here')
+    saved = JSON.stringify(config)
+  })
+  await fixture(async h => {
+    const restored = JSON.parse(saved)
+    const closed = restored.sessionArchive.closed[0] as ClosedDesktopSession
+    h.configure(restored, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    let available = false
+    let mode = 'fresh'
+    let calls = 0
+    h.stubWsl((profileId, request, root) => {
+      calls++
+      assert.equal(profileId, project.id)
+      if (request.op === 'worktrees') return available ? [feature] : []
+      assert.equal(request.op, 'launch')
+      assert.equal(root, feature.path)
+      const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+      assert.equal(session.id, closed.tab.lastSessionId)
+      assert.equal(session.requireStored, true)
+      const args = [mode === 'fresh' ? '--session-id=' + session.id : '--resume=' + session.id]
+      if (mode === 'exit') args.push('--fixture-early-exit')
+      return { program: '/bin/copilot', args, sessionId: session.id, warning: null, version: '1' }
+    }, path => path)
+    await h.restore()
+    const list = async () => (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+    const open = async () => h.request('desktop:open-desktop-session', closed.id)
+    const latest = async () => h.request('desktop:continue-wsl-session', query)
+    assert.deepEqual((await list())[0]?.wsl, { distro: location.name, cwd: feature.path })
+    await assert.rejects(async () => h.request('desktop:preview-session-transfer', closed.id), /WSL/)
+    assert.equal(calls, 0)
+    await assert.rejects(latest(), /no longer a worktree/)
+    available = true
+    await assert.rejects(open(), /could not resume/)
+    mode = 'exit'
+    await assert.rejects(open(), /exited|failed/)
+    mode = 'resume'
+    h.setNextSpawn(async () => { throw new Error('spawn failed') })
+    await assert.rejects(open(), /spawn failed/)
+    assert.equal((await list())[0]?.status, 'closed')
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 0)
+    const before = calls
+    await Promise.all([open(), latest()])
+    await open()
+    assert.equal(calls, before + 2)
+    const rows = await list()
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]?.id, closed.id)
+    assert.equal(rows[0]?.status, 'running')
+    assert.equal(rows[0]?.summary, 'Continue here')
+    assert.equal(h.spawns.at(-1)?.cwd, feature.path)
+  })
+})
+
 test('a WSL tab saved in a worktree starts there only after Linux confirms the folder again', async () => fixture(async (harness) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
   const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'default', 'continue')
@@ -9193,10 +9313,10 @@ test('a WSL tab saved in a worktree starts there only after Linux confirms the f
   asked.length = 0
   await assert.rejects(async () => harness.request('desktop:restart-tab', saved.id), { message: 'No Linux here' })
   assert.deepEqual(asked, [{ op: 'worktrees', path: feature.path, root: undefined }, { op: 'launch', root: feature.path }])
-  // A tab at the workspace's folder is not asked about any worktree.
+  // Invalid worktree metadata cannot silently turn a saved conversation into a workspace-root launch.
   asked.length = 0
-  await assert.rejects(async () => harness.request('desktop:restart-tab', listed[1]!.id), { message: 'No Linux here' })
-  assert.deepEqual(asked, [{ op: 'launch', root: undefined }])
+  await assert.rejects(async () => harness.request('desktop:restart-tab', listed[1]!.id), /cannot be started/)
+  assert.deepEqual(asked, [])
   assert.deepEqual(harness.wslFacts(project.id).worktrees, [], 'a launch that failed runs nowhere')
 
   // What is written for the next start: the worktree with the tab that names it, and nothing for the others.

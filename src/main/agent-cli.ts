@@ -313,12 +313,13 @@ const SESSION_HEAD_BYTES = 1024 * 1024
  * from its first megabyte. A store, project or file that exists but cannot be read also gives null when no readable
  * project has the session: only a missing one counts as not stored. Everything read is data Claude Code wrote.
  */
-export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env, strict = false): Promise<string | null | undefined> {
   if (!UUID.test(sessionId)) return undefined
   const projects = join(claudeConfigRoot(env), 'projects')
   let folders: string[]
   try { folders = await readdir(projects) } catch (error) { return isMissingPathError(error) ? undefined : null }
   let unreadable = false
+  let found: string | undefined
   for (const folder of folders) {
     let head: string
     try {
@@ -328,15 +329,21 @@ export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv
       if (!isMissingPathError(error)) unreadable = true
       continue
     }
+    if (strict && found) return null
     for (const line of head.split('\n')) {
       let record: unknown
       try { record = JSON.parse(line) } catch { continue }
       const cwd = (record as { cwd?: unknown } | null)?.cwd
-      if (typeof cwd === 'string' && cwd.length > 0) return cwd
+      if (typeof cwd !== 'string' || !cwd) continue
+      if (!strict) return cwd
+      const entry = record as Record<string, unknown>
+      if (entry.sessionId !== sessionId || entry.isSidechain || entry.agentId || entry.parentToolCallId) return null
+      found = cwd
+      break
     }
-    return null
+    if (!found) return null
   }
-  return unreadable ? null : undefined
+  return unreadable ? null : found
 }
 
 /** Whether a file system error says the path, or a folder on it, does not exist. */
@@ -573,8 +580,20 @@ export async function storedOtherCliConfig(
  * `<root>/YYYY/MM/DD/rollout-<time>-<id>.jsonl`. Undefined when no rollout has the id; null when one does, but its
  * folder could not be read.
  */
-export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
-  for await (const path of codexSessionRollouts(sessionId, env)) {
+export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env, strict = false): Promise<string | null | undefined> {
+  let found: string | undefined
+  for await (const path of codexSessionRollouts(sessionId, env, undefined, strict)) {
+    if (strict) {
+      if (found) return null
+      try {
+        const first = JSON.parse((await readHeadOrThrow(path, SESSION_HEAD_BYTES)).split('\n', 1)[0]!)
+        const meta = first?.payload
+        if (first?.type !== 'session_meta' || meta?.id !== sessionId || !meta.cwd || typeof meta.cwd !== 'string'
+          || meta.source?.subagent || meta.source === 'subagent' || meta.agent_role) return null
+        found = meta.cwd
+        continue
+      } catch { return null }
+    }
     // A saved ID only needs its folder. Codex can append very large instructions
     // after cwd, beyond the complete-record limit used for fresh ownership.
     try {
@@ -587,17 +606,20 @@ export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv 
       return null
     }
   }
-  return undefined
+  return found
 }
 
 /** Matching rollout paths in newest calendar-folder order. Callers must validate the stored identity. */
-export async function* codexSessionRollouts(sessionId: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): AsyncGenerator<string> {
+export async function* codexSessionRollouts(sessionId: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, strict = false): AsyncGenerator<string> {
   if (!UUID.test(sessionId)) return
   const id = sessionId.toLowerCase()
   const root = codexSessionsRoot(env)
   const children = async (folder: string): Promise<string[]> => {
     signal?.throwIfAborted()
-    try { return (await readdir(folder)).sort().reverse() } catch { return [] }
+    try { return (await readdir(folder)).sort().reverse() } catch (error) {
+      if (strict && !isMissingPathError(error)) throw error
+      return []
+    }
   }
   for (const year of await children(root)) {
     if (!/^\d{4}$/.test(year)) continue
@@ -700,7 +722,7 @@ export async function antigravitySessionStored(sessionId: string, env: NodeJS.Pr
 }
 
 /** A summary or history entry by itself does not make a deleted conversation resumable. */
-export async function antigravityConversationInFolder(sessionId: string, cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+export async function antigravityConversationInFolder(sessionId: string, cwd: string, env: NodeJS.ProcessEnv = process.env, strict = false): Promise<boolean> {
   if (!UUID.test(sessionId)) return false
   const root = antigravityDataRoot(env)
   const id = sessionId.toLowerCase()
@@ -711,10 +733,13 @@ export async function antigravityConversationInFolder(sessionId: string, cwd: st
     return access(file, constants.R_OK).then(() => true, () => false)
   }))
   if (!files.some(Boolean)) return false
-  const row = readAntigravitySummaries(root)?.find(entry => entry.id === id)
+  const matches = readAntigravitySummaries(root)?.filter(entry => entry.id === id)
+  if (strict && matches && matches.length > 1) return false
+  const row = matches?.[0]
   if (row?.isSubagent) return false
   const paths = row?.workspacePaths.length ? row.workspacePaths
     : (await readAntigravityHistory(root)).filter(entry => entry.id === id).map(entry => entry.workspace)
+  if (strict) return paths.length > 0 && paths.every(path => path === cwd)
   const realCwd = await realpath(cwd).catch(() => null)
   for (const path of paths) {
     if (!isAbsolute(path)) continue
