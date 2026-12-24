@@ -2,7 +2,22 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { WslSessionInfo } from '../renderer/components/WslSessionInfo.js'
+import { AttachFiles } from '../renderer/components/WslFiles.js'
+import type { DesktopSessionTab } from './types.js'
 import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
+
+test('the WSL paperclip shows pending files only in compatible sessions', () => {
+  const render = (changes: Partial<DesktopSessionTab>) => renderToStaticMarkup(
+    <AttachFiles tab={{ status: 'running', wslDistro: 'Ubuntu', ...changes } as DesktopSessionTab} />)
+  for (const cli of SESSION_CLIS) {
+    const tab = cli === 'copilot' ? {} : { cli }
+    assert.match(render(tab), /Attach files/)
+    assert.match(render({ ...tab, wslAttachmentCount: 2 }), /Insert 2 pending files/)
+  }
+  assert.equal(render({ remote: true }), '')
+  assert.equal(render({ sideChat: true }), '')
+  assert.match(render({ status: 'starting' }), /disabled/)
+})
 
 test('WSL helper guidance distinguishes a missing bridge, a restricted session and a disconnected pane', () => {
   for (const detached of [false, true]) {

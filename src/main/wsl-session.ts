@@ -15,6 +15,7 @@ import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { validSnapshot, type WslSession } from './wsl-protocol.js'
 import { readWslSkillBundle } from './wsl-skills.js'
+import { sessionAttachments } from './wsl-attachments.js'
 import { PR_WORKFLOW_SKILL_NAMES } from './bundled-skills.js'
 
 /** Where a discovery finds its workspace connection. Only `current` may start one. */
@@ -209,9 +210,15 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     // Replace the merged host env at the final boundary, including for restarts.
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
+      const spawn = async () => {
+        const pty = await spawnNodePty(file, args, isolated)
+        // A tab can drop its event listeners before the underlying PTY exits.
+        pty.onExit(() => sessionAttachments.get(session)?.close())
+        return pty
+      }
       if (restricted || (cli === 'copilot' && !command.sessionId)) {
         await checkSwitch?.(client.target.root)
-        return spawnNodePty(file, args, isolated)
+        return spawn()
       }
       // Restart prepares twice. Only here has the previous process finished flushing its session log.
       const relays: WslClient[] = []
@@ -255,7 +262,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         options.signal?.throwIfAborted()
         args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir, launchId).args
         await checkSwitch?.(client.target.root)
-        const pty = await spawnNodePty(file, args, isolated)
+        const pty = await spawn()
         pty.onExit(stop)
         return pty
       } catch (error) { stop(); throw error }

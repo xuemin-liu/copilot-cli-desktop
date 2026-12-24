@@ -29,8 +29,10 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
         {!detached && <span><GitBranchIcon /> Git</span>}
         <span>{detached ? 'Show browser' : <><BrowserIcon /> Browser</>}</span>
         <span>Skills</span>
+        <span>Attach files</span>
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
+      <p>Use Attach files at an idle prompt to insert Linux paths without sending. The CLI may ask permission to read them.</p>
       <p>With shell access, choose <strong>host-meeting</strong>, <strong>review-meeting</strong> or <strong>co-work</strong> in Skills.</p>
       {cli === 'copilot'
         ? <p>To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>

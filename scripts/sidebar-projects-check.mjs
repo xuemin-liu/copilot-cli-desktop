@@ -31,6 +31,7 @@ if (!process.versions.electron) {
       openSessionHistory: id => {window.fixture.calls.push('history:'+id);return window.fixture.failHistory?Promise.reject(new Error('Unavailable')):Promise.resolve();},
       createTask:(tabId,title,replace)=>{window.fixture.calls.push({kind:'createTask',tabId,title,replace});return Promise.resolve();},
       taskAction:(id,action)=>{window.fixture.calls.push({kind:'taskAction',id,action});return Promise.resolve();},
+      deliveryAction:(id,action)=>{window.fixture.calls.push(action+':'+id);return Promise.resolve();},
       pauseAutomatic:(paused,projectId)=>{window.fixture.calls.push({kind:'pauseAutomatic',paused,projectId:projectId??null});return Promise.resolve();},
       configureAutomation:(projectId,repository,template,actors,id)=>{window.fixture.calls.push({kind:'configureAutomation',projectId,repository,template,actors,id:id??null});return Promise.resolve();},
       reportSidebarView: view => { window.fixture.views.push(view); return Promise.resolve(); },
@@ -60,13 +61,14 @@ if (!process.versions.electron) {
       const [activeTabId, setActiveTabId] = useState(null);
       window.setActiveTabId = setActiveTabId;
       const [tasks,setTasks]=useState([]);window.setTasks=setTasks;
+      const [deliveries,setDeliveries]=useState([]);window.setDeliveries=setDeliveries;
       const [defaults,setDefaults]=useState([]);window.setDefaults=setDefaults;
       const [automation,setAutomation]=useState({rules:[],previews:[]});window.setAutomation=setAutomation;
       const [pausedProjects,setPausedProjects]=useState([]);window.setPausedProjects=setPausedProjects;
       window.setCollapsed = setCollapsed;
       return <>
         <Sidebar profiles={profileList} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} workflowAutomation={automation} workflowPausedProjects={pausedProjects} activeProfileId="project-1" activeTabId={activeTabId}
-          installedCliVersion={null} canOpenTab collapsed={collapsed}
+          installedCliVersion={null} workflowDeliveries={deliveries} canOpenTab collapsed={collapsed}
           onProjectsOpenChange={recordOpen} onToggleCollapsed={() => setCollapsed(value => !value)}
           onSelectWorkspace={() => window.fixture.calls.push('add')}
           onActivateProfile={id => window.fixture.calls.push('activate:' + id)}
@@ -128,13 +130,15 @@ if (!process.versions.electron) {
           await delay(25)
         } while (Date.now() < end)
       }
-      const click = async (selector, leftInset = null) => {
+      const click = async (selector, leftInset = null, scroll = true) => {
         const point = await ui(`(() => {
           const element = document.querySelector(${JSON.stringify(selector)});
           if (!element) throw new Error('Missing click target');
-          element.scrollIntoView({block:'nearest'});
+          if (${scroll}) element.scrollIntoView({block:'nearest'});
           const rect = element.getBoundingClientRect();
-          return {x:Math.round(rect.left + (${JSON.stringify(leftInset)} ?? rect.width / 2)), y:Math.round(rect.top + rect.height / 2)};
+          const x = Math.round(rect.left + (${JSON.stringify(leftInset)} ?? rect.width / 2)), y = Math.round(rect.top + rect.height / 2);
+          if (!${scroll} && !element.contains(document.elementFromPoint(x, y))) throw new Error('Clipped target: ' + element.outerHTML.slice(0,150));
+          return {x,y};
         })()`)
         window.webContents.sendInputEvent({ type: 'mouseMove', ...point })
         window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
@@ -439,7 +443,7 @@ if (!process.versions.electron) {
         {id:'crash',title:'token=fixture-sensitive-value',workspaceProfileId:'project-3',status:'crashed',lastSessionId:null,lastActivityAt:1}
       ])`)
       await until(`document.querySelector('.needs-you-heading')?.textContent.includes('2 new')`, 'cross-project attention shown')
-      assert.equal(await ui(`document.querySelector('.needs-you').textContent.includes('fixture-sensitive-value')`), false)
+      assert.equal(await ui(`document.querySelector('.needs-you').outerHTML.includes('fixture-sensitive-value')`), false)
       assert.equal(await ui(`document.querySelector('.needs-you li strong').textContent`), 'token=[REDACTED]')
       await click('.needs-you li button')
       await until(`window.fixture.calls.at(-1) === 'tab:crash' && document.querySelector('.needs-you-heading').textContent.includes('1 new')`, 'opening attention navigates and marks seen without dismissing the reason')
@@ -461,6 +465,83 @@ if (!process.versions.electron) {
       assert.equal(formBounds,true,'automation controls fit the narrow sidebar')
       await writeFile(join(artifacts,'automation-preview.png'),(await window.webContents.capturePage()).toPNG())
       checks.push('Preview-first automation controls fit the narrow sidebar with scrolling')
+      await ui(`window.setAttentionTabs([727, 726, 728].map(number => ({
+        id: 'review-' + number, title: 'Review PR #' + number + ' · Claude Code (sonnet, high effort)',
+        workspaceProfileId: 'project-3', status: 'crashed', lastSessionId: null, lastActivityAt: number
+      })))
+      window.setAutomation({rules: [], previews: [
+        {id: 'past', title: 'Issue #684', state: 'started', summary: 'Long issue description. '.repeat(80)},
+        {id: 'pending', title: 'Issue #685', state: 'preview', summary: 'Pending preview. '.repeat(80)}
+      ]})`)
+      await until(`document.querySelectorAll('.needs-you-list li').length === 3 &&
+        document.querySelectorAll('.automation-history details').length === 2`, 'busy sidebar ready')
+      assert.deepEqual(await ui(`Array.from(document.querySelectorAll('.automation-history details'), d => d.open)`),
+        [false, true], 'past descriptions fold while pending previews remain readable')
+      window.setSize(900, 560)
+      await until('innerHeight <= 560', 'short sidebar viewport')
+      await ui(`document.querySelector('.automation-history li:last-child p').scrollIntoView({block:'end'})`)
+      assert.equal(await ui(`(() => {
+        const panel = document.querySelector('.workflow-automations')
+        const heading = panel.querySelector('summary')
+        const box = heading.getBoundingClientRect()
+        const alerts = document.querySelector('.needs-you-list')
+        const list = document.querySelector('.workspace-list').getBoundingClientRect()
+        return alerts.scrollWidth <= alerts.clientWidth && alerts.scrollHeight > alerts.clientHeight &&
+          panel.querySelector('form').getBoundingClientRect().bottom < box.top &&
+          document.elementFromPoint(box.left + 12, box.top + 10) === heading &&
+          panel.getBoundingClientRect().bottom <= list.top + 1 && list.height >= innerHeight / 5
+      })()`), true, 'scrolled preview keeps its own collapse control and leaves space for workspaces')
+      await writeFile(join(artifacts, 'scrolled-automation.png'), (await window.webContents.capturePage()).toPNG())
+      await click('.workflow-automations > summary', null, false)
+      await until(`!document.querySelector('.workflow-automations').open`, 'collapse scrolled automation')
+      await click(searchButton)
+      await ui(`window.fixture.requestView({group:'workspace'})
+        window.setDeliveries([{id:'handoff', source:'Review', state:'uncertain', scope:'review', sessionId:'prior'}])
+        window.setTasks([{id:'prior', sessionId:'prior', title:'Previous task', outcome:'completed', summary:'Long task. '.repeat(100), validation:[]}])`)
+      await until(`document.querySelectorAll('.sidebar-workflows > details').length === 3 &&
+        !!document.querySelector('.sidebar-search') && !!document.querySelector('.workspace-row')`, 'all workflow sections available')
+      const headings = `[...document.querySelectorAll('.needs-you-heading, .sidebar-workflows > details > summary, .project-schedules-button')]`
+      const layoutFits = `(() => {
+        const boxes = ${headings}.map(node => node.getBoundingClientRect())
+        const list = document.querySelector('.workspace-list').getBoundingClientRect()
+        return boxes.length === 5 && boxes.every((box,i) => box.height >= 20 && (!i || boxes[i-1].bottom <= box.top)) &&
+          list.height >= 48 && document.querySelector('.sidebar-settings').getBoundingClientRect().bottom <= innerHeight
+      })()`
+      await ui(`document.querySelector('.sidebar-workflows > details:last-child').open = false`)
+      assert.equal(await ui(layoutFits), true, 'closed headings do not overlap when only alerts are open')
+      await ui(`document.querySelectorAll('.sidebar-workflows > details').forEach(panel => panel.open = true)`)
+      for (const height of [560, 300]) {
+        window.setSize(900, height)
+        await until(`innerHeight === ${window.getContentSize()[1]}`, 'busy sidebar viewport resized')
+        assert.equal(await ui(layoutFits), true, 'non-overlapping controls and workspace access at ' + height)
+        await ui(`document.querySelector('.sidebar-workflows').scrollTop = 0
+          document.querySelector('.needs-you-list').scrollTop = 0
+          document.querySelector('.workspace-list').scrollTop = 0`)
+        await click('.needs-you-list li:first-child button', null, false)
+        await until(`window.fixture.calls.at(-1)?.startsWith?.('tab:review-')`, 'open stopped review')
+        const discard = '.sidebar-workflows > details:last-child li button:last-child'
+        await ui(`(() => { const group = document.querySelector('.sidebar-workflows'); group.scrollTop = group.scrollHeight })()`)
+        const positions = `${headings}.map(node => node.getBoundingClientRect().top).concat(document.querySelector('.workspace-list').scrollTop)`
+        const before = await ui(positions)
+        await ui(`document.querySelector('${discard}').scrollIntoView({block:'end', container:'nearest'})`)
+        assert.deepEqual(await ui(positions), before, 'body scroll preserves headings and workspace position')
+        await click(discard, null, false)
+        await until(`window.fixture.calls.at(-1) === 'discard:handoff'`, 'last handoff action reachable')
+        await click('.workspace-row', null, false)
+        await until(`window.fixture.calls.at(-1)?.startsWith?.('activate:')`, 'workspace row reachable')
+        assert.deepEqual(await ui(positions), before, 'workspace activation leaves panel positions intact')
+      }
+      await click(searchButton)
+      window.setSize(900, 900)
+      await until('innerHeight > 560', 'restore sidebar viewport')
+      await ui(`document.querySelector('.workflow-automations').open = false
+        window.fixture.requestView({group:'list'})
+        window.setAutomation({rules: [], previews: []})
+        window.setDeliveries([])
+        window.setTasks([])
+        window.setAttentionTabs([{id:'crash',title:'Again',workspaceProfileId:'project-3',status:'crashed',lastSessionId:null,lastActivityAt:2}])`)
+      await until(`!document.querySelector('.workflow-tasks')`, 'clear previous task')
+      checks.push('Long automation history and multiple alerts leave navigation accessible')
       await ui(`window.setTasks([{id:'task-a',sessionId:'history-a',projectId:'project-1',title:'Checkout change',request:'Original request',assignmentId:'assignment-a',scopeRevision:1,outcome:'needs-input',summary:'Choose behavior',updatedAt:1,question:'Which rounding policy?',worktreePath:'/worktrees/'+ 'long-directory-name-'.repeat(20),comparisonGroup:'comparison-a',meetingIds:['review-a'],validation:[{name:'Tests',status:'passed',revision:'abc123'}],artifacts:[{kind:'url',label:'Review PR',value:'https://github.com/o/r/pull/1'}],reports:[]}])`)
       await until(`!!document.querySelector('.workflow-tasks')`,'task details rendered')
       await ui(`document.querySelector('.workflow-automations').open=false;document.querySelectorAll('.workflow-tasks details,.workflow-tasks').forEach(node=>node.open=true)`)
@@ -495,6 +576,8 @@ if (!process.versions.electron) {
       await ui('window.fixture.failHistory=true')
       await click('.needs-you[aria-label="Needs you"] li:nth-child(2) button')
       await until(`document.querySelector('.needs-you[aria-label="Needs you"]').textContent.includes('The session is unavailable')`,'missing history retains a visible task and failure')
+      assert.equal(await ui(`document.querySelector('.needs-you-list').getBoundingClientRect().bottom <=
+        document.querySelector('.workflow-tasks').getBoundingClientRect().top`), true, 'history error leaves alerts clear of Tasks')
       await writeFile(join(artifacts,'closed-task-attention.png'),(await window.webContents.capturePage()).toPNG())
       checks.push('Closed-session task attention opens History and preserves missing-session recovery')
       await ui(`window.setDefaults([{revision:'revision-a',projectId:'project-1',repository:'owner/repo',reviewers:[{id:7,login:'reviewer'}],failedChecks:true,completeOnMerge:true,activatedAt:100}]);window.setTasks(tasks=>tasks.map(task=>({...task,createdAt:101})))`)
@@ -505,7 +588,9 @@ if (!process.versions.electron) {
       await until(`[...document.querySelectorAll('.workflow-followups input[type=checkbox]')].every(input=>input.checked)`,'accepting the template copies its choices')
       assert.equal(await ui(`window.fixture.calls.some(call=>call.kind==='followup')`),false,'acceptance alone launches nothing')
       await click('.workflow-followups input[type=url]')
+      await until(`document.activeElement === document.querySelector('.workflow-followups input[type=url]')`, 'follow-up URL field focused')
       await window.webContents.insertText('https://github.com/owner/repo/pull/123')
+      await until(`document.querySelector('.workflow-followups input[type=url]').validity.valid`, 'follow-up URL accepted')
       await click('.workflow-followups button[type=submit]')
       await until(`window.fixture.calls.at(-1)?.kind==='followup'`,'explicit enable reaches the bridge')
       assert.deepEqual(await ui(`window.fixture.calls.at(-1)`),{kind:'followup',taskId:'task-a',url:'https://github.com/owner/repo/pull/123',reviewers:['reviewer'],checks:true,complete:true})
@@ -516,7 +601,9 @@ if (!process.versions.electron) {
       await until(`document.querySelector('.workflow-tasks > form select')?.options.length===2`,'two known sessions offered')
       await ui(`document.querySelector('.workflow-tasks').open=true;const select=document.querySelector('.workflow-tasks > form select');select.value='choice-b';select.dispatchEvent(new Event('change',{bubbles:true}))`)
       await click('.workflow-tasks > form input')
+      await until(`document.activeElement === document.querySelector('.workflow-tasks > form input')`, 'task title field focused')
       await window.webContents.insertText('Selected task')
+      await until(`!document.querySelector('.workflow-tasks > form button[type=submit]').disabled`, 'task title accepted')
       await ui(`window.setAttentionTabs([{id:'choice-a',title:'Session A',workspaceProfileId:'project-1',lastSessionId:'session-a',status:'running'}])`)
       await until(`document.querySelector('.workflow-tasks > form select')?.value==='choice-a'`,'removed selection displays the remaining session')
       await click('.workflow-tasks > form button[type=submit]')

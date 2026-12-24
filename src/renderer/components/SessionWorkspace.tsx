@@ -7,6 +7,7 @@ import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
+import { AttachFiles } from './WslFiles.js'
 import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
@@ -171,6 +172,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} />)}
               {tab.id === main?.id && chatControl}
+              {tab.wslDistro && visible && !poppedOutTabIds.includes(tab.id) && <AttachFiles tab={tab} />}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
               {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
