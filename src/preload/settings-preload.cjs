@@ -55,6 +55,8 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
   setCopilotAutoUpdate: (enabled, channel) =>
     ipcRenderer.invoke('desktop-settings:set-copilot-auto-update', enabled, channel),
   recheckCopilotCapabilities: () => ipcRenderer.invoke('desktop-settings:recheck-copilot-capabilities'),
+  linuxPlugins: (id, key) => ipcRenderer.invoke('desktop-settings:linux-plugins', id, key),
+  changeLinuxPlugin: (id, key, target, action, value) => ipcRenderer.invoke('desktop-settings:change-linux-plugin', id, key, target, action, value),
   refreshCopilotResources: () => ipcRenderer.invoke('desktop-settings:refresh-copilot-resources'),
   mutateCopilotResource: (action, kind, name) =>
     ipcRenderer.invoke('desktop-settings:mutate-copilot-resource', action, kind, name),

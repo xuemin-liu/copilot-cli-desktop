@@ -368,7 +368,7 @@ Use the **Skills** menu for these files. The **Plugin source** field in Settings
 1. **Create.** Choose **Skills → create-desktop-skill-pack**. For example, ask it to “Package exa-search and
    exa-review from my Exa project as exa.skill-pack.json”. Check the file for private instructions, paths and secrets,
    then share it with your team or commit it to your project. You can also write the JSON by hand.
-2. **Install.** In a local session for the intended CLI, choose **Skills → Manage skill packs → Choose pack**.
+2. **Install.** In a local or WSL session for the intended CLI, choose **Skills → Manage skill packs → Choose pack**.
    Review the generated files and destination. Only install packs you trust. Agents can use instructions automatically
    and run commands. A skill can shadow commands or project skills. Installation applies to **all projects for that CLI**,
    including potentially running sessions. Repeat for another CLI if needed.
@@ -1199,6 +1199,20 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **Desktop integrations** still unavailable include attachments, turn checkpoints and usage tracking.
 
+### Update skills and plugins in WSL
+
+Open a workspace in the distribution you want to change. In **Skills → Manage skill packs**, check the
+distribution, CLI and Linux skills folder. Choose a trusted pack JSON file and review the generated instructions.
+To update a pack, remove the installed version first, then choose the new file. If the list reports edits,
+back up the files and resolve conflicts before reinstalling. **Forget and keep files** only drops the receipt.
+Reload skills or restart the session. Each installation applies to all projects using that Linux CLI home.
+
+For native plugins, open **Settings → Copilot extensions → Refresh plugins**. Check the distribution and
+Linux Copilot home. Enter a trusted plugin source to install, or a listed name to enable, disable or remove.
+To update, remove the old plugin and install the updated source. Restart running Linux Copilot sessions.
+If plugin management is unavailable, install or update Copilot CLI inside that distribution and refresh.
+After a disconnect, inspect the installation before retrying. Repeat separately in each distribution.
+
 Windows and Linux Copilot sessions use separate personal skills. Each uses its own `COPILOT_HOME/skills`,
 normally `~/.copilot/skills`. A copied skill stays available to other workspaces using that Linux home until
 you remove it. Changes on Windows do not sync. Desktop skips existing names in the Linux Copilot and
@@ -1241,7 +1255,6 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 | Control | What it does |
 | --- | --- |
 | **Chat** | Starts a separate chat with Desktop reviewers. Use **Skills → review-meeting** for a review meeting in WSL. |
-| **Manage skill packs** | Manages extra skills installed on Windows. |
 | Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |

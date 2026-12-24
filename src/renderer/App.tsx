@@ -240,6 +240,7 @@ export function App(): JSX.Element {
   }, [state.tabs, state.poppedOutTabIds, state.windowSessionId])
   const [packSource, setPackSource] = useState<DesktopSessionTab | null>(null)
   const packTab = packSource && state.tabs.find(tab => tab.id === packSource.id && tab.cli === packSource.cli
+    && tab.workspaceProfileId === packSource.workspaceProfileId && tab.wslDistro === packSource.wslDistro
     && (state.windowSessionId ? tab.id === state.windowSessionId : !separateIds?.includes(tab.id)))
   useEffect(() => { if (packSource && !packTab) setPackSource(null) }, [packSource, packTab])
   const packDialog = packTab && <SkillPacksDialog tab={packTab} close={() => setPackSource(null)} />

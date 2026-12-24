@@ -715,7 +715,7 @@ if (!process.versions.electron) {
     await click(header + ' .bundled-skills-toggle')
     await element(header + ' .bundled-skills-menu')
     assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES)
-    assert.ok(await ui("!document.querySelector('.manage-skill-packs')"))
+    assert.ok(await ui("!!document.querySelector('.manage-skill-packs')"))
     await capture('skills')
     const copy = '.copy-wsl-skills:enabled'
     await mkdir(join(source, 'assets'), { recursive: true })
@@ -822,7 +822,7 @@ if (!process.versions.electron) {
     await writeFile(join(workdir, 'toolbar-detached.png'), (await detached.webContents.capturePage()).toPNG())
     await bounds(detached, '.session-window .session-pane-header')
     await popup('document.querySelector(".wsl-info-toggle").click(); document.querySelector(".bundled-skills-toggle").click()')
-    await until(() => popup(`document.querySelectorAll(".bundled-skills-item:enabled").length === ${PR_WORKFLOW_SKILL_NAMES.length} && !document.querySelector(".manage-skill-packs")`), 'detached WSL skills')
+    await until(() => popup(`document.querySelectorAll(".bundled-skills-item:enabled").length === ${PR_WORKFLOW_SKILL_NAMES.length} && !!document.querySelector(".manage-skill-packs")`), 'detached WSL skills')
     await assert.rejects(ipc('copyWslSkills', tab.id), /in this window/)
     skillAnswer = { owner: detached }
     await popup('document.querySelector(".copy-wsl-skills").click()')

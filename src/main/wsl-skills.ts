@@ -99,7 +99,7 @@ async function lockHome(skillsDir: string): Promise<() => void> {
 }
 
 /** Coordinate personal imports and bundled provisioning, including across workspace workers. */
-export async function withWslSkillsHome<T>({ baseDir, skillsDir }: ReturnType<typeof cliSkillsLocations>, work: () => Promise<T>): Promise<T> {
+export async function withWslSkillsHome<T>({ baseDir, skillsDir }: ReturnType<typeof cliSkillsLocations>, work: () => Promise<T>, provision = true): Promise<T> {
   if (process.platform !== 'linux') throw new Error('Use native Linux storage.')
   const parent = dirname(baseDir)
   if (!validLinuxRoot(baseDir) || baseDir === '/' || /^\/mnt\/[a-z](\/|$)/i.test(baseDir)
@@ -107,13 +107,13 @@ export async function withWslSkillsHome<T>({ baseDir, skillsDir }: ReturnType<ty
   return withSkillsLock(skillsDir, async () => {
     const release = await lockHome(skillsDir)
     try {
-      for (const folder of new Set([baseDir, dirname(skillsDir), skillsDir])) await directory(folder)
+      if (provision) for (const folder of new Set([baseDir, dirname(skillsDir), skillsDir])) await directory(folder)
       return await work()
     } finally { release() }
   })
 }
 
-async function skillNames(root: string, names: Set<string>): Promise<void> {
+export async function skillNames(root: string, names: Set<string>): Promise<void> {
   const resolved = await realpath(root).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
   })

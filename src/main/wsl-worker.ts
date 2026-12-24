@@ -21,6 +21,7 @@ import { isForkSessionId } from './copilot-rpc.js'
 import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
+import { linuxPacks, linuxPlugins } from './wsl-extensions.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -256,6 +257,10 @@ async function handle(request: WslRequest): Promise<unknown> {
       return linuxReviewPin(root, { runner: runtime.runner, trust: trustStore }, request.local)
     }
     case 'import-skills': return importPersonalSkills(request.skills, request.explicitOnly)
+    case 'packs':
+    case 'change-pack': return linuxPacks(request)
+    case 'plugins':
+    case 'change-plugin': return linuxPlugins(root, request)
     case 'review-revision': {
       const runtime = await gitRuntime()
       if (!runtime) return { problem: 'git' }
@@ -311,9 +316,12 @@ async function handle(request: WslRequest): Promise<unknown> {
 }
 
 let stopping = false
+const packWrites = new Set<Promise<unknown>>()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
+  if (packWrites.size) await Promise.race([Promise.allSettled(packWrites), new Promise(resolve => setTimeout(resolve, 6000))])
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)
@@ -342,9 +350,12 @@ const reader = new FrameReader(({ id, request, approvalResult, discardResult, re
     approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
     return
   }
-  void discardId.run(id, handle, request as WslRequest).then(result => send({ id, result })).catch(error => {
+  if (stopping) return
+  const work = discardId.run(id, handle, request as WslRequest)
+  if ((request as WslRequest).op === 'change-pack') packWrites.add(work)
+  void work.then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
-  })
+  }).finally(() => packWrites.delete(work))
 })
 process.stdin.on('data', (chunk: Buffer) => { try { reader.push(chunk) } catch { void stop() } })
 process.stdin.on('end', stop).on('error', stop)

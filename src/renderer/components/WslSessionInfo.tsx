@@ -31,6 +31,7 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
         <span>Skills</span>
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
+      <p>Choose <strong>Skills → Manage skill packs</strong> for this CLI in {distro}.</p>
       <p>With shell access, choose <strong>host-meeting</strong>, <strong>review-meeting</strong> or <strong>co-work</strong> in Skills.</p>
       {cli === 'copilot'
         ? <p>To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
@@ -49,7 +50,6 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
         <li><strong>Chat</strong> with reviewers</li>
-        <li>Manage skill packs</li>
         {cli === 'copilot' && <>
           <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
           <li><span aria-hidden="true">⟳</span> Keep going and scheduled prompts</li>

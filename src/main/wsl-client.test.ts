@@ -411,6 +411,22 @@ test('an answer nobody asked for closes the channel', async t => {
   assert.equal(client.closed, true)
 })
 
+test('Linux extension changes stay busy through slow installs and report lost replies', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const request of [
+    { op: 'change-pack', cli: 'copilot', explicitOnly: false, target: '/home/user/.copilot/skills', change: { action: 'install', source: '{}' } },
+    { op: 'change-plugin', explicitOnly: false, target: '/home/user/.copilot', change: { action: 'install', value: 'org/repo' } },
+  ] as const) {
+    const { client, exit, flush } = await connected(t)
+    const change = client.call(request)
+    await flush()
+    t.mock.timers.tick(125_000)
+    assert.equal(client.busy, true)
+    exit(1)
+    await assert.rejects(change, /result is unknown.*Linux installation/)
+  }
+})
+
 test('a change that times out or loses its connection reports an unknown result and closes the channel', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const ending of ['timeout', 'exit'] as const) {

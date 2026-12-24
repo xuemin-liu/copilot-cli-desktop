@@ -301,7 +301,9 @@ import {
   isPassiveTerminalInput,
 } from './session-task.js'
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
-import { readSkillPack, skillPacks } from './skill-packs.js'
+import { readPackSource, skillPacks } from './skill-packs.js'
+import { samePackScope, type PackScope } from './pack-scope.js'
+import type { PackChange, PluginChange } from './wsl-protocol.js'
 import type { SkillPackPreview } from './skill-pack-format.js'
 import { bundledSkillsPickerShown, bundledSkillProblem, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
@@ -14611,7 +14613,7 @@ function resourceCopilotEnvironment(): NodeJS.ProcessEnv {
 }
 
 async function refreshCopilotResources(environment?: NodeJS.ProcessEnv): Promise<void> {
-  if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Manage Linux Copilot plugins in the WSL terminal.')
+  if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Use Copilot extensions in the active WSL workspace.')
   if (!copilotCapabilities.plugins) throw new Error('This Copilot CLI version does not expose plugin management; update it first')
   const previousOutput = copilotResources.output
   copilotResources = { status: 'loading', output: copilotResources.output, message: 'Loading Copilot resources…' }
@@ -14637,7 +14639,7 @@ async function refreshCopilotResources(environment?: NodeJS.ProcessEnv): Promise
 }
 
 async function runCopilotResourceMutation(args: string[]): Promise<void> {
-  if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Manage Linux Copilot plugins in the WSL terminal.')
+  if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Use Copilot extensions in the active WSL workspace.')
   const environment = resourceCopilotEnvironment()
   await runCopilotCommand(resolvedCopilot(), args, {
     cwd: activeWorkspaceProfile(desktopConfig)?.path ?? undefined,
@@ -16318,61 +16320,98 @@ ipcMain.handle('desktop:copy-wsl-skills', async (event, tabId: unknown) => {
 })
 
 // Keep one exact preview per window. A renderer can request a picker, never supply a path or file contents.
-const packPreviews = new WeakMap<BrowserWindow, { tabId: string; cli: SessionCli; target: string; preview: SkillPackPreview }>()
+const packViews = new WeakMap<BrowserWindow, {
+  scope: PackScope; target: string; key: string
+  pending?: { preview: SkillPackPreview; source: string }
+}>()
 
 function packContext(event: IpcMainInvokeEvent, tabId: unknown) {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session.')
   const owner = sessionWindows.get(tabId) ?? mainWindow
-  const cli: SessionCli = tabsState.tabs.find(tab => tab.id === tabId)?.cli ?? 'copilot'
-  const check = () => {
+  function readScope(): PackScope {
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (!tab || !bundledSkillsPickerShown(tab)) throw new Error('Open skill packs from a project session.')
+    const profileId = tab.workspaceProfileId
+    const distro = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+    const session = managedTabs.get(tab.id)?.session
+    if (distro?.name !== tab.wslDistro || (distro && !session)) throw new Error('Reopen the Linux session.')
+    return { tabId: tab.id, cli: tab.cli ?? 'copilot', profileId, distro: distro && { ...distro }, session }
+  }
+  const scope = readScope()
+  const { cli, distro, profileId } = scope
+  const check = () => {
     if (shuttingDown() || !owner || owner.isDestroyed() || !ownsSessionTerminal(event, tabId)
-      || !tab || tab.wslDistro || !bundledSkillsPickerShown(tab) || (tab.cli ?? 'copilot') !== cli) {
-      throw new Error('Open skill packs from a local session in this window.')
+      || migrationService?.exclusive || !samePackScope(scope, readScope())) {
+      throw new Error('Session changed. Reopen skill packs in this window.')
     }
   }
   check()
   if (!owner) throw new Error('Session window closed.')
-  const store = skillPacks(cli)
-  if (/[\p{Cc}\p{Cf}]/u.test(store.target)) throw new Error('Invalid skills directory.')
-  return { owner, cli, store, check, tabId }
+  const local = distro ? null : skillPacks(cli)
+  const list = async () => {
+    const result = local ? await local.list()
+      : await wsl.forProfile(profileId).call({ op: 'packs', cli, explicitOnly: isScriptedDevLaunch() }, check)
+    check()
+    if (typeof result.target !== 'string' || !result.target || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(result.target)) throw new Error('Invalid skills directory.')
+    return result
+  }
+  const view = (key: unknown) => {
+    check()
+    const current = packViews.get(owner)
+    if (!current || current.key !== key || !samePackScope(scope, current.scope) || (local && local.target !== current.target)) {
+      throw new Error('Installation changed. Reopen skill packs.')
+    }
+    return current
+  }
+  const changeLinux = (target: string, change: PackChange, beforeSend: () => void) =>
+    wsl.forProfile(profileId).call({ op: 'change-pack', cli, explicitOnly: isScriptedDevLaunch(), target, change }, beforeSend)
+  return { owner, scope, list, view, local, changeLinux }
 }
 
-ipcMain.handle('desktop:skill-packs', (event, tabId: unknown) => packContext(event, tabId).store.list())
+ipcMain.handle('desktop:skill-packs', async (event, tabId: unknown) => {
+  const { owner, scope, list } = packContext(event, tabId)
+  const result = await list()
+  const key = randomUUID()
+  packViews.set(owner, { scope, target: result.target, key })
+  return { ...result, key }
+})
 
-ipcMain.handle('desktop:preview-skill-pack', async (event, id: unknown) => {
-  const { owner, cli, store, check, tabId } = packContext(event, id)
-  packPreviews.delete(owner)
+ipcMain.handle('desktop:preview-skill-pack', async (event, id: unknown, key: unknown) => {
+  const { owner, view } = packContext(event, id)
+  delete view(key).pending
   const { canceled, filePaths } = await dialog.showOpenDialog(owner, {
     title: 'Open a Desktop skill pack', properties: ['openFile'], filters: [{ name: 'Skill pack', extensions: ['json'] }],
   })
   const source = filePaths[0]
   if (canceled || !source) return null
   if (/[\p{Cc}\p{Cf}]/u.test(source)) throw new Error('Invalid skill pack path.')
-  const preview = { ...await readSkillPack(source), source, token: randomUUID() }
-  check()
-  packPreviews.set(owner, { tabId, cli, target: store.target, preview })
+  view(key)
+  const file = await readPackSource(source)
+  const preview = { ...file.pack, source, token: randomUUID() }
+  view(key).pending = { preview, source: file.source }
   return preview
 })
 
-ipcMain.handle('desktop:change-skill-pack', async (event, tabId: unknown, action: unknown, token: unknown) => {
-  const { owner, cli, store, check } = packContext(event, tabId)
+ipcMain.handle('desktop:change-skill-pack', async (event, tabId: unknown, action: unknown, token: unknown, key: unknown) => {
+  const { owner, scope: { cli, distro }, list, view, local, changeLinux } = packContext(event, tabId)
+  const current = view(key)
+  const check = () => { view(key) }
   if (typeof token !== 'string' || (action !== 'install' && action !== 'remove' && action !== 'forget')) throw new Error('Invalid skill pack action.')
-  const label = sessionCliLabel(cli)
+  const label = sessionCliLabel(cli) + (distro ? ' in ' + distro.name : '')
   const prefix = cli === 'codex' ? '$' : '/'
   const confirm = async (button: string, message: string, detail: string) => {
     check()
     const { response } = await dialog.showMessageBox(owner, {
       type: 'warning', title: 'Desktop skill packs', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
-      message, detail: detail + '\n\n' + store.target,
+      message, detail: detail + '\n\n' + current.target,
     })
     check()
     return response === 1
   }
   if (action === 'install') {
-    const pending = packPreviews.get(owner)
-    if (!pending || pending.tabId !== tabId || pending.cli !== cli || pending.target !== store.target || pending.preview.token !== token) {
+    const pending = current.pending
+    if (!pending || pending.preview.token !== token) {
       throw new Error('Preview expired. Choose the file again.')
     }
     const pack = pending.preview
@@ -16380,16 +16419,20 @@ ipcMain.handle('desktop:change-skill-pack', async (event, tabId: unknown, action
     if (!await confirm('Trust and install', 'Install ' + pack.id + ' ' + pack.version + ' for all ' + label + ' projects?',
       'Only install instructions you trust. The agent may use them automatically, even in running sessions. They can influence commands and shadow existing skills or commands.\n\n'
       + names + '\n\nFrom ' + pack.source)) return false
-    await store.install(pack, check)
-    if (packPreviews.get(owner) === pending) packPreviews.delete(owner)
+    if (current.pending !== pending) throw new Error('Preview expired. Choose the file again.')
+    if (local) await local.install(pack, check)
+    else await changeLinux(current.target, { action, source: pending.source }, check)
+    if (current.pending === pending) delete current.pending
   } else {
-    const pack = (await store.list()).packs.find(item => item.token === token)
+    const result = await list()
+    const pack = result.target === current.target && result.packs.find(item => item.token === token)
     if (!pack) throw new Error('Pack changed. Reopen the skill packs list.')
     const forget = action === 'forget'
     if (!await confirm(forget ? 'Forget' : 'Remove', (forget ? 'Forget ' : 'Remove ') + pack.id + ' ' + pack.version + ' for ' + label + '?',
       (forget ? 'Keep all files. Skills will remain active and Desktop will no longer manage them.'
         : 'Remove these skills from all projects for this CLI.') + '\n\n' + pack.names.map(name => prefix + name).join(', '))) return false
-    await store.remove(pack.id, token, forget, check)
+    if (local) await local.remove(pack.id, token, forget, check)
+    else await changeLinux(current.target, { action, id: pack.id, token }, check)
   }
   return true
 })
@@ -18990,6 +19033,52 @@ ipcMain.handle('desktop-settings:recheck-copilot-capabilities', async (event) =>
   await recheckCopilotCapabilities()
   return settingsSnapshot()
 })
+function linuxPluginContext(event: IpcMainInvokeEvent, id: unknown, key: unknown) {
+  assertTrustedSettingsSender(event)
+  const profile = activeWorkspaceProfile(desktopConfig)
+  if (!profile?.wsl || profile.id !== id || wslKey(profile.wsl) !== key) throw new Error('Reopen Settings for the active WSL workspace.')
+  const name = profile.wsl.name
+  const check = () => {
+    assertTrustedSettingsSender(event)
+    const current = activeWorkspaceProfile(desktopConfig)
+    if (shuttingDown() || !current?.wsl || current.id !== id || current.wsl.name !== name || wslKey(current.wsl) !== key) {
+      throw new Error('Workspace changed. Reopen Settings.')
+    }
+  }
+  check()
+  return { check, name, client: () => wsl.forProfile(profile.id), explicitOnly: isScriptedDevLaunch() }
+}
+
+ipcMain.handle('desktop-settings:linux-plugins', async (event, id: unknown, key: unknown) => {
+  const { check, client, explicitOnly } = linuxPluginContext(event, id, key)
+  const list = await client().call({ op: 'plugins', explicitOnly }, check)
+  check()
+  return list
+})
+
+ipcMain.handle('desktop-settings:change-linux-plugin', async (event, id: unknown, key: unknown, target: unknown, action: unknown, value: unknown) => {
+  const { check, name, client, explicitOnly } = linuxPluginContext(event, id, key)
+  if (typeof target !== 'string' || !target.startsWith('/') || target.length > 4096 || typeof value !== 'string'
+    || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target + value) || (action !== 'install' && !isCopilotResourceAction(action))) {
+    throw new Error('Invalid Linux plugin request.')
+  }
+  const args = action === 'install' ? buildPluginInstallArgs(value) : buildResourceMutationArgs(action, 'plugin', value)
+  if (args[2] !== value) throw new Error('Invalid plugin name or source.')
+  const owner = BrowserWindow.fromWebContents(event.sender)
+  if (!owner) throw new Error('Settings window closed.')
+  const button = action[0]!.toUpperCase() + action.slice(1)
+  const { response } = await dialog.showMessageBox(owner, {
+    type: 'warning', title: 'Linux Copilot plugins', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
+    message: button + ' plugin in ' + name + '?',
+    detail: 'Linux Copilot CLI · ' + target + '\n\n' + value + '\n\nOnly use trusted plugins. They can execute commands.',
+  })
+  if (response !== 1) return false
+  check()
+  const change: PluginChange = { action, value }
+  await client().call({ op: 'change-plugin', explicitOnly, target, change }, check)
+  return true
+})
+
 ipcMain.handle('desktop-settings:refresh-copilot-resources', async (event) => {
   assertTrustedSettingsSender(event)
   await refreshCopilotResources()
