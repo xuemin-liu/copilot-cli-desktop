@@ -226,54 +226,106 @@ for (const draft of [false, true]) test(`a closure that one rule saw counts for 
   assert.deepEqual(h.started, [key(2)])
 }))
 
-test('a reading that answers late does not undo what a newer one showed', async () => fixture(async h => {
-  await h.rule()
-  h.host.ready = () => false
-  const api = h.host.api
-  let answer!: () => void, held = false
-  const late = new Promise<void>(resolve => { answer = resolve })
+/** Runs `act` while saving another rule waits for GitHub's default branch, before it asks for the list. Then `change` happens. */
+async function duringSave<T>(h: Awaited<ReturnType<typeof setup>>, act: () => Promise<T>, change: () => void): Promise<T> {
+  const { api } = h.host
+  let release!: () => void, reached = false, holding = true
+  const held = new Promise<void>(resolve => { release = resolve })
   h.host.api = async path => {
-    const result = await api(path)
-    if (path.includes('/pulls?') && !held) { held = true; await late }
-    return result
+    if (path.endsWith('/commits/main') && !reached) { reached = true; await held }
+    const answer = await api(path)
+    // A list asked for meanwhile would answer last, with what was true before the change.
+    if (path.includes('/pulls?') && holding) await saving
+    return answer
   }
-  // Another rule is saved: its reading starts before the pull request opens and ends after a newer one saw it.
   const saving = h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
-  while (!held) await new Promise(resolve => setImmediate(resolve))
+  while (!reached) await new Promise(resolve => setImmediate(resolve))
+  const acting = act()
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve))
+  change(); holding = false; release()
+  const [result] = await Promise.all([acting, saving])
+  h.host.api = api
+  return result
+}
+
+test('a pull request that opens between two readings is not taken for a closed one', async () => fixture(async h => {
+  await h.rule()
+  await duringSave(h, () => h.tick(), () => h.open(1))
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+test('one failed reading does not hold up the next', async () => fixture(async h => {
+  await h.rule()
   h.open(1)
-  await h.tick()
-  answer(); await saving
-  assert.equal(h.store.previews().find(p => p.key === key(1))!.state, 'preview')
-  h.host.ready = () => true
+  const { api } = h.host
+  h.host.api = async path => { if (path.includes('/pulls?')) throw new Error('offline'); return api(path) }
+  const failed = Promise.allSettled([1, 2].map(() => h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)))
+  assert.deepEqual((await failed).map(result => result.status), ['rejected', 'rejected'])
+  h.host.api = api
   await h.tick()
   assert.deepEqual(h.started, [key(1)])
 }))
 
-for (const during of ['its reading', 'the checks before its start']) test(`a closure that saving another rule saw during ${during} stops that start`, async () => fixture(async h => {
+test('a pull request counts from the second its rule was turned on, and also while that was being read', async () => fixture(async h => {
+  await h.tick(350)
+  h.open(1, { created_at: '2026-11-02T12:00:00Z' })
+  await h.rule()
+  h.open(2, { created_at: '2026-11-02T12:00:00Z' })
+  await h.tick()
+  assert.deepEqual(h.started, [key(2)], 'the one already listed is not new')
+  const { api, now } = h.host
+  let late = 0
+  h.host.now = () => now!() + late
+  h.host.api = async path => {
+    const answer = await api(path)
+    if (path.includes('/pulls?') && !late) { h.open(3); late = 5000 }
+    return answer
+  }
+  const [rule] = h.store.rules()
+  await h.store.setMode(rule!.id, 'automatic', rule!.revision)
+  h.host.api = api
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [key(2), key(3)])
+}))
+
+test('a closure that saving another rule saw during the checks before a start stops that start', async () => fixture(async h => {
+  await h.rule()
+  const pull = h.open(1), { launch } = h.host
+  h.host.launch = async (...args) => {
+    h.pulls.length = 0
+    await h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+    h.pulls.push(pull)
+    return launch(...args)
+  }
+  await h.tick()
+  h.host.launch = launch
+  await h.tick(); await h.tick()
+  assert.deepEqual(h.started, [])
+  assert.deepEqual([h.store.previews()[0]!.state, h.store.rules()[0]!.launches], ['stale', 0])
+}))
+
+test('a closure that saving another rule saw while a start waited to read stops that start', async () => fixture(async h => {
   await h.rule()
   h.host.ready = () => false
   const pull = h.open(1)
   await h.tick()
   h.host.ready = () => true
-  const reopenedAfterSave = async () => {
-    h.pulls.length = 0
-    await h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
-    h.pulls.push(pull)
+  h.pulls.length = 0
+  const { api } = h.host
+  let answer!: () => void, held = false
+  const wait = new Promise<void>(resolve => { answer = resolve })
+  h.host.api = async path => {
+    const result = await api(path)
+    if (path.includes('/pulls?') && !held) { held = true; await wait }
+    return result
   }
-  const { api, launch } = h.host
-  let lists = 0
-  if (during === 'its reading') h.host.api = async path => {
-    const answer = await api(path)
-    // The pass collects first. The second list is the one read for this start.
-    if (path.includes('/pulls?') && ++lists === 2) await reopenedAfterSave()
-    return answer
-  }
-  else h.host.launch = async (...args) => { await reopenedAfterSave(); return launch(...args) }
-  await h.tick()
-  Object.assign(h.host, { api, launch })
-  await h.tick(); await h.tick()
-  assert.deepEqual(h.started, [])
-  assert.deepEqual([h.store.previews()[0]!.state, h.store.rules()[0]!.launches], ['stale', 0])
+  const saving = h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
+  while (!held) await new Promise(resolve => setImmediate(resolve))
+  const starting = h.store.startPreview(h.store.previews()[0]!.id).catch(() => {})
+  h.pulls.push(pull); answer()
+  await Promise.all([saving, starting])
+  assert.deepEqual([h.started, h.store.previews()[0]!.state, h.store.rules()[0]!.launches], [[], 'stale', 0])
 }))
 
 test('a closure seen during a start also holds when that start is refused for something else', async () => fixture(async h => {
@@ -293,26 +345,17 @@ test('a closure seen during a start also holds when that start is refused for so
   assert.deepEqual([h.started, h.store.rules()[0]!.launches], [[], 0])
 }))
 
-for (const [now, state] of [['closed', 'stale'], ['a draft', 'preview']] as const) for (const which of ['reading for a start', 'last check']) test(`an out-of-date ${which} is not used when the pull request is ${now} by then`, async () => fixture(async h => {
+for (const [now, state] of [['closed', 'stale'], ['a draft', 'preview']] as const) for (const which of ['reading for a start', 'last check']) test(`the ${which} is never older than another reading, with the pull request ${now} by then`, async () => fixture(async h => {
   await h.rule()
   h.host.ready = () => false
-  const pull = h.open(1)
+  const pull = h.open(1), { launch } = h.host
   await h.tick()
   h.host.ready = () => true
-  const { api } = h.host, held = which === 'last check' ? 3 : 2
-  let lists = 0
-  h.host.api = async path => {
-    const answer = await api(path)
-    // This answer still lists it as ready. A newer one arrives first, because another rule is saved.
-    if (path.includes('/pulls?') && ++lists === held) {
-      if (now === 'closed') h.pulls.length = 0
-      else pull.draft = true
-      await h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
-    }
-    return answer
-  }
-  await h.tick()
-  h.host.api = api
+  const change = () => { if (now === 'closed') h.pulls.length = 0; else pull.draft = true }
+  if (which === 'last check') {
+    h.host.launch = (...args) => duringSave(h, () => launch(...args), change)
+    await h.tick()
+  } else await duringSave(h, () => h.store.startPreview(h.store.previews()[0]!.id).catch(() => {}), change)
   assert.deepEqual([h.started, h.store.previews()[0]!.state, h.store.rules()[0]!.launches], [[], state, 0])
 }))
 
