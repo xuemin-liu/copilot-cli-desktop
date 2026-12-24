@@ -78,12 +78,13 @@ function loadJobApi() {
   const times = kernel.func('int __stdcall GetProcessTimes(void *process, void *created, void *exited, void *kernel, void *user)')
   const inJob = kernel.func('int __stdcall IsProcessInJob(void *process, void *job, void *result)')
   const lastError = kernel.func('uint32_t __stdcall GetLastError()')
+  const wait = kernel.func('uint32_t __stdcall WaitForSingleObject(void *handle, uint32_t timeout)')
+  const exitCode = kernel.func('int __stdcall GetExitCodeProcess(void *process, void *code)')
   return {
     create: kernel.func('void * __stdcall CreateJobObjectW(void *attributes, void *name)'),
     open: kernel.func('void * __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)'),
     assign: kernel.func('int __stdcall AssignProcessToJobObject(void *job, void *process)'),
     terminate: kernel.func('int __stdcall TerminateJobObject(void *job, uint32_t exitCode)'),
-    wait: kernel.func('uint32_t __stdcall WaitForSingleObject(void *handle, uint32_t timeout)'),
     close: kernel.func('int __stdcall CloseHandle(void *handle)'),
     lastError,
     mayHaveChildren(pid: number): boolean {
@@ -117,6 +118,12 @@ function loadJobApi() {
       const created = Buffer.alloc(8), exited = Buffer.alloc(8), kernelTime = Buffer.alloc(8), user = Buffer.alloc(8)
       if (!times(process, created, exited, kernelTime, user)) throw new Error(`GetProcessTimes failed (${lastError()})`)
       return created.readBigUInt64LE()
+    },
+    /** Exited, or terminated and still being torn down: its handle is not signalled yet, but jobs already refuse it. */
+    ending(process: unknown): boolean {
+      if (wait(process, 0) === 0) return true
+      const code = Buffer.alloc(4)
+      return exitCode(process, code) !== 0 && code.readUInt32LE() !== 259 /* STILL_ACTIVE */
     },
     contains(job: unknown, process: unknown): boolean {
       const result = Buffer.alloc(4)
@@ -175,7 +182,7 @@ function assignExistingDescendants(api: ReturnType<typeof loadJobApi>, job: unkn
         if (api.created(child) !== entry.created || api.contains(job, child)) return false
         if (!api.assign(job, child)) {
           const error = api.lastError()
-          if (api.wait(child, 0) !== 0) throw new Error(`Could not assign descendant ${entry.pid} (${error})`)
+          if (!api.ending(child)) throw new Error(`Could not assign descendant ${entry.pid} (${error})`)
         }
         return true
       } catch (error) { reportFailure(error); return false }
@@ -197,10 +204,15 @@ export function startWindowsProcessWatchdog(pid: number): ProcessWatchdogLease {
     try {
       const job = api.create(null, null)
       if (!job) throw new Error(`CreateJobObject failed (${api.lastError()})`)
-      if (!api.setKillOnClose(job, true) || !api.assign(job, processHandle)) {
+      if (!api.setKillOnClose(job, true)) {
         const error = api.lastError()
         api.close(job)
-        if (api.wait(processHandle, 0) === 0) return { release() {} } // Already exited.
+        throw new Error(`SetInformationJobObject failed (${error})`)
+      }
+      if (!api.assign(job, processHandle)) {
+        const error = api.lastError()
+        api.close(job)
+        if (api.ending(processHandle)) return { release() {} } // Already exited or exiting.
         throw new Error(`Could not assign the process to a kill-on-close job (${error})`)
       }
       // Preserve the root's lease even if an inaccessible descendant prevents

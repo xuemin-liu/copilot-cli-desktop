@@ -178,7 +178,11 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       <button disabled={pending} type="button" onClick={()=>{if(window.confirm(`Delete the rule for ${rule.repository}? Its previews go with it. Sessions it started are kept.`))run(async()=>{await window.copilotDesktop.automationAction(rule.id,'delete');if(editing===rule.id)resetEditor()})}}>Delete rule</button>
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>
-    <ul>{previews.slice(0,limit).map(p=><li key={p.id}><strong>{previewHeading(p)}</strong><p>{p.summary}</p><span>{p.state}</span>
+    <ul className="automation-history">{previews.slice(0,limit).map(p=><li key={p.id}>
+      <details open={p.state==='preview'}>
+        <summary><strong>{previewHeading(p)}</strong> · {p.state}</summary>
+        <p>{p.summary}</p>
+      </details>
       {p.state==='preview'&&p.reviewRequired&&<p role="status">
         {p.reviewRequired==='changed'?'The issue text changed.':'The earlier preview could not verify the issue text.'}
         {' '}This summary may omit or redact changes. Review {issueReference(p.key)??p.key} on GitHub before starting manually.

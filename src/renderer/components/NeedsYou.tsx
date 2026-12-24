@@ -42,7 +42,7 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
   return <section className="needs-you" aria-label="Needs you">
     <button type="button" className="needs-you-heading" aria-expanded={open} onClick={() => setOpen(!open)}>Needs you · {items.length}{unread ? ` · ${unread} new` : ''}</button>
     {failure&&<p role="status">{failure}</p>}
-    {open && <ul>{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button>
+    {open && <ul className="needs-you-list">{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong title={item.title}>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button>
       {item.held?.map(prompt => <span key={prompt.id} className="needs-you-actions">
         <span className="needs-you-held" title={prompt.preview}>{prompt.preview} · {prompt.hold === 'missed' ? 'missed' : 'due'} {clockTime(prompt.dueAt)}</span>
         <button type="button" className="meeting-bar-button" aria-label={`Send now: ${prompt.preview}`} disabled={Boolean(prompt.sendBlocked)} title={prompt.sendBlocked}

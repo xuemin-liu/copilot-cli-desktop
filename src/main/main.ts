@@ -2966,17 +2966,21 @@ function popOutSessionTab(tabId: string, focus = true): void {
   window.on('hide', recomputeGitPause)
   window.on('minimize', recomputeGitPause)
   window.on('restore', recomputeGitPause)
-  window.on('focus', () => {
-    if (!multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
+  let closing = false
+  const onDocumentFocus = (): void => {
+    if (closing || !multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
+    // Archiving can remove the tab before its window finishes closing.
+    const current = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (!current) return
     if (activeWorkspaceRegularTabId() !== tabId) selectSessionInMain(tabId, false)
-    gitService?.requestRefresh(tab.workspaceProfileId)
-  })
+    gitService?.requestRefresh(current.workspaceProfileId)
+  }
+  window.on('focus', onDocumentFocus)
   revealOnStartup(window, process.platform, () => {
     if (shuttingDown() || sessionWindows.get(tabId) !== window) return
     if (focus && (!multipleDocuments || activeWorkspaceRegularTabId() === tabId)) focusSessionWindow(window)
     else window.showInactive()
   })
-  let closing = false
   const busy = (): boolean => {
     if (!projectToolService?.documentGitBusy(tab.browserProfileId ?? tabId)) return false
     window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
@@ -2989,7 +2993,11 @@ function popOutSessionTab(tabId: string, focus = true): void {
     closing = true
     void requestToolWindowFlush({ window, kind: 'panel' }).then(saved => {
       closing = false
-      if (window.isDestroyed() || busy()) return
+      if (window.isDestroyed()) return
+      if (busy()) {
+        if (window.isFocused()) onDocumentFocus()
+        return
+      }
       if (!saved) operationNotice('Some terminal history or Git drafts could not be transferred.')
       window.destroy()
     })
@@ -19441,6 +19449,29 @@ if (!app.requestSingleInstanceLock()) {
             cliQuotaService = null
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
+              // Exercise PTY shutdown under the packaged RunAsNode fuse, without a CLI install.
+              const terminal = await spawnNodePty(windowsSystemExecutable('cmd.exe'), ['/d', '/q', '/k', 'echo', 'pty-ready'], {
+                cwd: windowsSystemDirectory(), env: process.env, cols: 80, rows: 24,
+              })
+              try {
+                await new Promise<void>((resolve, reject) => {
+                  let output = ''
+                  let stopping = false
+                  const timer = setTimeout(() => reject(new Error('Packaged PTY did not stop')), 10_000)
+                  terminal.onExit(() => {
+                    clearTimeout(timer)
+                    if (stopping) resolve()
+                    else reject(new Error('Packaged PTY exited before the stop request'))
+                  })
+                  terminal.onData(data => {
+                    output += data
+                    if (!stopping && output.includes('pty-ready')) {
+                      stopping = true
+                      terminal.kill()
+                    }
+                  })
+                })
+              } finally { terminal.dispose?.() }
               // Exercise a real worker launch from app.asar without requiring a CLI installation.
               await runProbe(windowsSystemExecutable('where.exe'), ['where.exe'], {
                 cwd: windowsSystemDirectory(), env: process.env, windowsHide: true, timeout: 8_000,
