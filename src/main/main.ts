@@ -5927,7 +5927,6 @@ function confirmMeetingPrompt(tabId: string, deliveryId: string, seen: number): 
 const keepGoingLoops = new Map<string, KeepGoingLoop>()
 /** The desktop send being answered in a tab, from its journal begin until its interaction settles: at most one per tab. */
 interface DesktopSendTurn {
-  wslEnter?: { draft: PromptDraft; revision: number; output: number }
   kind: 'keep-going' | 'schedule'; deliveryId: string; nonceLine: string; scope: string; session: PtySession; sessionId: string
   promptsBefore: number; reporting: boolean; occurrenceId?: string
   /** The person typed over it (a key between paste and Enter, or a prompt of their own): their action discarded it. */
@@ -6180,6 +6179,8 @@ function desktopSendAvailability(tasks: ReturnType<typeof workflowViews>): Recor
 }
 function wslPromptReady(tabId: string, session: PtySession, phase: 'paste' | 'enter'): boolean {
   const draft = promptDrafts.get(tabId)
+  const pending = draft && wslPromptRecovery.get(draft)
+  if (pending && !hasWslReceipts(pending, wslPromptRelays.get(session)?.status?.userMessages)) return false
   return !!draft && !inputTransitionPending(tabId) && session.status === 'running' && session.acceptsInput
     && tabsState.tabs.find(tab => tab.id === tabId)?.status === 'running'
     && session.bracketedPaste && quoteTrust.get(session)?.blocked() === false && !sessionDialogMayBeOpen(tabId)
@@ -6243,7 +6244,9 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
     if (enter) {
       draft.commandOpensNoDialog()
       const run = desktopSendTurns.get(tabId)
-      if (run?.session === session) run.wslEnter = { draft, revision: draft.revision, output }
+      if (run?.session === session) {
+        reserveWslReceipt(draft, run.sessionId, output, result.userMessages, run.deliveryId)
+      }
     } else hooks.aborted()
     if (!holding()) return
     heldInput.delete(tabId)
@@ -6369,6 +6372,13 @@ function desktopSendConfirmExpired(tabId: string, deliveryId: string): void {
 }
 
 function forgetDesktopSendTurn(tabId: string): void {
+  const draft = promptDrafts.get(tabId)
+  const pending = draft && wslPromptRecovery.get(draft)
+  // Lost sends are governed by the uncertain handoff. A later Discard must
+  // not leave an orphaned delivery ID permanently blocking the composer.
+  if (draft && pending?.deliveryId && pending.deliveryId === desktopSendTurns.get(tabId)?.deliveryId) {
+    wslPromptRecovery.delete(draft)
+  }
   desktopSendTurns.delete(tabId)
   clearTimeout(desktopSendChecks.get(tabId)); desktopSendChecks.delete(tabId)
 }
@@ -6647,7 +6657,28 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
 
 // The working frame may be absent (commands) or too brief to sample (a fast reply).
 // Require a redraw after the tracked input and fresh proof of the same Linux owner.
-const wslPromptRecovery = new WeakMap<PromptDraft, { revision: number; output: number; recipient: string; requiredMessages: number }>()
+interface WslPromptRecovery {
+  revision: number
+  output: number
+  recipient: string
+  requiredMessages: number
+  deliveryId?: string
+}
+const wslPromptRecovery = new WeakMap<PromptDraft, WslPromptRecovery>()
+
+// Reserve at Enter, before any poll can observe the receipt. A single poll can cover
+// a Desktop prompt and several manual submissions. Each needs its own root message.
+function reserveWslReceipt(draft: PromptDraft, recipient: string, output: number, observed?: number, deliveryId?: string): void {
+  const prior = wslPromptRecovery.get(draft)
+  const previous = prior?.recipient === recipient ? prior.requiredMessages : 0
+  const requiredMessages = observed === undefined ? previous : Math.max(previous, observed) + 1
+  wslPromptRecovery.set(draft, { revision: draft.revision, output, recipient, requiredMessages,
+    ...(deliveryId ? { deliveryId } : {}) })
+}
+
+function hasWslReceipts(pending: WslPromptRecovery, observed: number | undefined): boolean {
+  return !pending.deliveryId && (observed ?? 0) >= pending.requiredMessages
+}
 
 async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Promise<void> {
   const tabId = tab.id, run = desktopSendTurns.get(tabId)
@@ -6662,12 +6693,12 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   const loop = keepGoingLoops.get(tabId)
   if (relay.awaitingRefresh) return
   const session = managedTabs.get(tabId)?.session
-  if (reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
+  if (!run && reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
+    && (!pending || hasWslReceipts(pending, status.userMessages))
     && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
-    if (recover && pending.revision === draft.revision && (status.userMessages ?? 0) >= pending.requiredMessages
-      && desktopSendBound(tabId, pending.recipient)) {
+    if (recover && pending.revision === draft.revision && desktopSendBound(tabId, pending.recipient)) {
       session.confirmEmptyCopilotPrompt()
     }
     if (session.idleCopilotPrompt === 'empty') {
@@ -6687,11 +6718,7 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
       run.recorded = true
     }
     if (status.end) {
-      const entered = run.wslEnter
-      if (entered && status.recorded && status.idle && !status.takeover && !run.takenOver
-        && entered.draft === draft && entered.revision === draft.revision) {
-        wslPromptRecovery.set(draft, { revision: entered.revision, output: entered.output, recipient: run.sessionId, requiredMessages: 0 })
-      }
+      if (pending?.deliveryId === run.deliveryId && status.recorded) delete pending.deliveryId
       settleDesktopSend(tabId, { nonce: run.nonceLine, interactionId: run.deliveryId, end: status.end,
         rootTool: status.tool, finalMessage: status.done ? KEEP_GOING_MARKER : null }, false)
     } else if (status.takeover) {
@@ -16368,15 +16395,15 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
       || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
     const submission = prompt?.note(input, Date.now(), dialogShown)
-    const manual = track && typeof submission === 'string' && submission.length > 0 && !submission.startsWith('/')
-    const observed = manual ? promptRelay(tab)?.status?.userMessages : undefined
+    // Cursor movement and history recall can make the text unknowable without
+    // making the Enter any less real. Only the log can confirm these submissions.
+    const manual = track && input.endsWith('\r') && !input.endsWith('\x1b\r') && !emptyEnter && !panelKey
+      && !editing && !prompt.panelCommand
+    const relay = manual && promptRelay(tab)
+    const observed = relay ? relay.status?.userMessages ?? relay.observedMessages : undefined
     if (track && (observed !== undefined || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
       const recipient = desktopRecipient(tab)
-      // An idle echo alone cannot acknowledge Enter. Require a new root user message followed
-      // by a completed or aborted turn, even if two submissions preceded the next poll.
-      const previous = pending && pending.recipient === recipient ? pending.requiredMessages : 0
-      const requiredMessages = observed === undefined ? previous : Math.max(previous, observed) + 1
-      if (recipient) wslPromptRecovery.set(prompt, { revision: prompt.revision, output: sessionOutputSequences.get(tabId) ?? 0, recipient, requiredMessages })
+      if (recipient) reserveWslReceipt(prompt, recipient, sessionOutputSequences.get(tabId) ?? 0, observed)
     } else if (editing && prompt.revision !== pending.revision) {
       pending.revision = prompt.revision
       pending.output = sessionOutputSequences.get(tabId) ?? 0

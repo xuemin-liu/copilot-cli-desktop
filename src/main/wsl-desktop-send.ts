@@ -24,6 +24,9 @@ export class WslPromptRelay {
   private identity?: string
   private checked = 0
   private retrySince: number | undefined
+  private messages?: number
+  /** For reserving the next receipt during a read gap. This never proves readiness. */
+  get observedMessages(): number | undefined { return this.messages }
   busy = false
 
   constructor(private readonly client: Pick<WslClient, 'target' | 'started' | 'call'>,
@@ -61,6 +64,7 @@ export class WslPromptRelay {
       const status = verified && !late ? result : null
       if (status) this.identity = status.identity
       if (!options.recover) {
+        if (status?.userMessages !== undefined) this.messages = status.userMessages
         // A negative reply (including a different identity) is definitive, even if late.
         this.retrySince = this.connected && (missing || (verified && late)) ? this.retrySince ?? Date.now() : undefined
         this.last = status

@@ -14270,7 +14270,8 @@ test('a model read from the conversation never stops a Claude Code tab from rest
 }))
 
 for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'cleared command', 'erased draft', 'retained draft',
-  'manual quick', 'manual slow', 'manual abort', 'manual double',
+  'manual quick', 'manual slow', 'manual abort', 'manual double', 'manual caret', 'manual recalled', 'manual read gap',
+  'manual after command', 'manual skill',
   'model selected', 'model sub-menu', 'model navigation', 'open picker', 'stale echo', 'changed recipient', '/clear', '/new']) {
   test('WSL desktop sends use the real terminal tracker after ' + action, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
@@ -14280,8 +14281,13 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     const tab = await h.createWslCopilot(project.id)
     const spawn = h.spawns.at(-1)!
     let userMessages = 1
-    const control = h.simulateLinuxPrompt(tab, async () => ({ identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
-      idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }), true)
+    const { WslPromptRelay } = await import('./wsl-desktop-send.js')
+    let unavailable = false
+    const control = h.simulateLinuxPrompt(tab, async () => {
+      if (unavailable) throw new Error('Temporary read gap')
+      return { identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
+        idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
+    }, true, action === 'manual read gap' ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
     const write = (data: string) => h.request('desktop:write-tab', tab, data)
@@ -14290,7 +14296,17 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     h.desktopSendTick()
     await pause(250)
     await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
-    if (action === 'stale echo' || action.startsWith('manual')) await write('real prompt')
+    if (action === 'manual read gap') {
+      unavailable = true
+      h.desktopSendTick()
+      await pause(60)
+      unavailable = false
+    }
+    if (action === 'manual after command') { await write('/usage'); await write('\r'); frame() }
+    if (action === 'manual skill') await write('/review-pr 5')
+    else if (action === 'manual recalled') await write('\x1b[A')
+    else if (action === 'stale echo' || action.startsWith('manual')) await write('real prompt')
+    if (action === 'manual caret') { await write('\x1b[D'); await write('\x1b[C') }
     if (action === '/usage' || action.endsWith('draft') || action === 'cleared command') await write('/usage')
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
@@ -14300,7 +14316,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (action === 'cleared command') { await write('x'); await write('\x03') }
     if (action.startsWith('manual')) {
       if (action === 'manual double') await write('second prompt\r')
-      if (action === 'manual abort') await write('\x1b')
+      if (action === 'manual abort' || action === 'manual skill') await write('\x1b')
       else frame('', '● Working esc esc edit prompt')
       if (action === 'manual slow') await pause(300)
       userMessages++
@@ -14344,7 +14360,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   }))
 }
 
-for (const interveningInput of ['none', 'submitted', 'erased']) {
+for (const interveningInput of ['none', 'submitted before', 'submitted after', 'erased before', 'erased after']) {
   test('WSL desktop sends after a brief working frame respect intervening input = ' + interveningInput, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -14354,6 +14370,7 @@ for (const interveningInput of ['none', 'submitted', 'erased']) {
     const spawn = h.spawns.at(-1)!
     const status: import('./wsl-protocol.js').WslPromptStatus = { identity: '1'.repeat(64), offset: 12, version: null, mode: null,
       idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
+    status.userMessages = 1
     const control = h.simulateLinuxPrompt(tab, async () => ({ ...status }), true)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       '\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer
@@ -14364,32 +14381,39 @@ for (const interveningInput of ['none', 'submitted', 'erased']) {
     await tick()
     await pause(1650)
     await schedule('First')
+    await schedule('Second')
     await tick()
     await waitFor(pasted, messages => messages.length === 1, 'first paste')
     spawn.emitData(frame('First'))
     await waitFor(() => spawn.written.includes('\r'), Boolean, 'first Enter')
-    if (interveningInput === 'submitted') await h.request('desktop:write-tab', tab, 'manual\r')
     spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
+    status.userMessages = 2
     status.recorded = true
     status.end = 'final'
-    await tick()
-    assert.equal((await h.request('desktop:get-state')).schedules![0]!.state, 'ended')
-    if (interveningInput === 'erased') {
+    if (interveningInput.endsWith('after')) await tick()
+    if (interveningInput.startsWith('submitted')) {
+      await h.request('desktop:write-tab', tab, 'manual\r')
+      spawn.emitData(frame())
+    } else if (interveningInput.startsWith('erased')) {
       await h.request('desktop:write-tab', tab, 'x')
       spawn.emitData(frame('x'))
       await h.request('desktop:write-tab', tab, '\x7f')
       spawn.emitData(frame())
     }
+    if (!interveningInput.endsWith('after')) await tick()
+    assert.equal((await h.request('desktop:get-state')).schedules!.filter(row => row.state === 'ended').length, 1)
     status.recorded = false
     status.end = null
     await pause(2150)
-    await schedule('Second')
     for (let i = 0; i < 3; i++) await tick()
-    assert.equal(pasted().length, interveningInput === 'submitted' ? 1 : 2)
-    if (interveningInput !== 'submitted') {
-      spawn.emitData(frame('Second'))
-      await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
+    if (interveningInput.startsWith('submitted')) {
+      assert.equal(pasted().length, 1, 'the scheduled receipt cannot also acknowledge the manual Enter')
+      status.userMessages = 3
+      for (let i = 0; i < 3; i++) await tick()
     }
+    assert.equal(pasted().length, 2)
+    spawn.emitData(frame('Second'))
+    await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
   }))
 }
 
