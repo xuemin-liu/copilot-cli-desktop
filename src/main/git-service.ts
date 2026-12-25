@@ -80,6 +80,8 @@ export interface GitServiceOptions {
   liveSessionFolders?(profileId: string): ReadonlyArray<string | null>
   /** Other Desktop processes that can be running inside a linked checkout. */
   storageTerminalFolders?(): readonly string[]
+  /** Reviewer areas have a separate lifetime and cleanup owner. */
+  storageReviewerRoot?: string
   /** Read-only GitHub API in the app's neutral working directory. */
   worktreeGithubApi?(signal: AbortSignal): Promise<GithubApi>
   /** Ask the person in a native window. Without it, anything that needs a confirmation is refused. */
@@ -1458,6 +1460,9 @@ export class GitService {
         if (matches.length !== 1 || !view || view.path !== path || view.head !== expected.headOid || view.branch !== expected.branch
           || view.main || view.current || view.bare || view.locked !== null || view.prunable !== null || !view.head) {
           throw new Error('Choose an available, unlocked linked worktree. Refresh if the checkout changed.')
+        }
+        if (this.options.storageReviewerRoot && isSameOrInside(view.path, this.options.storageReviewerRoot)) {
+          throw new Error('Storage inspection is unavailable in Desktop reviewer checkouts.')
         }
         const root = await storageRoot(view.path)
         const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, 'storage', signal)

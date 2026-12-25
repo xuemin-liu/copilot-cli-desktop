@@ -165,6 +165,7 @@ if (!process.versions.electron) {
     // A branch switch rewrites files: the check plays the session-activity gate and the native confirmation.
     let agentBusy = false
     const reportedWorktrees = []
+    let storageTools
     let confirmAnswer = true
     const confirmations = []
     // Discard saves copies here and "trashes" into a folder (the check never touches the real Recycle Bin).
@@ -183,6 +184,7 @@ if (!process.versions.electron) {
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
       liveSessionFolders: () => reportedWorktrees,
+      storageTerminalFolders: () => storageTools?.storageTerminalFolders() ?? [],
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
       snapshotDirectory: copies,
       trash: async absolute => { await rename(absolute, join(bin, `${Date.now()}-${absolute.split(/[\\\\/]/).pop()}`)) },
@@ -1915,15 +1917,44 @@ ${point.missing}`)
       await writeFile(join(storageTree, '.gitignore'), 'cache/\n')
       await mkdir(join(storageTree, 'cache'))
       await writeFile(join(storageTree, 'cache', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55')
+      const { plainFs } = await import('../dist/src/main/plain-fs.js')
+      const archive = join(storageTree, 'cache', 'default_app.asar')
+      await plainFs.promises.copyFile(join(process.resourcesPath, 'default_app.asar'), archive)
+      const bytes = (await plainFs.promises.stat(archive)).size + 43
+      const { formatFileSize } = await import('../dist/src/renderer/file-viewers.js')
       await clickByText('.git-tabs button', 'Branches')
       await until('!!document.querySelector(".git-worktree-storage button")', 'dirty linked checkout offers Inspect storage')
       assert.equal(await ui('!!document.querySelector(".git-storage-report")'), false)
+      // A different workspace uses this checkout as its default terminal folder, without a session owner.
+      const { ProjectToolService } = await import('../dist/src/main/project-tools.js')
+      const { ToolTerminals } = await import('../dist/src/main/tool-terminal.js')
+      storageTools = new ProjectToolService({
+        userData: join(directory, 'storage-tools'), owner: () => window, project: () => ({ name: 'other', path: storageTree }),
+        session: () => undefined, currentSession: () => null, defaults: () => ({ shared: false, overrides: 'private' }),
+        browserOptions: () => ({}), changed() {}, error(error) { throw error },
+      })
+      storageTools.terminalEnvironment = async () => ({})
+      storageTools.terminals = new ToolTerminals((_file, _args, { cwd }) => {
+        assert.equal(cwd, storageTree)
+        return { onData() {}, onExit() {}, write() {}, resize() {}, kill() {}, dispose() {} }
+      })
+      try {
+        const shell = await storageTools.terminalAction('other', { action: 'create', kind: 'local' })
+        assert.equal(shell.status, 'running')
+        await clickByText('.git-worktree-storage button', 'Inspect storage')
+        await until('!!document.querySelector(".git-worktree-storage [role=alert]")', 'workspace terminal blocks the scan')
+        assert.equal(await text('.git-worktree-storage [role=alert]'), 'A Desktop session or terminal uses this worktree.')
+      } finally {
+        await storageTools.dispose()
+        storageTools = undefined
+      }
       await clickByText('.git-worktree-storage button', 'Inspect storage')
       await until('!!document.querySelector(".git-worktree-storage [role=status]")', 'inspection started')
       await clickByText('.git-worktree-storage button', 'Cancel')
       await until('!document.querySelector(".git-worktree-storage [role=status]")', 'cancel stopped the inspection')
       await clickByText('.git-worktree-storage button', 'Inspect storage')
-      await until('document.querySelector(".git-storage-report")?.innerText.includes("43 B")', 'tagged folder measured on request')
+      await until(`document.querySelector(".git-storage-report")?.innerText.includes(${JSON.stringify(formatFileSize(bytes))})`, 'archive counted as a file')
+      await plainFs.promises.unlink(archive) // Electron must not retain an archive handle.
       await screenshot('storage.png')
       await clickByText('.git-worktree-storage button', 'Dismiss')
       await until('!document.querySelector(".git-storage-report")', 'storage snapshot dismissed')

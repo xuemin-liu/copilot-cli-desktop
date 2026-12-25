@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
+import { useContext, useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
 import { formatReviewText } from '../../main/git-review-format.js'
+import { errorMessage } from '../errors.js'
+import { GitRequestContext } from '../git-request.js'
 import { formatFileSize } from '../file-viewers.js'
 import type { GitWorktreePull, GitWorktreeView, WorktreeStorageReport } from '../../main/git-types.js'
 
@@ -104,6 +106,7 @@ const rowKey = (row: GitWorktreeView): string => JSON.stringify([row.path, row.h
 
 /** The repository's worktrees: where each is, what it has checked out, which session uses it, and Remove for a merged, unused one. */
 export function GitWorktreeList({ worktrees, error, storage, feedback, sessions, locked = false, onRemove, onCheckGithub }: GitWorktreeListProps): JSX.Element {
+  const { reportError, readSucceeded } = useContext(GitRequestContext)
   const [inspection, setInspection] = useState<Inspection | null>(null)
   const pending = useRef<{ request: string; cancel: () => void } | null>(null)
   const clear = (): void => {
@@ -127,14 +130,14 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
     pending.current = { request, cancel: () => {
       void window.copilotDesktop.gitWorktreeStorageCancel(profileId, repoId, request).catch(() => {})
     } }
-    const finish = (result: Inspection): void => {
+    const finish = (result: () => Inspection | null): void => {
       if (pending.current?.request !== request) return
       pending.current = null
-      setInspection(result)
+      setInspection(result())
     }
     void window.copilotDesktop.gitWorktreeStorage(profileId, repoId, request, row.path, { branch: row.branch, headOid: row.head })
-      .then(report => finish({ ...current, report }), (cause: unknown) => finish({ ...current,
-        error: cause instanceof Error ? cause.message : 'Storage inspection failed.' }))
+      .then(report => finish(() => readSucceeded() ? { ...current, report } : null),
+        (cause: unknown) => finish(() => reportError(cause) ? null : { ...current, error: errorMessage(cause) }))
   }
   const busy = !!inspection && !inspection.report && !inspection.error
   return (

@@ -1,12 +1,14 @@
 import { isUtf8 } from 'node:buffer'
 import { constants, type BigIntStats } from 'node:fs'
-import { lstat, open, opendir } from 'node:fs/promises'
+import { plainFs } from './plain-fs.js'
 import { dirname, isAbsolute, join, normalize } from 'node:path'
 import { isLocalFilesystemPath } from './external-targets.js'
 import { gitSucceeded, type GitRunner } from './git-runner.js'
 import type { WorktreeStorageReport } from './git-types.js'
 import { inspectWindowsPath, WIN_IO_REPARSE_TAG_MOUNT_POINT, WIN_IO_REPARSE_TAG_SYMLINK } from './windows-reparse.js'
 
+// Electron's patched fs opens .asar files as directories and can hold them locked after the scan.
+const { lstat, open, opendir } = plainFs.promises
 const TAG = Buffer.from('Signature: 8a477f597d28d172789f06886806bc55')
 const INSTALL_MARKERS = ['.package-lock.json', '.modules.yaml', '.yarn-integrity', '.yarn-state.yml']
 const MAX_FOLDERS = 256

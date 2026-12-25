@@ -1369,7 +1369,8 @@ function gitServiceInstance(): GitService | null {
       const cwd = tab.sessionCwd ?? tab.launchWorktreePath
       return tab.workspaceProfileId === profileId && cwd ? [cwd] : []
     }),
-    storageTerminalFolders: () => projectToolService?.localTerminalFolders() ?? [],
+    storageTerminalFolders: () => projectToolService?.storageTerminalFolders() ?? [],
+    storageReviewerRoot: reviewerAreaBase(),
     // A dormant CLI may have only a saved checkout path. Keep it protected even before its first restart.
     liveSessionFolders: () => tabsState.tabs.flatMap((tab) => {
       if (tab.status !== 'dormant') return tab.status !== 'completed' && tab.status !== 'crashed' ? [tab.sessionCwd ?? null] : []
