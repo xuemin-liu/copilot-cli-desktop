@@ -399,11 +399,23 @@ export class PromptDraft {
 
   get approvalPending(): boolean { return this.answeringApproval }
 
+  /** Question controls edit the dialog, leaving any underlying composer draft untouched. */
+  noteDialogKey(): void {
+    this.lastInputAt = Date.now()
+    this.inputRevision++
+  }
+
   /** A single key answered the approval and the CLI shows an empty prompt. Clear only
    * its input. An empty prompt says nothing about which conversation is active. */
   clearApprovalInput(): void {
     if (!this.answeringApproval) return
     this.answeringApproval = false
+    this.confirmEmptyInput()
+  }
+
+  /** Reset local tracking only after verifying an empty composer. Never write to the terminal. */
+  confirmEmptyInput(): void {
+    this.completionPrefix = null
     this.content = 'empty'
     this.typedChars = 0
     this.contextText = ''

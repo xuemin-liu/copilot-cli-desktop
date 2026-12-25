@@ -240,13 +240,15 @@ export class TerminalActivity {
     if (top >= 0 && /^[╰└][─━]+[╯┘]$/.test(rows.at(-1)!)) {
       const body = rows.slice(top + 1, -1)
       if (body.every(row => /^[│┃].*[│┃]$/.test(row))) {
-        const lines = body.map(row => row.slice(1, -1).trim()).filter(Boolean)
+        const lines = body.map(row => row.slice(1, -1).trim()).filter(line => line && !/^[─━]+$/.test(line))
         const title = rows[top]!.slice(1, -1).replace(/[─━]/g, '').trim() || lines.shift()
         if (title === 'Question' && lines.length >= 2) {
-          const hint = lines.at(-1)!.toLowerCase()
           const question = lines[0]!
-          if (/^↑\/↓ to select · enter to confirm · esc to cancel$/.test(hint)) return 'choices:' + question
-          if (/^enter to add new line · ctrl\+enter to submit(?: · |$)/.test(hint)) return 'text:' + question
+          // The hints wrap inside the border. "Other" keeps the selection
+          // controls in front of the multiline editor's submit hints.
+          const hint = lines.slice(1).join(' ').toLowerCase()
+          if (/(?:^| )↑\/↓ to select · enter to confirm · esc to cancel$/.test(hint)) return 'choices:' + question
+          if (/(?:^| )enter to add new line · ctrl\+enter to submit(?: · ctrl\+s to submit \(fallback\))?(?: · ctrl\+g to edit in editor)?(?: · esc to cancel)?$/.test(hint)) return 'text:' + question
         }
       }
     }

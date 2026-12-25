@@ -8561,6 +8561,44 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(spawn.written.slice(1), ['\r', 'next'])
   }))
 
+  if (where === 'wsl') for (const queued of ['none', 'held', 'working']) {
+    test('WSL desktop sends after Add notes with queued input = ' + queued, async () => fixture(async (h, directory) => {
+      const { id, spawn, ask, typed, echo } = await notesPanel(h, directory)
+      let userMessages = 1
+      const control = h.simulateLinuxPrompt(id, async () => ({
+        identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
+        idle: true, end: null, tool: false, done: false, takeover: false, recorded: false,
+      }), true)
+      const frame = (footer = 'Interactive · Manual Approval · / commands') =>
+        spawn.emitData('\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\n' + footer)
+      h.desktopSendTick()
+      await pause(250)
+      const outcome = ask()
+      await typed()
+      if (queued === 'held') await h.request('desktop:write-tab', id, 'next question\r')
+      echo()
+      assert.deepEqual(await outcome, { result: 'sent' })
+      userMessages++
+      if (queued === 'working') {
+        frame('● Working esc esc edit prompt')
+        await pause(200)
+        await h.request('desktop:write-tab', id, 'next question\r')
+      }
+      frame()
+      await h.request('desktop:schedule-create', id, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
+      const afterNotes = spawn.written.length
+      const pasted = () => spawn.written.slice(afterNotes).filter(data => data.includes('Copilot CLI Desktop'))
+      await pause(2150)
+      for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(90) }
+      if (queued !== 'none') {
+        assert.equal(pasted().length, 0, 'the notes receipt cannot cover a queued question')
+        userMessages++
+        for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(90) }
+      }
+      assert.equal(pasted().length, 1)
+    }))
+  }
+
   test(`Add notes never submits after the panel moves to another diff (${where})`, async () => fixture(async (h, directory) => {
     const { spawn, report, ask, typed, echo } = await notesPanel(h, directory)
     const outcome = ask()
@@ -14962,6 +15000,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'manual after shell approval', 'manual after shell key', 'unlisted approval', 'unlisted keep going',
   'queued after key approval', 'queued after enter approval', 'panel transcript recall', 'panel transcript idle',
   'answer boxed choice', 'answer boxed twice', 'answer boxed number', 'answer boxed typed', 'manual after two shells',
+  'answer boxed numbers', 'answer boxed down number', 'answer boxed down cancel', 'answer boxed other',
+  'answer boxed other number', 'answer boxed multiline', 'answer unknown layout', 'answer unknown keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
   '/compact', '/mcp', '/diff', '/session',
@@ -15000,7 +15040,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     h.desktopSendTick()
     await pause(250)
-    if (action !== 'unlisted keep going') await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
+    if (!action.endsWith('keep going')) await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
     if (action === 'manual read gap') {
       unavailable = true
       h.desktopSendTick()
@@ -15052,26 +15092,43 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         frame('', '● Working esc esc edit prompt')
         await waitFor(screen, value => value === 'working', 'return to the ordinary composer')
         await write('queued question')
+      } else if (action.startsWith('answer unknown ')) {
+        spawn.emitData('\x1b[2J\x1b[HUnknown dialog')
+        await pause(200)
+        await write('answer')
+        await write('\x13')
       } else if (action.startsWith('answer boxed ')) {
-        const dialog = async (question: string) => {
-          const typed = action === 'answer boxed typed'
-          const lines = ['Question', question, ...(typed
-            ? ['❯', 'enter to add new line · ctrl+enter to submit · ctrl+s to submit (fallback)']
-            : ['❯ 1. Yes', '  2. No', '↑/↓ to select · enter to confirm · esc to cancel'])]
+        const other = action.startsWith('answer boxed other')
+        const typed = action === 'answer boxed typed' || action === 'answer boxed multiline'
+        const dialog = async (question: string, editor = typed) => {
+          const instructions = (other ? '↑/↓ to select · ' : '') + 'enter to add new line · ctrl+enter to submit · ctrl+s to submit (fallback) · ctrl+g to edit in editor · esc to cancel'
+          const lines = ['Question', '─'.repeat(74), question, ...(editor
+            ? ['❯', ...instructions.match(/.{1,74}(?:\s|$)/g)!.map(line => line.trim())]
+            : ['❯ 1. Yes', '  2. No', '  3. Other (type your answer)', '↑/↓ to select · enter to confirm · esc to cancel'])]
           spawn.emitData('\x1b[2J\x1b[H' + ['╭' + '─'.repeat(76) + '╮',
             ...lines.map(line => '│ ' + line.padEnd(74) + ' │'), '╰' + '─'.repeat(76) + '╯'].join('\r\n'))
           await pause(200)
         }
         await dialog('Check the build?')
-        if (action === 'answer boxed twice') {
-          await write('\x1b[B')
-          await write('\r')
+        if (action === 'answer boxed twice' || action === 'answer boxed numbers') {
+          if (action === 'answer boxed numbers') await write('2')
+          else { await write('\x1b[B'); await write('\r') }
           await dialog('Check the tests?')
         }
-        if (action === 'answer boxed typed') {
+        if (other) {
+          await write(action.endsWith('number') ? '3' : '\x1b[A')
+          await dialog('Check the build?', true)
+        }
+        if (typed || other) {
           await write('my answer')
+          if (action.endsWith('multiline')) { await write('\n'); await write('second line') }
           await write('\x13')
-        } else await write(action === 'answer boxed number' ? '2' : '\x1b[B')
+        } else {
+          if (action.includes('down')) await write('\x1b[B')
+          if (action.endsWith('cancel')) await write('\x1b')
+          else if (action.includes('number')) await write('2')
+          else { await write('\x1b[B'); await write('\r') }
+        }
       } else if (action.startsWith('answer ')) {
         frame('', 'Enter to select · Esc to cancel')
         await pause(200)
@@ -15098,7 +15155,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
-    if (!first && !['panel transcript idle', 'answer boxed number', 'answer boxed typed'].includes(action)) await write('\r')
+    if (!first && action !== 'panel transcript idle' && !/^answer (boxed|unknown) /.test(action)) await write('\r')
     if (action === 'answer two steps') {
       frame('Other', 'Enter to confirm · Esc to cancel')
       h.desktopSendTick()
@@ -15181,7 +15238,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
     }
-    if (action === 'unlisted keep going') {
+    if (action.endsWith('keep going')) {
       const enable = (confirmation?: string) => h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient, confirmation })
       await enable()
       h.expireReceiptWait(tab)
@@ -15198,7 +15255,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await waitFor(pasted, messages => messages.length === 1, 'confirmed restart can nudge again')
       return
     }
-    if (action === 'unknown control' || action === 'unlisted approval') {
+    if (action === 'unknown control' || action === 'unlisted approval' || action === 'answer unknown layout') {
       assert.deepEqual(pasted(), [])
       h.expireReceiptWait(tab)
       h.desktopSendTick()

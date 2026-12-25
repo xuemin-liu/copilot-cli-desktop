@@ -7163,12 +7163,19 @@ interface WslPromptRecovery {
 }
 const wslPromptRecovery = new WeakMap<PromptDraft, WslPromptRecovery>()
 
+// A dialog key may be left in the local draft even after Linux has logged
+// the entire turn. Only a person can clear that disagreement, never a poll.
+function unconfirmedWslInput(tabId: string, draft: PromptDraft, pending: WslPromptRecovery): boolean {
+  return draft.empty ? !hasWslReceipts(pending, pending.relay.status?.userMessages)
+    : managedTabs.get(tabId)?.session.copilotInputFrame?.empty === true
+}
+
 function receiptOverdue(tab: DesktopSessionTab): boolean {
   const draft = promptDrafts.get(tab.id)
   const pending = draft && wslPromptRecovery.get(draft)
-  return !!draft?.empty && pending?.waitingSince !== undefined && Date.now() - pending.waitingSince >= 30_000
+  return !!draft && pending?.waitingSince !== undefined && Date.now() - pending.waitingSince >= 30_000
     && pending.relay === promptRelay(tab) && !!pending.relay.status?.idle
-    && pending.revision === draft.revision && !hasWslReceipts(pending, pending.relay.status.userMessages)
+    && pending.revision === draft.revision && unconfirmedWslInput(tab.id, draft, pending)
 }
 
 // Reserve at Enter, before any poll can observe the receipt. A single poll can cover
@@ -7221,7 +7228,7 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   // before its first successful read. Bind only the relay that saw that input.
   if (pending && pending.relay === relay && !pending.recipient && status) pending.recipient = desktopRecipient(current)
   if (pending && draft && pending === wslPromptRecovery.get(draft)) {
-    if (recover && reconcile && status?.idle && !pending.deliveryId && !hasWslReceipts(pending, status.userMessages)
+    if (recover && draft.quiet() && status?.idle && !pending.deliveryId && unconfirmedWslInput(tabId, draft, pending)
       && !draft.approvalPending && !sessionDialogMayBeOpen(tabId) && !relay.meeting && !run
       && session?.screenActivity !== 'working') pending.waitingSince ??= Date.now()
     else { delete pending.waitingSince; delete pending.notified }
@@ -17021,14 +17028,20 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   // A number selects an answer immediately. Typed answers use Ctrl+Enter
   // (or Ctrl+S); plain Enter in that dialog inserts a newline.
   if (track && relay && answering && step && (
-    (step.startsWith('choices:') && /^[1-9]$/.test(input) && prompt.empty)
-    || (step.startsWith('text:') && ['\x1b[13;5u', '\x1b[27;5;13~', '\x13', '\n'].includes(input)))) {
-    prompt.note('\r')
-    reserveWslReceipt(prompt, relay, desktopRecipient(tab), sessionOutputSequences.get(tabId) ?? 0, undefined, undefined, false, question)
-    if (session) wslReviewIntents.get(session)?.invalidate()
+    step.startsWith('text:') || (step.startsWith('choices:') && /^(?:[1-9]|\r|\x1b(?:[[O][AB])?)$/.test(input)))) {
+    const finished = input === '\x1b' || input === '\x03' || (step.startsWith('choices:')
+      ? /^[1-9\r]$/.test(input) : ['\x1b[13;5u', '\x1b[27;5;13~', '\x13'].includes(input))
+    prompt.noteDialogKey()
+    const output = sessionOutputSequences.get(tabId) ?? 0
+    if (finished) {
+      reserveWslReceipt(prompt, relay, desktopRecipient(tab), output, undefined, undefined, false, question)
+      if (session) wslReviewIntents.get(session)?.invalidate()
+    } else if (pending) {
+      pending.revision = prompt.revision
+      pending.output = output
+    }
     return
   }
-  if (answering && step && step.startsWith('text:') && input === '\r') input = '\x1b\r'
   const empty = prompt.empty && !(track && input === '\r' && session?.copilotInputFrame?.empty === false)
   // PromptDraft tracks edits and picker navigation. Recovery still requires a known
   // empty composer, and a nonempty submission must earn new log evidence.
@@ -17468,17 +17481,18 @@ function receiptToken(id: string, tabId: string, snapshot: string): string | nul
 }
 function confirmWslInput(draft: PromptDraft): void {
   wslPromptRecovery.delete(draft)
+  if (!draft.empty) draft.confirmEmptyInput()
   draft.conversationIdentified()
   draft.commandOpensNoDialog()
 }
 function receiptConfirmation(id: string, { tabId, snapshot }: { tabId: string; snapshot: string }) {
   const draft = promptDrafts.get(tabId)
   const pending = draft && wslPromptRecovery.get(draft)
-  if (!pending || !draft || hasWslReceipts(pending, pending.relay.status?.userMessages)) return null
+  if (!pending || !draft || !unconfirmedWslInput(tabId, draft, pending)) return null
   const session = managedTabs.get(tabId)?.session
   const status = pending.relay.status
   if (!session || pending.relay !== wslPromptRelays.get(session) || !status?.idle || pending.deliveryId
-    || pending.revision !== draft.revision || !draft.empty || !draft.quiet() || draft.approvalPending
+    || pending.revision !== draft.revision || !draft.quiet() || draft.approvalPending
     || draft.explicitResumePending || sessionDialogMayBeOpen(tabId) || heldInput.has(tabId)
     || inputTransitionPending(tabId) || pending.relay.meeting || desktopSendTurns.has(tabId)) {
     throw new Error('Wait for an empty Copilot prompt and try Send now again.')
@@ -18276,11 +18290,9 @@ async function sendWslGitNoteQuestion(
     heldInput.delete(tabId)
     if (!sameSessionRecipient(tabId, initialSession, initialRecipientId)) return
     const current = managedTabs.get(tabId)?.session
-    const intent = current && wslReviewIntents.get(current)
     for (const data of queued) {
       if (current) quoteTrust.get(current)?.noteInput(data)
-      const submission = promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
-      if (submission !== undefined) intent?.invalidate()
+      notePromptInput(tabId, data)
       current?.write(data)
     }
   }
@@ -18362,7 +18374,7 @@ async function sendWslGitNoteQuestion(
     writeEnter: () => {
       initialSession.write('\r')
       quoteTrust.get(initialSession)?.noteInput('\r')
-      promptDrafts.get(tabId)?.note('\r')
+      notePromptInput(tabId, '\r')
       promptDrafts.get(tabId)?.commandOpensNoDialog()
     },
     releaseHeld,
@@ -18415,7 +18427,7 @@ async function submitGitNotesRequest(
   }
   const type = (data: string): void => {
     quoteTrust.get(session)?.noteInput(data)
-    promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
+    notePromptInput(tabId, data)
     noteOtherCliInput(tabId, data)
     session.write(data)
   }
