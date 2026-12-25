@@ -43,6 +43,11 @@ export function isTaskConversation(tab: DesktopSessionTab): boolean {
   return !tab.cli && (!tab.wslDistro || isWorkflowCliVersion(tab.cliVersion)) && !tab.tempReviewer && !!tab.lastSessionId
 }
 
+/** Windows History cannot reopen a conversation from the Linux CLI store. */
+export function linuxTaskRecovery(sessionId: string): string {
+  return `The WSL tab is closed. In the original WSL project, use Copilot CLI to resume session ${sessionId} if it is still stored.`
+}
+
 export function tabSupportsTaskReporting(tab: DesktopSessionTab): boolean {
   return !tab.wslDistro && isTaskConversation(tab) && supportsTaskReporting({
     version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset,

@@ -1,4 +1,5 @@
 import type { DesktopSessionTab } from './types.js'
+import { linuxTaskRecovery } from './workflow-capabilities.js'
 import type { MeetingView } from './meeting.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import type { WorkflowTask } from './workflow-types.js'
@@ -14,7 +15,7 @@ export const ATTENTION_REASONS = ['Session stopped unexpectedly', 'Needs approva
 export type AttentionReason = typeof ATTENTION_REASONS[number]
 /** A scheduled prompt held for the person, shown with its preview and due time beside Send now and Discard. */
 export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: 'missed' | 'target'; sendBlocked?: string }
-export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
+export interface AttentionItem { tabId: string; sessionId?: string; reviewUrl?: string; recovery?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
 /** Desktop sends that may need the person: a loop that stopped by itself, a scheduled prompt held for them. */
 export interface AttentionExtras { keepGoing?: readonly KeepGoingView[]; schedules?: readonly ScheduleView[] }
 const heldOccurrences=(schedules:readonly ScheduleView[],sessionId:string|null|undefined,hold:'missed'|'target'):ScheduleView[]=>
@@ -101,7 +102,10 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(missed.length)reasons.push('Scheduled prompt missed')
     if(unsent.length)reasons.push('Scheduled prompt not sent')
     if(reasons.length){const facts=evidence(task.sessionId,reasons,task,[],grant??postGrant,uncertain,undefined,missed,unsent),actions=scheduleActions([...missed,...unsent])
-      result.push({tabId:`task:${task.id}`,sessionId:task.sessionId,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
+      const target=task.reviewOnly
+        ? task.pullUrl ? {reviewUrl:task.pullUrl} : {recovery:'Check the review in Tasks.'}
+        : task.repositoryPath?.startsWith('wsl:') ? {recovery:linuxTaskRecovery(task.sessionId)} : {sessionId:task.sessionId}
+      result.push({tabId:`task:${task.id}`,...target,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
 
   }
   for(const delivery of deliveries){

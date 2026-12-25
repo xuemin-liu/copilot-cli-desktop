@@ -159,7 +159,7 @@ interface Harness {
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
-  linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number}
+  linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe():void}
   /** Whether the CLI's installed review-pr skill is the bundled one. */
   setReviewSkillBundled(bundled: boolean): void
   /** The CLI of a tab reports what it is doing. */
@@ -989,7 +989,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             automaticTurns.set(tabId,{session,ruleId:'owner',deliveryId:item.id,grant,timer,digest:'test',stopping:false,authorized:()=>true})
             interruptAutomaticProject(projectId,'unrelated')
             if(automaticTurns.get(tabId).stopping)throw new Error('Unrelated rule interrupted investigation')
-            return {id:item.id,canStart:()=>automaticProjectReady(projectId),manualInterrupts:()=>interrupts}
+            return {id:item.id,canStart:()=>automaticProjectReady(projectId),manualInterrupts:()=>interrupts,
+              loseProof:()=>holdLinuxTurn(tabId,false),
+              observe:()=>{working=true;automaticTurns.get(tabId)?.checkHeld?.()}}
           },
           sessionActivity(tabId, activity) {
             const { session } = managedTabs.get(tabId);
@@ -11499,6 +11501,31 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   h.setGithubApi(async () => { throw new Error('Windows gh must not be used for WSL rules') })
   return { active, project, asked, answers, github, rules, start, tip, guide }
 }
+
+for(const heldFirst of [false,true])test('a WSL rule still interrupts once when proof returns, already held='+heldFirst,async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=h.linuxStopFixture(id,project.id,false)
+  if(heldFirst) {
+    slot.loseProof()
+    await pause(25)
+    slot.observe()
+    await pause(25)
+    assert.equal(h.spawns.at(-1)!.written.includes('\x03'),false,'missing proof alone never requests an interrupt')
+    h.interruptAutomaticTurn(id)
+  } else {
+    h.pauseAutomaticProject(project.id)
+    await pause(25)
+    slot.observe()
+  }
+  await pause(25)
+  slot.observe()
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.filter(text=>text==='\x03').length,1)
+  assert.equal(h.reviewSlots(project.id),1)
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(h.reviewSlots(project.id),0)
+}))
 
 for(const working of [false,true])test('a WSL rule stop holds the slot until reconciliation, verified working='+working,async()=>fixture(async(h,directory)=>{
   const {project,rules}=await linuxReviews(h,directory)

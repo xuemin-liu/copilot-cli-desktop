@@ -35,7 +35,9 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
     setSeen(next)
     try { localStorage.setItem('workflow-attention-seen', JSON.stringify([...next])) } catch { /* keep the in-memory acknowledgment */ }
     setFailure(null)
-    if(item.sessionId)void (onOpenSession?onOpenSession(item.sessionId):window.copilotDesktop.openSessionHistory(item.sessionId)).catch(()=>setFailure('The session is unavailable. Its task remains in Tasks; no replacement session was created.'))
+    if(item.recovery)setFailure(item.recovery)
+    else if(item.reviewUrl)void window.copilotDesktop.openExternalUrl(item.reviewUrl).catch(()=>setFailure('The PR could not be opened. Check Tasks.'))
+    else if(item.sessionId)void (onOpenSession?onOpenSession(item.sessionId):window.copilotDesktop.openSessionHistory(item.sessionId)).catch(()=>setFailure('The session is unavailable. Its task remains in Tasks; no replacement session was created.'))
     else onActivate(item.tabId)
   }
   if (compact) return <button type="button" className="icon-button" title={`Needs you: ${items.length}`} aria-label={`Needs you: ${items.length}`} onClick={() => { setOpen(true); onExpand() }}>!</button>

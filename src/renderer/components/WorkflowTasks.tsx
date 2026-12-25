@@ -4,7 +4,7 @@ import type { WorkflowTask, TaskAction, TaskArtifact } from '../../main/workflow
 import type { DesktopSessionTab, WorkspaceProfile } from '../../main/types.js'
 import type { TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import type { TieredReviewView } from '../../main/tiered-review.js'
-import { isTaskConversation, tabSupportsTaskReporting } from '../../main/workflow-capabilities.js'
+import { isTaskConversation, linuxTaskRecovery, tabSupportsTaskReporting } from '../../main/workflow-capabilities.js'
 import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followups.js'
 import { ReviewPrForm, TaskFollowups } from './WorkflowFollowups.js'
 import { TieredReviewResults } from './TieredReviewResults.js'
@@ -47,7 +47,12 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
   const renderArtifacts=(artifacts:readonly TaskArtifact[]=[]):JSX.Element[]=>artifacts.map((artifact,index)=><p key={index}>{artifact.kind==='url'
     ?<button type="button" title={artifact.value} onClick={()=>{void window.copilotDesktop.openExternalUrl(artifact.value).catch(()=>setFailure('The artifact could not be opened.'))}}>{artifact.label} · {artifact.value}</button>
     :<span>{artifact.label}: {artifact.value}</span>}</p>)
-  const renderTasks = (items: readonly WorkflowTask[]): JSX.Element => <ul>{items.map(task => <li key={task.id}>
+  const renderTasks = (items: readonly WorkflowTask[]): JSX.Element => <ul>{items.map(task => {
+    const linux = task.repositoryPath?.startsWith('wsl:')
+    const tab = linux
+      ? tabs.find(t=>!t.remote && t.wslDistro && t.workspaceProfileId===task.projectId && t.lastSessionId===task.sessionId)
+      : known.find(t=>t.lastSessionId===task.sessionId)
+    return <li key={task.id}>
       <strong>{task.title}</strong><span>{task.outcome}{task.awaitingSubmission ? ' · Awaiting submitted work' : ''}</span><p>{task.summary}</p>
       {task.question && <p><strong>Question:</strong> {task.question}</p>}
       <details><summary>Task details</summary>
@@ -68,15 +73,14 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
           </div>)}
         </details>}
       </details>
-      {!task.reviewOnly && <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(task.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>}
+      {!task.reviewOnly && (linux && !tab ? <p>{linuxTaskRecovery(task.sessionId)}</p> : <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(task.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>)}
       {task.validation.map((check, index) => <span key={index}>{check.name}: {check.status}{check.revision ? ` · ${check.revision}` : ''}</span>)}
       {task.outcome !== 'completed' && task.outcome !== 'cancelled' && <>
         <label>Recorded outcome<select value={task.outcome} onChange={event=>finish(task.id,event.target.value as TaskAction)}>
           {['unknown','working','needs-input','ready','blocked','failed'].map(value=><option key={value} value={value}>{value}</option>)}
         </select></label>
         {!task.reviewOnly && (() => {
-          const tab=known.find(tab=>tab.lastSessionId===task.sessionId)
-          if(!tab)return <p>The session is not open. Open it from History to continue.</p>
+          if(!tab)return linux ? null : <p>The session is not open. Open it from History to continue.</p>
           if (tabSupportsTaskReporting(tab)) return null
           return <p>Structured reports are unavailable. Set the outcome manually.</p>
         })()}
@@ -85,7 +89,7 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
         {!task.reviewOnly && <TaskFollowups taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />}
       </>}
       {['completed','cancelled'].includes(task.outcome)&&<button type="button" title="Deletes only this local task record; sessions, files, worktrees and handoff evidence are kept" onClick={()=>{if(window.confirm(`Delete local task history for "${task.title}"? Its request copy and report history will be removed. Sessions, files, worktrees and handoff evidence are kept.`))finish(task.id,'delete')}}>Delete task history</button>}
-    </li>)}</ul>
+    </li>})}</ul>
   return <details className="needs-you workflow-tasks"><summary>Tasks · {tasks.length}{notices.length > 0 ? ' · Check tracking' : ''}</summary>
     {failure && <p role="status">{failure}</p>}
     {error && <p role="status">{error}</p>}

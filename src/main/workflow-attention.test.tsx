@@ -26,6 +26,18 @@ test('closed tasks remain actionable and failures and questions sort ahead of re
   const items=workflowAttention([],[],tasks)
   assert.deepEqual(items.map(item=>item.sessionId),['failure','question','ready'])
   assert.equal(items[0]?.tabId,'task:failure')
+  const pullUrl='https://github.com/owner/repo/pull/1'
+  const [review]=workflowAttention([],[],[{...task('tracking-id','ready'),pullUrl,reviewOnly:true}])
+  assert.equal(review?.reviewUrl,pullUrl)
+  assert.equal(review?.sessionId,undefined)
+  assert.deepEqual(review?.reasons,['Ready for review'])
+  const linux={...task('linux-session','ready'),repositoryPath:'wsl:project'}
+  const [closed]=workflowAttention([],[],[linux])
+  assert.equal(closed?.sessionId,undefined)
+  assert.match(closed!.recovery!,/original WSL project.*linux-session/)
+  const [open]=workflowAttention([{...tab,wslDistro:'Ubuntu',lastSessionId:linux.sessionId}],[],[linux])
+  assert.equal(open?.tabId,tab.id)
+  assert.equal(open?.recovery,undefined)
   const changed=workflowAttention([],[],tasks.map(task=>({...task,updatedAt:99,worktreePath:'/new-observation'})))
   assert.deepEqual(changed.map(item=>item.key),items.map(item=>item.key),'a resource refresh is not new outcome evidence')
   assert.equal(workflowAttention([{...tab,lastSessionId:'failure'}],[],tasks).filter(item=>item.reasons.includes('Task blocked or failed')).length,1)

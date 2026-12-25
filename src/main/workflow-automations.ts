@@ -361,6 +361,12 @@ export class WorkflowAutomations {
       if(manual)throw new Error('This pull request is a draft. It can start when it is ready for review.')
       return
     }
+    // A competing launch may still refund its reservation. Leave this preview eligible
+    // until the owner either commits (including an uncertain start) or releases it.
+    if([...this.starting].some(start=>start.key===event.key)){
+      if(manual)throw new Error('Another rule is starting this source. Try again when it finishes.')
+      return
+    }
     const needsReview=rule.template==='assigned-issue'&&!rule.delivery&&preview.issueDigest!==investigationDigest(event)
     // Re-read usage after the network call. UTC midnight may have passed in the meantime.
     this.db.exec('BEGIN IMMEDIATE')

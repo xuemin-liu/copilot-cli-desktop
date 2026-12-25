@@ -23,6 +23,21 @@ test('Linux reviews expose the PR and tracking controls without a fictitious con
   assert.doesNotMatch(markup,/Open session|Open it from History|CLI session keeps running|Structured reports/)
 })
 
+test('a WSL task opens an existing tab and offers Linux recovery after close',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-task-'))
+  const store=new WorkflowStore(join(dir,'tasks.sqlite'))
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true})})
+  const task=store.submitted(randomUUID(),'project','Linux schedule',{origin:'automation',repositoryPath:'wsl:project'})
+  const tab={id:'open-tab',lastSessionId:task.sessionId,workspaceProfileId:task.projectId,wslDistro:'Ubuntu',cliVersion:'1.0.105'} as import('./types.js').DesktopSessionTab
+  const open=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />)
+  assert.match(open,/Open session/)
+  assert.doesNotMatch(open,/original WSL project/)
+  const closed=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} />)
+  assert.doesNotMatch(closed,/Open session|Open it from History/)
+  assert.match(closed,/original WSL project/)
+  assert.ok(closed.includes(task.sessionId))
+})
+
 test('an older active task remains reachable after fifty newer tasks complete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-history-'))
   const store = new WorkflowStore(join(dir, 'tasks.sqlite'))

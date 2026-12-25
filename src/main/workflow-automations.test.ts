@@ -453,6 +453,35 @@ test('two matching automatic rules reserve only one owner across restart',async(
   assert.equal(h.launches(),1);assert.equal(h.store.previews().filter(p=>p.state==='overlap').length,1)
   h.reopen();h.advance();await h.store.tick();assert.equal(h.launches(),1)
 }))
+for(const outcome of ['refused','started','uncertain'] as const)
+  test(`parallel Linux rules preserve a competing preview across restart when the first launch is ${outcome}`,async()=>fixture(async h=>{
+    h.host.source=async project=>({api:h.host.api,owner:project==='one'?'1'.repeat(64):'2'.repeat(64)})
+    for(const project of ['one','two']){
+      await h.store.configure(project,'owner/repo','default-ci',['actions'])
+      await h.store.setMode(h.store.rules().find(r=>r.projectId===project)!.id,'automatic')
+    }
+    const launch=h.host.launch
+    const attempts:string[]=[]
+    h.host.launch=async (...args)=>{
+      attempts.push(args[0].id)
+      if(attempts.length===1){
+        await new Promise<void>(resolve=>setImmediate(resolve))
+        if(outcome==='refused')throw new AutomationLaunchRefused('Dirty checkout')
+        if(outcome==='uncertain')throw new Error('Lost receipt')
+      }
+      return launch(...args)
+    }
+    h.advance();h.fail(1);await h.store.tick()
+    assert.equal(attempts.length,1)
+    h.reopen()
+    const competitor=()=>h.store.previews().find(p=>p.ruleId!==attempts[0])!
+    assert.equal(competitor().state,'preview')
+    await h.store.setMode(attempts[0]!,'off')
+    h.advance();await h.store.tick()
+    assert.equal(competitor().state,outcome==='refused'?'started':'overlap')
+    assert.equal(attempts.length,outcome==='refused'?2:1)
+    assert.equal(h.launches(),outcome==='uncertain'?0:1)
+  }))
 test('global/project pause persists and resume baselines accumulated events',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   await h.store.setPaused(true);assert.equal(h.interrupts(),1);h.reopen();assert.equal(h.store.paused('project'),true)

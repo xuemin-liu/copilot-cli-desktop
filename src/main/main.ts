@@ -1624,7 +1624,11 @@ let prPostsError: string | null = null
 let prPostTimer: NodeJS.Timeout | null = null
 /** A PR loop's turn runs the build and tests, so it may take longer than a follow-up's ten minutes. */
 const automaticTurnLimit=(grant:FollowupGrant):number=>(grant.role===undefined?10:30)*60_000
-const automaticTurns = new Map<string, { deliveryId:string; ruleId?:string; afterOffset?:number; grant:FollowupGrant; session:PtySession; timer:NodeJS.Timeout; stopping:boolean; digest?:string; proofOwner?:string; authorized:()=>boolean }>()
+const automaticTurns = new Map<string, {
+  deliveryId:string; ruleId?:string; afterOffset?:number; grant:FollowupGrant; session:PtySession
+  timer:NodeJS.Timeout; stopping:boolean; digest?:string; proofOwner?:string; authorized:()=>boolean
+  checkHeld?:()=>void; heldTimer?:NodeJS.Timeout; interruptSent?:boolean; proofOffset?:number
+}>()
 let automations:WorkflowAutomations|null=null
 let automationError:string|null=null
 let automaticPauseRequest=0
@@ -2331,6 +2335,7 @@ async function watchLinuxPrompt(id:string,session:PtySession,receipt:string,offs
       || (observed!==undefined && observed!==proof.offset)) break
     observed=proof.offset
     run.proofOwner=owner
+    run.proofOffset=proof.offset
     if (proof.activity==='idle' && run.authorized()) {
       endAutomatic(id,true,session)
       return
@@ -2433,32 +2438,49 @@ function followupPermission(task: import('./workflow-types.js').WorkflowTask):st
  * idle, its session exits, or the person reconciles the uncertain handoff. */
 function holdLinuxTurn(id:string,interrupt:boolean) {
   const run=automaticTurns.get(id)
-  if (!run?.digest || run.stopping) return
-  run.stopping=true
-  clearTimeout(run.timer)
+  if (!run?.digest) return
+  // A lost observation holds capacity, but does not cancel the original deadline.
+  // Pause, cancellation or the deadline can still request an interrupt while held.
+  if (interrupt) {
+    run.stopping=true
+    clearTimeout(run.timer)
+  }
+  if (run.checkHeld) { run.checkHeld(); return }
   deliveryJournal?.uncertain(run.deliveryId)
   if (workflowStore?.active(run.grant.sessionId)?.id===run.grant.taskId)
     workflowStore.automationStatus(run.grant.taskId,'needs-input','Check the Linux turn. Its project slot is held until idle, exit or handoff reconciliation.')
   broadcastState()
-  const check=async(send:boolean)=>{
+  let checking=false
+  const check=async()=>{
     if (shuttingDown() || automaticTurns.get(id)!==run) return
     const tab=tabsState.tabs.find(t=>t.id===id)
     const proof=tab && tab.lastSessionId===run.grant.sessionId ? await linuxProof(tab,run.session).catch(()=>null) : null
     if (shuttingDown() || automaticTurns.get(id)!==run) return
     if (proof && proof.digest===run.digest && proof.offset>(run.afterOffset??-1) &&
-        (!run.proofOwner || run.proofOwner===proof.owner)) {
+        (run.proofOffset===undefined || run.proofOffset===proof.offset) && (!run.proofOwner || run.proofOwner===proof.owner)) {
       run.proofOwner=proof.owner
+      run.proofOffset=proof.offset
       if (proof.activity==='idle') { endAutomatic(id,false,run.session); return }
-      if (send && proof.activity==='working') {
+      if (run.stopping && !run.interruptSent && proof.activity==='working') {
+        run.interruptSent=true
         try { run.session.write('\x03') } catch { /* A failed interrupt still occupies the slot. */ }
       }
     }
-    if (automaticTurns.get(id)===run) {
-      run.timer=setTimeout(()=>void check(false),10_000)
-      run.timer.unref()
-    }
   }
-  void check(interrupt)
+  const poll=()=>{
+    if (checking || shuttingDown() || automaticTurns.get(id)!==run) return
+    checking=true
+    clearTimeout(run.heldTimer)
+    void check().finally(()=>{
+      checking=false
+      if (automaticTurns.get(id)===run && !shuttingDown()) {
+        run.heldTimer=setTimeout(poll,10_000)
+        run.heldTimer.unref()
+      }
+    })
+  }
+  run.checkHeld=poll
+  poll()
 }
 function interruptAutomatic(grant:FollowupGrant):void {
   for(const [tabId,run] of automaticTurns)if(run.grant.id===grant.id&&!run.stopping){
@@ -2474,7 +2496,7 @@ function interruptAutomatic(grant:FollowupGrant):void {
 function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
   const run=automaticTurns.get(tabId)
   if(!run)return
-  clearTimeout(run.timer);automaticTurns.delete(tabId)
+  clearTimeout(run.heldTimer);clearTimeout(run.timer);automaticTurns.delete(tabId)
   meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
   const delivery=deliveryJournal?.get(run.deliveryId)
   const bound=managedTabs.get(tabId)?.session===run.session&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===run.grant.sessionId&&(run.digest ? linux===run.session : run.session.bindingDiagnostic.kind==='bound')
@@ -3342,7 +3364,12 @@ const workflowResources=new WorkflowResources(async path=>{
 let workflowAttentionReady=false
 const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!sessionIsFocused(item.tabId),notice=>showNotification(notice.title,notice.body,()=>{
   const item=notice.items.length===1?notice.items[0]:undefined
-  if(item?.sessionId){restoreMainWindow();void openSessionFromHistory(item.sessionId).catch(()=>{workflowNotice='The task session could not be opened. Its task record is retained.';broadcastState()})}
+  if(item?.recovery){restoreMainWindow();workflowNotice=item.recovery;broadcastState()}
+  else if(item?.reviewUrl){
+    restoreMainWindow()
+    void openWorkflowUrl(item.reviewUrl).catch(()=>{workflowNotice='The PR could not be opened. Check Tasks.';broadcastState()})
+  }
+  else if(item?.sessionId){restoreMainWindow();void openSessionFromHistory(item.sessionId).catch(()=>{workflowNotice='The task session could not be opened. Its task record is retained.';broadcastState()})}
   else if(item&&tabsState.tabs.some(tab=>tab.id===item.tabId))activateSessionTab(item.tabId)
   else restoreMainWindow()
 }))
@@ -17684,7 +17711,7 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
   }
   for (const [idOfTab,run] of automaticTurns)
-    if (run.deliveryId===id && run.digest && run.stopping) endAutomatic(idOfTab,false,run.session)
+    if (run.deliveryId===id && run.digest && run.checkHeld) endAutomatic(idOfTab,false,run.session)
   scheduleMeetingPump(0)
   broadcastState()
 })
@@ -18914,11 +18941,14 @@ ipcMain.handle('desktop:connect-remote-session', (event, sessionId: unknown) => 
   }
   return createSessionTab(undefined, 'new', null, [], sessionId)
 })
-ipcMain.handle('desktop:open-external-url', async (event, url: unknown) => {
-  assertTrustedIpcSender(event)
+async function openWorkflowUrl(url: unknown): Promise<void> {
   if (typeof url !== 'string' || url.length === 0 || url.length > 8_192) throw new Error('Invalid URL')
   const parsed = parseSafeHttpUrl(url)
   await shell.openExternal(parsed.href)
+}
+ipcMain.handle('desktop:open-external-url', async (event, url: unknown) => {
+  assertTrustedIpcSender(event)
+  await openWorkflowUrl(url)
 })
 async function pathExists(candidate: string, timeoutMs = 3_000): Promise<boolean> {
   // Even local removable or offline storage can leave `access` pending. Fail
