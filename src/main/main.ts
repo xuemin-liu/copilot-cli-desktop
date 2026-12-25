@@ -1887,7 +1887,8 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
       if (linked?.branch !== branch) throw new Error('Issue branch changed')
       await verify(cwd, branch)
     }
-    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template)
+    // This issue alone, as for the reservation. The checkout exists, so trouble with another issue would cost the start.
+    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template, undefined, {only:event.key})
     if (!events.some(e => e.key===event.key && e.version===event.version && e.actorId===event.actorId && e.head===event.head && e.branch===event.branch))
       throw new Error('Issue assignment or base changed')
     await createSessionTab(profile, 'new', null, [], null, title, {
