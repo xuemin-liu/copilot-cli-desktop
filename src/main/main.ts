@@ -12295,14 +12295,18 @@ function currentCloseSequence(): number {
   return Math.max(closeSequence, desktopSessionArchive().recentCloses?.[0]?.sequence ?? 0)
 }
 
+// Match Sidebar's regularTabs before grouping. Every visible tab can anchor
+// a position, even when it is not itself eligible for the close history.
+function sidebarOrder(tabs: DesktopSessionTab[]): DesktopSessionTab[] {
+  return tabs.filter(tab => !tab.tempReviewer)
+}
+
 function closeByUser(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   if (!tab || !isCatalogTab(tab, knownReviewerSessionIds)) return closeSessionTab(tabId, options)
   try { closeSequence = currentCloseSequence() + 1 }
   catch { return closeSessionTab(tabId, options) } // An unreadable archive must not prevent closing.
-  // Both manual sidebar views derive from this order. Grouping by workspace
-  // happens only in the renderer, so keep anchors from every workspace.
-  const siblings = tabsState.tabs.filter(other => isCatalogTab(other, knownReviewerSessionIds))
+  const siblings = sidebarOrder(tabsState.tabs)
   const position = siblings.indexOf(tab)
   const following = siblings.slice(position + 1).map(desktopCatalogId)
   const result = closeSessionTab(tabId, { ...options, intent: { sequence: closeSequence, position, following } })
@@ -14479,7 +14483,7 @@ function restoreClosePosition(tabId: string, recent?: RecentClose): void {
   if (!recent) return
   const tab = tabsState.tabs.find(item => item.id === tabId)!
   const tabs = tabsState.tabs.filter(item => item !== tab)
-  const siblings = tabs.filter(other => isCatalogTab(other, knownReviewerSessionIds))
+  const siblings = sidebarOrder(tabs)
   const next = siblings.find(other => other.catalogId && recent.following?.includes(other.catalogId)) ?? siblings[recent.position]
   if (!next) return
   tabs.splice(tabs.indexOf(next), 0, tab)

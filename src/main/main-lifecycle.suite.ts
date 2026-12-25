@@ -7916,7 +7916,7 @@ async function reopenFixture(h: Harness, directory: string) {
   const first = await create(profile)
   const last = await create(other)
   const reopen = () => h.request<void>('desktop:reopen-session')
-  return { first, last, reopen, config, profile, other, create }
+  return { first, last, reopen, config, profile, other, create, capabilities }
 }
 
 for (const interleave of [true, false]) test('Reopen last closed session orders slow closes and rapid requests, interleaved=' + interleave, async () => fixture(async (h, directory) => {
@@ -7953,6 +7953,23 @@ for (const group of ['list', 'workspace']) test('Reopen last closed session pres
   assert.deepEqual(tabs.map(tab => tab.lastSessionId), [first.lastSessionId, last.lastSessionId, third.lastSessionId])
   assert.deepEqual(tabs.filter(tab => tab.workspaceProfileId === profile.id).map(tab => tab.lastSessionId),
     [first.lastSessionId, third.lastSessionId])
+}))
+
+for (const group of ['list', 'workspace']) test('Reopen last closed session keeps remote neighbors in ' + group, async () => fixture(async (h, directory) => {
+  const { last, reopen, capabilities } = await reopenFixture(h, directory)
+  capabilities.remoteSessions = true
+  await h.request('desktop:sidebar-view-changed', { group, order: 'manual' })
+  const before = await h.request('desktop:connect-remote-session', 'remote-session-1')
+  const remote = before.tabs.at(-1)!
+  assert.ok(remote.remote)
+  assert.equal(remote.workspaceProfileId, last.workspaceProfileId)
+  await h.request('desktop:close-tab', last.id)
+  await reopen()
+  const after = await h.request('desktop:get-state')
+  assert.deepEqual(after.tabs.map(tab => tab.lastSessionId), before.tabs.map(tab => tab.lastSessionId))
+  assert.equal(after.tabs.at(-1)?.id, remote.id)
+  await h.request('desktop:close-tab', remote.id)
+  await assert.rejects(reopen(), /No recently closed/)
 }))
 
 test('Reopen last closed session keeps a conversation that ran before a nonzero exit', async () => fixture(async (h, directory) => {
