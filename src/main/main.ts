@@ -12606,8 +12606,9 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
       const { branchDeleted } = removed
       log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
     }
-    if (gitService) await gitService.withWorktreeRemoval(folder, remove)
-    else await remove()
+    // The first Git panel can open while the trash operation is still pending.
+    const service = gitServiceInstance()
+    if (service) await service.withWorktreeRemoval(folder, remove)
   }).catch((error: unknown) => {
     log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
     // A rejected queue would skip every later cleanup, so a failing notification must not reject it.
