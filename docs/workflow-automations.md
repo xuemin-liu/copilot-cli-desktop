@@ -31,9 +31,10 @@ another branch. If the commit cannot be fetched, nothing starts and nothing olde
 issues and failed checks start the same way.
 
 Before a worktree is made, Desktop checks reviewed Git settings, that no shared Git setting would need approval in the new
-worktree, and one fetch and one push URL that both match the rule. It also refuses to start if the project's
-`origin/<default branch>` is an alias for another branch, because a fetch would change that branch, or if a partial clone lacks
-files of the commit. So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
+worktree, and one fetch and one push URL that both match the rule. If Desktop has to fetch the commit and the project's
+`origin/<default branch>` is an alias for another branch, it refuses to start, because the fetch would change that branch. So
+such a project can start until the default branch moves on. Desktop also refuses if a partial clone lacks files of the commit.
+So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
 A refused start is refunded and the preview shows the reason. In Automatic, it is tried again every two minutes.
 
 **When the default branch moves later.** Other work can merge while a session runs. If its pull request then conflicts, or
