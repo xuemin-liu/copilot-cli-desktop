@@ -2347,12 +2347,14 @@ export class ProjectToolService {
         dispatch()
         return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
       }
-      // A recording that the person added to the prompt stays readable after its pages have closed.
+      // A recording that the person added to the prompt stays readable after its pages have closed, but only to the process
+      // whose prompt got it. One started in its place has the same owner and must not read it.
+      const received = (log: RecordingLog): boolean => this.recordingRecipients.get(log) === bridge
       if (tool.command === 'recordings') {
         const now = Date.now()
-        return { recordings: this.recordings.shared(profileId, ownerId, now), timestamp: new Date(now).toISOString() }
+        return { recordings: this.recordings.shared(profileId, ownerId, now, received), timestamp: new Date(now).toISOString() }
       }
-      if (tool.command === 'recording') return this.recordings.sharedExport(profileId, ownerId, tool.args[0]!, Date.now())
+      if (tool.command === 'recording') return this.recordings.sharedExport(profileId, ownerId, tool.args[0]!, Date.now(), received)
       const result = await runBrowser(tool, signal, dispatch)
       live()
       return result

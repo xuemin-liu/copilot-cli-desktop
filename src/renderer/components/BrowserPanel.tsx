@@ -61,6 +61,8 @@ export function deliverBrowserPrompt(options: {
   /** A WSL session cannot read the Windows clipboard, so an image never reaches its prompt. */
   textOnly?: boolean
   currentTarget: string | null
+  /** The session in front when the person asked, for content that arrives later. It goes to no other. */
+  requestedTarget?: string | null | undefined
   tabId: string
   detail: { text: string } | { image: true }
   done: string
@@ -69,6 +71,9 @@ export function deliverBrowserPrompt(options: {
 }): { ok: true; notice: string } | { ok: false; error: string } {
   if (options.independent && !options.currentTarget) {
     return { ok: false, error: 'Open or resume a session in this window to attach browser context.' }
+  }
+  if (options.independent && options.requestedTarget !== undefined && options.requestedTarget !== options.currentTarget) {
+    return { ok: false, error: 'The session in front changed before the screenshot was ready. Attach it again.' }
   }
   if (options.textOnly && 'image' in options.detail) return { ok: false, error: SCREENSHOT_IN_WSL }
   const destination = options.independent ? options.currentTarget! : options.tabId
@@ -113,8 +118,8 @@ export function BrowserPanel({
   // The recording bar and review panel sit above the page, so the page view is placed again when they change.
   const recordingLayout = `${state.recording?.active?.status ?? ''}|${state.recording?.review?.id ?? ''}|${state.recording?.busy ?? ''}`
   const wasVisible = useRef(false)
-  const latest = useRef({ state, picking, sessionTitle })
-  latest.current = { state, picking, sessionTitle }
+  const latest = useRef({ state, picking, sessionTitle, promptTextOnly })
+  latest.current = { state, picking, sessionTitle, promptTextOnly }
   const promptDestination = useRef(promptTargetId)
   useLayoutEffect(() => {
     promptDestination.current = promptTargetId
@@ -240,11 +245,12 @@ export function BrowserPanel({
   useEffect(() => window.copilotDesktop.onBrowserPicked((id, text) => {
     if (id === tabId) setSelection(list => list.length >= MAX_PICKED_ELEMENTS ? list : [...list, text])
   }), [tabId])
-  const toPrompt = (detail: { text: string } | { image: true }, done: string): boolean => {
+  const toPrompt = (detail: { text: string } | { image: true }, done: string, requestedTarget?: string | null): boolean => {
     const outcome = deliverBrowserPrompt({
       independent: Boolean(independent),
-      textOnly: promptTextOnly,
+      textOnly: latest.current.promptTextOnly,
       currentTarget: promptDestination.current ?? null,
+      requestedTarget,
       tabId,
       detail,
       done,
@@ -287,6 +293,7 @@ export function BrowserPanel({
   }
   const addScreenshot = (): void => {
     setError(null); setNotice(null); setCapturing(true)
+    const requestedTarget = promptDestination.current ?? null
     const capture = async (): Promise<{ redacted: boolean }> => {
       if (controlsOpen) {
         // The disclosure temporarily takes up page space. Capture the restored viewport.
@@ -296,7 +303,7 @@ export function BrowserPanel({
       return window.copilotDesktop.browserScreenshot(tabId)
     }
     void capture().then(result => {
-      toPrompt({ image: true }, `Screenshot placed on the clipboard and attached with Alt+V${result.redacted ? ' (form fields, credential-marked elements, frames and canvases are masked)' : ''}. Review the prompt, then press Enter.`)
+      toPrompt({ image: true }, `Screenshot placed on the clipboard and attached with Alt+V${result.redacted ? ' (form fields, credential-marked elements, frames and canvases are masked)' : ''}. Review the prompt, then press Enter.`, requestedTarget)
     }).catch(error => setError(errorMessage(error))).finally(() => setCapturing(false))
   }
   const addConsole = (): void => {

@@ -5533,12 +5533,14 @@ test('a WSL session reads only the recording added to its prompt, also with no p
     assert.equal((await read()).ok, false)
     share()
     assert.equal(JSON.parse((await read()).message).name, 'Open a study')
+    assert.deepEqual(JSON.parse((await tools.ask(wslBrowser('recordings'))).message).recordings.map((r: { id: string }) => r.id), ['r100001'])
     const late = tools.record(recording('r100002'))
     late.prompt()
     tools.close()
     const next = h.wslTools(id)!
     assert.throws(late.share, /restarted before the recording was shared/)
-    assert.equal((await next.ask(wslBrowser('recording', 'r100002'))).ok, false)
+    for (const id of ['r100001', 'r100002']) assert.equal((await next.ask(wslBrowser('recording', id))).ok, false, 'the next process did not get it')
+    assert.deepEqual(JSON.parse((await next.ask(wslBrowser('recordings'))).message).recordings, [])
     next.close()
   }
 }))
