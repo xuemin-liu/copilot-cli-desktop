@@ -248,7 +248,7 @@ export interface CopilotDesktopBridge {
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
   deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
   /** Keep going for one Copilot tab (docs/keep-going.md). */
-  setKeepGoing(tabId: string, enabled: boolean, options?: { recipient?: string | null | undefined; delaySeconds?: number; budget?: number; message?: string }): Promise<void>
+  setKeepGoing(tabId: string, enabled: boolean, options?: { recipient?: string | null | undefined; delaySeconds?: number; budget?: number; message?: string; confirmation?: string }): Promise<void>
   keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>
   createProjectSchedule(input: import('../main/project-schedules.js').ProjectScheduleInput): Promise<void>
   projectScheduleAction(id: string, action: import('../main/project-schedules.js').ScheduleAction): Promise<void>

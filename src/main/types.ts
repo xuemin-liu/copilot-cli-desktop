@@ -386,6 +386,7 @@ export interface DesktopControlTabView {
 /** Reasons the selected session cannot accept each action. Null means it can. */
 export interface DesktopSendAvailability {
   start: string | null
+  confirmation?: string
   allowMore: string | null
   schedule: string | null
 }

@@ -57,7 +57,11 @@ export function KeepGoingBar({ tab, loop, schedules, availability, storeError = 
         <input className="keep-going-message" type="text" maxLength={500} placeholder="Extra words for each nudge (optional)" aria-label="Extra words for each nudge"
           value={extra} onChange={event => setExtra(event.target.value)} />
         <button type="button" className="meeting-bar-button" disabled={startReason !== null} title={startReason ?? undefined}
-          onClick={() => run(window.copilotDesktop.setKeepGoing(tab.id, true, { recipient: scheduleRecipient(tab), delaySeconds: delay, budget, message: extra.trim() }))}>Start</button>
+          onClick={() => {
+            const confirmation = availability?.confirmation
+            if (confirmation && !window.confirm('Desktop could not verify your last input in Copilot. Check that no questions are queued and the prompt is empty. Resume automatic sends and start Keep going?')) return
+            run(window.copilotDesktop.setKeepGoing(tab.id, true, { recipient: scheduleRecipient(tab), delaySeconds: delay, budget, message: extra.trim(), ...(confirmation ? { confirmation } : {}) }))
+          }}>Start</button>
         {loop?.canAllowMore
           && <button type="button" className="meeting-bar-button" disabled={moreReason !== null} title={moreReason ?? undefined}
             onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'more'))}>Allow {Math.min(10, loop.ceiling - loop.budget)} more</button>}

@@ -14957,6 +14957,9 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'manual quick', 'manual slow', 'manual abort', 'manual double', 'manual double sampled', 'manual caret', 'manual recalled', 'manual read gap',
   'manual double caret', 'manual double recall', 'manual double skill', 'manual triple',
   'manual double completed skill', 'manual double polled skill', 'manual double cleared edit', 'completed usage', 'unknown control',
+  'manual double repeat caret', 'manual double repeat recalled', 'manual double repeat polled',
+  'queued draft hints', 'queued transcript hints', 'answer cursor queue',
+  'manual after shell approval', 'manual after shell key', 'unlisted approval', 'unlisted keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
   '/compact', '/mcp', '/diff', '/session',
@@ -14978,7 +14981,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     const control = h.simulateLinuxPrompt(tab, async () => {
       if (unavailable) throw new Error('Temporary read gap')
       return { identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
-        ...(action.startsWith('manual after ') && userMessages === 2 ? { manualMatch: true as const } : {}),
+        ...((action.startsWith('manual after ') || action.startsWith('manual double repeat')) && userMessages === 2 ? { manualMatch: true as const } : {}),
         idle, end: null, tool: false, done: false, takeover: false, recorded: false }
     }, true, first || action.endsWith('read gap') ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
@@ -14995,7 +14998,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     h.desktopSendTick()
     await pause(250)
-    await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
+    if (action !== 'unlisted keep going') await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
     if (action === 'manual read gap') {
       unavailable = true
       h.desktopSendTick()
@@ -15008,8 +15011,9 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('/usa'); await write('\t'); frame('/usage'); await pause(200)
     }
     if (action === 'unknown control') await write('/unknown-control')
+    if (action.startsWith('unlisted ')) { await write('/unlisted\r'); frame(); await write('real prompt') }
     if (action === 'manual after picker') { await write('/model\r'); await write('opus\r'); frame() }
-    if (action === 'manual after shell') { await write('!ls\r'); frame() }
+    if (action.startsWith('manual after shell')) { await write('!ls\r'); frame() }
     if (action === 'manual after dropped prompt') { await write('queued\r'); await write('\x1b'); frame() }
     if (action === 'skill after command') {
       await write('/usage\r')
@@ -15018,7 +15022,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('/review-pr 5')
     }
     if (action === 'project skill') await write('/my-project-skill 5')
-    if (action.startsWith('answer ') || action === 'queued while working') {
+    if (action.startsWith('answer ') || action.startsWith('queued ')) {
       await write('original question\r')
       userMessages++
       idle = false
@@ -15030,15 +15034,23 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         frame('', 'Enter to select · Esc to cancel')
         await pause(200)
         await write(action === 'answer choice' ? '\x1b[B' : 'my answer')
+      } else if (action === 'queued draft hints' || action === 'queued transcript hints') {
+        const text = action === 'queued draft hints' ? 'Show Enter to select in the UI' : 'queued question'
+        await write(text)
+        const above = action === 'queued transcript hints' ? 'Enter to select · Esc to cancel\r\n' : ''
+        spawn.emitData('\x1b[2J\x1b[H' + above + '────────\r\n❯ ' + text + '\r\n────────\r\n● Working esc esc edit prompt')
+        await pause(200)
       } else await write('queued question')
     }
     if (action === 'manual double completed skill' || action === 'manual double polled skill') {
       await write('/my-pro'); await write('\t'); frame('/my-project-skill'); await pause(200)
     } else if (action === 'manual double skill') await write('/my-project-skill 5')
     else if (action === 'manual skill') await write('/review-pr 5')
-    else if (action === 'manual recalled' || action === 'manual double recall') await write('\x1b[A')
+    else if (action === 'manual recalled' || action === 'manual double recall' || action === 'manual double repeat recalled') await write('\x1b[A')
     else if (action === 'stale echo' || action.startsWith('manual')) await write('real prompt')
-    if (action === 'manual caret' || action === 'manual double caret') { await write('\x1b[D'); await write('\x1b[C') }
+    if (action === 'manual caret' || action === 'manual double caret' || action === 'manual double repeat caret' || action === 'manual double repeat polled') {
+      await write('\x1b[D'); await write('\x1b[C')
+    }
     if (action.startsWith('/') && !['/usage', '/clear', '/new'].includes(action)) await write(action)
     if (action === '/usage' || action.endsWith('draft') || action === 'cleared command') await write('/usage')
     if (action === '/clear' || action === '/new') await write(action)
@@ -15052,22 +15064,47 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('typed answer\r')
     }
     if (action === 'answer then queue') await write('queued question\r')
+    if (action === 'answer cursor queue') {
+      spawn.emitData('\x1b[?25h')
+      await pause(150)
+      await write('queued question\r')
+    }
     unavailable = false
     idle = true
     if (action === '/diff') await write('\x1b')
     if (action === 'double Enter') await write('\r')
+    if (action === 'manual after shell approval' || action === 'manual after shell key' || action.startsWith('unlisted ')) {
+      idle = false
+      frame('', '● Working esc esc edit prompt')
+      await pause(250)
+      if (action !== 'unlisted keep going') {
+        spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+        await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)?.screenActivity,
+          value => value === 'approval-needed', 'approval before the end of the turn')
+        await write(action === 'manual after shell key' ? '1' : '\r')
+      }
+      if (action.startsWith('unlisted ')) userMessages++
+      idle = true
+    }
     if (action === 'cleared command') { await write('x'); await write('\x03') }
     if (action.startsWith('manual')) {
       if (action === 'manual double cleared edit') { await write('x'); await write('\x03') }
       if (action === 'manual double polled skill') {
         userMessages++; idle = false; h.desktopSendTick(); await pause(150); idle = true
       }
-      if (action.startsWith('manual double')) await write('second prompt\r')
+      if (action.startsWith('manual double repeat')) {
+        frame('', '● Working esc esc edit prompt')
+        await pause(250)
+        await write('\x1b')
+        userMessages++
+        if (action === 'manual double repeat polled') { h.desktopSendTick(); await pause(150) }
+        await write('real prompt\r')
+      } else if (action.startsWith('manual double')) await write('second prompt\r')
       if (action === 'manual triple') { await write('second prompt\r'); await write('third prompt\r'); userMessages++ }
       if (action === 'manual abort' || action === 'manual skill') await write('\x1b')
-      else frame('', '● Working esc esc edit prompt')
+      else if (!action.startsWith('manual after shell ')) frame('', '● Working esc esc edit prompt')
       if (action === 'manual slow' || action.startsWith('manual double ') || action === 'manual triple' || action.startsWith('manual after')) await pause(300)
-      if (action !== 'manual double polled skill') userMessages++
+      if (action !== 'manual double polled skill' && !action.startsWith('manual double repeat')) userMessages++
     }
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action) || action.startsWith('model')) {
       frame('', 'Enter to select · Esc to cancel')
@@ -15102,7 +15139,24 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
     }
-    if (action === 'unknown control') {
+    if (action === 'unlisted keep going') {
+      const enable = (confirmation?: string) => h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient, confirmation })
+      await enable()
+      h.expireReceiptWait(tab)
+      h.desktopSendTick()
+      const state = await h.request('desktop:get-state')
+      assert.equal(state.keepGoing![0]!.stopReason, 'receipt')
+      assert.equal(state.keepGoing![0]!.needsAttention, true)
+      await assert.rejects(async () => enable(), /last input/)
+      const token = state.desktopSendAvailability![tab]!.confirmation
+      assert.ok(token)
+      await enable(token)
+      h.keepGoingDue(tab)
+      h.desktopSendTick()
+      await waitFor(pasted, messages => messages.length === 1, 'confirmed restart can nudge again')
+      return
+    }
+    if (action === 'unknown control' || action === 'unlisted approval') {
       assert.deepEqual(pasted(), [])
       h.expireReceiptWait(tab)
       h.desktopSendTick()
@@ -15119,7 +15173,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await h.request('desktop:schedule-occurrence', held.id, 'send-now-here', (await confirmation()).token)
       await waitFor(pasted, messages => messages.length === 1, 'the person confirmed the last input')
     }
-    if (action.startsWith('manual double') || ['manual triple', 'queued while working', 'answer then queue', 'first missing'].includes(action)) {
+    if (action.startsWith('manual double') || action.startsWith('queued ') || ['manual triple', 'answer then queue', 'answer cursor queue', 'first missing'].includes(action)) {
       assert.deepEqual(pasted(), [], 'the last submission still needs its own receipt')
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }

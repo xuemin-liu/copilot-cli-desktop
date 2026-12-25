@@ -216,6 +216,20 @@ export class TerminalActivity {
     return this.value === 'idle' ? this.copilotFrame() : null
   }
 
+  /** Only the controls beneath the current prompt can identify a question step.
+   * Draft text, transcript lines and cursor visibility are not controls. */
+  get copilotQuestionStep(): string | null {
+    if (this.cli !== 'copilot') return null
+    const rows = this.currentRows()
+    if (!rows) return null
+    const bottom = rows.findLastIndex(row => divider.test(row.trim()))
+    const top = rows.slice(0, bottom).findLastIndex(row => divider.test(row.trim()))
+    if (top < 0 || bottom < top + 2 || !/^❯(?:\s|$)/.test(rows[top + 1]!.trimStart())) return null
+    const controls = this.logicalRows(rows, bottom + 1, rows.length).join(' ').trim().toLowerCase()
+    const match = /^(?:[↑↓/]+ (?:to )?navigate · )?enter (?:to )?(select|confirm|submit) · esc (?:to )?(?:cancel|back|close)$/.exec(controls)
+    return match?.[1] ?? null
+  }
+
   /** The caller verified that this Enter did not start a turn and a new frame has settled. */
   confirmEmptyCopilotPrompt(): void {
     if (!this.submitted || this.timer || this.copilotFrame() !== 'empty') return
