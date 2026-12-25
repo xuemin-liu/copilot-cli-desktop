@@ -112,6 +112,24 @@ test('creates a real linked worktree from the selected HEAD, including when laun
   } finally { fixture.cleanup() }
 })
 
+test('a rule\'s worktree starts from the commit it names, not the project\'s HEAD', async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  try {
+    const repo = fixture.repo('project')
+    const start = fixture.plain(repo, 'rev-parse', 'HEAD').trim()
+    fixture.plain(repo, 'commit', '--allow-empty', '-q', '-m', 'local work')
+    const options = { cwd: repo, env: fixture.env, cols: 80, rows: 24, worktreeStart: start }
+    // Through the given Git and through the runner a real launch makes.
+    for (const [launch, run] of [[name, (request: GitRunOptions) => fixture.runner.run(request)], ['desktop-second-abcdef', undefined]] as const) {
+      const prepared = await prepareSessionWorktree([`--worktree=${launch}`], options, run)
+      assert.equal(fixture.plain(prepared.options.cwd, 'rev-parse', 'HEAD').trim(), start)
+      assert.equal(fixture.plain(prepared.options.cwd, 'branch', '--show-current').trim(), launch)
+    }
+    await assert.rejects(prepareSessionWorktree(['--worktree=desktop-third-abcdef'], { ...options, worktreeStart: 'main' }), /Invalid session worktree commit/)
+  } finally { fixture.cleanup() }
+})
+
 test('the default runner never uses a hooks folder someone else could have made in the temp folder', async t => {
   const fixture = await createGitFixture()
   if (!fixture) return t.skip('Git unavailable')

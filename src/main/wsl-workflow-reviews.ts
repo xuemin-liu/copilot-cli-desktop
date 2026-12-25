@@ -24,7 +24,8 @@ interface Job {
   actor:string
   history:string[]
   state:'watching'|'running'|'publishing'|'held'|'ended'
-  interruptedKey?:string
+  /** Only a verified publication proves completion. Legacy claims without a receipt remain reserved. */
+  published?:string[]
   path?:string
   pending?:{key:string;body:string;pull:LinuxPull}
 }
@@ -126,7 +127,7 @@ export class LinuxReviewJobs {
     const task=this.host.tasks.submitted(session,project,'Linux review of '+repository+' #'+number,
       {repositoryPath:target.workspace,pullUrl:url,origin:'automation',reviewOnly:true})
     const job:Job={id,project,session,task:task.id,workspace:target.workspace,settings:target.settings,owner:source.owner,
-      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[]}
+      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[],published:previous?.published??[]}
     try {this.save(job)} catch(error){this.host.tasks.finish(task.id,'cancelled');throw error}
     this.host.changed()
     void this.poll(job).catch(()=>this.host.changed())
@@ -168,7 +169,7 @@ export class LinuxReviewJobs {
         guard()
         // After End tracking a complete negative lookup releases the PR, never the claim.
         // A delayed post must not cause a second attempt at this input.
-        if (receipt==='absent') job.interruptedKey=job.pending.key
+        if (receipt==='published') job.published=[...job.published??[],job.pending.key]
         delete job.pending
         job.state='ended'
         this.save(job)
@@ -205,13 +206,14 @@ export class LinuxReviewJobs {
         const pending=job.pending
         const found=first.snapshot.items.filter(item=>item.kind==='issue' && item.body===pending.body && String(item.userId)===job.actor)
         if (found.length!==1) throw new Error('Unknown publication outcome.')
+        job.published=[...job.published??[],pending.key]
         delete job.pending
         job.state='watching'
         this.save(job)
       }
       const key=keyOf(first)
       if (job.history.includes(key)) {
-        if (key===job.interruptedKey) this.note(job,'Review stopped before publication. Check the PR. Watching for new input.','needs-input')
+        if (!job.published?.includes(key)) this.note(job,'Review completion is unverified. Check the PR. Watching for new input.','needs-input')
         else this.note(job,'Reviewed '+pull.head.slice(0,12)+'. Watching for updates and marked replies.','ready')
         return
       }
@@ -278,6 +280,7 @@ export class LinuxReviewJobs {
         return true
       })
       if (!exactLinuxPost((await read()).snapshot,remote,body)) throw new Error('Unverified publication.')
+      job.published=[...job.published??[],key]
       delete job.pending
       job.state='watching'
       this.save(job)
@@ -288,7 +291,6 @@ export class LinuxReviewJobs {
       else if (!job.path && !checkoutOutstanding && job.state==='running') {
         // A worker can reject a late push before it asks for authorization. Poll the live key again,
         // without replaying the failed claim or assuming the old review was ever published.
-        job.interruptedKey=job.history.at(-1)!
         job.state='watching'
         this.save(job)
         this.note(job,'Review stopped before publication. Watching for PR updates.','needs-input')

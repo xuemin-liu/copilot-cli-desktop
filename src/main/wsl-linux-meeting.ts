@@ -1,11 +1,13 @@
 // The worker writes a short-lived helper, not a service or an installation in the project.
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { BROWSER_TEST_ROLLBACK } from './browser-test-rollback.js'
 import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
 import { CO_WORK_SCOPE, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
+import { codexAcceptsMcpOverride } from './agent-cli.js'
+import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { LinuxMeetingBinding } from './wsl-meeting-binding.js'
 import { parseWslMeetingCommand, WslCommandError } from './wsl-meeting-commands.js'
 import { MAX_TOOL_REPLY, type WslMeetingRequest, type WslRelayResponse, type WslToolBundle } from './wsl-protocol.js'
@@ -105,7 +107,7 @@ ${BROWSER_TEST_ROLLBACK}
 `
 
 const terminalGuide = `Use sh "$COPILOT_DESKTOP_TERMINAL_HELPER" with each action below. Results are JSON.
-Only act on explicit requests for this session's WSL terminals. Your own Bash tool runs separately.
+Only act on explicit requests for this session's WSL terminals. Your own shell tool runs separately.
 1. list — Match the requested ID, unique title or label. A split has a parentId. Focus is unknown.
    If several panes might match, ask which one. Never broadcast or guess. Shared workspace terminals,
    other sessions, SSH and Windows terminals are excluded. If none match, ask the user to open a WSL
@@ -123,7 +125,7 @@ COMMAND
    is invalid, read ID again without a cursor and report any uncertainty. Never replay input automatically.
 For explicitly requested raw input, request /tmp/input.json sends a UTF-8 file such as
 {"action":"write","id":"ID","text":"pwd\\r"}. Use an absolute path on Linux storage. interrupt ID sends Ctrl+C.
-If the helper disconnects, check the outcome and ask the user to restart the Copilot session.
+If the helper disconnects, check the outcome and ask the user to restart this session.
 `
 
 /** One private socket and at most one outstanding reverse call per launched PTY. */
@@ -140,6 +142,8 @@ export class LinuxSessionRelay {
   private requestId = 0
   private pending: number | undefined
   private parts: string[] = []
+  /** The Node that runs the Codex MCP server, once this Codex has accepted that server. */
+  codexNode: string | undefined
 
   constructor(private readonly cwd: string, sessionId: string | null, private readonly send: (message: unknown) => void, private readonly cli: SessionCli = 'copilot',
     private readonly tools?: WslToolBundle) {
@@ -150,19 +154,24 @@ export class LinuxSessionRelay {
     const dir = this.directory = await mkdtemp(this.tools ? '/tmp/copilot-tools-' : '/tmp/copilot-meeting-')
     try {
       const docs = join(dir, '.github', 'instructions')
-      await mkdir(docs, { recursive: true })
+      if (!this.tools || this.cli === 'copilot') await mkdir(docs, { recursive: true })
       const node = process.execPath.replaceAll("'", "'\\''")
       if (this.tools) {
         const write = (name: string, data: string) => writeFile(join(dir, name), data, { mode: 0o600, flag: 'wx' })
         await write('state.json', JSON.stringify({ secret: this.secret }))
         await write('helper.mjs', this.tools.program)
-        for (const tool of ['browser', 'terminal', 'git-notes']) {
+        const add = async (tool: string, guide: string) => {
           await write(tool + '.sh', `exec '${node}' "${dir}/helper.mjs" ${tool} "$@"\n`)
+          await write(tool + '.md', guide)
         }
-        await write('browser.md', this.tools.browserGuide)
-        await write('terminal.md', terminalGuide)
-        await write('git-notes.md', this.tools.gitNotesGuide ?? WSL_GIT_NOTES_GUIDE)
-        await write('.github/instructions/session-tools.instructions.md', toolInstructions)
+        await add('browser', this.tools.browserGuide)
+        if (this.tools.terminal !== false) await add('terminal', terminalGuide)
+        // Only Copilot gets notes on the Git diff, and only Copilot loads instructions from a folder.
+        if (this.cli === 'copilot') {
+          await add('git-notes', this.tools.gitNotesGuide ?? WSL_GIT_NOTES_GUIDE)
+          await write('.github/instructions/session-tools.instructions.md', toolInstructions)
+        }
+        if (this.cli === 'codex' && this.tools.codex) await this.offerCodex(dir, this.tools.codex)
       } else {
         await writeFile(join(dir, 'meeting.sh'), `exec '${node}' "$0.mjs" "$@"\n`, { mode: 0o600 })
         await writeFile(join(dir, 'meeting.sh.mjs'), helper(this.secret), { mode: 0o600 })
@@ -177,6 +186,16 @@ export class LinuxSessionRelay {
       })
       return dir
     } catch (error) { await this.close(); throw error }
+  }
+
+  /** Ask the CLI itself, as an override only merges into the person's settings. When it refuses, the shell helpers remain. */
+  private async offerCodex(dir: string, { program, server }: { program: string; server: string }): Promise<void> {
+    const sha256 = createHash('sha256').update(this.tools!.program).digest('hex')
+    const accepted = codexAcceptsMcpOverride({ command: program, prefixArgs: [], pathAdditions: [] },
+      wslCodexMcpArgs(dir, process.execPath, server, sha256), server, this.cwd)
+    // Desktop waits 15 seconds for this whole folder.
+    const slow = new Promise<false>(resolve => { setTimeout(() => resolve(false), 8_000).unref() })
+    if (await Promise.race([accepted, slow])) this.codexNode = process.execPath
   }
 
   async close(): Promise<void> {
@@ -232,7 +251,7 @@ export class LinuxSessionRelay {
           this.send({ event: 'relay', id: this.pending, request })
         }).catch(error => {
           const message = error instanceof WslCommandError ? error.message
-            : this.tools ? 'Use the original live WSL Copilot shell. Restart this session if disconnected.'
+            : this.tools ? 'Use the original live WSL session. Restart this session if disconnected.'
             : 'Use the original live WSL session. Ask to host or join by ID in a new message.'
           if (!socket.destroyed) socket.end(JSON.stringify({ ok: false, message, ...(this.tools ? { rejected: true } : {}) }))
         }).finally(() => { this.checking = false })

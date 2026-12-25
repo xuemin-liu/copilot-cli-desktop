@@ -75,14 +75,14 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
     poppedOutTabIds: desktop.poppedOutTabIds,
     wslDistro: profile?.wsl?.name,
   })
-  // Git can paste Linux diff text into the workspace's CLI. Other tools still require a host session.
+  // Git and Browser can paste text into a Linux CLI. Files and terminals still require a host session.
   const prompt = profile?.wsl ? null : gitSession
+  const browserPrompt = { promptTargetId: gitSession?.id ?? null, promptTextOnly: !!profile?.wsl }
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
     gitNotesReady: Boolean(gitSession.gitNotesReady),
-    taskBlocker: profile?.wsl ? 'Automatic tasks are unavailable for WSL sessions.'
-      : sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
-  return { profile, sessions, launcher, prompt, promptTarget }
+    taskBlocker: sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
+  return { profile, sessions, launcher, prompt, browserPrompt, promptTarget }
 }
 
 function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visibleMain, obscured, takeover, act, reportError }: Omit<Props, 'children'> & {
@@ -97,7 +97,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
   const strip = activeProject ? panelTabs(activeProject, globalTabs) : []
   const selected = !activeProject || chatTab?.active ? undefined : strip.find(tab => tab.id === activeProject.activeId)
   const shown = Boolean(activeProject && open)
-  const activePrompt = activeProject ? resolveProjectPrompt(activeProject, desktop, visibleMain).prompt : null
+  const activePrompt = activeProject ? resolveProjectPrompt(activeProject, desktop, visibleMain).browserPrompt : { promptTargetId: null }
   const terminalProject = useMemo(() => projectTerminal(activeProject?.profileId ?? ''), [activeProject?.profileId])
   useEffect(() => {
     if (!activeProject) return
@@ -231,7 +231,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
     </div>}
     {activeProject && selected?.global && selected.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {!desktop.windowSessionId && !activeProject?.documentPanel && tools.global.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || Boolean(chatTab?.active) || selected?.id !== tab.id} role="tabpanel">
-      <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent promptTargetId={activePrompt?.id ?? null}
+      <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent {...activePrompt}
         active={shown && Boolean(activeProject?.visible) && !chatTab?.active && selected?.id === tab.id} obscured={browserObscured} dock={{
           openInWindow: () => action({ type: 'pop-out', id: tab.id }),
           settings: <details className="browser-settings"><summary>Browser settings</summary>
@@ -263,7 +263,7 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
   const action = (value: ToolsAction): void => act(project.profileId, value)
   const selected = chatActive ? undefined : project.tabs.find(tab => tab.id === project.activeId)
   const strip = panelTabs(project, project.documentPanel || desktop.windowSessionId ? [] : tools.global.tabs)
-  const { profile, sessions, launcher, prompt, promptTarget } = resolveProjectPrompt(project, desktop, visibleMain)
+  const { profile, sessions, launcher, prompt, browserPrompt, promptTarget } = resolveProjectPrompt(project, desktop, visibleMain)
   // A Git view keeps its draft and running operation after its tab closes. Reuse
   // that view when its owner reopens Git, and carry the same view through promotion.
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
@@ -293,7 +293,7 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
       shown={shown && selected?.id === tab.id} action={action} />)}
     {shown && selected?.kind === 'browser' && (!selected.resource || project.documentPanel) && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource && !project.documentPanel).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
-      <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent promptTargetId={prompt?.id ?? null}
+      <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent {...browserPrompt}
         active={shown && project.visible && selected?.id === tab.id} obscured={obscured} dock={{
           openInWindow: () => action({ type: 'pop-out', id: tab.id }),
           settings: <details className="browser-settings"><summary>Browser settings</summary>
@@ -375,7 +375,7 @@ function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, general, r
       }}>
         <type.icon size={16} strokeWidth={1.5} aria-hidden="true" focusable="false" />
         <strong>{type.label}</strong>
-        <span>{wsl && type.kind === 'wsl' ? 'Open a shell here in ' + wsl : wsl && type.kind === 'git' ? 'Linux changes, staging and commits' : type.description}</span>
+          <span>{wsl && type.kind === 'wsl' ? 'Open a shell here in ' + wsl : wsl && type.kind === 'git' ? 'Linux changes, commits, sync and branches' : type.description}</span>
       </button>)}</div>
     {connection === 'ssh' && <MyTerminalConnections profileId={profileId} connect={terminal => action({ type: 'add', kind: 'ssh', replaceId: tabId, terminal })} />}
     {connection && <form className="tool-connection-form" aria-label={connection === 'ssh' ? 'SSH connection' : 'WSL connection'} onSubmit={event => {

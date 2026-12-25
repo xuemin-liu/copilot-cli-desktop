@@ -59,11 +59,11 @@ import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
 import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
-import { isRuleProblem, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
+import { isRuleProblem, prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
-import { AUTOMATION_TEMPLATES, investigationText, readAutomationEvents, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
+import { assignmentStillCurrent, AUTOMATION_TEMPLATES, investigationText, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
@@ -194,7 +194,7 @@ import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { CheckpointStore, clearCheckpointFolder } from './checkpoint-store.js'
 import { TurnCheckpoints } from './turn-checkpoints.js'
 import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-target.js'
-import { GitTrustStore, scanRepoConfig } from './git-trust.js'
+import { GitTrustStore } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
 import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent, type GitNotesRequestOutcome } from './git-diff-notes.js'
@@ -342,7 +342,7 @@ import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
-import { inspectSessionWorktree, listLinkedWorktrees, projectRepository, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
+import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
 import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
@@ -358,6 +358,7 @@ import {
 import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
 import { runProbe, stopBackgroundExec } from './background-exec.js'
 import { stopBackgroundGit } from './background-exec-git.js'
+import { stopPipedProcesses } from './piped-process.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
@@ -407,7 +408,7 @@ import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
 import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslBrowserAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
@@ -1152,18 +1153,21 @@ function wslFolderActivity(profileId: string): boolean {
 
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
+const wslGitShutdown = new AbortController()
 const wsl = new WslWorkspaces({
   sessionWorktrees: id => wslSessionWorktrees(id),
-  discard: {
+  gitHost: {
     idle: id => !shuttingDown() && !wslFolderActivity(id),
-    confirm: async (sender, message, detail, signal) => {
+    confirm: async (sender, message, detail, requestSignal, kind) => {
+      const signal = AbortSignal.any([requestSignal, wslGitShutdown.signal])
+      const switching = kind === 'switch'
       const owner = shellWindowByContentsId(sender)
-      if (!owner || owner.isDestroyed() || signal.aborted) return false
+      if (shuttingDown() || !owner || owner.isDestroyed() || signal.aborted) return false
       const answer = await dialog.showMessageBox(owner, {
-        type: 'warning', buttons: ['Discard', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
-        title: 'Discard WSL changes', message, detail, signal,
+        type: switching ? 'question' : 'warning', buttons: [switching ? 'Switch branch' : 'Discard', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
+        title: switching ? 'Switch WSL branch' : 'Discard WSL changes', message, detail, signal,
       })
-      return answer.response === 0 && !signal.aborted && !owner.isDestroyed() && shellWindowByContentsId(sender) === owner
+      return answer.response === 0 && !shuttingDown() && !signal.aborted && !owner.isDestroyed() && shellWindowByContentsId(sender) === owner
     },
   },
   userData: () => app.getPath('userData'),
@@ -1634,12 +1638,12 @@ let automationError:string|null=null
 let automaticPauseRequest=0
 interface PendingAutomation {projectId:string;tabId?:string;path?:string}
 const pendingAutomaticLaunches=new Set<PendingAutomation>()
-const projectSource: OpenSource = async (id, repository, owner, explicit) => {
+const projectSource: OpenSource = async (id, repository, owner, explicit, recordCalls) => {
   const current = () => desktopConfig.profiles.find(p => p.id === id)
   const profile = current()
   if (!profile || profile.general || (owner && !profile.wsl)) throw new WorkflowSourceError('Restore the original project and review its Git settings.')
   if (!profile.wsl) return { api: await githubCliApi(app.getPath('userData')) }
-  return wslSource(profile.wsl, repository, () => wsl.forProfile(id), () => current()?.wsl, owner, explicit)
+  return wslSource(profile.wsl, repository, () => wsl.forProfile(id), () => current()?.wsl, owner, explicit, undefined, recordCalls)
 }
 
 function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:PullReview):string|null {
@@ -1857,14 +1861,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
           urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected origin destination')
     }
   }
-  // Trust is granted per checkout. A new worktree has no approval for shared Git settings,
-  // even if the person already reviewed those settings in the main checkout.
-  const shared = await projectRepository(profile.path).then(repo => repo
-    ? scanRepoConfig(runner, repo.root, undefined, undefined, 'shared') : null).catch(() => null)
-  if (!shared) throw new AutomationLaunchRefused('Cannot check the shared Git settings for this project')
-  if (shared.items.length) throw new AutomationLaunchRefused('Shared Git settings need separate approval in each new worktree. Use a manual session or a project without those settings')
-  try { await verify(profile.path, event.branch) }
-  catch { throw new AutomationLaunchRefused('Check Git trust, one fetch and one push URL on origin, and the clean, current default branch') }
+  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }).catch(error => { throw ruleRefused(error) })
   if (cli === 'codex') {
     const args = await otherCliResolution(cli, true)
       .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
@@ -1896,7 +1893,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     const branch = worktreeNameFor(title)
     const path = await createOtherCliWorktree(branch, {
       cwd:profile.path, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
-    }, gitTrustStore())
+    }, gitTrustStore(), start)
     pending.path=path
     let consumed = false
     const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
@@ -1910,9 +1907,8 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
       if (linked?.branch !== branch) throw new Error('Issue branch changed')
       await verify(cwd, branch)
     }
-    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template)
-    if (!events.some(e => e.key===event.key && e.version===event.version && e.actorId===event.actorId && e.head===event.head && e.branch===event.branch))
-      throw new Error('Issue assignment or base changed')
+    // The default branch may have moved on by now. The deliver-pr skill brings in what it needs before merging.
+    if (!await assignmentStillCurrent(await githubCliApi(app.getPath('userData')), repository, event)) throw new Error('Issue assignment changed')
     await createSessionTab(profile, 'new', null, [], null, title, {
       ...(cli==='copilot'?{}:{cli}), scheduledSpawn, issueDelivery:true, worktreePath:path, authorizeAutomatic:current, checkSwitch,
     },null,null,id=>{pending.tabId=id})
@@ -2214,15 +2210,14 @@ async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,au
   if(versionRefusal)throw new AutomationLaunchRefused(versionRefusal)
   if(!profile||profile.wsl||!runner||!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Project is unavailable for automatic work; open its settings before retrying')
   const snapshot={repository:rule.repository,headRepository:rule.repository,branch:event.branch,head:event.head,base:event.head,open:true,checks:'absent' as const,feedback:[]}
-  try{await verifyWorkflowCheckout(profile.path,snapshot,runner,gitTrustStore())}
-  catch{throw new AutomationLaunchRefused('Reconcile the project checkout with the clean, current default branch and review its Git settings before retrying')}
+  const {start}=await prepareRuleBase(profile.path,runner,gitTrustStore(),{repository:rule.repository,head:event.head,branch:event.branch}).catch(error=>{throw ruleRefused(error)})
   if(!authorized()||!automaticProjectReady(rule.projectId))throw new AutomationLaunchRefused('Automatic work was paused before creation; resume before retrying')
   if(copilotBeingReplaced)throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   const pending=beginAutomaticLaunch(rule.projectId)
   let createdTab:string|null=null
   try {
     await createSessionTab({...profile,launch:{...profile.launch,worktree:true}},'new',null,[],null,event.title,
-      {authorizeAutomatic:authorized},'read-only',null,id=>{createdTab=id;pending.tabId=id})
+      {authorizeAutomatic:authorized,worktreeStart:start},'read-only',null,id=>{createdTab=id;pending.tabId=id})
     const tabId=createdTab as string|null
     if(!tabId)throw new Error('No session was created')
     const session=managedTabs.get(tabId)?.session
@@ -3390,14 +3385,16 @@ function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempR
     const attachments = liveSession && sessionAttachments.get(liveSession)
     if (attachments) tab = { ...tab, wslAttachmentCount: attachments.pending?.pending.length ?? 0, wslAttachmentError: !!attachments.error }
     const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
-    return tab.cli === 'codex'
-      ? { ...tab, gitNotesReady, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
-        terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
-        ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
-      : tab.wslDistro && !tab.cli
-        ? { ...tab, gitNotesReady, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
-          : projectToolService?.hasSessionBridge(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'ready' : 'restart' }
-        : { ...tab, gitNotesReady }
+    const running = tab.status === 'running' || tab.status === 'approval-needed'
+    const eligible = tab.wslDistro ? wslBrowserAllowed(tab) : sessionBrowserAllowed(tab)
+    return { ...tab, gitNotesReady,
+      ...(tab.cli === 'codex' ? {
+        terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
+        terminalAccess: projectToolService?.codexTerminalAccess(tab.id) ?? (eligible && running ? 'restart' as const : 'ineligible' as const),
+      } : {}),
+      ...(tab.wslDistro ? {
+        wslSessionTools: !eligible ? 'restricted' as const : running && projectToolService?.wslToolsReady(tab.id) ? 'ready' as const : 'restart' as const,
+      } : {}) }
   }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
 }
 
@@ -5147,7 +5144,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     const launchRequest = rule && (rule.action ?? 'review') === 'review' && request.cli === 'claude' && worktree
       ? { ...request, reviewRoot: target.root } : request
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), launchRequest, wslDiscovery(profile.id, worktree?.path), undefined,
-      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, rule)
+      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile, request.cli, worktree?.path), checkSwitch, rule)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
     await files?.check(worktree)
   } finally { pendingSessionCreations-- }
@@ -5228,6 +5225,8 @@ async function startSessionTab(
   sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; issueDelivery?: true; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
     newWorktree?: true
+    /** Copilot's own new worktree, for a rule: the commit it starts from instead of the project's `HEAD`. */
+    worktreeStart?: string
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
     wslFiles?: WslLaunchFiles
@@ -5378,6 +5377,7 @@ async function startSessionTab(
       closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
       toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
       spawnPty: sideOptions.scheduledSpawn ?? spawnNodePty,
+      ...(sideOptions.worktreeStart ? { worktreeStart: sideOptions.worktreeStart } : {}),
       worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
       sessionId: deterministicSessionId,
       discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,
@@ -8122,18 +8122,32 @@ interface WslReviewerApproval {
   current: () => boolean
 }
 
-function wslToolsFor(profile: WorkspaceProfile) {
+/** The browser and terminal connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
+function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string) {
   const target = profile.wsl!
   return (session: PtySession) => {
-    const tab = tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
-    if (!tab || !wslSessionToolsAllowed(tab)) return
-    const conversation = session.lastSessionId
+    const matches = (tab: DesktopSessionTab | undefined): tab is DesktopSessionTab => !!tab && tab.workspaceProfileId === profile.id
+      && tab.wslDistro === target.name && (tab.cli ?? 'copilot') === cli && !tab.remote && tab.wslWorktree?.path === root
+      && managedTabs.get(tab.id)?.session === session
+    const tab = tabsState.tabs.find(matches)
+    if (!tab || !wslBrowserAllowed(tab)) return
+    let conversation = session.lastSessionId
+    let changed = false
+    // A new Codex or Antigravity conversation gets its ID only after the start. Take that first one. Any other ID
+    // ends the access of this process, even if it later returns to the first conversation.
+    if (cli !== 'copilot') session.on('session-id', (id: string) => {
+      if (conversation === null) conversation = id
+      else if (id !== conversation) changed = true
+    })
     return projectTools().openWslBridge(tab.id, profile.id, target.name, () => {
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       const live = tabsState.tabs.find(t => t.id === tab.id)
-      return Boolean(!shuttingDown() && current && current.name === target.name && wslKey(current) === wslKey(target)
-        && conversation && live?.lastSessionId === conversation && session.lastSessionId === conversation
-        && managedTabs.get(tab.id)?.session === session && (session.status === 'running' || session.status === 'approval-needed'))
+      if (shuttingDown() || !current || current.name !== target.name || wslKey(current) !== wslKey(target) || !matches(live)
+        || (session.status !== 'running' && session.status !== 'approval-needed')) return false
+      const id = session.lastSessionId
+      if (cli === 'copilot') return !!conversation && id === conversation && live.lastSessionId === conversation
+      // The tab hears of the first ID just after the session, or not at all when it cannot take it.
+      return !changed && (conversation === null || id === conversation) && (live.lastSessionId === null || live.lastSessionId === id)
     })
   }
 }
@@ -13154,7 +13168,7 @@ async function prepareWslRestart(tab: RestoredTab | DesktopSessionTab, profile: 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id, ...(catalog ? { requireStored: true as const } : {}),
-  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile))
+  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile, tab.cli ?? 'copilot', root))
   return { prepared, worktree }
 }
 
@@ -16941,8 +16955,13 @@ ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabl
       const tab = tabsState.tabs.find(t => t.id === id)!
       const { response } = await dialog.showMessageBox(owner!, {
         type: 'warning', buttons: ['Cancel', 'Allow terminal'], defaultId: 0, cancelId: 0,
-        message: `Allow Codex in “${tab.title}” to control its local terminals?`,
-        detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+        ...(tab.wslDistro ? {
+          message: `Allow Codex in “${tab.title}” to control its WSL terminals in ${tab.wslDistro}?`,
+          detail: `Codex can read output, interrupt programs and run commands as your Linux user, outside its sandbox and approval prompts, in ${tab.wslDistro} terminals owned by this session. Other processes of this session can use the same connection. Using /clear, /resume or /permissions in Codex does not revoke access. Use Revoke terminal or end the session process.`,
+        } : {
+          message: `Allow Codex in “${tab.title}” to control its local terminals?`,
+          detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+        }),
       })
       if (response !== 1) return false
       validate()
@@ -20898,6 +20917,7 @@ app.on('before-quit', (event) => {
   codexStartupUpdateAbort.abort()
   // Stop the Git panel first: it aborts every git process it started and refuses new ones.
   gitServiceStopped = true
+  wslGitShutdown.abort()
   void gitService?.dispose()
   // Codex and Antigravity may need a final store scan while stopping their PTYs.
   if (!managedTabs.size) wsl.dispose()
@@ -20934,7 +20954,7 @@ app.on('before-quit', (event) => {
       // Open meetings are saved as they stand, for the next start to restore.
       await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       // After everything above, which can still use git, and inside the deadline.
-      await stopBackgroundGit()
+      await Promise.all([stopBackgroundGit(), stopPipedProcesses()])
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))

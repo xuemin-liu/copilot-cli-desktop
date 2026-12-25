@@ -63,14 +63,14 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   let pushDuringReview=false
   let onTurn:(()=>void)|undefined, denyPost=false, disconnected=false
   let latePush=false, settings='one', actor=7, retargeted=false
-  let untilStale=0
+  let untilStale=0, replacement='b'
   const items:object[]=[]
   const client={close(){},async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
     before?.()
     switch(req.op){
       case 'pull-check':
         if(untilStale>0 && --untilStale===0) {
-          head='b'.repeat(40)
+          head=replacement.repeat(40)
           throw new Error('Revision changed before first checkout')
         }
         return {
@@ -121,6 +121,14 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   }
   let jobs=new LinuxReviewJobs(file,host)
   t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  // A grant may take the fifth slot during Linux preflight. An existing monitor already owns its slot.
+  let otherSources=4
+  host.capacity=(_project,repo,number)=>otherSources+jobs.count()<=(jobs.has(repo,number)?5:4)
+  const competing=jobs.start('project',url)
+  otherSources=5
+  await assert.rejects(competing,/capacity/)
+  assert.equal(jobs.count(),0)
+  otherSources=4
   await jobs.start('project',url)
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(posts,1)
@@ -136,6 +144,24 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await jobs.tick()
   assert.equal(posts,1)
   assert.equal(tasks.list()[0]?.outcome,'ready')
+  // Both revisions are claimed and then superseded before a checkout. Neither has a receipt.
+  head='0'.repeat(40)
+  for (replacement of ['1','0']) {
+    untilStale=2
+    await jobs.tick()
+  }
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  await jobs.tick()
+  assert.equal(tasks.list()[0]?.outcome,'needs-input')
+  assert.doesNotMatch(tasks.list()[0]!.summary,/Reviewed /)
+  assert.equal(opens,1)
+  assert.equal(posts,1)
+  head='a'.repeat(40)
+  await jobs.tick()
+  assert.equal(tasks.list()[0]?.outcome,'ready','the earlier verified receipt survives both interruptions')
+  assert.equal(posts,1)
+  replacement='b'
   head='c'.repeat(40)
   allowed=false
   await jobs.tick()
@@ -261,7 +287,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await jobs.start('project',url)
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(posts,6)
-  head='0'.repeat(40)
+  head='8'.repeat(20)+'0'.repeat(20)
   untilStale=2
   await jobs.tick()
   assert.equal(opens,14,'a late refusal opened no checkout')

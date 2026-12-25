@@ -6,8 +6,8 @@ import { wslKey } from './wsl-location.js'
 import { distributionRunning } from './wsl-process.js'
 
 export class WorkflowSourceError extends Error {}
-export type ProjectSource = { api: GithubApi; owner?: string }
-export type OpenSource = (projectId: string, repository: string, owner?: string, explicit?: boolean) => Promise<ProjectSource>
+export type ProjectSource = { api: GithubApi; owner?: string; metered?: boolean }
+export type OpenSource = (projectId: string, repository: string, owner?: string, explicit?: boolean, recordCalls?: (count: number) => void) => Promise<ProjectSource>
 
 const problems = {
   auth: 'Install gh and run gh auth login in this WSL distribution.',
@@ -17,7 +17,8 @@ const problems = {
 }
 
 export async function wslSource(target: WslLocation, repository: string, client: () => Pick<WslClient,'call'>,
-  current: () => WslLocation | undefined, expected?: string, explicit = false, running = distributionRunning): Promise<ProjectSource> {
+  current: () => WslLocation | undefined, expected?: string, explicit = false, running = distributionRunning,
+  recordCalls?: (count: number) => void): Promise<ProjectSource> {
   const check = () => {
     const now = current()
     if (!now || now.name !== target.name || wslKey(now) !== wslKey(target)) throw new WorkflowSourceError(problems.account)
@@ -31,6 +32,9 @@ export async function wslSource(target: WslLocation, repository: string, client:
       if (!explicit && !await running(target)) throw new WorkflowSourceError('Distribution not running. Start it in WSL to resume polling.')
       check()
       const response = await client().call({ op: 'workflow-read', path, repository, paged, ...(account ? { owner:account } : {}) }, check)
+      // Older workers omit the count. Reserve the full cost of a successful read in that case.
+      const fallback = (path === 'user' ? 2 : 3) + (paged && 'data' in response && Array.isArray(response.data) ? Math.max(0, response.data.length - 1) : 0)
+      recordCalls?.(Number.isSafeInteger(response.calls) && response.calls >= 0 ? response.calls : fallback)
       check()
       if ('problem' in response) throw new WorkflowSourceError(problems[response.problem] ?? problems.source)
       const key = createHash('sha256').update(JSON.stringify([wslKey(target),response.owner])).digest('hex')
@@ -49,5 +53,5 @@ export async function wslSource(target: WslLocation, repository: string, client:
     } finally { clearTimeout(timer) }
   }
   if (!owner) await api('user')
-  return { api, ...(owner ? { owner } : {}) }
+  return { api, metered: !!recordCalls, ...(owner ? { owner } : {}) }
 }

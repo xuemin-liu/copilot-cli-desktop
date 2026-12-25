@@ -7,6 +7,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { WorkflowFollowups, type FollowupHost } from './workflow-followups.js'
 import { WorkflowDeliveries } from './workflow-deliveries.js'
 import { WorkflowStore } from './workflow-store.js'
+import { wslSource } from './wsl-workflow-source.js'
+import { readWorkflowAccount } from './wsl-workflow.js'
+import type { WslClient } from './wsl-client.js'
+import type { WslRequest } from './wsl-protocol.js'
 
 const first = 'a'.repeat(40), second = 'd'.repeat(40), base = 'b'.repeat(40)
 const URL = 'https://github.com/owner/repo/pull/1'
@@ -110,6 +114,55 @@ test('a queued batch is carried to the new head after a push instead of being dr
   h.advance(10_001); await h.controller.tick()
   assert.equal(h.injected.length, 1)
   assert.equal(h.journal.get(h.injected[0]!)?.batch?.head, second)
+}))
+
+test('the polling budget counts Linux identity checks and pagination below the relay',()=>fixture(async h=>{
+  const target={name:'Ubuntu',guid:'12345678-1234-1234-1234-123456789123',root:'/home/me/work'}
+  let calls=0
+  const worker={async call(request:Extract<WslRequest,{op:'workflow-read'}>){
+    return readWorkflowAccount(request,async(path,paged)=>{
+      calls++
+      if (/\/pulls\/\d+$/.test(path))return {state:'open',user:{id:AUTHOR},
+        head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+      if (paged && path.includes('/reviews?')){calls++;return [[],[]]}
+      return h.host.api(path,paged)
+    },'https://github.com/owner/repo','linux-repo',async()=>'linux-repo')
+  }} as unknown as WslClient
+  h.host.source=async(_id,repo,owner,explicit,record)=>wslSource(target,repo,()=>worker,()=>target,owner,explicit,async()=>true,record)
+  for(let i=1;i<=2;i++){
+    const task=h.tasks.submitted('linux-'+i,'project','Fix feedback')
+    await h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
+  }
+  assert.equal(h.controller.callsLastHour(),calls)
+  for(let i=0;i<82;i++){h.advance(20_000);await h.controller.tick()}
+  h.advance(30_000);await h.controller.tick()
+  assert.ok(calls>2400)
+  assert.equal(h.controller.callsLastHour(),calls)
+  const before=calls
+  h.advance(20_000);await h.controller.tick()
+  assert.equal(calls,before)
+  h.advance(10_000);await h.controller.tick()
+  assert.equal(calls-before,32)
+}))
+
+test('a Linux review and a follow-up cannot both take the fifth source during verification',()=>fixture(async h=>{
+  const api=h.host.api
+  h.host.api=async(path,paged)=>api(path.replace(/\/pulls\/\d+$/, '/pulls/1'),paged)
+  const enroll=async (i:number)=>{
+    const task=h.tasks.submitted('capacity-'+i,'project','Fix feedback')
+    return h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
+  }
+  let external=0
+  h.host.externalActiveSources=()=>external
+  for(let i=1;i<=4;i++)await enroll(i)
+  h.host.verifyRepository=async()=>{external=1}
+  await assert.rejects(enroll(5),/Enrollment changed/)
+  assert.equal(h.controller.list().filter(g=>g.enabled).length,4)
+  await assert.rejects(enroll(6),/five active sources/)
+  external=0
+  h.host.verifyRepository=async()=>{}
+  await enroll(7)
+  assert.equal(h.controller.list().filter(g=>g.enabled).length,5)
 }))
 
 test('Linux follow-up reads share the busy polling budget without sharing snapshots', () => fixture(async h => {

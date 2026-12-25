@@ -106,6 +106,9 @@ export function describeSyncFailure(result: GitRunResult, operation: SyncOperati
     return { reason: 'diverged', message: 'Your branch and its upstream have each moved on, so the pull cannot fast-forward. Nothing was changed. Merge or rebase in a terminal.' }
   }
   if (operation === 'pull' && LOCAL_CHANGES_IN_THE_WAY.test(text)) {
+    if (/untracked working tree files/i.test(text)) {
+      return { reason: 'local-changes', message: 'Local files would be overwritten or removed by the pull. Nothing was changed. Move the listed files aside, then pull again.' }
+    }
     return { reason: 'local-changes', message: 'Your uncommitted changes would be overwritten by the pull, so Git refused it. Nothing was changed. Commit them or set them aside, then pull again.' }
   }
   const line = redactDiagnosticText(text.split(/\r?\n/).map(item => item.trim()).find(item => item !== '' && !item.startsWith('hint:')) ?? '')

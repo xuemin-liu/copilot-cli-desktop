@@ -4,7 +4,7 @@
 //    rejected closePage, rejected async browser.ready retaining URL, releaseSession overlap)
 // 3. Multi-group CLI HTTP & WSL routing (tabs, select, status authorized + background unauthorized 409,
 //    explicit global read with private cursor across A->B->A, test-targets with numeric frameId, showSessionWindow,
-//    multipleDocuments launcher-only policy, WSL recording rejection preserved)
+//    multipleDocuments launcher-only policy, own shared recordings readable from the background)
 // 4. Global recordings (sweep on workspace/session switch including no-session->no-session, pop-out review,
 //    releaseSession, removeProject, only originating session can review/share)
 // 5. Real app UI (--app): hoisted global BrowserPanel below tab bar, single mount across workspace switches,
@@ -381,12 +381,12 @@ if (!process.versions.electron) {
     assert.equal(s1BgTabs.status, 200)
     assert.deepEqual(s1BgTabs.json.tabs, [], 'background session sees no global tabs')
 
-    // WSL relay in background (pwsl not active) MUST reject status (no global leak) and reject recordings!
+    // WSL relay in background (pwsl not active) MUST reject status (no global leak). Its own shared recordings stay readable.
     const wslBgStatus = await wslRelay.request({ tool: { kind: 'browser', command: 'status', args: [] } }, new AbortController().signal)
     assert.equal(wslBgStatus.ok, false)
-    const wslRecReject = await wslRelay.request({ tool: { kind: 'browser', command: 'recordings', args: [] } }, new AbortController().signal)
-    assert.equal(wslRecReject.ok, false)
-    assert.match(wslRecReject.message, /Recording sharing is unavailable in WSL/)
+    const wslRecordings = await wslRelay.request({ tool: { kind: 'browser', command: 'recordings', args: [] } }, new AbortController().signal)
+    assert.equal(wslRecordings.ok, true)
+    assert.deepEqual(JSON.parse(wslRecordings.message).recordings, [], 'only recordings added to its own prompt, whichever pages are open')
 
     // Switch to WSL workspace pwsl -> swsl gains full global access!
     currentProject = 'pwsl'; currentSession = 'swsl'

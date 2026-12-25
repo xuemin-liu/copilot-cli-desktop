@@ -60,6 +60,9 @@ export type SwitchFailureReason = 'local-changes' | 'failed'
 /** What a failed `git switch` means for the person. Nothing was changed by it: git refuses before touching a file. */
 export function describeSwitchFailure(result: GitRunResult, what: 'switch' | 'create'): { reason: SwitchFailureReason; message: string } {
   const text = result.stderr
+  if (/untracked working tree files would be overwritten/i.test(text)) {
+    return { reason: 'local-changes', message: 'Local files would be overwritten by that branch. Nothing was changed. Move the listed files aside, then try again.' }
+  }
   if (/would be overwritten by (checkout|merge)|untracked working tree files would be overwritten|please commit your changes or stash them/i.test(text)) {
     return { reason: 'local-changes', message: 'Your uncommitted changes would be overwritten by that branch, so Git did not switch. Nothing was changed. Commit them or set them aside, then try again.' }
   }

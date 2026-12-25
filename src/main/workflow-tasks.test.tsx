@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { WorkflowStore } from './workflow-store.js'
 import { WorkflowTasks } from '../renderer/components/WorkflowTasks.js'
+import { WorkflowAutomations } from '../renderer/components/WorkflowAutomations.js'
+import { DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
 import {TaskFollowups} from '../renderer/components/WorkflowFollowups.js'
 import type {FollowupDefault} from './workflow-followups.js'
 
@@ -36,6 +38,16 @@ test('a WSL task opens an existing tab and offers Linux recovery after close',as
   assert.doesNotMatch(closed,/Open session|Open it from History/)
   assert.match(closed,/original WSL project/)
   assert.ok(closed.includes(task.sessionId))
+  const handoffs=renderToStaticMarkup(<DeliveryQueue tasks={store.list()} error={null} deliveries={[{
+    id:'handoff',sessionId:task.sessionId,source:'issue',revision:'one',scope:'rule',text:'',state:'uncertain',
+  }]} />)
+  const history=renderToStaticMarkup(<WorkflowAutomations tasks={store.list()} profiles={[]} rules={[]} paused={false} pausedProjects={[]} previews={[{
+    id:'item',ruleId:'rule',sessionId:task.sessionId,key:'source',revision:'one',version:'v',title:'Investigation',summary:'',createdAt:1,state:'started',
+  }]} />)
+  for(const markup of [handoffs,history]){
+    assert.match(markup,/original WSL project/)
+    assert.doesNotMatch(markup,/Open (task )?session/)
+  }
 })
 
 test('an older active task remains reachable after fifty newer tasks complete', async () => {

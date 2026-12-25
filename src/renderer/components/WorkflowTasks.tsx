@@ -4,7 +4,8 @@ import type { WorkflowTask, TaskAction, TaskArtifact } from '../../main/workflow
 import type { DesktopSessionTab, WorkspaceProfile } from '../../main/types.js'
 import type { TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import type { TieredReviewView } from '../../main/tiered-review.js'
-import { isTaskConversation, linuxTaskRecovery, tabSupportsTaskReporting } from '../../main/workflow-capabilities.js'
+import { isTaskConversation, tabSupportsTaskReporting } from '../../main/workflow-capabilities.js'
+import { WorkflowSessionLink } from './WorkflowSessionLink.js'
 import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followups.js'
 import { ReviewPrForm, TaskFollowups } from './WorkflowFollowups.js'
 import { TieredReviewResults } from './TieredReviewResults.js'
@@ -73,7 +74,7 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
           </div>)}
         </details>}
       </details>
-      {!task.reviewOnly && (linux && !tab ? <p>{linuxTaskRecovery(task.sessionId)}</p> : <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(task.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>)}
+      {!task.reviewOnly && <WorkflowSessionLink sessionId={task.sessionId} task={task} tabs={tabs} onError={setFailure} />}
       {task.validation.map((check, index) => <span key={index}>{check.name}: {check.status}{check.revision ? ` · ${check.revision}` : ''}</span>)}
       {task.outcome !== 'completed' && task.outcome !== 'cancelled' && <>
         <label>Recorded outcome<select value={task.outcome} onChange={event=>finish(task.id,event.target.value as TaskAction)}>

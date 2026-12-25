@@ -27,9 +27,10 @@ import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-
 import { prepareToolTerminalEnvironment } from './browser-session.js'
 import { handleGitNotesHttpRequest } from './git-notes-helper.js'
 import { terminalMcpResponse } from './codex-terminal-mcp.js'
-import type { WslRelayEndpoint } from './wsl-client.js'
+import type { WslToolsEndpoint } from './wsl-client.js'
 import { parseSessionCommand } from './wsl-session-command.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, wslBrowserAllowed, wslSessionToolsAllowed, wslTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { sessionCliLabel } from './session-cli.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
 import { createBellNotifier, createReconnectController } from '../../vendor/myterminal/lifecycle.cjs'
@@ -333,9 +334,13 @@ export class ProjectToolService {
     return session.browserProfileId ?? sessionId
   }
   private bridgeAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
-    if (bridge?.wsl) return wslSessionToolsAllowed(session) && session?.wslDistro === bridge.wsl.distro
+    if (bridge?.wsl) return wslBrowserAllowed(session) && session?.wslDistro === bridge.wsl.distro
       && this.options.project(bridge.profileId)?.wsl?.name === bridge.wsl.distro && bridge.wsl.current()
     return sessionBrowserAllowed(session)
+  }
+  /** In WSL only Copilot works with diff notes. A browser connection of another CLI never carries that right. */
+  private gitNotesAllowed(session: ReturnType<Options['session']>, bridge?: Bridge): boolean {
+    return this.bridgeAllowed(session, bridge) && (!bridge?.wsl || wslSessionToolsAllowed(session))
   }
   private readonly broadcasts = new Set<string>()
 
@@ -553,7 +558,7 @@ export class ProjectToolService {
     if (!owner) return false
     const session = this.options.session(sessionId)
     const bridge = this.bridges.get(sessionId)
-    if (!session || !liveSession(session.status) || !this.bridgeAllowed(session, bridge)) return false
+    if (!session || !liveSession(session.status) || !this.gitNotesAllowed(session, bridge)) return false
     if (this.options.multipleDocuments?.()) return true
     return this.options.currentSession() === sessionId
       && (this.options.currentProject ? this.options.currentProject() === profileId : true)
@@ -565,7 +570,7 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge || this.stopping) return false
     const session = this.options.session(sessionId)
-    return Boolean(bridge.connected && this.ownerFor(sessionId, bridge.profileId) && session && liveSession(session.status) && this.bridgeAllowed(session, bridge))
+    return Boolean(bridge.connected && this.ownerFor(sessionId, bridge.profileId) && session && liveSession(session.status) && this.gitNotesAllowed(session, bridge))
   }
   setToolWindowBounds(profileId: string, id: string, value: ToolWindowBounds): void {
     if (this.stopping) return
@@ -684,6 +689,8 @@ export class ProjectToolService {
           && projectPages.some(tab => tab.ownerId === owner && tab.pageId === bridge.pageId)
         const nextPage = keepPrivateCursor ? bridge.pageId : pageId
         if (bridge.connected !== connected || bridge.pageId !== nextPage) bridge.revision++
+        // A WSL grant belongs to one uninterrupted connection. It never comes back by itself.
+        if (!connected && bridge.wsl) bridge.terminalGranted = false
         bridge.connected = connected; bridge.pageId = nextPage; bridge.uiPageId = pageId
         changed = true
       }
@@ -1213,11 +1220,13 @@ export class ProjectToolService {
     this.groups.get(profileId)?.browser.syncWindows()
     if (profileId !== GLOBAL_TOOLS_KEY) this.groups.get(GLOBAL_TOOLS_KEY)?.browser.syncWindows()
   }
+  /** The WSL process whose prompt got a recording. Only that one may then read it, not one started in its place meanwhile. */
+  private readonly recordingRecipients = new WeakMap<RecordingLog, Bridge>()
   /** The owner's sessions whose CLI could read a shared recording now: live, allowed and connected to the browser. */
   private shareTargets(profileId: string, owner: string): string[] {
     if (profileId === GLOBAL_TOOLS_KEY) return []
     return [...this.bridges].filter(([id, bridge]) => bridge.connected && bridge.profileId === profileId
-      && this.ownerFor(id, profileId) === owner && this.bridgeAllowed(this.options.session(id))).map(([id]) => id)
+      && this.ownerFor(id, profileId) === owner && this.bridgeAllowed(this.options.session(id), bridge)).map(([id]) => id)
   }
   /** Record and Stop in a project or global page's own window: the same owner, pages and defaults as its Browser panel's,
    * and the review of what its own Stop ended. */
@@ -1345,27 +1354,35 @@ export class ProjectToolService {
     const { profileId, owner } = this.recordingOwner(id)
     // Not for a review closed elsewhere (a page window) that this panel still shows: nothing is pasted for it.
     if (!this.recordings.pendingById(profileId, owner, recordingId)) throw new Error('This recording review was closed.')
-    this.checkShareTarget(profileId, owner, target)
-    return recordingPrompt(this.recordings.get(profileId, owner, recordingId).export(Date.now(), { labels }), labels)
+    const bridge = this.checkShareTarget(profileId, owner, target)
+    const log = this.recordings.get(profileId, owner, recordingId)
+    if (bridge.wsl) this.recordingRecipients.set(log, bridge)
+    return recordingPrompt(log.export(Date.now(), { labels }), labels, undefined, undefined, Boolean(bridge.wsl && bridge.terminalMcp))
   }
   /** After the prompt text was inserted into that session: its CLI may now read the recording. */
   shareRecording(id: string, recordingId: string, target: unknown, labels: boolean): void {
     const { profileId, owner } = this.recordingOwner(id)
-    this.checkShareTarget(profileId, owner, target)
+    const bridge = this.checkShareTarget(profileId, owner, target)
+    if (bridge.wsl && this.recordingRecipients.get(this.recordings.get(profileId, owner, recordingId)) !== bridge) {
+      throw new Error('The session restarted before the recording was shared. Add the recording to its prompt again.')
+    }
     this.recordings.share(profileId, owner, recordingId, labels)
     // A page window may show the review this ends.
     this.syncWindows(profileId)
   }
-  private checkShareTarget(profileId: string, owner: string, target: unknown): void {
+  private checkShareTarget(profileId: string, owner: string, target: unknown): Bridge {
     if (owner === WORKSPACE_RECORDING_OWNER) throw new Error('No session owns this recording. Save it as JSON instead.')
     const session = typeof target === 'string' ? this.options.session(target) : undefined
-    if (!session || typeof target !== 'string' || this.ownerFor(target, profileId) !== owner || !this.bridgeAllowed(session) || !liveSession(session.status)) {
-      throw new Error('The recording can only be shared with its eligible local session. You can save it as JSON.')
+    if (!session || typeof target !== 'string' || this.ownerFor(target, profileId) !== owner
+      || !(session.wslDistro ? wslBrowserAllowed(session) : sessionBrowserAllowed(session)) || !liveSession(session.status)) {
+      throw new Error('The recording can only be shared with its eligible session. You can save it as JSON.')
     }
     this.refreshConnections()
-    if (!this.bridges.get(target)?.connected) {
+    const bridge = this.bridges.get(target)
+    if (!bridge?.connected) {
       throw new Error('The recording owner has no connected browser helper. Restart the session or save the recording as JSON.')
     }
+    return bridge
   }
   /** The recording's JSON, for Save JSON. */
   recordingJson(id: string, recordingId: string, labels: boolean): { name: string; json: string } {
@@ -2204,11 +2221,13 @@ export class ProjectToolService {
 
   codexTerminalAccess(id: string): CodexTerminalAccess {
     const session = this.options.session(id)
-    if (session?.cli !== 'codex' || !sessionBrowserAllowed(session) || !liveSession(session.status)) return 'ineligible'
+    const wsl = Boolean(session?.wslDistro)
+    if (session?.cli !== 'codex' || !(wsl ? wslBrowserAllowed(session) : sessionBrowserAllowed(session)) || !liveSession(session.status)) return 'ineligible'
     const bridge = this.bridges.get(id)
     if (!bridge?.terminalHelperReady) return 'restart'
-    if (!bridge.connected || !this.ownerFor(id, bridge.profileId)) return 'ineligible'
-    if (sessionTerminalAllowed(session)) return 'allow-all'
+    // A WSL connection that ended while its session runs comes back only with a new process.
+    if (!bridge.connected || !this.ownerFor(id, bridge.profileId)) return bridge.wsl && !bridge.wsl.current() ? 'restart' : 'ineligible'
+    if (wsl ? wslTerminalAllowed(session) : sessionTerminalAllowed(session)) return 'allow-all'
     return bridge.terminalGranted ? 'granted' : 'available'
   }
 
@@ -2219,6 +2238,7 @@ export class ProjectToolService {
     }
     if (enabled) {
       if (!await confirm()) return
+      if (bridge.wsl) this.refreshConnections()
       if (this.bridges.get(id) !== bridge || this.codexTerminalAccess(id) !== 'available') {
         throw new Error('The terminal connection changed. Try again.')
       }
@@ -2284,30 +2304,62 @@ export class ProjectToolService {
     return { pageId, state: 'selected' }
   }
 
-  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean): WslRelayEndpoint | undefined {
-    if (this.stopping || this.bridges.has(sessionId) || !distro || !wslSessionToolsAllowed(this.options.session(sessionId))) return
+  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean): WslToolsEndpoint | undefined {
+    const launched = this.options.session(sessionId)
+    if (this.stopping || this.bridges.has(sessionId) || !distro || !wslBrowserAllowed(launched)) return
     const bridge: Bridge = {
       wsl: { distro, current }, terminalHelperReady: true, server: null, token: '', endpoint: '',
       profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
-    const run = async (value: unknown, signal: AbortSignal, dispatch: () => void) => {
-      signal.throwIfAborted()
+    const live = (): string => {
       this.syncConnections()
       const ownerId = this.ownerFor(sessionId, profileId)
       if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected) {
-        throw new Error('Use the original running WSL Copilot session. Restart it if disconnected.')
+        throw new Error('Use the original running WSL session. Restart it if disconnected.')
       }
+      return ownerId
+    }
+    // Any process of the session can send a raw request, whichever helpers its launch received.
+    const authorizeTerminal = (): void => {
+      const session = this.options.session(sessionId)
+      if (wslTerminalAllowed(session) || this.codexTerminalAccess(sessionId) === 'granted') return
+      throw new Error(session?.cli === 'codex'
+        ? `Ask the user to click Allow terminal in the Codex session header. It covers only this session’s own WSL terminals in ${distro}. Codex /permissions does not grant Desktop terminal access.`
+        : `${sessionCliLabel(session?.cli)} can use session terminals only when Desktop launched it with Allow all.`)
+    }
+    const run = async (value: unknown, signal: AbortSignal, dispatch: () => void) => {
+      signal.throwIfAborted()
+      const ownerId = live()
       const tool = parseSessionCommand(value)
       if (tool.kind === 'terminal') {
+        authorizeTerminal()
         dispatch()
-        return this.terminalAction(profileId, tool.request, { sessionId, ownerId, ownWslDistro: distro })
+        const result = await this.terminalAction(profileId, tool.request, { sessionId, ownerId, ownWslDistro: distro })
+        // Access can end while the action runs. Its output then stays here.
+        live()
+        authorizeTerminal()
+        return result
       }
       if (tool.kind === 'git-notes') {
+        if (!wslSessionToolsAllowed(this.options.session(sessionId))) throw new Error('In WSL, Git diff notes are available only to Copilot CLI.')
         if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
         dispatch()
         return this.options.gitNotesAction(sessionId, profileId, ownerId, tool.request)
       }
+      // A recording that the person added to the prompt stays readable after its pages have closed, but only to the process
+      // whose prompt got it. One started in its place has the same owner and must not read it.
+      const received = (log: RecordingLog): boolean => this.recordingRecipients.get(log) === bridge
+      if (tool.command === 'recordings') {
+        const now = Date.now()
+        return { recordings: this.recordings.shared(profileId, ownerId, now, received), timestamp: new Date(now).toISOString() }
+      }
+      if (tool.command === 'recording') return this.recordings.sharedExport(profileId, ownerId, tool.args[0]!, Date.now(), received)
+      const result = await runBrowser(tool, signal, dispatch)
+      live()
+      return result
+    }
+    const runBrowser = async (tool: { command: string; args: string[]; plan?: unknown }, signal: AbortSignal, dispatch: () => void) => {
       const groups = this.bridgeAccessibleGroups(profileId)
       if (!groups.length) throw new Error('Open a Browser tab in this session, then run tabs and select a page ID.')
       dispatch()
@@ -2354,6 +2406,9 @@ export class ProjectToolService {
         }
       },
       close: () => { if (this.bridges.get(sessionId) === bridge) void this.stopBridge(sessionId).catch(this.options.error) },
+      // Codex can be allowed its terminals later. The others need Allow all at launch.
+      terminal: launched?.cli === 'codex' || wslTerminalAllowed(launched),
+      codexTools: ready => { bridge.terminalMcp = ready },
     }
   }
 
@@ -2517,6 +2572,10 @@ export class ProjectToolService {
   }
   hasSessionBridge(sessionId: string): boolean {
     return this.bridges.has(sessionId)
+  }
+  /** Whether the helpers of this WSL launch still belong to its running process and conversation. */
+  wslToolsReady(sessionId: string): boolean {
+    return this.bridges.get(sessionId)?.wsl?.current() === true
   }
   async stopBridge(sessionId: string): Promise<void> {
     const bridge = this.bridges.get(sessionId)

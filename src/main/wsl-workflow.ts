@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
 import type { FolderChangesDeps } from './meeting-folder-changes.js'
-import { githubCliApi, validGithubRepository } from './workflow-github.js'
+import { type GithubApi, githubCliApi, validGithubRepository } from './workflow-github.js'
 import { nativeProgram } from './wsl-linux-session.js'
 import { repositoryIdentity } from './wsl-linux-review.js'
 import type { WslRequest } from './wsl-protocol.js'
 import { readReviewRepo } from './wsl-review-repo.js'
 
 type Read = Extract<WslRequest, { op: 'workflow-read' }>
-export type WorkflowRead = { owner: string; data: unknown } | { problem: 'repository' | 'account' | 'auth' | 'source' }
+export type WorkflowRead = ({ owner: string; data: unknown } | { problem: 'repository' | 'account' | 'auth' | 'source' }) & { calls: number }
 
 /** Only the fixed reads used by the automation and follow-up engines, on this origin. */
 export function workflowRoute({ path, repository, paged }: Read): boolean {
@@ -22,26 +22,42 @@ export function workflowRoute({ path, repository, paged }: Read): boolean {
 }
 
 export async function linuxWorkflowRead(root: string, deps: FolderChangesDeps, request: Read): Promise<WorkflowRead> {
-  if (!workflowRoute(request)) return { problem: 'source' }
+  if (!workflowRoute(request)) return { problem: 'source', calls: 0 }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 15_000)
-  let problem: 'repository' | 'auth' | 'source' = 'repository'
+  let problem: 'repository' | 'auth' = 'repository'
   try {
     const identity = await repositoryIdentity(root)
     const { revision } = await readReviewRepo(root, deps.runner, deps.trust)
-    if (revision.repository !== 'https://github.com/' + request.repository.toLowerCase()) return { problem }
+    if (revision.repository !== 'https://github.com/' + request.repository.toLowerCase()) return { problem, calls: 0 }
     problem = 'auth'
     const executable = await nativeProgram('gh', process.env)
-    if (!executable) return { problem }
+    if (!executable) return { problem, calls: 0 }
     const api = await githubCliApi('/', controller.signal, executable)
+    return await readWorkflowAccount(request, api, revision.repository, identity, () => repositoryIdentity(root))
+  } catch { return { problem, calls: 0 } }
+  finally { clearTimeout(timer) }
+}
+
+/** Meter at the worker, including both identity checks and any additional pages from gh. */
+export async function readWorkflowAccount(request: Read, read: GithubApi, repository: string, identity: string,
+  currentIdentity: () => Promise<string>): Promise<WorkflowRead> {
+  let calls = 0
+  let problem: 'auth' | 'source' = 'auth'
+  const api: GithubApi = async (path, paged) => {
+    calls++
+    const data = await read(path, paged)
+    if (paged && Array.isArray(data) && data.length > 1) calls += data.length - 1
+    return data
+  }
+  try {
     const account = await api('user') as { id: number; login: string }
-    if (!Number.isSafeInteger(account?.id) || account.id <= 0) return { problem }
-    const owner = createHash('sha256').update(JSON.stringify([identity, revision.repository, account.id])).digest('hex')
-    if (request.owner !== undefined && request.owner !== owner) return { problem: 'account' }
+    if (!Number.isSafeInteger(account?.id) || account.id <= 0) return { problem, calls }
+    const owner = createHash('sha256').update(JSON.stringify([identity, repository, account.id])).digest('hex')
+    if (request.owner !== undefined && request.owner !== owner) return { problem: 'account', calls }
     problem = 'source'
     const data = request.path === 'user' ? { id: account.id, login: account.login } : await api(request.path, request.paged)
-    if (identity !== await repositoryIdentity(root) || (await api('user') as { id: number }).id !== account.id) return { problem: 'account' }
-    return { owner, data }
-  } catch { return { problem } }
-  finally { clearTimeout(timer) }
+    if (identity !== await currentIdentity() || (await api('user') as { id: number }).id !== account.id) return { problem: 'account', calls }
+    return { owner, data, calls }
+  } catch { return { problem, calls } }
 }

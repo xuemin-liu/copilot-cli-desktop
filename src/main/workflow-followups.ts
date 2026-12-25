@@ -120,10 +120,15 @@ export class WorkflowFollowups {
   private rateLimitedUntil=0
   /** The host's API, counted: what PR loops cost per hour decides how often they poll. */
   private readonly api:GithubApi
-  private counted(api:GithubApi):GithubApi {
+  private readonly recordCalls=(count:number)=>{
+    const now=this.now()
+    for(let i=0;i<Math.min(count,20_000);i++)this.calls.push(now)
+    if(this.calls.length>20_000)this.calls.splice(0,this.calls.length-20_000)
+  }
+  private counted(api:GithubApi,metered=false):GithubApi {
+    if(metered)return api
     return (path,paged)=>{
-      this.calls.push(this.now())
-      if(this.calls.length>20_000)this.calls.splice(0,this.calls.length-20_000)
+      this.recordCalls(1)
       return api(path,paged)
     }
   }
@@ -176,7 +181,7 @@ export class WorkflowFollowups {
     if(typeof projectId!=='string'||!/^[A-Za-z0-9._:-]{1,128}$/.test(projectId)||!validGithubRepository(repository)||!Array.isArray(names)||names.length>10
       ||typeof failedChecks!=='boolean'||typeof completeOnMerge!=='boolean')throw new Error('Invalid project defaults')
     const revision=randomUUID();this.defaultWrites.set(projectId,revision)
-    const api=(await this.host.source?.(projectId,repository,undefined,true))?.api??this.host.api
+    const api=(await this.host.source?.(projectId,repository,undefined,true,this.recordCalls))?.api??this.host.api
     const repo=await api(`repos/${repository}`) as {full_name?:unknown}
     if(!repo||typeof repo.full_name!=='string'||repo.full_name.toLowerCase()!==repository.toLowerCase())throw new Error('The default repository could not be verified')
     const reviewers:FollowupDefault['reviewers']=[]
@@ -212,10 +217,11 @@ export class WorkflowFollowups {
     if(!task||terminal(task)||!permissionKey)throw new Error('Open the supported local task session before enrolling it')
     const previous=this.list().find(g=>g.taskId===taskId)
     if(previous?.enabled)throw new Error('Pause the existing enrollment before changing it')
-    if(this.list().filter(g=>g.enabled).length+(this.host.externalActiveSources?.()??0)>=5)throw new Error('Pause an enrollment before adding another (five active sources maximum)')
+    const full=()=>this.list().filter(g=>g.enabled).length+(this.host.externalActiveSources?.()??0)>=5
+    if(full())throw new Error('Pause an enrollment before adding another (five active sources maximum)')
     const pull=parseGithubPullUrl(url)
-    const source=await this.host.source?.(task.projectId,pull.repository,options.owner,true)
-    const api=source?.owner ? this.counted(source.api) : source?.api??this.host.api
+    const source=await this.host.source?.(task.projectId,pull.repository,options.owner,true,this.recordCalls)
+    const api=source?.owner ? this.counted(source.api,source.metered) : source?.api??this.host.api
     const taken=():boolean=>this.list().some(g=>g.enabled&&g.repository.toLowerCase()===pull.repository.toLowerCase()&&g.number===pull.number&&conflicts(roleOf(g),role))
       ||((role==='reviewer'||role==='follow-up')&&this.host.externalReviewerActive?.(pull.repository,pull.number)===true)
     if(taken())throw new Error(role==='follow-up'?'This PR already belongs to an enrolled task':'This PR already has a loop of this kind')
@@ -266,7 +272,7 @@ export class WorkflowFollowups {
     this.db.exec('BEGIN IMMEDIATE')
     try{
       if(this.list().some(g=>g.taskId===taskId&&g.enabled))throw new Error('This task was already enrolled')
-      if(this.list().filter(g=>g.enabled).length>=5||taken())throw new Error('Enrollment changed while sources were checked; try again')
+      if(full()||taken())throw new Error('Enrollment changed while sources were checked; try again')
       if(!previous&&this.list().length>=1000)throw new Error('Follow-up enrollment limit reached')
       this.save(grant)
       this.db.exec('COMMIT')
@@ -598,9 +604,9 @@ export class WorkflowFollowups {
   /** `fresh`: a confirmation or a final check, never answered from another grant's recent read. */
   private async read(grant:FollowupGrant,fresh=true):Promise<GithubSnapshot> {
     try {
-      const source=await this.host.source?.(grant.projectId,grant.repository,grant.owner)
+      const source=await this.host.source?.(grant.projectId,grant.repository,grant.owner,false,this.recordCalls)
       if(source?.owner!==grant.owner)throw new Error('The GitHub account or project changed.')
-      const snapshot=source?.owner?await readGithubPull(this.counted(source.api),grant.repository,grant.number,{checks:!!grant.failedChecks||roleOf(grant)==='follow-up'})
+      const snapshot=source?.owner?await readGithubPull(this.counted(source.api,source.metered),grant.repository,grant.number,{checks:!!grant.failedChecks||roleOf(grant)==='follow-up'})
         :await this.snapshot(grant.repository,grant.number,Boolean(grant.failedChecks||roleOf(grant)==='follow-up'),fresh)
       if (grant.owner && (snapshot.author!==grant.linuxPull?.author || snapshot.branch!==grant.linuxPull?.branch
         || snapshot.baseBranch!==grant.linuxPull?.baseBranch || snapshot.headRepository.toLowerCase()!==grant.repository.toLowerCase()
