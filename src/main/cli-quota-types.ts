@@ -65,7 +65,16 @@ export interface CliQuotaTabDiagnostic {
   message: string | null
 }
 
+export interface WslQuotaEntry {
+  guid: string
+  name: string
+  tabIds: string[]
+  snapshot: CliQuotaSnapshot
+  refreshing: boolean
+}
+
 export interface CliQuotasState {
+  wsl?: WslQuotaEntry[]
   enabled: boolean
   refreshing: Partial<Record<SessionCli, boolean>>
   snapshots: Record<SessionCli, CliQuotaSnapshot>

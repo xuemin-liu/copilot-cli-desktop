@@ -128,8 +128,8 @@ export function App(): JSX.Element {
     const off = window.copilotDesktop.onCliQuotasChanged?.((next) => { if (active && next) setCliQuotas(next) })
     return () => { active = false; off?.() }
   }, [])
-  const handleRefreshCliQuota = useCallback((cli: SessionCli): void => {
-    void window.copilotDesktop.refreshCliQuotas?.(cli).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
+  const handleRefreshCliQuota = useCallback((cli: SessionCli, guid?: string): void => {
+    void window.copilotDesktop.refreshCliQuotas?.(cli, guid).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
   const [fileTarget, setFileTarget] = useState<import('../main/wsl-attachments.js').FileTarget | null>(null)

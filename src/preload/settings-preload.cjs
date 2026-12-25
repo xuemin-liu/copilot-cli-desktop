@@ -23,7 +23,7 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
   exportUsage: () => ipcRenderer.invoke('desktop-settings:usage-export'),
   restoreUsage: () => ipcRenderer.invoke('desktop-settings:usage-restore'),
   getCliQuotas: () => ipcRenderer.invoke('desktop-settings:cli-quotas'),
-  refreshCliQuotas: (cli) => ipcRenderer.invoke('desktop-settings:refresh-cli-quotas', cli ?? null),
+  refreshCliQuotas: (cli, guid) => ipcRenderer.invoke('desktop-settings:refresh-cli-quotas', cli ?? null, guid),
   onCliQuotasChanged: (listener) => {
     const handler = (_event, state) => listener(state)
     ipcRenderer.on('desktop-settings:cli-quotas-changed', handler)

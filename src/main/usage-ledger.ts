@@ -1,8 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { REQUIRED, counts, hash, number, requestDigest, timestamp } from './usage-request.js'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { existsSync, mkdirSync, readdirSync, lstatSync, statSync, unlinkSync, writeFileSync, readFileSync, openSync, fsyncSync, closeSync, type Dirent } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { emptyUsage, type UsageCounts, type UsageGroup, type UsageReport, type UsageScope, type UsageFlushResult } from './usage-types.js'
+import type { UsageCursor, UsagePage } from './wsl-usage.js'
+import { validDistribution, type WslDistribution } from './wsl-location.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { renameWithRetry, retryFileOperationSync } from './atomic-file.js'
 
@@ -14,6 +17,7 @@ interface Sample extends UsageCounts {
   at: string
   start: string | null
   kind: 'request' | 'shutdown'
+  distribution?: WslDistribution
 }
 type PendingSample = Sample | (Omit<Sample, 'key' | 'kind'> & { kind: 'shutdown' })
 interface HistoryProgress {
@@ -24,27 +28,6 @@ interface HistoryProgress {
   warnings: string[]
 }
 const COUNT_KEYS = ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning'] as const
-const REQUIRED = ['id', 'session_id', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'created_at']
-const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-const number = (value: unknown): number => {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('Missing or invalid token counter')
-  return value
-}
-function timestamp(value: unknown): string {
-  if (typeof value !== 'string') throw new Error('Missing usage timestamp')
-  // SQLite datetime() strings have no suffix but are UTC.
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? value.replace(' ', 'T') + 'Z' : value
-  if (!/(Z|[+-]\d{2}:\d{2})$/.test(normalized) || !Number.isFinite(Date.parse(normalized))) throw new Error('Invalid usage timestamp')
-  return new Date(normalized).toISOString()
-}
-function counts(row: Row): UsageCounts {
-  const gross = number(row.input_tokens)
-  const cacheRead = number(row.cache_read_tokens)
-  const cacheWrite = number(row.cache_write_tokens)
-  if (cacheRead + cacheWrite > gross) throw new Error('Cache counters exceed gross input; unsupported counter semantics')
-  return { input: gross - cacheRead - cacheWrite, output: number(row.output_tokens), cacheRead, cacheWrite,
-    reasoning: row.reasoning_tokens == null ? 0 : number(row.reasoning_tokens) }
-}
 function add(target: UsageCounts, source: UsageCounts): void {
   for (const key of COUNT_KEYS) {
     target[key] += source[key]
@@ -274,12 +257,33 @@ export class UsageLedger {
   associate(session: string, fork = false): void {
     this.stmt('INSERT INTO app_sessions VALUES (?,?) ON CONFLICT(session) DO UPDATE SET fork=max(fork,excluded.fork)').run(session, fork ? 1 : 0)
   }
+  wslCursor(guid: string): UsageCursor | null {
+    return JSON.parse(this.meta('wslProgress:' + guid) ?? 'null') as UsageCursor | null
+  }
+
+  importWsl({ guid, name }: WslDistribution, previous: UsageCursor | null, page: UsagePage): void {
+    const source = 'wsl:' + guid
+    this.transaction(() => {
+      if (hash(this.wslCursor(guid)) !== hash(previous)) throw new Error('Stale WSL usage page')
+      if (page.reset) this.stmt('DELETE FROM source_occurrences WHERE source=?').run(source)
+      for (const row of page.rows) {
+        const occurrence = Number(this.stmt(`INSERT INTO source_occurrences VALUES (?,?,1)
+          ON CONFLICT(source,digest) DO UPDATE SET count=count+1 RETURNING count`).get(source, row.digest)!.count)
+        this.save({ key: source + ':' + row.digest + ':' + occurrence, session: source + ':' + row.session,
+          distribution: { guid, name }, model: row.model, at: row.at, start: null, kind: 'request',
+          input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, reasoning: row.reasoning })
+      }
+      this.setMeta('wslProgress:' + guid, JSON.stringify(page.next))
+      this.setMeta('lastCollected', new Date().toISOString())
+    })
+  }
+
   async collect(home: string): Promise<void> {
     this.warnings = []
     this.setMeta('sourcePath', join(home, 'session-store.db'))
     let successful = false
     try { this.importRequests(join(home, 'session-store.db')); successful = true }
-    catch (error) { this.warnings.push(`Request collection: ${String(error)}`) }
+    catch (error) { this.warnings.push(`Host request collection: ${String(error)}`) }
     const root = join(home, 'session-state')
     if (existsSync(root)) {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -331,8 +335,7 @@ export class UsageLedger {
             DO UPDATE SET reason=excluded.reason WHERE reason!=excluded.reason`).run(rejectionKey, String(error).slice(0, 300))
           return
         }
-        const identity = Object.fromEntries([...REQUIRED, 'turn_index', 'agent_id', 'parent_tool_call_id'].filter((key) => key !== 'id').map((key) => [key, row[key] ?? null]))
-        const digest = hash(identity)
+        const digest = requestDigest(row)
         const occurrence = Number(this.stmt(`INSERT INTO source_occurrences VALUES (?,?,1)
           ON CONFLICT(source,digest) DO UPDATE SET count=count+1 RETURNING count`).get(sourceKey, digest)!.count)
         this.save({ key: `request:${digest}:${occurrence}`, session: String(row.session_id), model: String(row.model), at, start: null, kind: 'request', ...value })
@@ -507,7 +510,8 @@ export class UsageLedger {
         this.transaction(() => {
           for (const row of source.prepare('SELECT payload FROM samples').iterate()) {
             const sample = JSON.parse(String(row.payload)) as Sample
-            if (!['request', 'shutdown'].includes(sample.kind) || typeof sample.key !== 'string' || typeof sample.session !== 'string' || typeof sample.model !== 'string') throw new Error('Invalid backup usage record')
+            if (!['request', 'shutdown'].includes(sample.kind) || typeof sample.key !== 'string' || typeof sample.session !== 'string' || typeof sample.model !== 'string' ||
+              (sample.distribution !== undefined && !validDistribution(sample.distribution))) throw new Error('Invalid backup usage record')
             timestamp(sample.at)
             if (sample.start !== null) timestamp(sample.start)
             for (const key of COUNT_KEYS) number(sample[key])
@@ -579,7 +583,10 @@ export class UsageLedger {
       const sampleMonth = monthOf(sample.at)
       if (sampleMonth !== month) return
       add(totals, value)
-      for (const [map, name] of [[models, sample.model], [sessions, sample.session]] as const) {
+      // Recovery installs a whole backup without reading its records. Keep the month readable if one is malformed.
+      const distro = validDistribution(sample.distribution) ? sample.distribution : undefined
+      const session = distro ? `WSL · ${distro.name} (${distro.guid.slice(0, 8)}) · ${sample.session.slice(41)}` : sample.session
+      for (const [map, name] of [[models, sample.model], [sessions, session]] as const) {
         const group = map.get(name) ?? { name, ...emptyUsage(), requests: 0, source: 'requests' as const }
         add(group, value)
         if (reconciled) group.source = 'reconciled'

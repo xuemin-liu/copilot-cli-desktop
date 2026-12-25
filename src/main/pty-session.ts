@@ -45,6 +45,8 @@ export interface PtySessionOptions {
   cols?: number
   rows?: number
   spawnPty: SpawnPtyFn
+  /** Called only for a started process. Cleanup survives removal of tab event listeners. */
+  onProcessStarted?: () => () => void
   worktreeTimeoutMinutes?: number
   /** The full commit a new worktree starts from, for a rule. Without it, that is the project's own `HEAD`. */
   worktreeStart?: string
@@ -117,6 +119,13 @@ export class PtySession extends EventEmitter {
   private finalDiscovery: Promise<void> | null = null
   private exitCompletion: Promise<void> | null = null
   private permissionDrain: Promise<void> | null = null
+
+  private releaseProcess: (() => void) | undefined
+  private processEnded(): void {
+    const release = this.releaseProcess
+    this.releaseProcess = undefined
+    release?.()
+  }
 
   constructor(options: PtySessionOptions) {
     super()
@@ -719,7 +728,9 @@ export class PtySession extends EventEmitter {
       this.observeStartupPrompt(data)
     })
 
+    this.releaseProcess = this.options.onProcessStarted?.()
     pty.onExit(({ exitCode, signal }) => {
+      this.processEnded()
       if (this.exitHandled) return
       this.screen?.dispose()
       this.composerScreen?.dispose()
@@ -801,7 +812,7 @@ export class PtySession extends EventEmitter {
   }
 
   stop(options?: { skipDiscovery: boolean }): Promise<void> {
-    return this.stopPromise ??= this.stopOnce(options)
+    return this.stopPromise ??= this.stopOnce(options).finally(() => this.processEnded())
   }
 
   private async stopOnce(options?: { skipDiscovery: boolean }): Promise<void> {
