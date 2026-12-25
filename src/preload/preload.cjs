@@ -200,6 +200,12 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   continueWslSession: (filter) => ipcRenderer.invoke('desktop:continue-wsl-session', filter),
   openDesktopSession: (id, collectionId) => ipcRenderer.invoke('desktop:open-desktop-session', id, collectionId),
   saveSessionSummary: (id, summary) => ipcRenderer.invoke('desktop:save-session-summary', id, summary),
+  reopenSession: () => ipcRenderer.invoke('desktop:reopen-session'),
+  onReopenSessionRequest: (listener) => {
+    const handler = () => listener()
+    ipcRenderer.on('desktop:reopen-session-request', handler)
+    return () => ipcRenderer.removeListener('desktop:reopen-session-request', handler)
+  },
   onSessionHistoryRequest: (listener) => {
     const handler = () => listener()
     ipcRenderer.on('desktop:session-history-request', handler)

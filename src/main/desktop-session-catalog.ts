@@ -21,8 +21,44 @@ export type ClosedDesktopSession = ({ workspacePath: string; wsl?: never } | { w
 export interface DesktopSessionArchive {
   version: 1
   closed: ClosedDesktopSession[]
+  recentCloses?: RecentClose[]
   summaries: Record<string, string>
   collections: SessionCollection[]
+}
+
+export interface CloseIntent {
+  sequence: number
+  position: number
+}
+
+export interface RecentClose extends CloseIntent {
+  id: string
+  binding: string
+}
+
+const MAX_RECENT_CLOSES = 20
+
+// Keep a reference, never another copy of the tab, its settings or its contents.
+export function closeBinding(row: ClosedDesktopSession): string {
+  return JSON.stringify([catalogNativeKey(row.tab, row.wsl), row.workspaceId, row.workspacePath,
+    row.wsl?.name, row.wsl?.root, row.cwd, row.tab.launchWorktreePath, row.tab.wslWorktree?.path])
+}
+
+function readRecentCloses(value: unknown, closed: ClosedDesktopSession[]): RecentClose[] {
+  if (!Array.isArray(value)) return []
+  const rows = new Map(closed.map(row => [row.id, row]))
+  const recent: RecentClose[] = []
+  for (const item of value.slice(0, MAX_RECENT_CLOSES)) {
+    const entry = object(item)
+    const row = rows.get(normalizeCatalogId(entry?.id) ?? '')
+    if (!entry || !row || entry.binding !== closeBinding(row) || !catalogNativeKey(row.tab, row.wsl)
+      || typeof entry.position !== 'number' || !Number.isSafeInteger(entry.position) || entry.position < 0
+      || typeof entry.sequence !== 'number' || !Number.isSafeInteger(entry.sequence) || entry.sequence < 1
+      || entry.sequence >= Number.MAX_SAFE_INTEGER - 1_000_000
+      || recent.some(other => other.id === row.id || other.sequence === entry.sequence)) continue
+    recent.push({ id: row.id, binding: entry.binding, sequence: entry.sequence, position: entry.position })
+  }
+  return recent.sort((a, b) => b.sequence - a.sequence)
 }
 
 export interface DesktopSessionRow {
@@ -131,11 +167,13 @@ export function readDesktopSessionArchive(value: unknown, readTabs: (input: unkn
       closed.push({ ...common, workspacePath: row.workspacePath, cwd: row.cwd })
     }
   }
-  try { return { version: 1, closed, summaries, collections: readCollections(source.collections) } }
+  const recentCloses = readRecentCloses(source.recentCloses, closed)
+  try { return { version: 1, closed, summaries, collections: readCollections(source.collections),
+    ...(recentCloses.length ? { recentCloses } : {}) } }
   catch { return corrupt() }
 }
 
-export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: ClosedDesktopSession): void {
+export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: ClosedDesktopSession, intent?: CloseIntent): void {
   const native = catalogNativeKey(row.tab, row.wsl)
   // A history resume may have assigned a new Desktop ID to the same native conversation.
   const matches = native ? archive.closed.filter(previous => catalogNativeKey(previous.tab, previous.wsl) === native) : []
@@ -154,6 +192,13 @@ export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: C
     return false
   })
   archive.closed.push(row)
+  const recent = (archive.recentCloses ?? []).filter(entry => entry.id !== row.id && !matches.some(old => old.id === entry.id))
+  if (intent && native && UUID.test(row.tab.lastSessionId!)) {
+    recent.push({ ...intent, id: row.id, binding: closeBinding(row) })
+  }
+  if (recent.length || archive.recentCloses) {
+    archive.recentCloses = recent.sort((a, b) => b.sequence - a.sequence).slice(0, MAX_RECENT_CLOSES)
+  }
 }
 
 export function readDesktopSessionQuery(value: unknown): DesktopSessionQuery {

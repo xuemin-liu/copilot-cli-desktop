@@ -181,3 +181,28 @@ test('collection selection precedes paging, composes with filters and keeps unav
   assert.equal(pageDesktopSessions(rows, query, null, []).collectionId, null)
   assert.throws(() => readDesktopSessionQuery({ ...query, collectionId: 'missing' }), /filter/)
 })
+
+test('recent closes are bounded by request order, immutable, pruned and independent of activity', () => {
+  const archive = readDesktopSessionArchive(undefined, readRestoredTabs)
+  const rows = Array.from({ length: 24 }, () => entry('Same title'))
+  for (const [i, row] of rows.entries()) {
+    row.tab.lastSessionId = randomUUID()
+    row.tab.lastActivityAt = 1000 - i
+  }
+  for (const [i, row] of [...rows].reverse().entries()) {
+    recordDesktopSessionClose(archive, row, { sequence: rows.length - i, position: i })
+  }
+  const earlier = archive.recentCloses!
+  assert.deepEqual(earlier.map(item => item.id), rows.slice(4).reverse().map(row => row.id))
+  const replacement = { ...rows[23]!, id: randomUUID() }
+  for (let i = 0; i < 2; i++) recordDesktopSessionClose(archive, replacement, { sequence: 25, position: 1 })
+  assert.equal(earlier[0]!.id, rows[23]!.id)
+  assert.equal(archive.recentCloses!.length, 20)
+  assert.equal(archive.recentCloses![0]!.id, replacement.id)
+  assert.deepEqual(readDesktopSessionArchive(archive, readRestoredTabs).recentCloses, archive.recentCloses)
+  const damaged = readDesktopSessionArchive({ ...archive, recentCloses: [{}, null, { ...earlier[1], binding: 'wrong' }] }, readRestoredTabs)
+  assert.equal(damaged.recentCloses, undefined)
+  assert.equal(damaged.closed.length, rows.length)
+  recordDesktopSessionClose(archive, replacement)
+  assert.ok(!archive.recentCloses!.some(item => item.id === replacement.id))
+})

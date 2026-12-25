@@ -13,7 +13,7 @@ import { GitPanel } from './GitPanel.js'
 import { FilePanel } from './FilePanel.js'
 import { WorkspaceFolderPanel } from './WorkspaceFolderPanel.js'
 import { isShortcutModifier, isWindows } from '../platform.js'
-import { tabShortcutOwner } from '../tab-shortcuts.js'
+import { isNewTabKey, tabShortcutOwner } from '../tab-shortcuts.js'
 import { ToolTerminalPanel } from './ToolTerminalPanel.js'
 import { projectTerminal, WorkspaceTabBar } from '../../../vendor/myterminal/desktop-renderer.mjs'
 import { MyTerminalConnections } from './MyTerminalConnections.js'
@@ -175,7 +175,7 @@ function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visible
   return <aside ref={root} className="workspace-tools" aria-label="Workspace tools" hidden={!shown} onKeyDown={event => {
     // A text field here (the commit message, the browser's address) is still part of the tools: the key closes or opens a
     // tool tab, and must not fall through to the session shortcut on the window.
-    if (tabShortcutOwner(event.target) === 'tools' && isShortcutModifier(event) && ['w', 't'].includes(event.key.toLowerCase())) {
+    if (tabShortcutOwner(event.target) === 'tools' && isShortcutModifier(event) && (event.key.toLowerCase() === 'w' || isNewTabKey(event))) {
       event.preventDefault(); event.stopPropagation()
       toolShortcut(event.key.toLowerCase())
     }
