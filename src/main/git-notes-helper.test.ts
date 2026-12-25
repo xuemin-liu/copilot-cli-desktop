@@ -1,3 +1,4 @@
+import { promptInsertText } from '../renderer/prompt-insert.js'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -111,6 +112,15 @@ test('the request to add notes never asks the CLI to compare with a shortened pa
   const both = step(long(4_096), 'p'.repeat(20_000))
   assert.ok(both.includes(`is a longer path that starts with \`${long(4_096).slice(0, 400)}\`. If not`), 'too long for one request')
   assert.ok(both.includes(`matches a longer path that starts with \`${'p'.repeat(400)}\` (working tree)`))
+  // Raw, a carriage return in a name would be an Enter in a terminal without bracketed paste.
+  const name = 'src/odd\rname\n\t"x"\u007f\u0085.txt'
+  for (const [folder, path] of [['/repo', name], ['/home/u/odd\rname', 'src/a.ts']] as const) {
+    const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
+    assert.doesNotMatch(prompt, /[^\n\x20-\x7e]/)
+    assert.equal(prompt.split('\n').length, composeAddDiffNotesPrompt({ repoName: 'demo', folder: '/repo', path: 'a', staged: false, wsl: true }).split('\n').length)
+    assert.doesNotMatch(promptInsertText(prompt, false), /[\r\n]/, 'nothing presses Enter for the person')
+  }
+  assert.equal(JSON.parse(/matches the JSON string (".*") \(working tree\)/.exec(step('/repo', name))![1]!), name)
   const secret = step('/home/u/ghp_123456789012345678901234567890123456')
   assert.doesNotMatch(secret, /ghp_/)
   assert.match(secret, /`repoFolder` is `[^`]*REDACTED[^`]*` \(apart from text hidden in this request\)\. If not/)

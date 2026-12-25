@@ -335,15 +335,21 @@ function noteHelperCommand(platform: NodeJS.Platform, wsl: boolean): string {
 }
 
 function safeInline(text: string, maxChars = 400): string {
-  return inlineQuote(maskSecrets(text.replace(/\r\n?/g, ' ').replace(CONTROL_CHARS, '').trim()).text.slice(0, maxChars))
+  return inlineQuote(maskSecrets(text.replace(/[\t\r\n\u0080-\u009f\u2028\u2029]+/g, ' ').replace(CONTROL_CHARS, '').trim()).text.slice(0, maxChars))
 }
+
+const PATH_CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
 
 /** A path the CLI must compare with what it reads: whole, or saying what is missing, so that the right one never seems wrong. */
 function comparablePath(path: string, maxChars: number): string {
-  const shown = maskSecrets(path.replace(CONTROL_CHARS, '')).text
+  const shown = maskSecrets(path).text
   const hidden = shown === path ? '' : ' (apart from text hidden in this request)'
-  return shown.length <= maxChars ? inlineQuote(shown) + hidden
-    : `a longer path that starts with ${inlineQuote(shown.slice(0, maxChars))}${hidden}`
+  // A Linux name can hold line breaks and other controls. In a terminal a raw one could be an Enter.
+  const quote = (text: string): string => PATH_CONTROLS.test(text)
+    ? `the JSON string ${JSON.stringify(text).replace(/[\u007f-\u009f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)}`
+    : inlineQuote(text)
+  return shown.length <= maxChars ? quote(shown) + hidden
+    : `a longer path that starts with ${quote(shown.slice(0, maxChars))}${hidden}`
 }
 
 /**
