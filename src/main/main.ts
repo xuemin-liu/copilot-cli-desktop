@@ -300,6 +300,7 @@ import {
   sessionTaskDecision,
   taskPasteSequence,
   heldKeysText,
+  pasteLanded,
   runNotesRequestSubmit,
   runWslNoteAskSubmit,
   type NotesRequestState,
@@ -6110,6 +6111,9 @@ const renamesSent = new Map<string, { title: string; at: number }>()
  * held. Restart setup suspends it; requesting a stop or switching native recipient cancels it before any further input.
  */
 const heldInput = new Map<string, string[]>()
+// A WSL delivery may lose its verified recipient during the second probe.
+// Save keys for the person even if a session switch cancels the hold first.
+const wslDeliveryHolds = new WeakSet<string[]>()
 type HeldInputStage={paused:boolean;dueAt:number;fire:()=>void}
 const heldInputStages=new WeakMap<string[],HeldInputStage>()
 
@@ -6154,7 +6158,10 @@ function cancelHeldInput(tabId: string,conversationChanged=false): void {
     // Run the original cancelled callback once, so task delivery ownership is reconciled too.
     if(stage){stage.paused=false;setTimeout(stage.fire,0)}
   }
-  if(conversationChanged&&held?.length){
+  if (held?.length && wslDeliveryHolds.has(held)) {
+    const text = heldKeysText(held)
+    if (text) keepUnsentInput(tabId, text)
+  } else if(conversationChanged&&held?.length){
     workflowNotice='Input held during a conversation switch was not sent. Inspect the prompt before continuing.'
     broadcastState()
   }
@@ -6699,9 +6706,13 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const draft = promptDrafts.get(tabId)
   if (!draft || !wslPromptReady(tabId, session, 'paste') || !hooks.beforePaste()) return { result: 'busy', message: 'Session changed.' }
   const held: string[] = []
+  wslDeliveryHolds.add(held)
   heldInput.set(tabId, held)
   const holding = () => heldInput.get(tabId) === held
   const sequence = taskPasteSequence(text)
+  // Wait for the intended paste, then check again after the async probe.
+  // An unrelated draft must receive neither Enter nor Ctrl+C.
+  const landed = () => session.idleCopilotPrompt === 'draft' && pasteLanded(session.composer, text)
   wslReviewIntents.get(session)?.invalidate()
   draft.note(sequence)
   const settle = async (): Promise<void> => {
@@ -6709,8 +6720,8 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
     const current = tabsState.tabs.find(tab => tab.id === tabId)
     if (!result || !holding() || !current || promptRelay(current) !== relay || !relay.connected
       || !result.idle || result.offset !== offset || result.recorded || result.takeover
-      || !wslPromptReady(tabId, session, 'enter')) {
-      if (holding()) cancelHeldInput(tabId, true)
+      || !wslPromptReady(tabId, session, 'enter') || !landed()) {
+      if (holding()) cancelHeldInput(tabId)
       hooks.aborted()
       return
     }
@@ -6736,18 +6747,18 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   }
   const deadline = Date.now() + 1500
   const check = (): void => {
-    if (holding() && Date.now() < deadline && session.idleCopilotPrompt !== 'draft') {
+    if (holding() && Date.now() < deadline && !landed()) {
       scheduleHeldInput(held, check, 100)
       return
     }
     void settle().catch(error => {
-      if (holding()) cancelHeldInput(tabId, true)
+      if (holding()) cancelHeldInput(tabId)
       hooks.aborted()
       reportDesktopSendFailure(error)
     })
   }
   try { session.write(sequence) }
-  catch (error) { cancelHeldInput(tabId, true); hooks.aborted(); throw error }
+  catch (error) { cancelHeldInput(tabId); hooks.aborted(); throw error }
   scheduleHeldInput(held, check, 300)
   return { result: 'sent' }
 }
@@ -17079,6 +17090,10 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
     pending.canCancel = false
     pending.revision = prompt.revision
     pending.output = sessionOutputSequences.get(tabId) ?? 0
+  } else if (track && relay && !pending && !prompt.empty) {
+    // Caret movement can make the local length unknowable. Track a later
+    // empty redraw even when the previous turn has already been reconciled.
+    reserveWslReceipt(prompt, relay, desktopRecipient(tab), sessionOutputSequences.get(tabId) ?? 0)
   }
   if (submission !== undefined && session) wslReviewIntents.get(session)?.invalidate()
 }
@@ -18365,10 +18380,7 @@ async function sendWslGitNoteQuestion(
     scheduleStage: (action, delayMs) => {
       if (held) scheduleHeldInput(held, action, delayMs)
     },
-    writePaste: (sequence) => {
-      promptDrafts.get(tabId)?.note(sequence)
-      initialSession.write(sequence)
-    },
+    writePaste: sequence => writePromptPaste(tabId, initialSession, sequence),
     readEnterState,
     onSubmitted: hooks.onSubmitted,
     writeEnter: () => {

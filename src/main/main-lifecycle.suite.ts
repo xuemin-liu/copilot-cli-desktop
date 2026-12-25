@@ -66,6 +66,7 @@ interface Harness {
   mockDocumentRepo(tabId: string): void
   /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
   notesRepo(tabId: string, folder: string): void
+  stubNoteQuestion(): void
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
@@ -770,6 +771,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId))(managedTabs.get(tabId).session);
           },
+          stubNoteQuestion() {
+            gitDiffNotes().createQuestionFromUi = async () => ({
+              repoFolder: '/home/u/repo', repoName: 'repo', questionId: 'question-1', excerpt: 'line', sensitive: false,
+              note: { side: 'right', startLine: 1, endLine: 1, title: 'Test', body: 'Check this', thread: [] },
+            });
+            gitDiffNotes().markQuestionSubmitted = async () => {};
+            gitDiffNotes().deleteQuestionByFolder = async () => {};
+          },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
             const options = projectTools().options
@@ -1232,7 +1241,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             if (!realScreen) Object.defineProperties(session, {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
-              idleCopilotPrompt: { get: () => control.screen }
+              idleCopilotPrompt: { get: () => control.screen },
+              composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
+                text: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).replace(/\\s+/g, '') ?? '' } : null }
             });
             tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105' } : t) };
             syncTabState();
@@ -8561,6 +8572,24 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(spawn.written.slice(1), ['\r', 'next'])
   }))
 
+  if (where === 'wsl') test('WSL desktop sends stop Keep going for a Git note question', async () => fixture(async (h, directory) => {
+    const { id, report, typed, echo } = await notesPanel(h, directory)
+    h.stubNoteQuestion()
+    const control = h.simulateLinuxPrompt(id, async () => ({
+      identity: '1'.repeat(64), offset: 12, userMessages: 1, version: null, mode: null,
+      idle: true, end: null, tool: false, done: false, takeover: false, recorded: false,
+    }), true)
+    h.desktopSendTick()
+    await pause(250)
+    await h.request('desktop:keep-going-set', id, true, { recipient: control.recipient })
+    const outcome = h.request<{ result: string }>('desktop:git-notes-ask', report.profileId, report.repoId, report.path,
+      false, false, 'note-1', id, 'What does this do?')
+    await typed()
+    echo()
+    assert.equal((await outcome).result, 'sent')
+    assert.equal((await h.request('desktop:get-state')).keepGoing![0]?.stopReason, 'person-typed')
+  }))
+
   if (where === 'wsl') for (const queued of ['none', 'held', 'working']) {
     test('WSL desktop sends after Add notes with queued input = ' + queued, async () => fixture(async (h, directory) => {
       const { id, spawn, ask, typed, echo } = await notesPanel(h, directory)
@@ -15001,6 +15030,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'queued after key approval', 'queued after enter approval', 'panel transcript recall', 'panel transcript idle',
   'answer boxed choice', 'answer boxed twice', 'answer boxed number', 'answer boxed typed', 'manual after two shells',
   'answer boxed numbers', 'answer boxed down number', 'answer boxed down cancel', 'answer boxed other',
+  'erased unknown draft', 'unrelated echo', 'partial echo', 'collapsed echo', 'probe timeout', 'echo changed during probe',
   'answer boxed other number', 'answer boxed multiline', 'answer unknown layout', 'answer unknown keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
@@ -15020,12 +15050,14 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     let idle = true
     const { WslPromptRelay } = await import('./wsl-desktop-send.js')
     let unavailable = false
+    let delayProbe = false, releaseProbe: (() => void) | undefined
     const control = h.simulateLinuxPrompt(tab, async () => {
+      if (delayProbe) await new Promise<void>(resolve => { releaseProbe = resolve })
       if (unavailable) throw new Error('Temporary read gap')
       return { identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
         ...((action.startsWith('manual after ') || action.startsWith('manual double repeat')) && userMessages === 2 ? { manualMatch: true as const } : {}),
         idle, end: null, tool: false, done: false, takeover: false, recorded: false }
-    }, true, first || action.endsWith('read gap') ? WslPromptRelay : undefined)
+    }, true, first || action.endsWith('read gap') || action === 'probe timeout' ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
     const write = (data: string) => h.request('desktop:write-tab', tab, data)
@@ -15151,11 +15183,11 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('\x1b[D'); await write('\x1b[C')
     }
     if (action.startsWith('/') && !['/usage', '/clear', '/new'].includes(action)) await write(action)
-    if (action === '/usage' || action.endsWith('draft') || action === 'cleared command') await write('/usage')
+    if (action === '/usage' || (action.endsWith('draft') && action !== 'erased unknown draft') || action === 'cleared command') await write('/usage')
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
-    if (!first && action !== 'panel transcript idle' && !/^answer (boxed|unknown) /.test(action)) await write('\r')
+    if (!first && !['panel transcript idle', 'erased unknown draft'].includes(action) && !/^answer (boxed|unknown) /.test(action)) await write('\r')
     if (action === 'answer two steps') {
       frame('Other', 'Enter to confirm · Esc to cancel')
       h.desktopSendTick()
@@ -15229,6 +15261,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       if (action === 'erased draft') {
         await write('\x7f')
         frame()
+      } else if (action === 'erased unknown draft') {
+        await write('y')
+        await write('\x1b[D')
+        await write('\x1b[C')
+        await write('\x7f\x7f')
+        frame()
       }
     }
     await pause(2150)
@@ -15255,7 +15293,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await waitFor(pasted, messages => messages.length === 1, 'confirmed restart can nudge again')
       return
     }
-    if (action === 'unknown control' || action === 'unlisted approval' || action === 'answer unknown layout') {
+    if (['unknown control', 'unlisted approval', 'answer unknown layout', 'erased unknown draft'].includes(action)) {
       assert.deepEqual(pasted(), [])
       h.expireReceiptWait(tab)
       h.desktopSendTick()
@@ -15283,7 +15321,27 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     assert.equal(pasted().length, 1)
     const inputs = spawn.written.length
-    frame('Check CI')
+    const echo = pasted()[0]!.slice(6, -6).replace(/\n/g, '\r\n  ')
+    delayProbe = action === 'probe timeout' || action === 'echo changed during probe'
+    spawn.emitData('\x1b[?25l')
+    if (action === 'unrelated echo' || action === 'partial echo') {
+      frame(action === 'unrelated echo' ? 'unrelated draft' : echo.split('\r\n')[0]!)
+      await pause(1900)
+      assert.deepEqual(spawn.written.slice(inputs), [], 'neither submit nor clear an unverified paste')
+      return
+    }
+    frame(action === 'collapsed echo' ? '[Paste #1 +2 lines]' : echo)
+    if (delayProbe) {
+      await waitFor(() => !!releaseProbe, Boolean, 'probe pending after the matching echo')
+      await write('my unsaved question')
+      if (action === 'probe timeout') unavailable = true
+      else { frame('some other draft'); await pause(200) }
+      delayProbe = false
+      releaseProbe!()
+      await waitFor(() => h.request<string>('desktop:unsent-input', tab), value => value === 'my unsaved question', 'buffered text saved')
+      assert.deepEqual(spawn.written.slice(inputs), [], 'no replay or clearing at an unverified prompt')
+      return
+    }
     await waitFor(() => spawn.written.slice(inputs).filter(key => key === '\r').length, count => count === 1, 'the verified paste is submitted once')
   }))
 }
@@ -15312,7 +15370,8 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
     await schedule('Second')
     await tick()
     await waitFor(pasted, messages => messages.length === 1, 'first paste')
-    spawn.emitData(frame('First'))
+    const echo = () => spawn.emitData('\x1b[?25l' + frame(pasted().at(-1)!.slice(6, -6).replace(/\n/g, '\r\n  ')))
+    echo()
     if (interveningInput === 'buffered manual') {
       await h.request('desktop:write-tab', tab, 'hello')
       await h.request('desktop:write-tab', tab, '\r')
@@ -15325,7 +15384,7 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
       status.userMessages = 2
       for (let i = 0; i < 3; i++) await tick()
       assert.equal(pasted().length, 2)
-      spawn.emitData(frame('Second'))
+      echo()
       await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
       return
     }
@@ -15356,7 +15415,7 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
       for (let i = 0; i < 3; i++) await tick()
     }
     assert.equal(pasted().length, 2)
-    spawn.emitData(frame('Second'))
+    echo()
     await waitFor(() => spawn.written.filter(key => key === '\r').length, count => count === 2, 'second Enter')
   }))
 }
