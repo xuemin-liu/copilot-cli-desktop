@@ -506,6 +506,9 @@ button:disabled {
 /* Second row of a session: which tools Copilot runs right now (phase 1 of the agent workbench plan). */
 .sidebar-session-activity {
   grid-column: 2 / 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin-top: -6px;
   padding-bottom: 5px;
   color: #8b93a1;
@@ -513,7 +516,30 @@ button:disabled {
   line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
+}
+
+/* Truncate long labels inside their badges so the row never elides a whole worktree badge. */
+.sidebar-session-activity > span {
+  margin-right: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.sidebar-session-activity .session-activity-detail { flex-shrink: 3; }
+.sidebar-session-activity .session-fanout-chip { flex-shrink: 2; }
+
+/* Keep the CLI and branch together ahead of optional labels, even if their padding alone fills the row. */
+.sidebar-session-activity:has(.session-worktree-chip) .session-cli-chip {
+  order: -2;
+  flex-shrink: 0;
+  max-width: calc(100% - 4em - 6px);
+}
+
+.sidebar-session-activity .session-worktree-chip {
+  order: -1;
+  flex-shrink: 3;
+  min-width: 4em;
+  max-width: 100%;
 }
 
 .sidebar-session:has(.sidebar-session-activity) {
@@ -2183,7 +2209,6 @@ button:disabled {
 .session-pane-title .session-cli-chip { margin-left: 8px; margin-right: 0; }
 .session-fanout-chip { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 8px; background: #3a2f4d; color: #d9c6ff; font-size: 10px; font-weight: 500; white-space: nowrap; max-width: 160px; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .fan-out-notice { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 10px; max-width: 720px; padding: 8px 12px; border: 1px solid #2d3340; border-radius: 8px; background: #121724; color: #e3e7ee; font-size: 12px; box-shadow: 0 6px 24px rgb(0 0 0 / 40%); }
-.sidebar-session-activity .session-worktree-chip { max-width: 100%; }
 .git-worktrees { margin: 14px 8px 8px; }
 .git-section-title { margin: 0 0 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: #929baa; }
 .git-worktree-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
