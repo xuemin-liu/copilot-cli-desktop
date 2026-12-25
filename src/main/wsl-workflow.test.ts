@@ -125,6 +125,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(posts,1)
   assert.equal(tasks.list()[0]?.outcome,'needs-input')
+  assert.equal(tasks.list()[0]?.reviewOnly,true)
   jobs.close()
   jobs=new LinuxReviewJobs(file,host)
   running=false

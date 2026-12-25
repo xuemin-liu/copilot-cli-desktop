@@ -106,6 +106,13 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await assert.rejects(linuxSession(cwd, review), /worktree/)
   await assert.rejects(linuxSession(worktree, {...review, automatic:'schedule'}), /trust/)
   assert.ok((await linuxSession(project, {...review, automatic:'schedule'})).sessionId)
+  const linkedProject = join(home,'linked-project')
+  git('worktree','add','-q','--detach',linkedProject,'HEAD')
+  const linkedReview = { ...review, reviewRoot:linkedProject }
+  await assert.rejects(linuxSession(worktree, linkedReview), /trust/)
+  await write(join(claudeConfigRoot(),'.claude.json'), JSON.stringify({projects:{[linkedProject]:{hasTrustDialogAccepted:true}}}))
+  assert.ok((await linuxSession(worktree, linkedReview)).sessionId)
+  await assert.rejects(linuxSession(cwd, linkedReview), /worktree/)
 
   const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })
   assert.deepEqual(claude.args, ['--model', 'test-model', '--session-id', claude.sessionId])

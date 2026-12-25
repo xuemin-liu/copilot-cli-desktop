@@ -10,6 +10,7 @@ export interface TaskReport {
 /** Host observations only; reporting workers cannot change task ownership or these links. */
 export interface TaskContext {
   origin?: 'human' | 'adopted' | 'automation'; comparisonGroup?: string;
+  reviewOnly?: true;
   repositoryPath?: string; worktreePath?: string; branch?: string; meetingId?: string; pullUrl?: string
 }
 export interface WorkflowTask {
@@ -19,6 +20,7 @@ export interface WorkflowTask {
   scopeRevision: number; outcome: TaskOutcome; summary: string; updatedAt: number;
   validation: TaskValidation[]
   awaitingSubmission?: boolean; createdAt?: number; origin?: NonNullable<TaskContext['origin']>; comparisonGroup?: string;
+  reviewOnly?: true;
   repositoryPath?: string; worktreePath?: string; branch?: string; pullUrl?: string;
   meetingIds?: string[]; question?: string; artifacts?: TaskArtifact[]; reports?: TaskReport[]
 }

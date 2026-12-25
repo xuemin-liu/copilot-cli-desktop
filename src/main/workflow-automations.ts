@@ -32,7 +32,7 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   reviewRequired?:'changed'|'legacy'
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
-export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
+export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string,ruleId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
   source?: OpenSource
   scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview):string|null;
   /** The chat queue that reviews new pull requests: loaded first, then asked in the same turn as the write it guards. */
@@ -209,7 +209,7 @@ export class WorkflowAutomations {
     const current=previous?this.rules().find(r=>r.id===id):undefined
     if(previous&&current?.revision!==previous.revision)throw new Error('Rule changed; try again')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
-    if(previous)this.host.interrupt(previous.projectId)
+    if(previous)this.host.interrupt(previous.projectId,previous.id)
     this.saveRule({...(source?.owner?{owner:source.owner}:{}),dailyLimit:current ? current.dailyLimit : DEFAULT_DAILY_LIMIT,...(delivery?{delivery}:{}),...(pullReview?{pullReview}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
       seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,pullReview),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
   }
@@ -235,7 +235,7 @@ export class WorkflowAutomations {
       throw new Error('Project settings changed. Edit and save this rule before enabling it.')
     const {exhaustedOnUpgrade:_notice,...updated}=current
     this.saveRule({...updated,held:false,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview),health:mode})
-    if(mode!=='automatic')this.host.interrupt(rule.projectId)
+    if(mode!=='automatic')this.host.interrupt(rule.projectId,rule.id)
   }
   /**
    * Deletes a rule and its previews. What it started stays: sessions and tasks are not touched, and the record of which
@@ -245,7 +245,7 @@ export class WorkflowAutomations {
     if(this.busy)throw new Error('Automation is checking sources; try again shortly')
     const rule=this.rules().find(r=>r.id===id);if(!rule)throw new Error('Unknown rule')
     if(this.previews().some(p=>p.ruleId===id&&p.state==='launching'))throw new Error('This rule is starting a session; delete it when that has finished')
-    this.host.interrupt(rule.projectId)
+    this.host.interrupt(rule.projectId,rule.id)
     this.db.exec('BEGIN IMMEDIATE')
     try{
       for(const preview of this.previews().filter(p=>p.ruleId===id))this.nextLaunch.delete(preview.id)

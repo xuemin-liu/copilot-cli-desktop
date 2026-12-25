@@ -10,6 +10,19 @@ import { WorkflowTasks } from '../renderer/components/WorkflowTasks.js'
 import {TaskFollowups} from '../renderer/components/WorkflowFollowups.js'
 import type {FollowupDefault} from './workflow-followups.js'
 
+test('Linux reviews expose the PR and tracking controls without a fictitious conversation',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'review-tracking-'))
+  const store=new WorkflowStore(join(dir,'tasks.sqlite'))
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true})})
+  const task=store.submitted(randomUUID(),'project','Linux review',{origin:'automation',reviewOnly:true,pullUrl:'https://github.com/owner/repo/pull/1'})
+  store.automationStatus(task.id,'ready','Watching new revisions')
+  const markup=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} />)
+  assert.match(markup,/Open PR/)
+  assert.match(markup,/Watching new revisions/)
+  assert.match(markup,/End tracking/)
+  assert.doesNotMatch(markup,/Open session|Open it from History|CLI session keeps running|Structured reports/)
+})
+
 test('an older active task remains reachable after fifty newer tasks complete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-history-'))
   const store = new WorkflowStore(join(dir, 'tasks.sqlite'))

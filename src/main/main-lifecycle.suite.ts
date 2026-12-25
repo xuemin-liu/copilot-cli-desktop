@@ -159,6 +159,7 @@ interface Harness {
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
+  linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number}
   /** Whether the CLI's installed review-pr skill is the bundled one. */
   setReviewSkillBundled(bundled: boolean): void
   /** The CLI of a tab reports what it is doing. */
@@ -973,6 +974,23 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openAutomations();
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
+          linuxStopFixture(tabId,projectId,working) {
+            const session=managedTabs.get(tabId).session
+            const sessionId=tabsState.tabs.find(t=>t.id===tabId).lastSessionId
+            const item=deliveryJournal.enqueue({sessionId,source:'github/owner/repo/issue/1',scope:randomUUID(),revision:'a'.repeat(64),text:'inspect'})
+            deliveryJournal.begin(item.id,()=>true)
+            deliveryJournal.submitted(item.id)
+            linuxProof=async()=>working?{digest:'test',activity:'working',offset:1,owner:'fixture'}:null
+            let interrupts=0
+            linuxReviews={slots:()=>[],count:()=>0,has:()=>false,interrupt:()=>{interrupts++},close:()=>{}}
+            const grant={id:item.id,projectId,sessionId,taskId:randomUUID()}
+            const timer=setTimeout(()=>interruptAutomatic(grant),600000)
+            timer.unref()
+            automaticTurns.set(tabId,{session,ruleId:'owner',deliveryId:item.id,grant,timer,digest:'test',stopping:false,authorized:()=>true})
+            interruptAutomaticProject(projectId,'unrelated')
+            if(automaticTurns.get(tabId).stopping)throw new Error('Unrelated rule interrupted investigation')
+            return {id:item.id,canStart:()=>automaticProjectReady(projectId),manualInterrupts:()=>interrupts}
+          },
           sessionActivity(tabId, activity) {
             const { session } = managedTabs.get(tabId);
             Object.defineProperty(session, 'activity', { value: activity, configurable: true });
@@ -11481,6 +11499,29 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   h.setGithubApi(async () => { throw new Error('Windows gh must not be used for WSL rules') })
   return { active, project, asked, answers, github, rules, start, tip, guide }
 }
+
+for(const working of [false,true])test('a WSL rule stop holds the slot until reconciliation, verified working='+working,async()=>fixture(async(h,directory)=>{
+  const {project,rules}=await linuxReviews(h,directory)
+  await rules.configure(project.id,'owner/repo','opened-pr',['author'],undefined,undefined,{cli:'copilot',model:'model',reasoningEffort:'high'})
+  const rule=rules.rules()[0]!
+  rules.setLimits(rule.id,rule.revision,'',3,1,true)
+  const tabId=await h.createWslCopilot(project.id)
+  const slot=h.linuxStopFixture(tabId,project.id,working)
+  await rules.setMode(rule.id,'off',rule.revision)
+  assert.equal(slot.manualInterrupts(),0,'a rule change leaves manual reviews alone')
+  assert.equal(slot.canStart(),false)
+  h.interruptAutomaticTurn(tabId)
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.includes('\x03'),working)
+  h.sessionActivity(tabId,'idle')
+  assert.equal(h.reviewSlots(project.id),1,'terminal activity cannot prove Linux completion')
+  assert.equal(slot.canStart(),false)
+  assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d=>d.id===slot.id)?.state,'uncertain')
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(slot.canStart(),true)
+  h.pauseAutomaticProject(project.id)
+  assert.equal(slot.manualInterrupts(),1,'project pause includes the manual review')
+}))
 
 test('aborted Linux follow-ups offer recovery without replaying typing into a stale paste',async()=>fixture(async h=>{
   const clipboard=h.mockSwitchClis()

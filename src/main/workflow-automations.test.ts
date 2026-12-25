@@ -513,6 +513,17 @@ test('an event that waited for the next day and is gone by then goes stale inste
   assert.equal(h.launches(),3)
   assert.equal(h.store.previews().find(p=>p.id===held.id)?.state,'stale')
 }))
+test('rule edits interrupt only their own work and project pause includes independent reviews',async()=>fixture(async h=>{
+  const calls:Array<[string|undefined,string|undefined]>=[]
+  h.host.interrupt=(project,rule)=>calls.push([project,rule])
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'off',rule.revision)
+  await h.store.remove(rule.id)
+  await h.store.setPaused(true,'project')
+  assert.deepEqual(calls,[['project',rule.id],['project',rule.id],['project',undefined]])
+}))
+
 test('a rule can be deleted: its previews go, the sessions it started and its handled events stay, and a slot is free',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);const first=h.store.rules()[0]!.id;await h.store.setMode(first,'automatic')
   h.advance();h.fail(1);await h.store.tick()

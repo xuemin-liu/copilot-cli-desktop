@@ -124,7 +124,7 @@ export class LinuxReviewJobs {
     if (previous?.path) this.db.prepare('INSERT OR IGNORE INTO interrupted VALUES (?,?,?,?)')
       .run(previous.session,previous.workspace,previous.identity,previous.path)
     const task=this.host.tasks.submitted(session,project,'Linux review of '+repository+' #'+number,
-      {repositoryPath:target.workspace,pullUrl:url,origin:'automation'})
+      {repositoryPath:target.workspace,pullUrl:url,origin:'automation',reviewOnly:true})
     const job:Job={id,project,session,task:task.id,workspace:target.workspace,settings:target.settings,owner:source.owner,
       identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[]}
     try {this.save(job)} catch(error){this.host.tasks.finish(task.id,'cancelled');throw error}

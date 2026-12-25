@@ -107,9 +107,10 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     if (session.automatic === 'review') {
       const root = session.reviewRoot
       const linked = root && await resolveProjectWorktree(root, cwd)
-      if (!linked || linked.root !== cwd || linked.mainRoot !== root)
+      if (!root || !linked || linked.root !== cwd)
         throw new Error('The Claude review worktree no longer belongs to the original Linux project.')
-      project = linked.mainRoot
+      // The workspace itself can be a linked worktree. Check the exact folder approved at preflight.
+      project = root
     }
     if (!await claudeProjectTrusted([project])) throw new Error('Open Claude Code and review Linux folder trust first.')
   }

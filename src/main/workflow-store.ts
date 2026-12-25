@@ -41,6 +41,10 @@ function artifacts(value: unknown): TaskArtifact[] {
 function context(value:TaskContext):Partial<WorkflowTask> {
   const result:Partial<WorkflowTask>={}
   if(value.origin!==undefined){if(!['human','adopted','automation'].includes(value.origin))throw new Error('Invalid task origin');result.origin=value.origin}
+  if(value.reviewOnly!==undefined){
+    if(value.reviewOnly!==true)throw new Error('Invalid review tracking flag')
+    result.reviewOnly=true
+  }
   for(const key of ['comparisonGroup','repositoryPath','worktreePath','branch','pullUrl'] as const)if(value[key]!==undefined)result[key]=text(value[key],key==='branch'?256:2048)
   if(value.meetingId!==undefined)result.meetingIds=[text(value.meetingId,128)]
   return result

@@ -55,7 +55,7 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
         <p>Origin: {task.origin ?? 'human'}{task.createdAt ? ` · Created ${new Date(task.createdAt).toLocaleString()}` : ''}</p>
         {task.completion&&<p>{task.completion.kind==='person'?'Completed by the person':`Verified merged: ${task.completion.repository} #${task.completion.number} · Head ${task.completion.head}`} · {new Date(task.completion.at).toLocaleString()}</p>}
         {task.repositoryPath && <p>Repository: {task.repositoryPath}</p>}
-        {task.resources&&<p>Session: {task.resources.session} · Worktree: {task.resources.worktree}{task.resources.checkedAt?` (checked ${new Date(task.resources.checkedAt).toLocaleTimeString()})`:''}</p>}
+        {!task.reviewOnly && task.resources&&<p>Session: {task.resources.session} · Worktree: {task.resources.worktree}{task.resources.checkedAt?` (checked ${new Date(task.resources.checkedAt).toLocaleTimeString()})`:''}</p>}
         {task.worktreePath && <p>Last recorded worktree: {task.worktreePath}{task.branch ? ` · ${task.branch}` : ''}</p>}
         {task.comparisonGroup && <p>Comparison group: {task.comparisonGroup}</p>}
         {task.meetingIds?.length ? <p>Review meetings: {task.meetingIds.join(', ')}</p> : null}
@@ -68,21 +68,21 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
           </div>)}
         </details>}
       </details>
-      <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(task.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>
+      {!task.reviewOnly && <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(task.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>}
       {task.validation.map((check, index) => <span key={index}>{check.name}: {check.status}{check.revision ? ` · ${check.revision}` : ''}</span>)}
       {task.outcome !== 'completed' && task.outcome !== 'cancelled' && <>
         <label>Recorded outcome<select value={task.outcome} onChange={event=>finish(task.id,event.target.value as TaskAction)}>
           {['unknown','working','needs-input','ready','blocked','failed'].map(value=><option key={value} value={value}>{value}</option>)}
         </select></label>
-        {(() => {
+        {!task.reviewOnly && (() => {
           const tab=known.find(tab=>tab.lastSessionId===task.sessionId)
           if(!tab)return <p>The session is not open. Open it from History to continue.</p>
           if (tabSupportsTaskReporting(tab)) return null
           return <p>Structured reports are unavailable. Set the outcome manually.</p>
         })()}
         <button type="button" onClick={() => finish(task.id, 'completed')}>Mark complete</button>
-        <button type="button" title="End task tracking; the CLI session keeps running" onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
-        <TaskFollowups taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />
+        <button type="button" title={task.reviewOnly ? 'Stop this review and monitoring' : 'End task tracking; the CLI session keeps running'} onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
+        {!task.reviewOnly && <TaskFollowups taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />}
       </>}
       {['completed','cancelled'].includes(task.outcome)&&<button type="button" title="Deletes only this local task record; sessions, files, worktrees and handoff evidence are kept" onClick={()=>{if(window.confirm(`Delete local task history for "${task.title}"? Its request copy and report history will be removed. Sessions, files, worktrees and handoff evidence are kept.`))finish(task.id,'delete')}}>Delete task history</button>}
     </li>)}</ul>

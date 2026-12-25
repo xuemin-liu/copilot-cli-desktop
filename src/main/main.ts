@@ -1624,7 +1624,7 @@ let prPostsError: string | null = null
 let prPostTimer: NodeJS.Timeout | null = null
 /** A PR loop's turn runs the build and tests, so it may take longer than a follow-up's ten minutes. */
 const automaticTurnLimit=(grant:FollowupGrant):number=>(grant.role===undefined?10:30)*60_000
-const automaticTurns = new Map<string, { deliveryId:string; grant:FollowupGrant; session:PtySession; timer:NodeJS.Timeout; stopping:boolean; digest?:string; proofOwner?:string; authorized:()=>boolean }>()
+const automaticTurns = new Map<string, { deliveryId:string; ruleId?:string; afterOffset?:number; grant:FollowupGrant; session:PtySession; timer:NodeJS.Timeout; stopping:boolean; digest?:string; proofOwner?:string; authorized:()=>boolean }>()
 let automations:WorkflowAutomations|null=null
 let automationError:string|null=null
 let automaticPauseRequest=0
@@ -1670,7 +1670,12 @@ function workflowsPaused(projectId?:string):boolean {
   if(automations)return automations.paused(projectId)
   return app.isReady?.()===true&&existsSync(join(app.getPath('userData'),'workflow-automations.sqlite'))
 }
-function interruptAutomaticProject(projectId?:string):void {
+function interruptAutomaticProject(projectId?:string,ruleId?:string):void {
+  if (ruleId) {
+    for (const run of automaticTurns.values())
+      if (run.ruleId===ruleId && run.grant.projectId===projectId) interruptAutomatic(run.grant)
+    return
+  }
   linuxReviews?.interrupt(projectId)
   for(const run of automaticTurns.values())if(!projectId||run.grant.projectId===projectId)interruptAutomatic(run.grant)
   for(const [tabId,run] of meetingJournalTurns)if(!projectId||tabsState.tabs.find(t=>t.id===tabId)?.workspaceProfileId===projectId){
@@ -2177,7 +2182,7 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
       repository,number:1,reviewers:[],failedChecks:false,enabled:true,activatedAt:Date.now(),seen:{},head:event.head,headCounts:{},total:1,health:'watching',checks:'absent'}
     const timer=setTimeout(()=>interruptAutomatic(grant),600_000)
     timer.unref()
-    automaticTurns.set(id,{deliveryId:receipt,grant,session,timer,stopping:false,digest:promptHash(journal.get(receipt)!.text),authorized:()=>current()&&store.active(sessionId)?.id===taskId})
+    automaticTurns.set(id,{ruleId:rule.id,deliveryId:receipt,grant,session,timer,stopping:false,digest:promptHash(journal.get(receipt)!.text),authorized:()=>current()&&store.active(sessionId)?.id===taskId})
     void watchLinuxPrompt(id,session,receipt,-1)
     if (!current()) interruptAutomatic(grant)
     return {sessionId,taskId}
@@ -2250,7 +2255,7 @@ async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,au
                   &&tabsState.tabs.find(t=>t.id===tabId)?.sessionPermissionPreset==='read-only'&&tabsState.tabs.find(t=>t.id===tabId)?.sessionPermissionMode===mode
                   &&store.active(sessionId)?.id===task.id
                 const timer=setTimeout(()=>{interruptAutomatic(grant);broadcastState()},10*60_000);timer.unref()
-                automaticTurns.set(tabId,{deliveryId:delivery.id,grant,session,timer,stopping:false,authorized:stillAuthorized})
+                automaticTurns.set(tabId,{ruleId:rule.id,deliveryId:delivery.id,grant,session,timer,stopping:false,authorized:stillAuthorized})
                 meetingReader(tabId).expectDesktopPrompt(delivery.text);return true
               },
               beforeEnter:()=>automaticTurns.get(tabId)?.authorized()===true&&!automaticTurns.get(tabId)?.stopping,
@@ -2331,7 +2336,7 @@ async function watchLinuxPrompt(id:string,session:PtySession,receipt:string,offs
       return
     }
   }
-  if (automaticTurns.get(id)===run) endAutomatic(id,false)
+  if (automaticTurns.get(id)===run && !run.stopping) holdLinuxTurn(id,false)
 }
 
 /** Held keystrokes belong to the person. Never append them to an unsubmitted paste or a new session. */
@@ -2377,7 +2382,7 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
   heldInput.set(id,held)
   const timer=setTimeout(()=>interruptAutomatic(grant),automaticTurnLimit(grant))
   timer.unref()
-  automaticTurns.set(id,{deliveryId:delivery.id,grant,session,timer,stopping:false,authorized:current,digest:promptHash(paste.slice(6,-6))})
+  automaticTurns.set(id,{deliveryId:delivery.id,proofOwner:proof.owner,afterOffset:proof.offset,grant,session,timer,stopping:false,authorized:current,digest:promptHash(paste.slice(6,-6))})
   try {
     store.submitted(grant.sessionId,grant.projectId,delivery.text,taskContext(tab))
     draft.note(paste)
@@ -2424,18 +2429,45 @@ function followupPermission(task: import('./workflow-types.js').WorkflowTask):st
   if(binding.kind!=='bound'||binding.sessionId!==task.sessionId||!binding.deliveryReady)return null
   return createHash('sha256').update(JSON.stringify([task.sessionId,task.projectId,session.sessionCwd,tab.cliVersion,tab.sessionPermissionPreset,tab.sessionPermissionMode])).digest('hex')
 }
+/** A request to stop is not proof of a stop. Keep the slot until the pinned turn is
+ * idle, its session exits, or the person reconciles the uncertain handoff. */
+function holdLinuxTurn(id:string,interrupt:boolean) {
+  const run=automaticTurns.get(id)
+  if (!run?.digest || run.stopping) return
+  run.stopping=true
+  clearTimeout(run.timer)
+  deliveryJournal?.uncertain(run.deliveryId)
+  if (workflowStore?.active(run.grant.sessionId)?.id===run.grant.taskId)
+    workflowStore.automationStatus(run.grant.taskId,'needs-input','Check the Linux turn. Its project slot is held until idle, exit or handoff reconciliation.')
+  broadcastState()
+  const check=async(send:boolean)=>{
+    if (shuttingDown() || automaticTurns.get(id)!==run) return
+    const tab=tabsState.tabs.find(t=>t.id===id)
+    const proof=tab && tab.lastSessionId===run.grant.sessionId ? await linuxProof(tab,run.session).catch(()=>null) : null
+    if (shuttingDown() || automaticTurns.get(id)!==run) return
+    if (proof && proof.digest===run.digest && proof.offset>(run.afterOffset??-1) &&
+        (!run.proofOwner || run.proofOwner===proof.owner)) {
+      run.proofOwner=proof.owner
+      if (proof.activity==='idle') { endAutomatic(id,false,run.session); return }
+      if (send && proof.activity==='working') {
+        try { run.session.write('\x03') } catch { /* A failed interrupt still occupies the slot. */ }
+      }
+    }
+    if (automaticTurns.get(id)===run) {
+      run.timer=setTimeout(()=>void check(false),10_000)
+      run.timer.unref()
+    }
+  }
+  void check(interrupt)
+}
 function interruptAutomatic(grant:FollowupGrant):void {
   for(const [tabId,run] of automaticTurns)if(run.grant.id===grant.id&&!run.stopping){
-    run.stopping=true;clearTimeout(run.timer)
-    deliveryJournal?.uncertain(run.deliveryId)
-    const tab=tabsState.tabs.find(t=>t.id===tabId)
-    if (tab?.wslDistro) {
-      void linuxProof(tab,run.session).then(proof=>{
-        if (automaticTurns.get(tabId)===run && run.digest && run.digest===proof.digest
-          && (!run.proofOwner || run.proofOwner===proof.owner) && proof.activity==='working') run.session.write('\x03')
-      }).catch(()=>{}).finally(()=>{if(automaticTurns.get(tabId)===run)endAutomatic(tabId,false)})
+    if (run.digest) {
+      holdLinuxTurn(tabId,true)
       continue
     }
+    run.stopping=true;clearTimeout(run.timer)
+    deliveryJournal?.uncertain(run.deliveryId)
     if(managedTabs.get(tabId)?.session===run.session&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===run.grant.sessionId&&run.session.lastSessionId===run.grant.sessionId&&run.session.bindingDiagnostic.kind==='bound'&&run.session.sessionBindingReady)run.session.write('\x03')
   }
 }
@@ -12609,7 +12641,8 @@ function onMeetingIdle(tabId: string): void {
   const delivery = meetingOutbox.turnEnded(tabId)
   // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
   followUpConfirmations.wakeEnded(tabId, delivery)
-  endAutomatic(tabId,Boolean(turn?.desktop)&&!turn?.failure)
+  // WSL turn completion is proved by the Linux log, independently of terminal activity.
+  if (!automaticTurns.get(tabId)?.digest) endAutomatic(tabId,Boolean(turn?.desktop)&&!turn?.failure)
   // Only a turn confirmed as the typed prompt answers it; otherwise the reviewer stays awaited and the handoff uncertain.
   const reply = confirmedMeetingReply(turn)
   if (delivery && reply !== null && turn?.failure) meetingHub.turnFailed(tabId, delivery, turn.failure)
@@ -17650,6 +17683,8 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     deliveryJournal.discard(id)
     if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
   }
+  for (const [idOfTab,run] of automaticTurns)
+    if (run.deliveryId===id && run.digest && run.stopping) endAutomatic(idOfTab,false,run.session)
   scheduleMeetingPump(0)
   broadcastState()
 })
