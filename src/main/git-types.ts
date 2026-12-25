@@ -280,3 +280,15 @@ export interface GitCommitDetails {
 }
 
 export type { GitLogEntry }
+
+export interface WorktreeStorageReport {
+  candidates: Array<{
+    path: string
+    kind: 'dependencies' | 'tagged'
+    bytes: number
+    hardLinkedBytes: number
+    skippedLinks: number
+  }>
+  excluded: Array<{ path: string; reason: string }>
+  incomplete: boolean
+}

@@ -3636,6 +3636,58 @@ shardedTest('the check for a WSL session worktree needs the folder listed, owned
   assert.equal(await check(folder), null)
 })
 
+shardedTest('storage inspection keeps dirty worktrees, rechecks activity and tip, and cancels only the requesting window', { skip }, async t => {
+  let sessions: Array<string | null> = []
+  let terminals: string[] = []
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    writeFileSync(join(project, '.gitignore'), 'node_modules/\n')
+    writeFileSync(join(project, 'package.json'), '{}')
+    f.plain(project, 'add', '.')
+    f.plain(project, 'commit', '-qm', 'initial')
+  }, { liveSessionFolders: () => sessions, storageTerminalFolders: () => terminals })
+  const root = join(realpathSync.native(h.fixture.root), 'work')
+  h.fixture.plain(h.project, 'worktree', 'add', '-qb', 'work', root)
+  const commit = () => h.fixture.plain(root, 'commit', '--allow-empty', '-qm', 'work')
+  commit()
+  const expected = { branch: 'work', headOid: h.fixture.plain(root, 'rev-parse', 'HEAD').trim() }
+  writeFileSync(join(root, 'package.json'), '{"dirty":true}')
+  mkdirSync(join(root, 'node_modules'))
+  writeFileSync(join(root, 'node_modules/.package-lock.json'), '{}')
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  const scan = (id = SUBSCRIBER, path = root) => h.service.inspectWorktreeStorage(id, PROFILE, repo.id, 'request', path, expected)
+  await assert.rejects(scan(SUBSCRIBER, h.project), /linked worktree/)
+  await assert.rejects(scan(SUBSCRIBER, root + '-unknown'), /linked worktree/)
+  h.fixture.plain(h.project, 'worktree', 'lock', root)
+  await assert.rejects(scan(), /unlocked/)
+  h.fixture.plain(h.project, 'worktree', 'unlock', root)
+  sessions = [null]
+  await assert.rejects(scan(), /unknown/)
+  sessions = []
+  h.afterCommand(o => o.args.includes('check-ignore'), () => { terminals = [join(root, 'node_modules')] })
+  await assert.rejects(scan(), /terminal uses/)
+  terminals = []
+  const other = SUBSCRIBER + 1
+  await h.service.subscribe(other, PROFILE)
+  const first = scan()
+  const second = scan(other)
+  h.service.cancelStorage(other, PROFILE, repo.id, 'stale')
+  h.service.unsubscribe(SUBSCRIBER, PROFILE)
+  await assert.rejects(first, GitCancelledError)
+  assert.equal((await second).candidates[0]?.path, 'node_modules')
+  const cancelled = scan(other)
+  h.service.cancelStorage(other, PROFILE, repo.id, 'request')
+  await assert.rejects(cancelled, GitCancelledError)
+  const removing = scan(other)
+  const drained = assert.rejects(removing, GitCancelledError)
+  await h.service.withWorktreeRemoval(root, async () => { await assert.rejects(scan(other), /unavailable/) })
+  await drained
+  h.afterCommand(o => o.args.includes('check-ignore'), commit)
+  await assert.rejects(scan(other), /checkout changed/)
+  assert.equal(readFileSync(join(root, 'package.json'), 'utf8'), '{"dirty":true}')
+  assert.ok(!h.runs.some(run => run.kind === 'write'))
+})
+
 shardedTest('a merged, unused worktree is removed after confirmation; everything else is refused with the reason and nothing is deleted', { skip }, async (t) => {
   let live: Array<string | null> = []
   let liveFn: () => Array<string | null> = () => live

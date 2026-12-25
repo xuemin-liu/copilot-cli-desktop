@@ -16,6 +16,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     getCommitDetails: record('getCommitDetails'), getCommitDiff: record('getCommitDiff'),
     stage: record('stage'), unstage: record('unstage'), commit: record('commit'), commitSelected: record('commitSelected'), cancel: record('cancel'),
     fetch: record('fetch'), pull: record('pull'), push: record('push'),
+    inspectWorktreeStorage: record('inspectWorktreeStorage'), cancelStorage: record('cancelStorage'),
     getBranches: record('getBranches'), getWorktrees: record('getWorktrees'), removeWorktree: record('removeWorktree'), createBranch: record('createBranch'), switchBranch: record('switchBranch'), discard: record('discard'), amend: record('amend'), getHeadCommit: record('getHeadCommit'),
   }
   let service: GitService | null = options.service === false ? null : fake as unknown as GitService
@@ -49,11 +50,24 @@ test('a moving panel can still read Git state and cancel work but cannot start a
   assert.deepEqual(calls.map(entry => entry[0]), ['getStatus', 'cancel'])
 })
 
+test('storage inspection and cancellation are scoped to the trusted sender and checked arguments', () => {
+  const { call, sender, calls } = setup({ gitWindow: { id: 2, profileId: PROFILE } })
+  const id = 'a'.repeat(36)
+  const head = { branch: 'task', headOid: 'b'.repeat(40) }
+  const channel = 'desktop:git-worktree-storage'
+  call(channel, sender(2), PROFILE, 'repo-1', id, 'linked', head)
+  call(channel + '-cancel', sender(2), PROFILE, 'repo-1', id)
+  assert.deepEqual(calls, [['inspectWorktreeStorage', 2, PROFILE, 'repo-1', id, 'linked', head], ['cancelStorage', 2, PROFILE, 'repo-1', id]])
+  assert.throws(() => call(channel, sender(3), PROFILE, 'repo-1', id, 'linked', head), /main window/)
+  assert.throws(() => call(channel, sender(), PROFILE, 'repo-1', id, 'linked', {}), /Invalid branch/)
+  assert.throws(() => call(channel + '-cancel', sender(), PROFILE, 'repo-1', 'bad'), /Invalid storage/)
+})
+
 test('every channel is registered', () => {
   const { handlers } = setup()
   assert.deepEqual([...handlers.keys()].sort(), [
     'desktop:git-amend', 'desktop:git-branch', 'desktop:git-branches', 'desktop:git-cancel', 'desktop:git-close', 'desktop:git-commit', 'desktop:git-commit-details', 'desktop:git-commit-diff', 'desktop:git-commit-selected', 'desktop:git-diff', 'desktop:git-discard', 'desktop:git-head-commit', 'desktop:git-log', 'desktop:git-log-page', 'desktop:git-open', 'desktop:git-rescan',
-    'desktop:git-stage', 'desktop:git-status', 'desktop:git-sync', 'desktop:git-trust', 'desktop:git-turn-diff', 'desktop:git-turn-files', 'desktop:git-turns', 'desktop:git-unstage', 'desktop:git-worktree-remove', 'desktop:git-worktrees',
+    'desktop:git-stage', 'desktop:git-status', 'desktop:git-sync', 'desktop:git-trust', 'desktop:git-turn-diff', 'desktop:git-turn-files', 'desktop:git-turns', 'desktop:git-unstage', 'desktop:git-worktree-remove', 'desktop:git-worktree-storage', 'desktop:git-worktree-storage-cancel', 'desktop:git-worktrees',
   ])
 })
 

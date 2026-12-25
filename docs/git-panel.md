@@ -390,6 +390,37 @@ folder. Then:
 A worktree shares the main repository's settings and hooks but is reviewed on its own: if the
 repository's config names programs, the worktree asks for the same review before it is read.
 
+### Inspect storage in a linked worktree
+
+Select the repository in **Branches → Worktrees**, then choose **Inspect storage** on an inactive
+linked checkout. It can have local changes or an unmerged branch. Inspection only runs on request.
+**Cancel** stops a scan and **Dismiss** hides a snapshot. Nothing is deleted, moved or reinstalled.
+**Remove** is a separate operation that removes the entire eligible checkout.
+
+The report checks **top-level directories only**. It skips directories tracked in either HEAD or
+the index and requires Git to ignore the directory itself. An internal `.gitignore` that ignores
+the contents alone does not qualify. The two types of candidate are
+
+- `node_modules` beside a `package.json`, with a local npm, pnpm or Yarn install marker
+  (`.package-lock.json`, `.modules.yaml`, `.yarn-integrity` or `.yarn-state.yml`). Recreating
+  dependencies requires the project's package manager.
+- Other directories with a regular `CACHEDIR.TAG` starting with the standard 43-byte signature.
+  Check that the tool can rebuild the data. A tag alone cannot prove this.
+
+Expand **Excluded** to see why other folders, including untagged build output, were left out.
+Sizes estimate logical file data per folder. Hard links count once per folder and may share
+storage elsewhere. Links and junctions are skipped without counting their targets. These
+estimates cannot predict free space. Unknown reparse points, nested repositories, unreadable
+entries and unsupported files prevent a full measurement of the affected folder. The scan
+is bounded to 256 top-level folders, 250,000 entries, 64 levels and 60 seconds. A partial
+report is marked incomplete. A failed verification or timeout can prevent a report entirely.
+
+Desktop checks checkout registration, trust, HEAD, the index and known session and terminal
+folders. An unresolved session folder, including a WSL session, can block inspection. External
+processes and concurrent filesystem changes cannot all be detected. Treat the snapshot as
+information only. Inspection and selective cleanup are unavailable in WSL. Selective cleanup
+is also unavailable on the host.
+
 ## Repositories that need review
 
 A repository's own settings (`.git/config`) can make Git run programs: clean filters, `core.sshCommand`, credential

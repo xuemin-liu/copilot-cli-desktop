@@ -212,6 +212,14 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     if (request !== undefined && (typeof request !== 'string' || !/^[0-9a-f-]{36}$/.test(request))) throw new Error('Invalid worktree check request')
     return service.getWorktrees(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), priorityPath === undefined ? undefined : worktreePathArg(priorityPath), request)
   })
+  const storageRequest = (value: unknown): string => {
+    if (typeof value !== 'string' || !/^[0-9a-f-]{36}$/.test(value)) throw new Error('Invalid storage request')
+    return value
+  }
+  handle('desktop:git-worktree-storage', (service, event, profileId, repoId, request, path, expected) =>
+    service.inspectWorktreeStorage(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), storageRequest(request), worktreePathArg(path), expectedHeadArg(expected)))
+  handle('desktop:git-worktree-storage-cancel', (service, event, profileId, repoId, request) =>
+    service.cancelStorage(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), storageRequest(request)))
   handle('desktop:git-worktree-remove', (service, event, profileId: unknown, repoId: unknown, path: unknown, expected: unknown) =>
     service.removeWorktree(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), worktreePathArg(path), expectedHeadArg(expected)))
   handle('desktop:git-branch', (service, event, profileId: unknown, repoId: unknown, action: unknown, name: unknown, expected: unknown) => {

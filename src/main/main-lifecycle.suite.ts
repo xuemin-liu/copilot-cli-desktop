@@ -472,7 +472,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           calls: [],
           showItemInFolder(target) { this.calls.push({ action: 'reveal', target }); },
           async openExternal(target) { this.calls.push({ action: 'open', target }); },
-          async trashItem(target) { this.beforeTrash?.(); this.calls.push({ action: 'trash', target }); (await import('node:fs')).rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); },
+          async trashItem(target) { await this.beforeTrash?.(); this.calls.push({ action: 'trash', target }); (await import('node:fs')).rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); },
         };
       `,
       'electron-updater': 'export default { autoUpdater: null };',
@@ -11812,6 +11812,41 @@ test('closing a worktree session reports failed cleanup without promising the fo
     assert.equal(existsSync(second.worktree), false)
   })
 })
+
+for (const initialized of [false, true]) {
+  test('storage inspection is blocked during session cleanup with ' + (initialized ? 'an existing Git service' : 'the first Git panel'), async t => {
+    const git = await findGitForTests()
+    if (!git) return t.skip('Git unavailable')
+    await fixture(async (h, directory) => {
+      const { repo } = await worktreeRepository(directory, git.path)
+      const { profile } = configure(h, repo)
+      profile.defaultResumeMode = 'new'
+      h.createTestWindow()
+      const { tabId, worktree, name } = await startWorktreeSession(h, directory, git.path)
+      writeFileSync(join(worktree, 'notes.txt'), 'unsaved')
+      writeFileSync(join(worktree, '.gitignore'), 'cache/\n')
+      await mkdir(join(worktree, 'cache'))
+      writeFileSync(join(worktree, 'cache', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55')
+      h.answerMessageBoxes(0)
+      if (initialized) h.gitSessionFolders()
+      let refusal: unknown
+      h.beforeTrash(async () => {
+        const project = await h.request<import('./git-types.js').GitProjectView>('desktop:git-open', profile.id)
+        const id = project.repos[0]!.id
+        const rows = await h.request<import('./git-types.js').GitWorktreeView[]>('desktop:git-worktrees', profile.id, id)
+        const row = rows.find(item => item.branch === name)!
+        try {
+          await h.request('desktop:git-worktree-storage', profile.id, id, randomUUID(), row.path, { headOid: row.head, branch: name })
+        } catch (error) { refusal = error }
+        await h.request('desktop:git-close', profile.id)
+      })
+      await h.request('desktop:close-tab', tabId)
+      await h.worktreeCleanups()
+      assert.match(String(refusal), /Storage inspection is unavailable/)
+      assert.equal(existsSync(worktree), false)
+    })
+  })
+}
 
 test('Reopen last closed session during the cleanup prompt protects its original checkout', async t => {
   const git = await findGitForTests()

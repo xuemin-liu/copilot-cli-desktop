@@ -320,6 +320,9 @@ export class ProjectToolService {
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { this.profileRecoveryRequired = true; options.error(error) } }
   }
   private width(value: unknown): number { return typeof value === 'number' && Number.isFinite(value) ? Math.max(320, Math.min(2400, value)) : 420 }
+  storageTerminalFolders(): string[] {
+    return [...new Set([...this.localTerminalFolders(), ...this.terminals.activeHostFolders()])]
+  }
   localTerminalFolders(): string[] {
     return [...this.projects.values()].flatMap(project => project.tabs.flatMap(tab => tab.localCwd ? [tab.localCwd] : []))
   }
