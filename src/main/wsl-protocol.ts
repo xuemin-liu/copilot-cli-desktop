@@ -15,6 +15,8 @@ import type { GitTrustStore } from './git-trust.js'
 import type { PrWorkflowSkillName } from './bundled-skills.js'
 import type { PersonalSkill, CopyResult } from './wsl-personal-skills.js'
 import type { WslSkillBundle } from './wsl-skills.js'
+import type { SkillPackList } from './skill-pack-format.js'
+import type { CopilotResourceAction } from './copilot-resources.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
@@ -145,7 +147,15 @@ export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
 export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal, check "git worktree list" and the repository\'s .worktrees folder, '
   + 'and remove what remains before trying again.'
 
+export type PackChange = { action: 'install'; source: string } | { action: 'remove' | 'forget'; id: string; token: string }
+export interface PluginChange { action: 'install' | CopilotResourceAction; value: string }
+export interface PluginList { target: string; output: string }
+
 export type WslRequest =
+  | { op: 'packs'; cli: SessionCli; explicitOnly: boolean }
+  | { op: 'change-pack'; cli: SessionCli; explicitOnly: boolean; target: string; change: PackChange }
+  | { op: 'plugins'; explicitOnly: boolean }
+  | { op: 'change-plugin'; explicitOnly: boolean; target: string; change: PluginChange }
   | { op: 'attachment-stage'; id: string; files: import('./wsl-attachment-file.js').AttachmentSource[] }
   | { op: 'attachment-check' }
   | { op: 'attachment-remove'; key: string }
@@ -190,6 +200,11 @@ export type WslRequest =
   | { op: 'session-worktrees'; paths: string[] }
 
 interface Responses {
+  packs: SkillPackList
+  'change-pack': null
+  plugins: PluginList
+  /** What Copilot warned about, or empty. It exits 0 with only a warning when no plugin has the name. */
+  'change-plugin': string
   'attachment-stage': string[]
   'attachment-check': string[]
   'attachment-remove': null
