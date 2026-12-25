@@ -9,7 +9,7 @@ import { helpListsFlag, otherCliModelSelection, type PerCliConfig } from './agen
 import type { DeliveryTarget } from './deliver-pr.js'
 import type { PermissionPreset } from './permission-presets.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
-import { resolveTrustedForgeEndpoint, reviewOriginMatchesPull } from './pr-forge-evidence.js'
+import { reviewOriginMatchesPull } from './pr-forge-evidence.js'
 import type { ReviewerArea } from './pr-review-launch.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
@@ -841,12 +841,8 @@ function sameRetryPull(prior: RetryPull, next: RetryPull): boolean {
   if (prior.prUrl && next.prUrl) return sameLabel && normalizePullUrlKey(prior.prUrl) === normalizePullUrlKey(next.prUrl)
   const url = prior.prUrl ?? next.prUrl
   if (!url) return sameLabel
-  // A numeric start derives its label from the clone URL, which can include an
-  // SSH port. Check the web path independently and compare the HTTP endpoints.
-  if (prior.prNumber === null || !reviewOriginMatchesPull(prior.origin, url, prior.prNumber)) return false
-  const numeric = resolveTrustedForgeEndpoint({ origin: prior.origin, prNumber: prior.prNumber, prUrl: null })
-  const web = resolveTrustedForgeEndpoint({ origin: prior.origin, prNumber: prior.prNumber, prUrl: url })
-  return numeric && web ? numeric.httpOrigin === web.httpOrigin : sameLabel
+  // Numeric starts use the clone's label, which can include an SSH host alias or port.
+  return prior.prNumber !== null && reviewOriginMatchesPull(prior.origin, url, prior.prNumber, 'numeric-retry')
 }
 
 /**

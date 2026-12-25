@@ -715,13 +715,15 @@ test('retry accepts the first discovered conversation on the same launch and equ
     ['https://gitea.example.com/Owner/Repo.git', '51', 'https://gitea.example.com/Owner/Repo/pulls/51'],
     ['ssh://git@gitea.example.com:2222/Owner/Repo.git', '51', 'https://gitea.example.com/Owner/Repo/pulls/51'],
     ['ssh://git@gitea.example.com:2222/Owner/Repo.git', 'https://gitea.example.com/Owner/Repo/pulls/51', '51'],
+    ['ssh://git@ssh.github.com:443/Owner/Repo.git', '51', 'https://github.com/Owner/Repo/pull/51'],
+    ['ssh://git@ssh.github.com:443/Owner/Repo.git', 'https://github.com/Owner/Repo/pull/51', '51'],
   ] as const) {
     const registry = new TempReviewerRegistry()
     const session = {}
     const link = (value: string) => {
       const parsed = parseAnyPullRequestInput(value)
       return { origin, repository: parsed.repository ?? repositoryLabelFromOrigin(origin, 'fallback'),
-        prUrl: parsed.prUrl ?? (origin.includes('github.com') ? 'https://github.com/owner/repo/pull/51' : null) }
+        prUrl: parsed.prUrl ?? (new URL(origin).hostname === 'github.com' ? 'https://github.com/owner/repo/pull/51' : null) }
     }
     const init = { ...blockerReview(), ...link(input), hostSessionId: null, hostLaunch: registry.hostLaunch(session, null) }
     const first = registry.createGroup(init).group
