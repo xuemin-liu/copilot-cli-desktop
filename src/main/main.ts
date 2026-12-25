@@ -2442,7 +2442,9 @@ function holdLinuxTurn(id:string,interrupt:boolean) {
   }
   if (run.checkHeld) { run.checkHeld(); return }
   deliveryJournal?.uncertain(run.deliveryId)
-  if (workflowStore?.active(run.grant.sessionId)?.id===run.grant.taskId)
+  // The handoff records uncertainty. Changing a follow-up's outcome here would
+  // revoke its own grant and cause the authorization timer to stop a healthy turn.
+  if (run.ruleId && workflowStore?.active(run.grant.sessionId)?.id===run.grant.taskId)
     workflowStore.automationStatus(run.grant.taskId,'needs-input','Check the Linux turn. Its project slot is held until idle, exit or handoff reconciliation.')
   broadcastState()
   let checking=false
@@ -2927,13 +2929,20 @@ async function linuxOrigin(profile:WorkspaceProfile) {
 async function linuxChatRequest(tab:DesktopSessionTab,profile:WorkspaceProfile,session:PtySession,
   request:Extract<import('./wsl-protocol.js').WslMeetingRequest,{command:'pr-start'}>,alive:()=>boolean):Promise<MeetingResponse> {
   const loop=request.loop
-  const settings=reviewSettings(profile)
-  const tier=profile.tieredReview??desktopConfig.tieredReview
+  // Scheduled and delivery tabs launch with reduced permissions. Compare the
+  // saved project with itself across consent, keeping the launch profile intact.
+  const project=linuxTabProfile(tab,session)
+  if (!project?.wsl || !profile.wsl || project.id!==profile.id || wslKey(project.wsl)!==wslKey(profile.wsl))
+    return {ok:false,message:'Verify the Linux Copilot conversation first.'}
+  const location=wslKey(project.wsl)
+  const settings=reviewSettings(project)
+  const tier=project.tieredReview??desktopConfig.tieredReview
+  const tierSettings=JSON.stringify(tier)
   const sessionId=tab.lastSessionId!
   const current=()=>{
     const live=linuxTabProfile(tab,session)
-    return alive() && !!live && reviewSettings(live)===settings && !workflowsPaused(profile.id)
-      && JSON.stringify(live.tieredReview??desktopConfig.tieredReview)===JSON.stringify(tier)
+    return alive() && !!live?.wsl && wslKey(live.wsl)===location && reviewSettings(live)===settings && !workflowsPaused(profile.id)
+      && JSON.stringify(live.tieredReview??desktopConfig.tieredReview)===tierSettings
   }
   try {
     if (loop.kind==='queue-off') return setReviewQueueFromChat(tab,false)

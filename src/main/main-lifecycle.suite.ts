@@ -169,6 +169,9 @@ interface Harness {
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
   linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe():void}
+  linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean}>
+  linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'):Promise<{ok:boolean;message:string}>
+  changeLinuxPermissions(projectId:string):void
   /** Whether the CLI's installed review-pr skill is the bundled one. */
   setReviewSkillBundled(bundled: boolean): void
   /** The CLI of a tab reports what it is doing. */
@@ -987,6 +990,45 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openAutomations();
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
+          prepareLinuxTab(tabId) {
+            const session=managedTabs.get(tabId).session,tab=tabsState.tabs.find(t=>t.id===tabId)
+            tab.cliVersion='1.0.105'
+            wslLaunchIds.set(session,randomUUID())
+            return {session,tab}
+          },
+          changeLinuxPermissions(projectId) {
+            desktopConfig.profiles.find(p=>p.id===projectId).permissionPreset='default'
+          },
+          linuxChatFixture(tabId,kind) {
+            const {session,tab}=this.prepareLinuxTab(tabId)
+            const project=linuxTabProfile(tab,session)
+            const launch=kind==='scheduled'?scheduledProfile(project,'copilot'):deliveryProfile(project,{cli:'copilot',model:'model',reasoningEffort:'high'})
+            if(launch.permissionPreset==='full-access')throw new Error('Unattended launch retained full access')
+            linuxProof=async()=>{throw new Error('Reached post-confirmation verification')}
+            return linuxChatRequest(tab,launch,session,{command:'pr-start',loop:{kind:'review',number:1},offset:1},()=>true)
+          },
+          async linuxFollowupFixture(tabId,projectId) {
+            const {tab}=this.prepareLinuxTab(tabId)
+            const slot=this.linuxStopFixture(tabId,projectId,false)
+            const task=workflows().submitted(tab.lastSessionId,projectId,'inspect',{...taskContext(tab),origin:'automation'})
+            if(task.origin!=='automation')throw new Error('Expected an issue delivery task')
+            const controller=new WorkflowFollowups(join(app.getPath('userData'),'test-hold.sqlite'),{
+              journal:deliveryJournal,task:()=>workflows().active(tab.lastSessionId),permissionKey:followupPermission,
+              verifyRepository:async()=>{},send:async()=>'busy',interrupt:interruptAutomatic,changed(){},
+              api:async path=>{
+                if(path==='users/reviewer')return {id:7,login:'reviewer'}
+                if(path==='repos/owner/repo/pulls/1')return {state:'open',head:{sha:'a'.repeat(40),ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:'b'.repeat(40)}}
+                return path.includes('/check-runs?')?[{check_runs:[]}]:[[]]
+              }
+            })
+            followups=controller
+            const grant=await controller.enroll(task.id,'https://github.com/owner/repo/pull/1',['reviewer'],false)
+            const run=automaticTurns.get(tabId)
+            delete run.ruleId
+            run.grant=grant
+            run.authorized=()=>controller.authorized(grant)
+            return {...slot,authorized:run.authorized}
+          },
           linuxStopFixture(tabId,projectId,working) {
             const session=managedTabs.get(tabId).session
             const sessionId=tabsState.tabs.find(t=>t.id===tabId).lastSessionId
@@ -12032,6 +12074,40 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   h.setGithubApi(async () => { throw new Error('Windows gh must not be used for WSL rules') })
   return { active, project, asked, answers, github, rules, start, tip, guide }
 }
+
+for(const kind of ['scheduled','delivery'] as const) test('Linux chat asks for approval from a '+kind+' tab and rechecks project settings',async()=>fixture(async(h,directory)=>{
+  const {project,answers}=await linuxReviews(h,directory,'full-access')
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  h.createTestWindow()
+  const id=await h.createWslCopilot(project.id)
+  const asked=h.answerMessageBoxes(1)
+  assert.equal((await h.linuxChatFixture(id,kind)).message,'Reached post-confirmation verification')
+  assert.equal(asked.length,1)
+  const changed=h.answerMessageBoxes(1,()=>h.changeLinuxPermissions(project.id))
+  assert.equal((await h.linuxChatFixture(id,kind)).message,'Linux automation was not approved.')
+  assert.equal(changed.length,1)
+}))
+
+test('Linux follow-up retains authorization while proof is missing, and Pause still interrupts once',async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=await h.linuxFollowupFixture(id,project.id)
+  assert.equal(slot.authorized(),true)
+  slot.loseProof()
+  await pause(25)
+  assert.equal(slot.authorized(),true,'the authorization timer must not revoke a held turn')
+  slot.observe()
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.includes('\x03'),false)
+  assert.equal(h.reviewSlots(project.id),1)
+  h.pauseAutomaticProject(project.id)
+  await pause(25)
+  slot.observe()
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.filter(text=>text==='\x03').length,1)
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(h.reviewSlots(project.id),0)
+}))
 
 for(const heldFirst of [false,true])test('a WSL rule still interrupts once when proof returns, already held='+heldFirst,async()=>fixture(async(h,directory)=>{
   const {project}=await linuxReviews(h,directory)

@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { WorkflowFollowups, type FollowupHost } from './workflow-followups.js'
 import { WorkflowDeliveries } from './workflow-deliveries.js'
 import { WorkflowStore } from './workflow-store.js'
+import { readFailure } from './workflow-github.js'
 import { wslSource } from './wsl-workflow-source.js'
 import { readWorkflowAccount } from './wsl-workflow.js'
 import type { WslClient } from './wsl-client.js'
@@ -116,12 +117,13 @@ test('a queued batch is carried to the new head after a push instead of being dr
   assert.equal(h.journal.get(h.injected[0]!)?.batch?.head, second)
 }))
 
-test('the polling budget counts Linux identity checks and pagination below the relay',()=>fixture(async h=>{
+async function linuxLoops(h:Awaited<ReturnType<typeof setup>>) {
   const target={name:'Ubuntu',guid:'12345678-1234-1234-1234-123456789123',root:'/home/me/work'}
-  let calls=0
+  let calls=0, limited=false
   const worker={async call(request:Extract<WslRequest,{op:'workflow-read'}>){
     return readWorkflowAccount(request,async(path,paged)=>{
       calls++
+      if (limited && path.endsWith('/pulls/1'))throw readFailure('HTTP 429 rate limit')
       if (/\/pulls\/\d+$/.test(path))return {state:'open',user:{id:AUTHOR},
         head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
       if (paged && path.includes('/reviews?')){calls++;return [[],[]]}
@@ -133,16 +135,34 @@ test('the polling budget counts Linux identity checks and pagination below the r
     const task=h.tasks.submitted('linux-'+i,'project','Fix feedback')
     await h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
   }
-  assert.equal(h.controller.callsLastHour(),calls)
+  return { calls:()=>calls, limit:()=>{limited=true} }
+}
+
+test('a Linux rate limit applies the five-minute cooldown to both fix loops',()=>fixture(async h=>{
+  const worker=await linuxLoops(h)
+  worker.limit()
+  h.advance(20_000);await h.controller.tick()
+  const before=worker.calls()
+  h.advance(30_000);await h.controller.tick()
+  assert.equal(worker.calls(),before)
+  h.advance(269_999);await h.controller.tick()
+  assert.equal(worker.calls(),before)
+  h.advance(1);await h.controller.tick()
+  assert.ok(worker.calls()>before)
+}))
+
+test('the polling budget counts Linux identity checks and pagination below the relay',()=>fixture(async h=>{
+  const {calls}=await linuxLoops(h)
+  assert.equal(h.controller.callsLastHour(),calls())
   for(let i=0;i<82;i++){h.advance(20_000);await h.controller.tick()}
   h.advance(30_000);await h.controller.tick()
-  assert.ok(calls>2400)
-  assert.equal(h.controller.callsLastHour(),calls)
-  const before=calls
+  assert.ok(calls()>2400)
+  assert.equal(h.controller.callsLastHour(),calls())
+  const before=calls()
   h.advance(20_000);await h.controller.tick()
-  assert.equal(calls,before)
+  assert.equal(calls(),before)
   h.advance(10_000);await h.controller.tick()
-  assert.equal(calls-before,32)
+  assert.equal(calls()-before,32)
 }))
 
 test('a Linux review and a follow-up cannot both take the fifth source during verification',()=>fixture(async h=>{

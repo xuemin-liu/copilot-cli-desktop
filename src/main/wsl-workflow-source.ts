@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { GithubApi } from './workflow-github.js'
+import { GithubReadFailed, type GithubApi } from './workflow-github.js'
 import type { WslClient } from './wsl-client.js'
 import type { WslLocation } from './wsl-location.js'
 import { wslKey } from './wsl-location.js'
@@ -36,11 +36,15 @@ export async function wslSource(target: WslLocation, repository: string, client:
       const fallback = (path === 'user' ? 2 : 3) + (paged && 'data' in response && Array.isArray(response.data) ? Math.max(0, response.data.length - 1) : 0)
       recordCalls?.(Number.isSafeInteger(response.calls) && response.calls >= 0 ? response.calls : fallback)
       check()
-      if ('problem' in response) throw new WorkflowSourceError(problems[response.problem] ?? problems.source)
+      if ('problem' in response) {
+        if (response.problem === 'rate-limit') throw new GithubReadFailed(response.status, true)
+        throw new WorkflowSourceError(problems[response.problem] ?? problems.source)
+      }
       const key = createHash('sha256').update(JSON.stringify([wslKey(target),response.owner])).digest('hex')
       if (!/^[a-f0-9]{64}$/.test(response.owner) || (owner && key !== owner)) throw new WorkflowSourceError(problems.account)
       owner = key
       account = response.owner
+      if ('missing' in response) throw new GithubReadFailed(response.missing, false)
       return response.data
     }
     try {
@@ -48,7 +52,7 @@ export async function wslSource(target: WslLocation, repository: string, client:
         timer = setTimeout(() => reject(new WorkflowSourceError('Linux GitHub read timed out. Check the distribution and sign-in.')),explicit ? 30_000 : 12_000)
       })])
     } catch (error) {
-      if (error instanceof WorkflowSourceError) throw error
+      if (error instanceof WorkflowSourceError || error instanceof GithubReadFailed) throw error
       throw new WorkflowSourceError('Open this WSL distribution and check the Linux project.')
     } finally { clearTimeout(timer) }
   }

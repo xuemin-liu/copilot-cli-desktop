@@ -6,7 +6,8 @@ import {tmpdir} from 'node:os'
 import type { WslClient } from './wsl-client.js'
 import type { WslRequest } from './wsl-protocol.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
-import { workflowRoute } from './wsl-workflow.js'
+import { readWorkflowAccount, workflowRoute } from './wsl-workflow.js'
+import { GithubReadFailed } from './workflow-github.js'
 import { wslSource } from './wsl-workflow-source.js'
 import { WorkflowStore } from './workflow-store.js'
 import {wslKey} from './wsl-location.js'
@@ -15,6 +16,26 @@ const location={name:'Ubuntu',guid:'12345678-1234-1234-1234-123456789123',root:'
 const repository='owner/repo'
 const url='https://github.com/'+repository+'/pull/1'
 const identity='a'.repeat(64)
+
+test('a missing Linux PR counts only under the same repository and verified account',async()=>{
+  const request={op:'workflow-read',path:'repos/owner/repo/pulls/1',repository,paged:false} as const
+  const read=(status:number,second:number|null=7,root=identity)=>{
+    let accounts=0
+    return readWorkflowAccount(request,async path=>{
+      if(path!=='user')throw new GithubReadFailed(status,status===403)
+      if(++accounts===1)return {id:7}
+      if(!second)throw new GithubReadFailed(404,false)
+      return {id:second}
+    },'https://github.com/'+repository,identity,async()=>root)
+  }
+  const gone=await read(410)
+  assert.equal('missing' in gone && gone.missing,410)
+  assert.deepEqual(await read(404,8),{problem:'account',calls:3})
+  assert.deepEqual(await read(404,7,'different'),{problem:'account',calls:2})
+  assert.deepEqual(await read(404,null),{problem:'source',calls:3})
+  assert.deepEqual(await read(500),{problem:'source',calls:2})
+  assert.deepEqual(await read(403),{problem:'rate-limit',status:403,calls:2})
+})
 
 test('only project GitHub reads are relayed, and background polling cannot start a stopped distro',async()=>{
   const route=(path:string,paged=false)=>workflowRoute({op:'workflow-read',repository,path,paged})

@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto'
 import type { FolderChangesDeps } from './meeting-folder-changes.js'
-import { type GithubApi, githubCliApi, validGithubRepository } from './workflow-github.js'
+import { type GithubApi, GithubReadFailed, githubCliApi, validGithubRepository } from './workflow-github.js'
 import { nativeProgram } from './wsl-linux-session.js'
 import { repositoryIdentity } from './wsl-linux-review.js'
 import type { WslRequest } from './wsl-protocol.js'
 import { readReviewRepo } from './wsl-review-repo.js'
 
 type Read = Extract<WslRequest, { op: 'workflow-read' }>
-export type WorkflowRead = ({ owner: string; data: unknown } | { problem: 'repository' | 'account' | 'auth' | 'source' }) & { calls: number }
+export type WorkflowRead = (
+  | { owner: string; data: unknown }
+  | { owner: string; missing: 404 | 410 }
+  | { problem: 'repository' | 'account' | 'auth' | 'source' }
+  | { problem: 'rate-limit'; status: number | null }
+) & { calls: number }
 
 /** Only the fixed reads used by the automation and follow-up engines, on this origin. */
 export function workflowRoute({ path, repository, paged }: Read): boolean {
@@ -56,8 +61,19 @@ export async function readWorkflowAccount(request: Read, read: GithubApi, reposi
     const owner = createHash('sha256').update(JSON.stringify([identity, repository, account.id])).digest('hex')
     if (request.owner !== undefined && request.owner !== owner) return { problem: 'account', calls }
     problem = 'source'
-    const data = request.path === 'user' ? { id: account.id, login: account.login } : await api(request.path, request.paged)
+    // A missing resource is actionable only if both identity checks succeed.
+    // An account lookup failure must never retire a pending preview.
+    let data: unknown, missing: 404 | 410 | undefined
+    try {
+      data = request.path === 'user' ? { id: account.id, login: account.login } : await api(request.path, request.paged)
+    } catch (error) {
+      if (!(error instanceof GithubReadFailed) || error.rateLimited || (error.status !== 404 && error.status !== 410)) throw error
+      missing = error.status
+    }
     if (identity !== await currentIdentity() || (await api('user') as { id: number }).id !== account.id) return { problem: 'account', calls }
-    return { owner, data, calls }
-  } catch { return { problem, calls } }
+    return missing ? { owner, missing, calls } : { owner, data, calls }
+  } catch (error) {
+    if (error instanceof GithubReadFailed && error.rateLimited) return { problem: 'rate-limit', status: error.status, calls }
+    return { problem, calls }
+  }
 }
