@@ -4083,6 +4083,8 @@ async function refreshWslWorktreeBranches(): Promise<void> {
   } finally { readingWslBranches = false }
 }
 
+const startedSessions = new WeakSet<PtySession>()
+
 /** Wires a session's lifecycle events to tab state for the given tab id.
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
@@ -4190,6 +4192,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     observe(applySessionCwd(id, session, cwd, generation), 'Could not inspect the session folder')
   })
   session.on('status', (status) => {
+    if (status === 'running' || status === 'approval-needed') startedSessions.add(session)
     const pidBeforeStatus = managedTabs.get(id)?.session === session ? session.processId : null
     if (status === 'approval-needed') promptDrafts.get(id)?.suppressContext()
     tabsState = setTabStatus(tabsState, id, status)
@@ -12297,9 +12300,11 @@ function closeByUser(tabId: string, options: SessionCloseOptions = {}): Promise<
   if (!tab || !isCatalogTab(tab, knownReviewerSessionIds)) return closeSessionTab(tabId, options)
   try { closeSequence = currentCloseSequence() + 1 }
   catch { return closeSessionTab(tabId, options) } // An unreadable archive must not prevent closing.
-  const position = tabsState.tabs.filter(other => other.workspaceProfileId === tab.workspaceProfileId
-    && isCatalogTab(other, knownReviewerSessionIds)).indexOf(tab)
-  const result = closeSessionTab(tabId, { ...options, intent: { sequence: closeSequence, position } })
+  const siblings = tabsState.tabs.filter(other => other.workspaceProfileId === tab.workspaceProfileId
+    && isCatalogTab(other, knownReviewerSessionIds))
+  const position = siblings.indexOf(tab)
+  const following = siblings.slice(position + 1).map(desktopCatalogId)
+  const result = closeSessionTab(tabId, { ...options, intent: { sequence: closeSequence, position, following } })
   explicitCloses.add(result)
   const settled = () => explicitCloses.delete(result)
   void result.then(settled, settled)
@@ -12444,8 +12449,9 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
       catch (error) { reportBrowserError(`Failed to remove browser helper for ${tabId}: ${String(error)}`) }
       let summarySaveFailed = false
       if (catalogClose) {
-        const intent = closingBeforeStop?.status === 'crashed' || closingBeforeStop?.status === 'starting'
-          || catalogClose.tab.unverifiedDiscovery ? undefined : options.intent
+        // A nonzero exit can end a long-running conversation. Exclude only a launch that never ran.
+        const eligible = closingBeforeStop?.status === 'dormant' || (managed && startedSessions.has(managed.session))
+        const intent = eligible && !catalogClose.tab.unverifiedDiscovery ? options.intent : undefined
         const confirmed = previewMatches && catalogClose.id === preview.catalogId && closedNativeKey(catalogClose) === preview.nativeKey
         if (confirmed) {
           try {
@@ -14472,8 +14478,10 @@ function restoreClosePosition(tabId: string, recent?: RecentClose): void {
   if (!recent) return
   const tab = tabsState.tabs.find(item => item.id === tabId)!
   const tabs = tabsState.tabs.filter(item => item !== tab)
-  const next = tabs.filter(other => other.workspaceProfileId === tab.workspaceProfileId
-    && isCatalogTab(other, knownReviewerSessionIds))[recent.position]
+  const siblings = tabs.filter(other => other.workspaceProfileId === tab.workspaceProfileId
+    && isCatalogTab(other, knownReviewerSessionIds))
+  const anchor = recent.following?.find(id => siblings.some(other => other.catalogId === id))
+  const next = anchor ? siblings.find(other => other.catalogId === anchor) : siblings[recent.position]
   if (!next) return
   tabs.splice(tabs.indexOf(next), 0, tab)
   tabsState = { ...tabsState, tabs }
@@ -14481,11 +14489,10 @@ function restoreClosePosition(tabId: string, recent?: RecentClose): void {
 
 async function reopenRecent(recent: RecentClose): Promise<boolean> {
   const { row, open, native, profile } = recentTarget(recent)
-  if (open?.kind === 'live') {
-    activateSessionTab(open.tab.id)
-    return true
-  }
-  if (row.wsl) {
+  // A Sessions launch may have published its tab while the PTY is still starting.
+  // Let that operation finish or roll back before treating the tab as open.
+  const pendingOpen = () => pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(row.id)
+  if (row.wsl && open?.kind !== 'live' && !pendingOpen()) {
     const owner = mainWindow
     if (!owner || owner.isDestroyed()) return false
     const answer = await dialog.showMessageBox(owner, {
@@ -14496,10 +14503,11 @@ async function reopenRecent(recent: RecentClose): Promise<boolean> {
     })
     if (answer.response !== 0 || owner.isDestroyed() || owner !== mainWindow || shuttingDown()) return false
   }
-  const pending = pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(row.id)
+  const pending = pendingOpen()
   if (pending) await pending
   const current = recentTarget(recent)
   if (current.open?.kind === 'live') activateSessionTab(current.open.tab.id)
+  else if (pending) throw new Error('The requested session did not finish opening.')
   else await openDesktopCatalogSession(row.id, recent)
   return true
 }
@@ -14575,8 +14583,12 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
     const saved = entry?.tab ?? desktopSessionArchive().closed.find(row => row.id === id)!.tab
     const remaining = coldCatalogTabs(profile).filter(candidate => candidate !== saved)
     const tabId = addDormantSessionTab(profile, { ...saved, catalogId: entry?.id ?? id }, false)
-    if (!entry) restoreClosePosition(tabId, recent)
-    provisionalCatalogTabs.add(tabId)
+    // A saved tab can be the only record of this conversation. If a user close
+    // wins the race with rollback, it must still archive that tab in Sessions.
+    if (!entry) {
+      restoreClosePosition(tabId, recent)
+      provisionalCatalogTabs.add(tabId)
+    }
     if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
     else unrestoredProfileTabs.delete(profile.id)
     try {

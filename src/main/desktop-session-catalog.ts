@@ -2,6 +2,7 @@ import { readCollections, resolveMembers, type SessionCollection } from './sessi
 import { readWslLocation, validLinuxRoot, type WslLocation } from './wsl-location.js'
 import { isAbsolute } from 'node:path'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { DesktopSessionTab, RestoredTab, SessionLifecycleStatus } from './types.js'
 
@@ -29,6 +30,8 @@ export interface DesktopSessionArchive {
 export interface CloseIntent {
   sequence: number
   position: number
+  /** Stable anchors when siblings are still stopping at close time. */
+  following?: string[]
 }
 
 export interface RecentClose extends CloseIntent {
@@ -56,7 +59,10 @@ function readRecentCloses(value: unknown, closed: ClosedDesktopSession[]): Recen
       || typeof entry.sequence !== 'number' || !Number.isSafeInteger(entry.sequence) || entry.sequence < 1
       || entry.sequence >= Number.MAX_SAFE_INTEGER - 1_000_000
       || recent.some(other => other.id === row.id || other.sequence === entry.sequence)) continue
-    recent.push({ id: row.id, binding: entry.binding, sequence: entry.sequence, position: entry.position })
+    const following = Array.isArray(entry.following)
+      ? entry.following.slice(0, MAX_MAX_SESSION_TABS).filter((id): id is string => typeof id === 'string' && UUID.test(id)) : []
+    recent.push({ id: row.id, binding: entry.binding, sequence: entry.sequence, position: entry.position,
+      ...(following.length ? { following } : {}) })
   }
   return recent.sort((a, b) => b.sequence - a.sequence)
 }
