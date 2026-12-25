@@ -216,7 +216,7 @@ async function handle(request: WslRequest): Promise<unknown> {
       throw new Error('Only one matching helper can run on this connection.')
     }
     const helper = request.op === 'tools'
-      ? new LinuxSessionRelay(root, request.sessionId, send, 'copilot', request.bundle)
+      ? new LinuxSessionRelay(root, request.sessionId, send, request.cli, request.bundle)
       : new LinuxSessionRelay(root, request.sessionId, send, request.cli)
     relay = helper
     opening = verifyRoot().then(() => helper.open())

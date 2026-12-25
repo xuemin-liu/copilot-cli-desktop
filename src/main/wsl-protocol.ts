@@ -96,7 +96,7 @@ export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal
 
 export type WslRequest =
   | { op: 'browse'; path: string | null }
-  | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
+  | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
