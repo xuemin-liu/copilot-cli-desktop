@@ -33,8 +33,8 @@ issues and failed checks start the same way.
 Before a worktree is made, Desktop checks reviewed Git settings, that no shared Git setting would need approval in the new
 worktree, and one fetch and one push URL that both match the rule. It also refuses to start if the project's
 `origin/<default branch>` is an alias for another branch, because a fetch would change that branch, or if a partial clone lacks
-files of the commit. A refused start is refunded and the preview shows the reason. In Automatic, it is tried again every two
-minutes.
+files of the commit. So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
+A refused start is refunded and the preview shows the reason. In Automatic, it is tried again every two minutes.
 
 **When the default branch moves later.** Other work can merge while a session runs. If its pull request then conflicts, or
 the repository requires up-to-date branches, the session merges the default branch into its own branch, resolves the conflict,

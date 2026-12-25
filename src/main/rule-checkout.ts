@@ -132,6 +132,7 @@ export async function prepareRuleBase(folder: string, runner: Runner, trust: Tru
     if (!await present()) throw new RuleRefusal('fetch')
   }
   // A partial clone can have the commit without all of its files. Making the worktree would fail only after the start was recorded.
+  // This also refuses one with a sparse checkout, where the missing files might not be needed. The docs say so.
   const files = await runner.run({ cwd, args: ['rev-list', '--objects', '--quiet', '--no-walk', base.head], kind: 'read', disableHooks: true, timeoutMs: 60_000, signal: options.signal })
   if (files.cancelled || files.timedOut) throw new Error('Could not read the repository.')
   if (files.exitCode !== 0) throw new RuleRefusal('partial')
