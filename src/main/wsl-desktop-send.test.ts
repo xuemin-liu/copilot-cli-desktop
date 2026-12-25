@@ -7,6 +7,7 @@ import test from 'node:test'
 import { desktopNonceLine, KEEP_GOING_MARKER } from './keep-going.js'
 import { WslPromptRelay } from './wsl-desktop-send.js'
 import { WslPromptLog } from './wsl-prompt-log.js'
+import { visitSessionHistoryLines } from './session-history.js'
 import type { WslClient } from './wsl-client.js'
 import type { WslPromptStatus } from './wsl-protocol.js'
 
@@ -68,6 +69,47 @@ test('Linux cursor arms only new receipts, retains the completed turn across tak
   assert.equal((await resumed.read(path, nonce))?.status.recorded, false)
 })
 
+test('WSL recovers an exact receipt across pages of a >128 MiB live and reopened log', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'linux-large-prompt-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.jsonl')
+  await writeFile(path, start + prompt(nonce + ' wrong') + finish)
+  const live = new WslPromptLog(id, 0)
+  await live.read(path, nonce)
+  const tool = Buffer.from(line('tool.execution_complete', { result: 'x'.repeat(1024 * 1024) }))
+  // The receipt and answer land on different pages. Each page also
+  // ends inside a tool record, which must be read exactly once.
+  await appendFile(path, prompt(nonce + '\nactual request'))
+  for (let i = 1; i <= 129; i++) {
+    await appendFile(path, tool)
+    if (i % 12 === 0) assert.equal((await live.read(path, nonce))?.status.recorded, true)
+  }
+  await appendFile(path, finish)
+  const receipt = (await live.read(path, nonce))!.status
+  assert.ok(receipt.offset > 128 * 1024 * 1024)
+  assert.equal(receipt.done, true)
+  await assert.rejects(visitSessionHistoryLines(path, () => {}), /128 MiB/)
+  async function catchUp(reader: WslPromptLog) {
+    for (let page = 0; page < 20; page++) {
+      const result = await reader.read(path, nonce)
+      if (!reader.more) {
+        assert.ok(page > 0 && result)
+        return result.status
+      }
+      assert.equal(result, null)
+      assert.equal(reader.partial, true)
+    }
+    assert.fail('log scan did not advance')
+  }
+  assert.deepEqual(await catchUp(new WslPromptLog(id, 0, true)), receipt)
+  await appendFile(path, line('session.resume', { context: { cwd: '/project' } }))
+  const reopened = await catchUp(new WslPromptLog(id, receipt.offset))
+  assert.deepEqual([reopened.recorded, reopened.userMessages], [false, 0])
+  const recovered = await catchUp(new WslPromptLog(id, receipt.offset, true))
+  assert.deepEqual([recovered.recorded, recovered.end, recovered.done, recovered.offset],
+    [true, 'final', true, reopened.offset])
+})
+
 test('manual turn evidence counts only new root prompts and requires completion or abort for idle', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'linux-manual-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -121,6 +163,29 @@ test('recovery counts an interrupted nonce without assigning the resumed answer 
   await appendFile(path, line('session.resume', { context: { cwd: '/project' } }) + finish)
   const summary = (await new WslPromptLog(id, Buffer.byteLength(old), true).read(path, nonce))!.status
   assert.deepEqual([summary.recorded, summary.interrupted, summary.end, summary.done], [true, true, null, false])
+})
+
+test('a recovery probe follows bounded pages for the same nonce and stops at a torn tail', async t => {
+  const status: WslPromptStatus = { identity: 'a'.repeat(64), offset: 40, version: null, mode: null, idle: true,
+    end: 'final', tool: false, done: true, takeover: false, recorded: true }
+  const options = { recover: true, nonce }
+  const calls: unknown[] = []
+  const replies = ['more', 'more', 'partial', 'more', status]
+  const relay = new WslPromptRelay({ started: true, target: { name: 'Ubuntu', root: '/project', guid: randomUUID() },
+    call: (async (request: unknown) => {
+      calls.push(request)
+      return replies.shift() ?? 'more'
+    }) as WslClient['call'] }, { close() {}, request: async () => ({ ok: false, message: '' }) }, id)
+  assert.equal(await relay.probe(options), null)
+  assert.equal(calls.length, 3)
+  assert.equal(await relay.probe(options), status)
+  assert.equal(calls.length, 5)
+  assert.equal(relay.status, null, 'recovery cannot authorize live input')
+  await assert.rejects(relay.probe(options), /Keep the tab open.*Discard again/)
+  assert.equal(calls.length, 5 + 32)
+  replies.push(status)
+  assert.equal(await relay.probe(options), status)
+  for (const call of calls) assert.deepEqual(call, { op: 'prompt-status', ...options })
 })
 
 test('late and unanswered checks block input and share a bounded retry window until fresh verification', async t => {

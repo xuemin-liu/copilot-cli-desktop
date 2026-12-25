@@ -16,6 +16,7 @@ export class WslPromptLog {
   private started = false
   private lastManualDigest?: string
   partial = false
+  more = false
   private invalid = false
   private readonly status: WslPromptStatus = {
     identity: '', offset: 0, userMessages: 0, version: null, mode: null, idle: false,
@@ -91,15 +92,20 @@ export class WslPromptLog {
   }
 
   async read(path: string, nonce?: string, manualDigest?: string) {
+    this.more = this.partial = false
     if (this.invalid) return null
-    if (this.recovery) this.arm(nonce)
+    if (this.recovery) {
+      if (!this.cursor) this.arm(nonce)
+      else if (nonce !== this.expected) throw new Error('Changed recovery prompt')
+    }
     // A partial read that threw must never be replayed into the same state machine.
     this.invalid = true
     const snapshot = await visitSessionHistoryLines(path, this.consume, {
-      offset: this.cursor, limitFromOffset: true, allowPartial: true, allowEmpty: true,
+      offset: this.cursor, livePage: true, allowPartial: true, allowEmpty: true,
     })
     this.cursor = snapshot.completeBytes
     this.invalid = false
+    this.more = snapshot.more === true
     this.partial = this.cursor !== snapshot.size
     if (this.partial || !this.started) return null
     if (nonce !== this.expected) this.arm(nonce)

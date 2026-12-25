@@ -12,6 +12,7 @@ import test, { type TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
+import { desktopNonceLine } from './keep-going.js'
 import { WslJoinLog } from './wsl-meeting-binding.js'
 import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
@@ -389,8 +390,23 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   const first = probe()
   assert.equal(await probe(), 'partial', 'overlap with a slow read waits without invalidating the owner')
   const verified = await first
-  assert.ok(verified && verified !== 'partial')
+  assert.ok(verified && verified !== 'partial' && verified !== 'more')
   assert.equal(verified.version, '1.0.105')
+  const path = join(dir, 'events.jsonl')
+  const nonce = desktopNonceLine('scheduled', '0123456789ab')
+  const recover = (nonce: string) => relay.probe({ op: 'prompt-status', recover: true, nonce })
+  await appendFile(path, record('user.message', { content: nonce, interactionId: 'abc' }))
+  const tool = Buffer.from(record('tool.execution_complete', { result: 'x'.repeat(1024 * 1024) }))
+  for (let i = 0; i < 17; i++) await appendFile(path, tool)
+  assert.equal(await recover(nonce), 'more')
+  const other = desktopNonceLine('scheduled', '9876543210ab')
+  assert.equal(await recover(other), 'more', 'a different nonce must start its own scan')
+  assert.equal(await recover(nonce), 'more')
+  const receipt = await recover(nonce)
+  assert.ok(receipt && typeof receipt === 'object' && receipt.recorded)
+  assert.equal(receipt.identity, verified.identity)
+  assert.equal(receipt.offset, (await lstat(path)).size)
+  assert.equal(await probe(), 'more', 'recovery does not advance the live cursor')
   await mkdir(join(home, 'sub'))
   await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '/sub\n')
   assert.equal(await probe(), null)

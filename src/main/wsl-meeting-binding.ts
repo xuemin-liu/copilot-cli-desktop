@@ -109,6 +109,7 @@ export class LinuxMeetingBinding {
   }
 
   private monitor?: WslPromptLog
+  private recovery?: { nonce: string; reader: WslPromptLog }
   private sender?: SessionBindingReader
   private boundary = 0
 
@@ -129,10 +130,19 @@ export class LinuxMeetingBinding {
     })
     if (workspace && !workspace.isFile()) return null
     await this.log.checkIdentity()
-    const reader = request.recover ? new WslPromptLog(this.id, this.boundary, true)
-      : this.monitor ??= new WslPromptLog(this.id, this.boundary)
+    let reader: WslPromptLog
+    if (request.recover) {
+      if (!request.nonce) return null
+      reader = this.recovery?.nonce === request.nonce ? this.recovery.reader : new WslPromptLog(this.id, this.boundary, true)
+      // Preserve only an unfinished scan for this launch and exact prompt.
+      delete this.recovery
+    } else reader = this.monitor ??= new WslPromptLog(this.id, this.boundary)
     const result = await reader.read(join(dir, 'events.jsonl'), request.nonce, request.manualDigest)
-    if (reader.partial) return 'partial' as const
+    if (reader.partial) {
+      await this.log.checkIdentity()
+      if (request.recover && request.nonce) this.recovery = { nonce: request.nonce, reader }
+      return reader.more ? 'more' as const : 'partial' as const
+    }
     if (!result?.cwd || await realpath(result.cwd) !== this.cwd) return null
     const folder = await copilotFolder(this.store, this.id)
     if (!folder || await realpath(folder) !== this.cwd) return null

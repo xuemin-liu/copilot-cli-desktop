@@ -170,10 +170,14 @@ export class PtySession extends EventEmitter {
     return true
   }
   /** Called only after a fresh idle Linux log read over a quiet screen. */
-  clearStaleApproval(): boolean {
-    if (this.statusValue !== 'approval-needed' || this.idleCopilotPrompt !== 'empty') return false
+  clearStaleApproval(confirmedReceipt = false): boolean {
+    if (this.statusValue !== 'approval-needed') return false
     const frame = this.copilotInputFrame
     if (!frame?.empty || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    // A fast reply can skip the sampled working frame. Retire the Enter
+    // only after excluding an actual approval and verifying its receipt.
+    if (confirmedReceipt) this.confirmEmptyCopilotPrompt()
+    if (this.idleCopilotPrompt !== 'empty') return false
     this.heuristicBuffer = ''
     this.setStatus('running')
     return true

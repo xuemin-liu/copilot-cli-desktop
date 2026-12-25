@@ -56,9 +56,22 @@ export class WslPromptRelay {
     if (this.busy || !this.connected) return null
     this.busy = true
     try {
-      const start = Date.now()
-      const result = await this.client.call({ op: 'prompt-status', ...options }).catch(() => 'unanswered' as const)
-      const missing = result === 'partial' || result === 'unanswered'
+      // Only a page with verified forward progress warrants an immediate
+      // retry. A torn last line must wait for the writer. Bound the number
+      // of reads even if the log keeps growing or the clock changes.
+      const deadline = Date.now() + 5000
+      let start: number
+      let reply: WslPromptStatus | 'partial' | 'more' | 'unanswered' | null
+      let pages = 0
+      do {
+        start = Date.now()
+        reply = await this.client.call({ op: 'prompt-status', ...options }).catch(() => 'unanswered' as const)
+      } while (reply === 'more' && this.connected && ++pages < 32 && Date.now() < deadline)
+      if (reply === 'more' && options.recover && this.connected) {
+        throw new Error('This conversation has a large history. Keep the tab open and choose Discard again to continue checking it.')
+      }
+      const result = reply
+      const missing = result === 'partial' || result === 'more' || result === 'unanswered'
       const verified = !missing && this.connected && validStatus(result) && (!this.identity || result.identity === this.identity)
       const late = Date.now() - start > 3000
       const status = verified && !late ? result : null

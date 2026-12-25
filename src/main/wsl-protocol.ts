@@ -234,7 +234,7 @@ interface Responses {
   browse: WslDirectory
   tools: WslToolFolder
   meeting: string
-  'prompt-status': WslPromptStatus | 'partial' | null
+  'prompt-status': WslPromptStatus | 'partial' | 'more' | null
   'meeting-changes': string
   'local-pin': LinuxReviewPin
   'code-pin': CodePin

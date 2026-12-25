@@ -15920,7 +15920,8 @@ test('a model read from the conversation never stops a Claude Code tab from rest
 }))
 
 for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'cleared command', 'erased draft', 'retained draft',
-  'manual quick', 'manual slow', 'manual abort', 'manual double', 'manual double sampled', 'manual caret', 'manual recalled', 'manual read gap',
+  'manual quick', 'manual quick approval words', 'manual quick approval menu',
+  'manual slow', 'manual abort', 'manual double', 'manual double sampled', 'manual caret', 'manual recalled', 'manual read gap',
   'manual double caret', 'manual double recall', 'manual double skill', 'manual triple',
   'manual double completed skill', 'manual double polled skill', 'manual double cleared edit', 'completed usage', 'unknown control',
   'manual double repeat caret', 'manual double repeat recalled', 'manual double repeat polled',
@@ -15976,7 +15977,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         idle, end: null, tool: false, done: false, takeover: false, recorded: interrupted }
     }, true, first || action.endsWith('read gap') || action === 'probe timeout' || action.includes('approval words')
       || action.startsWith('queued recall') || action.startsWith('delivery wait')
-      || action.startsWith('delivery quoted') || action === 'delivery visible approval' ? WslPromptRelay : undefined)
+      || action.startsWith('delivery quoted') || action === 'delivery visible approval' || action === 'manual quick approval menu' ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
     const write = (data: string) => h.request('desktop:write-tab', tab, data)
@@ -16302,7 +16303,11 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       }
     }
     if (action === 'changed recipient') control.recipient = 'wsl:' + 'b'.repeat(64)
-    if (action !== 'open picker' && action !== 'panel transcript idle') frame()
+    if (action === 'manual quick approval words') {
+      spawn.emitData('\x1b[2J\x1b[HThe label says Do you want to continue in the docs.\r\n────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+    } else if (action === 'manual quick approval menu') {
+      spawn.emitData('\x1b[2J\x1b[HDo you want to allow this command?\r\n❯ 1. Yes\r\n2. No')
+    } else if (action !== 'open picker' && action !== 'panel transcript idle') frame()
     if (action === 'delivery erased insertion') {
       await write('a')
       h.insertDesktopText(tab, ' example.txt')
@@ -16378,7 +16383,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
     }
-    if (['open picker', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
+    if (['open picker', 'manual quick approval menu', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
       assert.deepEqual(pasted(), [])
       return
     }

@@ -7295,9 +7295,13 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   // The log counts from this launch's start/resume boundary, even for input
   // before its first successful read. Bind only the relay that saw that input.
   if (pending && pending.relay === relay && !pending.recipient && status) pending.recipient = desktopRecipient(current)
+  const sameSubmission = () => pending && draft && wslPromptRecovery.get(draft) === pending
+    && pending.relay === relay && pending.recipient && desktopSendBound(tabId, pending.recipient)
+    && pending.revision === draft.revision
   if (badge && status?.idle && draft && draft === promptDrafts.get(tabId) && draft.revision === badge.revision
     && sessionOutputSequences.get(tabId) === badge.output && !heldInput.has(tabId) && !relay.meeting
-    && !inputTransitionPending(tabId) && !sessionDialogMayBeOpen(tabId) && session?.clearStaleApproval()) {
+    && !inputTransitionPending(tabId) && !sessionDialogMayBeOpen(tabId)
+    && session?.clearStaleApproval(!!(reconcile && recover && sameSubmission() && hasWslReceipts(pending, status.userMessages)))) {
     draft.approvalEnded()
   }
   if (pending && draft && pending === wslPromptRecovery.get(draft)) {
@@ -7313,8 +7317,7 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
     }
   }
   if (!run && reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
-    && (!pending || (wslPromptRecovery.get(draft) === pending && pending.relay === relay && pending.recipient
-      && desktopSendBound(tabId, pending.recipient) && pending.revision === draft.revision
+    && (!pending || (sameSubmission()
       && (hasWslReceipts(pending, status.userMessages)
         || (recover && pending.confirmDigest && status.manualMatch === true
           && status.userMessages === pending.expectedMatchCount))))
