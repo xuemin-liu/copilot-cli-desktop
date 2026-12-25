@@ -69,9 +69,11 @@ export function startPipedProcessHere({ file, args, cwd, env, drainStderr, print
   })
   started.catch(() => {})
   const exited = new Promise<void>(resolve => {
-    child.once('exit', () => { watchdog?.release(); resolve() })
+    child.once('exit', () => { if (!printsOnly) watchdog?.release(); resolve() })
     started.catch(() => resolve())
   })
+  // Something that a print-only program started can go on printing after it.
+  if (printsOnly) child.once('close', () => watchdog?.release())
   const alive = (): boolean => child.pid !== undefined && child.exitCode === null && child.signalCode === null
 
   let cutShort = (): void => {}
@@ -79,11 +81,14 @@ export function startPipedProcessHere({ file, args, cwd, env, drainStderr, print
   const stop = (): Promise<void> => {
     cutShort()
     return stopping ??= (async () => {
+      // Outside Windows its group can outlive it, and does while a print-only program's output is open. On Windows the ID of
+      // an exited program says nothing about what it started.
+      const left = alive() || (printsOnly && process.platform !== 'win32' && child.pid !== undefined && open.size > 0)
       close()
       stdin.destroy()
       for (const output of outputs) output.destroy()
       try {
-        if (alive()) await killProcessTree(child.pid!)
+        if (left) await killProcessTree(child.pid!)
       } finally { watchdog?.release() }
     })()
   }

@@ -142,8 +142,11 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
   const issues=new Map<number,Record<string,unknown>|undefined>(),assigned=new Set<number>()
   if(only!==undefined){
     if(!only.startsWith(prefix))throw new Error('Invalid issue source')
-    const number=id(Number(only.slice(prefix.length))),event=await newest(number)
-    if(event){memory.learn(slot(number),event);assigned.add(number);issues.set(number,await single(number))}
+    const number=id(Number(only.slice(prefix.length))),event=await newest(number),issue=event&&await single(number)
+    // GitHub also answers 404 for what this account cannot read just now. A start that then gives up would lose the issue
+    // for good, so the list has to agree that it is gone.
+    if(!issue&&(await list()).has(number))throw new Error('GitHub lists an assigned issue that it does not show')
+    if(event){memory.learn(slot(number),event);assigned.add(number);issues.set(number,issue)}
   }else{
     const before=await list()
     if(before.size>30)throw new Error('More than thirty current assigned issues; narrow the repository source')

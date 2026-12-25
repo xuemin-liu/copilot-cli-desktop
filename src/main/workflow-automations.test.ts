@@ -805,6 +805,23 @@ test('setting the computer clock forward does not make a young assignment certai
   }
 }))
 
+for(const [what,hidden] of [['events',(path:string)=>path===issueEvents()],['issue',(path:string)=>path.endsWith('/issues/1')],
+  ['issues',(path:string)=>path.includes('/issues')]] as const)test(`a start keeps its preview while GitHub hides the ${what} of an issue that is still assigned`,async()=>fixture(async h=>{
+  let hide=false
+  await assignedRule(h,path=>{if(hide&&hidden(path))throw new GithubReadFailed(404,false)})
+  h.host.ready=()=>false
+  h.assign(5);h.advance();await h.store.tick()
+  assert.equal(h.store.previews()[0]?.state,'preview')
+  h.host.ready=()=>true;hide=true
+  h.advance(10_000);await h.store.tick()
+  assert.equal(h.store.previews()[0]?.state,'preview')
+  assert.equal(h.store.rules()[0]?.health,'source unavailable')
+  hide=false
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  assert.deepEqual(h.store.previews().map(p=>p.state),['started'])
+  assert.equal(h.launches(),1)
+}))
+
 test('an outdated history at the poll that settles an assignment hides a newer one for a limited time',async()=>fixture(async h=>{
   h.assign(5)
   let outdated:unknown

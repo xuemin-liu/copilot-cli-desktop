@@ -126,6 +126,22 @@ for (const [where, start] of ways) {
     await program.exited
   })
 
+  test(`stopping ${where} ends what still prints after a program that only prints has exited`, { skip: process.platform === 'win32' }, async () => {
+    const program = start(command(`
+      const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' })
+      child.unref()
+      console.log(child.pid)
+    `, { printsOnly: true }))
+    let child = 0
+    // The iterator would end the output with it, and the output has to be open still.
+    program.stdout.on('data', (chunk: Buffer) => { child ||= Number(String(chunk)) })
+    await program.exited
+    await until(() => child > 1, 'the child of the program')
+    assert.ok(alive(child))
+    await program.stop()
+    await until(() => !alive(child), 'the child of the program to end', 5_000)
+  })
+
   test(`finishing ${where} waits for a program that still saves something`, async t => {
     const saved = join(await folder(t), 'saved')
     const program = start(command(`
