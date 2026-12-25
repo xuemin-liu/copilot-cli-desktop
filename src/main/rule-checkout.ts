@@ -1,6 +1,8 @@
 // Shared by Desktop and the Linux workspace worker. Nothing here may import Electron.
+import { configGetArgs } from './git-commands.js'
 import { enclosingRepository, projectRepository } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
+import { ALLOWED_PROTOCOLS, checkRemoteUrl } from './git-sync.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { githubRemoteRepository } from './workflow-github.js'
 import { fullCommit } from './wsl-review-repo.js'
@@ -14,6 +16,9 @@ export const RULE_PROBLEMS = {
   shared: 'Shared Git settings need separate approval in each new worktree, so a rule cannot start here. Use a project without those settings',
   origin: 'Give origin one fetch URL and one push URL, both for this rule’s repository',
   base: 'This project does not have the default branch yet. Run git fetch origin in it',
+  fetch: 'Could not fetch the default branch from origin. Check the network and this project’s Git sign-in',
+  alias: 'This project’s origin copy of the default branch is an alias for another branch, so fetching could change that branch. Delete the alias with git symbolic-ref --delete, then run git fetch origin',
+  partial: 'This project is a partial clone that lacks files of the default branch. Use a full clone',
   cli: 'Install the selected CLI where this project runs',
   prompt: 'Update the selected CLI to a version that accepts a starting prompt',
   settings: 'The selected CLI does not accept the model, reasoning effort or options chosen in this rule or project',
@@ -65,7 +70,7 @@ async function onlyOrigin(read: ReturnType<typeof reader>): Promise<string> {
   const names = new Set<string | null>()
   for (const flags of [[], ['--push']]) {
     const urls = (await read(['remote', 'get-url', ...flags, '--all', 'origin']) ?? '').split(/\r?\n/)
-    names.add(urls.length === 1 ? githubRemoteRepository(urls[0]!) : null)
+    names.add(urls.length === 1 && checkRemoteUrl(urls[0]!).ok ? githubRemoteRepository(urls[0]!) : null)
   }
   const [name] = names
   if (names.size !== 1 || !name) throw new RuleRefusal('origin')
@@ -88,7 +93,56 @@ export async function readRuleWorktree(folder: string, runner: Runner, trust: Tr
  * review reads the pull request itself.
  */
 export async function readRuleCheckout(folder: string, runner: Runner, trust: Trust,
-  base: { head: string; branch: string }, options: { exactRoot?: boolean; signal?: AbortSignal } = {}): Promise<RuleCheckout> {
+  base: { head: string; branch: string }, options: CheckoutOptions = {}): Promise<RuleCheckout> {
+  const { read, repository } = await ruleProject(folder, runner, trust, options)
+  if (!fullCommit(base.head) || !validBranch(base.branch)) throw new RuleRefusal('base')
+  for (const revision of [base.head, 'refs/remotes/origin/' + base.branch]) {
+    const start = await read(['rev-parse', '--verify', '--quiet', revision + '^{commit}'])
+    if (fullCommit(start)) return { repository, start }
+  }
+  throw new RuleRefusal('base')
+}
+
+/**
+ * The project as a rule needs it, holding exactly the default-branch commit GitHub reported. A missing commit is fetched
+ * once, so nobody has to pull first. An older commit is never used instead: work that ends in a merge should not start behind.
+ *
+ * Only `refs/remotes/origin/<branch>` can change. The project's own HEAD, index, branches and files are neither required to
+ * be in any state nor touched. Everything a person may have to fix is checked before the network is used.
+ */
+export async function prepareRuleBase(folder: string, runner: Runner, trust: Trust,
+  base: { repository: string; head: string; branch: string }, options: CheckoutOptions = {}): Promise<RuleCheckout> {
+  const { cwd, read, repository } = await ruleProject(folder, runner, trust, options)
+  if (repository !== base.repository.toLowerCase()) throw new RuleRefusal('origin')
+  if (!fullCommit(base.head) || !validBranch(base.branch)) throw new RuleRefusal('base')
+  const present = async (): Promise<boolean> => await read(['rev-parse', '--verify', '--quiet', base.head + '^{commit}']) === base.head
+  if (!await present()) {
+    const tracking = 'refs/remotes/origin/' + base.branch
+    // Git writes through a symbolic ref, so a fetch into one could move a branch of the person, even the checked-out one.
+    if (await read(['symbolic-ref', '--quiet', tracking]) !== null) throw new RuleRefusal('alias')
+    // `GIT_SSH_COMMAND` outranks `core.sshCommand`, so batch mode is only for a project without its own command.
+    const ownSsh = await read(configGetArgs('core.sshcommand'))
+    // An empty refmap keeps the project's configured refspecs from writing anywhere else. A partial clone's own filter
+    // would leave out the files that the worktree needs, and Desktop never lets Git fetch those later.
+    await runner.run({ cwd, kind: 'network', disableHooks: true, timeoutMs: 120_000, signal: options.signal,
+      environment: { sshBatchMode: ownSsh === null, extra: { GIT_ALLOW_PROTOCOL: ALLOWED_PROTOCOLS } },
+      args: ['fetch', '--quiet', '--no-recurse-submodules', '--no-prune', '--no-prune-tags', '--no-tags', '--no-write-fetch-head', '--no-filter', '--refmap=',
+        '--', 'origin', `+refs/heads/${base.branch}:${tracking}`] })
+    // Another fetch at the same time can make this one fail and still bring the commit, so only the commit counts.
+    if (!await present()) throw new RuleRefusal('fetch')
+  }
+  // A partial clone can have the commit without all of its files. Making the worktree would fail only after the start was recorded.
+  // This also refuses one with a sparse checkout, where the missing files might not be needed. The docs say so.
+  const files = await runner.run({ cwd, args: ['rev-list', '--objects', '--quiet', '--no-walk', base.head], kind: 'read', disableHooks: true, timeoutMs: 60_000, signal: options.signal })
+  if (files.cancelled || files.timedOut) throw new Error('Could not read the repository.')
+  if (files.exitCode !== 0) throw new RuleRefusal('partial')
+  return { repository, start: base.head }
+}
+
+interface CheckoutOptions { exactRoot?: boolean; signal?: AbortSignal }
+
+/** Everything about the project itself that a rule needs before it makes a worktree there. Nothing is fetched or written. */
+async function ruleProject(folder: string, runner: Runner, trust: Trust, options: CheckoutOptions) {
   const { signal } = options
   const cwd = await reviewedRoot(folder, runner, trust, options.exactRoot === true, signal)
   // Making the worktree asks the same, but only after the start was recorded.
@@ -101,13 +155,7 @@ export async function readRuleCheckout(folder: string, runner: Runner, trust: Tr
   // An approval covers one checkout, so in a new worktree these settings would wait for a person.
   if ((await scanRepoConfig(runner as GitRunner, cwd, signal, undefined, 'shared')).items.length) throw new RuleRefusal('shared')
   const read = reader(runner, cwd, signal)
-  const name = await onlyOrigin(read)
-  if (!fullCommit(base.head) || !validBranch(base.branch)) throw new RuleRefusal('base')
-  for (const revision of [base.head, 'refs/remotes/origin/' + base.branch]) {
-    const start = await read(['rev-parse', '--verify', '--quiet', revision + '^{commit}'])
-    if (fullCommit(start)) return { repository: name, start }
-  }
-  throw new RuleRefusal('base')
+  return { cwd, read, repository: await onlyOrigin(read) }
 }
 
 /** GitHub named it, but it still becomes part of a revision expression. */

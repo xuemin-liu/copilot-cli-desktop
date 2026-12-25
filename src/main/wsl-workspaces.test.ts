@@ -53,7 +53,7 @@ function workspaces(answer: (request: WslRequest) => unknown) {
     return child as unknown as ChildProcessWithoutNullStreams
   }
   const wsl = new WslWorkspaces({
-    discard: { idle: () => false, confirm: async () => false },
+    gitHost: { idle: () => false, confirm: async () => false },
     userData: () => tmpdir(),
     profile: id => id === profileId ? { id, wsl: project } as unknown as WorkspaceProfile : undefined,
     notify(sender, _profile, event) { events.push([sender, event]) },
@@ -237,7 +237,7 @@ function rig(answer: (request: WslRequest, worker: RigWorker, id: number) => unk
     return child as unknown as ChildProcessWithoutNullStreams
   }
   const wsl = new WslWorkspaces({
-    discard: { idle: () => state.idle, confirm: async () => false },
+    gitHost: { idle: () => state.idle, confirm: async () => false },
     userData: () => userData,
     profile: id => id === profileId && state.location ? { id, wsl: state.location } as unknown as WorkspaceProfile : undefined,
     notify() {},
@@ -282,7 +282,7 @@ test('a session in a worktree gets a connection of its own, rooted there, with n
     assert.ok(options.trust, 'trust store')
     assert.equal(options.trust, of(workspace).options!.trust, 'the distribution\'s one store')
     assert.equal(options.notify, undefined)
-    assert.equal(options.discard, undefined)
+    assert.equal(options.gitHost, undefined)
     assert.equal(options.sessionWorktrees, undefined)
     assert.equal(typeof of(workspace).options!.sessionWorktrees, 'function')
 
@@ -463,9 +463,9 @@ test('a discard is told no session is working only while the worker holds the cu
     let check = 100
     // What the worker asks before it writes: is any session working under this workspace's folders?
     const idle = async (): Promise<unknown> => {
-      worker.send({ event: 'discard', id: discardId, check: ++check })
+      worker.send({ event: 'git-check', id: discardId, check: ++check })
       await flush(); await flush()
-      return (worker.others.find(message => message.id === check) as { discardResult?: unknown } | undefined)?.discardResult
+      return (worker.others.find(message => message.id === check) as { checkResult?: unknown } | undefined)?.checkResult
     }
     assert.equal(await idle(), true, 'the worker holds the list')
 

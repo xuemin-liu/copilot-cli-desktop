@@ -1,11 +1,10 @@
 import type { AgentCliResolution } from './agent-cli.js'
-import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { CopilotRpc, CopilotRpcError } from './copilot-rpc.js'
-import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-tree.js'
+import { startPipedProcess } from './piped-process.js'
 import { withCopilotPathAdditions } from './resolve-copilot.js'
 import type { CopilotResolution } from './types.js'
 const RPC_TIMEOUT_MS = 15_000
@@ -49,17 +48,16 @@ export async function defaultFetchCodexRateLimits(
 ): Promise<unknown> {
   return inQuotaTempDir(async (cwd) => {
     if (signal.aborted) throw new Error('Quota request aborted')
-    const child = spawn(resolution.command, [...resolution.prefixArgs, 'app-server'], {
-      cwd,
-      env: withCopilotPathAdditions(env, resolution.pathAdditions),
-      windowsHide: true,
-      detached: detachedGroup(),
-      stdio: ['pipe', 'pipe', 'ignore'],
+    const child = startPipedProcess({
+      file: resolution.command, args: [...resolution.prefixArgs, 'app-server'],
+      cwd, env: withCopilotPathAdditions(env, resolution.pathAdditions),
     })
-    const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     const iterator = lines[Symbol.asyncIterator]()
-    const timer = setTimeout(() => lines.close(), RPC_TIMEOUT_MS)
+    let timer: NodeJS.Timeout | undefined
+    let finished = false
+    // The time Windows takes to start Codex is not part of its time to answer.
+    void child.started.then(() => { if (!finished) timer = setTimeout(() => lines.close(), RPC_TIMEOUT_MS) }, () => {})
     const onAbort = (): void => { lines.close() }
     signal.addEventListener('abort', onAbort, { once: true })
     let bytes = 0
@@ -67,12 +65,9 @@ export async function defaultFetchCodexRateLimits(
       bytes += chunk.length
       if (bytes > MAX_RPC_STDOUT_BYTES) lines.close()
     })
-    child.on('error', () => lines.close())
-    child.stdin.on('error', () => lines.close())
-    child.once('exit', () => watchdog?.release())
     try {
       let id = 0
-      const send = (msg: object): void => { child.stdin.write(JSON.stringify(msg) + '\n') }
+      const send = (msg: object): void => { child.write(JSON.stringify(msg) + '\n') }
       const receive = async (): Promise<Record<string, unknown>> => {
         const next = await iterator.next()
         if (next.done || bytes > MAX_RPC_STDOUT_BYTES) throw new Error('Codex app-server response ended')
@@ -101,12 +96,11 @@ export async function defaultFetchCodexRateLimits(
       send({ method: 'initialized' })
       return await request('account/rateLimits/read', {})
     } finally {
+      finished = true
       clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
       lines.close()
-      child.stdin.destroy()
-      if (child.pid && child.exitCode === null && child.signalCode === null) await killProcessTree(child.pid)
-      watchdog?.release()
+      await child.stop()
     }
   })
 }

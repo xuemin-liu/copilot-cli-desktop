@@ -1,9 +1,11 @@
 import type { DesktopSessionTab } from './types.js'
+import { AGENT_CLI_SETTINGS } from './agent-cli-settings.js'
+import { OTHER_CLIS } from './session-cli.js'
 
 export type SessionToolsPolicy = Partial<Pick<DesktopSessionTab,
   'cli' | 'otherCliConfig' | 'wslDistro' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer' | 'sessionPermissionPreset'>>
 
-/** Separate from the host's HTTP helpers. Only native Copilot launches have the required Linux binding. */
+/** Copilot-only capabilities, including skill copying and Git notes. */
 export function wslSessionToolsAllowed(session: SessionToolsPolicy | undefined): boolean {
   return Boolean(session?.wslDistro && !session.cli && !session.remote && !session.sideChat && !session.reviewer
     && !session.tempReviewer && !session.otherCliConfig
@@ -12,6 +14,23 @@ export function wslSessionToolsAllowed(session: SessionToolsPolicy | undefined):
 
 export function canCopyWslSkills(tab: SessionToolsPolicy & Pick<DesktopSessionTab, 'status'>): boolean {
   return wslSessionToolsAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed')
+}
+
+/** The private Linux relay has its own launch binding. Never enable the host HTTP helpers for WSL. */
+export function wslBrowserAllowed(session: SessionToolsPolicy | undefined): boolean {
+  if (!session?.cli) return wslSessionToolsAllowed(session)
+  if (!session.wslDistro || session.remote || session.sideChat || session.reviewer || session.tempReviewer
+    || session.sessionPermissionPreset != null || !OTHER_CLIS.includes(session.cli)) return false
+  const config = session.otherCliConfig
+  if (config === undefined) return true
+  if (!config || typeof config !== 'object' || Array.isArray(config)
+    || config.sandbox === 'read-only' || config.approval === 'plan') return false
+  return ['approval', 'sandbox'].every(key => config[key] === undefined ||
+    AGENT_CLI_SETTINGS[session.cli!].selectors.some(s => s.key === key && s.levels.some(level => level.value === config[key])))
+}
+
+export function wslTerminalAllowed(session: SessionToolsPolicy | undefined): boolean {
+  return wslBrowserAllowed(session) && (!session?.cli || session.otherCliConfig?.approval === 'allow-all')
 }
 
 export function sessionBrowserAllowed(session: SessionToolsPolicy | undefined): boolean {

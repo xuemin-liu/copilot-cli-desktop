@@ -553,12 +553,16 @@ export const RECORDING_PROMPT_MAX_CHARS = 11_500
 const PROMPT_LINE_MAX = 300
 const PROMPT_START_PAGES_MAX = 8
 
-/** The block Add to prompt pastes: whole lines only, within maxChars, always ending with how to read the full JSON. */
-export function recordingPrompt(recording: RecordingExport, labels: boolean, maxLines = 60, maxChars = RECORDING_PROMPT_MAX_CHARS): string {
+/**
+ * The block Add to prompt pastes: whole lines only, within maxChars, always ending with how to read the full JSON.
+ * `mcp`: for a session whose browser tools are an MCP server, as its shell cannot reach the helper.
+ */
+export function recordingPrompt(recording: RecordingExport, labels: boolean, maxLines = 60, maxChars = RECORDING_PROMPT_MAX_CHARS, mcp = false): string {
   const clip = (line: string): string => line.length > PROMPT_LINE_MAX ? `${line.slice(0, PROMPT_LINE_MAX - 1)}…` : line
   const actions = recording.actions.filter(action => action.type !== 'gap' && action.type !== 'unsupported').length
   const header = clip(`[Browser recording] "${recording.name.replace(/"/g, "'")}" ${recording.id}: ${actions} actions over ${formatDuration(recording.durationMs)} across ${recording.pages.length} page${recording.pages.length === 1 ? '' : 's'}${recording.truncated ? ' (truncated)' : ''}`)
-  const footer = `Full JSON: run COPILOT_DESKTOP_BROWSER_HELPER with recording ${recording.id}. Read COPILOT_DESKTOP_BROWSER_GUIDE before replay.`
+  const footer = mcp ? `Full JSON: call session_browser_inspect with command recording and args ["${recording.id}"]. Read its guide command before replay.`
+    : `Full JSON: run COPILOT_DESKTOP_BROWSER_HELPER with recording ${recording.id}. Read COPILOT_DESKTOP_BROWSER_GUIDE before replay.`
   const starts = recording.pages.filter(page => page.url).map(page => clip(`page ${page.id} was at ${page.url} when the recording reached it`))
   const lines = timelineLines(recording, labels).map(clip)
   // Room for the header, the footer and one "… N more" line, each with its line break.

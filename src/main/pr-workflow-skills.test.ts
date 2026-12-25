@@ -301,6 +301,22 @@ test('deliver-pr distinguishes optional and mandatory stops and reports limitati
   assert.match(guide, /In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known/)
 })
 
+test('deliver-pr brings in a moved target by merging it, within the review, and stops on a rewritten one', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
+  const section = guide.replaceAll('\r\n', '\n').split('## When the target branch moves\n')[1]?.split('\n## ')[0] ?? ''
+  assert.match(section, /right before `pr_reviewers_finish` with `approved`, and again immediately before merging/)
+  assert.match(section, /also without a conflict, require the checkpoint to be an ancestor of the live target tip/)
+  assert.match(section, /the merged target tip after each integration/)
+  assert.match(section, /Only if the PR conflicts with the target or the host requires an up-to-date branch/)
+  assert.match(section, /confirm that another review round is available/)
+  assert.match(section, /Never rebase, force-push or commit to the target/)
+  assert.match(section, /git merge --abort.*leave the PR open and ask the person/)
+  assert.match(section, /including a moved base without a conflict/)
+  assert.match(section, /In native Copilot and WSL the delivery authorization is already used/)
+  // Both gates point at it.
+  assert.equal(guide.split('**When the target branch moves**').length - 1, 2)
+})
+
 test('round-limit delivery requires completed minor-only coverage and a fresh merge check', async () => {
   const guide = (name: string) => readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
   const delivery = await guide('deliver-pr')

@@ -50,14 +50,14 @@ function worktreePathArg(value: unknown): string {
   return value
 }
 
-/** A remote's name: printable, not an option, short. The service also requires it to be one of the repository's remotes. */
-function expectedBranchArg(value: unknown): { branch: string; headOid: string } {
-  const entry = value as { branch?: unknown; headOid?: unknown } | null
+function expectedBranchArg(value: unknown): { branch: string; headOid: string; upstream: string | null } {
+  const entry = value as { branch?: unknown; headOid?: unknown; upstream?: unknown } | null
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) throw new Error('Invalid branch')
-  const { branch, headOid } = entry
+  const { branch, headOid, upstream } = entry
   if (typeof branch !== 'string' || branch.length < 1 || branch.length > 255 || [...branch].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)) throw new Error('Invalid branch')
   if (typeof headOid !== 'string' || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(headOid)) throw new Error('Invalid commit')
-  return { branch, headOid }
+  if (upstream !== null && (typeof upstream !== 'string' || upstream.length < 1 || upstream.length > 4_096 || [...upstream].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127))) throw new Error('Invalid upstream')
+  return { branch, headOid, upstream }
 }
 
 /** The current branch (null while detached) and its commit, as the person saw them when they asked for a branch change. */

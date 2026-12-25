@@ -1,0 +1,256 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { GitTrustStore } from './git-trust.js'
+import type { GitOperationResult, GitProjectView, GitRepoStatusView } from './git-types.js'
+import { WslClient } from './wsl-client.js'
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+// Run the real host protocol and bundled worker in Linux, replacing only wsl.exe and the distro lookup.
+test('Linux Git panel sync, publish, amend and switch against a disposable bare remote', {
+  skip: process.platform !== 'linux', timeout: 120_000,
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'desktop-wsl-git-'))
+  const root = join(home, 'project')
+  const peer = join(home, 'peer')
+  const remote = join(home, 'origin.git')
+  const env = { HOME: home, PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1' }
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  t.after(() => rm(home, { recursive: true, force: true }))
+  await mkdir(join(home, '.local/bin'), { recursive: true })
+  await symlink(process.execPath, join(home, '.local/bin/node'))
+  await writeFile(join(home, '.gitconfig'), '[user]\n name = Panel Test\n email = panel@example.test\n')
+  git(home, 'init', '--bare', '-b', 'main', remote)
+  git(home, 'clone', remote, root)
+  const change = async (folder: string, text: string) => writeFile(join(folder, 'file'), text + '\n')
+  await change(root, 'base')
+  git(root, 'add', 'file')
+  git(root, 'commit', '-m', 'base')
+  git(root, 'push', '-u', 'origin', 'main')
+  git(home, 'clone', remote, peer)
+  git(root, 'worktree', 'add', '-b', 'occupied', join(home, 'other'))
+  class LinuxClient extends WslClient {
+    protected override async prepareWorker() {
+      const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
+      const { args } = this.workerLaunch(bundle.length)
+      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env }) }
+    }
+  }
+  const profile = '0123456789abcdef'
+  let idle = true
+  let confirm = async () => true
+  const hookStarted = deferred<void>()
+  const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    notify: (_sender, event, value) => {
+      if (event === 'progress' && (value as { text: string }).text.includes('hook-started')) hookStarted.resolve()
+    },
+    trust: new GitTrustStore(join(home, 'trust.json')),
+    gitHost: { idle: () => idle, confirm: () => confirm() },
+  })
+  t.after(() => client.close())
+  const open = async () => {
+    const view = await client.git(7, 'open', [profile]) as GitProjectView
+    const repo = view.repos.find(item => item.folder === root)
+    assert.ok(repo, JSON.stringify(view))
+    assert.equal(repo.state, 'ready', JSON.stringify(repo))
+    return repo.id
+  }
+  let id = await open()
+  const call = (channel: string, ...args: unknown[]) => client.git(7, channel, [profile, id, ...args])
+  const status = () => call('status') as Promise<GitRepoStatusView>
+  const expected = () => ({ branch: git(root, 'branch', '--show-current'), headOid: git(root, 'rev-parse', 'HEAD') })
+  const write = (channel: string, ...args: unknown[]) => call(channel, ...args) as Promise<GitOperationResult>
+  const success = async (op: Promise<GitOperationResult>) => {
+    const result = await op
+    assert.ok(result.ok, result.message + ' ' + result.output)
+    assert.ok(result.status)
+    return result.status
+  }
+  const branch = (name: string, action = 'switch') => write('branch', action, name, expected())
+  const sync = (action: string, publish: string | null = null) => {
+    if (action === 'fetch') return write('sync', action, null, null)
+    const seen = expected()
+    const upstream = git(root, 'for-each-ref', '--format=%(upstream:short)', 'refs/heads/' + seen.branch) || null
+    return write('sync', action, publish, { ...seen, upstream })
+  }
+  const before = expected()
+  const created = await success(branch('topic', 'create'))
+  assert.equal(created.summary.branch, 'topic')
+  assert.equal(created.summary.upstream, null)
+  await assert.rejects(write('branch', 'switch', 'main', before), /branch changed/i)
+  await change(root, 'staged')
+  git(root, 'add', 'file')
+  await change(root, 'unstaged')
+  assert.equal((await success(sync('fetch'))).staged.length, 1)
+  assert.equal(git(root, 'show', ':file'), 'staged')
+  const other = join(home, 'other.git')
+  git(home, 'init', '--bare', '-b', 'main', other)
+  git(root, 'remote', 'add', 'other', other)
+  const unpublished = { ...expected(), upstream: null }
+  assert.equal((await sync('push')).reason, 'needs-upstream')
+  git(root, 'config', 'branch.topic.remote', 'other')
+  git(root, 'config', 'branch.topic.merge', 'refs/heads/topic')
+  await assert.rejects(write('sync', 'push', null, unpublished), /upstream changed/)
+  await assert.rejects(write('sync', 'push', 'origin', unpublished), /upstream changed/)
+  for (const destination of [remote, other]) assert.equal(git(destination, 'branch', '--list', 'topic'), '')
+  git(root, 'branch', '--unset-upstream')
+  assert.equal((await sync('push')).reason, 'needs-upstream')
+  assert.equal((await success(sync('push', 'origin'))).summary.upstream, 'origin/topic')
+  // Losing the last panel must not kill a running hook or let a new panel write over the commit.
+  const hook = join(root, '.git/hooks/pre-commit')
+  await writeFile(hook, '#!/bin/sh\necho hook-started >&2\nfor i in $(seq 1 200); do\n  test -f "$HOME/continue" && exit 0\n  sleep 0.05\ndone\nexit 1\n', { mode: 0o755 })
+  const staged = await status()
+  const commit = (hash: string | null) => write('commit', 'local', staged.generation, hash, expected())
+  const approval = await commit(null)
+  assert.equal(approval.reason, 'hooks-need-approval')
+  assert.ok(approval.hooksHash)
+  const running = commit(approval.hooksHash)
+  await Promise.race([hookStarted.promise, running.then(result => assert.fail(result.message))])
+  await client.git(7, 'close', [profile])
+  id = await open()
+  await assert.rejects(sync('fetch'), /still working/)
+  await writeFile(join(home, 'continue'), '')
+  const finished = await running
+  assert.ok(finished.ok, finished.message)
+  assert.equal(git(root, 'log', '-1', '--format=%s'), 'local')
+  await rm(hook)
+  const local = await status()
+  const amended = await success(write('amend', 'edited', local.generation, null, expected()))
+  assert.equal(amended.unstaged.length, 1)
+  assert.equal(git(root, 'log', '-1', '--format=%s'), 'edited')
+  const tracked = { ...expected(), upstream: 'origin/topic' }
+  git(root, 'config', 'branch.topic.remote', 'other')
+  await assert.rejects(write('sync', 'push', null, tracked), /upstream changed/)
+  assert.equal(git(other, 'branch', '--list', 'topic'), '')
+  assert.equal(git(remote, 'rev-parse', 'topic'), unpublished.headOid)
+  git(root, 'config', 'branch.topic.remote', 'origin')
+  assert.equal((await success(sync('push'))).summary.ahead, 0)
+  assert.equal(git(remote, 'rev-parse', 'topic'), expected().headOid)
+  assert.equal((await branch('main')).ok, false)
+  assert.equal(await readFile(join(root, 'file'), 'utf8'), 'unstaged\n')
+  await change(root, 'staged')
+  assert.equal((await branch('occupied')).ok, false)
+  assert.equal(expected().branch, 'topic')
+  confirm = async () => { idle = false; return true }
+  assert.equal((await branch('main')).reason, 'agent-working')
+  idle = true
+  const asked = deferred<void>()
+  const decision = deferred<boolean>()
+  confirm = () => { asked.resolve(); return decision.promise }
+  const switching = branch('main')
+  await asked.promise
+  await assert.rejects(sync('fetch'), /still working/)
+  await call('cancel')
+  assert.equal((await switching).reason, 'cancelled')
+  decision.resolve(true)
+  assert.equal(expected().branch, 'topic')
+  const early = branch('early', 'create')
+  const cancelled = assert.rejects(early, /cancel/i)
+  await Promise.all([cancelled, call('cancel')])
+  assert.equal(expected().branch, 'topic')
+  const closing = deferred<void>()
+  confirm = () => { closing.resolve(); return new Promise<boolean>(() => {}) }
+  const abandoned = branch('main')
+  await closing.promise
+  await client.git(7, 'close', [profile])
+  id = await open()
+  assert.equal((await abandoned).reason, 'cancelled')
+  assert.equal(expected().branch, 'topic')
+  confirm = async () => true
+  assert.equal((await success(branch('main'))).summary.branch, 'main')
+
+  const advance = async (text: string) => {
+    await change(peer, text)
+    git(peer, 'commit', '-am', text)
+    git(peer, 'push', 'origin', 'main')
+  }
+  // An ignored file is still the user's data. Both commands must stop before replacing it.
+  await writeFile(join(root, '.git/info/exclude'), '.env\n')
+  await writeFile(join(root, '.env'), 'local only\n')
+  await writeFile(join(peer, '.env'), 'tracked template\n')
+  git(peer, 'add', '.env')
+  await advance('upstream')
+  assert.equal((await success(sync('fetch'))).summary.behind, 1)
+  git(root, 'branch', 'template', 'origin/main')
+  const beforeCollision = expected()
+  for (const attempt of [() => branch('template'), () => sync('pull')]) {
+    const result = await attempt()
+    assert.equal(result.reason, 'local-changes', result.message + ' ' + result.output)
+    assert.match(result.message, /move/i)
+    assert.deepEqual(expected(), beforeCollision)
+    assert.equal(await readFile(join(root, '.env'), 'utf8'), 'local only\n')
+  }
+  await rm(join(root, '.env'))
+  await change(root, 'blocks pull')
+  assert.equal((await sync('pull')).reason, 'local-changes')
+  await change(root, 'base')
+  assert.equal((await success(sync('pull'))).summary.headOid, git(peer, 'rev-parse', 'HEAD'))
+  await advance('remote edit')
+  await change(root, 'local edit')
+  git(root, 'commit', '-am', 'diverge')
+  assert.equal((await sync('push')).reason, 'rejected')
+  assert.equal((await sync('pull')).reason, 'diverged')
+  assert.throws(() => git(root, 'merge', 'origin/main'), /Command failed/)
+  const conflict = await status()
+  assert.equal(conflict.summary.merging, true)
+  assert.deepEqual(conflict.conflicted.map(item => item.path), ['file'])
+  await client.git(7, 'close', [profile])
+  client.close()
+
+  // The fetch refspec only covers main. Publishing another branch sets remote/merge but leaves its upstream unresolved.
+  const single = join(home, 'single')
+  git(home, 'clone', '--single-branch', '--branch', 'main', remote, single)
+  git(single, 'switch', '-c', 'narrow')
+  const narrow = new LinuxClient(profile, { ...client.target, root: single }, {
+    trust: new GitTrustStore(join(home, 'single-trust.json')),
+    gitHost: { idle: () => true, confirm: async () => true },
+  })
+  t.after(() => narrow.close())
+  const view = await narrow.git(7, 'open', [profile]) as GitProjectView
+  const repo = view.repos.find(item => item.folder === single)
+  assert.ok(repo)
+  for (const message of ['first', 'second']) {
+    if (message === 'second') {
+      // This parent has no upstream and has never been published on its own.
+      git(single, 'commit', '--allow-empty', '-m', 'part one')
+      git(single, 'branch', 'part-one')
+    }
+    await change(single, message)
+    git(single, 'commit', '-am', message)
+    const seen = { branch: 'narrow', headOid: git(single, 'rev-parse', 'HEAD'), upstream: null }
+    const publish = (to: string | null): Promise<GitOperationResult> =>
+      narrow.git(7, 'sync', [profile, repo.id, 'push', to, seen]) as Promise<GitOperationResult>
+    const offer = await publish(null)
+    assert.equal(offer.reason, 'needs-upstream')
+    assert.match(offer.message, /cannot determine the upstream/)
+    const published = await success(publish('origin'))
+    assert.equal(published.summary.upstream, null)
+    const checkPublished = async (branch: string, generation: number, headOid = seen.headOid) => {
+      const info = await narrow.git(7, 'head-commit', [profile, repo.id]) as { publishedTo: string[] }
+      assert.deepEqual(info.publishedTo, ['origin/narrow'])
+      const amend = await narrow.git(7, 'amend', [profile, repo.id, 'rewrite', generation, null, { branch, headOid }]) as GitOperationResult
+      assert.equal(amend.reason, 'published', amend.message)
+      assert.equal(git(single, 'rev-parse', 'HEAD'), headOid)
+    }
+    await checkPublished('narrow', published.generation)
+    if (message === 'second') {
+      const next = await success(narrow.git(7, 'branch', [profile, repo.id, 'create', 'next', seen]) as Promise<GitOperationResult>)
+      await checkPublished('next', next.generation)
+      const parent = git(remote, 'rev-parse', 'narrow^')
+      const part = await success(narrow.git(7, 'branch', [profile, repo.id, 'switch', 'part-one', { branch: 'next', headOid: seen.headOid }]) as Promise<GitOperationResult>)
+      assert.equal(part.summary.headOid, parent)
+      await checkPublished('part-one', part.generation, parent)
+    }
+    assert.equal(git(remote, 'rev-parse', 'narrow'), seen.headOid)
+  }
+  await narrow.git(7, 'close', [profile])
+})

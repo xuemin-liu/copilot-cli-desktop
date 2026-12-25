@@ -15,6 +15,8 @@ export interface GitBranchListProps {
   lockedReason: string | null
   newName: string
   commitDraft: string
+  taskTitle: string | null
+  onTaskTitleChange(value: string | null): void
   onNewNameChange(value: string): void
   onCreate(): void
   onSwitch(name: string): void
@@ -23,7 +25,7 @@ export interface GitBranchListProps {
 /** The distance from the upstream, as `↑2 ↓1`, or a note when there is none. */
 export function upstreamLabel(branch: Pick<GitBranchView, 'upstream' | 'ahead' | 'behind' | 'upstreamGone'>): string {
   if (branch.upstreamGone) return 'upstream gone'
-  if (branch.upstream === null) return 'local only'
+  if (branch.upstream === null) return 'no upstream'
   const parts = [(branch.ahead ?? 0) > 0 ? `↑${branch.ahead}` : '', (branch.behind ?? 0) > 0 ? `↓${branch.behind}` : ''].filter(Boolean)
   return parts.length > 0 ? `${branch.upstream} ${parts.join(' ')}` : `${branch.upstream} · in sync`
 }
@@ -31,7 +33,7 @@ export function upstreamLabel(branch: Pick<GitBranchView, 'upstream' | 'ahead' |
 /** The local branches with Switch, and a form that creates a branch at the current commit. */
 export function GitBranchList(props: GitBranchListProps): JSX.Element {
   const { branches, error, locked, newName } = props
-  const [taskTitle, setTaskTitle] = useState<string | null>(null)
+  const { taskTitle, onTaskTitleChange: setTaskTitle } = props
   const [suggestionFailed, setSuggestionFailed] = useState(false)
   const nameInput = useRef<HTMLInputElement>(null)
   const titleInput = useRef<HTMLInputElement>(null)

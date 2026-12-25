@@ -141,10 +141,29 @@ and verify them even on failure unless you asked to keep the changes, and report
 Desktop restores viewport geometry automatically. Application settings require the agent to undo the changes.
 After an interrupted run, check for unverified settings.
 
-### Copilot in a native WSL workspace
+### Native WSL workspaces
 
-Open the web app in **Browser**. In the same Copilot session, ask “Inspect this page and run a UI test.”
-In a regular WSL session with shell access, the CLI receives instructions to run these Linux commands.
+Copilot, Codex, Claude Code and Antigravity sessions in a WSL workspace can inspect the page, run UI tests and
+read recordings you share. Open the web app in **Browser**. In the same session, ask “Inspect this page and run a
+UI test.” Desktop connects each launch separately:
+
+| | Copilot | Codex | Claude Code | Antigravity |
+| --- | --- | --- | --- | --- |
+| How the CLI reaches the browser | Shell helper | `session_browser_inspect`, `session_browser_control` and `session_browser_test` tools | Shell helper | Shell helper |
+| How it learns about it | Session instructions | Tool descriptions | Ask it to read `$COPILOT_DESKTOP_BROWSER_GUIDE` | Ask it to read `$COPILOT_DESKTOP_BROWSER_GUIDE` |
+| Launches without browser access | Read-only, remote, side chat, reviewer | Read-only sandbox, remote, side chat, reviewer | Plan mode, remote, side chat, reviewer | Plan mode, remote, side chat, reviewer |
+| Unsupported | | A Codex version that refuses the MCP server for the launch | Claude Code’s shell sandbox (`/sandbox`) | The `--sandbox` option |
+
+The CLI’s own approval rules still decide whether a shell command or tool call may run. For terminals see
+[Native WSL workspaces](workspace-terminals.md#native-wsl-workspaces).
+
+Codex’s Linux shell sandbox blocks the private socket that the shell helper needs. Desktop therefore starts a
+small MCP server with each Codex launch, through command-line options. It changes no Codex settings file. The server
+relays only these browser commands and `session_terminal`. It runs no commands and reads no project files or
+environment variables, so a test plan is passed inline and cannot use `valueFromEnv` or `compareScreenshot`. If Codex
+refuses the server, the header shows **Shell only** and the shell helper works only where Codex’s sandbox allows it.
+
+The other CLIs run these Linux commands.
 
 ```sh
 cat "$COPILOT_DESKTOP_BROWSER_GUIDE"
@@ -157,10 +176,17 @@ sh "$COPILOT_DESKTOP_BROWSER_HELPER" test /tmp/plan.json
 Use the page ID from `tabs`. Desktop runs the test against the actual browser and applies the same visibility,
 origin and interaction checks as for local sessions. Show the page for screenshots. Keep plans and PNG baselines
 on native Linux storage. The helper creates the report and images there and refuses to overwrite files.
-Recording sharing and **Add to prompt** are unavailable in WSL.
+
+**Add to prompt** pastes page elements, console errors and recordings into the prompt of the session in front, without
+sending them. Screenshots cannot be attached in WSL. A shared recording can be read only by the CLI process whose prompt
+received it, also after its pages are closed. If the session restarts before you share it, add it again.
 
 Select **WSL · distribution** in the header for help. If disconnected, restart the session after updating Desktop.
-If restricted, start a regular Copilot session with shell access. Use the conversation Desktop launched.
+If restricted, start a regular session: Copilot with shell access, Codex with a writable sandbox, Claude Code or
+Antigravity outside plan mode. Access belongs to one launch, distribution and folder. Restarting or disconnecting ends it.
+Copilot access also ends when the CLI changes conversation. For the other CLIs it ends when Desktop
+sees the conversation change. A `/clear`, `/resume` or permission change that Desktop does not see keeps the access, so restart
+the session to be sure.
 The helper directory, instructions, state and private socket under `/tmp` are temporary for each launch.
 The Linux account is the trust boundary. Keep state private. The helper needs no Windows token or network listener.
 
