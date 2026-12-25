@@ -383,6 +383,26 @@ test('initial no-lock delivery requires a deterministic untouched launch and fre
   } finally { await Promise.all(sessions.map(session => session.stop())); await rm(home, { recursive: true, force: true }) }
 })
 
+test('concurrent stops join the cancellation of an in-flight terminal launch', async () => {
+  let release!: () => void
+  const gone = new Promise<void>(resolve => { release = resolve })
+  const session = new PtySession({ file: 'shell', args: [], cwd: '.', spawnPty: async (_, __, options) => {
+    await gone
+    options.signal!.throwIfAborted()
+    return new FakePty()
+  } })
+  const start = assert.rejects(session.start(), /abort/i)
+  const stop = session.stop()
+  assert.equal(session.stop(), stop)
+  let finished = false
+  void stop.then(() => { finished = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  release()
+  await Promise.all([stop, start])
+  assert.equal(session.status, 'completed')
+})
+
 test('closing a session aborts a pending worktree preparation before a PTY starts', async () => {
   let preparing!: () => void
   const begun = new Promise<void>(resolve => { preparing = resolve })

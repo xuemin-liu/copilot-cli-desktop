@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -68,7 +69,8 @@ try {
         var dir = fs.GetParentFolderName(WScript.ScriptFullName);
         fs.CreateTextFile(fs.BuildPath(dir, 'started')).Close();
         while (!fs.FileExists(fs.BuildPath(dir, 'check'))) WScript.Sleep(50);
-        fs.CreateTextFile(fs.BuildPath(dir, 'survived')).Close();
+        fs.CreateTextFile(fs.BuildPath(dir, 'done')).Close();
+        fs.MoveFile(fs.BuildPath(dir, 'done'), fs.BuildPath(dir, 'survived'));
       `)
       terminal.write(`start "" "${windowsSystemExecutable('wscript.exe')}" //B //T:35 "${script}"\r`)
       await waitFor(() => existsSync(join(gui!, 'started')), 'GUI child did not start')
@@ -109,5 +111,5 @@ try {
 } finally {
   if (child && alive(child)) process.kill(child)
   if ('dispose' in terminal) terminal.dispose?.()
-  if (gui) rmSync(gui, { recursive: true, force: true, maxRetries: 3 })
+  if (gui) await rm(gui, { recursive: true, force: true, maxRetries: 8 })
 }

@@ -33,6 +33,7 @@ export async function spawnMyTerminal(spawn: SpawnPtyFn, file: string, args: str
   const native = manager.processes.get(id)?.proc
   return {
     pid: native?.pid,
+    closed: native?.closed,
     onData(listener) { dataListener = listener; for (const data of buffered.splice(0)) listener(data) },
     onExit(listener) { exitListener = listener; if (exit) listener(exit) },
     write(data) { manager.write(id, data) },

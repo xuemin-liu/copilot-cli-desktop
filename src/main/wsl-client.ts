@@ -41,13 +41,16 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'rule-worktree'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'rule-worktree'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
 /** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
 function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
+  if (request.op === 'change-pack' || request.op === 'change-plugin') {
+    return new Error(`WSL ${ending}. The result is unknown. Check the Linux installation before trying again.`)
+  }
   if (request.op === 'pull-publish') return new Error('Linux reviewer publication was interrupted. Inspect the PR before retrying.')
   if (request.op.startsWith('attachment-')) return new Error('The attachment transfer was interrupted. Select the files again.')
   if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
@@ -67,6 +70,7 @@ function isRead(request: WslRequest): boolean {
 
 /** Changes in Linux. Losing one leaves its outcome unknown. */
 function isWrite(request: WslRequest): boolean {
+  if (request.op === 'change-pack' || request.op === 'change-plugin') return true
   if (request.op === 'attachment-stage' || request.op === 'attachment-remove') return true
   return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
@@ -484,7 +488,9 @@ export class WslClient {
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
     }, request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
-      : request.op === 'switch-create' ? 180_000 : writing ? 660_000 : 90_000)
+      : request.op === 'change-plugin' ? 240_000
+      : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' ? 180_000
+      : writing ? 660_000 : 90_000)
   }
 
   private armIdle(): void {

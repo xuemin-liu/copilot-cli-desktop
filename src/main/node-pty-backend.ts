@@ -1,6 +1,8 @@
 import type { PtyLike, SpawnOptions } from './pty-backend.js'
 import { signalProcessGroup, startProcessWatchdog } from './process-tree.js'
 import { prepareSessionWorktree } from './session-worktree-launch.js'
+import { windowsDesktop } from './background-exec.js'
+import { spawnWindowsPty } from './windows-pty.js'
 
 /**
  * Describe the renderer that actually consumes this PTY's output instead of
@@ -34,11 +36,12 @@ export function embeddedTerminalEnvironment(environment: NodeJS.ProcessEnv): Nod
  * called.
  */
 export async function spawnNodePty(file: string, args: string[], options: SpawnOptions, initialArgs?: () => string[]): Promise<PtyLike> {
-  const pty = await import('node-pty')
+  const pty = windowsDesktop ? undefined : await import('node-pty')
   const prepared = await prepareSessionWorktree(args, options)
   args = prepared.args
   options = prepared.options
   options.signal?.throwIfAborted()
+  if (!pty) return spawnWindowsPty(file, args, { ...options, env: embeddedTerminalEnvironment(options.env) }, initialArgs)
   const child = pty.spawn(file, initialArgs ? [...args, ...initialArgs()] : args, {
     cwd: options.cwd,
     env: embeddedTerminalEnvironment(options.env) as { [key: string]: string },

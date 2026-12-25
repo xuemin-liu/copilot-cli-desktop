@@ -1680,12 +1680,20 @@ export class GitService {
         }, async () => {
           // A confirmation window can stay open for a long time, and a lock wait for seconds: before every attempt it must still be the
           // branch, at the commit, that was confirmed, and (for a switch) no session may have started working meanwhile.
-          await this.requireGate(project, repo, runtime, signal)
-          const headRef = await read(headRefArgs())
-          const head = headRef === null ? null : headRef.startsWith('refs/heads/') ? headRef.slice('refs/heads/'.length) : headRef
-          if (moved(head, await read(['rev-parse', 'HEAD']))) throw new GitStaleError('The branch changed while you were deciding. Nothing was switched. Check it, then try again.')
-          const working = kind === 'switch' ? await this.options.sessionActivity?.(profileId) : undefined
-          if (working?.busy) throw new WriteRefused(refused('agent-working', `${working.detail}. Switching branches rewrites files under it. Wait for it to finish, then switch.`))
+          // A lock retry re-enters preflight after the first Git command has already started.
+          // An aborted check says nothing about availability, HEAD or session activity.
+          if (signal.aborted) throw new GitCancelledError()
+          try {
+            await this.requireGate(project, repo, runtime, signal)
+            const headRef = await read(headRefArgs())
+            const head = headRef === null ? null : headRef.startsWith('refs/heads/') ? headRef.slice('refs/heads/'.length) : headRef
+            if (moved(head, await read(['rev-parse', 'HEAD']))) throw new GitStaleError('The branch changed while you were deciding. Nothing was switched. Check it, then try again.')
+            const working = kind === 'switch' ? await this.options.sessionActivity?.(profileId) : undefined
+            if (working?.busy) throw new WriteRefused(refused('agent-working', `${working.detail}. Switching branches rewrites files under it. Wait for it to finish, then switch.`))
+          } catch (error) {
+            if (signal.aborted) throw new GitCancelledError()
+            throw error
+          }
         })
       } catch (error) {
         if (error instanceof WriteRefused) return error.result
