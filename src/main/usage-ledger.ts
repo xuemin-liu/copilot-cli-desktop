@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readdirSync, lstatSync, statSync, unlinkSync, wr
 import { basename, dirname, join, resolve } from 'node:path'
 import { emptyUsage, type UsageCounts, type UsageGroup, type UsageReport, type UsageScope, type UsageFlushResult } from './usage-types.js'
 import type { UsageCursor, UsagePage } from './wsl-usage.js'
-import type { WslDistribution } from './wsl-location.js'
+import { validDistribution, type WslDistribution } from './wsl-location.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { renameWithRetry, retryFileOperationSync } from './atomic-file.js'
 
@@ -274,6 +274,7 @@ export class UsageLedger {
           input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, reasoning: row.reasoning })
       }
       this.setMeta('wslProgress:' + guid, JSON.stringify(page.next))
+      this.setMeta('lastCollected', new Date().toISOString())
     })
   }
 
@@ -282,7 +283,7 @@ export class UsageLedger {
     this.setMeta('sourcePath', join(home, 'session-store.db'))
     let successful = false
     try { this.importRequests(join(home, 'session-store.db')); successful = true }
-    catch (error) { this.warnings.push(`Request collection: ${String(error)}`) }
+    catch (error) { this.warnings.push(`Host request collection: ${String(error)}`) }
     const root = join(home, 'session-state')
     if (existsSync(root)) {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
@@ -509,7 +510,8 @@ export class UsageLedger {
         this.transaction(() => {
           for (const row of source.prepare('SELECT payload FROM samples').iterate()) {
             const sample = JSON.parse(String(row.payload)) as Sample
-            if (!['request', 'shutdown'].includes(sample.kind) || typeof sample.key !== 'string' || typeof sample.session !== 'string' || typeof sample.model !== 'string') throw new Error('Invalid backup usage record')
+            if (!['request', 'shutdown'].includes(sample.kind) || typeof sample.key !== 'string' || typeof sample.session !== 'string' || typeof sample.model !== 'string' ||
+              (sample.distribution !== undefined && !validDistribution(sample.distribution))) throw new Error('Invalid backup usage record')
             timestamp(sample.at)
             if (sample.start !== null) timestamp(sample.start)
             for (const key of COUNT_KEYS) number(sample[key])

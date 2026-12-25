@@ -178,6 +178,19 @@ test('failed backup validation rolls back the entire merge', () => fixture(async
   assert.equal(ledger.report('2026-09').models[0]?.requests, 1)
 }))
 
+test('a backup with incomplete distribution metadata is rejected before it can break the month', () => fixture(async ({ ledger, root, home, request }) => {
+  request(); await ledger.collect(home)
+  for (const [index, distribution] of [{ name: 'Ubuntu' }, null, { name: 'Ubuntu', guid: 7 }].entries()) {
+    const backup = join(root, `bad-distribution-${index}.sqlite`); ledger.exportTo(backup)
+    const db = new DatabaseSync(backup)
+    const sample = JSON.parse(String(db.prepare('SELECT payload FROM samples').get()!.payload)) as Record<string, unknown>
+    db.prepare('INSERT INTO samples VALUES (?,?)').run('bad', JSON.stringify({ ...sample, key: 'bad', distribution }))
+    db.close()
+    assert.throws(() => ledger.restoreFrom(backup), /Invalid backup usage record/)
+  }
+  assert.equal(ledger.report('2026-09').models[0]?.requests, 1)
+}))
+
 test('a full destination disk leaves previously committed usage intact', () => fixture(async ({ ledger, home, request, source }) => {
   request(); await ledger.collect(home)
   // SQLite's real page limit simulates SQLITE_FULL without filling the host drive.

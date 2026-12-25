@@ -97,7 +97,10 @@ test('last short-lived PTY drains a request written after polling through the re
   other()
   await service.drain()
   assert.equal(sessions.size, 0)
-  assert.equal((await worker.report('2026-09', 'app', 'UTC')).totals.input, 10)
+  const report = await worker.report('2026-09', 'app', 'UTC')
+  assert.equal(report.totals.input, 10)
+  assert.ok(report.lastCollected)
+  assert.ok(report.warnings.some(w => w.startsWith('Host request collection:')))
   disconnect()
   const before = reads
   await service.collectAll()
@@ -141,4 +144,32 @@ test('same-home switch invalidates an in-flight probe and old root results canno
     service.setEnabled(false)
     assert.deepEqual(service.entries(), [])
   } finally { stop(); stopNext(); stopOther() }
+})
+
+test('a stalled distribution gets one bounded drain across simultaneous tab exits and late replies are ignored', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { path, cleanup, add } = fixture()
+  t.after(cleanup)
+  add()
+  let calls = 0, writes = 0
+  let unblock!: () => void
+  const blocked = new Promise<void>(resolve => { unblock = resolve })
+  const { client } = channel(ubuntu, async () => {
+    calls++
+    await blocked
+    return readUsagePage(path, null)
+  })
+  const service = new WslTelemetry(() => ({
+    associate: () => {}, wslCursor: async () => null, importWsl: async () => { writes++ },
+  }), () => {})
+  const stops = Array.from({ length: 11 }, (_, i) => service.attach(String(i), client, 'copilot', id))
+  await tick()
+  for (const stop of stops) stop()
+  const drain = service.drain()
+  t.mock.timers.tick(4100)
+  await drain
+  unblock()
+  await tick()
+  assert.equal(calls, 1)
+  assert.equal(writes, 0)
 })

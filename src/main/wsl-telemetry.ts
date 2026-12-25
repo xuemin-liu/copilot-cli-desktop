@@ -4,6 +4,7 @@ import type { UsageService } from './usage-service.js'
 import type { WslClient } from './wsl-client.js'
 import type { WslDistribution } from './wsl-location.js'
 import { validUsagePage } from './wsl-usage.js'
+import { withShutdownDeadline } from './shutdown-deadline.js'
 
 type Channel = Pick<WslClient, 'target' | 'started' | 'call' | 'retainSession'>
 type Ledger = Pick<UsageService, 'wslCursor' | 'importWsl' | 'associate'>
@@ -34,7 +35,7 @@ function validSnapshot(value: CliQuotaSnapshot, cli: SessionCli): boolean {
 /** All sources come from successful PTYs. There is deliberately no connection factory here. */
 export class WslTelemetry {
   private readonly live = new Set<LiveSession>()
-  private readonly pending = new Map<string, Promise<void>>()
+  private readonly pending = new Map<string, { next: Channel | undefined; work: Promise<void> }>()
   private readonly coverage = new Map<string, string>()
   private readonly quotas = new Map<string, Observation>()
   private timer?: NodeJS.Timeout
@@ -73,33 +74,60 @@ export class WslTelemetry {
   }
 
   private collect(client: Channel): Promise<void> {
-    const { guid, name } = client.target
-    const ledger = this.ledger()
-    if (!ledger) return Promise.resolve()
-    // A final read queues behind an in-flight poll, which could predate the last request.
-    const work = (this.pending.get(guid) ?? Promise.resolve()).then(async () => {
-      let cursor = await ledger.wslCursor(guid)
-      for (let i = 0; i < 8; i++) {
-        if (!client.started) throw new Error()
-        const page = await client.call({ op: 'usage', cursor })
-        if (!page || !validUsagePage(page, cursor)) throw new Error()
-        if (page.reset || page.next.id !== cursor?.id) await ledger.importWsl({ guid, name }, cursor, page)
-        cursor = page.next
-        if (!page.more) {
-          this.coverage.set(guid, cursor.skipped ? cursor.skipped + ' invalid request records skipped.'
-            : cursor.id ? 'Direct Copilot requests only. Shutdown history excluded.' : 'No Copilot requests reported yet.')
-          return
+    const { guid } = client.target
+    const active = this.pending.get(guid)
+    if (active) {
+      // One follow-up captures writes made during the current scan, regardless of tab count.
+      active.next = client
+      return active.work
+    }
+    const job = { next: client as Channel | undefined, work: Promise.resolve() }
+    const current = () => this.pending.get(guid) === job
+    this.pending.set(guid, job)
+    job.work = Promise.resolve().then(async () => {
+      while (current() && job.next) {
+        const channel = job.next
+        job.next = undefined
+        try { await this.scan(channel, current) }
+        catch {
+          if (current()) this.coverage.set(guid, 'Request data unavailable or unsupported. Saved usage retained.')
         }
       }
-      this.coverage.set(guid, 'Import incomplete. More requests remain.')
-    }).catch(() => {
-      this.coverage.set(guid, 'Request data unavailable or unsupported. Saved usage retained.')
-    }).finally(() => { if (this.pending.get(guid) === work) this.pending.delete(guid) })
-    this.pending.set(guid, work)
-    return work
+      if (current()) this.pending.delete(guid)
+    })
+    return job.work
   }
 
-  async drain(): Promise<void> { await Promise.all(this.pending.values()) }
+  private async scan(client: Channel, current: () => boolean): Promise<void> {
+    const { guid, name } = client.target
+    const ledger = this.ledger()
+    if (!ledger) return
+    let cursor = await ledger.wslCursor(guid)
+    for (let i = 0; i < 8; i++) {
+      if (!current() || !client.started) throw new Error()
+      const page = await client.call({ op: 'usage', cursor })
+      if (!current() || !page || !validUsagePage(page, cursor)) throw new Error()
+      await ledger.importWsl({ guid, name }, cursor, page)
+      if (!current()) return
+      cursor = page.next
+      if (!page.more) {
+        this.coverage.set(guid, cursor.skipped ? cursor.skipped + ' invalid request records skipped.'
+          : cursor.id ? 'Direct Copilot requests only. Shutdown history excluded.' : 'No Copilot requests reported yet.')
+        return
+      }
+    }
+    this.coverage.set(guid, 'Import incomplete. More requests remain.')
+  }
+
+  async drain(): Promise<void> {
+    // Leave the rest of the shutdown budget for reviewer cleanup and the ledger flush.
+    // Already submitted transactions stay ordered before flush. Drop late Linux replies.
+    try { await withShutdownDeadline(Promise.all([...this.pending.values()].map(job => job.work)), 4000) }
+    catch {
+      for (const guid of this.pending.keys()) this.coverage.set(guid, 'Final scan timed out. Saved usage may be incomplete.')
+      this.pending.clear()
+    }
+  }
 
   warnings(distributions: WslDistribution[]): string[] {
     return [...new Map(distributions.map(({ guid, name }) => {
