@@ -14,6 +14,21 @@ function entry(title: string): ClosedDesktopSession {
   }
 }
 
+test('a Windows history row with a WSL share stays readable alongside later closes', { skip: process.platform !== 'win32' }, () => {
+  const archive = readDesktopSessionArchive(undefined, readRestoredTabs)
+  for (const path of [String.raw`\\wsl.localhost\Ubuntu\home\u\repo`, String.raw`\\wsl$\Ubuntu\home\u\repo`]) {
+    const host = { ...entry('Windows CLI'), cwd: path }
+    recordDesktopSessionClose(archive, host)
+    archive.summaries[host.id] = 'Host note'
+  }
+  const restored = readDesktopSessionArchive(archive, readRestoredTabs)
+  recordDesktopSessionClose(restored, entry('Next session'))
+  const saved = readDesktopSessionArchive(restored, readRestoredTabs)
+  assert.equal(saved.closed.length, 3)
+  assert.ok(saved.closed.every(row => !row.wsl))
+  assert.deepEqual(saved.summaries, archive.summaries)
+})
+
 test('WSL history round trips by registration, CLI and ID, preserving Linux worktrees and separate summaries', () => {
   const native = randomUUID()
   const worktree = { path: '/home/u/Feature', name: 'Feature', branch: 'one' }

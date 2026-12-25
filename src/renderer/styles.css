@@ -883,6 +883,17 @@ button:disabled {
   background: rgb(4 6 10 / 72%);
 }
 
+.wsl-files { border: 0; padding: 0; background: transparent; color: inherit; max-height: 90vh; }
+.wsl-files::backdrop { background: #0008; }
+.wsl-files .input-dialog { width: min(580px, 90vw); max-height: 86vh; overflow: auto; overflow-wrap: anywhere; }
+.wsl-files p { margin: 4px 0; line-height: 1.5; }
+.wsl-files bdi { white-space: break-spaces; }
+.wsl-choice, .wsl-attach { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wsl-choice button { flex-shrink: 0; }
+.wsl-list { max-height: 180px; overflow: auto; border: 1px solid #475568; }
+.wsl-list button { display: block; width: 100%; text-align: left; white-space: normal; }
+.wsl-choice code { font-size: 11px; color: #a5b1c3; }
+
 .input-dialog {
   width: min(430px, 100%);
   padding: 20px;
@@ -2437,7 +2448,51 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .desktop-control-evidence .desktop-control-log { max-height: 176px; }
 .desktop-control-preview { display: grid; gap: 3px; margin: 0; color: #9ca4b3; min-width: 0; }
 .desktop-control-preview img { display: block; width: 100%; max-height: 160px; object-fit: contain; object-position: left; }
-.needs-you, .workflow-automations { flex: 0 0 auto; max-height: 30vh; overflow: auto; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+/* Keep headings in place while their bodies scroll. If even the minimum
+   panel heights won't fit, scroll the group to reach the other sections. */
+.sidebar:not(.sidebar-collapsed) .sidebar-workflows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 0 1 auto;
+  max-height: 45vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.sidebar:not(.sidebar-collapsed) .workspace-list { min-height: 56px; }
+.sidebar-workflows > details, .sidebar-workflows > section {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid #2b2e35;
+}
+.sidebar-workflows > details[open], .sidebar-workflows > section:has(.needs-you-list) {
+  min-height: 88px;
+  max-height: min(30vh, 320px);
+}
+.sidebar-workflows > section:has([role=status]) { display: block; min-height: auto; max-height: none; }
+.sidebar-workflows > section > [role=status] { margin: 4px 8px; }
+.sidebar-workflows > details::details-content, .needs-you .needs-you-list {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding-inline: 8px;
+  overflow-wrap: anywhere;
+}
+.sidebar-workflows > section:has([role=status]) .needs-you-list { min-height: 50px; max-height: 16vh; }
+@media (max-height: 400px) {
+  .sidebar:not(.sidebar-collapsed) { padding-block: 2px; }
+  .sidebar-brand { height: 28px; }
+  .sidebar-search { min-height: 24px; margin-block: 1px; }
+  .sidebar-access { padding-block: 0; margin-bottom: 0; }
+  .sidebar-settings { min-height: 26px; }
+}
+.sidebar-workflows > details > summary, .needs-you-heading {
+  flex: none;
+  padding: 6px 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sidebar-workflows > details > summary:hover, .needs-you-heading:hover { background: #2b2e35; }
+.automation-history > li { border-top: 1px solid #343843; padding-top: 8px; }
+.automation-history summary { cursor: pointer; }
 .workflow-automations ul { list-style: none; margin: 4px 0; padding: 0; }
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
@@ -2470,7 +2525,11 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   opacity: 1;
 }
 .workflow-review-run { overflow-wrap: anywhere; }
-.needs-you-heading { width: 100%; text-align: left; font-weight: 600; }
+.needs-you-heading { width: 100%; text-align: left; background: transparent; border: 0; border-radius: 0; }
+.needs-you-heading::before { content: '▶'; display: inline-block; width: 14px; font-size: 10px; }
+.needs-you-heading[aria-expanded="true"]::before { content: '▼'; }
+.needs-you-list li + li { margin-top: 3px; }
+.needs-you-list strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .needs-you ul { list-style: none; margin: 4px 0; padding: 0; }
 .needs-you li button { width: 100%; text-align: left; padding: 6px; border-radius: 4px; }
 .needs-you strong, .needs-you span { display: block; overflow-wrap: anywhere; }
@@ -2979,7 +3038,8 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   justify-content: space-between;
   gap: 8px;
 }
-.project-schedules-button { flex: none; padding: 7px 10px; border-radius: 0; border-bottom: 1px solid var(--border); }
+.project-schedules-button { padding: 6px 8px; border: 0; border-radius: 0; border-bottom: 1px solid #2b2e35; background: transparent; font-weight: 600; }
+.project-schedules-button span { font-weight: 400; }
 .project-schedules-button span, .project-schedules header span { color: #bac4d2; font-size: 12px; }
 .project-schedules article { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 14px; }
 .project-schedules header { margin-bottom: 8px; }

@@ -14,6 +14,7 @@ import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { validSnapshot, type WslSession } from './wsl-protocol.js'
 import { readWslSkillBundle } from './wsl-skills.js'
+import { sessionAttachments } from './wsl-attachments.js'
 import { PR_WORKFLOW_SKILL_NAMES } from './bundled-skills.js'
 
 /** Where a discovery finds its workspace connection. Only `current` may start one. */
@@ -171,12 +172,24 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
   }
 }
 
+/**
+ * A new session that a rule starts. Unlike `checkSwitch`, which belongs to a conversation moved here from another CLI, it
+ * resumes nothing. It is not kept with the session, so a restarted tab never gets the prompt again.
+ */
+export interface WslRuleLaunch {
+  /** The last look at the Linux folder, after everything else the start waits for. */
+  guard(root: string): Promise<void>
+  /** Called once, in the same turn as the spawn. It throws when the start is no longer allowed. */
+  initialArgs(program: string): string[]
+}
+
 export const wslLaunchIds = new WeakMap<PtySession, string>()
 
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
-  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined) {
+  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch) {
   const { cli } = request
+  if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
   const restricted = cli === 'copilot' && request.preset === 'read-only'
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
   const command = await client.call({ op: 'launch', session: request, ...(skills ? { skills } : {}) })
@@ -198,6 +211,9 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const tools = workflows?.tools
   const wslSkills = tools && Array.isArray(workflows.installed)
     ? PR_WORKFLOW_SKILL_NAMES.filter(name => workflows.installed.includes(name)) : []
+  // Checked before the worktree was made. Without the skill, the prompt would be an ordinary message.
+  if (rule && !wslSkills.includes('review-pr')) throw new Error('The review-pr skill is unavailable in this WSL distribution.')
+  const spawnArgs = rule && (() => rule.initialArgs(command.program))
   const launchId = randomUUID()
   const launch = wslLaunch(client.target, command.program, command.args, undefined, tools, undefined, launchId)
   await checkDistribution(client.target)
@@ -211,10 +227,17 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     // Replace the merged host env at the final boundary, including for restarts.
     spawnPty: async (file, args, options) => {
       const isolated = { ...options, env: launch.env }
+      const spawn = async () => {
+        const pty = await spawnNodePty(file, args, isolated, spawnArgs)
+        // A tab can drop its event listeners before the underlying PTY exits.
+        pty.onExit(() => sessionAttachments.get(session)?.close())
+        return pty
+      }
       if (restricted || (cli === 'copilot' && !command.sessionId)) {
         if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)
-        return spawnNodePty(file, args, isolated)
+        await rule?.guard(client.target.root)
+        return spawn()
       }
       // Restart prepares twice. Only here has the previous process finished flushing its session log.
       const relays: WslClient[] = []
@@ -254,7 +277,9 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir, launchId).args
         if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)
-        const pty = await spawnNodePty(file, args, isolated)
+        await rule?.guard(client.target.root)
+        options.signal?.throwIfAborted()
+        const pty = await spawn()
         pty.onExit(stop)
         return pty
       } catch (error) { stop(); throw error }

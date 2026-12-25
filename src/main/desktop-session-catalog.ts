@@ -1,5 +1,5 @@
 import { readCollections, resolveMembers, type SessionCollection } from './session-collections.js'
-import { isWslShare, readWslLocation, validLinuxRoot, type WslLocation } from './wsl-location.js'
+import { readWslLocation, validLinuxRoot, type WslLocation } from './wsl-location.js'
 import { isAbsolute } from 'node:path'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
@@ -89,8 +89,7 @@ function object(value: unknown): Record<string, unknown> | null {
 }
 
 function validPath(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 4096 && isAbsolute(value) && !isWslShare(value)
-    && (process.platform !== 'win32' || /^[a-z]:[\\/]|^[\\/]{2}/i.test(value))
+  return typeof value === 'string' && value.length <= 4096 && isAbsolute(value)
 }
 
 /** Refuse to overwrite an archive we cannot interpret. Other Desktop settings can still be written. */

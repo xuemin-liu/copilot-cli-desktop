@@ -46,7 +46,8 @@ export async function spawnNodePty(file: string, args: string[], options: SpawnO
     rows: options.rows,
     name: 'xterm-256color',
   })
-  // A terminal session leads its own process group, so the watchdog's group kill reaches everything it started.
+  // The Windows job protects against owner crashes. Normal close must only stop
+  // console clients, leaving independent GUI descendants running.
   const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
   let exited = false
   child.onExit(() => {

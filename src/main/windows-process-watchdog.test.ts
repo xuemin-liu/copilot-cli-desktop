@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { enrollDescendants, startWindowsProcessWatchdog } from './windows-process-watchdog.js'
 
 test('invalid process IDs are rejected before opening a process', () => {
@@ -96,6 +96,52 @@ for (const release of [false, true]) {
       }
     })
 }
+
+/** Run a script that enrolls processes in an owner of its own, since a failure is reported only once per process. */
+async function watchdogFailures(t: TestContext, script: string): Promise<string[]> {
+  const owner = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { spawn } from 'node:child_process'
+    import { once } from 'node:events'
+    import { configureWindowsProcessWatchdogReporter, startWindowsProcessWatchdog, windowsProcessInventory } from ${JSON.stringify(new URL('./windows-process-watchdog.js', import.meta.url).href)}
+    const failures = []
+    configureWindowsProcessWatchdogReporter(message => failures.push(message))
+    const sleeper = 'setInterval(() => {}, 30000)'
+    // Freeing this memory keeps a killed child exiting for long enough to be found in that state.
+    const holder = 'globalThis.held = Buffer.alloc(256 * 1024 * 1024, 1); process.once("disconnect", () => process.exit()); process.send(0); ' + sleeper
+    const root = spawn(process.execPath, ['-e', \`
+      const child = require('node:child_process').spawn(process.execPath, ['-e', \${JSON.stringify(holder)}], { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+      child.once('message', () => process.send(child.pid))
+      \${sleeper}
+    \`], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+    const [child] = await once(root, 'message')
+    windowsProcessInventory() // Load the native library now: a killed process may be gone by the time it has loaded.
+    const kill = pid => { try { process.kill(pid) } catch { /* already exited */ } }
+    try { ${script} } finally { kill(child); root.kill() }
+    process.send(failures, () => process.exit())
+  `], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  t.after(() => owner.kill())
+  const [failures] = await once(owner, 'message') as [string[]]
+  return failures
+}
+
+// Windows refuses to add a terminated process to a job before it signals that process as exited.
+for (const [name, script] of [
+  ['descendant', 'kill(child); startWindowsProcessWatchdog(root.pid)'],
+  ['root', 'root.kill(); startWindowsProcessWatchdog(root.pid)'],
+] as const) {
+  test(`a ${name} that is already exiting is not reported as a watchdog failure`,
+    { skip: process.platform !== 'win32', timeout: 60000 }, async t => {
+      assert.deepEqual(await watchdogFailures(t, script), [])
+    })
+}
+
+test('a running descendant that cannot join the job is still reported',
+  { skip: process.platform !== 'win32', timeout: 60000 }, async t => {
+    // The child's own job cannot nest with a job that already holds its parent.
+    const failures = await watchdogFailures(t, 'startWindowsProcessWatchdog(child); startWindowsProcessWatchdog(root.pid)')
+    assert.equal(failures.length, 1)
+    assert.match(failures[0]!, /Could not assign descendant \d+ \(5\)/)
+  })
 
 test('abrupt owner death kills the tracked Windows tree and preserves a released child',
   { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
