@@ -479,6 +479,16 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
     assert.match(multiDocMainHtml, />Close session</)
 
+    // Text that was held back from a session is shown over its terminal in a window of its own too.
+    for (const multipleDocuments of [false, true]) {
+      const html = (unsentInput?: number) => renderToStaticMarkup(
+        <SessionWindow tab={unsentInput === undefined ? tab : { ...tab, unsentInput }} tabs={[tab]} multipleDocuments={multipleDocuments}
+          error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />,
+      )
+      assert.match(html(1), /aria-label="Text that was not sent"[\s\S]*data-terminal-for="tab-main"/)
+      assert.doesNotMatch(html(), /Text that was not sent/)
+    }
+
     const multiDocSideHtml = renderToStaticMarkup(
       <SessionWindow
         tab={side}
