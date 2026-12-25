@@ -436,6 +436,7 @@ export interface DesktopState {
   error: string | null
   /** The new-session dialog's default: new sessions keep their own Local Overrides (Settings → Session browser). */
   newSessionPrivateOverrides?: boolean
+  reopenShortcut?: import('./desktop-config.js').ReopenShortcut
   /** Review meetings between sessions, open ones and recently closed ones. Runtime-only. */
   meetings?: MeetingView[]
   sessionChats?: SessionChatView[]

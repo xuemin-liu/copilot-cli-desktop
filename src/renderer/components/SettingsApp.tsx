@@ -1401,7 +1401,7 @@ export function SettingsApp(): JSX.Element | null {
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
       'prVerificationMode' |
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1512,6 +1512,17 @@ export function SettingsApp(): JSX.Element | null {
             onChange={(event) => updatePreference({ globalShortcutEnabled: event.target.checked })}
           />
           Register {snapshot.globalShortcutAccelerator} to show/hide the window
+        </label>
+        <label className="settings-row">
+          Reopen last closed session
+          <select value={snapshot.reopenShortcut} onChange={event => {
+            const key = event.target.value
+            if (key === 't' || key === 'j' || key === 'off') updatePreference({ reopenShortcut: key })
+          }}>
+            <option value="t">{isMac ? 'Cmd' : 'Ctrl'}+Shift+T</option>
+            <option value="j">{isMac ? 'Cmd' : 'Ctrl'}+Shift+J</option>
+            <option value="off">Off</option>
+          </select>
         </label>
         <label className="settings-row">
           <input

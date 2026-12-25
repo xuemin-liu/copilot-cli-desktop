@@ -64,6 +64,7 @@ function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'
 /** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
 function isRead(request: WslRequest): boolean {
   if (request.op === 'git') return READ_GIT.has(request.channel)
+  if (request.op === 'usage' || request.op === 'quota') return true
   if (request.op === 'discovery') return request.action === 'check'
   return READ_OPS.has(request.op)
 }
@@ -489,12 +490,24 @@ export class WslClient {
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
     }, request.op === 'prompt-status' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
+      : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
       : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' ? 180_000
       : writing ? 660_000 : 90_000)
   }
 
+  private readonly liveSessions = new Set<() => void>()
+
+  /** A successful PTY can retain its launch worker, never start or reconnect one. */
+  retainSession(disconnected: () => void): () => void {
+    if (!this.started) throw this.disconnected()
+    clearTimeout(this.idle)
+    this.liveSessions.add(disconnected)
+    return () => { if (this.liveSessions.delete(disconnected)) this.armIdle() }
+  }
+
   private armIdle(): void {
+    if (this.liveSessions.size) return
     if (!this.stopped && this.profileId !== 'reviewer' && this.profileId !== 'attachments' && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
       clearTimeout(this.idle)
       this.idle = setTimeout(() => this.close(), 30_000).unref()
@@ -505,6 +518,7 @@ export class WslClient {
 
   async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
+    if ((request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
       && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))
@@ -643,5 +657,7 @@ export class WslClient {
     }
     this.subscriptions.clear()
     this.options.disconnected?.()
+    for (const disconnected of this.liveSessions) disconnected()
+    this.liveSessions.clear()
   }
 }

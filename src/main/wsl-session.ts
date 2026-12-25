@@ -187,9 +187,19 @@ export interface WslRuleLaunch {
 
 export const wslLaunchIds = new WeakMap<PtySession, string>()
 
+/**
+ * Keeps the launch connection open while its session starts. That can take longer than an idle connection lasts, and usage
+ * and limits are read only through it. Afterwards it has its full idle time again, so the observer can take it over.
+ */
+async function duringStart<T>(client: WslClient, start: () => Promise<T>): Promise<T> {
+  const release = client.started ? client.retainSession(() => {}) : undefined
+  try { return await start() } finally { release?.() }
+}
+
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
-  sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch) {
+  sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
+  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli']) => () => void) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
   const restricted = cli === 'copilot' && request.preset === 'read-only'
@@ -222,12 +232,13 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
+    ...(observe ? { onProcessStarted: () => observe(session, client, cli) } : {}),
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
       ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',
     monitorSessionPermissions: false,
     // Replace the merged host env at the final boundary, including for restarts.
-    spawnPty: async (file, args, options) => {
+    spawnPty: (file, args, options) => duringStart(client, async () => {
       const isolated = { ...options, env: launch.env }
       const spawn = async () => {
         const pty = await spawnNodePty(file, args, isolated, spawnArgs)
@@ -302,7 +313,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         pty.onExit(stop)
         return pty
       } catch (error) { stop(); throw error }
-    },
+    }),
   })
   wslLaunchIds.set(session, launchId)
   return {

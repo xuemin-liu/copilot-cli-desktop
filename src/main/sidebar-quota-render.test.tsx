@@ -93,6 +93,7 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
     makeTab('tab-agy', 'Agy Provisional', { cli: 'antigravity' }),
     makeTab('tab-remote', 'Copilot Remote', { remote: true }),
     makeTab('tab-wsl', 'Claude Linux', { cli: 'claude', wslDistro: 'Test' }),
+    makeTab('tab-linux', 'Linux quota', { wslDistro: 'Ubuntu' }),
     makeTab('tab-reviewer', 'Copilot Reviewer', { reviewer: true }),
   ]
 
@@ -103,7 +104,8 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
       installedCliVersion="1.0.117"
       activeProfileId={PROFILE.id}
       activeTabId="tab-claude"
-      cliQuotas={quotas}
+      cliQuotas={{ ...quotas, wsl: [{ name: 'Ubuntu', guid: 'ubuntu', tabIds: ['tab-linux'], refreshing: false,
+        snapshot: { ...quotas.snapshots.copilot, windows: [{ id: 'chat', label: 'Chat', usedPercent: 81, remainingPercent: 19, resetsAt: null }] } }] }}
       canOpenTab
       collapsed={false}
       onToggleCollapsed={NOOP}
@@ -135,6 +137,8 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
   assert.match(html, /sidebar-session-title">Agy Provisional/)
   assert.match(html, /sidebar-session-title">Copilot Remote/)
   assert.match(html, /sidebar-session-title">Claude Linux/)
+  assert.match(html, /sidebar-session-title sidebar-session-quota-warn">Linux quota/)
+  assert.match(html, /Chat limit 81% used/)
   assert.match(html, /sidebar-session-title">Copilot Reviewer/)
 })
 

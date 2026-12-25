@@ -369,7 +369,7 @@ interface Harness {
   blockBrowserDispose(work: Promise<void>, started: () => void): void
   request<T = DesktopState>(name: string, ...args: unknown[]): Promise<T>
   cleanup(): Promise<void>
-  spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(): void }[]
+  spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
 }
 
 // Compile once per test process. Each fixture still imports its own copy from a
@@ -564,7 +564,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           options.signal?.throwIfAborted();
           const exits = new Set();
           const dataListeners = new Set();
-          const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
+          const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit(exitCode = 0) { for (const fn of exits) fn({ exitCode }); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
           return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
@@ -6626,6 +6626,7 @@ test('a confirmed close saves the preview and discards it after a browser veto',
   assert.equal(closed?.status, 'closed')
   const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
   assert.equal(saved.sessionArchive.summaries[closed!.id], confirmed.text)
+  assert.deepEqual(saved.sessionArchive.recentCloses.map((item: { id: string }) => item.id), [closed!.id])
   await harness.request('desktop:save-session-summary', closed!.id, 'Reviewed and edited')
   assert.equal((await list())[0]?.summary, 'Reviewed and edited')
 }))
@@ -6925,6 +6926,8 @@ test('a close summary write failure keeps the session and its previous note in t
   await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
   assert.equal((await list())[0]?.status, 'closed')
   assert.equal((await list())[0]?.summary, 'Existing note')
+  await assert.rejects(harness.request('desktop:reopen-session'), /no readable copy/)
+  await assert.rejects(harness.request('desktop:reopen-session'), /No recently closed/)
 }))
 
 test('a manual summary save queued ahead of close still finds the tab and wins', async () => fixture(async (harness, directory) => {
@@ -7947,6 +7950,223 @@ test('a collection never follows a tab into a different conversation', async () 
   assert.deepEqual((await list(id)).rows, [])
   assert.deepEqual((await list(id)).unavailable, [original.id])
   await assert.rejects(async () => h.request('desktop:open-desktop-session', original.id, id), /no longer/)
+}))
+
+async function reopenFixture(h: Harness, directory: string) {
+  const { profile, capabilities } = configure(h, directory)
+  const folder = join(directory, 'second')
+  await mkdir(folder)
+  const other = createWorkspaceProfile(folder, 'default')
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, other], activeProfileId: profile.id }
+  h.configure(config, capabilities)
+  h.createTestWindow()
+  const create = async (project: WorkspaceProfile) => {
+    const state = await h.request('desktop:create-tab', 'new', project.id, 'Same name')
+    const tab = state.tabs.find(item => item.id === state.activeTabId)!
+    const store = join(directory, 'session-state', tab.lastSessionId!)
+    await mkdir(store, { recursive: true })
+    await writeFile(join(store, 'events.jsonl'), JSON.stringify({
+      type: 'session.start', data: { sessionId: tab.lastSessionId, startTime: new Date().toISOString(), context: { cwd: project.path } },
+    }) + '\n')
+    return tab
+  }
+  const first = await create(profile)
+  const last = await create(other)
+  const reopen = () => h.request<void>('desktop:reopen-session')
+  return { first, last, reopen, config, profile, other, create, capabilities }
+}
+
+for (const interleave of [true, false]) test('Reopen last closed session orders slow closes and rapid requests, interleaved=' + interleave, async () => fixture(async (h, directory) => {
+  const { first, last, reopen, profile, other } = await reopenFixture(h, directory)
+  const hold = checkoutGate(), entered = checkoutGate()
+  h.blockSessionStop(first.id, hold.wait, entered.release)
+  const closing = h.request('desktop:close-tab', first.id)
+  await entered.wait
+  const early = interleave ? reopen() : undefined
+  try { await h.request('desktop:close-tab', last.id) }
+  finally { hold.release() }
+  await closing
+  await Promise.all([early ?? reopen(), reopen()])
+  const state = await h.request('desktop:get-state')
+  const launchOrder = interleave ? [first, last] : [last, first]
+  assert.deepEqual(state.tabs.map(tab => tab.lastSessionId), [first.lastSessionId, last.lastSessionId])
+  assert.deepEqual(state.tabs.map(tab => tab.workspaceProfileId), [profile.id, other.id])
+  assert.deepEqual(state.tabs.map(tab => tab.title), ['Same name', 'Same name'])
+  assert.equal(state.activeProfileId, interleave ? other.id : profile.id)
+  for (const [index, tab] of launchOrder.entries()) {
+    assert.ok(h.spawns[index + 2]!.args.includes('--resume=' + tab.lastSessionId))
+  }
+  await assert.rejects(reopen(), /No recently closed/)
+  assert.equal(h.spawns.length, 4)
+}))
+
+for (const group of ['list', 'workspace']) test('Reopen last closed session preserves manual sidebar order in ' + group, async () => fixture(async (h, directory) => {
+  const { first, last, profile, create, reopen } = await reopenFixture(h, directory)
+  const third = await create(profile)
+  await h.request('desktop:sidebar-view-changed', { group, order: 'manual' })
+  await h.request('desktop:close-tab', first.id)
+  await reopen()
+  const { tabs } = await h.request('desktop:get-state')
+  assert.deepEqual(tabs.map(tab => tab.lastSessionId), [first.lastSessionId, last.lastSessionId, third.lastSessionId])
+  assert.deepEqual(tabs.filter(tab => tab.workspaceProfileId === profile.id).map(tab => tab.lastSessionId),
+    [first.lastSessionId, third.lastSessionId])
+}))
+
+for (const group of ['list', 'workspace']) test('Reopen last closed session keeps remote neighbors in ' + group, async () => fixture(async (h, directory) => {
+  const { last, reopen, capabilities } = await reopenFixture(h, directory)
+  capabilities.remoteSessions = true
+  await h.request('desktop:sidebar-view-changed', { group, order: 'manual' })
+  const before = await h.request('desktop:connect-remote-session', 'remote-session-1')
+  const remote = before.tabs.at(-1)!
+  assert.ok(remote.remote)
+  assert.equal(remote.workspaceProfileId, last.workspaceProfileId)
+  await h.request('desktop:close-tab', last.id)
+  await reopen()
+  const after = await h.request('desktop:get-state')
+  assert.deepEqual(after.tabs.map(tab => tab.lastSessionId), before.tabs.map(tab => tab.lastSessionId))
+  assert.equal(after.tabs.at(-1)?.id, remote.id)
+  await h.request('desktop:close-tab', remote.id)
+  await assert.rejects(reopen(), /No recently closed/)
+}))
+
+test('Reopen last closed session keeps a conversation that ran before a nonzero exit', async () => fixture(async (h, directory) => {
+  const { first, last, reopen } = await reopenFixture(h, directory)
+  await h.request('desktop:close-tab', first.id)
+  h.spawns[1]!.emitExit(1)
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs[0]?.status, status => status === 'crashed', 'nonzero exit')
+  await h.request('desktop:close-tab', last.id)
+  await reopen()
+  assert.ok(h.spawns.at(-1)!.args.includes('--resume=' + last.lastSessionId))
+}))
+
+test('Reopen last closed session waits for a visible provisional Sessions tab to finish starting', async () => fixture(async (h, directory) => {
+  const { last, reopen } = await reopenFixture(h, directory)
+  await h.request('desktop:close-tab', last.id)
+  const page = await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { text: '', workspaceId: last.workspaceProfileId, cli: null, status: 'closed', offset: 0 })
+  const hold = checkoutGate(), entered = checkoutGate()
+  h.setNextSpawn(async () => { entered.release(); await hold.wait; throw new Error('temporary PTY failure') })
+  const launch = assert.rejects(h.request('desktop:open-desktop-session', page.rows[0]!.id), /temporary PTY failure/)
+  await entered.wait
+  assert.ok((await h.request('desktop:get-state')).tabs.some(tab => tab.lastSessionId === last.lastSessionId))
+  const undo = assert.rejects(reopen(), /temporary PTY failure.*Sessions/)
+  hold.release()
+  await Promise.all([launch, undo])
+  assert.equal(h.spawns.length, 2)
+}))
+
+test('Reopen last closed session restores siblings in order after overlapping closes', async () => fixture(async (h, directory) => {
+  const { first, profile, create, reopen } = await reopenFixture(h, directory)
+  const second = await create(profile)
+  const third = await create(profile)
+  const entered = checkoutGate(), hold = checkoutGate()
+  h.blockSessionStop(first.id, hold.wait, entered.release)
+  const closing = h.request('desktop:close-tab', first.id)
+  await entered.wait
+  try { await h.request('desktop:close-tab', second.id) }
+  finally { hold.release() }
+  await closing
+  await Promise.all([reopen(), reopen()])
+  const state = await h.request('desktop:get-state')
+  assert.deepEqual(state.tabs.filter(tab => tab.workspaceProfileId === profile.id).map(tab => tab.lastSessionId),
+    [first.lastSessionId, second.lastSessionId, third.lastSessionId])
+}))
+
+test('Reopen last closed session keeps a capacity-blocked entry and restores manual order', async () => fixture(async (h, directory) => {
+  const { first, profile, config, reopen } = await reopenFixture(h, directory)
+  const sibling = (await h.request('desktop:create-tab', 'new', profile.id, 'Sibling')).activeTabId!
+  await h.request('desktop:close-tab', first.id)
+  const limit = config.maxSessionTabs
+  config.maxSessionTabs = 2
+  await assert.rejects(reopen(), /Close a session tab/)
+  config.maxSessionTabs = limit
+  await reopen()
+  const state = await h.request('desktop:get-state')
+  assert.deepEqual(state.tabs.filter(tab => tab.workspaceProfileId === profile.id).map(tab => tab.id), [state.activeTabId, sibling])
+}))
+
+test('Reopen last closed session respects a veto, consumes deleted history and focuses an exact catalog match once', async () => fixture(async (h, directory) => {
+  const { first, last, reopen } = await reopenFixture(h, directory)
+  const answer = checkoutGate()
+  h.onToolRelease(async () => { await answer.wait; return null })
+  const veto = h.request('desktop:close-tab', first.id)
+  const undo = reopen()
+  answer.release()
+  await veto
+  await assert.rejects(undo, /No recently closed/)
+  h.onToolRelease(async () => () => {})
+  await h.request('desktop:close-tab', first.id)
+  await h.request('desktop:close-tab', last.id)
+  await rm(join(directory, 'session-state', last.lastSessionId!, 'events.jsonl'))
+  await assert.rejects(reopen(), /no readable copy.*Sessions/)
+  assert.equal(h.spawns.length, 2)
+  const page = await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { text: '', workspaceId: first.workspaceProfileId, cli: null, status: 'closed', offset: 0 })
+  const opened = await h.request('desktop:open-desktop-session', page.rows[0]!.id)
+  await reopen()
+  assert.equal((await h.request('desktop:get-state')).activeTabId, opened.activeTabId)
+  assert.equal(h.spawns.length, 3)
+  await assert.rejects(reopen(), /No recently closed/)
+}))
+
+test('Reopen last closed session drains a failed spawn with a concurrent close', async () => fixture(async (h, directory) => {
+  const { first, last, reopen } = await reopenFixture(h, directory)
+  await h.request('desktop:close-tab', first.id)
+  await h.request('desktop:close-tab', last.id)
+  const hold = checkoutGate(), entered = checkoutGate()
+  h.setNextSpawn(async () => { entered.release(); await hold.wait; throw new Error('temporary PTY failure') })
+  const failed = assert.rejects(reopen(), /temporary PTY failure/)
+  await entered.wait
+  const pending = (await h.request('desktop:get-state')).tabs[0]!
+  const close = h.request('desktop:close-tab', pending.id)
+  const next = reopen()
+  hold.release()
+  await Promise.all([failed, close, next])
+  assert.deepEqual((await h.request('desktop:get-state')).tabs.map(tab => tab.lastSessionId), [first.lastSessionId])
+  await assert.rejects(reopen(), /No recently closed/)
+}))
+
+test('Reopen last closed session rejects a mismatched cold workspace or catalog identity', async () => {
+  let saved: DesktopConfig
+  await fixture(async (h, directory) => {
+    const { first, last, other } = await reopenFixture(h, directory)
+    await h.request('desktop:close-tab', first.id)
+    await h.request('desktop:close-tab', last.id)
+    await h.flushConfig()
+    saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    const archive = saved.sessionArchive as { closed: ClosedDesktopSession[] }
+    saved.profiles.find(profile => profile.id === other.id)!.tabs = [
+      { title: first.title, lastSessionId: first.lastSessionId, catalogId: archive.closed.find(row => row.workspaceId === other.id)!.id },
+    ]
+  })
+  await fixture(async (h, directory) => {
+    const { capabilities } = configure(h, directory)
+    h.configure(saved, capabilities)
+    h.createTestWindow()
+    await assert.rejects(h.request('desktop:reopen-session'), /ambiguous|another workspace/)
+    await assert.rejects(h.request('desktop:reopen-session'), /ambiguous|another workspace/)
+    assert.equal(h.spawns.length, 0)
+  })
+})
+
+test('Reopen last closed session menu works with no tab and the shortcut preference persists', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.refreshAppMenu()
+  const menu = h.windowFor().menu as { label: string; submenu: { label: string; enabled: boolean; accelerator?: string; click(): void }[] }[]
+  const action = menu.find(item => item.label === 'File')!.submenu.find(item => item.label === 'Reopen Last Closed Session')!
+  assert.ok(action.enabled)
+  assert.equal(action.accelerator, undefined)
+  action.click()
+  assert.ok(h.windowFor().messages.some(event => event.channel === 'desktop:reopen-session-request'))
+  assert.equal((await h.request('desktop:get-state')).reopenShortcut, 't')
+  for (const reopenShortcut of ['off', 'j']) {
+    await h.requestSettings('desktop-settings:update-preferences', { reopenShortcut })
+    assert.equal((await h.request('desktop:get-state')).reopenShortcut, reopenShortcut)
+    assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).reopenShortcut, reopenShortcut)
+  }
+  await assert.rejects(async () => h.requestSettings('desktop-settings:update-preferences', { reopenShortcut: 'r' }), /Invalid desktop preferences/)
 }))
 
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {
@@ -9891,6 +10111,33 @@ test('WSL Sessions keeps the most recently active conversation when an older tab
   assert.equal(h.spawns.length, 2)
 }))
 
+test('WSL Sessions keeps the only saved record when the user closes during a failed resume', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
+  profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'launch')
+    return { program: '/bin/copilot', args: ['--resume=' + SOURCE], sessionId: SOURCE, warning: null, version: '1' }
+  }, path => path)
+  h.startableWsl()
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { text: '', workspaceId: profile.id, cli: null, status: null, offset: 0 })
+  const id = (await list()).rows[0]!.id
+  const hold = checkoutGate(), entered = checkoutGate()
+  h.setNextSpawn(async () => { entered.release(); await hold.wait; throw new Error('failed launch') })
+  const launch = assert.rejects(h.request('desktop:open-desktop-session', id), /failed launch/)
+  await entered.wait
+  const close = h.request('desktop:close-tab', (await h.request('desktop:get-state')).tabs[0]!.id)
+  hold.release()
+  await Promise.all([launch, close])
+  await h.flushConfig()
+  assert.deepEqual((await list()).rows.map(row => [row.id, row.status]), [[id, 'closed']])
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal((saved.sessionArchive as { closed: ClosedDesktopSession[] }).closed[0]?.id, id)
+  await assert.rejects(h.request('desktop:reopen-session'), /No recently closed/)
+}))
+
 test('WSL Sessions failed resume during startup retains only the still pending tabs', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   profile.tabs = [{ title: 'Original', lastSessionId: SOURCE }]
@@ -9965,6 +10212,57 @@ test('WSL Sessions keeps cold collections and dormant tabs separate from host Hi
   assert.equal(retry.tabId, live.tabId)
   assert.equal(retry.wsl?.distro, 'Ubuntu')
 }))
+
+test('Reopen last closed WSL session previews offline after restart and requires stored history on Resume', async () => {
+  const location = { name: 'ReopenFixture', guid: randomUUID(), root: '/home/u/repo' }
+  const profile = createWorkspaceProfile(location, 'read-only', 'continue')
+  const tree = { path: '/home/u/Feature', name: 'Feature', branch: 'feature' }
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }
+  await fixture(async h => {
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const id = await h.createWslCopilot(profile.id, undefined, tree)
+    await h.request('desktop:close-tab', id)
+    await h.flushConfig()
+  })
+  for (const stored of [false, true]) await fixture(async h => {
+    const restored = JSON.parse(JSON.stringify(config))
+    const closed = restored.sessionArchive.closed[0] as ClosedDesktopSession
+    h.configure(restored, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    let calls = 0
+    h.stubWsl((profileId, request, root) => {
+      calls++
+      assert.equal(profileId, profile.id)
+      if (request.op === 'worktrees') return [tree]
+      assert.equal(request.op, 'launch')
+      assert.equal(root, tree.path)
+      const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+      assert.equal(session.id, closed.tab.lastSessionId)
+      assert.equal(session.requireStored, true)
+      const args = [(stored ? '--resume=' : '--session-id=') + session.id]
+      return { program: '/bin/copilot', args, sessionId: session.id, warning: null, version: '1' }
+    }, path => path)
+    await h.restore()
+    h.startableWsl()
+    const reopen = () => h.request('desktop:reopen-session')
+    const questions = h.answerMessageBoxes(1)
+    await reopen()
+    assert.equal(calls, 0)
+    assert.deepEqual(questions[0]?.buttons, ['Resume', 'Cancel'])
+    assert.equal(questions[0]?.defaultId, 1)
+    assert.ok(questions[0]?.detail.includes(location.name) && questions[0]?.detail.includes(tree.path))
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 0)
+    h.answerMessageBoxes(0)
+    if (stored) await reopen()
+    else await assert.rejects(reopen(), /could not resume/)
+    assert.equal(calls, 2)
+    const state = await h.request('desktop:get-state')
+    assert.deepEqual(state.tabs.map(tab => tab.lastSessionId), stored ? [closed.tab.lastSessionId] : [])
+    if (stored) assert.equal(state.tabs[0]?.wslWorktree?.path, tree.path)
+    await assert.rejects(reopen(), /No recently closed/)
+  })
+})
 
 test('WSL Sessions keeps history asleep and resumes one exact worktree conversation after close and restart', async () => {
   const location = { name: 'CatalogFixture', guid: randomUUID(), root: '/home/u/repo' }
@@ -11515,6 +11813,31 @@ test('closing a worktree session reports failed cleanup without promising the fo
   })
 })
 
+test('Reopen last closed session during the cleanup prompt protects its original checkout', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { repo } = await worktreeRepository(directory, git.path)
+    const { profile } = configure(h, repo)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const { tabId, worktree } = await startWorktreeSession(h, directory, git.path)
+    const notes = join(worktree, 'notes.txt')
+    writeFileSync(notes, 'saved locally')
+    const prompts = h.holdMessageBoxes()
+    await h.request('desktop:close-tab', tabId)
+    await waitFor(async () => prompts.length, count => count === 1, 'worktree removal prompt')
+    try {
+      await h.request('desktop:reopen-session')
+      assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, worktree))
+    } finally {
+      prompts[0]!.answer(0)
+      await h.worktreeCleanups()
+    }
+    assert.equal(await readFile(notes, 'utf8'), 'saved locally')
+  })
+})
+
 test('closing a worktree session removes its worktree and branch when nothing is lost, and asks before discarding changes', async (t) => {
   const git = await findGitForTests()
   if (!git) return t.skip('Git unavailable')
@@ -11536,6 +11859,10 @@ test('closing a worktree session removes its worktree and branch when nothing is
     assert.equal(asked.length, 0, 'nothing to lose, nothing asked')
     assert.equal(await exists(clean.worktree), false)
     assert.ok(!branches(clean.repo).includes(clean.name))
+    const launches = harness.spawns.length
+    await assert.rejects(harness.request('desktop:reopen-session'), /worktree is unavailable/)
+    assert.equal(harness.spawns.length, launches)
+    assert.equal(await exists(clean.worktree), false)
 
     // Changes: asked; keeping leaves everything as it was.
     const dirty = await startWorktreeSession(harness, directory, git.path)
