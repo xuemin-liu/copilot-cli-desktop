@@ -78,6 +78,8 @@ export interface WslSession {
   automatic?: 'schedule' | 'investigation' | 'delivery' | 'review'
   /** Original project of a newly created Claude review worktree, verified again in Linux. */
   reviewRoot?: string
+  /** A Sessions action must never create a fresh conversation. */
+  requireStored?: true
   imported?: boolean
   cli: SessionCli
   title: string | null

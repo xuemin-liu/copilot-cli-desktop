@@ -63,6 +63,8 @@ async function storedCopilot(id: string, cwd: string): Promise<'here' | 'moved' 
 export async function linuxSession(cwd: string, session: WslSession): Promise<LinuxCommand> {
   const { cli, id, config } = session
   if (!SESSION_CLIS.includes(cli) || (id !== null && !isForkSessionId(id))) throw new Error('Invalid Linux session.')
+  const strict = session.requireStored === true
+  if (strict && !id) throw new Error('No saved Linux conversation ID.')
   const resolution = await resolveCli(cli)
   const { command: program, prefixArgs, version } = resolution
   if (!version) throw new Error('Install Linux ' + sessionCliLabel(cli) + ' in this distribution and try again.')
@@ -80,6 +82,9 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
       throw new Error('Install the verified Linux Copilot CLI with an explicit tool allowlist.')
     const sessionId = id ?? randomUUID()
     const stored = id === null ? null : await storedCopilot(id, cwd)
+    if (strict && (!stored || !await copilotStartedIn(copilotSessionRoot(process.env), sessionId, cwd))) {
+      throw new Error('Could not verify the saved Linux Copilot conversation in this folder.')
+    }
     if (stored === 'moved' && !caps.changeDirectory) {
       throw new Error('This conversation left the workspace folder with /cwd. Update Linux Copilot CLI to a version supporting -C, then restart the tab to bring it back.')
     }
@@ -96,10 +101,11 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   const sessionId = id ?? (cli === 'claude' ? randomUUID() : null)
   let stored = false
   if (id !== null) {
-    const recorded = cli === 'claude' ? await claudeSessionCwd(id) : cli === 'codex' ? await codexSessionCwd(id)
-      : await antigravityConversationInFolder(id, cwd) ? cwd : null
+    const recorded = cli === 'claude' ? await claudeSessionCwd(id, process.env, strict)
+      : cli === 'codex' ? await codexSessionCwd(id, process.env, strict)
+      : await antigravityConversationInFolder(id, cwd, process.env, strict) ? cwd : null
     stored = recorded === cwd
-    if (!stored && !(cli === 'claude' && recorded === undefined)) throw new Error('Could not verify the saved Linux conversation in this folder.')
+    if (!stored && !(!strict && cli === 'claude' && recorded === undefined)) throw new Error('Could not verify the saved Linux conversation in this folder.')
   }
   // The saved model and effort are only for a new conversation: a stored one keeps what it last used.
   if (session.automatic && cli === 'claude') {

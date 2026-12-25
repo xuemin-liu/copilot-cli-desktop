@@ -140,9 +140,22 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   allowed=false
   await jobs.tick()
   assert.equal(opens,1)
+  assert.equal(tasks.list()[0]?.outcome,'ready','a temporary pause does not invalidate reviewer settings')
   allowed=true
+  settings='changed'
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  await jobs.tick()
+  await jobs.tick()
+  assert.equal(tasks.list()[0]?.outcome,'blocked')
+  assert.match(tasks.list()[0]!.summary,/Restore the approved settings or end tracking/)
+  assert.equal(jobs.has(repository,1),true)
+  assert.equal(opens,1)
+  assert.equal(posts,1)
+  settings='one'
   await Promise.all([jobs.tick(),jobs.tick()])
   assert.equal(posts,2)
+  assert.equal(tasks.list()[0]?.outcome,'ready')
   assert.equal(closes,2)
   base='d'.repeat(40)
   await jobs.tick()

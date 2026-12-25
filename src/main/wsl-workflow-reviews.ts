@@ -146,7 +146,13 @@ export class LinuxReviewJobs {
     const current=()=>!stopped && (receiptOnly ? !this.closed : this.active(job)) && this.host.allowed(job.project,job.workspace,receiptOnly ? undefined : job.settings)
     const guard=()=>{if(!current()) throw new Error('Review paused or changed.')}
     try {
-      if (!current()) return
+      // A temporary pause also disallows the workspace. A settings mismatch alone
+      // needs the person's attention, while the original consent and claims stay pinned.
+      if (!current()) {
+        if (!receiptOnly && this.host.allowed(job.project,job.workspace))
+          this.note(job,'Reviewer settings changed. Restore the approved settings or end tracking and start a new review with the changed settings.','blocked')
+        return
+      }
       if (job.state==='running' || job.path) {
         job.state='held'
         this.save(job)

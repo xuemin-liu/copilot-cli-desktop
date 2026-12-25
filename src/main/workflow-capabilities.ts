@@ -45,7 +45,7 @@ export function isTaskConversation(tab: DesktopSessionTab): boolean {
 
 /** Windows History cannot reopen a conversation from the Linux CLI store. */
 export function linuxTaskRecovery(sessionId: string): string {
-  return `The WSL tab is closed. In the original WSL project, use Copilot CLI to resume session ${sessionId} if it is still stored.`
+  return `The WSL tab is closed. In New tab → Sessions, find the original WSL project. If needed, use Copilot CLI in that project to resume session ${sessionId} if it is still stored.`
 }
 
 export function tabSupportsTaskReporting(tab: DesktopSessionTab): boolean {
