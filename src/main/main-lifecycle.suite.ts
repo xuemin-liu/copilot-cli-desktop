@@ -171,6 +171,7 @@ interface Harness {
   reviewSlots(projectId: string): number
   setLinuxReviewerBusy(busy:boolean):void
   linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe(activity?:'idle'|'working'):void}
+  checkLinuxDelivery(tabId:string,scenario:string):Promise<string>
   linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean;block():void;outcome():string;relaunch():void;sends():number;tick():Promise<void>}>
   linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'|'fix'):Promise<{ok:boolean;message:string}>
   linuxQueueFixture(projectId:string,kind:'hidden'|'follow-up',open:()=>void):Promise<{waiting:number[];started:string[]}>
@@ -1060,6 +1061,68 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           setLinuxReviewerBusy(busy) {
             linuxReviews={slots:()=>busy?['owner/repo/1']:[],count:()=>1,has:()=>true,interrupt(){},close(){}}
+          },
+          async checkLinuxDelivery(tabId,scenario) {
+            const {session,tab}=this.prepareLinuxTab(tabId)
+            const status={idle:true,offset:1,userMessages:2}
+            const control=this.simulateLinuxPrompt(tabId,async()=>status,true)
+            const relay=wslPromptRelays.get(session)
+            await relay.probe({fresh:true})
+            const task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'inspect',{...taskContext(tab),origin:'automation'})
+            const grant={id:randomUUID(),taskId:task.id,projectId:task.projectId,sessionId:tab.lastSessionId,owner:'a'.repeat(64)}
+            const text='Continue the existing task\\nReview the last comment'
+            const make=(sessionId,source)=>deliveryJournal.enqueue({sessionId,source,scope:randomUUID(),revision:'a'.repeat(64),text})
+            const hold=item=>{
+              deliveryJournal.begin(item.id,()=>true)
+              deliveryJournal.submitted(item.id)
+              deliveryJournal.uncertain(item.id)
+            }
+            let echo=''
+            const draft=promptDrafts.get(tabId)
+            draft.note('hello')
+            draft.note('\\r')
+            draft.commandOpensNoDialog()
+            draft.quiet=()=>true
+            Object.defineProperties(session,{
+              bracketedPaste:{get:()=>true},screenActivity:{get:()=>'idle'},
+              idleCopilotPrompt:{get:()=>echo?'draft':'empty'},
+              copilotInputFrame:{get:()=>echo?{body:echo.split('\\n'),empty:false,controls:'',outside:''}:null},
+              wslPasteComposer:{get:()=>echo?{state:'text',cursorAtEnd:true,text:echo.replace(/\\s+/g,'')}:{state:'empty'}}
+            })
+            const write=session.write.bind(session)
+            session.write=data=>{
+              write(data)
+              if(data.includes(text.split('\\n')[0]))echo=scenario==='other'?'Unrelated unsent draft':scenario==='partial'?text.split('\\n')[0]:text
+            }
+            linuxProof=async()=>({owner:'test',offset:1,activity:'idle'})
+            const pr={open:true,head:'a',base:'b'}
+            let calls=0
+            const controller={authorized:()=>true,linuxPullMetadata:async()=>{
+              if(++calls===2 && scenario==='changed') echo='A different draft'
+              return pr
+            }}
+            if(scenario==='handoff'){
+              const earlier=make(control.recipient,'keep-going')
+              hold(earlier)
+              status.userMessages++
+              await relay.probe({fresh:true})
+              if(followupReady(grant))throw new Error('Uncertain scoped delivery allowed a follow-up')
+              deliveryJournal.discard(earlier.id)
+              if(!followupReady(grant))throw new Error('Follow-up still held after reconciliation')
+              if(!desktopSendQuiet(tabId,control.recipient))throw new Error('Expected idle desktop recipient')
+              const raw=make(tab.lastSessionId,'follow-up')
+              hold(raw)
+              if(desktopSendQuiet(tabId,control.recipient))throw new Error('Desktop send ignored uncertain follow-up')
+              deliveryJournal.discard(raw.id)
+              if(!desktopSendQuiet(tabId,control.recipient))throw new Error('Desktop send still held after reconciliation')
+            }
+            const delivery=make(tab.lastSessionId,'github/owner/repo/issue/1')
+            try {
+              return await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
+            } catch(error) {
+              if(deliveryJournal.get(delivery.id).state!=='uncertain')throw error
+              return 'uncertain'
+            } finally {if(automaticTurns.has(tabId))endAutomatic(tabId,false)}
           },
           async linuxFollowupFixture(tabId,projectId) {
             const {tab}=this.prepareLinuxTab(tabId)
@@ -12706,6 +12769,18 @@ test('Linux chat resolves an implicit fix on the current branch despite an activ
   pr.user.id=9
   assert.match((await h.linuxChatFixture(id,'fix')).message,/Name one open PR/)
   assert.equal(asked.length,1)
+}))
+
+for(const scenario of ['other','partial','changed','matching','handoff'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const writes=h.spawns.at(-1)!.written
+  const start=writes.length
+  const expected=scenario==='matching'||scenario==='handoff'
+  assert.equal(await h.checkLinuxDelivery(id,scenario),expected?'sent':'uncertain')
+  const sent=writes.slice(start)
+  assert.ok(sent.some(data=>data.includes('Continue the existing task')))
+  assert.deepEqual(sent.filter(data=>data==='\r'||data==='\x03'),expected?['\r']:[])
 }))
 
 test('Linux follow-up retry preserves uncertain feedback when the launch changes',async()=>fixture(async(h,directory)=>{

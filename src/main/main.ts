@@ -2390,7 +2390,9 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
   pr:import('./workflow-github.js').GithubSnapshot,tab:DesktopSessionTab,session:PtySession):Promise<'sent'|'busy'> {
   const id=tab.id, draft=promptDrafts.get(id), journal=deliveryJournal, store=workflows()
   if (!grant.owner || !draft || !store || !journal || !followupReady(grant)) return 'busy'
+  const recipient=desktopRecipient(tab)
   const current=()=>controller.authorized(grant) && !!linuxTabProfile(tab,session) && !meetingHub.meetingOf(id)
+    && !!recipient && desktopRecipient(tab)===recipient && !workflowDestinationBlocked(recipient)
     && store.active(grant.sessionId)?.id===grant.taskId && !inputTransitionPending(id)
   const verify=async()=>{
     const fresh=await controller.linuxPullMetadata(grant)
@@ -2412,12 +2414,17 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
     store.submitted(grant.sessionId,grant.projectId,delivery.text,taskContext(tab))
     draft.note(paste)
     session.write(paste)
-    await new Promise(resolve=>setTimeout(resolve,400))
+    const deadline=Date.now()+1500
+    while (!wslPasteLanded(session,delivery.text)) {
+      if (Date.now()>=deadline || heldInput.get(id)!==held || automaticTurns.get(id)?.deliveryId!==delivery.id)
+        throw new Error('Could not confirm the Linux follow-up text.')
+      await new Promise(resolve=>setTimeout(resolve,100))
+    }
     const beforeEnter=await verify()
     const run=automaticTurns.get(id)
     if (run?.deliveryId!==delivery.id || run.stopping || !current() || heldInput.get(id)!==held
       || beforeEnter.owner!==proof.owner || beforeEnter.offset!==proof.offset || beforeEnter.activity!=='idle'
-      || session.idleCopilotPrompt!=='draft' || sessionDialogMayBeOpen(id) || !session.acceptsInput)
+      || !wslPasteLanded(session,delivery.text) || sessionDialogMayBeOpen(id) || !session.acceptsInput)
       throw new Error('Linux prompt changed before submission.')
     session.write('\r')
     submitted=true
@@ -2549,7 +2556,7 @@ function followupReady(grant:FollowupGrant):boolean {
   const task=workflowViews().find(task=>task.id===grant.taskId),tab=task?followupTab(task):null
   return Boolean(tab&&!automaticTurns.has(tab.id)&&!desktopSendTurns.has(tab.id)&&!desktopSendsStarting.has(tab.id)&&!meetingOutbox.inTurn(tab.id)&&!meetingOutbox.readyTabs().includes(tab.id)
     &&automaticProjectReady(grant.projectId,tab.id)
-    &&(tab.wslDistro ? !!managedTabs.get(tab.id) && linuxPromptReady(tab,managedTabs.get(tab.id)!.session)
+    &&(tab.wslDistro ? !workflowDestinationBlocked(desktopRecipient(tab)) && !!managedTabs.get(tab.id) && linuxPromptReady(tab,managedTabs.get(tab.id)!.session)
       : meetingPromptSettled(tab.id)&&sessionTaskAvailability(tab.id).result==='sent')&&!workflowDestinationBlocked(grant.sessionId))
 }
 function followupViews(): FollowupGrant[] {
@@ -7356,6 +7363,7 @@ function desktopSendQuiet(tabId: string, sessionId: string): boolean {
     : session.activity === 'idle' && meetingPromptSettled(tabId) && sessionTaskAvailability(tabId, false).result === 'sent'
   return Boolean(ready && !desktopSendTurns.has(tabId) && !automaticTurns.has(tabId) && !meetingJournalTurns.has(tabId)
     && !heldInput.has(tabId) && !meetingOutbox.inTurn(tabId) && !meetingOutbox.readyTabs().includes(tabId) && !workflowDestinationBlocked(sessionId)
+    && (!sessionId.startsWith('wsl:') || !workflowDestinationBlocked(session.lastSessionId))
     && !deliveryViews().some(d => d.sessionId === sessionId && d.state === 'queued'))
 }
 
@@ -7371,6 +7379,12 @@ interface DesktopSendRequest {
   began?(deliveryId: string): void
 }
 
+function wslPasteLanded(session: PtySession, text: string): boolean {
+  const frame = session.copilotInputFrame
+  return session.idleCopilotPrompt === 'draft' && !!frame
+    && pasteLanded(session.wslPasteComposer, text, { requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap })
+}
+
 /** Hold keys across the asynchronous second Linux check. Never send even a clear to an unverified recipient. */
 function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRelay, offset: number,
   text: string, hooks: { beforePaste(): boolean; beforeEnter(): boolean; aborted(): void }): SessionTaskSend {
@@ -7383,11 +7397,7 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const sequence = taskPasteSequence(text)
   // Wait for the intended paste, then check again after the async probe.
   // An unrelated draft must receive neither Enter nor Ctrl+C.
-  const landed = () => {
-    const frame = session.copilotInputFrame
-    return session.idleCopilotPrompt === 'draft' && !!frame
-      && pasteLanded(session.wslPasteComposer, text, { requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap })
-  }
+  const landed = () => wslPasteLanded(session, text)
   wslReviewIntents.get(session)?.invalidate()
   notePromptInput(tabId, sequence)
   const settle = async (): Promise<void> => {
@@ -7453,6 +7463,7 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
   if (!session || !journal || desktopSendsStarting.has(tabId)) return 'busy'
   const ok = (): boolean => request.wanted() && !shuttingDown() && managedTabs.get(tabId)?.session === session
     && desktopSendBlocker(tabId) === null && desktopSendBound(tabId, sessionId)
+    && (!sessionId.startsWith('wsl:') || !workflowDestinationBlocked(session.lastSessionId))
   if (!ok() || !desktopSendQuiet(tabId, sessionId)) return 'busy'
   desktopSendsStarting.add(tabId)
   try {
