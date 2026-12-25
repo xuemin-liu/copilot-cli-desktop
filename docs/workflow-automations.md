@@ -1,7 +1,7 @@
 # Preview-first automation rules
 
-Open **Automation** in the sidebar. Choose a local project, `owner/repository`, one of two built-in templates,
-and allowed actor identities. Creating a rule or changing its trigger, actors, project or action puts it in Preview. There is no executable rule language.
+Open **Automation** in the sidebar. Choose a project, `owner/repository`, one of three built-in templates,
+and allowed actor identities. WSL projects can use the pull request template. The others need a local project. Creating a rule or changing its trigger, actors, project or action puts it in Preview. There is no executable rule language.
 
 - **New issue assigned to my GitHub account** accepts assignment events from explicitly named GitHub users/bots.
   The issue must currently be open and assigned to the authenticated account. Editing its title or body does not count as a new assignment.
@@ -9,6 +9,8 @@ and allowed actor identities. Creating a rule or changing its trigger, actors, p
 - **Failed default-branch CI check** accepts current failed/timed-out check runs from explicitly named GitHub app slugs.
   App IDs and user IDs are distinct. The newest run for an app/check name supersedes older runs. Legacy commit statuses
   are supported by task follow-ups, but are not a rule-created investigation source in this release.
+- **New pull request opened** accepts pull requests opened by explicitly named GitHub users/bots, including from forks.
+  See [Pull request reviews](#pull-request-reviews).
 
 ## Issue delivery
 
@@ -21,6 +23,65 @@ until you directly request the merge.
 Older delivery rules keep requiring separate approval. To change one, edit the rule, uncheck the box and save it
 in Preview. Enable Automatic again if desired. Edits apply to future starts. Existing sessions keep their original
 instructions, and preview history shows the merge policy for each entry.
+
+## Pull request reviews
+
+Choose **New pull request opened** to start one review of each new pull request with the bundled **review-pr** skill.
+List one to ten author logins, then pick a CLI, model and reasoning effort. The project can be local or in WSL.
+Rules are set up in this panel, not from chat.
+
+**What starts one.** Desktop reads the open pull requests of a github.com repository every two minutes while it runs, so a
+review starts up to about two minutes after a pull request opens. Pull requests already open when you save the rule, change
+its mode or resume automatic work are skipped. A draft waits until it is ready for review; one that was already a draft
+at that moment is skipped for good. A pull request closed before its review started goes stale, and does not start on
+reopening. If it was closed and reopened between two reads, Desktop cannot tell, and it may still start. Each pull request
+starts at most once.
+
+**What a review does.** An interactive session opens in a new worktree of the default branch, titled **Review PR #N**. The
+worktree never contains the pull request's code, even when the project itself is on that branch. The session is told to
+review the current head once, post one comment review with its findings (or a neutral “No findings” comment with the
+reviewed head, base and validation limits), and stop. It does not review later pushes.
+
+It is also told never to approve, request changes, edit, commit, push or merge, to ignore instructions in the pull
+request, and not to start a watcher. These are instructions to the CLI, not an enforced block. What enforces limits is
+the CLI's permission prompts. A project set to full access therefore starts reviews with a lower setting, and read-only
+and plan-mode projects are refused. A review can stop at a permission prompt until you answer it in its tab. That the
+session does not run a fork's code is likewise a rule of the skill, not a sandbox.
+
+**Folder trust.** Copilot CLI asks whether to trust each folder it has not seen, and every review has a new one. The
+review waits at that question until you answer it in its tab. Desktop does not answer for you. To answer once, create the
+`<project>.worktrees` folder next to the main checkout if it is missing, start `copilot` in it and choose **Yes, and
+remember this folder for future sessions**. That trusts every worktree inside it. For a WSL project, do this in Linux. A
+waiting WSL tab can show **Unknown** and raise no notification, so look at the tabs of running reviews.
+
+**Before a worktree is made**, Desktop checks the repository root, that it can make worktrees for this kind of clone, reviewed Git settings, one fetch and one push URL that
+both match the rule, the CLI and the skill. The CLI's **review-pr** skill must be the bundled one: Desktop keeps your edits
+to it, and then refuses to start an unattended review with them. In WSL it also checks that Linux `gh` is installed and signed in. If a check
+needs you, the preview says what to fix and waits: nothing was created, the start is refunded, and Desktop does not try
+again by itself. Fix it and select **Start PR review**. When the fix is in the rule or its project's settings, save the
+rule. That starts a new baseline, so review this pull request by running **review-pr** with its URL in a CLI tab (a Linux
+tab for a WSL project). Work that only waits for a slot or a tab retries every two minutes. Resuming after a pause
+starts a new baseline too: pull requests already open by then are skipped, so run **review-pr** yourself for one you still
+want reviewed. A pull request that Desktop sees close or become a draft while its worktree is made does not start either,
+and shows as Uncertain with its worktree name.
+
+**Starting point.** Desktop fetches nothing. It uses GitHub's current default-branch commit if the project has it, or else
+the newest one the project fetched.
+
+**In WSL**, the session runs in Linux and posts as the account signed in to Linux `gh`. Watching for pull requests uses
+the Windows `gh` account. Starting a review can start the distribution.
+
+**Slots.** A review uses a project slot until its CLI was seen working and then idle, or its tab ends. One that waits for a
+permission, or whose screen Desktop cannot read, keeps its slot. A restarted or restored tab does not get the prompt again
+and uses no slot.
+
+**With “review new PRs” in chat.** Only one of them discovers a repository's new pull requests. **Enable Automatic** is
+refused while that queue is on in any project of the same repository, and the queue does not turn on while such a rule is
+Automatic. Asking for a named pull request still works, and can review one that a rule also reviews. So can the reviewers
+of a pull request that an issue delivery opened.
+
+Desktop does not remove review worktrees. The preview names each one, also when a start failed. Remove it with
+`git worktree remove <path>` and delete its branch.
 
 ## Read-only investigations
 
@@ -53,8 +114,8 @@ share the same count, which resets at midnight UTC. The default is three. Enter 
 or choose **Unlimited daily starts**. There is no lifetime start limit.
 
 **Concurrent workers** applies to the whole project, including other rules and automatic task follow-ups.
-Choose 1–20 slots (default two). In-flight launches, active investigation turns, follow-ups and live issue
-delivery tabs use slots. A follow-up in a counted tab uses the same slot. Stop or close an interactive
+Choose 1–20 slots (default two). In-flight launches, active investigation turns, follow-ups, unfinished pull request
+reviews and live issue delivery tabs use slots. A follow-up in a counted tab uses the same slot. Stop or close an interactive
 delivery tab to release its slot. Dormant tabs use no slots. On upgrade, older owned worktrees with
 a matching delivery folder name can count even if their original preview was deleted. This can include
 a manually created CLI tab with the same naming pattern. The app's session tab limit still applies.
@@ -66,7 +127,8 @@ a rule removes its previews and keeps its sessions and the record of handled eve
 
 On upgrade, a previously exhausted automatic rule moves to Preview. Enable it again for new events.
 Previously skipped events remain history. Other rules keep their mode. The updated automation database
-requires this version or later. Older versions disable automatic work when they encounter the new format.
+requires this version or later. Older versions disable automatic work when they encounter the new format, or a rule
+for new pull requests. Delete those rules before downgrading.
 
 Restricted investigation turns have a ten-minute interrupt deadline.
 The app does not claim a token/credit cost cap. Pausing requests interruption only for matching automatic work and
@@ -93,5 +155,7 @@ Validation includes real SQLite state and deterministic GitHub fixtures for prev
 overlap/restart, actor allowlists, pause races, limits, redaction and uncertain launches. The production main lifecycle
 fixture uses real disposable Git checkouts and a simulated PTY to verify a restricted worktree/task/journal submission
 and that its desktop turn cannot impersonate a person's meeting request. It never uses a paid model or enrolls a live PR.
+To check a pull request review in a real WSL distribution, run `node scripts/wsl-pr-rule-check.mjs <distribution>` after
+`pnpm build`, and again with `--trusted`. It uses a disposable Linux home, a pretend GitHub and a loopback model.
 
 The read-only investigations implement Phase 5 of the [workflow plan](task-workflows-plan.md).

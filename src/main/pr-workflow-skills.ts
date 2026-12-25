@@ -260,6 +260,21 @@ export function provisionPrWorkflowSkillsForCli(
   })
 }
 
+/** Whether `cli` would load the bundled skill exactly as it ships. Provisioning keeps a person's edits, so it can differ. */
+export async function bundledSkillInstalled(
+  cli: SessionCli,
+  prToolsDir: string,
+  skillName: PrWorkflowSkillName,
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): Promise<boolean> {
+  const [bundled, installed] = await Promise.all([
+    readFile(join(prToolsDir, 'skills', skillName, 'SKILL.md'), 'utf8'),
+    readFile(join(cliSkillsLocations(cli, env, home).skillsDir, skillName, 'SKILL.md'), 'utf8').catch(() => null),
+  ])
+  return installed === bundled
+}
+
 /** Pack management and bundled provisioning must not interleave in the same skills directory. */
 export function withSkillsLock<T>(skillsDir: string, work: () => Promise<T>): Promise<T> {
   const key = normalizeLockKey(skillsDir)

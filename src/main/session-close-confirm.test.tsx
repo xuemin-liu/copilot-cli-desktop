@@ -388,7 +388,7 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
       plugins: [{
         name: 'stub-terminal',
         setup(pluginBuild) {
-          pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, (args) => ({
+          pluginBuild.onResolve({ filter: /^react(-dom|\/jsx-runtime)?$/ }, (args) => ({
             path: import.meta.resolve(args.path),
             external: true,
           }))
@@ -432,7 +432,7 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
       plugins: [{
         name: 'stub-terminal',
         setup(pluginBuild) {
-          pluginBuild.onResolve({ filter: /^react(\/jsx-runtime)?$/ }, (args) => ({
+          pluginBuild.onResolve({ filter: /^react(-dom|\/jsx-runtime)?$/ }, (args) => ({
             path: import.meta.resolve(args.path),
             external: true,
           }))

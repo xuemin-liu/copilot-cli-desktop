@@ -83,6 +83,8 @@ export interface GitServiceOptions {
   confirmSwitch?(prompt: { repo: string; from: string | null; to: string; changes: number }, signal: AbortSignal): Promise<boolean>
   /** A remote request can be cancelled even before it reaches the write queue. */
   writeSignal?(): AbortSignal | undefined
+  /** Closing a WSL view may abandon a pending decision, but must not interrupt an approved write. */
+  onWriteStart?(): void
   /** A folder the app owns, where a copy of each tracked file is saved before its changes are discarded. Without it none can be. */
   snapshotDirectory?: string
   /** Move a file or folder to the Recycle Bin. Without it no untracked item can be discarded. */
@@ -1017,6 +1019,7 @@ export class GitService {
   /** Every command of the panel that writes, to the folder, its repository or a remote, starts here. */
   private async runChange(project: ProjectRuntime, repo: RepoRuntime, runtime: GitRuntime, options: GitRunOptions): Promise<GitRunResult> {
     await this.requireOwned(project, repo, runtime)
+    this.options.onWriteStart?.()
     return runtime.runner.run(options)
   }
 
@@ -1116,6 +1119,10 @@ export class GitService {
       const head = branch.head ?? ''
       const upstreamRemote = onBranch ? await read(configGetArgs(`branch.${head}.remote`)) : null
       const upstreamMerge = onBranch ? await read(configGetArgs(`branch.${head}.merge`)) : null
+      // A publish confirmation names one remote. Never reinterpret it as a push to a new upstream.
+      if (publishTo !== null && (branch.upstream !== null || (upstreamRemote && upstreamMerge))) {
+        throw new GitStaleError('The branch gained an upstream while you were deciding. Nothing was pushed. Check the upstream and try again.')
+      }
 
       let remote: string | null
       let remoteBranch = head
@@ -1819,7 +1826,10 @@ export class GitService {
         try {
           signal.throwIfAborted()
           // Preparing recovery storage for the item takes time too, so the move asks once more itself, right before it renames.
-          if (recovery) await recovery.move(root, verdict.absolute, signal, async () => { if (!await this.ownedWorktree(repo)) throw new Error(repo.error ?? 'This repository is not available') })
+          if (recovery) await recovery.move(root, verdict.absolute, signal, async () => {
+            if (!await this.ownedWorktree(repo)) throw new Error(repo.error ?? 'This repository is not available')
+            this.options.onWriteStart?.()
+          })
           else await this.options.trash!(verdict.absolute)
           moved++
         } catch (error) { problems.push(`${path}: ${redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 200)}`) }
@@ -2056,7 +2066,10 @@ export class GitService {
         if (selected && approvalHead) {
           const done = await commitSelectedIndex({
             runner: runtime.runner, root, expected: approvalHead, entries: selected, message, signal, onOutput, validate,
-            beforeCommit: () => this.requireOwned(project, repo, runtime),
+            beforeCommit: async () => {
+              await this.requireOwned(project, repo, runtime)
+              this.options.onWriteStart?.()
+            },
             validateRepository: recoverySignal => this.requireGate(project, repo, runtime, recoverySignal),
           })
           const fresh = await this.statusAfterWrite(project, repo).catch(() => null)

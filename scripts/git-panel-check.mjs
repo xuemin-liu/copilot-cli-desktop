@@ -1226,6 +1226,8 @@ ${point.missing}`)
     git(alpha, 'commit', '-q', '--allow-empty', '-m', 'topic work')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-sync-row button")].some(element => element.innerText === "Publish\u2026")', 'a branch without an upstream offers Publish')
+    await clickByText('.git-tabs button', 'Branches')
+    await until('document.querySelector(".git-branch-current")?.innerText.includes("local only")', 'topic is local only')
     await clickByText('.git-sync-row button', 'Publish')
     await until('!!document.querySelector(".git-publish")', 'publishing asks first')
     assert.throws(() => remoteHead('topic'), 'nothing was sent before the confirmation')
@@ -1235,6 +1237,9 @@ ${point.missing}`)
     await until('/Published topic to origin/.test(document.querySelector(".git-message-info")?.innerText || "")', 'publish reported')
     assert.equal(remoteHead('topic'), git(alpha, 'rev-parse', 'HEAD').trim())
     assert.equal(git(alpha, 'rev-parse', '--abbrev-ref', '@{upstream}').trim(), 'origin/topic')
+    await until('document.querySelector(".git-branch-current")?.innerText.includes("origin/topic")', 'publishing updates the open branch list')
+    await clickByText('.git-tabs button', 'Changes')
+    await until('!!document.querySelector(".git-commit textarea")', 'Changes reopened')
     results.sync = true
 
     // 15. Branches: suggest, edit and create, then switch (asked first, refused while a session is working).

@@ -1519,7 +1519,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const output = readableOutput(result.output).trimEnd()
       if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
-        if (kind === 'fetch' || kind === 'pull') setBranchReload(count => count + 1)
+        if (kind === 'fetch' || kind === 'pull' || kind === 'push') setBranchReload(count => count + 1)
         updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
@@ -1734,7 +1734,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     : conflicted ? (repo.merging ? 'conflicts' : null) : merging ? null : failure?.reason ?? null
   // The claim lives in main: closing and reopening the panel does not forget it, and main refuses the writes it covers.
   const resolver = repo?.resolver ?? null
-  const publishOffer = publish && publish.repoId === repoId && publish.branch === repo?.branch && publish.headOid === repo.headOid ? publish : null
+  const publishOffer = publish && publish.repoId === repoId && publish.branch === repo?.branch && publish.headOid === repo.headOid && repo.upstream === null ? publish : null
+  useEffect(() => {
+    if (publish && !publishOffer) setPublish(null)
+  }, [publish, publishOffer])
   const copilotWriting = resolver?.working === true
   const writesLocked = operation !== null || copilotWriting
   const lockedReason = copilotWriting ? `Copilot is working on this repository in “${resolver.title}”. Wait for it to finish.`

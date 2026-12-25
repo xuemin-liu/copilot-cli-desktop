@@ -14,13 +14,16 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
-import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
+import { rulePreflight } from './wsl-rule-preflight.js'
+import { readRuleWorktree } from './rule-checkout.js'
+import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -32,7 +35,9 @@ const root = process.argv[3]!
 const picker = profileId === 'picker'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
 const reviewer = profileId === 'reviewer'
-if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+const attachments = profileId === 'attachments' ? new LinuxAttachments() : null
+let transferring: Promise<unknown> | undefined
+if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -96,11 +101,18 @@ async function gitRuntime() {
   return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
 }
 // Preserve the originating request across GitService's per-repository write queue.
-const writeRequest = new AsyncLocalStorage<{ id: number; signal: AbortSignal }>()
+interface PendingWrite {
+  id: number
+  sender: number
+  repoId: string
+  controller: AbortController
+  started: boolean
+}
+const writeRequest = new AsyncLocalStorage<PendingWrite>()
 // A fresh subscription can have new repository IDs while the previous write is still unwinding.
-const writes = new Map<string, { sender: number; repoId: string; controller: AbortController }>()
+const writes = new Map<string, PendingWrite>()
 const checks = new Map<number, (answer: boolean) => void>()
-function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.signal): Promise<boolean> {
+function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal): Promise<boolean> {
   const id = writeRequest.getStore()?.id
   if (stopping || id === undefined || !signal || signal.aborted) return Promise.resolve(false)
   return new Promise(resolve => {
@@ -128,7 +140,11 @@ let sessionFolders: readonly string[] = []
 const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
 
 const git = new GitService({
-  writeSignal: () => writeRequest.getStore()?.signal,
+  writeSignal: () => writeRequest.getStore()?.controller.signal,
+  onWriteStart: () => {
+    const write = writeRequest.getStore()
+    if (write) write.started = true
+  },
   confirmSwitch: (prompt, signal) => checkGitWrite(prompt, signal),
   recovery: Object.assign(new WslRecovery(root, undefined, repo => sessionFolders.includes(repo)), {
     confirm: (repo: string, tracked: string[], untracked: string[]) => checkGitWrite({ repo, tracked, untracked }),
@@ -203,6 +219,22 @@ let closingSeat = false
 let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest, id: number): Promise<unknown> {
+  if (attachments) {
+    if (transferring || stopping) throw new Error('The attachment transfer is busy.')
+    transferring = (async () => {
+      if (request.op === 'attachment-stage') {
+        await verifyRoot()
+        return attachments.stage(root, request.id, request.files)
+      }
+      if (request.op === 'attachment-check') return attachments.verify()
+      if (request.op === 'attachment-remove') {
+        await attachments.remove(request.key)
+        return null
+      }
+      throw new Error('Invalid attachment operation.')
+    })()
+    try { return await transferring } finally { transferring = undefined }
+  }
   if (reviewer) {
     if (request.op === 'reviewer-close') {
       closingSeat = true
@@ -252,18 +284,21 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const folder = git.repoFolder(sender, profileId, repoId)
       if (writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
       const controller = new AbortController()
-      writes.set(folder, { sender, repoId, controller })
+      const write = { id, sender, repoId, controller, started: false }
+      writes.set(folder, write)
       try {
         await verifyRoot()
         if (controller.signal.aborted || stopping) throw new Error('Cancelled.')
-        return await writeRequest.run({ id, signal: controller.signal }, invoke)
+        return await writeRequest.run(write, invoke)
       } finally {
         writes.delete(folder)
       }
     }
     if (channel === 'open' || channel === 'close' || channel === 'cancel') {
       for (const write of writes.values()) {
-        if (write.sender === sender && (channel !== 'cancel' || write.repoId === args[1])) write.controller.abort()
+        // Replacing a subscription invalidates pending decisions. Let an approved command
+        // finish under the folder lock unless the person explicitly cancels it.
+        if (write.sender === sender && (channel === 'cancel' ? write.repoId === args[1] : !write.started)) write.controller.abort()
       }
     }
     // Register open synchronously so a close arriving during resolution cancels that exact subscription.
@@ -319,6 +354,16 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const runtime = await gitRuntime()
       return createLinuxWorktree(root, request, runtime && { supported: runtime.executable.supported, runner: runtime.runner }, trustStore)
     }
+    case 'rule-worktree': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution.')
+      const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
+      return { ...found, guide: await installedGuideHash(request.cli, 'review-pr') }
+    }
+    case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
+      const runtime = await gitRuntime()
+      return runtime && { supported: runtime.executable.supported, runner: runtime.runner }
+    } })
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
@@ -343,6 +388,8 @@ async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
   for (const write of writes.values()) write.controller.abort()
+  await transferring?.catch(() => {})
+  await attachments?.close().catch(() => {})
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)

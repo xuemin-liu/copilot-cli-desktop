@@ -48,7 +48,11 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const profile = '0123456789abcdef'
   let idle = true
   let confirm = async () => true
+  const hookStarted = deferred<void>()
   const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    notify: (_sender, event, value) => {
+      if (event === 'progress' && (value as { text: string }).text.includes('hook-started')) hookStarted.resolve()
+    },
     trust: new GitTrustStore(join(home, 'trust.json')),
     gitHost: { idle: () => idle, confirm: () => confirm() },
   })
@@ -83,9 +87,35 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   await change(root, 'unstaged')
   assert.equal((await success(sync('fetch'))).staged.length, 1)
   assert.equal(git(root, 'show', ':file'), 'staged')
+  const other = join(home, 'other.git')
+  git(home, 'init', '--bare', '-b', 'main', other)
+  git(root, 'remote', 'add', 'other', other)
+  assert.equal((await sync('push')).reason, 'needs-upstream')
+  git(root, 'config', 'branch.topic.remote', 'other')
+  git(root, 'config', 'branch.topic.merge', 'refs/heads/topic')
+  await assert.rejects(sync('push', 'origin'), /gained an upstream/)
+  for (const destination of [remote, other]) assert.equal(git(destination, 'branch', '--list', 'topic'), '')
+  git(root, 'branch', '--unset-upstream')
   assert.equal((await sync('push')).reason, 'needs-upstream')
   assert.equal((await success(sync('push', 'origin'))).summary.upstream, 'origin/topic')
-  git(root, 'commit', '-m', 'local')
+  // Losing the last panel must not kill a running hook or let a new panel write over the commit.
+  const hook = join(root, '.git/hooks/pre-commit')
+  await writeFile(hook, '#!/bin/sh\necho hook-started >&2\nfor i in $(seq 1 200); do\n  test -f "$HOME/continue" && exit 0\n  sleep 0.05\ndone\nexit 1\n', { mode: 0o755 })
+  const staged = await status()
+  const commit = (hash: string | null) => write('commit', 'local', staged.generation, hash, expected())
+  const approval = await commit(null)
+  assert.equal(approval.reason, 'hooks-need-approval')
+  assert.ok(approval.hooksHash)
+  const running = commit(approval.hooksHash)
+  await Promise.race([hookStarted.promise, running.then(result => assert.fail(result.message))])
+  await client.git(7, 'close', [profile])
+  id = await open()
+  await assert.rejects(sync('fetch'), /still working/)
+  await writeFile(join(home, 'continue'), '')
+  const finished = await running
+  assert.ok(finished.ok, finished.message)
+  assert.equal(git(root, 'log', '-1', '--format=%s'), 'local')
+  await rm(hook)
   const local = await status()
   const amended = await success(write('amend', 'edited', local.generation, null, expected()))
   assert.equal(amended.unstaged.length, 1)
