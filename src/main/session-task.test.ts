@@ -11,9 +11,13 @@ import {
   wslNoteAskAutoSendReady,
   wslNoteAskEnterDecision,
   runWslNoteAskSubmit,
+  heldKeysText,
+  notesRequestBlocker,
+  pasteLanded,
+  runNotesRequestSubmit,
 } from './session-task.js'
-import type { SessionTaskState, WslNoteAskAutoSendState, WslNoteAskEnterState } from './session-task.js'
-import { TerminalActivity } from './terminal-activity.js'
+import type { NotesRequestState, SessionTaskState, WslNoteAskAutoSendState, WslNoteAskEnterState } from './session-task.js'
+import { TerminalActivity, type Composer } from './terminal-activity.js'
 
 const ready: SessionTaskState = {
   status: 'running', activity: 'idle', promptVisible: true, preset: 'default', sideChat: false, remote: false,
@@ -570,4 +574,143 @@ test('runWslNoteAskSubmit with real TerminalActivity leaves unknown draft screen
   assert.deepEqual(outcome, { result: 'pasted' })
   assert.equal(submitted, 0)
   assert.deepEqual(writes, ['\u001b[200~Check unknown footer\u001b[201~'])
+})
+
+const notesReady: NotesRequestState = {
+  turnRunning: false, tabStatus: 'running', sessionStatus: 'running', acceptsInput: true, bracketedPaste: true, activeOwner: true,
+  sameRecipient: true, composer: { state: 'empty' }, trustBlocked: false, draftEmpty: true, draftQuiet: true, beforeFirstEnter: false,
+  approvalPending: false, awaitingConversation: false, dialogOpen: false, inputTransitionPending: false, heldInput: false,
+  reservedTurn: false, bridgeReady: true,
+}
+const notesPrompt = 'Add notes for `a.ts`.\n\nInstructions:\n1. Inspect the open diff and the existing notes first.\n2. Never copy secrets into notes.'
+const shown = (text: string, cursorAtEnd = true): Composer => ({ state: 'text', text: text.replace(/\s+/g, ''), cursorAtEnd })
+
+test('a paste counts as landed only when the box shows exactly that text or a marker of its size', () => {
+  const lines = notesPrompt.split('\n').length
+  for (const [text, landed] of [
+    [notesPrompt, true],
+    [notesPrompt.slice(30), true],
+    ['notes.', false],
+    ['', false],
+    ['my draft ' + notesPrompt, false],
+    [notesPrompt + ' more', false],
+    [notesPrompt.slice(0, 80), false],
+    [`[Pasted text #1 +${lines - 1} lines]`, true],
+    [`[Paste #1 - ${lines} lines]`, true],
+    ['[Pasted text #1 +40 lines]', false],
+    [`draft [Pasted text #1 +${lines - 1} lines]`, false],
+    [`[Pasted Content ${notesPrompt.length} chars]`, true],
+    ['[Pasted Content 12 chars]', false],
+  ] as const) assert.equal(pasteLanded(shown(text), notesPrompt), landed, JSON.stringify(text))
+  assert.equal(pasteLanded(shown(notesPrompt, false), notesPrompt), false, 'the cursor is elsewhere')
+  assert.equal(pasteLanded({ state: 'empty' }, notesPrompt), false)
+  assert.equal(pasteLanded(null, notesPrompt), false)
+})
+
+test('a notes request says why it cannot be typed now', () => {
+  assert.equal(notesRequestBlocker(notesReady), null)
+  const cases: Array<[Partial<NotesRequestState>, string]> = [
+    [{ turnRunning: true }, 'busy'], [{ tabStatus: 'approval-needed' }, 'busy'], [{ tabStatus: null }, 'busy'], [{ sessionStatus: 'completed' }, 'busy'],
+    [{ approvalPending: true }, 'busy'], [{ inputTransitionPending: true }, 'busy'], [{ heldInput: true }, 'busy'], [{ reservedTurn: true }, 'busy'],
+    [{ draftEmpty: false }, 'draft'], [{ composer: shown('restored by Esc') }, 'draft'],
+    [{ composer: null }, 'unverified'], [{ acceptsInput: false }, 'unverified'], [{ bracketedPaste: false }, 'unverified'],
+    [{ activeOwner: false }, 'unverified'], [{ sameRecipient: false }, 'unverified'], [{ trustBlocked: true }, 'unverified'],
+    [{ draftQuiet: false }, 'unverified'], [{ beforeFirstEnter: true }, 'unverified'], [{ awaitingConversation: true }, 'unverified'],
+    [{ dialogOpen: true }, 'unverified'], [{ bridgeReady: false }, 'unverified'],
+  ]
+  for (const [patch, reason] of cases) assert.equal(notesRequestBlocker({ ...notesReady, ...patch }), reason, JSON.stringify(patch))
+})
+
+function notesHarness(ready: Partial<NotesRequestState> = {}, typed = '') {
+  let clock = 0, held = false, stage: (() => void) | null = null
+  let state: NotesRequestState = { ...notesReady, ...ready }, diff: 'same' | 'missing' | 'different' = 'same'
+  const log: string[] = []
+  const outcome = runNotesRequestSubmit(notesPrompt, {
+    read: () => state, diff: () => diff, now: () => clock,
+    beginHold: () => { held = true }, holding: () => held,
+    schedule: (action, ms) => { stage = () => { clock += ms; action() } },
+    writePaste: sequence => { log.push(sequence); state = { ...state, draftEmpty: false, draftQuiet: false } },
+    writeEnter: () => { log.push('enter') },
+    releaseHeld: () => { held = false; log.push('release') },
+    discardHeld: () => { held = false; log.push('discard'); return typed },
+  })
+  return {
+    outcome, log,
+    set(patch: Partial<NotesRequestState>) { state = { ...state, ...patch } },
+    setDiff(value: typeof diff) { diff = value },
+    cancelHold() { held = false },
+    step(times = 1) { for (let i = 0; i < times && stage; i++) { const run = stage; stage = null; run() } },
+  }
+}
+const pasteOf = `\u001b[200~${notesPrompt}\u001b[201~`
+
+test('a notes request presses Enter once, after a late echo, and then passes the held keys on', async () => {
+  const h = notesHarness()
+  h.step(200)
+  assert.deepEqual(h.log, [pasteOf], 'no Enter before the box shows the text, even after 10 seconds')
+  h.setDiff('missing')
+  h.set({ composer: shown(notesPrompt) })
+  h.step()
+  assert.deepEqual(h.log, [pasteOf], 'no Enter while the panel loads the diff again')
+  h.setDiff('same')
+  h.step()
+  assert.deepEqual(await h.outcome, { result: 'sent' })
+  h.step(5)
+  assert.deepEqual(h.log, [pasteOf, 'enter', 'release'])
+})
+
+test('a notes request that is never seen in the box is left there for the person', async () => {
+  for (const composer of [null, { state: 'empty' } as const, shown('something else')]) {
+    const h = notesHarness()
+    h.set({ composer })
+    h.step(400)
+    assert.deepEqual(await h.outcome, { result: 'pasted' })
+    assert.deepEqual(h.log, [pasteOf, 'discard'], 'no Enter, no Ctrl+C, and the held keys are dropped')
+  }
+})
+
+test('a notes request is not submitted once its session, window or diff changed', async () => {
+  const changes: Array<Partial<NotesRequestState>> = [
+    { activeOwner: false }, { sameRecipient: false }, { bridgeReady: false }, { trustBlocked: true }, { inputTransitionPending: true },
+    { reservedTurn: true }, { tabStatus: 'approval-needed' }, { turnRunning: true }, { sessionStatus: 'completed' }, { dialogOpen: true },
+  ]
+  for (const patch of changes) {
+    const h = notesHarness()
+    h.set({ composer: shown(notesPrompt), ...patch })
+    h.step()
+    assert.deepEqual(await h.outcome, { result: 'changed' }, JSON.stringify(patch))
+    assert.deepEqual(h.log, [pasteOf, 'discard'], JSON.stringify(patch))
+  }
+  const moved = notesHarness()
+  moved.set({ composer: shown(notesPrompt) })
+  moved.setDiff('different')
+  moved.step()
+  assert.deepEqual(await moved.outcome, { result: 'changed' })
+  const cancelled = notesHarness()
+  cancelled.cancelHold()
+  cancelled.step()
+  assert.deepEqual(await cancelled.outcome, { result: 'changed' }, 'a cancelled hold still answers')
+  assert.deepEqual(cancelled.log, [pasteOf, 'discard'])
+  const busy = notesHarness({ turnRunning: true })
+  assert.deepEqual(await busy.outcome, { result: 'paste', reason: 'busy' })
+  assert.deepEqual(busy.log, [], 'nothing typed')
+})
+
+test('keys typed during an unconfirmed notes request come back as text', async () => {
+  const late = notesHarness({}, 'also explain the tests')
+  late.step(400)
+  assert.deepEqual(await late.outcome, { result: 'pasted', typed: 'also explain the tests' })
+  const moved = notesHarness({}, 'also explain the tests')
+  moved.setDiff('different')
+  moved.step()
+  assert.deepEqual(await moved.outcome, { result: 'changed', typed: 'also explain the tests' })
+  assert.equal(heldKeysText(['a', 'b', '\x7f', 'c', '\x1b[D', '\x1bOA', '\x1b[I', '\x1b[200~pasted\r\x1b[201~', ' é😀', '\x7f']), 'acpasted\n é')
+  assert.equal(heldKeysText(['wrong', '\x03', 'right', '\r']), 'right')
+  assert.equal(heldKeysText(['\x1b[O', '\x1b[12;5R', '\x1bv']), '')
+  const paste = '\tif (x)\r\n' + 'y'.repeat(500_000)
+  assert.equal(heldKeysText([`\x1b[200~${paste}\x1b[201~`, ' and more']), paste.replace('\r', '') + ' and more', 'nothing is cut off')
+  const switched = notesHarness({}, 'also explain the tests')
+  switched.cancelHold()
+  switched.step()
+  assert.deepEqual(await switched.outcome, { result: 'changed', typed: 'also explain the tests' }, 'a conversation switch ended the hold first')
 })

@@ -5,7 +5,7 @@ const MAX_INSERT_CHARS = 12000
 export function promptInsertText(text: string, bracketedPaste: boolean): string {
   const bounded = text.slice(0, MAX_INSERT_CHARS).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
   // Without bracketed paste the terminal turns a line break into Enter, which would send a half-written prompt.
-  return bracketedPaste ? bounded.replace(/\r\n?/g, '\n') : bounded.replace(/\s*\r?\n\s*/g, ' | ')
+  return bracketedPaste ? bounded.replace(/\r\n?/g, '\n') : bounded.replace(/\s*[\r\n]\s*/g, ' | ')
 }
 
 /** Dispatch an insert to whatever terminal pane owns the tab in this window. The pane that took it cancels the event, so

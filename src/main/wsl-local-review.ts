@@ -1,7 +1,7 @@
 import { MAX_MEETING_PATCH_CHARS, shareablePatch } from './meeting-messages.js'
 import { fullCommit, type WslRevision } from './wsl-review-repo.js'
 import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import type { LinuxReviewPin, LinuxReviewTurn } from './wsl-protocol.js'
+import type { CodePin, LinuxReviewPin, LinuxReviewTurn } from './wsl-protocol.js'
 import type { GuestDeps, GuestMailbox, GuestSeat } from './meeting-guests.js'
 import { validLocalReview } from './local-review-delivery.js'
 
@@ -45,6 +45,21 @@ export function checkLocalAttachment(patch: string, head: string, selection: str
   }
 }
 
+// A detached meeting can continue on its approved commit. An unattended
+// patch or delivery still depends on the host being at that exact revision.
+export function meetingHeadChange(code: CodePin, live: CodePin, requireSameHead: boolean) {
+  if (live.identity !== code.identity || live.repository !== code.repository || live.actorId !== code.actorId
+    || (requireSameHead && live.head !== code.head)) {
+    throw new Error('The Linux repository or revision changed. Start a new meeting.')
+  }
+  return live.head === code.head ? undefined : live.head
+}
+
+export interface LinuxMeeting {
+  code: CodePin | null
+  validate(attaching?: boolean): Promise<string | void>
+}
+
 export class LinuxReview {
   host?: GuestSeat
   readonly selection: string
@@ -78,7 +93,7 @@ export class LinuxReview {
 /** Only Desktop holds this guest seat. No helper or MCP token is issued to the CLI.
  * The worker consumes one complete attachment, so it earns a single full-range page
  * only after stdin, completion, freshness and the outstanding delivery all agree. */
-export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps, guest: GuestSeat, review: LinuxReview,
+export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps, guest: GuestSeat, review: LinuxReview | LinuxMeeting,
   signal: AbortSignal, current: () => boolean, run: (turn: LinuxReviewTurn) => Promise<string>) {
   const active = () => !signal.aborted && guest.closed === null && current()
   let changes = '', previous = ''
@@ -88,20 +103,54 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     if (!delivery) continue
     const { kind, round, meetingId } = delivery
     if (kind !== 'post' && kind !== 'discussion' && kind !== 'vote') throw new Error('Unexpected reviewer delivery.')
-    const local = review.attached(mailbox)
+    const local = 'code' in review ? undefined : review.attached(mailbox)
     const post = await deps.material(meetingId, 'post', round)
     if (!post) throw new Error('The review post is missing.')
-    if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
-    const replies = kind === 'post' ? previous : await deps.material(meetingId, 'replies', kind === 'vote' ? round - 1 : round)
+    let transcript: string | null = null
+    let changesRound = 0
+    const earlierPatches: { round: number; patch: string }[] = []
+    if (!local) {
+      // Each CLI starts fresh. The transcript includes the topic and every
+      // post and reply up to the meeting limit, but only names patch files.
+      transcript = await deps.material(meetingId, 'transcript', round)
+      if (!transcript) throw new Error('Meeting history is unavailable. Retry the reviewer.')
+      changes = ''
+      let remaining = MAX_MEETING_PATCH_CHARS
+      for (let i = round; i > 0 && active(); i--) {
+        const patch = await deps.material(meetingId, 'changes', i)
+        if (!patch?.trim()) continue
+        if (!changesRound) {
+          changes = patch
+          changesRound = i
+        } else if (patch.length <= remaining) {
+          earlierPatches.push({ round: i, patch })
+        } else {
+          earlierPatches.push({ round: i, patch: 'Earlier patches omitted at the meeting size limit. Report this coverage gap.' })
+          break
+        }
+        remaining -= patch.length
+      }
+    } else if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
+    // Follow-up posts may refer to a peer's objection even without discussion.
+    // A replacement reviewer has no local history, so use the shared record.
+    const replies = kind === 'post' && (local || round === 1) ? previous
+      : await deps.material(meetingId, 'replies', kind === 'discussion' ? round : round - 1)
     if (replies === null) throw new Error('Missing review replies. Start a fresh round.')
-    await review.validate(local, changes)
-    const pending = () => active() && mailbox.given(guest.id) === delivery && review.attached(mailbox).snapshot === local.snapshot
+    const validate = () => 'code' in review ? review.validate() : review.validate(local!, changes)
+    const hostHead = await validate()
+    const pending = () => active() && mailbox.given(guest.id) === delivery
+      && ('code' in review || review.attached(mailbox).snapshot === local!.snapshot)
     if (!pending()) continue
-    const reply = await run({ kind, round, post, replies, changes, snapshot: local.snapshot })
+    const reply = await run({ kind, round, post, replies, changes, snapshot: local?.snapshot ?? '',
+      // Only seats that answered this round receive its discussion.
+      ...(kind === 'discussion' ? { ownReview: previous } : {}),
+      ...(hostHead ? { hostHead } : {}),
+      ...(delivery.deferral ? { deferral: true } : {}),
+      ...(transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
     if (!pending()) continue
-    await review.validate(local, changes)
+    await validate()
     if (!pending() || mailbox.answer(guest.id) !== delivery) continue
-    if (kind === 'post') {
+    if (local && kind === 'post') {
       mailbox.localReview.page(guest, round, changes, 0, changes.length)
       mailbox.localReview.reply(guest, round)
     }

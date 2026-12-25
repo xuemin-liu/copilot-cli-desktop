@@ -5,8 +5,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { JSX, KeyboardEvent } from 'react'
 import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectChange, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from '../../main/git-types.js'
-import { composeAddDiffNotesPrompt, composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
-import type { GitDiffNote } from '../../main/git-diff-notes.js'
+import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
+import type { GitDiffNote, GitNotesRequestOutcome } from '../../main/git-diff-notes.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
 import { appendOutput, readableOutput } from '../../main/git-output.js'
@@ -219,6 +219,45 @@ export type GitNoteAskOutcome =
   | { result: 'pasted'; questionId: string }
   | { result: 'paste'; questionId: string; prompt: string }
   | { result: 'refused'; message: string }
+
+const NOTES_PASTE_REASON: Record<Extract<GitNotesRequestOutcome, { result: 'paste' }>['reason'], string> = {
+  busy: 'it is busy',
+  draft: 'its prompt box already has text',
+  unverified: 'Desktop could not confirm an empty prompt',
+  detached: 'this Git tab is in its own window',
+}
+
+/** Report what became of **Add notes**, pasting the prompt when main typed nothing. `isSame` tells whether the panel still shows
+ * the file and session the request was for. */
+export async function applyGitNotesRequestOutcome(
+  outcome: GitNotesRequestOutcome,
+  targetTitle: string,
+  path: string,
+  actions: {
+    isSame(): boolean
+    paste(prompt: string): Promise<boolean>
+    clearCursor(): void
+    setNotice(message: string): void
+    setError(message: string): void
+  },
+): Promise<void> {
+  if (outcome.result === 'refused') { actions.setError(outcome.message); return }
+  const unsent = (outcome.result === 'changed' || outcome.result === 'pasted') && outcome.typed ? ' What you typed meanwhile was not sent; it is shown above the terminal.' : ''
+  if (outcome.result === 'changed') {
+    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
+    return
+  }
+  if (outcome.result === 'paste') {
+    if (!actions.isSame()) { actions.setError(`The session or the open file changed, so nothing was sent for ${path}. Choose Add notes again.`); return }
+    if (await actions.paste(outcome.prompt)) {
+      actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, because ${NOTES_PASTE_REASON[outcome.reason]}. Press Enter to send it.`)
+    }
+    return
+  }
+  actions.clearCursor()
+  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear on this diff.`)
+  else actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.${unsent}`)
+}
 
 /** Apply a `desktop:git-notes-ask` outcome without ever double-pasting on `'pasted'` and always clearing stale cursor selection. */
 export async function applyGitNoteAskOutcome(
@@ -1331,14 +1370,34 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         ? 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.'
         : undefined
 
+  const [requestingNotes, setRequestingNotes] = useState(false)
+  const notesScope = JSON.stringify([profileId, repo?.id, selection?.path, selection?.staged, wholeFile, promptTarget?.id])
+  const currentNotesScope = useRef<string | null>(notesScope)
+  useLayoutEffect(() => {
+    currentNotesScope.current = notesScope
+    return () => { currentNotesScope.current = null }
+  }, [notesScope])
+
   const requestAiNotes = (): void => {
-    if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes) return
+    if (!repo || !selection || !diffReady || !promptTarget || !canUseGitNotes || requestingNotes) return
     setInterruptedAction(null)
-    const platform: NodeJS.Platform = isWindows ? 'win32' : isMac ? 'darwin' : 'linux'
-    const text = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: selection.path, staged: selection.staged, platform, wsl })
-    void pasteContext(promptTarget.id, text, 'diff').then(ok => {
-      if (ok) updateFeedback(repo.id, { area: 'diff', notice: `Asked “${promptTarget.title}” to add AI notes for ${selection.path}. Press Enter to send.` })
-    }, cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
+    const owner = { id: repo.id, key: repo.relativePath }
+    const { path, staged } = selection
+    const { id: targetId, title } = promptTarget
+    const cursorId = cursor?.id
+    if (!toolTabId) { updateFeedback(owner.id, { area: 'diff', error: 'Open this repository in a Git tab to add notes.' }); return }
+    updateFeedback(owner.id, { area: 'diff' })
+    setRequestingNotes(true)
+    void window.copilotDesktop.gitNotesRequest({ profileId, toolTabId, repoId: owner.id, path, staged, wholeFile }, targetId)
+      .then(outcome => applyGitNotesRequestOutcome(outcome, title, path, {
+        isSame: () => currentNotesScope.current === notesScope,
+        paste: prompt => pasteContext(targetId, prompt, 'diff'),
+        clearCursor: () => setCursor(current => current?.id === cursorId ? null : current),
+        setNotice: notice => updateFeedback(owner.id, { area: 'diff', notice }),
+        setError: error => updateFeedback(owner.id, { area: 'diff', error }),
+      }))
+      .catch((cause: unknown) => reportActionError(cause, owner, 'diff'))
+      .finally(() => setRequestingNotes(false))
   }
 
   const askOnNote = async (noteId: string, question: string): Promise<boolean> => {
@@ -1994,9 +2053,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                           Whole file
                         </button>
                         <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
-                        <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady} onClick={requestAiNotes}
+                        <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady || requestingNotes} onClick={requestAiNotes}
                           title={canUseGitNotes ? `Ask “${promptTarget?.title}” to add AI notes explaining the changed code without editing source files` : gitNotesUnavailable}>
-                          Add notes
+                          {requestingNotes ? 'Asking…' : 'Add notes'}
                         </button>
                         <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
                           title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>

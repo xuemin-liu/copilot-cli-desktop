@@ -558,6 +558,8 @@ export class ProjectToolService {
     return this.options.currentSession() === sessionId
       && (this.options.currentProject ? this.options.currentProject() === profileId : true)
   }
+  /** The owner id that `git-notes` requests from this session carry. */
+  gitNotesOwner(sessionId: string, profileId: string): string | undefined { return this.ownerFor(sessionId, profileId) }
   /** Whether `sessionId` currently has a live, policy-allowed bridge that can call `git-notes`. Pure state check. */
   hasGitNotesBridge(sessionId: string): boolean {
     const bridge = this.bridges.get(sessionId)

@@ -1040,10 +1040,8 @@ Replace `Rocky10` with your registered distribution name. It requires Linux Node
 It tests the Node.js version warning, picker retries, folder selection, file previews, Git approvals and
 commits, terminal and CLI working folders, restart, restoration and process cleanup. It uses temporary
 session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
-and PR workflows with the real Linux CLI, a mock model, a disposable Windows clone and a loopback forge.
-This option also needs Windows Git and a .NET Framework C# compiler for the reviewer fixture.
-For just the hosted meeting checks, use `--review-meetings` instead. Run once with
-`WSL_CHECK_NO_START_PROMPT=1` for quiet reviews and once with it unset for interactive approvals.
+and PR workflows with Linux Copilot, a mock model, a private Linux reviewer fixture and a Linux loopback forge.
+For the hosted meeting, PR and delivery checks alone, use `--review-meetings`.
 
 ## First run and the credential vault
 
@@ -1195,7 +1193,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
   read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
   is no longer one does not start and says so. Configured reviewers automatically receive requested
-  changes from the session's worktree. Desktop selects a matching Windows checkout for code review.
+  changes from the session's worktree. Configured reviewers work in private Linux checkouts.
 
   Desktop does not remove any of these worktrees, also when the tab closes: run `git worktree remove <path>` and
   delete the branch in a WSL terminal. A checkout that times out or is interrupted
@@ -1314,29 +1312,29 @@ Adding a reviewer in **Settings → Reviewers** lets it review code from any wor
 worktrees. Copilot CLI, Claude Code, Codex CLI and Antigravity CLI use the same rule.
 The Linux host can share diffs, verified snapshots and selected new files without another prompt.
 
-Desktop looks for a trusted Windows project with the same origin and exact commits. For ordinary
-meetings and PRs it can fetch missing branches from a unique matching project. Verified local
-reviews use an existing origin-tracking commit and never fetch. If multiple projects qualify,
-keep one matching clone open. An ordinary meeting can continue with posts and patches when
-no checkout is available. Use `-RequireCode` to require a checkout.
+Install Git, Node.js 24 or newer and the selected reviewer CLIs in the session distribution.
+Sign in there and open the Linux repository root or a linked worktree. Check the Git panel for
+pending trust decisions. Windows coordinates progress, retries and cancellation. No matching Windows
+clone, Windows Git, Windows forge login or Windows reviewer installation is needed.
 
-For Bitbucket Cloud meetings, the following origins match the same repository.
+- **review-meeting** copies the session commit and its history into a private detached Linux
+  repository for each reviewer. Use `-Changes` to include a patch. Use `-RequireCode` to stop
+  if the commit cannot be pinned. Otherwise reviewers can work from posts and patches only.
+- **review-and-fix-local** uses the exact commit and verified staged, unstaged, combined and
+  selected-file snapshot. It works without an origin and never fetches.
+- **review-and-fix-pr** verifies an open same-repository PR on GitHub, Gitee, Gitea/Forgejo
+  or GitLab. Use the canonical PR URL, fetch both branches and sign in with Linux credentials.
+  For GitHub run `gh auth status` in the distribution. Linux reads review comments one page
+  at a time, including on GitHub CLI 2.46. For other hosts configure a Linux Git
+  credential helper or a host-bound token. The reviewers receive the full merge-base diff,
+  prior feedback and read-only source access. They disclose checks they cannot run. The Linux
+  worker posts and verifies tagged summaries. The foreground host runs checks and authorized fixes.
+- **deliver-pr** supports GitHub, Gitee and verified Gitea. Start on the remote target tip with
+  matching fetch and push destinations and a new branch name. In Copilot, begin the first line
+  with `/deliver-pr`. Keep the original turn active through the vote, the helper's
+  `pr-reviewers -Action before-push` check, PR creation and review.
 
-- `git@bitbucket.org:workspace/repo.git` or `git@ssh.bitbucket.org:workspace/repo.git`
-- `ssh://git@altssh.bitbucket.org:443/workspace/repo.git`
-- `https://bitbucket.org/workspace/repo.git` or `https://username@bitbucket.org/workspace/repo.git`
-
-Keep the workspace and repository names consistent, including case. Keep passwords and tokens out
-of Git URLs. If the Windows HTTPS origin includes a Bitbucket username, Desktop copies the matching
-commit and its history into a private repository per reviewer. This keeps the original Git configuration
-out of the checkout and uses additional time and disk space. Use an origin without a username to avoid
-that copy. See [Bitbucket clone URLs](https://support.atlassian.com/bitbucket-cloud/docs/change-the-remote-url-to-your-repository/)
-and [SSH over port 443](https://support.atlassian.com/bitbucket-cloud/kb/port-22-is-blocked-on-local-network/).
-
-**review-and-fix-pr** and **deliver-pr** require the matching Windows clone and an open, same-repository PR
-whose head and base Desktop can verify on the forge. Use a canonical PR URL and sign in separately on both
-sides. On GitHub, install and authenticate `gh` in Linux as well. For Copilot, start the first line with
-`/review-and-fix-pr` or `/deliver-pr`. Keep the same session running through the delivery vote and PR review.
+Keep credentials out of Git URLs. Allow enough space in Linux `/tmp` for each private checkout.
 Closing or restarting the host tab stops its reviewers.
 
 ## Background CLI

@@ -7,6 +7,11 @@ import { join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
 import { githubCliApi } from './workflow-github.js'
 
+// Set only in the dedicated Linux workspace process. Never resolve credentials
+// in an untrusted checkout or use Windows executables from the interop PATH.
+let linuxTools: { git: string; gh: string | null } | undefined
+export function setLinuxForgeTools(tools: NonNullable<typeof linuxTools>): void { linuxTools = tools }
+
 const SHA_RE = /^[0-9a-f]{40,64}$/i
 const EXPLICIT_APPROVAL_FIRST_LINE_RE = /^Approved at ([0-9a-f]{40,64})(?:\b|$)/i
 const REVIEWED_BASE_RE = /\bReviewed base:\s*([0-9a-f]{40,64})\b/i
@@ -17,6 +22,7 @@ export interface ForgeEvidenceItem {
   kind: 'review' | 'inline' | 'issue'
   id: number
   parentReviewId?: number
+  location?: Record<string, string | number>
   state?: string
   user: string
   userId: string | number | null
@@ -37,6 +43,7 @@ export interface ForgePullEvidenceSnapshot {
   actorId: string | number | null
   actorLogin: string | null
   items: ForgeEvidenceItem[]
+  reviewContext?: { title: string; description: string }
   pull?: {
     number: number
     authorId: number | null
@@ -265,7 +272,7 @@ async function readHostBoundGitCredentials(
       resolveOut(val)
     }
     const child = execFile(
-      'git',
+      linuxTools?.git ?? 'git',
       ['credential', 'fill'],
       {
         cwd,
@@ -368,7 +375,7 @@ function readOriginBoundEnvCredentials(
   return {}
 }
 
-async function readCredentialsViaGit(
+export async function readCredentialsViaGit(
   runner: GitRunner | null,
   cwd: string,
   endpoint: Pick<ParsedForgeEndpoint, 'forge' | 'protocol' | 'host' | 'hostname' | 'httpOrigin'>,
@@ -637,10 +644,10 @@ function checkGhEnterpriseAuth(hostname: string, protocol: 'http' | 'https' = 'h
       resolveAuth(ok)
     }
     const child = execFile(
-      'gh',
+      linuxTools ? linuxTools.gh ?? '/nonexistent/gh' : 'gh',
       ['auth', 'status', '--hostname', hostname],
       {
-        env: ghEnterpriseChildEnv(hostname),
+        ...(linuxTools ? { cwd: '/' } : {}), env: ghEnterpriseChildEnv(hostname),
         windowsHide: true,
         timeout: 6_000,
       },
@@ -666,9 +673,27 @@ export function ghPagedItems(value: unknown): unknown[] {
   return value.every((page) => Array.isArray(page)) ? value.flat() : value
 }
 
+// Ubuntu ships gh versions without --slurp. Each Linux invocation returns
+// one JSON array, so no page boundaries have to be inferred from CLI output.
+export async function linuxGithubPages(apiPath: string, read: (path: string) => Promise<unknown>) {
+  const items: unknown[] = []
+  let bytes = 0
+  for (let page = 1; page <= 100; page++) {
+    const batch = await read(apiPath + '&page=' + page)
+    if (!Array.isArray(batch)) throw new Error('Invalid GitHub page.')
+    bytes += Buffer.byteLength(JSON.stringify(batch))
+    if (bytes > 16 * 1024 * 1024) throw new Error('GitHub response exceeds the review limit.')
+    items.push(...batch)
+    if (batch.length < 100) return items
+  }
+  throw new Error('GitHub pagination limit reached.')
+}
+
 async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
+  if (linuxTools && paginate) return linuxGithubPages(apiPath, path => runGhEnterpriseJson(hostname, path))
   const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
-  const { stdout } = await runGithubRead('gh', args, {
+  const { stdout } = await runGithubRead(linuxTools ? linuxTools.gh ?? '/nonexistent/gh' : 'gh', args, {
+    ...(linuxTools ? { cwd: '/' } : {}),
     env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, closeStdin: true,
   }).catch((error: ExecException) => { throw new Error(String(error.stderr || error.message).trim()) })
   const parsed = stdout.trim() ? JSON.parse(stdout) : null
@@ -760,6 +785,14 @@ export async function isVerifiedGitea(endpoint: ParsedForgeEndpoint, projectCwd:
   return typeof node?.software?.name === 'string' && node.software.name.toLowerCase() === 'gitea'
 }
 
+export async function linuxDeliveryActor(endpoint: ParsedForgeEndpoint & { forge: SupportedForge }, runner: GitRunner) {
+  const user = (endpoint.forge === 'github'
+    ? await runGhEnterpriseJson(endpoint.hostname, 'user')
+    : await safeForgeGetJson(endpoint.httpOrigin, endpoint.forge === 'gitee' ? '/api/v5/user' : '/api/v1/user',
+      await readCredentialsViaGit(runner, '/', endpoint))) as { id?: number } | null
+  return user?.id && Number.isSafeInteger(user.id) && user.id > 0 ? user.id : null
+}
+
 function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
   const ms = Date.parse(raw)
@@ -780,6 +813,26 @@ function pullIdentity(pull: Record<string, unknown>, head: PullRef, base: PullRe
   }
 }
 
+// Untrusted Linux prompt context only. Keep these fields out of receipt text and PR identity.
+function reviewContext(pull: Record<string, unknown>) {
+  if (!linuxTools) return {}
+  const bounded = (value: unknown, limit: number) => typeof value !== 'string' ? ''
+    : value.length <= limit ? value : value.slice(0, limit) + '\n[Truncated. Report this coverage gap.]'
+  return { reviewContext: { title: bounded(pull.title, 1024), description: bounded(pull.body ?? pull.description, 256 * 1024) } }
+}
+
+function inlineLocation(comment: Record<string, unknown>) {
+  if (!linuxTools) return {}
+  const location: Record<string, string | number> = {}
+  for (const key of ['path', 'side', 'start_side', 'old_path', 'new_path', 'line', 'original_line', 'start_line',
+    'position', 'original_position', 'old_line', 'new_line', 'old_position', 'new_position', 'diff_position_id']) {
+    const value = comment[key]
+    if (typeof value === 'string') location[key] = value.slice(0, 4096)
+    else if (typeof value === 'number' && Number.isSafeInteger(value)) location[key] = value
+  }
+  return { location }
+}
+
 export async function fetchForgePullEvidence(options: {
   endpoint: ParsedForgeEndpoint & { forge: SupportedForge }
   userDataDir: string
@@ -792,7 +845,7 @@ export async function fetchForgePullEvidence(options: {
 
   // Optional deterministic test override hook for local offline Electron E2E runs (`COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE`).
   const testEvidenceFile = process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE
-  if (testEvidenceFile) {
+  if (!linuxTools && testEvidenceFile) {
     const { readFile } = await import('node:fs/promises')
     const raw = JSON.parse(await readFile(testEvidenceFile, 'utf8')) as ForgePullEvidenceSnapshot
     return raw
@@ -805,7 +858,8 @@ export async function fetchForgePullEvidence(options: {
     let reviewsRaw: unknown[]
     let inlineRaw: unknown[]
     let issueRaw: unknown[]
-    if (endpoint.hostname === 'github.com') {
+    if (linuxTools && !linuxTools.gh) throw new Error('Missing Linux gh.')
+    if (endpoint.hostname === 'github.com' && !linuxTools) {
       const api = await githubCliApi(userDataDir)
       ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all([
         api(root) as Promise<Record<string, unknown>>,
@@ -846,6 +900,7 @@ export async function fetchForgePullEvidence(options: {
       const parentReviewId = typeof rec.pull_request_review_id === 'number' ? rec.pull_request_review_id : undefined
       items.push({
         kind: 'inline',
+        ...inlineLocation(rec),
         id: Number(rec.id),
         ...(parentReviewId !== undefined ? { parentReviewId } : {}),
         user: user.login ?? '',
@@ -870,6 +925,7 @@ export async function fetchForgePullEvidence(options: {
     }
     return {
       forge: 'github',
+      ...reviewContext(pullRaw),
       open: pullRaw.state === 'open' && !pullRaw.merged,
       merged: Boolean(pullRaw.merged),
       head: String(headObj.sha ?? '').toLowerCase(),
@@ -899,6 +955,7 @@ export async function fetchForgePullEvidence(options: {
       const commit = item.original_commit_id || item.commit_id
       return {
         kind: inline ? 'inline' : 'issue',
+        ...(inline ? inlineLocation(item) : {}),
         id: Number(item.id),
         user: user?.login ?? '',
         userId: user?.id ?? null,
@@ -910,6 +967,7 @@ export async function fetchForgePullEvidence(options: {
     const merged = Boolean(pullRaw.merged_at) || pullRaw.state === 'merged'
     return {
       forge: 'gitee',
+      ...reviewContext(pullRaw),
       open: pullRaw.state === 'open' && !merged,
       merged,
       head: String(head.sha ?? '').toLowerCase(),
@@ -969,6 +1027,7 @@ export async function fetchForgePullEvidence(options: {
             const cUser = (cRec.user ?? {}) as { id?: number; login?: string }
             items.push({
               kind: 'inline',
+              ...inlineLocation(cRec),
               id: cId,
               parentReviewId: reviewId,
               user: cUser.login ?? '',
@@ -998,6 +1057,7 @@ export async function fetchForgePullEvidence(options: {
     }
     return {
       forge: 'gitea',
+      ...reviewContext(pullRaw),
       open: String(pullRaw.state ?? '').toLowerCase() === 'open' && !pullRaw.merged,
       merged: Boolean(pullRaw.merged),
       head: String(headObj.sha ?? '').toLowerCase(),
@@ -1060,6 +1120,7 @@ export async function fetchForgePullEvidence(options: {
     const pos = (rec.position ?? null) as { new_path?: string; head_sha?: string } | null
     items.push({
       kind: pos?.new_path ? 'inline' : 'issue',
+      ...(pos ? inlineLocation(pos) : {}),
       id: Number(rec.id),
       user: author.username ?? '',
       userId: author.id ?? null,
@@ -1070,6 +1131,7 @@ export async function fetchForgePullEvidence(options: {
   }
   return {
     forge: 'gitlab',
+    ...reviewContext(mrRaw),
     open: mrState === 'opened',
     merged: mrState === 'merged',
     head: sourceBranchTipSha || String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
@@ -1077,6 +1139,11 @@ export async function fetchForgePullEvidence(options: {
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,
     actorLogin: meRaw?.username ?? null,
+    ...(linuxTools ? { pull: {
+      number: Number(mrRaw.iid), authorId: null,
+      headRef: String(mrRaw.source_branch ?? ''), baseRef: String(mrRaw.target_branch ?? ''),
+      headRepo: endpoint.repoPath, baseRepo: endpoint.repoPath,
+    } } : {}),
     items,
   }
 }

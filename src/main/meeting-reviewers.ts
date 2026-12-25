@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { ReviewerArea } from './pr-review-launch.js'
-import type { WslCheckout } from './wsl-review-checkout.js'
+import type { LinuxMeeting } from './wsl-local-review.js'
 import type { LinuxReview } from './wsl-local-review.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
@@ -45,7 +45,7 @@ export interface MeetingReviewerGroup {
   profileId: string
   projectPath: string
   /** Private to the host. Every replacement seat must reuse the approved checkout mode. */
-  wslCheckout?: WslCheckout
+  linuxMeeting?: LinuxMeeting
   wslReviewCurrent?: () => boolean
   linuxReview?: LinuxReview
   /** The commit the reviewers' checkouts are pinned to; null for a plan-only meeting (no repository, or no commit yet). */
